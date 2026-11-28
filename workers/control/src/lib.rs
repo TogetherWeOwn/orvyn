@@ -1,0 +1,50 @@
+#![cfg(target_arch = "wasm32")]
+
+mod api;
+mod config;
+mod coordinator;
+mod db;
+mod download;
+mod pipeline;
+mod runtime;
+
+use futures_util::{Stream, StreamExt};
+use worker::{event, Context, Env, Error, Request, Response, Result};
+
+pub use coordinator::QueueCoordinator;
+
+fn error(message: impl Into<String>) -> Error {
+    Error::RustError(message.into())
+}
+
+async fn bounded(
+    mut body: impl Stream<Item = Result<Vec<u8>>> + Unpin,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit - bytes.len() {
+            return Err(error("body exceeds size limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[event(fetch)]
+async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
+    let mut response = match api::serve(request, &env).await {
+        Ok(response) => response,
+        Err(_) => api::failure("Request could not be processed", 503)?,
+    };
+    let headers = response.headers_mut();
+    headers.set("cache-control", "no-store")?;
+    headers.set("x-content-type-options", "nosniff")?;
+    headers.set("referrer-policy", "no-referrer")?;
+    headers.set(
+        "content-security-policy",
+        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    )?;
+    Ok(response)
+}

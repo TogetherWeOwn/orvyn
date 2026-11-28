@@ -1,0 +1,17 @@
+name = "nzb-par2"
+main = "build/index.js"
+compatibility_date = "2026-04-01"
+workers_dev = false
+preview_urls = false
+
+[limits]
+cpu_ms = 300000
+subrequests = 100000
+
+[build]
+cwd = "workers/par2-repair"
+command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
+
+[[r2_buckets]]
+binding = "STAGING"
+bucket_name = "nzb-staging"

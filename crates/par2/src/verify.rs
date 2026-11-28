@@ -6,7 +6,7 @@ use crate::{Error, RecoverySet, Result, Window};
 const PREFIX_BYTES: u64 = 16 * 1024;
 const ZEROS: [u8; 8192] = [0; 8192];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum BlockStatus {
     Verified,
     Missing,

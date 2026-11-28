@@ -110,7 +110,35 @@ pub async fn cleanup_job(
     with_cleanup(Ok(()), cleanup_entries(store, journal, entries).await)
 }
 
-impl<B: StagingStore, J: CleanupJournal> StagingJob<'_, B, J> {
+impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
+    /// Open a durable staging scope. One invocation owns the scope at a time.
+    /// Its coordinator must call [cleanup_job] after the owner has stopped.
+    pub async fn resume(
+        store: &'a B,
+        journal: &'a J,
+        job_id: &str,
+        cancel: &'a CancellationToken,
+    ) -> Result<Self> {
+        let prefix = job_prefix(job_id)?;
+        let entries = journal.pending(&prefix).await?;
+        Ok(Self {
+            store,
+            journal,
+            prefix,
+            cancel,
+            entries,
+        })
+    }
+
+    /// Rehydrate a committed artifact from checkpoint metadata in this scope.
+    pub fn artifact(&self, name: &str, bytes: u64) -> Result<StagedArtifact> {
+        let key = format!("{}{name}", self.prefix);
+        if !matches!(self.entries.get(&key), Some(None)) {
+            return Err(StorageError::ForeignArtifact);
+        }
+        Ok(StagedArtifact { key, bytes })
+    }
+
     /// Stage ordered decoded article payloads as one object.
     pub async fn stage(
         &mut self,

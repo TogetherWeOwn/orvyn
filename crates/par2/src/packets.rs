@@ -15,7 +15,7 @@ const HEADER: usize = 64;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct SliceChecksum {
     pub md5: Digest,
     pub crc32: u32,

@@ -268,6 +268,15 @@ impl<H: S3Http> S3Store<H> {
         Self { config, http }
     }
 
+    /// Delete one final object. Deleting an absent object is idempotent.
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        let reply = self.request(Method::Delete, key, &[], &[]).await?;
+        if reply.status == 404 {
+            return Ok(());
+        }
+        reply.check_status("DeleteObject")
+    }
+
     async fn request(
         &self,
         method: Method,
