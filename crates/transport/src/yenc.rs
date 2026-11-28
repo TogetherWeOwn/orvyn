@@ -23,6 +23,19 @@ pub struct Decoded {
     pub part: Option<u64>,
 }
 
+/// Return the original filename, including embedded spaces, from the yEnc header.
+pub fn filename(article: &[u8]) -> Option<&[u8]> {
+    let header = article
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"=ybegin "))?;
+    let header = header.strip_suffix(b"\r").unwrap_or(header);
+    let position = header
+        .windows(6)
+        .position(|bytes| bytes[0].is_ascii_whitespace() && &bytes[1..] == b"name=")?;
+    let name = &header[position + 6..];
+    (!name.is_empty()).then_some(name)
+}
+
 /// Decodes one article or body after NNTP dot-unstuffing. Accepts CRLF and LF
 /// input. Verifies the decoded size and any applicable CRC32, using the part
 /// checksum for multipart bodies. Output can be partially written on error.

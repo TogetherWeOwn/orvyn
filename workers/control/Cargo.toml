@@ -1,0 +1,32 @@
+[package]
+name = "nzb-control-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+base64 = "0.22"
+futures-util = "0.3"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+nzb-core = { path = "../../crates/core" }
+nzb-index = { path = "../../crates/nzb" }
+nzb-par2 = { path = "../../crates/par2" }
+nzb-storage = { path = "../../crates/storage" }
+nzb-transport = { path = "../../crates/transport" }
+nzb-unpack = { path = "../../crates/unpack" }
+serde-wasm-bindgen = "0.6"
+wasm-bindgen-futures = "0.4"
+sha2 = "0.11"
+subtle = "2"
+url = "2"
+wasm-bindgen = "0.2"
+worker = { version = "0.9", features = ["d1"] }

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{app_name}}</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="identity"><span class="mark" aria-hidden="true">↓</span><span>{{app_name}}</span></div>
+    <nav aria-label="Dashboard" id="navigation" hidden>
+      <a href="#queue" aria-current="page">Queue</a>
+      <a href="#history">History</a>
+      <a href="#settings">Settings</a>
+    </nav>
+    <button id="lock" class="neutral compact" type="button" hidden>Lock</button>
+  </header>
+  <main id="main" tabindex="-1">
+    <p id="notice" class="notice" role="status"></p>
+    <section id="locked">
+      <div class="card sign-in">
+        <h1 id="sign-in-heading">Unlock dashboard</h1>
+        <p>Enter your Worker API key to manage downloads and settings.</p>
+        <form id="unlock" aria-labelledby="sign-in-heading" action="/" method="post">
+          <label for="api-key">API key</label>
+          <input id="api-key" name="key" type="password" autocomplete="current-password" required>
+          <button type="submit">Unlock dashboard</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="queue" hidden aria-labelledby="queue-heading">
+      <div class="section-heading">
+        <div><h1 id="queue-heading" tabindex="-1">Download queue</h1><p>Track active and waiting downloads.</p></div>
+        <button id="queue-pause" class="neutral" type="button">Pause queue</button>
+      </div>
+      <dl class="metrics">
+        <div class="card"><dt>In progress</dt><dd id="active-count">0</dd></div>
+        <div class="card"><dt>Waiting</dt><dd id="waiting-count">0</dd></div>
+        <div class="card"><dt>Completed recently</dt><dd id="complete-count">0</dd></div>
+      </dl>
+      <div class="card table-card">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Download jobs">
+          <table>
+            <thead><tr><th scope="col">Download</th><th scope="col">State</th><th scope="col">Progress</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="queue-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card submission">
+        <h2 id="add-heading">Add NZB</h2>
+        <form id="add" aria-labelledby="add-heading" action="/api?mode=addfile" method="post" enctype="multipart/form-data">
+          <fieldset class="choices">
+            <legend>Source</legend>
+            <label><input type="radio" name="source" value="upload" checked> Upload file</label>
+            <label><input type="radio" name="source" value="url"> HTTPS URL</label>
+          </fieldset>
+          <div class="form-grid">
+            <div class="field" id="file-field">
+              <label for="nzb-file">NZB file</label>
+              <input id="nzb-file" type="file" name="name" accept=".nzb,application/x-nzb,text/xml" required>
+            </div>
+            <div class="field" id="url-field" hidden>
+              <label for="nzb-url">NZB URL</label>
+              <input id="nzb-url" type="url" name="url" disabled required spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="category">Category</label>
+              <select id="category" name="cat"><option value="*">Default</option></select>
+            </div>
+            <div class="field">
+              <label for="priority">Priority</label>
+              <select id="priority" name="priority"><option value="0">Normal</option><option value="1">High</option><option value="-1">Low</option><option value="-2">Paused</option></select>
+            </div>
+          </div>
+          <button type="submit">Add to queue</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="history" hidden aria-labelledby="history-heading">
+      <div class="section-heading">
+        <div><h1 id="history-heading" tabindex="-1">Download history</h1><p>Recent completed and failed downloads.</p></div>
+      </div>
+      <div class="card table-card">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent downloads">
+          <table>
+            <thead><tr><th scope="col">Download</th><th scope="col">Result</th><th scope="col">Finished</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="history-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="settings" hidden aria-labelledby="settings-heading">
+      <div class="section-heading">
+        <div><h1 id="settings-heading" tabindex="-1">Settings</h1><p>Changes apply when the next job starts.</p></div>
+      </div>
+      <form id="settings-form" aria-labelledby="settings-heading" action="/api/settings" method="post">
+        <div class="card settings-card">
+          <h2>Completed downloads</h2>
+          <fieldset class="choices">
+            <legend>Storage destination</legend>
+            <label><input type="radio" name="destination" value="r2" checked> Cloudflare R2</label>
+            <label><input type="radio" name="destination" value="s3"> External S3</label>
+          </fieldset>
+          <fieldset id="external" hidden disabled>
+            <legend>S3 connection</legend>
+            <div class="form-grid">
+              <div class="field"><label for="endpoint">HTTPS endpoint</label><input id="endpoint" name="endpoint" type="url" required spellcheck="false"></div>
+              <div class="field"><label for="bucket">Bucket</label><input id="bucket" name="bucket" required spellcheck="false"></div>
+              <div class="field"><label for="region">Region</label><input id="region" name="region" required spellcheck="false"></div>
+              <div class="field"><label for="access-key">Access key</label><input id="access-key" name="access_key" required spellcheck="false"></div>
+              <div class="field"><label for="secret-key">Secret key</label><input id="secret-key" name="secret_key" type="password" autocomplete="new-password"></div>
+            </div>
+            <label class="check"><input name="virtual_hosted" type="checkbox"> Use virtual-hosted bucket addressing</label>
+          </fieldset>
+          <div class="form-grid">
+            <div class="field"><label for="completed-path">Completed path for connected apps</label>
+              <input id="completed-path" name="completed_path" required spellcheck="false" aria-describedby="path-help">
+              <small id="path-help">Use the path where connected apps can read the destination bucket.</small>
+            </div>
+            <div class="field"><label for="categories">Categories</label>
+              <input id="categories" name="categories" spellcheck="false" aria-describedby="category-help">
+              <small id="category-help">Separate categories with commas.</small>
+            </div>
+          </div>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <div><h2>Usenet servers</h2><p>Servers are tried in the order listed.</p></div>
+            <button id="add-server" type="button" class="neutral">Add server</button>
+          </div>
+          <p id="servers-empty">Add a server to start downloading.</p>
+          <div id="servers"></div>
+        </div>
+        <p class="help">Leave a saved password or secret key blank to keep it.</p>
+        <button type="submit">Save settings</button>
+      </form>
+    </section>
+  </main>
+
+  <template id="server-template">
+    <fieldset class="server">
+      <legend>Usenet server</legend>
+      <div class="form-grid">
+        <label>Host <input name="host" required spellcheck="false"></label>
+        <label>TLS port <input name="port" type="number" min="1" max="65535" value="563" required></label>
+        <label>Username <input name="username" autocomplete="username" spellcheck="false"></label>
+        <label>Password <input name="password" type="password" autocomplete="new-password"></label>
+        <label>Concurrent connections <input name="connections" type="number" min="1" max="4" value="2" required></label>
+        <label>Rate limit (KiB/s, 0 for unlimited) <input name="rate" type="number" min="0" max="4194303" value="0" required></label>
+      </div>
+      <fieldset class="choices mode">
+        <legend>Transport</legend>
+        <label><input type="radio" value="direct_tls" checked> Direct TLS</label>
+        <label><input type="radio" value="socks5"> SOCKS5 + TLS</label>
+      </fieldset>
+      <fieldset class="proxy" hidden disabled>
+        <legend>SOCKS5 proxy</legend>
+        <div class="form-grid">
+          <label>Proxy host <input name="proxy_host" required spellcheck="false"></label>
+          <label>Proxy port <input name="proxy_port" type="number" min="1" max="65535" value="1080" required></label>
+          <label>Proxy username <input name="proxy_username" spellcheck="false"></label>
+          <label>Proxy password <input name="proxy_password" type="password" autocomplete="new-password"></label>
+        </div>
+      </fieldset>
+      <button class="neutral compact remove-server" type="button">Remove server</button>
+    </fieldset>
+  </template>
+</body>
+</html>

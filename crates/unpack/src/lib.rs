@@ -67,6 +67,22 @@ pub async fn extract<B: StagingStore + RangeStore, J: CleanupJournal>(
     password: impl FnOnce(Format) -> Option<String>,
     cancel: &CancellationToken,
 ) -> Result<usize> {
+    let staged = stage_archive(store, job, volumes, prefix, password, cancel).await?;
+    for (key, artifact) in &staged {
+        job.publish(artifact, key, destination).await?;
+    }
+    Ok(staged.len())
+}
+
+/// Decode and validate an entire archive group before returning any publishable outputs.
+pub async fn stage_archive<B: StagingStore + RangeStore, J: CleanupJournal>(
+    store: &B,
+    job: &mut StagingJob<'_, B, J>,
+    volumes: &[&StagedArtifact],
+    prefix: &str,
+    password: impl FnOnce(Format) -> Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Vec<(String, StagedArtifact)>> {
     if volumes.is_empty()
         || volumes.len() > MAX_VOLUMES
         || volumes.iter().any(|volume| volume.bytes() == 0)
@@ -161,10 +177,7 @@ pub async fn extract<B: StagingStore + RangeStore, J: CleanupJournal>(
             }
             Event::Done(result) => {
                 result?;
-                for (key, artifact) in &staged {
-                    job.publish(artifact, key, destination).await?;
-                }
-                return Ok(staged.len());
+                return Ok(staged);
             }
             _ => return Err(Error::Invalid("unexpected decoder output")),
         }

@@ -1,0 +1,44 @@
+name = "nzb-control"
+main = "entry.mjs"
+compatibility_date = "2026-04-01"
+workers_dev = false
+preview_urls = false
+
+[build]
+cwd = "workers/control"
+command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nzb-control"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "STAGING"
+bucket_name = "nzb-staging"
+
+[[r2_buckets]]
+binding = "COMPLETED"
+bucket_name = "nzb-completed"
+
+[[durable_objects.bindings]]
+name = "QUEUE"
+class_name = "QueueCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueCoordinator"]
+
+[[workflows]]
+binding = "PIPELINE"
+name = "nzb-download"
+class_name = "DownloadPipeline"
+
+[[services]]
+binding = "ARTICLES"
+service = "nzb-articles"
+
+[[services]]
+binding = "PAR2"
+service = "nzb-par2"

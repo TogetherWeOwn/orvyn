@@ -1,0 +1,147 @@
+//! JavaScript ABI for the platform Workflow binding and durable step callback.
+use std::future::Future;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use wasm_bindgen::{prelude::*, JsCast};
+use worker::{
+    js_sys::{self, Function, Object, Promise, Reflect},
+    wasm_bindgen_futures::{future_to_promise, JsFuture},
+    Env, Result,
+};
+
+use crate::error;
+
+#[wasm_bindgen]
+extern "C" {
+    #[derive(Clone)]
+    pub type WorkflowStep;
+
+    #[wasm_bindgen(method, catch, js_name = do)]
+    fn run_step(
+        this: &WorkflowStep,
+        name: &str,
+        options: &JsValue,
+        callback: &Function,
+    ) -> std::result::Result<Promise, JsValue>;
+
+    type WorkflowBinding;
+
+    #[wasm_bindgen(method, catch)]
+    fn create(this: &WorkflowBinding, options: &JsValue) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch)]
+    fn get(this: &WorkflowBinding, id: &str) -> std::result::Result<Promise, JsValue>;
+
+    pub type Instance;
+
+    #[wasm_bindgen(method, catch, js_name = status)]
+    fn get_status(this: &Instance) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = pause)]
+    fn request_pause(this: &Instance) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = resume)]
+    fn request_resume(this: &Instance) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = terminate)]
+    fn request_terminate(this: &Instance) -> std::result::Result<Promise, JsValue>;
+}
+
+#[derive(Deserialize)]
+pub struct Status {
+    pub status: String,
+    pub output: Option<crate::pipeline::Outcome>,
+}
+
+pub struct Workflow(WorkflowBinding);
+
+impl Workflow {
+    pub fn new(env: &Env) -> Result<Self> {
+        let binding =
+            Reflect::get(env, &"PIPELINE".into()).map_err(|_| error("missing workflow binding"))?;
+        if binding.is_null() || binding.is_undefined() {
+            return Err(error("missing workflow binding"));
+        }
+        Ok(Self(binding.unchecked_into()))
+    }
+
+    pub async fn instance(&self, id: &str) -> Result<Instance> {
+        Ok(await_call(self.0.get(id)).await?.unchecked_into())
+    }
+
+    pub async fn ensure_started(&self, id: &str) -> Result<Instance> {
+        #[derive(Serialize)]
+        struct Options<'a> {
+            id: &'a str,
+            params: &'a str,
+        }
+        let options = serde_wasm_bindgen::to_value(&Options { id, params: id })?;
+        match await_call(self.0.create(&options)).await {
+            Ok(instance) => Ok(instance.unchecked_into()),
+            Err(_) => {
+                let instance = self.instance(id).await?;
+                let status = instance.status().await?;
+                if status.status == "unknown" {
+                    return Err(error("workflow creation unavailable"));
+                }
+                Ok(instance)
+            }
+        }
+    }
+}
+
+impl Instance {
+    pub async fn status(&self) -> Result<Status> {
+        Ok(serde_wasm_bindgen::from_value(
+            await_call(self.get_status()).await?,
+        )?)
+    }
+
+    pub async fn pause(&self) -> Result<()> {
+        await_call(self.request_pause()).await?;
+        Ok(())
+    }
+
+    pub async fn resume(&self) -> Result<()> {
+        await_call(self.request_resume()).await?;
+        Ok(())
+    }
+
+    pub async fn terminate(&self) -> Result<()> {
+        await_call(self.request_terminate()).await?;
+        Ok(())
+    }
+}
+
+async fn await_call(result: std::result::Result<Promise, JsValue>) -> Result<JsValue> {
+    Ok(JsFuture::from(result?).await?)
+}
+
+pub async fn step<T, F, Fut>(workflow: &WorkflowStep, name: &str, action: F) -> Result<T>
+where
+    T: Serialize + DeserializeOwned + 'static,
+    F: Fn() -> Fut + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
+{
+    let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
+        let future = action();
+        future_to_promise(async move {
+            match future.await {
+                Ok(result) => serde_wasm_bindgen::to_value(&result).map_err(|_| {
+                    js_sys::Error::new("Could not serialize workflow checkpoint").into()
+                }),
+                Err(err) => Err(js_sys::Error::new(&err.to_string()).into()),
+            }
+        })
+    });
+    let options = Object::new();
+    let retries = Object::new();
+    Reflect::set(&retries, &"limit".into(), &3.into())?;
+    Reflect::set(&retries, &"delay".into(), &"10 seconds".into())?;
+    Reflect::set(&retries, &"backoff".into(), &"exponential".into())?;
+    Reflect::set(&options, &"retries".into(), &retries)?;
+    Reflect::set(&options, &"timeout".into(), &"2 hours".into())?;
+    let value =
+        await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await?;
+    Ok(serde_wasm_bindgen::from_value(value)?)
+}

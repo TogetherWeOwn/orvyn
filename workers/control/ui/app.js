@@ -1,0 +1,362 @@
+const byId = (id) => document.getElementById(id);
+const tabs = ["queue", "history", "settings"];
+const unlock = byId("unlock");
+const add = byId("add");
+const settings = byId("settings-form");
+const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+let key = "";
+let generation = 0;
+let refreshing = false;
+let data;
+let serverCount = 0;
+
+function notice(text, error = false) {
+  const element = byId("notice");
+  element.textContent = text;
+  element.toggleAttribute("data-error", error);
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  const headers = new Headers({ "X-API-Key": key });
+  if (typeof body === "string") headers.set("Content-Type", "application/json");
+  const response = await fetch(path, { method, body, headers, cache: "no-store" });
+  const result = await response.json();
+  if (!response.ok || result.status === false) {
+    throw new Error(result.error || "The request failed.");
+  }
+  return result;
+}
+
+function mode(params, options = {}) {
+  return api(`/api?${new URLSearchParams(params)}`, options);
+}
+
+function showPage(focus = false) {
+  const hash = location.hash.slice(1);
+  const page = tabs.includes(hash) ? hash : "queue";
+  for (const id of tabs) {
+    byId(id).hidden = !key || id !== page;
+    const link = document.querySelector(`a[href="#${id}"]`);
+    if (id === page) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  if (focus && key && hash !== "main") byId(`${page}-heading`).focus();
+}
+
+function lock() {
+  generation += 1;
+  key = "";
+  data = undefined;
+  settings.reset();
+  add.reset();
+  toggleSource();
+  byId("servers").replaceChildren();
+  byId("queue-rows").replaceChildren();
+  byId("history-rows").replaceChildren();
+  byId("locked").hidden = false;
+  byId("lock").hidden = true;
+  byId("navigation").hidden = true;
+  showPage();
+  notice("");
+  byId("api-key").focus();
+}
+
+function submit(form, action) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter || form.querySelector('button[type="submit"]');
+    const current = generation;
+    button.disabled = true;
+    notice("");
+    try {
+      await action();
+    } catch (error) {
+      if (current === generation) notice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+submit(unlock, async () => {
+  key = byId("api-key").value;
+  try {
+    const [jobs, config] = await Promise.all([api("/api/jobs"), api("/api/settings")]);
+    fillSettings(config);
+    render(jobs);
+  } catch (error) {
+    key = "";
+    throw error;
+  }
+  unlock.reset();
+  byId("locked").hidden = true;
+  byId("navigation").hidden = false;
+  byId("lock").hidden = false;
+  showPage(true);
+});
+
+function cell(tag, text = "") {
+  const element = document.createElement(tag);
+  if (tag === "th") element.scope = "row";
+  element.textContent = text;
+  return element;
+}
+
+function jobAction(text, action, job, history) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "neutral compact";
+  button.textContent = text;
+  button.dataset.action = action;
+  button.setAttribute("aria-label", `${text} ${job.name}`);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await mode({ mode: history ? "history" : "queue", name: action, value: job.id }, { method: "POST" });
+      await refresh();
+      if (!button.isConnected && document.activeElement === document.body) {
+        byId(history ? "history-heading" : "queue-heading").focus();
+      }
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+function jobRow(job, history, paused) {
+  const row = document.createElement("tr");
+  row.dataset.id = job.id;
+  const title = cell("th", job.name);
+  const category = cell("small", job.category);
+  title.append(category);
+  const state = job.state === "active" && paused ? "paused" : job.state;
+  const status = cell("td", `${state[0].toUpperCase()}${state.slice(1)}`);
+  status.className = "status";
+  status.dataset.state = state;
+  const detail = cell("td");
+  const actions = cell("td");
+  actions.className = "actions";
+  if (history) {
+    if (job.output || job.failure) title.append(cell("small", job.failure || job.output));
+    if (job.finished) detail.textContent = date.format(job.finished * 1000);
+    actions.append(jobAction("Hide", "delete", job, true));
+  } else {
+    status.append(cell("small", job.phase));
+    const meter = document.createElement("progress");
+    meter.max = 100;
+    meter.value = Math.floor(job.done_bytes / Math.max(1, job.bytes) * 100);
+    meter.setAttribute("aria-label", `${job.name} progress`);
+    const progress = cell("div", `${meter.value}%`);
+    progress.className = "progress";
+    progress.prepend(meter);
+    detail.append(progress);
+    if (["queued", "active", "paused"].includes(job.state)) {
+      const action = job.state === "paused" ? "resume" : "pause";
+      actions.append(jobAction(action === "pause" ? "Pause" : "Resume", action, job, false));
+      actions.append(jobAction("Cancel", "delete", job, false));
+    }
+  }
+  row.append(title, status, detail, actions);
+  return row;
+}
+
+function renderRows(id, jobs, history, paused) {
+  const body = byId(id);
+  const focus = document.activeElement;
+  const focusedId = body.contains(focus) ? focus.closest("tr")?.dataset.id : null;
+  const action = focusedId && focus.dataset.action;
+  const rows = jobs.map((job) => jobRow(job, history, paused));
+  if (rows.length === 0) {
+    const row = document.createElement("tr");
+    const empty = cell("td", history ? "No finished downloads yet." : "The queue is empty.");
+    empty.colSpan = 4;
+    empty.className = "empty";
+    row.append(empty);
+    rows.push(row);
+  }
+  body.replaceChildren(...rows);
+  if (action) {
+    const row = rows.find((item) => item.dataset.id === focusedId);
+    const button = row?.querySelector(`[data-action="${action}"]`) || row?.querySelector("button");
+    (button || body.closest(".table-wrapper")).focus({ preventScroll: true });
+  }
+}
+
+function render(jobs) {
+  if (!data || data.paused !== jobs.paused || JSON.stringify(data.queue) !== JSON.stringify(jobs.queue)) {
+    renderRows("queue-rows", jobs.queue, false, jobs.paused);
+  }
+  if (!data || JSON.stringify(data.history) !== JSON.stringify(jobs.history)) {
+    renderRows("history-rows", jobs.history, true, false);
+  }
+  data = jobs;
+  byId("active-count").textContent = jobs.queue.filter((job) => job.state === "active" && !jobs.paused).length;
+  byId("waiting-count").textContent = jobs.queue.filter((job) => job.state === "queued" || job.state === "paused").length;
+  byId("complete-count").textContent = jobs.history.filter((job) => job.state === "completed").length;
+  byId("queue-pause").textContent = jobs.paused ? "Resume queue" : "Pause queue";
+}
+
+async function refresh() {
+  if (!key || refreshing) return;
+  const current = generation;
+  refreshing = true;
+  try {
+    const jobs = await api("/api/jobs");
+    if (current === generation) render(jobs);
+  } catch (error) {
+    if (current === generation) notice(error.message, true);
+  } finally {
+    refreshing = false;
+  }
+}
+
+byId("queue-pause").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await mode({ mode: data.paused ? "resume" : "pause" }, { method: "POST" });
+    await refresh();
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function toggleSource() {
+  const remote = add.elements.source.value === "url";
+  byId("file-field").hidden = remote;
+  byId("nzb-file").disabled = remote;
+  byId("url-field").hidden = !remote;
+  byId("nzb-url").disabled = !remote;
+}
+
+add.addEventListener("change", toggleSource);
+submit(add, async () => {
+  const form = new FormData(add);
+  const params = { cat: form.get("cat"), priority: form.get("priority") };
+  if (form.get("source") === "url") {
+    await mode({ ...params, mode: "addurl", name: form.get("url") }, { method: "POST" });
+  } else {
+    await mode({ ...params, mode: "addfile" }, { method: "POST", body: form });
+  }
+  add.reset();
+  toggleSource();
+  notice("NZB added to the queue.");
+  await refresh();
+});
+
+function toggleDestination() {
+  const external = byId("external");
+  external.hidden = settings.elements.destination.value !== "s3";
+  external.disabled = external.hidden;
+}
+
+function showServerEmpty() {
+  byId("servers-empty").hidden = byId("servers").childElementCount !== 0;
+  byId("add-server").disabled = byId("servers").childElementCount >= 8;
+}
+
+function addServer(server) {
+  const item = byId("server-template").content.cloneNode(true).firstElementChild;
+  const get = (name) => item.querySelector(`[name="${name}"]`);
+  const radios = [...item.querySelectorAll('input[type="radio"]')];
+  const proxy = item.querySelector(".proxy");
+  serverCount += 1;
+  for (const radio of radios) {
+    radio.name = `transport-${serverCount}`;
+    radio.checked = radio.value === (server?.transport.mode ?? "direct_tls");
+  }
+  if (server) {
+    get("host").value = server.host;
+    get("port").value = server.port;
+    get("connections").value = server.connections;
+    get("rate").value = Math.floor(server.bytes_per_second / 1024);
+    get("username").value = server.login.username;
+    if (server.transport.mode === "socks5") {
+      get("proxy_host").value = server.transport.proxy.host;
+      get("proxy_port").value = server.transport.proxy.port;
+      get("proxy_username").value = server.transport.proxy.login.username;
+    }
+  }
+  function toggleProxy() {
+    proxy.hidden = radios.find((radio) => radio.checked).value !== "socks5";
+    proxy.disabled = proxy.hidden;
+  }
+  item.querySelector(".mode").addEventListener("change", toggleProxy);
+  item.querySelector(".remove-server").addEventListener("click", () => {
+    const next = item.nextElementSibling || item.previousElementSibling;
+    item.remove();
+    showServerEmpty();
+    (next?.querySelector('input[name="host"]') || byId("add-server")).focus();
+  });
+  toggleProxy();
+  byId("servers").append(item);
+  showServerEmpty();
+  return get("host");
+}
+
+function fillSettings(config) {
+  settings.elements.completed_path.value = config.completed_path;
+  settings.elements.categories.value = config.categories.join(", ");
+  settings.elements.destination.value = config.destination.kind;
+  const external = config.destination.external || {};
+  for (const key of ["endpoint", "bucket", "region", "access_key", "secret_key"]) {
+    settings.elements[key].value = external[key] || "";
+  }
+  settings.elements.virtual_hosted.checked = external.virtual_hosted || false;
+  toggleDestination();
+  byId("servers").replaceChildren();
+  for (const server of config.servers) addServer(server);
+  showServerEmpty();
+  const category = byId("category");
+  const selected = category.value;
+  category.replaceChildren(new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
+  if ([...category.options].some((option) => option.value === selected)) category.value = selected;
+}
+
+settings.addEventListener("change", toggleDestination);
+byId("add-server").addEventListener("click", () => addServer().focus());
+submit(settings, async () => {
+  const fields = new FormData(settings);
+  const destination = { kind: fields.get("destination") };
+  if (destination.kind === "s3") {
+    destination.external = Object.fromEntries(["endpoint", "bucket", "region", "access_key", "secret_key"]
+      .map((key) => [key, fields.get(key).trim()]));
+    destination.external.virtual_hosted = fields.has("virtual_hosted");
+  }
+  const servers = [...byId("servers").children].map((item) => {
+    const val = (name) => item.querySelector(`[name="${name}"]`).value;
+    const transport = { mode: item.querySelector('.mode input:checked').value };
+    if (transport.mode === "socks5") {
+      transport.proxy = {
+        host: val("proxy_host").trim(), port: +val("proxy_port"),
+        login: { username: val("proxy_username"), password: val("proxy_password") },
+      };
+    }
+    return {
+      host: val("host").trim(), port: +val("port"), connections: +val("connections"),
+      bytes_per_second: +val("rate") * 1024, transport,
+      login: { username: val("username"), password: val("password") },
+    };
+  });
+  const config = {
+    servers, destination, completed_path: fields.get("completed_path").trim(),
+    categories: [...new Set(fields.get("categories").split(",").map((value) => value.trim()).filter(Boolean))],
+  };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(config) });
+  fillSettings(await api("/api/settings"));
+  notice("Settings saved.");
+});
+
+byId("lock").addEventListener("click", lock);
+window.addEventListener("hashchange", () => showPage(true));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refresh();
+});
+setInterval(() => {
+  if (document.visibilityState === "visible") refresh();
+}, 3000);

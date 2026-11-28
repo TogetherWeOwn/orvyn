@@ -1,0 +1,14 @@
+name = "nzb-articles"
+main = "articles.mjs"
+compatibility_date = "2026-04-01"
+workers_dev = false
+preview_urls = false
+
+[build]
+cwd = "workers/control"
+command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nzb-control"
+database_id = "00000000-0000-0000-0000-000000000001"

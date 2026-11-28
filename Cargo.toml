@@ -7,6 +7,7 @@ members = [
     "crates/par2",
     "crates/unpack",
     "workers/par2-repair",
+    "workers/control",
 ]
 resolver = "2"
 
