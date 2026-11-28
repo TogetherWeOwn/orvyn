@@ -21,7 +21,8 @@ pub struct NzbFile {
     /// Seconds since the Unix epoch.
     pub date: u64,
     pub groups: Vec<String>,
-    /// Sorted by the one-based segment number.
+    /// Sorted by the one-based segment number. Gaps identify articles absent
+    /// from the index and are preserved for downstream repair.
     segments: Vec<NzbSegment>,
     total_bytes: u64,
 }
@@ -72,12 +73,6 @@ pub enum NzbError {
     MessageId(TextPos),
     #[error("duplicate segment number {number} in <file> at {position}")]
     DuplicateSegment { number: u32, position: TextPos },
-    #[error("missing segment number {expected} before {actual} in <file> at {position}")]
-    MissingSegment {
-        expected: usize,
-        actual: u32,
-        position: TextPos,
-    },
     #[error("NZB totals exceed the supported range")]
     TotalsOverflow,
 }
@@ -188,21 +183,14 @@ impl NzbFile {
             return Err(structure(segments_node, "at least one <segment>"));
         }
         segments.sort_unstable_by_key(|segment| segment.number);
-        for (index, segment) in segments.iter().enumerate() {
-            let expected = index + 1;
-            if index > 0 && segment.number == segments[index - 1].number {
-                return Err(NzbError::DuplicateSegment {
-                    number: segment.number,
-                    position: position(node),
-                });
-            }
-            if segment.number as usize != expected {
-                return Err(NzbError::MissingSegment {
-                    expected,
-                    actual: segment.number,
-                    position: position(node),
-                });
-            }
+        if let Some(pair) = segments
+            .windows(2)
+            .find(|pair| pair[0].number == pair[1].number)
+        {
+            return Err(NzbError::DuplicateSegment {
+                number: pair[0].number,
+                position: position(node),
+            });
         }
 
         Ok(Self {

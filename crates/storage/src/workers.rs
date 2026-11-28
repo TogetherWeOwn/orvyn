@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use worker::{js_sys::Uint8Array, Bucket, Fetch, Headers, Request, RequestInit, RequestRedirect};
+use worker::{
+    js_sys::{Reflect, Uint8Array},
+    Bucket, Fetch, Headers, Request, RequestInit, RequestRedirect,
+};
 
 use crate::{
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
@@ -65,7 +68,7 @@ impl MultipartStore for R2Store {
             .0
             .resume_multipart_upload(key, upload_id)
             .map_err(error)?;
-        upload.abort().await.map_err(error)
+        accept_missing_r2_upload(upload.abort().await).map_err(error)
     }
 
     async fn put_empty(&self, key: &str) -> Result<()> {
@@ -75,6 +78,34 @@ impl MultipartStore for R2Store {
             .await
             .map_err(backend("put empty R2 object"))?;
         Ok(())
+    }
+}
+
+fn accept_missing_r2_upload(result: worker::Result<()>) -> worker::Result<()> {
+    const NO_SUCH_UPLOAD_CODE: f64 = 10024.0;
+    let Err(error) = result else {
+        return Ok(());
+    };
+
+    let message = match &error {
+        worker::Error::UnknownJsError { message, .. } | worker::Error::JsError(message) => {
+            message.as_str()
+        }
+        _ => "",
+    };
+    // R2's generic binding errors include the numeric code in the message.
+    if message.starts_with("abortMultipartUpload: ") && message.ends_with(" (10024)") {
+        return Ok(());
+    }
+    // Keep the original JS object so a structured numeric code is also recognized.
+    let raw = error.to_js_value();
+    let code = Reflect::get(&raw, &"code".into()).ok();
+    if code.is_some_and(|code| {
+        code.as_f64() == Some(NO_SUCH_UPLOAD_CODE) || code.as_string().as_deref() == Some("10024")
+    }) {
+        Ok(())
+    } else {
+        Err(error)
     }
 }
 
@@ -220,5 +251,30 @@ fn backend(operation: &'static str) -> impl Fn(worker::Error) -> StorageError + 
     move |error| StorageError::Backend {
         operation,
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn accepts_only_missing_upload_errors_from_the_r2_abort_binding() {
+    for message in [
+        "abortMultipartUpload: The specified multipart upload does not exist. (10024)",
+        "abortMultipartUpload: NoSuchUpload (10024)",
+    ] {
+        let error = worker::js_sys::Error::new(message);
+        assert!(accept_missing_r2_upload(Err(error.into())).is_ok());
+    }
+
+    let structured = worker::js_sys::Error::new("NoSuchUpload");
+    Reflect::set(&structured, &"code".into(), &10024.into()).unwrap();
+    assert!(accept_missing_r2_upload(Err(structured.into())).is_ok());
+
+    for message in [
+        "abortMultipartUpload: Internal Server Error (10001)",
+        "abortMultipartUpload: Gateway error referencing 10024",
+        "abortMultipartUpload: Object not found (10007)",
+    ] {
+        let error = worker::js_sys::Error::new(message);
+        assert!(accept_missing_r2_upload(Err(error.into())).is_err());
     }
 }

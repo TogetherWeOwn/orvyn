@@ -795,6 +795,7 @@ dependencies = [
  "thiserror",
  "tokio-util",
  "url",
+ "wasm-bindgen-test",
  "worker",
 ]
 

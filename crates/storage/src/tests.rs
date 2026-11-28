@@ -394,6 +394,35 @@ fn deletes_object_when_complete_response_is_lost() {
     ]));
 }
 
+#[test]
+fn recovers_a_stale_upload_id_after_staging_completed() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let key = "_staging/interrupted/file";
+    block_on(async {
+        let upload_id = store.begin(key).await.unwrap();
+        journal.track(key, Some(&upload_id)).await.unwrap();
+        let etag = store.upload_part(key, &upload_id, 1, &[1]).await.unwrap();
+        store
+            .complete(key, &upload_id, &[Part { number: 1, etag }])
+            .await
+            .unwrap();
+        assert!(store.state.borrow().uploads.is_empty());
+        assert_eq!(
+            journal.entries.borrow()[key].as_deref(),
+            Some(upload_id.as_str())
+        );
+
+        cleanup_job(&store, &journal, "interrupted").await.unwrap();
+        assert_clean(&store, &journal);
+        assert!(store
+            .state
+            .borrow()
+            .calls
+            .ends_with(&[Call::Abort(key.into(), upload_id), Call::Delete(key.into()),]));
+    });
+}
+
 struct RequestLog {
     method: Method,
     url: String,

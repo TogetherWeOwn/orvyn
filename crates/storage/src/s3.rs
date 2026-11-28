@@ -256,6 +256,8 @@ pub trait S3Http {
     async fn send(&self, request: S3Request<'_>) -> Result<S3Reply>;
 }
 
+/// The upload owner aborts on errors returned during the transfer. Configure
+/// the bucket's incomplete-multipart expiration to cover dropped invocations.
 pub struct S3Store<H> {
     config: S3Config,
     http: H,

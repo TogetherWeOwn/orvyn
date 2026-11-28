@@ -34,7 +34,7 @@ jobs:
         run: |
           cargo +stable clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable build --workspace --release --target wasm32-unknown-unknown --locked
-      - name: Run WebAssembly vectors
+      - name: Run WebAssembly tests
         env:
           RUSTFLAGS: -C target-feature=+simd128
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
@@ -46,3 +46,4 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
           export PATH="$RUNNER_TEMP/$archive:$PATH"
           cargo +stable test -p nzb-transport --lib --target wasm32-unknown-unknown --locked
+          cargo +stable test -p nzb-storage --lib --target wasm32-unknown-unknown --locked

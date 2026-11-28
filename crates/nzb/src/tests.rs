@@ -127,18 +127,25 @@ fn rejects_malformed_numeric_attributes() {
 }
 
 #[test]
-fn rejects_missing_and_duplicate_numbers_and_checked_byte_overflow() {
+fn preserves_missing_segment_numbers_for_downstream_repair() {
+    let second = SEGMENT.replace("number=\"1\"", "number=\"2\"");
+    let fourth = SEGMENT.replace("number=\"1\"", "number=\"4\"");
+    let document = parse_files(&file(&format!("{fourth}{second}"))).unwrap();
+    let numbers: Vec<_> = document.files()[0]
+        .segments()
+        .iter()
+        .map(|part| part.number)
+        .collect();
+    assert_eq!(numbers, [2, 4]);
+    assert_eq!(document.segment_count(), 2);
+    assert_eq!(document.total_bytes(), 18);
+}
+
+#[test]
+fn rejects_duplicate_numbers_and_checked_byte_overflow() {
     assert!(matches!(
         parse_files(&file(&SEGMENT.repeat(2))),
         Err(NzbError::DuplicateSegment { number: 1, .. })
-    ));
-    assert!(matches!(
-        parse_files(&file(&SEGMENT.replace("number=\"1\"", "number=\"2\""))),
-        Err(NzbError::MissingSegment {
-            expected: 1,
-            actual: 2,
-            ..
-        })
     ));
     let max = file(&SEGMENT.replace("bytes=\"9\"", "bytes=\"18446744073709551615\""));
     assert_eq!(parse_files(&max).unwrap().total_bytes(), u64::MAX);
