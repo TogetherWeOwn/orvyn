@@ -1,0 +1,594 @@
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    task::Poll,
+};
+
+use chrono::{DateTime, Utc};
+use futures_executor::block_on;
+use futures_util::stream;
+
+use super::*;
+use crate::s3::{
+    AddressingStyle, Credentials, Method, S3Config, S3Http, S3Reply, S3Request, S3Store,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    Begin(String),
+    Part(u16, usize),
+    Complete,
+    Abort(String, String),
+    Empty(String),
+    Delete(String),
+}
+
+#[derive(Default)]
+struct MockStore {
+    state: RefCell<StoreState>,
+}
+
+#[derive(Default)]
+struct StoreState {
+    next_id: usize,
+    uploads: BTreeMap<String, Vec<Vec<u8>>>,
+    files: BTreeMap<String, Vec<u8>>,
+    calls: Vec<Call>,
+    fail_abort: bool,
+    fail_delete: bool,
+    fail_complete_response: bool,
+}
+
+impl MultipartStore for MockStore {
+    async fn begin(&self, key: &str) -> Result<String> {
+        let mut state = self.state.borrow_mut();
+        state.next_id += 1;
+        let id = state.next_id.to_string();
+        state.uploads.insert(id.clone(), Vec::new());
+        state.calls.push(Call::Begin(key.into()));
+        Ok(id)
+    }
+
+    async fn upload_part(
+        &self,
+        _: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let mut state = self.state.borrow_mut();
+        let parts = state.uploads.get_mut(upload_id).unwrap();
+        assert_eq!(number as usize, parts.len() + 1);
+        parts.push(bytes.to_vec());
+        state.calls.push(Call::Part(number, bytes.len()));
+        Ok(format!("etag-{number}"))
+    }
+
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let chunks = state.uploads.remove(upload_id).unwrap();
+        assert_eq!(chunks.len(), parts.len());
+        for (index, part) in parts.iter().enumerate() {
+            assert_eq!(usize::from(part.number), index + 1);
+            assert_eq!(part.etag, format!("etag-{}", index + 1));
+        }
+        state.files.insert(key.into(), chunks.concat());
+        state.calls.push(Call::Complete);
+        if state.fail_complete_response {
+            return Err(failure("complete response lost"));
+        }
+        Ok(())
+    }
+
+    async fn abort(&self, key: &str, upload_id: &str) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        state.calls.push(Call::Abort(key.into(), upload_id.into()));
+        if state.fail_abort {
+            return Err(failure("abort"));
+        }
+        state.uploads.remove(upload_id);
+        Ok(())
+    }
+
+    async fn put_empty(&self, key: &str) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        state.calls.push(Call::Empty(key.into()));
+        state.files.insert(key.into(), Vec::new());
+        Ok(())
+    }
+}
+
+impl StagingStore for MockStore {
+    async fn read(&self, key: &str) -> Result<ByteStream<'_>> {
+        let key = key.to_owned();
+        if !self.state.borrow().files.contains_key(&key) {
+            return Err(StorageError::MissingObject);
+        }
+        Ok(Box::pin(stream::unfold(
+            (key, 0),
+            move |(key, offset)| async move {
+                let state = self.state.borrow();
+                let file = state.files.get(&key).unwrap();
+                if offset == file.len() {
+                    None
+                } else {
+                    let end = (offset + 127 * 1024).min(file.len());
+                    Some((Ok(file[offset..end].to_vec()), (key, end)))
+                }
+            },
+        )))
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        state.calls.push(Call::Delete(key.into()));
+        if state.fail_delete {
+            return Err(failure("delete"));
+        }
+        state.files.remove(key);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Journal {
+    entries: RefCell<BTreeMap<String, Option<String>>>,
+    fail_record_id: bool,
+}
+
+impl CleanupJournal for Journal {
+    async fn pending(&self, job_prefix: &str) -> Result<BTreeMap<String, Option<String>>> {
+        Ok(self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|(key, _)| key.starts_with(job_prefix))
+            .map(|(key, id)| (key.clone(), id.clone()))
+            .collect())
+    }
+
+    async fn track(&self, key: &str, upload_id: Option<&str>) -> Result<()> {
+        if self.fail_record_id && upload_id.is_some() {
+            return Err(failure("save upload ID"));
+        }
+        self.entries
+            .borrow_mut()
+            .insert(key.into(), upload_id.map(str::to_owned));
+        Ok(())
+    }
+
+    async fn forget(&self, key: &str) -> Result<()> {
+        self.entries.borrow_mut().remove(key);
+        Ok(())
+    }
+}
+
+fn failure(operation: &'static str) -> StorageError {
+    StorageError::Backend {
+        operation,
+        message: "injected failure".into(),
+    }
+}
+
+fn assert_clean(store: &MockStore, journal: &Journal) {
+    assert!(store.state.borrow().files.is_empty());
+    assert!(store.state.borrow().uploads.is_empty());
+    assert!(journal.entries.borrow().is_empty());
+}
+
+#[test]
+fn coalesces_articles_and_retains_only_the_final_r2_object() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let artifact_bytes = 23 * 750 * 1024;
+    let remainder = artifact_bytes - PART_SIZE;
+    let destination: Destination<'_, MockStore, MockStore> = Destination::R2(&store);
+    let bytes = block_on(run_job(&store, &journal, "job-1", &cancel, async |job| {
+        let payloads = stream::iter((0..23).map(|number| Ok(vec![number; 750 * 1024])));
+        let artifact = job.stage("archive", payloads).await?;
+        assert_eq!(artifact.key(), "_staging/job-1/archive");
+        assert_eq!(artifact.bytes(), artifact_bytes as u64);
+        assert_eq!(journal.entries.borrow().get(artifact.key()), Some(&None));
+        job.publish(&artifact, "downloads/archive", &destination)
+            .await?;
+        Ok(artifact.bytes())
+    }))
+    .unwrap();
+    assert_eq!(bytes, artifact_bytes as u64);
+
+    let state = store.state.borrow();
+    assert!(journal.entries.borrow().is_empty());
+    assert!(state.uploads.is_empty());
+    assert_eq!(state.files.len(), 1);
+    let output = &state.files["downloads/archive"];
+    assert_eq!(output.len(), artifact_bytes);
+    for (number, article) in output.as_chunks::<{ 750 * 1024 }>().0.iter().enumerate() {
+        assert!(article.iter().all(|&byte| byte == number as u8));
+    }
+    assert_eq!(
+        state.calls,
+        [
+            Call::Begin("_staging/job-1/archive".into()),
+            Call::Part(1, PART_SIZE),
+            Call::Part(2, remainder),
+            Call::Complete,
+            Call::Begin("downloads/archive".into()),
+            Call::Part(1, PART_SIZE),
+            Call::Part(2, remainder),
+            Call::Complete,
+            Call::Delete("_staging/job-1/archive".into())
+        ]
+    );
+}
+
+#[test]
+fn cleans_completed_and_inflight_staging_on_source_failure() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let result = block_on(run_job(&store, &journal, "failure", &cancel, async |job| {
+        let _ = job
+            .stage("file-a", stream::iter([Ok(vec![1, 2, 3])]))
+            .await?;
+        let chunks = stream::iter([Ok(vec![3; PART_SIZE]), Err(failure("decode"))]);
+        let _ = job.stage("file-b", chunks).await?;
+        Ok(())
+    }));
+    assert!(matches!(
+        result,
+        Err(StorageError::Backend {
+            operation: "decode",
+            ..
+        })
+    ));
+    assert_clean(&store, &journal);
+    let state = store.state.borrow();
+    assert!(state.calls.ends_with(&[
+        Call::Part(1, PART_SIZE),
+        Call::Delete("_staging/failure/file-a".into()),
+        Call::Abort("_staging/failure/file-b".into(), "2".into()),
+        Call::Delete("_staging/failure/file-b".into()),
+    ]));
+}
+
+#[test]
+fn cancellation_wakes_a_stalled_input_and_waits_for_cleanup() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let result = block_on(run_job(&store, &journal, "cancel", &cancel, async |job| {
+        let input = stream::poll_fn(|_| {
+            assert_eq!(
+                journal.entries.borrow()["_staging/cancel/file"].as_deref(),
+                Some("1")
+            );
+            cancel.cancel();
+            Poll::Pending
+        });
+        let _ = job.stage("file", input).await?;
+        Ok(())
+    }));
+    assert!(matches!(result, Err(StorageError::Cancelled)));
+    assert_clean(&store, &journal);
+    assert!(store.state.borrow().calls.ends_with(&[
+        Call::Abort("_staging/cancel/file".into(), "1".into()),
+        Call::Delete("_staging/cancel/file".into()),
+    ]));
+}
+
+#[test]
+fn preserves_cleanup_records_on_errors_and_retries_only_this_job() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    store.state.borrow_mut().fail_delete = true;
+    store.state.borrow_mut().fail_abort = true;
+    let result = block_on(run_job(&store, &journal, "retry", &cancel, async |job| {
+        let _ = job.stage("file-a", stream::iter([Ok(vec![1])])).await?;
+        let _ = job
+            .stage("file-b", stream::iter([Err(failure("decode"))]))
+            .await?;
+        Ok(())
+    }));
+    let Err(StorageError::Cleanup {
+        operation,
+        failures,
+    }) = result
+    else {
+        panic!("expected combined operation and cleanup errors");
+    };
+    assert!(matches!(
+        *operation.unwrap(),
+        StorageError::Backend {
+            operation: "decode",
+            ..
+        }
+    ));
+    assert_eq!(failures.len(), 3);
+    assert_eq!(journal.entries.borrow().len(), 2);
+    assert!(matches!(
+        block_on(run_job(
+            &store,
+            &journal,
+            "retry",
+            &cancel,
+            async |_| Ok(())
+        )),
+        Err(StorageError::PendingCleanup)
+    ));
+
+    store.state.borrow_mut().fail_delete = false;
+    store.state.borrow_mut().fail_abort = false;
+    block_on(journal.track("_staging/retry-other/file", Some("other"))).unwrap();
+    block_on(cleanup_job(&store, &journal, "retry")).unwrap();
+    block_on(cleanup_job(&store, &journal, "retry")).unwrap();
+    assert_eq!(journal.entries.borrow().len(), 1);
+    assert_eq!(
+        journal.entries.borrow()["_staging/retry-other/file"].as_deref(),
+        Some("other")
+    );
+    block_on(cleanup_job(&store, &journal, "retry-other")).unwrap();
+    assert_clean(&store, &journal);
+}
+
+#[test]
+fn aborts_known_upload_when_journal_update_fails() {
+    let store = MockStore::default();
+    let journal = Journal {
+        fail_record_id: true,
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let result = block_on(run_job(
+        &store,
+        &journal,
+        "record-error",
+        &cancel,
+        async |job| {
+            let _ = job.stage("file", stream::iter([Ok(vec![1, 2, 3])])).await?;
+            Ok(())
+        },
+    ));
+    assert!(matches!(
+        result,
+        Err(StorageError::Backend {
+            operation: "save upload ID",
+            ..
+        })
+    ));
+    assert_clean(&store, &journal);
+    assert!(store.state.borrow().calls.contains(&Call::Abort(
+        "_staging/record-error/file".into(),
+        "1".into()
+    )));
+}
+
+#[test]
+fn deletes_object_when_complete_response_is_lost() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    store.state.borrow_mut().fail_complete_response = true;
+    let result = block_on(run_job(
+        &store,
+        &journal,
+        "ambiguous",
+        &cancel,
+        async |job| {
+            let _ = job.stage("file", stream::iter([Ok(vec![1])])).await?;
+            Ok(())
+        },
+    ));
+    assert!(matches!(
+        result,
+        Err(StorageError::Backend {
+            operation: "complete response lost",
+            ..
+        })
+    ));
+    assert_clean(&store, &journal);
+    assert!(store.state.borrow().calls.ends_with(&[
+        Call::Abort("_staging/ambiguous/file".into(), "1".into()),
+        Call::Delete("_staging/ambiguous/file".into())
+    ]));
+}
+
+struct RequestLog {
+    method: Method,
+    url: String,
+    bytes: usize,
+    body_under_1k: Vec<u8>,
+}
+
+struct TestHttp {
+    replies: RefCell<VecDeque<S3Reply>>,
+    calls: RefCell<Vec<RequestLog>>,
+}
+
+impl S3Http for &TestHttp {
+    fn now(&self) -> DateTime<Utc> {
+        "2025-03-04T05:06:07Z".parse().unwrap()
+    }
+
+    async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
+        assert_eq!(request.timestamp, "20250304T050607Z");
+        assert!(request
+            .authorization
+            .starts_with("AWS4-HMAC-SHA256 Credential=test-access/"));
+        assert_eq!(request.payload_hash.len(), 64);
+        self.calls.borrow_mut().push(RequestLog {
+            method: request.method,
+            url: request.url,
+            bytes: request.body.len(),
+            body_under_1k: if request.body.len() < 1024 {
+                request.body.to_vec()
+            } else {
+                Vec::new()
+            },
+        });
+        Ok(self
+            .replies
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected request"))
+    }
+}
+
+fn reply(status: u16, etag: Option<&str>, body: &str) -> S3Reply {
+    S3Reply {
+        status,
+        etag: etag.map(str::to_owned),
+        body: body.into(),
+    }
+}
+
+fn http(replies: impl IntoIterator<Item = S3Reply>) -> TestHttp {
+    TestHttp {
+        replies: RefCell::new(replies.into_iter().collect()),
+        calls: RefCell::new(Vec::new()),
+    }
+}
+
+fn s3(http: &TestHttp) -> S3Store<&TestHttp> {
+    let config = S3Config::new(
+        "https://object.example:8443/storage",
+        "eu-west-2",
+        "test-bucket",
+        AddressingStyle::Path,
+        Credentials::new("test-access", "test-signing-key"),
+    )
+    .unwrap();
+    S3Store::new(config, http)
+}
+
+const INITIATE: &str = r#"<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><UploadId>u+/=&amp;</UploadId></InitiateMultipartUploadResult>"#;
+const COMPLETE: &str = r#"<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"final"</ETag></CompleteMultipartUploadResult>"#;
+
+#[test]
+fn streams_staged_artifact_to_external_s3_and_removes_temporary_r2_data() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let http = http([
+        reply(200, None, INITIATE),
+        reply(200, Some("\"etag&1\""), ""),
+        reply(200, Some("\"etag2\""), ""),
+        reply(200, None, COMPLETE),
+    ]);
+    let external = s3(&http);
+    let destination: Destination<'_, MockStore, _> = Destination::ExternalS3(&external);
+    block_on(run_job(
+        &store,
+        &journal,
+        "external",
+        &cancel,
+        async |job| {
+            let input = stream::iter((0..17).map(|_| Ok(vec![23; 1024 * 1024])));
+            let artifact = job.stage("video", input).await?;
+            job.publish(&artifact, "files/video + part", &destination)
+                .await
+        },
+    ))
+    .unwrap();
+    assert_clean(&store, &journal);
+
+    assert!(http.replies.borrow().is_empty());
+    let calls = http.calls.borrow();
+    let object = "https://object.example:8443/storage/test-bucket/files/video%20%2B%20part";
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].method, Method::Post);
+    assert_eq!(calls[0].url, format!("{object}?uploads="));
+    assert_eq!(calls[1].method, Method::Put);
+    assert_eq!(
+        calls[1].url,
+        format!("{object}?partNumber=1&uploadId=u%2B%2F%3D%26")
+    );
+    assert_eq!(calls[1].bytes, PART_SIZE);
+    assert_eq!(calls[2].method, Method::Put);
+    assert_eq!(
+        calls[2].url,
+        format!("{object}?partNumber=2&uploadId=u%2B%2F%3D%26")
+    );
+    assert_eq!(calls[2].bytes, 1024 * 1024);
+    assert_eq!(calls[3].method, Method::Post);
+    assert_eq!(calls[3].url, format!("{object}?uploadId=u%2B%2F%3D%26"));
+    assert_eq!(
+        String::from_utf8_lossy(&calls[3].body_under_1k),
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag&amp;1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag2&quot;</ETag></Part></CompleteMultipartUpload>"
+    );
+}
+
+#[test]
+fn aborts_destination_on_part_and_embedded_completion_failures() {
+    for (failure_response, expected_operation) in [
+        (reply(503, None, ""), "UploadPart"),
+        (
+            reply(200, None, " \n<Error><Code>InternalError</Code></Error>"),
+            "CompleteMultipartUpload",
+        ),
+    ] {
+        let store = MockStore::default();
+        let journal = Journal::default();
+        let cancel = CancellationToken::new();
+        let mut replies = vec![reply(200, None, INITIATE)];
+        if expected_operation == "CompleteMultipartUpload" {
+            replies.push(reply(200, Some("\"tag\""), ""));
+        }
+        replies.push(failure_response);
+        replies.push(reply(404, None, "<Error><Code>NoSuchUpload</Code></Error>"));
+        let http = http(replies);
+        let external = s3(&http);
+        let destination: Destination<'_, MockStore, _> = Destination::ExternalS3(&external);
+        let err = block_on(run_job(
+            &store,
+            &journal,
+            "s3-error",
+            &cancel,
+            async |job| {
+                let artifact = job.stage("file", stream::iter([Ok(vec![42])])).await?;
+                job.publish(&artifact, "file", &destination).await
+            },
+        ))
+        .unwrap_err();
+
+        match err {
+            StorageError::S3Status {
+                operation,
+                status: 503,
+            }
+            | StorageError::S3Response(operation) => assert_eq!(operation, expected_operation),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_clean(&store, &journal);
+        let calls = http.calls.borrow();
+        let abort = calls.last().unwrap();
+        assert_eq!(abort.method, Method::Delete);
+        assert!(abort.url.ends_with("?uploadId=u%2B%2F%3D%26"));
+    }
+}
+
+#[test]
+fn publishes_empty_objects_and_rejects_reserved_final_keys() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let http = http([reply(200, None, "")]);
+    let external = s3(&http);
+    let destination: Destination<'_, MockStore, _> = Destination::ExternalS3(&external);
+    block_on(run_job(&store, &journal, "empty", &cancel, async |job| {
+        let artifact = job.stage("file", stream::empty()).await?;
+        assert_eq!(artifact.bytes(), 0);
+        assert!(matches!(
+            job.publish(&artifact, artifact.key(), &destination).await,
+            Err(StorageError::InvalidKey)
+        ));
+        job.publish(&artifact, "file", &destination).await
+    }))
+    .unwrap();
+    assert_clean(&store, &journal);
+    let calls = http.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, Method::Put);
+    assert_eq!(calls[0].bytes, 0);
+}

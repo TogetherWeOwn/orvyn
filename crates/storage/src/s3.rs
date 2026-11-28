@@ -1,0 +1,410 @@
+//! Runtime-configured S3 multipart uploads and Signature Version 4.
+
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, KeyInit, Mac};
+use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use roxmltree::Document;
+use sha2::{Digest, Sha256};
+use url::{Host, Url};
+
+use crate::{MultipartStore, Part, Result, StorageError};
+
+const AWS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressingStyle {
+    Path,
+    VirtualHosted,
+}
+
+/// Credentials are intentionally excluded from debug formatting.
+pub struct Credentials {
+    access_key: String,
+    secret_key: String,
+}
+
+impl Credentials {
+    pub fn new(access_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
+        Self {
+            access_key: access_key.into(),
+            secret_key: secret_key.into(),
+        }
+    }
+}
+
+pub struct S3Config {
+    endpoint: Url,
+    host: String,
+    prefix: String,
+    region: String,
+    credentials: Credentials,
+}
+
+impl S3Config {
+    pub fn new(
+        endpoint: &str,
+        region: &str,
+        bucket: &str,
+        style: AddressingStyle,
+        credentials: Credentials,
+    ) -> Result<Self> {
+        let mut endpoint =
+            Url::parse(endpoint).map_err(|_| StorageError::Configuration("invalid S3 endpoint"))?;
+        if !matches!(endpoint.scheme(), "http" | "https")
+            || endpoint.host().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(StorageError::Configuration(
+                "S3 endpoint must be an HTTP(S) URL without credentials, query or fragment",
+            ));
+        }
+        if !valid_token(region, |byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Err(StorageError::Configuration("invalid S3 region"));
+        }
+        if !valid_token(&credentials.access_key, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+        }) || credentials.secret_key.trim().is_empty()
+        {
+            return Err(StorageError::Configuration("invalid S3 credentials"));
+        }
+        if !valid_token(bucket, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+        }) || matches!(bucket, "." | "..")
+        {
+            return Err(StorageError::Configuration("invalid S3 bucket"));
+        }
+
+        let mut prefix = endpoint
+            .path()
+            .trim_end_matches('/')
+            .split('/')
+            .map(|segment| {
+                let decoded: Vec<_> = percent_decode_str(segment).collect();
+                percent_encode(&decoded, AWS_ENCODE).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        match style {
+            AddressingStyle::Path => {
+                prefix.push('/');
+                prefix.push_str(bucket);
+            }
+            AddressingStyle::VirtualHosted => {
+                let Some(Host::Domain(domain)) = endpoint.host() else {
+                    return Err(StorageError::Configuration(
+                        "virtual-hosted S3 requires a DNS endpoint",
+                    ));
+                };
+                if !bucket.split('.').all(valid_dns_label) {
+                    return Err(StorageError::Configuration(
+                        "virtual-hosted S3 requires a DNS bucket name",
+                    ));
+                }
+                let domain = format!("{bucket}.{domain}");
+                endpoint.set_host(Some(&domain)).map_err(|_| {
+                    StorageError::Configuration("invalid virtual-hosted S3 endpoint")
+                })?;
+            }
+        }
+
+        let mut host = endpoint
+            .host()
+            .expect("configured HTTP(S) host")
+            .to_string();
+        if let Some(port) = endpoint.port() {
+            host.push_str(&format!(":{port}"));
+        }
+        Ok(Self {
+            endpoint,
+            host,
+            prefix,
+            region: region.into(),
+            credentials,
+        })
+    }
+
+    fn sign<'a>(
+        &self,
+        method: Method,
+        key: &str,
+        query: &[(&str, &str)],
+        body: &'a [u8],
+        time: DateTime<Utc>,
+    ) -> Result<S3Request<'a>> {
+        if key.is_empty() || key.len() > 1024 || key.split('/').any(|s| matches!(s, "." | "..")) {
+            return Err(StorageError::InvalidKey);
+        }
+        let encoded_key = key.split('/').map(encode).collect::<Vec<_>>().join("/");
+        let path = format!("{}/{encoded_key}", self.prefix);
+        let query = canonical_query(query);
+        let payload_hash = hex::encode(Sha256::digest(body));
+        let timestamp = time.format("%Y%m%dT%H%M%SZ").to_string();
+        let day = time.format("%Y%m%d").to_string();
+        let canonical_request = format!(
+            "{method}\n{path}\n{query}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n\n{SIGNED_HEADERS}\n{payload_hash}",
+            self.host,
+        );
+        let scope = format!("{day}/{}/s3/aws4_request", self.region);
+        let request_hash = hex::encode(Sha256::digest(canonical_request));
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{request_hash}");
+        let secret = format!("AWS4{}", self.credentials.secret_key);
+        let date_key = mac(secret.as_bytes(), &day);
+        let region_key = mac(&date_key, &self.region);
+        let service_key = mac(&region_key, "s3");
+        let signing_key = mac(&service_key, "aws4_request");
+        let signature = hex::encode(mac(&signing_key, &string_to_sign));
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={SIGNED_HEADERS}, Signature={signature}",
+            self.credentials.access_key,
+        );
+        let mut url = format!("{}://{}{path}", self.endpoint.scheme(), self.host);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query);
+        }
+        Ok(S3Request {
+            method,
+            url,
+            host: self.host.clone(),
+            authorization,
+            timestamp,
+            payload_hash,
+            body,
+        })
+    }
+}
+
+fn valid_token(value: &str, valid_byte: impl Fn(u8) -> bool) -> bool {
+    !value.is_empty() && value.bytes().all(valid_byte)
+}
+
+fn valid_dns_label(label: &str) -> bool {
+    label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && valid_token(label, |byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+        })
+}
+
+fn encode(value: &str) -> String {
+    percent_encode(value.as_bytes(), AWS_ENCODE).to_string()
+}
+
+fn canonical_query(query: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<_> = query.iter().map(|(k, v)| (encode(k), encode(v))).collect();
+    pairs.sort_unstable();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn mac(key: &[u8], message: &str) -> [u8; 32] {
+    let mut hmac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    hmac.update(message.as_bytes());
+    hmac.finalize().into_bytes().into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Put,
+    Post,
+    Delete,
+}
+
+impl std::fmt::Display for Method {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Put => "PUT",
+            Self::Post => "POST",
+            Self::Delete => "DELETE",
+        })
+    }
+}
+
+/// A signed request for immediate dispatch. The URL, body, and signed headers
+/// must be forwarded unchanged and redirects must be disabled.
+pub struct S3Request<'a> {
+    pub method: Method,
+    pub url: String,
+    pub host: String,
+    pub authorization: String,
+    pub timestamp: String,
+    pub payload_hash: String,
+    pub body: &'a [u8],
+}
+
+pub struct S3Reply {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub body: String,
+}
+
+#[allow(async_fn_in_trait, reason = "Worker fetch futures are isolate-local")]
+pub trait S3Http {
+    fn now(&self) -> DateTime<Utc>;
+    async fn send(&self, request: S3Request<'_>) -> Result<S3Reply>;
+}
+
+pub struct S3Store<H> {
+    config: S3Config,
+    http: H,
+}
+
+impl<H: S3Http> S3Store<H> {
+    pub fn new(config: S3Config, http: H) -> Self {
+        Self { config, http }
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        key: &str,
+        query: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<S3Reply> {
+        let request = self
+            .config
+            .sign(method, key, query, body, self.http.now())?;
+        self.http.send(request).await
+    }
+}
+
+impl<H: S3Http> MultipartStore for S3Store<H> {
+    async fn begin(&self, key: &str) -> Result<String> {
+        let operation = "CreateMultipartUpload";
+        let reply = self
+            .request(Method::Post, key, &[("uploads", "")], &[])
+            .await?;
+        reply.check_status(operation)?;
+        xml_field(&reply.body, "InitiateMultipartUploadResult", "UploadId")
+            .ok_or(StorageError::S3Response(operation))
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let operation = "UploadPart";
+        let reply = self
+            .request(
+                Method::Put,
+                key,
+                &[("partNumber", &number.to_string()), ("uploadId", upload_id)],
+                bytes,
+            )
+            .await?;
+        reply.check_status(operation)?;
+        reply
+            .etag
+            .filter(|etag| !etag.trim().is_empty())
+            .ok_or(StorageError::S3Response(operation))
+    }
+
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+        use std::fmt::Write;
+
+        let operation = "CompleteMultipartUpload";
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for part in parts {
+            let etag = escape_xml(&part.etag);
+            write!(
+                xml,
+                "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>",
+                part.number
+            )
+            .expect("writing to String cannot fail");
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let reply = self
+            .request(
+                Method::Post,
+                key,
+                &[("uploadId", upload_id)],
+                xml.as_bytes(),
+            )
+            .await?;
+        reply.check_status(operation)?;
+        // S3 can flush a 200 status before completing, then embed an error in the XML.
+        xml_field(&reply.body, "CompleteMultipartUploadResult", "ETag")
+            .map(|_| ())
+            .ok_or(StorageError::S3Response(operation))
+    }
+
+    async fn abort(&self, key: &str, upload_id: &str) -> Result<()> {
+        let reply = self
+            .request(Method::Delete, key, &[("uploadId", upload_id)], &[])
+            .await?;
+        if reply.status == 404
+            && (reply.body.trim().is_empty()
+                || xml_field(&reply.body, "Error", "Code").as_deref() == Some("NoSuchUpload"))
+        {
+            return Ok(());
+        }
+        reply.check_status("AbortMultipartUpload")
+    }
+
+    async fn put_empty(&self, key: &str) -> Result<()> {
+        self.request(Method::Put, key, &[], &[])
+            .await?
+            .check_status("PutObject")
+    }
+}
+
+impl S3Reply {
+    fn check_status(&self, operation: &'static str) -> Result<()> {
+        if (200..300).contains(&self.status) {
+            Ok(())
+        } else {
+            Err(StorageError::S3Status {
+                operation,
+                status: self.status,
+            })
+        }
+    }
+}
+
+fn xml_field(xml: &str, root_name: &str, child_name: &str) -> Option<String> {
+    let document = Document::parse(xml.trim()).ok()?;
+    let root = document.root_element();
+    if !root.has_tag_name(root_name) {
+        return None;
+    }
+    root.children()
+        .find(|node| node.has_tag_name(child_name))
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn escape_xml(value: &str) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests;

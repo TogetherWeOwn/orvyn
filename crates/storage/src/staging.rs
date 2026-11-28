@@ -1,0 +1,231 @@
+use std::{collections::BTreeMap, ops::AsyncFnOnce};
+
+use futures_util::Stream;
+
+use crate::{
+    multipart::{check_cancel, transfer},
+    with_cleanup, CancellationToken, MultipartStore, Result, StagingStore, StorageError,
+};
+
+const TEMP_PREFIX: &str = "_staging/";
+
+/// Durable cleanup records keyed by temporary object key. A record with no
+/// upload ID still owns the object key, which may already have been written.
+#[allow(async_fn_in_trait, reason = "Worker storage futures are isolate-local")]
+pub trait CleanupJournal {
+    async fn pending(&self, job_prefix: &str) -> Result<BTreeMap<String, Option<String>>>;
+    async fn track(&self, key: &str, upload_id: Option<&str>) -> Result<()>;
+    async fn forget(&self, key: &str) -> Result<()>;
+}
+
+/// Runtime destination choice. Construct the external backend from the job's
+/// current S3 configuration, then reuse it for all artifacts in the job.
+pub enum Destination<'a, R, S> {
+    R2(&'a R),
+    ExternalS3(&'a S),
+}
+
+impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
+    async fn upload(
+        &self,
+        key: &str,
+        input: crate::ByteStream<'_>,
+        bytes: u64,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        match self {
+            Self::R2(store) => publish_to(*store, key, input, bytes, cancel).await,
+            Self::ExternalS3(store) => publish_to(*store, key, input, bytes, cancel).await,
+        }
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub struct StagedArtifact {
+    key: String,
+    bytes: u64,
+}
+
+impl StagedArtifact {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+pub struct StagingJob<'a, B, J> {
+    store: &'a B,
+    journal: &'a J,
+    prefix: String,
+    cancel: &'a CancellationToken,
+    entries: BTreeMap<String, Option<String>>,
+}
+
+/// Run a job and clean up its temporary uploads and objects on success,
+/// failure, or cooperative cancellation. The job ID must be unique per
+/// attempt, with one active owner. Keep this future alive through cleanup.
+///
+/// After a dropped invocation, call [cleanup_job] under the same ownership
+/// before retrying. Keep R2's incomplete-upload lifecycle enabled to cover
+/// interruption before an upload ID can be durably recorded.
+pub async fn run_job<B: StagingStore, J: CleanupJournal, T>(
+    store: &B,
+    journal: &J,
+    job_id: &str,
+    cancel: &CancellationToken,
+    run: impl AsyncFnOnce(&mut StagingJob<'_, B, J>) -> Result<T>,
+) -> Result<T> {
+    let prefix = job_prefix(job_id)?;
+    if !journal.pending(&prefix).await?.is_empty() {
+        return Err(StorageError::PendingCleanup);
+    }
+
+    let mut job = StagingJob {
+        store,
+        journal,
+        prefix,
+        cancel,
+        entries: BTreeMap::new(),
+    };
+    let result = match check_cancel(cancel) {
+        Ok(()) => run(&mut job).await,
+        Err(error) => Err(error),
+    };
+    with_cleanup(result, cleanup_entries(store, journal, job.entries).await)
+}
+
+/// Retry cleanup after invocation loss or a backend error, or cancel an
+/// inactive job. The job's writer must have stopped before calling this.
+pub async fn cleanup_job(
+    store: &impl StagingStore,
+    journal: &impl CleanupJournal,
+    job_id: &str,
+) -> Result<()> {
+    let prefix = job_prefix(job_id)?;
+    let entries = journal.pending(&prefix).await?;
+    with_cleanup(Ok(()), cleanup_entries(store, journal, entries).await)
+}
+
+impl<B: StagingStore, J: CleanupJournal> StagingJob<'_, B, J> {
+    /// Stage ordered decoded article payloads as one object.
+    pub async fn stage(
+        &mut self,
+        artifact_name: &str,
+        input: impl Stream<Item = Result<Vec<u8>>>,
+    ) -> Result<StagedArtifact> {
+        check_cancel(self.cancel)?;
+        let key = format!("{}{artifact_name}", self.prefix);
+        if artifact_name.is_empty() || key.len() > 1024 {
+            return Err(StorageError::InvalidKey);
+        }
+        if self.entries.contains_key(&key) {
+            return Err(StorageError::DuplicateKey);
+        }
+
+        self.record(&key, None).await?;
+        check_cancel(self.cancel)?;
+        let upload_id = self.store.begin(&key).await?;
+        self.record(&key, Some(&upload_id)).await?;
+        let bytes = transfer(self.store, &key, &upload_id, input, None, self.cancel).await?;
+        self.record(&key, None).await?;
+        Ok(StagedArtifact { key, bytes })
+    }
+
+    /// Publish a staged object incrementally. The final key may not use the
+    /// reserved staging namespace, even when the destination is another bucket.
+    pub async fn publish(
+        &self,
+        artifact: &StagedArtifact,
+        final_key: &str,
+        destination: &Destination<'_, impl MultipartStore, impl MultipartStore>,
+    ) -> Result<()> {
+        check_cancel(self.cancel)?;
+        if !matches!(self.entries.get(artifact.key()), Some(None)) {
+            return Err(StorageError::ForeignArtifact);
+        }
+        if final_key.is_empty() || final_key.len() > 1024 || final_key.starts_with(TEMP_PREFIX) {
+            return Err(StorageError::InvalidKey);
+        }
+        let body = self.store.read(artifact.key()).await?;
+        destination
+            .upload(final_key, body, artifact.bytes(), self.cancel)
+            .await
+    }
+
+    async fn record(&mut self, key: &str, upload_id: Option<&str>) -> Result<()> {
+        // Remember it locally even if persisting the new state fails.
+        self.entries
+            .insert(key.into(), upload_id.map(str::to_owned));
+        self.journal.track(key, upload_id).await
+    }
+}
+
+fn job_prefix(job_id: &str) -> Result<String> {
+    if job_id.is_empty()
+        || job_id.len() > 128
+        || !job_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(StorageError::InvalidKey);
+    }
+    Ok(format!("{TEMP_PREFIX}{job_id}/"))
+}
+
+async fn cleanup_entries(
+    store: &impl StagingStore,
+    journal: &impl CleanupJournal,
+    entries: BTreeMap<String, Option<String>>,
+) -> Vec<StorageError> {
+    let mut failures = Vec::new();
+    for (key, upload_id) in entries {
+        let before = failures.len();
+        if let Some(id) = upload_id {
+            if let Err(error) = store.abort(&key, &id).await {
+                failures.push(error);
+            }
+        }
+        if let Err(error) = store.delete(&key).await {
+            failures.push(error);
+        }
+        if failures.len() == before {
+            if let Err(error) = journal.forget(&key).await {
+                failures.push(error);
+            }
+        }
+    }
+    failures
+}
+
+async fn publish_to(
+    store: &impl MultipartStore,
+    key: &str,
+    body: crate::ByteStream<'_>,
+    bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    if bytes == 0 {
+        return store.put_empty(key).await;
+    }
+    let upload_id = store.begin(key).await?;
+    let result = transfer(store, key, &upload_id, body, Some(bytes), cancel)
+        .await
+        .map(|_| ());
+    if result.is_err() {
+        return with_cleanup(
+            result,
+            store
+                .abort(key, &upload_id)
+                .await
+                .err()
+                .into_iter()
+                .collect(),
+        );
+    }
+    result
+}

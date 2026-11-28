@@ -3,3 +3,21 @@ name = "nzb-storage"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+hex = "0.4"
+hmac = "0.13"
+percent-encoding = "2"
+roxmltree = "0.21"
+sha2 = "0.11"
+thiserror = "2"
+tokio-util = "0.7"
+url = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+futures-executor = "0.3"
