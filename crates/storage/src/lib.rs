@@ -1,6 +1,7 @@
 //! Job-scoped R2 staging and bounded-memory publication to R2 or S3.
 
 mod multipart;
+mod range;
 pub mod s3;
 mod staging;
 
@@ -8,6 +9,7 @@ mod staging;
 pub mod workers;
 
 pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, PART_SIZE};
+pub use range::{RangeStore, MAX_RANGE_BYTES};
 pub use staging::{cleanup_job, run_job, CleanupJournal, Destination, StagedArtifact, StagingJob};
 pub use tokio_util::sync::CancellationToken;
 

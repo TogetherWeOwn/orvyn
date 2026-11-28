@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/core", "crates/transport", "crates/storage", "crates/nzb"]
+members = [
+    "crates/core",
+    "crates/transport",
+    "crates/storage",
+    "crates/nzb",
+    "crates/par2",
+    "crates/unpack",
+    "workers/par2-repair",
+]
 resolver = "2"
 
 [profile.test.package."*"]

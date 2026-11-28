@@ -1,0 +1,13 @@
+[package]
+name = "par2-repair-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+nzb-par2 = { path = "../../crates/par2" }
+nzb-storage = { path = "../../crates/storage" }
+worker = "0.9"

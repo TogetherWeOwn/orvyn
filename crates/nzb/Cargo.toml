@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+nzb-par2 = { path = "../par2" }
+nzb-storage = { path = "../storage" }
+nzb-unpack = { path = "../unpack" }
 quick-xml = "0.42"
 roxmltree = "0.21"
 thiserror = "2"

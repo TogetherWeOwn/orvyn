@@ -28,12 +28,16 @@ jobs:
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo +stable test --workspace --locked
-      - name: Build and lint Workers transport
+      - name: Build and lint Workers
         env:
           RUSTFLAGS: -C target-feature=+simd128
         run: |
           cargo +stable clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable build --workspace --release --target wasm32-unknown-unknown --locked
+      - name: Set up Node for WebAssembly Promise Integration
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
       - name: Run WebAssembly tests
         env:
           RUSTFLAGS: -C target-feature=+simd128
@@ -47,3 +51,4 @@ jobs:
           export PATH="$RUNNER_TEMP/$archive:$PATH"
           cargo +stable test -p nzb-transport --lib --target wasm32-unknown-unknown --locked
           cargo +stable test -p nzb-storage --lib --target wasm32-unknown-unknown --locked
+          cargo +stable test -p nzb-unpack --lib --target wasm32-unknown-unknown --locked
