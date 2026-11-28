@@ -1,0 +1,263 @@
+//! Decode a yEnc article into caller-owned storage.
+
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("invalid yEnc framing: {0}")]
+    Framing(&'static str),
+    #[error("yEnc decoded size does not match its metadata")]
+    Size,
+    #[error("yEnc output buffer is too small")]
+    Output,
+    #[error("yEnc checksum mismatch (expected {expected:08x}, got {actual:08x})")]
+    Checksum { expected: u32, actual: u32 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Decoded {
+    pub bytes_written: usize,
+    pub file_size: u64,
+    /// Zero-based offset in the full file.
+    pub offset: u64,
+    pub part: Option<u64>,
+}
+
+/// Decodes one article or body after NNTP dot-unstuffing. Accepts CRLF and LF
+/// input. Verifies the decoded size and any applicable CRC32, using the part
+/// checksum for multipart bodies. Output can be partially written on error.
+pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
+    let mut lines = article
+        .split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+
+    let header = lines
+        .find_map(|line| line.strip_prefix(b"=ybegin "))
+        .ok_or(Error::Framing("missing =ybegin"))?;
+    // The filename can include spaces and strings that resemble fields.
+    let header = header
+        .split(|b| b.is_ascii_whitespace())
+        .take_while(|token| !token.starts_with(b"name="));
+    let file_size = number(
+        header
+            .clone()
+            .find_map(|token| token.strip_prefix(b"size=")),
+    )?;
+    let part = header
+        .filter_map(|token| token.strip_prefix(b"part="))
+        .next()
+        .map(|token| number(Some(token)))
+        .transpose()?;
+    let (offset, length) = if let Some(part) = part {
+        let range = lines
+            .next()
+            .and_then(|line| line.strip_prefix(b"=ypart "))
+            .ok_or(Error::Framing("missing =ypart"))?;
+        let begin = number(field(range, b"begin="))?;
+        let end = number(field(range, b"end="))?;
+        if part == 0 || begin == 0 || end < begin || end > file_size {
+            return Err(Error::Framing("invalid part range"));
+        }
+        (begin - 1, end - begin + 1)
+    } else {
+        (0, file_size)
+    };
+    let length = usize::try_from(length).map_err(|_| Error::Output)?;
+    let output = output.get_mut(..length).ok_or(Error::Output)?;
+
+    let mut bytes_written = 0;
+    let trailer = loop {
+        let line = lines.next().ok_or(Error::Framing("missing =yend"))?;
+        if let Some(trailer) = line.strip_prefix(b"=yend ") {
+            break trailer;
+        }
+        if line.starts_with(b"=ypart ") {
+            return Err(Error::Framing("unexpected =ypart"));
+        }
+        bytes_written += decode_line(line, &mut output[bytes_written..])?;
+    };
+    if bytes_written != length || number(field(trailer, b"size="))? != bytes_written as u64 {
+        return Err(Error::Size);
+    }
+    if let Some(trailer_part) = field(trailer, b"part=") {
+        if Some(number(Some(trailer_part))?) != part {
+            return Err(Error::Framing("part numbers disagree"));
+        }
+    }
+    let part_crc = field(trailer, b"pcrc32=");
+    let checksum = if part.is_some() {
+        part_crc
+    } else {
+        field(trailer, b"crc32=").or(part_crc)
+    };
+    if let Some(checksum) = checksum {
+        let expected = std::str::from_utf8(checksum)
+            .ok()
+            .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .ok_or(Error::Framing("invalid CRC32"))?;
+        let actual = crc32fast::hash(output);
+        if expected != actual {
+            return Err(Error::Checksum { expected, actual });
+        }
+    }
+    Ok(Decoded {
+        bytes_written,
+        file_size,
+        offset,
+        part,
+    })
+}
+
+fn field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    line.split(|b| b.is_ascii_whitespace())
+        .find_map(|token| token.strip_prefix(key))
+}
+
+fn number(token: Option<&[u8]>) -> Result<u64, Error> {
+    token
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Framing("missing or invalid numeric field"))
+}
+
+fn decode_line(mut input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+    let mut written = 0;
+    while !input.is_empty() {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let (Some(block), Some(dest)) = (
+            input.first_chunk::<16>(),
+            output[written..].first_chunk_mut::<16>(),
+        ) {
+            if decode_block(block, dest) {
+                input = &input[16..];
+                written += 16;
+                continue;
+            }
+        }
+        let mut read = 0;
+        let run = if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+            input.len().min(16)
+        } else {
+            input.len()
+        };
+        while read < run {
+            let mut byte = input[read];
+            read += 1;
+            if byte == b'=' {
+                byte = input
+                    .get(read)
+                    .ok_or(Error::Framing("dangling escape"))?
+                    .wrapping_sub(64);
+                read += 1;
+            }
+            *output.get_mut(written).ok_or(Error::Size)? = byte.wrapping_sub(42);
+            written += 1;
+        }
+        input = &input[read..];
+    }
+    Ok(written)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> bool {
+    use core::arch::wasm32::{
+        i8x16_bitmask, u8x16_eq, u8x16_splat, u8x16_sub, v128_load, v128_store,
+    };
+    // Both references cover a full vector. The vector intrinsics allow unaligned access.
+    unsafe {
+        let bytes = v128_load(input.as_ptr().cast());
+        if i8x16_bitmask(u8x16_eq(bytes, u8x16_splat(b'='))) != 0 {
+            return false;
+        }
+        v128_store(
+            output.as_mut_ptr().cast(),
+            u8x16_sub(bytes, u8x16_splat(42)),
+        );
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn full_byte_range_vector() {
+        let expected: Vec<u8> = (0..=255).collect();
+        let mut input =
+            b"Subject: article\r\n\r\n=ybegin line=128 size=256 name=test part=80\r\n".to_vec();
+        for group in expected.chunks(43) {
+            for &byte in group {
+                let encoded = byte.wrapping_add(42);
+                if matches!(encoded, 0 | b'\r' | b'\n' | b'=') {
+                    input.push(b'=');
+                    input.push(encoded.wrapping_add(64));
+                } else {
+                    input.push(encoded);
+                }
+            }
+            input.extend_from_slice(b"\r\n");
+        }
+        // CRC32 of the byte sequence 0 through 255.
+        input.extend_from_slice(b"=yend size=256 crc32=29058c73\r\n");
+        let mut output = [0; 258];
+        assert_eq!(
+            decode(&input, &mut output).unwrap(),
+            Decoded {
+                bytes_written: 256,
+                file_size: 256,
+                offset: 0,
+                part: None
+            }
+        );
+        assert_eq!(output[..256], expected);
+        assert_eq!(output[256..], [0, 0]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn escape_can_cross_a_simd_lane_boundary() {
+        let mut input = [b'A'; 49];
+        input[15..17].copy_from_slice(b"=}");
+        input[32..34].copy_from_slice(b"=@");
+        let mut output = [0; 47];
+        assert_eq!(decode_line(&input, &mut output), Ok(47));
+        let mut expected = [23; 47];
+        expected[15] = 19;
+        expected[31] = 214;
+        assert_eq!(output, expected);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn multipart_checks_the_part_size_and_crc() {
+        let input = b"=ybegin part=2 total=3 line=128 size=900 name=test\n=ypart begin=10 end=18\n[\\]^_`abc\n=yend size=9 part=2 pcrc32=cbf43926 crc32=00000000";
+        let mut output = [0; 9];
+        assert_eq!(
+            decode(input, &mut output).unwrap(),
+            Decoded {
+                bytes_written: 9,
+                file_size: 900,
+                offset: 9,
+                part: Some(2)
+            }
+        );
+        assert_eq!(&output, b"123456789");
+        assert_eq!(decode(input, &mut output[..8]), Err(Error::Output));
+        let bad_crc = b"=ybegin size=1 name=x\nA\n=yend size=1 crc32=00000000";
+        assert!(matches!(
+            decode(bad_crc, &mut output),
+            Err(Error::Checksum { .. })
+        ));
+        let dangling = b"=ybegin size=1 name=x\n=\n=yend size=1";
+        assert_eq!(
+            decode(dangling, &mut output),
+            Err(Error::Framing("dangling escape"))
+        );
+        let underflow = b"=ybegin size=2 name=x\nA\n=yend size=1";
+        assert_eq!(decode(underflow, &mut output), Err(Error::Size));
+    }
+}

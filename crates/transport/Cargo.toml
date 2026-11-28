@@ -1,0 +1,30 @@
+[package]
+name = "nzb-transport"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["socks5"]
+socks5 = ["dep:getrandom", "dep:rustls-pki-types", "dep:rustls-rustcrypto", "dep:tokio-rustls", "dep:webpki-roots"]
+
+[dependencies]
+crc32fast = "1"
+memchr = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "sync"] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-util = { version = "0.3", default-features = false }
+getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
+rustls-pki-types = { version = "1", features = ["web"], optional = true }
+worker = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
