@@ -11,3 +11,7 @@ nzb-unpack = { path = "../unpack" }
 quick-xml = "0.42"
 roxmltree = "0.21"
 thiserror = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+futures-executor = "0.3"
+futures-util = "0.3"

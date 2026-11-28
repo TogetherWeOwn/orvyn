@@ -42,12 +42,19 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
     cancel: &CancellationToken,
 ) -> Result<usize, Error> {
     let mut repaired: BTreeMap<usize, StagedArtifact> = BTreeMap::new();
-    if !group.parity.is_empty() {
-        let set = RecoverySet::read(store, group.parity, cancel).await?;
+    let set = match RecoverySet::read(store, group.parity, cancel).await {
+        Ok(set) => Some(set),
+        // A job without a usable parity index can still pass the archive
+        // decoder's own integrity checks.
+        Err(nzb_par2::Error::MissingIndex(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(set) = set {
         let verification = set
             .verify(store, |name| group.downloaded.get(name).copied(), cancel)
             .await?;
-        let mut plan = None;
+        let mut to_repair = Vec::new();
+        let mut volume_indices = Vec::new();
         for (volume, name) in group.archive_names.iter().enumerate() {
             let Some(index) = set.files().iter().position(|file| file.name == *name) else {
                 continue;
@@ -58,15 +65,15 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
             if index >= set.recoverable_files() {
                 return Err(Error::MissingVolume(volume));
             }
-            let plan = match &plan {
-                Some(plan) => plan,
-                None => plan.insert(verification.repair_plan()?),
-            };
-            let artifact_name = format!("repaired/{}/{volume}", group.output_prefix);
-            let artifact = plan
-                .stage_file(executor, job, index, &artifact_name, cancel)
+            to_repair.push((index, format!("repaired/{}/{volume}", group.output_prefix)));
+            volume_indices.push(volume);
+        }
+        if !to_repair.is_empty() {
+            let files = verification
+                .repair_plan()?
+                .stage_files(executor, store, job, &to_repair, cancel)
                 .await?;
-            repaired.insert(volume, artifact);
+            repaired.extend(volume_indices.into_iter().zip(files));
         }
     }
     let volumes = group
@@ -91,3 +98,7 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
     )
     .await?)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "postprocess_tests.rs"]
+mod tests;

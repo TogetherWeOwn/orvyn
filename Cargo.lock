@@ -1033,6 +1033,8 @@ version = "0.1.0"
 name = "nzb-index"
 version = "0.1.0"
 dependencies = [
+ "futures-executor",
+ "futures-util",
  "nzb-par2",
  "nzb-storage",
  "nzb-unpack",
@@ -1049,6 +1051,7 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "md-5",
+ "memchr",
  "nzb-storage",
  "serde",
  "serde_json",

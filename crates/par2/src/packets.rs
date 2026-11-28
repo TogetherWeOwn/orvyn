@@ -70,98 +70,26 @@ struct Index {
 
 impl<'a> RecoverySet<'a> {
     /// Index ordered PAR2 volumes. Recovery payloads are hashed in place and
-    /// retained as ranges. Packets with bad checksums are discarded.
+    /// retained as ranges. Damaged framing and packets with bad checksums are skipped.
     pub async fn read(
         store: &impl RangeStore,
         volumes: &'a [&'a StagedArtifact],
         cancel: &CancellationToken,
     ) -> Result<Self> {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
         let mut index = Index::default();
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
-            let mut position = 0;
-            while position < volume.bytes() {
-                if cancel.is_cancelled() {
-                    return Err(StorageError::Cancelled.into());
+            let result = index.read_volume(&mut reader, number, cancel).await;
+            match result {
+                // Validated metadata stays usable, but the unreadable volume
+                // cannot supply recovery bytes later.
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
+                    index.recovery.retain(|_, slice| slice.volume != number);
                 }
-                let mut header = [0; HEADER];
-                reader.fill(position, &mut header).await?;
-                if &header[..8] != MAGIC {
-                    return Err(Error::Invalid("packet signature"));
-                }
-                let length = u64_at(&header, 8);
-                let end = position
-                    .checked_add(length)
-                    .filter(|end| *end <= volume.bytes())
-                    .ok_or(Error::Invalid("packet length"))?;
-                if length < HEADER as u64 || !length.is_multiple_of(4) {
-                    return Err(Error::Invalid("unaligned packet length"));
-                }
-
-                let set_id = array_at(&header, 32);
-                let packet_type: &[u8; 16] = header[48..64].try_into().unwrap();
-                let start = position + HEADER as u64;
-                let body_size = end - start;
-                position = end;
-                if index.id.is_some_and(|id| id != set_id) {
-                    continue;
-                }
-                let retained = match packet_type {
-                    MAIN => 12 + 16 * MAX_FILES,
-                    FILE_DESC => 56 + MAX_NAME,
-                    IFSC => 16 + 20 * MAX_BLOCKS,
-                    CREATOR => MAX_CREATOR,
-                    RECOVERY => 4,
-                    _ => continue,
-                };
-                if packet_type != RECOVERY && body_size > retained as u64 {
-                    return Err(Error::Limit("packet metadata"));
-                }
-                let mut body = vec![0; body_size.min(retained as u64) as usize];
-                let mut checksum = Md5::new();
-                checksum.update(&header[32..]);
-                let mut offset = start;
-                let mut copied = 0;
-                while offset < end {
-                    if cancel.is_cancelled() {
-                        return Err(StorageError::Cancelled.into());
-                    }
-                    let bytes = reader
-                        .at(offset, (end - offset).min(MAX_RANGE_BYTES as u64) as usize)
-                        .await?;
-                    checksum.update(bytes);
-                    let count = bytes.len().min(body.len() - copied);
-                    body[copied..copied + count].copy_from_slice(&bytes[..count]);
-                    copied += count;
-                    offset += bytes.len() as u64;
-                }
-                if checksum.finalize()[..] != header[16..32] {
-                    continue;
-                }
-                index.id = Some(set_id);
-                match packet_type {
-                    MAIN => index.add_main(set_id, &body)?,
-                    FILE_DESC => index.add_file(&body)?,
-                    IFSC => index.add_checksums(&body)?,
-                    CREATOR => {
-                        index
-                            .creator
-                            .get_or_insert_with(|| trim_padding(&body).to_vec());
-                    }
-                    RECOVERY => {
-                        if body.len() != 4 || body_size == 4 {
-                            return Err(Error::Invalid("recovery slice length"));
-                        }
-                        // GF(2^16) coefficients repeat with period 65535.
-                        let exponent = (u32_at(&body, 0) % 65_535) as u16;
-                        index.recovery.entry(exponent).or_insert(RecoverySlice {
-                            volume: number,
-                            offset: start + 4,
-                            length: body_size - 4,
-                        });
-                    }
-                    _ => unreachable!(),
-                }
+                result => result?,
             }
         }
         index.finish(volumes)
@@ -193,6 +121,97 @@ impl<'a> RecoverySet<'a> {
 }
 
 impl Index {
+    async fn read_volume(
+        &mut self,
+        reader: &mut Window<'_, impl RangeStore>,
+        volume: usize,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let size = reader.artifact.bytes();
+        let mut position = 0;
+        let mut hash_budget = size.saturating_mul(2);
+        while let Some(candidate) = find_packet(reader, position, cancel).await? {
+            // Resume past a false signature without trusting its length.
+            position = candidate + 1;
+            let mut header = [0; HEADER];
+            reader.fill(candidate, &mut header).await?;
+            let length = u64_at(&header, 8);
+            let Some(end) = candidate.checked_add(length).filter(|&end| end <= size) else {
+                continue;
+            };
+            if length < HEADER as u64 || !length.is_multiple_of(4) || length > hash_budget {
+                continue;
+            }
+
+            let set_id = array_at(&header, 32);
+            if self.id.is_some_and(|id| id != set_id) {
+                continue;
+            }
+            let packet_type: &[u8; 16] = header[48..64].try_into().unwrap();
+            let start = candidate + HEADER as u64;
+            let body_size = end - start;
+            let retained = match packet_type {
+                MAIN => 12 + 16 * MAX_FILES,
+                FILE_DESC => 56 + MAX_NAME,
+                IFSC => 16 + 20 * MAX_BLOCKS,
+                CREATOR => MAX_CREATOR,
+                RECOVERY => 4,
+                _ => 0,
+            };
+            hash_budget -= length;
+            let mut body = vec![0; body_size.min(retained as u64) as usize];
+            let mut checksum = Md5::new();
+            checksum.update(&header[32..]);
+            let mut offset = start;
+            let mut copied = 0;
+            while offset < end {
+                if cancel.is_cancelled() {
+                    return Err(StorageError::Cancelled.into());
+                }
+                let bytes = reader
+                    .at(offset, (end - offset).min(MAX_RANGE_BYTES as u64) as usize)
+                    .await?;
+                checksum.update(bytes);
+                let count = bytes.len().min(body.len() - copied);
+                body[copied..copied + count].copy_from_slice(&bytes[..count]);
+                copied += count;
+                offset += bytes.len() as u64;
+            }
+            if checksum.finalize()[..] != header[16..32] {
+                continue;
+            }
+            position = end;
+            if retained == 0 {
+                continue;
+            }
+            if packet_type != RECOVERY && body_size > retained as u64 {
+                return Err(Error::Limit("packet metadata"));
+            }
+            self.id = Some(set_id);
+            match packet_type {
+                MAIN => self.add_main(set_id, &body)?,
+                FILE_DESC => self.add_file(&body)?,
+                IFSC => self.add_checksums(&body)?,
+                CREATOR => {
+                    self.creator
+                        .get_or_insert_with(|| trim_padding(&body).to_vec());
+                }
+                RECOVERY if body.len() == 4 && body_size > 4 => {
+                    // GF(2^16) coefficients repeat with period 65535.
+                    let exponent = (u32_at(&body, 0) % 65_535) as u16;
+                    self.recovery.entry(exponent).or_insert(RecoverySlice {
+                        volume,
+                        offset: start + 4,
+                        length: body_size - 4,
+                    });
+                }
+                RECOVERY => {}
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
     fn add_main(&mut self, id: Digest, body: &[u8]) -> Result<()> {
         if body.len() < 12 || !(body.len() - 12).is_multiple_of(16) || Md5::digest(body)[..] != id {
             return Err(Error::Invalid("main packet"));
@@ -279,22 +298,28 @@ impl Index {
     }
 
     fn finish<'a>(mut self, volumes: &'a [&'a StagedArtifact]) -> Result<RecoverySet<'a>> {
-        let main = self.main.ok_or(Error::Invalid("missing main packet"))?;
+        let main = self
+            .main
+            .ok_or(Error::MissingIndex("missing main packet"))?;
         let mut files = Vec::with_capacity(main.files.len());
         let mut blocks = 0;
         for (index, id) in main.files.into_iter().enumerate() {
             let mut file = self
                 .files
                 .remove(&id)
-                .ok_or(Error::Invalid("missing file description"))?;
-            file.slices = self.checksums.remove(&id).unwrap_or_default();
+                .ok_or(Error::MissingIndex("missing file description"))?;
+            let checksums = self.checksums.remove(&id);
             if index < main.recoverable {
                 let count = file.length.div_ceil(main.block_size);
-                if count != file.slices.len() as u64 {
-                    return Err(Error::Invalid("missing or mismatched slice checksums"));
+                if count > 0 && checksums.is_none() {
+                    return Err(Error::MissingIndex("missing slice checksums"));
                 }
-                blocks += file.slices.len();
+                if count != checksums.as_ref().map_or(0, Vec::len) as u64 {
+                    return Err(Error::Invalid("mismatched slice checksums"));
+                }
+                blocks += count as usize;
             }
+            file.slices = checksums.unwrap_or_default();
             files.push(file);
         }
         if blocks > MAX_BLOCKS {
@@ -312,6 +337,27 @@ impl Index {
             volumes,
         })
     }
+}
+
+async fn find_packet(
+    reader: &mut Window<'_, impl RangeStore>,
+    mut position: u64,
+    cancel: &CancellationToken,
+) -> Result<Option<u64>> {
+    while reader.artifact.bytes().saturating_sub(position) >= HEADER as u64 {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        let bytes = reader.at(position, MAX_RANGE_BYTES).await?;
+        if let Some(offset) = memchr::memmem::find(bytes, MAGIC) {
+            let candidate = position + offset as u64;
+            return Ok((reader.artifact.bytes() - candidate >= HEADER as u64).then_some(candidate));
+        }
+        // Refill from the overlap so a signature crossing two ranges is visible.
+        position += bytes.len().saturating_sub(MAGIC.len() - 1) as u64;
+        reader.buffer.clear();
+    }
+    Ok(None)
 }
 
 fn trim_padding(bytes: &[u8]) -> &[u8] {

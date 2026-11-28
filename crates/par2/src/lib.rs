@@ -19,6 +19,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error("PAR2 index is incomplete: {0}")]
+    MissingIndex(&'static str),
     #[error("invalid PAR2 data: {0}")]
     Invalid(&'static str),
     #[error("PAR2 limit exceeded: {0}")]
@@ -64,7 +66,11 @@ impl<'a, S: RangeStore> Window<'a, S> {
                 .read_range(self.artifact.key(), position, length)
                 .await?;
             if self.buffer.len() != length {
-                return Err(Error::Invalid("short object range"));
+                return Err(StorageError::SizeMismatch {
+                    expected: length as u64,
+                    actual: self.buffer.len() as u64,
+                }
+                .into());
             }
             self.offset = position;
         }

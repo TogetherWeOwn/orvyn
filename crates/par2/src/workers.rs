@@ -4,10 +4,10 @@ use futures_util::StreamExt;
 use nzb_storage::{workers::R2Store, CancellationToken, StorageError};
 use worker::{Method, Request, RequestInit, Response};
 
-use crate::{Error, Result, StripeExecutor, StripeJob};
+use crate::{repair::MAX_RESPONSE_BYTES, Error, Result, StripeExecutor, StripeJob};
 
 const PATH: &str = "/stripe";
-const MAX_REQUEST: usize = 256 * 1024;
+const MAX_REQUEST: usize = 1024 * 1024;
 
 pub struct ServiceExecutor(pub worker::Fetcher);
 
@@ -36,7 +36,7 @@ impl StripeExecutor for ServiceExecutor {
         let mut bytes = Vec::new();
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(worker_error)?;
-            if chunk.len() > nzb_storage::MAX_RANGE_BYTES - bytes.len() {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
                 return Err(Error::Invalid("oversized repair worker response"));
             }
             bytes.extend_from_slice(&chunk);

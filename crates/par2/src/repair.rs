@@ -1,4 +1,4 @@
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, Stream, StreamExt};
 use md5::{Digest, Md5};
 use nzb_storage::{
     CancellationToken, CleanupJournal, RangeStore, StagedArtifact, StagingJob, StagingStore,
@@ -12,21 +12,28 @@ const FIELD_ORDER: u32 = 65_535;
 const POLYNOMIAL: u32 = 0x1100b;
 const MAX_MISSING: usize = 1024;
 const TERMS_PER_JOB: usize = 128;
-const IN_FLIGHT: usize = 4;
+const ASSEMBLY_READS: usize = 4;
+const STRIPES_IN_FLIGHT: usize = 2;
+const RPCS_PER_STRIPE: usize = 2;
+const OUTPUTS_PER_JOB: usize = 32;
+const STRIPE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = STRIPE_BYTES * OUTPUTS_PER_JOB;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Term {
     key: String,
     offset: u64,
     bytes: usize,
-    factor: u16,
+    factors: Vec<u16>,
 }
 
-/// One linear combination over an independent byte range. Jobs for different
-/// byte offsets and partial sums at the same offset can run concurrently.
+/// Linear combinations over an independent byte range. Each input is read
+/// once and contributes to every requested output in this stripe. The result
+/// concatenates the equal-width outputs in request order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StripeJob {
     length: usize,
+    outputs: usize,
     terms: Vec<Term>,
 }
 
@@ -39,11 +46,13 @@ impl StripeJob {
         if self.length == 0
             || self.length > MAX_RANGE_BYTES
             || !self.length.is_multiple_of(2)
+            || !(1..=OUTPUTS_PER_JOB).contains(&self.outputs)
+            || self.length * self.outputs > MAX_RESPONSE_BYTES
             || self.terms.len() > TERMS_PER_JOB
         {
             return Err(Error::Invalid("repair stripe layout"));
         }
-        let mut output = vec![0; self.length];
+        let mut output = vec![0; self.length * self.outputs];
         for term in &self.terms {
             if cancel.is_cancelled() {
                 return Err(StorageError::Cancelled.into());
@@ -52,6 +61,7 @@ impl StripeJob {
                 || term.bytes > self.length
                 || !term.key.starts_with("_staging/")
                 || term.key.len() > 1024
+                || term.factors.len() != self.outputs
             {
                 return Err(Error::Invalid("repair stripe input"));
             }
@@ -59,7 +69,11 @@ impl StripeJob {
             if data.len() != term.bytes {
                 return Err(Error::Invalid("short repair stripe input"));
             }
-            mul_add(&mut output, &data, term.factor);
+            for (part, &factor) in output.chunks_exact_mut(self.length).zip(&term.factors) {
+                if factor != 0 {
+                    mul_add(part, &data, factor);
+                }
+            }
         }
         Ok(output)
     }
@@ -202,28 +216,51 @@ impl<'a> Verification<'a> {
     }
 }
 
+struct Scratch {
+    artifact: StagedArtifact,
+    block_bytes: u64,
+    outputs: usize,
+}
+
+impl Scratch {
+    // The upload is stripe-major. All complete stripes together contain
+    // one byte per output for each preceding byte in the block.
+    fn offset(&self, slot: usize, offset: u64) -> u64 {
+        let width = (self.block_bytes - offset).min(STRIPE_BYTES as u64);
+        offset * self.outputs as u64 + width * slot as u64
+    }
+}
+
+type Factors<'a> = (Source<'a>, Vec<u16>);
+
 impl<'a> RepairPlan<'a> {
-    fn repair_terms(&self, block: &Block<'a>) -> Vec<(Source<'a>, u16)> {
-        if let Some(source) = block.source {
-            return vec![(source, 1)];
-        }
-        let weights = &self.inverse[block.missing.unwrap()];
+    fn repair_terms(&self, missing: &[(usize, u64)]) -> Vec<Factors<'a>> {
+        let weights: Vec<_> = missing
+            .iter()
+            .map(|&(index, _)| &self.inverse[index])
+            .collect();
         let mut terms = Vec::with_capacity(self.blocks.len());
-        for (source, &weight) in self.recovery.iter().zip(weights) {
-            terms.push((source.1, weight));
+        for (row, &(_, source)) in self.recovery.iter().enumerate() {
+            terms.push((source, weights.iter().map(|weights| weights[row]).collect()));
         }
         for block in &self.blocks {
             if let Some(source) = block.source {
-                let factor =
-                    self.recovery
-                        .iter()
-                        .zip(weights)
-                        .fold(0, |sum, ((exponent, _), &weight)| {
-                            sum ^ self
-                                .field
-                                .mul(weight, self.field.power(block.base_log, *exponent))
-                        });
-                terms.push((source, factor));
+                let coefficients: Vec<_> = self
+                    .recovery
+                    .iter()
+                    .map(|&(exponent, _)| self.field.power(block.base_log, exponent))
+                    .collect();
+                let factors = weights
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&coefficients)
+                            .fold(0, |sum, (&weight, &coefficient)| {
+                                sum ^ self.field.mul(weight, coefficient)
+                            })
+                    })
+                    .collect();
+                terms.push((source, factors));
             }
         }
         terms
@@ -255,52 +292,123 @@ impl<'a> RepairPlan<'a> {
                 let source = block.source.ok_or(Error::Invalid(
                     "recovery generation requires verified source blocks",
                 ))?;
-                Ok((source, self.field.power(block.base_log, exponent)))
+                Ok((source, vec![self.field.power(block.base_log, exponent)]))
             })
             .collect::<Result<Vec<_>>>()?;
-        stripe(executor, &terms, offset, length, cancel).await
+        stripe(executor, &terms, 1, offset, length, cancel).await
     }
 
-    /// Reconstruct a recoverable file into the job's multipart staging area.
-    /// Verify its exact size and both file hashes before completing the upload.
-    pub async fn stage_file<B: StagingStore, J: CleanupJournal>(
+    /// Reconstruct the requested files together. Recovery stripes for a
+    /// batch of missing blocks share their source reads and are spooled to
+    /// job-owned R2 multipart objects. Assemble files in their original
+    /// order and check both file hashes before committing each upload.
+    pub async fn stage_files<B: StagingStore + RangeStore, J: CleanupJournal>(
         &self,
         executor: &impl StripeExecutor,
+        store: &B,
         job: &mut StagingJob<'_, B, J>,
-        file_index: usize,
-        artifact_name: &str,
+        requested: &[(usize, String)],
         cancel: &CancellationToken,
-    ) -> Result<StagedArtifact> {
-        if file_index >= self.verification.set.recoverable_files() {
-            return Err(Error::Invalid("file is outside the recoverable set"));
-        }
-        let file = &self.verification.set.files()[file_index];
+    ) -> Result<Vec<StagedArtifact>> {
+        let Some((_, scratch_prefix)) = requested.first() else {
+            return Ok(Vec::new());
+        };
         let block_size = self.verification.set.block_size();
-        let start = self.file_block_offsets[file_index];
-        let mut full = Md5::new();
-        let mut prefix = Md5::new();
-        let mut verified_bytes = 0u64;
-        let mut error = None;
-        let input = stream::iter(0..file.slices.len())
-            .flat_map(|index| {
-                let size = (file.length - index as u64 * block_size).min(block_size);
-                let terms = self.repair_terms(&self.blocks[start + index]);
-                let terms = std::rc::Rc::new(terms);
-                stream::iter(
-                    stripe_ranges(size)
-                        .map(move |(offset, length)| (terms.clone(), offset, length)),
-                )
-            })
-            .map(|(terms, offset, length)| async move {
-                let mut bytes =
-                    stripe(executor, &terms, offset, length.next_multiple_of(2), cancel).await?;
-                bytes.truncate(length);
-                Ok(bytes)
-            })
-            .buffered(IN_FLIGHT)
-            .chain(stream::once(async { Ok(Vec::new()) }))
-            .map(|chunk: Result<Vec<u8>>| {
-                let result = chunk.and_then(|bytes| {
+        let mut missing = Vec::new();
+        for (index, _) in requested {
+            if *index >= self.verification.set.recoverable_files() {
+                return Err(Error::Invalid("file is outside the recoverable set"));
+            }
+            let file = &self.verification.set.files()[*index];
+            let start = self.file_block_offsets[*index];
+            for (number, block) in self.blocks[start..start + file.slices.len()]
+                .iter()
+                .enumerate()
+            {
+                if let Some(missing_index) = block.missing {
+                    let size = (file.length - number as u64 * block_size).min(block_size);
+                    missing.push((missing_index, size));
+                }
+            }
+        }
+        missing.sort_unstable();
+        missing.dedup();
+
+        let mut scratch = Vec::new();
+        let mut locations = vec![None; self.inverse.len()];
+        for group in missing.chunks(OUTPUTS_PER_JOB) {
+            let count = group.len();
+            let block_bytes = group
+                .iter()
+                .map(|&(_, size)| size)
+                .max()
+                .unwrap()
+                .checked_next_multiple_of(2)
+                .ok_or(Error::Limit("repair scratch size"))?;
+            block_bytes
+                .checked_mul(count as u64)
+                .ok_or(Error::Limit("repair scratch size"))?;
+            let terms = self.repair_terms(group);
+            let input = stream::iter(stripe_ranges(block_bytes, STRIPE_BYTES))
+                .map(|(offset, length)| stripe(executor, &terms, count, offset, length, cancel))
+                .buffered(STRIPES_IN_FLIGHT);
+            let name = format!("{scratch_prefix}/stripes/{}", scratch.len());
+            let artifact = stage_stream(job, &name, input).await?;
+            for (slot, &(index, _)) in group.iter().enumerate() {
+                locations[index] = Some((scratch.len(), slot));
+            }
+            scratch.push(Scratch {
+                artifact,
+                block_bytes,
+                outputs: count,
+            });
+        }
+
+        let mut files = Vec::with_capacity(requested.len());
+        for (file_index, name) in requested {
+            let file = &self.verification.set.files()[*file_index];
+            let start = self.file_block_offsets[*file_index];
+            let mut full = Md5::new();
+            let mut prefix = Md5::new();
+            let mut verified_bytes = 0u64;
+            let input = stream::iter(0..file.slices.len())
+                .flat_map(|index| {
+                    let size = (file.length - index as u64 * block_size).min(block_size);
+                    let block = &self.blocks[start + index];
+                    let (width, source) = if let Some(source) = block.source {
+                        (
+                            MAX_RANGE_BYTES,
+                            (source.artifact.key(), source.offset, None),
+                        )
+                    } else {
+                        let (artifact, slot) = locations[block.missing.unwrap()].unwrap();
+                        let scratch = &scratch[artifact];
+                        (
+                            STRIPE_BYTES,
+                            (scratch.artifact.key(), 0, Some((scratch, slot))),
+                        )
+                    };
+                    stream::iter(stripe_ranges(size, width).map(move |(offset, length)| {
+                        let position = source.2.map_or(source.1 + offset, |(scratch, slot)| {
+                            scratch.offset(slot, offset)
+                        });
+                        (source.0, position, length)
+                    }))
+                })
+                .map(|(key, offset, length)| async move {
+                    if cancel.is_cancelled() {
+                        return Err(StorageError::Cancelled.into());
+                    }
+                    let bytes = store.read_range(key, offset, length).await?;
+                    if bytes.len() != length {
+                        return Err(Error::Invalid("short repaired file range"));
+                    }
+                    Ok(bytes)
+                })
+                .buffered(ASSEMBLY_READS)
+                .chain(stream::once(async { Ok(Vec::new()) }))
+                .map(|chunk| {
+                    let bytes = chunk?;
                     let prefix_count = (16_u64 * 1024)
                         .saturating_sub(verified_bytes)
                         .min(bytes.len() as u64);
@@ -316,64 +424,82 @@ impl<'a> RepairPlan<'a> {
                     }
                     Ok(bytes)
                 });
-                result.map_err(|cause| {
-                    let message = cause.to_string();
-                    error = Some(cause);
-                    StorageError::Backend {
-                        operation: "reconstruct PAR2 file",
-                        message,
-                    }
-                })
-            });
-        match job.stage(artifact_name, input).await {
-            Ok(artifact) => Ok(artifact),
-            Err(storage) => Err(error.unwrap_or_else(|| storage.into())),
+            files.push(stage_stream(job, name, input).await?);
         }
+        Ok(files)
     }
 }
 
-fn stripe_ranges(size: u64) -> impl Iterator<Item = (u64, usize)> {
-    (0..size.div_ceil(MAX_RANGE_BYTES as u64)).map(move |index| {
-        let offset = index * MAX_RANGE_BYTES as u64;
-        let length = (size - offset).min(MAX_RANGE_BYTES as u64) as usize;
+async fn stage_stream(
+    job: &mut StagingJob<'_, impl StagingStore, impl CleanupJournal>,
+    name: &str,
+    input: impl Stream<Item = Result<Vec<u8>>>,
+) -> Result<StagedArtifact> {
+    let mut error = None;
+    let stream = input.map(|chunk| {
+        chunk.map_err(|cause| {
+            let message = cause.to_string();
+            error = Some(cause);
+            StorageError::Backend {
+                operation: "reconstruct PAR2 file",
+                message,
+            }
+        })
+    });
+    match job.stage(name, stream).await {
+        Ok(artifact) => Ok(artifact),
+        Err(storage) => Err(error.unwrap_or_else(|| storage.into())),
+    }
+}
+
+fn stripe_ranges(size: u64, limit: usize) -> impl Iterator<Item = (u64, usize)> {
+    (0..size.div_ceil(limit as u64)).map(move |index| {
+        let offset = index * limit as u64;
+        let length = (size - offset).min(limit as u64) as usize;
         (offset, length)
     })
 }
 
 async fn stripe(
     executor: &impl StripeExecutor,
-    terms: &[(Source<'_>, u16)],
+    terms: &[Factors<'_>],
+    outputs: usize,
     offset: u64,
     length: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    if length == 0 || length > MAX_RANGE_BYTES {
+    if length == 0 || length > MAX_RANGE_BYTES || length * outputs > MAX_RESPONSE_BYTES {
         return Err(Error::Invalid("stripe size"));
     }
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
     }
-    let mut output = vec![0; length];
-    for chunk in terms.chunks(TERMS_PER_JOB) {
-        let job = StripeJob {
-            length,
-            terms: chunk
+    let mut output = vec![0; length * outputs];
+    let parts = stream::iter(terms.chunks(TERMS_PER_JOB))
+        .filter_map(|chunk| async move {
+            let terms: Vec<_> = chunk
                 .iter()
-                .filter_map(|&(source, factor)| {
+                .filter_map(|(source, factors)| {
                     let bytes = source.bytes.saturating_sub(offset).min(length as u64) as usize;
-                    (factor != 0 && bytes != 0).then(|| Term {
+                    (bytes != 0 && factors.iter().any(|&factor| factor != 0)).then(|| Term {
                         key: source.artifact.key().to_owned(),
                         offset: source.offset + offset,
                         bytes,
-                        factor,
+                        factors: factors.clone(),
                     })
                 })
-                .collect(),
-        };
-        if job.terms.is_empty() {
-            continue;
-        }
-        let part = executor.execute(job, cancel).await?;
+                .collect();
+            (!terms.is_empty()).then_some(StripeJob {
+                length,
+                outputs,
+                terms,
+            })
+        })
+        .map(|job| executor.execute(job, cancel))
+        .buffer_unordered(RPCS_PER_STRIPE);
+    let mut parts = std::pin::pin!(parts);
+    while let Some(part) = parts.next().await {
+        let part = part?;
         if part.len() != output.len() {
             return Err(Error::Invalid("short repair worker response"));
         }
