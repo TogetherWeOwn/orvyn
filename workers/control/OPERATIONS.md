@@ -20,9 +20,15 @@ Set `APP_NAME` there or as a Worker variable to customize the dashboard title.
 For the deterministic workerd smoke, build the control and repair Workers with
 `RUSTFLAGS='-C target-feature=+simd128' worker-build <crate-directory> --release --no-opt`.
 Run `workers/control/tests/workerd.mjs` using the command in its header. The
-smoke uses fixture article bytes and a simulated S3 endpoint.
+smoke uses fixture article bytes and a simulated S3 endpoint. Set
+`NZB_SMOKE_BYTES=2147483661` to exercise a 2 GiB multipart transfer, or
+`NZB_SMOKE_ACTIVE=1` to exercise active pause, resume, and cancellation.
 
 ## Bindings and storage
+
+The Worker configuration uses the Workers Paid CPU and subrequest budgets for
+large jobs. Use the development runtime to check the bindings and pipeline
+before deploying.
 
 Provision one shared D1 database, one staging R2 bucket, and one completed R2
 bucket. Replace the placeholder D1 ID in both control and article Wrangler

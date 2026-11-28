@@ -205,11 +205,20 @@ impl QueueCoordinator {
         match status.status.as_str() {
             "complete" | "errored" | "terminated" => {
                 let output = status.output.and_then(|outcome| outcome.output);
+                let failure = status.error.and_then(|error| {
+                    let message: String = error
+                        .message
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(320)
+                        .collect();
+                    (!message.is_empty()).then_some(message)
+                });
                 db.sql(
                     "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN 'deleted'
                      WHEN ?1 IS NOT NULL THEN 'completed' ELSE 'failed' END,
                      failure = CASE WHEN state = 'cancelling' OR ?1 IS NOT NULL THEN NULL
-                     ELSE 'Pipeline failed during ' || phase END,
+                     ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = 'Cleaning staging', cleanup = 1, output = ?1,
                      done_bytes = CASE WHEN ?1 IS NOT NULL THEN bytes ELSE done_bytes END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",
@@ -218,6 +227,9 @@ impl QueueCoordinator {
                             .as_deref()
                             .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                         job.id.as_str().into(),
+                        failure
+                            .as_deref()
+                            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                     ],
                 )?
                 .run()

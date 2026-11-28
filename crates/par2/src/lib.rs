@@ -3,6 +3,7 @@
 mod packets;
 mod repair;
 mod verify;
+mod verify_stripes;
 
 #[cfg(target_arch = "wasm32")]
 pub mod workers;
@@ -10,6 +11,7 @@ pub mod workers;
 pub use packets::{File, RecoverySet, SliceChecksum};
 pub use repair::{InlineExecutor, RepairPlan, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
+pub use verify_stripes::{VerificationExecutor, VerificationJob, VerificationReply};
 
 use nzb_storage::{RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
 

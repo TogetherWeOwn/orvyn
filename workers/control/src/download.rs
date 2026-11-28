@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, num::NonZeroU16, time::Duration};
 
-use futures_util::{future::join_all, stream};
+use futures_util::future::join_all;
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -14,9 +14,11 @@ use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result
 
 use crate::{bounded, config, db::Db, error};
 
-const DEPTH: usize = 2;
+const DEPTH: usize = 4;
+const MAX_BATCH: usize = 16;
+const MAX_WAVE: usize = 16;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_RESPONSE: usize = DEPTH * ARTICLE_BYTES + 4096;
+const MAX_METADATA: usize = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Batch {
@@ -74,9 +76,9 @@ async fn read_batch(request: &mut Request, env: &Env) -> Result<Response> {
     if request.method() != Method::Post || request.path() != "/articles" {
         return Response::error("Unknown article route", 404);
     }
-    let batch: Batch = serde_json::from_slice(&bounded(request.stream()?, 4096).await?)
+    let batch: Batch = serde_json::from_slice(&bounded(request.stream()?, MAX_METADATA).await?)
         .map_err(|_| error("invalid article batch"))?;
-    if batch.ids.is_empty() || batch.ids.len() > DEPTH {
+    if batch.ids.is_empty() || batch.ids.len() > MAX_BATCH {
         return Err(error("invalid article batch size"));
     }
     let db = Db::new(env)?;
@@ -99,32 +101,36 @@ async fn read_batch(request: &mut Request, env: &Env) -> Result<Response> {
     )
     .await
     .map_err(|e| error(e.to_string()))?;
-    let requests: Vec<_> = batch.ids.iter().map(|id| NntpRequest::Body(id)).collect();
-    let replies = client
-        .pipeline(&requests)
-        .await
-        .map_err(|e| error(e.to_string()))?;
-    let _ = client.quit().await;
-
     let mut envelope = Envelope {
-        articles: Vec::with_capacity(replies.len()),
+        articles: Vec::with_capacity(batch.ids.len()),
         wire_bytes: 0,
     };
     let mut output = Vec::new();
-    for reply in replies {
-        match reply {
-            Ok(NntpResponse::Body(body)) => {
-                envelope.wire_bytes += body.len() as u32;
-                let article = decode(&body);
-                envelope.articles.push(article.map(|article| {
-                    output.push(article.body);
-                    article.meta
-                }));
+    // Pipeline several batches under one signed-in session. Limit each
+    // NNTP pipeline separately from the bytes returned by the service call.
+    for ids in batch.ids.chunks(DEPTH) {
+        let requests: Vec<_> = ids.iter().map(|id| NntpRequest::Body(id)).collect();
+        let replies = client
+            .pipeline(&requests)
+            .await
+            .map_err(|e| error(e.to_string()))?;
+        for reply in replies {
+            match reply {
+                Ok(NntpResponse::Body(body)) => {
+                    envelope.wire_bytes += body.len() as u32;
+                    let article = decode(&body);
+                    envelope.articles.push(article.map(|article| {
+                        output.push(article.body);
+                        article.meta
+                    }));
+                }
+                Err(NntpError::Unavailable(_)) => envelope.articles.push(None),
+                _ => return Err(error("server rejected article batch")),
             }
-            Err(NntpError::Unavailable(_)) => envelope.articles.push(None),
-            _ => return Err(error("server rejected article batch")),
         }
     }
+    let _ = client.quit().await;
+
     let header = serde_json::to_vec(&envelope).map_err(|_| error("invalid article metadata"))?;
     let mut bytes =
         Vec::with_capacity(4 + header.len() + output.iter().map(Vec::len).sum::<usize>());
@@ -182,7 +188,7 @@ async fn fetch_batch(
     if result.status_code() != 200 {
         return Err(error("article service unavailable"));
     }
-    let bytes = bounded(result.stream()?, MAX_RESPONSE).await?;
+    let bytes = bounded(result.stream()?, ids.len() * ARTICLE_BYTES + MAX_METADATA).await?;
     let (length, bytes) = bytes
         .split_first_chunk::<4>()
         .ok_or_else(|| error("truncated article batch"))?;
@@ -237,21 +243,30 @@ impl ArticleSource<'_> {
                 .filter(|(_, article)| article.is_none())
                 .map(|(position, _)| position)
                 .collect();
-            for wave in pending.chunks(DEPTH * usize::from(server.connections)) {
+            let connections = usize::from(server.connections);
+            let lanes = connections.min(pending.len().div_ceil(DEPTH)).max(1);
+            let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
+            for wave in pending.chunks(batch * lanes) {
                 if self.cancel.is_cancelled() {
                     return Err(StorageError::Cancelled);
                 }
                 let start = worker::Date::now().as_millis();
-                let responses = join_all(wave.chunks(DEPTH).map(|positions| async move {
+                let responses = join_all(wave.chunks(batch).map(|positions| async move {
                     let ids: Vec<_> = positions
                         .iter()
                         .map(|&position| segments[position].message_id.as_str())
                         .collect();
-                    fetch_batch(&self.service, self.id, index, &ids).await
+                    match fetch_batch(&self.service, self.id, index, &ids).await {
+                        Err(_) if !self.cancel.is_cancelled() => {
+                            Delay::from(Duration::from_millis(250)).await;
+                            fetch_batch(&self.service, self.id, index, &ids).await
+                        }
+                        result => result,
+                    }
                 }))
                 .await;
                 let mut wire_bytes = 0u64;
-                for (positions, response) in wave.chunks(DEPTH).zip(responses) {
+                for (positions, response) in wave.chunks(batch).zip(responses) {
                     match response {
                         Ok((replies, bytes)) => {
                             wire_bytes += u64::from(bytes);
@@ -297,141 +312,168 @@ fn download_error(message: &str) -> StorageError {
     }
 }
 
+/// Position at a committed multipart boundary. The next step can refetch
+/// an article split by that boundary without re-fetching preceding parts.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Cursor {
+    segment: usize,
+    consumed: usize,
+    pub offset: u64,
+    pub received: u64,
+    pub meta: Option<ArticleMeta>,
+    pub partial: bool,
+}
+
+pub struct Data {
+    pub cursor: Cursor,
+    pub body: Vec<u8>,
+    pub done: bool,
+}
+
 struct FileStream<'a> {
     source: ArticleSource<'a>,
-    segments: &'a [NzbSegment],
-    db: &'a Db,
-    prior: u64,
-    position: usize,
+    file: &'a nzb_index::NzbFile,
+    cursor: Cursor,
     buffered: VecDeque<Option<Article>>,
-    offset: u64,
-    received: u64,
     max_size: u64,
-    meta: Option<ArticleMeta>,
-    partial: bool,
+    // Each service wave is bounded by both provider connections and body bytes.
+    fetched: usize,
 }
 
 impl FileStream<'_> {
-    async fn next(&mut self) -> nzb_storage::Result<Option<Vec<u8>>> {
-        loop {
+    async fn append(&mut self, body: &mut Vec<u8>) -> nzb_storage::Result<bool> {
+        let segments = self.file.segments();
+        while body.len() < PART_SIZE {
             if self.source.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            if let Some(item) = self.buffered.front() {
-                let Some(article) = item else {
-                    self.partial = true;
-                    self.buffered.pop_front();
-                    continue;
-                };
-                let meta = &article.meta;
-                if let Some(first) = &self.meta {
-                    if first.name != meta.name || first.size != meta.size {
-                        return Err(download_error(
-                            "yEnc filename or size changed within a file",
-                        ));
+            let remaining = PART_SIZE - body.len();
+            if self.buffered.is_empty() {
+                if self.cursor.segment == segments.len() {
+                    if let Some(meta) = &self.cursor.meta {
+                        self.fill_gap(meta.size, remaining, body);
                     }
-                } else {
-                    if meta.size > self.max_size {
-                        return Err(download_error(
-                            "decoded file exceeds the size advertised by its index",
-                        ));
-                    }
-                    self.meta = Some(meta.clone());
+                    break;
                 }
-                if meta.offset < self.offset {
-                    return Err(download_error("overlapping or out-of-order yEnc segments"));
+                // Avoid speculative re-fetches at part boundaries. The NZB size is
+                // only a hint, so the buffer and cursor also handle split articles.
+                let expected = segments[self.cursor.segment].bytes.max(1);
+                let count = remaining
+                    .div_ceil(expected.min(PART_SIZE as u64) as usize)
+                    .clamp(1, MAX_WAVE);
+                let end = (self.cursor.segment + count).min(segments.len());
+                self.fetched += end - self.cursor.segment;
+                if self.fetched > 1_024 {
+                    return Err(download_error(
+                        "too many segments in a single multipart part",
+                    ));
                 }
-                if meta.offset > self.offset {
-                    return Ok(Some(self.fill_gap(meta.offset)));
-                }
-                let article = self
-                    .buffered
-                    .pop_front()
-                    .flatten()
-                    .expect("front article exists");
-                self.offset += article.body.len() as u64;
-                self.received += article.body.len() as u64;
-                return Ok(Some(article.body));
+                self.buffered = self
+                    .source
+                    .fetch(&segments[self.cursor.segment..end])
+                    .await?;
             }
-            if self.position == self.segments.len() {
-                if let Some(meta) = &self.meta {
-                    if self.offset < meta.size {
-                        return Ok(Some(self.fill_gap(meta.size)));
-                    }
+
+            let Some(article) = self.buffered.front().and_then(Option::as_ref) else {
+                if self.cursor.consumed != 0 {
+                    return Err(download_error(
+                        "cannot resume the article at a multipart boundary",
+                    ));
                 }
-                return Ok(None);
+                self.cursor.partial = true;
+                self.advance();
+                continue;
+            };
+            let meta = &article.meta;
+            if let Some(first) = &self.cursor.meta {
+                if first.name != meta.name || first.size != meta.size {
+                    return Err(download_error(
+                        "yEnc filename or size changed within a file",
+                    ));
+                }
+            } else {
+                if meta.size > self.max_size {
+                    return Err(download_error(
+                        "decoded file exceeds the size advertised by its index",
+                    ));
+                }
+                self.cursor.meta = Some(meta.clone());
             }
-            let end = (self.position + DEPTH * 4).min(self.segments.len());
-            self.buffered = self
-                .source
-                .fetch(&self.segments[self.position..end])
-                .await?;
-            if self.position.is_multiple_of(DEPTH * 4 * 8) {
-                self.db
-                    .progress(self.source.id, "Downloading", self.prior + self.received)
-                    .await
-                    .map_err(|_| download_error("could not persist progress"))?;
+            let accounted = meta.offset + self.cursor.consumed as u64;
+            if accounted < self.cursor.offset || self.cursor.consumed > article.body.len() {
+                return Err(download_error("overlapping or out-of-order yEnc segments"));
             }
-            self.position = end;
+            if accounted > self.cursor.offset {
+                self.fill_gap(accounted, remaining, body);
+                continue;
+            }
+            let start = self.cursor.consumed;
+            let end = (start + remaining).min(article.body.len());
+            body.extend_from_slice(&article.body[start..end]);
+            let added = (end - start) as u64;
+            self.cursor.offset += added;
+            self.cursor.received += added;
+            self.cursor.consumed = end;
+            if end == article.body.len() {
+                self.advance();
+            }
         }
+        Ok(self.cursor.segment == segments.len()
+            && self
+                .cursor
+                .meta
+                .as_ref()
+                .is_none_or(|meta| self.cursor.offset == meta.size))
     }
 
-    fn fill_gap(&mut self, end: u64) -> Vec<u8> {
-        self.partial = true;
-        let count = (end - self.offset).min(256 * 1024);
-        self.offset += count;
-        vec![0; count as usize]
+    fn advance(&mut self) {
+        self.buffered.pop_front();
+        self.cursor.segment += 1;
+        self.cursor.consumed = 0;
+    }
+
+    fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>) {
+        let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
+        self.cursor.partial |= count != 0;
+        self.cursor.offset += count;
+        body.resize(body.len() + count as usize, 0);
     }
 }
 
-pub struct FileResult {
-    pub bytes: u64,
-    pub filename: Option<String>,
-    pub complete: bool,
-}
-
-pub async fn stage_file(
+pub async fn next_part(
     env: &Env,
     context: &crate::pipeline::Phase<'_>,
-    job: &mut nzb_storage::StagingJob<'_, nzb_storage::workers::R2Store, crate::db::Journal<'_>>,
-    prior: u64,
     file: &nzb_index::NzbFile,
     servers: &[config::Server],
-) -> Result<FileResult> {
+    cursor: Cursor,
+) -> Result<Data> {
     if servers.is_empty() {
         return Err(error("Configure a Usenet server before downloading"));
     }
-    let mut body = FileStream {
+    let mut download = FileStream {
         source: ArticleSource {
             service: env.service("ARTICLES")?,
             id: context.id,
             servers,
             cancel: &context.cancel,
         },
-        segments: file.segments(),
-        db: context.db,
-        prior,
-        position: 0,
+        file,
+        cursor,
         buffered: VecDeque::new(),
-        offset: 0,
-        received: 0,
         max_size: file
             .total_bytes()
             .saturating_mul(4)
             .saturating_add(32 * 1024 * 1024),
-        meta: None,
-        partial: false,
+        fetched: 0,
     };
-    let input = stream::try_unfold(&mut body, |body| async {
-        Ok(body.next().await?.map(|chunk| (chunk, body)))
-    });
-    let artifact = job
-        .stage("file", input)
+    let mut body = Vec::with_capacity(PART_SIZE);
+    let done = download
+        .append(&mut body)
         .await
-        .map_err(|e| error(e.to_string()))?;
-    Ok(FileResult {
-        bytes: artifact.bytes(),
-        complete: body.meta.is_some() && !body.partial,
-        filename: body.meta.map(|meta| meta.name),
+        .map_err(|err| error(err.to_string()))?;
+    Ok(Data {
+        cursor: download.cursor,
+        body,
+        done,
     })
 }

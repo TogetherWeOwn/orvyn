@@ -4,6 +4,10 @@ compatibility_date = "2026-04-01"
 workers_dev = false
 preview_urls = false
 
+[limits]
+cpu_ms = 30000
+subrequests = 10000
+
 [build]
 cwd = "workers/control"
 command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"

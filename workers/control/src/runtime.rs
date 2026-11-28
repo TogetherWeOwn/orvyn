@@ -51,6 +51,12 @@ extern "C" {
 pub struct Status {
     pub status: String,
     pub output: Option<crate::pipeline::Outcome>,
+    pub error: Option<WorkflowError>,
+}
+
+#[derive(Deserialize)]
+pub struct WorkflowError {
+    pub message: String,
 }
 
 pub struct Workflow(WorkflowBinding);

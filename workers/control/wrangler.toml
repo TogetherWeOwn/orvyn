@@ -4,6 +4,10 @@ compatibility_date = "2026-04-01"
 workers_dev = false
 preview_urls = false
 
+[limits]
+cpu_ms = 300000
+subrequests = 100000
+
 [build]
 cwd = "workers/control"
 command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
@@ -34,6 +38,9 @@ new_sqlite_classes = ["QueueCoordinator"]
 binding = "PIPELINE"
 name = "nzb-download"
 class_name = "DownloadPipeline"
+
+[workflows.limits]
+steps = 25000
 
 [[services]]
 binding = "ARTICLES"

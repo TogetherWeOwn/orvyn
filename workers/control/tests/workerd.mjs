@@ -31,6 +31,8 @@ const parts = new Map([
   ["<recovery>", ["set.vol1+3.par2", await read(fixture, "par2/fixtures/set.vol1+3.par2")]],
   ["<zip>", ["encrypted.zip", await read(fixture, "unpack/fixtures/encrypted.zip")]],
   ["<plain>", ["plain.txt", empty]],
+  ["<paused>", ["paused.txt", empty]],
+  ["<cancelled>", ["cancelled.txt", empty]],
 ]);
 
 function index(ids, password = "") {
@@ -41,13 +43,43 @@ function index(ids, password = "") {
   }).join("")}</nzb>`;
 }
 
+const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
+const segmentBytes = 768 * 1024 + 137;
+const filler = Buffer.alloc(segmentBytes, 0x61);
+const segmentCount = Math.ceil(largeBytes / segmentBytes);
+let firstSegmentCalls = 0;
+let simulatedFailures = 0;
+let releasePaused;
+let releaseCancelled;
+
+function largeIndex() {
+  const segments = Array.from({ length: segmentCount }, (_, i) => {
+    const length = Math.min(segmentBytes, largeBytes - i * segmentBytes);
+    return `<segment bytes="${length}" number="${i + 1}">large-${i}</segment>`;
+  });
+  return `<nzb><file poster="fixture" date="1" subject="Multipart fixture"><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`;
+}
+
+function segment(id) {
+  if (!id.startsWith("<large-")) return parts.get(id);
+  const offset = Number(id.slice(7, -1)) * segmentBytes;
+  return ["large.bin", filler.subarray(0, Math.min(segmentBytes, largeBytes - offset)), offset, largeBytes];
+}
+
 async function articles(request) {
   const { ids } = await request.json();
-  const segments = ids.map((id) => parts.get(id));
+  if (ids.includes("<paused>")) await new Promise((resolve) => { releasePaused = resolve; });
+  if (ids.includes("<cancelled>")) await new Promise((resolve) => { releaseCancelled = resolve; });
+  if (ids.includes("<large-0>")) firstSegmentCalls += 1;
+  if (ids.includes("<large-23>") && simulatedFailures < 2) {
+    simulatedFailures += 1;
+    return new Response("temporary fixture failure", { status: 502 });
+  }
+  const segments = ids.map(segment);
   const payloads = segments.flatMap((part) => part ? [part[1]] : []);
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
-      name: part[0], offset: 0, size: part[1].length, bytes: part[1].length,
+      name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
     } : null),
     wire_bytes: payloads.reduce((sum, part) => sum + part.length, 0),
   }));
@@ -130,7 +162,7 @@ async function add(name, ids, priority, password) {
   return result.nzo_ids[0];
 }
 async function until(get) {
-  for (let attempt = 0; attempt < 75; attempt += 1) {
+  for (let attempt = 0; attempt < (largeBytes > 1024 ** 3 ? 600 : 75); attempt += 1) {
     const result = await get();
     if (result) return result;
     await setTimeout(1000);
@@ -189,6 +221,45 @@ try {
   assert.equal((await finished(external.nzo_ids[0])).status, "Completed");
   assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}/plain.txt`), empty);
   assert.deepEqual((await staging.list()).objects, []);
+
+  settings.destination = { kind: "r2" };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const multipart = await api("/api?mode=addfile&name=Multipart.nzb", { method: "POST", body: largeIndex() });
+  const multipartId = multipart.nzo_ids[0];
+  const finishedMultipart = await finished(multipartId);
+  assert.equal(finishedMultipart.status, "Completed", finishedMultipart.fail_message);
+  assert.equal(firstSegmentCalls, 1, "an already committed part must survive the later part retry");
+  assert.equal(simulatedFailures, 2, "the fixture must exhaust the in-step retries");
+  const keyName = `default/Multipart-${multipartId}/large.bin`;
+  assert.equal((await bucket.head(keyName)).size, largeBytes);
+  const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
+  assert.equal(await end.text(), "aaaaaaa");
+  assert.deepEqual((await staging.list()).objects, []);
+  if (process.env.NZB_SMOKE_ACTIVE === "1") {
+    const paused = await add("Active pause", ["paused"], 0);
+    await until(() => releasePaused);
+    await api(`/api?mode=queue&name=pause&value=${paused}`);
+    const { PIPELINE } = await mf.getBindings("control");
+    const instance = await PIPELINE.get(paused);
+    await until(async () => ["waitingForPause", "paused"].includes((await instance.status()).status));
+    releasePaused();
+    await until(async () => (await instance.status()).status === "paused");
+    const following = await add("Following", ["plain"], 0);
+    assert.equal((await finished(following)).status, "Completed");
+    await api(`/api?mode=queue&name=resume&value=${paused}`);
+    assert.equal((await finished(paused)).status, "Completed");
+
+    const cancelled = await add("Active cancellation", ["cancelled"], 0);
+    await until(() => releaseCancelled);
+    await api(`/api?mode=queue&name=delete&value=${cancelled}`);
+    releaseCancelled();
+    await until(async () => {
+      const row = await db.prepare("SELECT state, finished FROM jobs WHERE id = ?").bind(cancelled).first();
+      return row?.state === "deleted" && row.finished;
+    });
+    assert.deepEqual((await staging.list()).objects, []);
+    assert.deepEqual((await bucket.list({ prefix: `tv/Active cancellation-${cancelled}` })).objects, []);
+  }
   process.stdout.write("workerd smoke passed\n");
 } finally {
   await mf.dispose();

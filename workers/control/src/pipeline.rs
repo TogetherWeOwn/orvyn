@@ -12,7 +12,8 @@ use nzb_storage::{
     cleanup_job,
     s3::S3Store,
     workers::{R2Store, WorkerDestination, WorkerHttp},
-    CancellationToken, CleanupJournal, Destination, StagedArtifact, StagingJob,
+    CancellationToken, CleanupJournal, Destination, MultipartStore, Part, StagedArtifact,
+    StagingJob,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -28,6 +29,19 @@ use crate::{
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
+
+const MAX_DOWNLOAD_STEPS: usize = 22_000;
+
+fn download_key(scope: &str) -> String {
+    format!("_staging/{scope}/file")
+}
+
+#[derive(Serialize, Deserialize)]
+struct PartReceipt {
+    cursor: download::Cursor,
+    etag: Option<String>,
+    done: bool,
+}
 
 pub fn index_key(id: &str) -> String {
     format!("_indexes/{id}.nzb")
@@ -121,8 +135,11 @@ impl Pipeline {
             .job(&self.id)
             .await?
             .ok_or_else(|| error("job unavailable"))?;
-        if active.state == "cancelling" || active.running == 0 {
+        if active.state == "cancelling" {
             return Ok(None);
+        }
+        if active.running == 0 {
+            return Err(error("waiting for the job to regain the queue slot"));
         }
         db.progress(&self.id, name, active.done_bytes).await?;
         let context = Phase {
@@ -135,7 +152,7 @@ impl Pipeline {
             loop {
                 Delay::from(Duration::from_secs(5)).await;
                 if let Ok(Some(job)) = db.job(&self.id).await {
-                    if job.state == "cancelling" || job.running == 0 {
+                    if job.state == "cancelling" {
                         context.cancel.cancel();
                         break;
                     }
@@ -168,7 +185,37 @@ impl Pipeline {
         .await
     }
 
-    async fn download(&self, number: usize, prior: u64) -> Result<Option<Artifact>> {
+    async fn start_file(&self, scope: &str) -> Result<Option<String>> {
+        self.phase("Downloading", async |context| {
+            let key = download_key(scope);
+            let journal = context.journal();
+            let tracked = context.db.sql(
+                "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
+                &[self.id.as_str().into(), key.as_str().into()],
+            )?.first::<String>(Some("upload_id")).await?;
+            if let Some(upload) = tracked {
+                return Ok(upload);
+            }
+            journal.track(&key, None).await.map_err(storage_error)?;
+            let upload = context.store.begin(&key).await.map_err(storage_error)?;
+            journal
+                .track(&key, Some(&upload))
+                .await
+                .map_err(storage_error)?;
+            Ok(upload)
+        })
+        .await
+    }
+
+    async fn download_part(
+        &self,
+        number: usize,
+        part: u16,
+        scope: &str,
+        upload: &str,
+        prior: u64,
+        cursor: download::Cursor,
+    ) -> Result<Option<PartReceipt>> {
         self.phase("Downloading", async |context| {
             let index = context.index().await?;
             let file = index
@@ -176,31 +223,90 @@ impl Pipeline {
                 .get(number)
                 .ok_or_else(|| error("missing indexed file"))?;
             let settings = config::snapshot(&self.env, context.db, &self.id).await?;
-            let scope = format!("{}-d{number}", self.id);
-            let journal = context.journal();
-            let mut job = context.fresh(&journal, &scope).await?;
-            let result =
-                download::stage_file(&self.env, context, &mut job, prior, file, &settings.servers)
-                    .await?;
+            let data =
+                download::next_part(&self.env, context, file, &settings.servers, cursor).await?;
+            let etag = if data.body.is_empty() {
+                None
+            } else if context.cancel.is_cancelled() {
+                return Err(storage_error(nzb_storage::StorageError::Cancelled));
+            } else {
+                Some(
+                    context
+                        .store
+                        .upload_part(&download_key(scope), upload, part, &data.body)
+                        .await
+                        .map_err(storage_error)?,
+                )
+            };
             context
                 .db
-                .progress(&self.id, "Downloading", prior + file.total_bytes())
+                .progress(&self.id, "Downloading", prior + data.cursor.received)
                 .await?;
+            Ok(PartReceipt {
+                cursor: data.cursor,
+                etag,
+                done: data.done,
+            })
+        })
+        .await
+    }
+
+    async fn commit_file(
+        &self,
+        number: usize,
+        scope: String,
+        upload: &str,
+        progress: u64,
+        cursor: download::Cursor,
+        parts: &[Part],
+    ) -> Result<Option<Artifact>> {
+        self.phase("Downloading", async |context| {
+            let key = download_key(&scope);
+            let existing = context.store.0.head(&key).await?;
+            if let Some(object) = existing {
+                if object.size() != cursor.offset {
+                    return Err(error("staged file size does not match its checkpoint"));
+                }
+            } else if parts.is_empty() {
+                context
+                    .store
+                    .abort(&key, upload)
+                    .await
+                    .map_err(storage_error)?;
+                context.store.put_empty(&key).await.map_err(storage_error)?;
+            } else {
+                context
+                    .store
+                    .complete(&key, upload, parts)
+                    .await
+                    .map_err(storage_error)?;
+            }
+            let journal = context.journal();
+            journal.track(&key, None).await.map_err(storage_error)?;
+            context
+                .db
+                .progress(&self.id, "Downloading", progress)
+                .await?;
+
+            let complete = cursor.meta.is_some() && !cursor.partial;
+            let name = if let Some(meta) = cursor.meta {
+                meta.name
+            } else {
+                let index = context.index().await?;
+                index
+                    .files()
+                    .get(number)
+                    .and_then(|file| file.subject.split('"').nth(1))
+                    .filter(|name| safe_name(name))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
             Ok(Artifact {
                 scope,
                 key: "file".into(),
-                name: result
-                    .filename
-                    .or_else(|| {
-                        file.subject
-                            .split('"')
-                            .nth(1)
-                            .filter(|name| safe_name(name))
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_default(),
-                bytes: result.bytes,
-                complete: result.complete,
+                name,
+                bytes: cursor.offset,
+                complete,
             })
         })
         .await
@@ -246,8 +352,9 @@ impl Pipeline {
                         }
                     }
                 }
+                let executor = ServiceExecutor(self.env.service("PAR2")?);
                 let verified = set
-                    .verify(&context.store, |name| inputs.get(name), &context.cancel)
+                    .verify_parallel(&executor, |name| inputs.get(name), &context.cancel)
                     .await
                     .map_err(|e| error(e.to_string()))?;
                 let mut missing = Vec::new();
@@ -267,7 +374,6 @@ impl Pipeline {
                 }
                 if !missing.is_empty() {
                     let plan = verified.repair_plan().map_err(|e| error(e.to_string()))?;
-                    let executor = ServiceExecutor(self.env.service("PAR2")?);
                     let repaired = plan
                         .stage_files(
                             &executor,
@@ -488,12 +594,79 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     };
     let mut downloads = Vec::with_capacity(sizes.len());
     let mut offset = 0;
+    let mut steps = 0;
     for (index, bytes) in sizes.into_iter().enumerate() {
-        let Some(artifact) = step(workflow, &format!("download file {index}"), {
+        let scope = format!("{}-d{index}", pipeline.id);
+        let Some(upload) = step(workflow, &format!("open file {index}"), {
+            let (pipeline, scope) = (pipeline.clone(), scope.clone());
+            move || {
+                let (pipeline, scope) = (pipeline.clone(), scope.clone());
+                async move { pipeline.start_file(&scope).await }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        let mut cursor = download::Cursor::default();
+        let mut parts = Vec::new();
+        for part in 1..=10_000u16 {
+            steps += 1;
+            if steps > MAX_DOWNLOAD_STEPS {
+                return Err(error("NZB exceeds the workflow multipart step budget"));
+            }
+            let Some(receipt) = step(workflow, &format!("download file {index} part {part}"), {
+                let (pipeline, scope, upload, cursor) = (
+                    pipeline.clone(),
+                    scope.clone(),
+                    upload.clone(),
+                    cursor.clone(),
+                );
+                move || {
+                    let (pipeline, scope, upload, cursor) = (
+                        pipeline.clone(),
+                        scope.clone(),
+                        upload.clone(),
+                        cursor.clone(),
+                    );
+                    async move {
+                        pipeline
+                            .download_part(index, part, &scope, &upload, offset, cursor)
+                            .await
+                    }
+                }
+            })
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            cursor = receipt.cursor;
+            if let Some(etag) = receipt.etag {
+                parts.push(Part { number: part, etag });
+            }
+            if receipt.done {
+                break;
+            }
+            if part == 10_000 {
+                return Err(error("file exceeds the R2 multipart part limit"));
+            }
+        }
+        offset += bytes;
+        let Some(artifact) = step(workflow, &format!("commit file {index}"), {
             let pipeline = pipeline.clone();
             move || {
-                let pipeline = pipeline.clone();
-                async move { pipeline.download(index, offset).await }
+                let (pipeline, scope, upload, cursor, parts) = (
+                    pipeline.clone(),
+                    scope.clone(),
+                    upload.clone(),
+                    cursor.clone(),
+                    parts.clone(),
+                );
+                async move {
+                    pipeline
+                        .commit_file(index, scope, &upload, offset, cursor, &parts)
+                        .await
+                }
             }
         })
         .await?
@@ -501,7 +674,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             return Ok(cancelled);
         };
         downloads.push(artifact);
-        offset += bytes;
     }
 
     let Some(files) = step(workflow, "PAR2 verification and repair", {
