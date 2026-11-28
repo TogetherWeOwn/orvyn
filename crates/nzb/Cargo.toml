@@ -3,3 +3,8 @@ name = "nzb-index"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[dependencies]
+quick-xml = "0.42"
+roxmltree = "0.21"
+thiserror = "2"
