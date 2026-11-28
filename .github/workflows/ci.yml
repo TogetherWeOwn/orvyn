@@ -1,0 +1,48 @@
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - name: Format
+        run: cargo +stable fmt --all --check
+      - name: Lint
+        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo +stable test --workspace --locked
+      - name: Build and lint Workers transport
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          cargo +stable clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo +stable build --workspace --release --target wasm32-unknown-unknown --locked
+      - name: Run WebAssembly vectors
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          version=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/^version = "\(.*\)"$/\1/p; }' Cargo.lock)
+          archive="wasm-bindgen-${version}-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location --retry 3 -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive.tar.gz"
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$archive:$PATH"
+          cargo +stable test -p nzb-transport --lib --target wasm32-unknown-unknown --locked

@@ -1,0 +1,251 @@
+//! Workers connector for direct TLS or SOCKS5 with verified origin TLS.
+
+use std::future::Future;
+use std::io;
+use std::net::IpAddr;
+use std::num::NonZeroU16;
+use std::pin::{pin, Pin};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures_util::future::{select, Either};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use worker::{Delay, SecureTransport, Socket};
+
+use crate::nntp::{self, Credentials, Limits, Request, Response};
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("invalid Workers socket endpoint")]
+    Endpoint,
+    #[error("Workers operation timeout must be between 1 millisecond and 1 hour")]
+    Timeout,
+    #[error("Workers socket failed to open")]
+    Socket,
+    #[error(transparent)]
+    Nntp(#[from] nntp::Error),
+    #[cfg(feature = "socks5")]
+    #[error(transparent)]
+    Proxy(#[from] crate::socks5::Error),
+}
+
+#[derive(Debug)]
+pub struct Endpoint {
+    host: String,
+    port: u16,
+}
+
+impl Endpoint {
+    /// Accepts a DNS hostname or an IP address and a nonzero port.
+    pub fn new(host: impl Into<String>, port: u16) -> Result<Self, Error> {
+        let host = host.into();
+        let host = host.strip_suffix('.').unwrap_or(&host);
+        let valid_dns = host.len() <= 253
+            && host.split('.').all(|label| {
+                let bytes = label.as_bytes();
+                bytes.len() <= 63
+                    && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                    && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                    && bytes
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if port == 0 || (!valid_dns && host.parse::<IpAddr>().is_err()) {
+            return Err(Error::Endpoint);
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum Route {
+    DirectTls,
+    #[cfg(feature = "socks5")]
+    Socks5 {
+        proxy: Endpoint,
+        credentials: Option<crate::ProxyCredentials>,
+    },
+}
+
+/// Share one limiter across clients of the same server within the isolate.
+/// A permit covers dialing, the active session, and runtime socket close.
+pub struct ConnectionLimit(Arc<Semaphore>);
+
+impl ConnectionLimit {
+    pub fn new(max: NonZeroU16) -> Self {
+        Self(Arc::new(Semaphore::new(usize::from(max.get()))))
+    }
+
+    fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
+        self.0
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| nntp::Error::LocalConnectionLimit)
+    }
+}
+
+/// NNTP client with an overall deadline for opening and for each batch.
+pub struct Client {
+    client: nntp::Client<Box<dyn Stream>>,
+    timeout: Duration,
+}
+
+impl Client {
+    pub async fn connect(
+        origin: &Endpoint,
+        route: &Route,
+        credentials: Option<&Credentials>,
+        connections: &ConnectionLimit,
+        limits: Limits,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&timeout) {
+            return Err(Error::Timeout);
+        }
+
+        let client = within(timeout, async {
+            let stream: Box<dyn Stream> = match route {
+                Route::DirectTls => Box::new(open(origin, SecureTransport::On, connections).await?),
+                #[cfg(feature = "socks5")]
+                Route::Socks5 { proxy, credentials } => {
+                    let target = crate::socks5::Origin::new(&origin.host, origin.port)?;
+                    let config = crate::socks5::tls_config()?;
+                    let socket = open(proxy, SecureTransport::Off, connections).await?;
+                    Box::new(
+                        crate::socks5::connect(socket, target, credentials.as_ref(), config)
+                            .await?,
+                    )
+                }
+            };
+            Ok::<_, Error>(nntp::Client::connect(stream, credentials, limits).await?)
+        })
+        .await?;
+        Ok(Self { client, timeout })
+    }
+
+    pub async fn pipeline(
+        &mut self,
+        requests: &[Request<'_>],
+    ) -> Result<Vec<Result<Response, nntp::Error>>, nntp::Error> {
+        within(self.timeout, self.client.pipeline(requests)).await
+    }
+
+    pub async fn quit(self) -> Result<(), nntp::Error> {
+        within(self.timeout, self.client.quit()).await
+    }
+}
+
+async fn within<T, E: From<nntp::Error>>(
+    timeout: Duration,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    match select(pin!(operation), pin!(Delay::from(timeout))).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => Err(nntp::Error::Timeout.into()),
+    }
+}
+
+async fn open(
+    endpoint: &Endpoint,
+    security: SecureTransport,
+    limit: &ConnectionLimit,
+) -> Result<OwnedSocket, Error> {
+    let permit = limit.acquire()?;
+    let socket = Socket::builder()
+        .secure_transport(security)
+        .connect(endpoint.host.as_str(), endpoint.port)
+        .map_err(|_| Error::Socket)?;
+    let socket = OwnedSocket(Some((socket, permit)));
+    socket
+        .0
+        .as_ref()
+        .unwrap()
+        .0
+        .opened()
+        .await
+        .map_err(|_| Error::Socket)?;
+    Ok(socket)
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
+
+struct OwnedSocket(Option<(Socket, OwnedSemaphorePermit)>);
+
+impl OwnedSocket {
+    fn io(&mut self) -> Pin<&mut Socket> {
+        Pin::new(&mut self.0.as_mut().unwrap().0)
+    }
+}
+
+impl Drop for OwnedSocket {
+    fn drop(&mut self) {
+        if let Some((mut socket, permit)) = self.0.take() {
+            worker::wasm_bindgen_futures::spawn_local(async move {
+                let _ = socket.close().await;
+                drop(permit);
+            });
+        }
+    }
+}
+
+impl AsyncRead for OwnedSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.io().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OwnedSocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.io().poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io().poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io().poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn endpoint_and_isolate_connection_limit() {
+        assert!(Endpoint::new("origin.test", 0).is_err());
+        assert!(Endpoint::new("origin.test:563", 563).is_err());
+        assert!(Endpoint::new("https://origin.test", 563).is_err());
+        assert_eq!(
+            Endpoint::new("origin.test.", 563).unwrap().host,
+            "origin.test"
+        );
+        assert!(Endpoint::new("::1", 1080).is_ok());
+
+        let limit = ConnectionLimit::new(NonZeroU16::MIN);
+        let first = limit.acquire().unwrap();
+        assert!(matches!(
+            limit.acquire(),
+            Err(nntp::Error::LocalConnectionLimit)
+        ));
+        drop(first);
+        assert!(limit.acquire().is_ok());
+    }
+}

@@ -1,0 +1,308 @@
+//! SOCKS5 negotiation followed by TLS authenticated for the origin host.
+
+use thiserror::Error;
+
+/// Credentials for SOCKS5 username/password authentication. The SOCKS5
+/// protocol sends these to the proxy before the origin TLS handshake.
+pub struct ProxyCredentials {
+    username: String,
+    password: String,
+}
+
+impl ProxyCredentials {
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Result<Self, Error> {
+        let credentials = Self {
+            username: username.into(),
+            password: password.into(),
+        };
+        if ![&credentials.username, &credentials.password]
+            .into_iter()
+            .all(|s| (1..=255).contains(&s.len()))
+        {
+            return Err(Error::InvalidCredentials);
+        }
+        Ok(credentials)
+    }
+}
+
+impl std::fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProxyCredentials([redacted])")
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("SOCKS5 username and password must each be 1 to 255 bytes")]
+    InvalidCredentials,
+    #[error("SOCKS5 origin must be a DNS name and a nonzero port")]
+    InvalidOrigin,
+    #[error("SOCKS5 proxy did not accept the configured authentication method")]
+    Method,
+    #[error("SOCKS5 proxy rejected the login")]
+    Authentication,
+    #[error("SOCKS5 proxy rejected CONNECT (status {0})")]
+    Rejected(u8),
+    #[error("invalid SOCKS5 reply")]
+    Framing,
+    #[error("SOCKS5 I/O error: {0}")]
+    Io(std::io::ErrorKind),
+    #[error("TLS with the origin failed")]
+    Tls,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod tunnel {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio_rustls::rustls::{self, pki_types::ServerName};
+
+    use super::{Error, ProxyCredentials};
+
+    pub(crate) struct Origin {
+        name: ServerName<'static>,
+        port: u16,
+    }
+
+    impl Origin {
+        pub(crate) fn new(host: &str, port: u16) -> Result<Self, Error> {
+            let host = host.strip_suffix('.').unwrap_or(host);
+            if port == 0 || host.len() > 253 {
+                return Err(Error::InvalidOrigin);
+            }
+            let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::InvalidOrigin)?;
+            if !matches!(name, ServerName::DnsName(_)) {
+                return Err(Error::InvalidOrigin);
+            }
+            Ok(Self { name, port })
+        }
+
+        fn domain(&self) -> &[u8] {
+            match &self.name {
+                ServerName::DnsName(host) => host.as_ref().as_bytes(),
+                _ => unreachable!("origin validated as a DNS name"),
+            }
+        }
+    }
+
+    pub(crate) fn tls_config() -> Result<rustls::ClientConfig, Error> {
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth())
+    }
+
+    /// The returned stream is available only after the verified TLS handshake.
+    pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        origin: Origin,
+        credentials: Option<&ProxyCredentials>,
+        config: rustls::ClientConfig,
+    ) -> Result<tokio_rustls::client::TlsStream<S>, Error> {
+        negotiate(&mut stream, &origin, credentials).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(origin.name, stream)
+            .await
+            .map_err(|_| Error::Tls)
+    }
+
+    async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        origin: &Origin,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<(), Error> {
+        let method = if credentials.is_some() { 2 } else { 0 };
+        write(stream, &[5, 1, method]).await?;
+        let mut selected = [0; 2];
+        read(stream, &mut selected).await?;
+        if selected[0] != 5 {
+            return Err(Error::Framing);
+        }
+        if selected[1] != method {
+            return Err(Error::Method);
+        }
+
+        if let Some(credentials) = credentials {
+            let user = credentials.username.as_bytes();
+            let pass = credentials.password.as_bytes();
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.extend_from_slice(&[1, user.len() as u8]);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            write(stream, &auth).await?;
+            let mut reply = [0; 2];
+            read(stream, &mut reply).await?;
+            if reply[0] != 1 {
+                return Err(Error::Framing);
+            }
+            if reply[1] != 0 {
+                return Err(Error::Authentication);
+            }
+        }
+
+        let host = origin.domain();
+        let mut request = Vec::with_capacity(host.len() + 7);
+        request.extend_from_slice(&[5, 1, 0, 3, host.len() as u8]);
+        request.extend_from_slice(host);
+        request.extend_from_slice(&origin.port.to_be_bytes());
+        write(stream, &request).await?;
+
+        let mut reply = [0; 4];
+        read(stream, &mut reply).await?;
+        if reply[0] != 5 || reply[2] != 0 {
+            return Err(Error::Framing);
+        }
+        if reply[1] != 0 {
+            return Err(Error::Rejected(reply[1]));
+        }
+        let addr_len = match reply[3] {
+            1 => 4,
+            3 => match stream.read_u8().await.map_err(io_error)? {
+                0 => return Err(Error::Framing),
+                len => usize::from(len),
+            },
+            4 => 16,
+            _ => return Err(Error::Framing),
+        };
+        read(stream, &mut [0; 257][..addr_len + 2]).await
+    }
+
+    async fn write(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(), Error> {
+        stream.write_all(bytes).await.map_err(io_error)?;
+        stream.flush().await.map_err(io_error)
+    }
+
+    async fn read(stream: &mut (impl AsyncRead + Unpin), bytes: &mut [u8]) -> Result<(), Error> {
+        stream.read_exact(bytes).await.map_err(io_error)?;
+        Ok(())
+    }
+
+    fn io_error(error: std::io::Error) -> Error {
+        Error::Io(error.kind())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+        #[cfg_attr(not(target_arch = "wasm32"), test)]
+        fn tls_uses_dns_and_can_initialize_the_default_verifier() {
+            for host in ["127.0.0.1", "::1", "", "https://example.test", "a b"] {
+                assert!(matches!(Origin::new(host, 563), Err(Error::InvalidOrigin)));
+            }
+            assert!(Origin::new("origin.test", 0).is_err());
+            let origin = Origin::new("origin.test.", 563).unwrap();
+            assert_eq!(origin.domain(), b"origin.test");
+            let config = tls_config().unwrap();
+            let client = rustls::ClientConnection::new(Arc::new(config), origin.name).unwrap();
+            assert!(client.is_handshaking());
+            assert!(ProxyCredentials::new("user", "").is_err());
+            assert!(ProxyCredentials::new("user", "a".repeat(256)).is_err());
+            assert!(
+                !format!("{:?}", ProxyCredentials::new("user", "secret").unwrap())
+                    .contains("secret")
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        mod native {
+            use super::*;
+            use tokio::io::{duplex, DuplexStream};
+
+            async fn expect(peer: &mut DuplexStream, expected: &[u8]) {
+                let mut bytes = vec![0; expected.len()];
+                peer.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, expected);
+            }
+
+            #[tokio::test]
+            async fn negotiates_auth_and_consumes_only_the_socks_reply() {
+                for bound_address in [
+                    &[1, 127, 0, 0, 1][..],
+                    &[3, 2, b'b', b'd'],
+                    &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                ] {
+                    let (mut stream, mut peer) = duplex(1);
+                    let server = tokio::spawn(async move {
+                        expect(&mut peer, &[5, 1, 2]).await;
+                        peer.write_all(&[5, 2]).await.unwrap();
+                        expect(&mut peer, b"\x01\x04user\x04pass").await;
+                        peer.write_all(&[1, 0]).await.unwrap();
+                        expect(&mut peer, b"\x05\x01\x00\x03\x0borigin.test\x02\x33").await;
+                        peer.write_all(&[5, 0, 0]).await.unwrap();
+                        peer.write_all(bound_address).await.unwrap();
+                        peer.write_all(&[0, 0, 22]).await.unwrap();
+                    });
+                    let target = Origin::new("origin.test", 563).unwrap();
+                    let auth = ProxyCredentials::new("user", "pass").unwrap();
+                    negotiate(&mut stream, &target, Some(&auth)).await.unwrap();
+                    assert_eq!(stream.read_u8().await.unwrap(), 22);
+                    server.await.unwrap();
+                }
+            }
+
+            #[tokio::test]
+            async fn rejects_downgrade_and_proxy_failure() {
+                let target = Origin::new("origin.test", 563).unwrap();
+                let auth = ProxyCredentials::new("user", "pass").unwrap();
+                let (mut stream, mut peer) = duplex(32);
+                let server = tokio::spawn(async move {
+                    expect(&mut peer, &[5, 1, 2]).await;
+                    peer.write_all(&[5, 0]).await.unwrap();
+                    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                });
+                assert_eq!(
+                    negotiate(&mut stream, &target, Some(&auth)).await,
+                    Err(Error::Method)
+                );
+                drop(stream);
+                server.await.unwrap();
+
+                let (mut stream, mut peer) = duplex(32);
+                let server = tokio::spawn(async move {
+                    expect(&mut peer, &[5, 1, 0]).await;
+                    peer.write_all(&[5, 0]).await.unwrap();
+                    expect(&mut peer, b"\x05\x01\x00\x03\x0borigin.test\x02\x33").await;
+                    peer.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                });
+                assert_eq!(
+                    negotiate(&mut stream, &target, None).await,
+                    Err(Error::Rejected(4))
+                );
+                server.await.unwrap();
+            }
+
+            #[tokio::test]
+            async fn rejects_a_plaintext_origin_after_socks_connect() {
+                let (stream, mut peer) = duplex(4096);
+                let server = tokio::spawn(async move {
+                    expect(&mut peer, &[5, 1, 0]).await;
+                    peer.write_all(&[5, 0]).await.unwrap();
+                    expect(&mut peer, b"\x05\x01\x00\x03\x0borigin.test\x02\x33").await;
+                    peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    assert_eq!(peer.read_u8().await.unwrap(), 22); // TLS handshake record.
+                    peer.write_all(b"200 plaintext NNTP\r\n").await.unwrap();
+                });
+                let target = Origin::new("origin.test", 563).unwrap();
+                assert!(matches!(
+                    connect(stream, target, None, tls_config().unwrap()).await,
+                    Err(Error::Tls)
+                ));
+                server.await.unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use tunnel::{connect, tls_config, Origin};

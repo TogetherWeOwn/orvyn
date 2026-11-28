@@ -52,7 +52,10 @@ mod tests {
     #[test]
     fn defaults_when_unset_or_blank() {
         assert_eq!(AppBranding::default().app_name, "NZB Worker");
-        assert_eq!(AppBranding::from_configured_name(None).app_name, "NZB Worker");
+        assert_eq!(
+            AppBranding::from_configured_name(None).app_name,
+            "NZB Worker"
+        );
         assert_eq!(
             AppBranding::from_configured_name(Some("   ")).app_name,
             "NZB Worker"
