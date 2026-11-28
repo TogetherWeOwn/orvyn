@@ -1,0 +1,317 @@
+use std::io::{self, Read, Seek, SeekFrom};
+
+use crate::{input::Reader, Error, Result, MAX_ENTRIES};
+
+const CENTRAL_LIMIT: u64 = 8 * 1024 * 1024;
+const EOCD: &[u8; 4] = b"PK\x05\x06";
+const ZIP64_END: &[u8; 4] = b"PK\x06\x06";
+const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
+const CENTRAL: &[u8; 4] = b"PK\x01\x02";
+
+pub(super) struct Normalized {
+    reader: Reader,
+    position: u64,
+    directory_start: u64,
+    directory: Vec<u8>,
+}
+
+struct Directory {
+    offset: u64,
+    size: u64,
+    entries: u64,
+    split: bool,
+}
+
+/// Convert ZIP disk-relative metadata to absolute offsets. Member bodies
+/// remain in their original R2 ranges, including entries spanning disks.
+pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
+    let end = read_end(&mut reader)?;
+    if end.size > CENTRAL_LIMIT || end.entries > MAX_ENTRIES as u64 {
+        return Err(Error::Invalid("ZIP directory exceeds metadata limit"));
+    }
+    let archive_size = reader.seek(SeekFrom::End(0))?;
+    if end
+        .offset
+        .checked_add(end.size)
+        .is_none_or(|last| last > archive_size)
+    {
+        return Err(Error::Invalid("ZIP directory extends beyond input"));
+    }
+    if !end.split {
+        return Ok(Normalized {
+            reader,
+            position: 0,
+            directory_start: archive_size,
+            directory: Vec::new(),
+        });
+    }
+    reader.seek(SeekFrom::Start(end.offset))?;
+    let mut directory = Vec::with_capacity(end.size as usize);
+    let mut remaining = end.size;
+    for _ in 0..end.entries {
+        let mut entry = [0; 46];
+        reader.read_exact(&mut entry)?;
+        if &entry[..4] != CENTRAL {
+            return Err(Error::Invalid("ZIP central header signature"));
+        }
+        let name_len = u16_at(&entry, 28) as usize;
+        let extra_len = u16_at(&entry, 30) as usize;
+        let comment_len = u16_at(&entry, 32) as usize;
+        remaining = remaining
+            .checked_sub((46 + name_len + extra_len + comment_len) as u64)
+            .ok_or(Error::Invalid("truncated ZIP directory"))?;
+        let mut variable = vec![0; name_len + extra_len + comment_len];
+        reader.read_exact(&mut variable)?;
+        let (name, rest) = variable.split_at(name_len);
+        let (extra, comment) = rest.split_at(extra_len);
+        let extra = rebase_entry(&reader, &mut entry, extra, end.offset)?;
+        directory.extend(entry);
+        directory.extend(name);
+        directory.extend(extra);
+        directory.extend(comment);
+    }
+    let directory_size = directory.len() as u64;
+    directory.extend(ZIP64_END);
+    directory.extend(44u64.to_le_bytes());
+    directory.extend(45u16.to_le_bytes());
+    directory.extend(45u16.to_le_bytes());
+    directory.extend([0; 8]);
+    directory.extend(end.entries.to_le_bytes());
+    directory.extend(end.entries.to_le_bytes());
+    directory.extend(directory_size.to_le_bytes());
+    directory.extend(end.offset.to_le_bytes());
+    directory.extend(ZIP64_LOCATOR);
+    directory.extend(0u32.to_le_bytes());
+    directory.extend((end.offset + directory_size).to_le_bytes());
+    directory.extend(1u32.to_le_bytes());
+    directory.extend(EOCD);
+    directory.extend([0; 4]);
+    directory.extend([0xff; 12]);
+    directory.extend(0u16.to_le_bytes());
+    Ok(Normalized {
+        reader,
+        position: 0,
+        directory_start: end.offset,
+        directory,
+    })
+}
+
+fn rebase_entry(
+    reader: &Reader,
+    entry: &mut [u8; 46],
+    mut extra: &[u8],
+    directory_start: u64,
+) -> Result<Vec<u8>> {
+    let disk = u16_at(entry, 34);
+    let relative = u32_at(entry, 42);
+    let mut disk_number = u32::from(disk);
+    let mut offset = u64::from(relative);
+    let mut zip64_sizes = Vec::new();
+    let mut rebuilt = Vec::new();
+    let mut saw_zip64 = false;
+    while !extra.is_empty() {
+        if extra.len() < 4 {
+            return Err(Error::Invalid("short ZIP extra field"));
+        }
+        let kind = u16_at(extra, 0);
+        let length = 4 + u16_at(extra, 2) as usize;
+        let (field, rest) = extra
+            .split_at_checked(length)
+            .ok_or(Error::Invalid("short ZIP extra field"))?;
+        extra = rest;
+        if kind != 1 {
+            rebuilt.extend(field);
+            continue;
+        }
+        if saw_zip64 {
+            return Err(Error::Invalid("duplicate ZIP64 extra field"));
+        }
+        saw_zip64 = true;
+        let size_bytes = 8
+            * (usize::from(u32_at(entry, 24) == u32::MAX)
+                + usize::from(u32_at(entry, 20) == u32::MAX));
+        let (sizes, values) = field[4..]
+            .split_at_checked(size_bytes)
+            .ok_or(Error::Invalid("short ZIP64 size field"))?;
+        zip64_sizes.extend(sizes);
+        let mut values = values;
+        if relative == u32::MAX {
+            let (bytes, rest) = values
+                .split_at_checked(8)
+                .ok_or(Error::Invalid("short ZIP64 entry offset"))?;
+            offset = u64_at(bytes, 0);
+            values = rest;
+        }
+        if disk == u16::MAX {
+            disk_number = values
+                .get(..4)
+                .map(|value| u32_at(value, 0))
+                .ok_or(Error::Invalid("short ZIP64 disk number"))?;
+        }
+    }
+    if !saw_zip64
+        && (disk == u16::MAX
+            || relative == u32::MAX
+            || u32_at(entry, 24) == u32::MAX
+            || u32_at(entry, 20) == u32::MAX)
+    {
+        return Err(Error::Invalid("missing ZIP64 entry data"));
+    }
+    let offset = absolute(reader, disk_number, offset)?;
+    if offset >= directory_start {
+        return Err(Error::Invalid("ZIP entry offset overlaps directory"));
+    }
+    entry[34..36].copy_from_slice(&0u16.to_le_bytes());
+    entry[42..46].copy_from_slice(&u32::try_from(offset).unwrap_or(u32::MAX).to_le_bytes());
+    if offset >= u32::MAX as u64 {
+        zip64_sizes.extend(offset.to_le_bytes());
+    }
+    if !zip64_sizes.is_empty() {
+        rebuilt.extend(1u16.to_le_bytes());
+        rebuilt.extend((zip64_sizes.len() as u16).to_le_bytes());
+        rebuilt.extend(zip64_sizes);
+    }
+    let extra_len = u16::try_from(rebuilt.len())
+        .map_err(|_| Error::Invalid("ZIP extra fields exceed limit"))?;
+    entry[30..32].copy_from_slice(&extra_len.to_le_bytes());
+    Ok(rebuilt)
+}
+
+fn read_end(reader: &mut Reader) -> Result<Directory> {
+    let size = reader.seek(SeekFrom::End(0))?;
+    let tail_size = size.min(22 + u64::from(u16::MAX));
+    let mut tail = vec![0; tail_size as usize];
+    reader.seek(SeekFrom::Start(size - tail_size))?;
+    reader.read_exact(&mut tail)?;
+    let position = tail
+        .windows(4)
+        .enumerate()
+        .rev()
+        .find_map(|(index, candidate)| {
+            let bytes = &tail[index..];
+            (candidate == EOCD
+                && bytes.len() >= 22
+                && usize::from(u16_at(bytes, 20)) == bytes.len() - 22)
+                .then_some(index)
+        })
+        .ok_or(Error::Invalid("ZIP end record missing"))?;
+    let record = &tail[position..];
+    let main_position = size - tail_size + position as u64;
+    let end_disk = u16_at(record, 4);
+    let start_disk = u16_at(record, 6);
+    let count = u16_at(record, 10);
+    let central_size = u32_at(record, 12);
+    let offset = u32_at(record, 16);
+    if main_position >= 20 {
+        let mut locator = [0; 20];
+        reader.seek(SeekFrom::Start(main_position - 20))?;
+        reader.read_exact(&mut locator)?;
+        if &locator[..4] == ZIP64_LOCATOR {
+            let last_disk = u32_at(&locator, 4);
+            let disks = u32_at(&locator, 16);
+            let split = disks > 1;
+            check_disks(reader, disks, last_disk, split)?;
+            let offset64 = u64_at(&locator, 8);
+            let zip64_offset = if split {
+                absolute(reader, last_disk, offset64)?
+            } else {
+                offset64
+            };
+            let mut record64 = [0; 56];
+            reader.seek(SeekFrom::Start(zip64_offset))?;
+            reader.read_exact(&mut record64)?;
+            if &record64[..4] != ZIP64_END {
+                return Err(Error::Invalid("ZIP64 end record missing"));
+            }
+            let start_disk = u32_at(&record64, 20);
+            let offset = u64_at(&record64, 48);
+            return Ok(Directory {
+                offset: if split {
+                    absolute(reader, start_disk, offset)?
+                } else {
+                    offset
+                },
+                size: u64_at(&record64, 40),
+                entries: u64_at(&record64, 32),
+                split,
+            });
+        }
+    }
+    let split = end_disk > 0;
+    check_disks(reader, u32::from(end_disk) + 1, u32::from(end_disk), split)?;
+    Ok(Directory {
+        offset: if split {
+            absolute(reader, u32::from(start_disk), u64::from(offset))?
+        } else {
+            u64::from(offset)
+        },
+        size: u64::from(central_size),
+        entries: u64::from(count),
+        split,
+    })
+}
+
+fn check_disks(reader: &Reader, total: u32, end: u32, split: bool) -> Result<()> {
+    if end.checked_add(1) != Some(total)
+        || (split && total as usize != reader.volume_offsets().len() - 1)
+    {
+        return Err(Error::Invalid("missing or out-of-order ZIP volumes"));
+    }
+    Ok(())
+}
+
+fn absolute(reader: &Reader, disk: u32, offset: u64) -> Result<u64> {
+    let ranges = reader.volume_offsets();
+    let disk = disk as usize;
+    let end = ranges
+        .get(disk + 1)
+        .ok_or(Error::Invalid("missing ZIP volume"))?;
+    ranges[disk]
+        .checked_add(offset)
+        .filter(|absolute| absolute <= end)
+        .ok_or(Error::Invalid("ZIP volume offset"))
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+impl Read for Normalized {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let count = if self.position < self.directory_start {
+            let limit = (self.directory_start - self.position).min(out.len() as u64) as usize;
+            self.reader.seek(SeekFrom::Start(self.position))?;
+            self.reader.read(&mut out[..limit])?
+        } else {
+            let offset = self.position - self.directory_start;
+            if offset >= self.directory.len() as u64 {
+                return Ok(0);
+            }
+            (&self.directory[offset as usize..]).read(out)?
+        };
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for Normalized {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => {
+                (self.directory_start + self.directory.len() as u64).checked_add_signed(delta)
+            }
+        };
+        self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}

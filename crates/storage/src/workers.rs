@@ -11,8 +11,8 @@ use worker::{
 
 use crate::{
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
-    ByteStream, CleanupJournal, Destination, MultipartStore, Part, Result, StagingStore,
-    StorageError,
+    ByteStream, CleanupJournal, Destination, MultipartStore, Part, RangeStore, Result,
+    StagingStore, StorageError,
 };
 
 pub type WorkerDestination<'a> = Destination<'a, R2Store, S3Store<WorkerHttp>>;
@@ -127,6 +127,38 @@ impl StagingStore for R2Store {
             .delete(key)
             .await
             .map_err(backend("delete staged R2 object"))
+    }
+}
+
+impl RangeStore for R2Store {
+    async fn read_range(&self, key: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
+        use worker::Range;
+
+        crate::range::validate_range(offset, length)?;
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let error = backend("read staged R2 range");
+        let object = self
+            .0
+            .get(key)
+            .range(Range::OffsetWithLength {
+                offset,
+                length: length as u64,
+            })
+            .execute()
+            .await
+            .map_err(error)?
+            .ok_or(StorageError::MissingObject)?;
+        let body = object.body().ok_or(StorageError::MissingObject)?;
+        let bytes = body.bytes().await.map_err(error)?;
+        if bytes.len() != length {
+            return Err(StorageError::SizeMismatch {
+                expected: length as u64,
+                actual: bytes.len() as u64,
+            });
+        }
+        Ok(bytes)
     }
 }
 

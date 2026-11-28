@@ -1,5 +1,7 @@
 //! Parse NZB indexes and normalize each file's segments into download order.
 
+pub mod postprocess;
+
 use quick_xml::{events::Event, Reader};
 use roxmltree::{Node, ParsingOptions, TextPos};
 use thiserror::Error;
