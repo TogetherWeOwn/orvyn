@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/core"]
+resolver = "2"
+
+[profile.test.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.release.package.nzb-core]
+opt-level = 3

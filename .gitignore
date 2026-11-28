@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.wrangler/
+.dev.vars
+.dev.vars.*
+node_modules/
+dist/
+.DS_Store
+*.bak
