@@ -280,7 +280,9 @@ fn extracts_paged_rar_and_seven_zip_dictionaries() {
                 assert_eq!(&bytes[..8192], marker);
                 assert_eq!(&bytes[bytes.len() - 8192..], marker);
                 for (i, chunk) in bytes[8192..bytes.len() - 8192]
-                    .chunks_exact(1024 * 1024)
+                    .as_chunks::<{ 1024 * 1024 }>()
+                    .0
+                    .iter()
                     .enumerate()
                 {
                     assert!(chunk.iter().all(|&byte| usize::from(byte) == i + 1));

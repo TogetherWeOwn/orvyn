@@ -250,7 +250,11 @@ mod tests {
         window.copy_forward(PAGE_BYTES - 4, PAGE_BYTES - 1, 9000);
         let mut output = vec![0; 9003];
         window.read(PAGE_BYTES - 4, &mut output);
-        assert!(output.chunks_exact(3).all(|chunk| chunk == b"abc"));
+        assert!(output
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .all(|chunk| chunk == b"abc"));
     }
 
     #[test]
