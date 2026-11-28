@@ -1,3 +1,4 @@
+// Modified to support incremental extraction from committed volumes.
 //! RarArchive: open, parse headers, list members, metadata.
 //!
 //! Supports single-volume and multi-volume archives. For multi-volume
@@ -531,6 +532,18 @@ impl RarArchive {
         } else {
             false
         }
+    }
+
+    /// Check completeness by physical catalog index during incremental extraction.
+    pub fn is_index_extractable(&self, index: usize) -> bool {
+        self.members.get(index).is_some_and(|entry| {
+            !entry.file_header.split_before
+                && !entry.file_header.split_after
+                && entry
+                    .segments
+                    .iter()
+                    .all(|segment| self.has_volume(segment.volume_index))
+        })
     }
 
     /// List which volume indices are still needed for a member.

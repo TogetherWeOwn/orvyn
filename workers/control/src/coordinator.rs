@@ -6,7 +6,7 @@ use worker::{durable_object, DurableObject, Env, Method, Request, Response, Resu
 
 use crate::{
     db::{Db, Job, Journal, Upload},
-    error,
+    error, integrations,
     pipeline::index_key,
     runtime::Workflow,
 };
@@ -22,12 +22,16 @@ pub struct NewJob {
     pub priority: i32,
     pub bytes: u64,
     pub xml: String,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Add(NewJob),
+    Wake,
+    PollFeeds,
     Pause { id: Option<String>, paused: bool },
     Delete { id: String, history: bool },
 }
@@ -51,36 +55,12 @@ impl DurableObject for QueueCoordinator {
         let db = Db::new(&self.env)?;
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
-            Command::Add(job) => {
-                let id = job.id.as_str();
-                db.sql("INSERT INTO jobs (id, name, category, priority, bytes, state, hidden) VALUES (?, ?, ?, ?, ?, 'ingesting', 1)",
-                    &[id.into(), job.name.into(), job.category.into(), job.priority.into(), (job.bytes as f64).into()])?
-                    .run().await?;
-                let write = self
-                    .env
-                    .bucket("STAGING")?
-                    .put(index_key(id), job.xml.into_bytes())
-                    .execute()
-                    .await;
-                if write.is_err() {
-                    db.sql("UPDATE jobs SET state = 'deleted', cleanup = 1 WHERE id = ? AND state = 'ingesting'",
-                        &[id.into()])?.run().await?;
-                    return Err(error("could not store the NZB"));
-                }
-                db.sql(
-                    "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
-                    &[
-                        if job.priority == -2 {
-                            "paused"
-                        } else {
-                            "queued"
-                        }
-                        .into(),
-                        id.into(),
-                    ],
-                )?
-                .run()
-                .await?;
+            Command::Add(job) => self.add(&db, job).await?,
+            Command::Wake => true,
+            Command::PollFeeds => {
+                db.0.prepare("UPDATE feed_poll SET next_poll = 0")
+                    .run()
+                    .await?;
                 true
             }
             Command::Pause { id: None, paused } => {
@@ -134,6 +114,47 @@ impl DurableObject for QueueCoordinator {
 }
 
 impl QueueCoordinator {
+    pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
+        let id = job.id.as_str();
+        let inserted = db.sql(
+            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint)
+             VALUES (?, ?, ?, ?, ?, 'ingesting', 1, ?)",
+            &[id.into(), job.name.into(), job.category.into(), job.priority.into(),
+              (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
+        )?.run().await?;
+        if !changed(inserted)? {
+            return Ok(false);
+        }
+        let write = self
+            .env
+            .bucket("STAGING")?
+            .put(index_key(id), job.xml.into_bytes())
+            .execute()
+            .await;
+        if write.is_err() {
+            db.sql(
+                "UPDATE jobs SET state = 'deleted', cleanup = 1 WHERE id = ? AND state = 'ingesting'",
+                &[id.into()],
+            )?.run().await?;
+            return Err(error("could not store the NZB"));
+        }
+        db.sql(
+            "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
+            &[
+                if job.priority == -2 {
+                    "paused"
+                } else {
+                    "queued"
+                }
+                .into(),
+                id.into(),
+            ],
+        )?
+        .run()
+        .await?;
+        Ok(true)
+    }
+
     async fn wake(&self, delay: Duration) -> Result<()> {
         let storage = self.state.storage();
         let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
@@ -160,6 +181,8 @@ impl QueueCoordinator {
             self.cleanup(db, id).await?;
         }
 
+        let pending_notifications = integrations::deliver(&self.env, db).await?;
+        let polled = integrations::poll(self, &self.env, db).await?;
         let paused = db.paused().await?;
         let active = if let Some(active) = db.active().await? {
             Some(active)
@@ -182,7 +205,7 @@ impl QueueCoordinator {
                 db.0.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
                     .first::<String>(Some("id"))
                     .await?;
-            Ok(cleaning.is_some() || ingesting.is_some())
+            Ok(cleaning.is_some() || ingesting.is_some() || pending_notifications || polled)
         }
     }
 
@@ -288,13 +311,31 @@ impl QueueCoordinator {
                 return Ok(());
             }
             store.0.delete(index_key(id)).await?;
-            db.sql(
+            let mut statements = Vec::new();
+            if matches!(job.state.as_str(), "completed" | "failed") {
+                let settings = crate::config::snapshot(&self.env, db, id).await?;
+                for hook in settings.webhooks.iter().filter(|hook| {
+                    if job.state == "completed" {
+                        hook.completed
+                    } else {
+                        hook.failed
+                    }
+                }) {
+                    statements.push(db.sql(
+                        "INSERT OR IGNORE INTO notification_outbox (job_id, hook, sealed)
+                         SELECT id, ?, snapshot FROM jobs WHERE id = ? AND cleanup = 1 AND snapshot IS NOT NULL",
+                        &[hook.name.as_str().into(), id.into()],
+                    )?);
+                }
+            }
+            statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL,
                  finished = coalesce(finished, unixepoch()),
                  phase = CASE state WHEN 'completed' THEN 'Completed' WHEN 'failed' THEN 'Failed' ELSE 'Deleted' END
                  WHERE id = ? AND cleanup = 1",
                 &[id.into()],
-            )?.run().await?;
+            )?);
+            db.0.batch(statements).await?;
         } else {
             for entry in uploads {
                 if let Some(upload) = entry.upload_id {

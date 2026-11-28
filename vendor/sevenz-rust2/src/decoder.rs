@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 use std::{io, io::Read};
 
 #[cfg(feature = "bzip2")]
@@ -108,6 +109,26 @@ pub fn add_decoder<I: Read>(
     max_mem_limit_kb: usize,
     threads: u32,
 ) -> Result<Decoder<I>, Error> {
+    add_decoder_paged(
+        input,
+        uncompressed_len,
+        coder,
+        password,
+        max_mem_limit_kb,
+        threads,
+        None,
+    )
+}
+
+pub(crate) fn add_decoder_paged<I: Read>(
+    input: I,
+    uncompressed_len: u64,
+    coder: &Coder,
+    password: &Password,
+    max_mem_limit_kb: usize,
+    threads: u32,
+    window: Option<&(usize, nzb_window::WindowFactory)>,
+) -> Result<Decoder<I>, Error> {
     let method = EncoderMethod::by_id(coder.encoder_method_id());
     let method = if let Some(m) = method {
         m
@@ -138,6 +159,9 @@ pub fn add_decoder<I: Read>(
             let mut lz =
                 LzmaReader::new_with_props(input, uncompressed_len, props, dict_size, None)
                     .map_err(|e| Error::bad_password(e, !password.is_empty()))?;
+            if let Some((threshold, factory)) = window {
+                lz.page_large_window(*threshold, factory)?;
+            }
             // Raw 7z LZMA commonly omits an end marker, so its declared size is
             // required for termination. Do not merely trust it: require the
             // range coder to be in a valid terminal state at that boundary.
@@ -157,8 +181,12 @@ pub fn add_decoder<I: Read>(
                 });
             }
 
-            let lz = if threads < 2 {
-                Decoder::Lzma2(Box::new(Lzma2Reader::new(input, dic_size, None)))
+            let lz = if threads < 2 || window.is_some() {
+                let mut reader = Lzma2Reader::new(input, dic_size, None);
+                if let Some((threshold, factory)) = window {
+                    reader.page_large_window(*threshold, factory)?;
+                }
+                Decoder::Lzma2(Box::new(reader))
             } else {
                 Decoder::Lzma2Mt(Box::new(Lzma2ReaderMt::new(input, dic_size, None, threads)))
             };

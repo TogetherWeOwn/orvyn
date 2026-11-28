@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 use alloc::vec::Vec;
 
 use crate::{Read, error_invalid_data, error_other, error_out_of_memory};
@@ -23,6 +24,8 @@ pub(crate) struct LzSpeculation {
 #[derive(Default)]
 pub(crate) struct LzDecoder {
     buf: Vec<u8>,
+    #[cfg(feature = "std")]
+    paged: Option<nzb_window::PagedWindow>,
     buf_size: usize,
     start: usize,
     pos: usize,
@@ -59,6 +62,18 @@ impl LzDecoder {
         }
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn dictionary_size(&self) -> usize {
+        self.buf_size
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn page_window(&mut self, factory: &nzb_window::WindowFactory) -> crate::Result<()> {
+        debug_assert_eq!(self.pos, 0);
+        self.paged = Some(factory(self.buf_size)?);
+        Ok(())
+    }
+
     /// Grows the preset buffer to the dictionary size on first use.
     /// Returns an out of memory error if reservation fails.
     ///
@@ -80,6 +95,10 @@ impl LzDecoder {
     /// never past `buf_size`.
     #[inline]
     fn grow_to(&mut self, len: usize) -> crate::Result<()> {
+        #[cfg(feature = "std")]
+        if let Some(window) = &self.paged {
+            return window.status();
+        }
         if len <= self.buf.len() {
             return Ok(());
         }
@@ -108,6 +127,10 @@ impl LzDecoder {
         self.limit = 0;
         // `get_byte` at position 0 reads the last byte of the window. Bytes past
         // `buf.len()` were never written and already read as zero.
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            window.reset();
+        }
         if let Some(last) = self.buf.get_mut(self.buf_size - 1) {
             *last = 0;
         }
@@ -130,7 +153,7 @@ impl LzDecoder {
         self.pos
     }
 
-    pub(crate) fn get_byte(&self, dist: usize) -> u8 {
+    pub(crate) fn get_byte(&mut self, dist: usize) -> u8 {
         let offset = if dist >= self.pos {
             self.buf_size
                 .saturating_add(self.pos)
@@ -140,10 +163,21 @@ impl LzDecoder {
             self.pos.saturating_sub(dist).saturating_sub(1)
         };
 
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            return window.byte(offset);
+        }
         self.buf.get(offset).copied().unwrap_or(0)
     }
 
     pub(crate) fn put_byte(&mut self, b: u8) {
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            window.put(self.pos, b);
+            self.pos += 1;
+            self.full = self.full.max(self.pos);
+            return;
+        }
         self.buf[self.pos] = b;
         self.pos += 1;
         if self.full < self.pos {
@@ -158,6 +192,20 @@ impl LzDecoder {
         let mut left = usize::min(self.limit - self.pos, len);
         self.pending_len = len - left;
         self.pending_dist = dist;
+
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            let mut source = (self.buf_size + self.pos - dist - 1) % self.buf_size;
+            while left != 0 {
+                let count = left.min(self.buf_size - source);
+                window.copy_forward(source, self.pos, count);
+                self.pos += count;
+                source = (source + count) % self.buf_size;
+                left -= count;
+            }
+            self.full = self.full.max(self.pos);
+            return window.status();
+        }
 
         let back = if self.pos < dist + 1 {
             // The distance wraps around to the end of the cyclic dictionary
@@ -220,6 +268,19 @@ impl LzDecoder {
     ) -> crate::Result<()> {
         let copy_size = (self.buf_size - self.pos).min(len);
         self.grow_to(self.pos + copy_size)?;
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            let mut buffer = [0; 8192];
+            for offset in (0..copy_size).step_by(buffer.len()) {
+                let count = buffer.len().min(copy_size - offset);
+                in_data.read_exact(&mut buffer[..count])?;
+                window.write(self.pos + offset, &buffer[..count]);
+                window.status()?;
+            }
+            self.pos += copy_size;
+            self.full = self.full.max(self.pos);
+            return Ok(());
+        }
         let buf = &mut self.buf[self.pos..(self.pos + copy_size)];
         in_data.read_exact(buf)?;
         self.pos += copy_size;
@@ -271,6 +332,15 @@ impl LzDecoder {
             saved
                 .try_reserve_exact(end - self.pos)
                 .map_err(|_| error_out_of_memory("speculation backup too large"))?;
+            #[cfg(feature = "std")]
+            if let Some(window) = &mut self.paged {
+                saved.resize(end - self.pos, 0);
+                window.read(self.pos, &mut saved);
+                window.status()?;
+            } else {
+                saved.extend_from_slice(&self.buf[self.pos..end]);
+            }
+            #[cfg(not(feature = "std"))]
             saved.extend_from_slice(&self.buf[self.pos..end]);
         }
 
@@ -298,6 +368,13 @@ impl LzDecoder {
         self.limit = spec.limit;
         self.pending_len = spec.pending_len;
         self.pending_dist = spec.pending_dist;
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            window.write(spec.pos, &spec.saved);
+        } else {
+            self.buf[spec.pos..spec.pos + spec.saved.len()].copy_from_slice(&spec.saved);
+        }
+        #[cfg(not(feature = "std"))]
         self.buf[spec.pos..spec.pos + spec.saved.len()].copy_from_slice(&spec.saved);
         self.spec_end = None;
     }
@@ -325,6 +402,17 @@ impl LzDecoder {
 
         if self.pos == self.buf_size {
             self.pos = 0;
+        }
+
+        #[cfg(feature = "std")]
+        if let Some(window) = &mut self.paged {
+            let dst = out
+                .get_mut(out_off..(out_off + copy_size))
+                .ok_or(error_invalid_data("invalid destination range"))?;
+            window.read(self.start, dst);
+            window.status()?;
+            self.start = self.pos;
+            return Ok(copy_size);
         }
 
         let src = self

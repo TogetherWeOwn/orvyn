@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::AsyncFnOnce,
     pin::pin,
+    rc::Rc,
     time::Duration,
 };
 
@@ -26,6 +27,8 @@ use crate::{
     runtime::{step, WorkflowStep},
 };
 
+mod direct;
+
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
@@ -47,13 +50,24 @@ pub fn index_key(id: &str) -> String {
     format!("_indexes/{id}.nzb")
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Artifact {
     scope: String,
     key: String,
     name: String,
     bytes: u64,
     complete: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FilePlan {
+    bytes: u64,
+    hint: String,
+}
+
+enum Unpack<'a> {
+    Ready(&'a Archive),
+    Rar(&'a direct::PlannedArchive, &'a direct::Ready),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,7 +184,7 @@ impl Pipeline {
         }
     }
 
-    async fn ingest(&self) -> Result<Option<Vec<u64>>> {
+    async fn ingest(&self) -> Result<Option<Vec<FilePlan>>> {
         self.phase("Reading NZB", async |context| {
             let index = context.index().await?;
             if index.files().len() > MAX_FILES {
@@ -179,7 +193,10 @@ impl Pipeline {
             Ok(index
                 .files()
                 .iter()
-                .map(nzb_index::NzbFile::total_bytes)
+                .map(|file| FilePlan {
+                    bytes: file.total_bytes(),
+                    hint: subject_filename(&file.subject).unwrap_or_default().into(),
+                })
                 .collect())
         })
         .await
@@ -211,11 +228,12 @@ impl Pipeline {
         &self,
         number: usize,
         part: u16,
-        scope: &str,
-        upload: &str,
+        multipart: (&str, &str),
         prior: u64,
         cursor: download::Cursor,
+        concurrent: bool,
     ) -> Result<Option<PartReceipt>> {
+        let (scope, upload) = multipart;
         self.phase("Downloading", async |context| {
             let index = context.index().await?;
             let file = index
@@ -223,8 +241,15 @@ impl Pipeline {
                 .get(number)
                 .ok_or_else(|| error("missing indexed file"))?;
             let settings = config::snapshot(&self.env, context.db, &self.id).await?;
-            let data =
-                download::next_part(&self.env, context, file, &settings.servers, cursor).await?;
+            let data = download::next_part(
+                &self.env,
+                context,
+                file,
+                &settings.servers,
+                cursor,
+                concurrent,
+            )
+            .await?;
             let etag = if data.body.is_empty() {
                 None
             } else if context.cancel.is_cancelled() {
@@ -289,17 +314,18 @@ impl Pipeline {
                 .await?;
 
             let complete = cursor.meta.is_some() && !cursor.partial;
-            let name = if let Some(meta) = cursor.meta {
-                meta.name
-            } else {
+            let name = cursor.meta.map(|meta| meta.name).unwrap_or_default();
+            let name = if name.is_empty() || !name.contains('.') {
                 let index = context.index().await?;
                 index
                     .files()
                     .get(number)
-                    .and_then(|file| file.subject.split('"').nth(1))
-                    .filter(|name| safe_name(name))
-                    .unwrap_or_default()
+                    .and_then(|file| subject_filename(&file.subject))
+                    .filter(|hint| name.is_empty() || recognized_filename(hint))
+                    .unwrap_or(&name)
                     .to_owned()
+            } else {
+                name
             };
             Ok(Artifact {
                 scope,
@@ -314,22 +340,44 @@ impl Pipeline {
 
     async fn verify(&self, downloads: Vec<Artifact>) -> Result<Option<Vec<Artifact>>> {
         self.phase("Verifying and repairing", async |context| {
+            use nzb_storage::RangeStore;
             let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<String, Vec<StagedArtifact>>::new();
             let mut unknown = 0usize;
-            for artifact in downloads {
-                if artifact.name.is_empty() {
-                    unknown += 1;
+            for mut artifact in downloads {
+                if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
                 }
-                if let Some(base) = parity_name(&artifact.name) {
-                    if artifact.bytes != 0 {
-                        parity
-                            .entry(base)
-                            .or_default()
-                            .push(context.open(&artifact).await?);
+                if artifact.bytes != 0 {
+                    let staged = context.open(&artifact).await?;
+                    let prefix = context
+                        .store
+                        .read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
+                        .await
+                        .map_err(storage_error)?;
+                    if let Some(id) = nzb_par2::probe_set_id(&prefix) {
+                        let id = hex_bytes(&id);
+                        parity.entry(id).or_default().push(staged);
+                        continue;
                     }
-                } else if files.insert(artifact.name.clone(), artifact).is_some() {
+                    if let Some(base) = parity_name(&artifact.name) {
+                        parity.entry(base).or_default().push(staged);
+                        continue;
+                    }
+                    if !recognized_filename(&artifact.name) {
+                        if let Some(extension) = signature_extension(&prefix) {
+                            artifact.name = format!(
+                                "{}.{extension}",
+                                artifact.scope.rsplit('-').next().unwrap_or("file")
+                            );
+                        }
+                    }
+                }
+                if artifact.name.is_empty() {
+                    unknown += 1;
+                    artifact.name = format!("unknown-{}", artifact.scope);
+                }
+                if files.insert(artifact.name.clone(), artifact).is_some() {
                     return Err(error("duplicate downloaded filename"));
                 }
             }
@@ -344,6 +392,7 @@ impl Pipeline {
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
                     Err(err) => return Err(error(err.to_string())),
                 };
+                match_parity_names(context, &set, &mut files, &mut unknown).await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -390,9 +439,6 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
-                        if !files.contains_key(&name) {
-                            unknown = unknown.saturating_sub(1);
-                        }
                         files.insert(
                             name.clone(),
                             Artifact {
@@ -422,56 +468,119 @@ impl Pipeline {
         .await
     }
 
-    async fn unpack(&self, number: usize, archive: Archive) -> Result<Option<bool>> {
-        self.phase("Extracting archives", async |context| {
-            let scope = format!("{}-unpack{number}", self.id);
-            let journal = context.journal();
-            let mut job = context.fresh(&journal, &scope).await?;
-            let mut volumes = Vec::new();
-            for volume in &archive.volumes {
-                volumes.push(context.open(volume).await?);
-            }
-            let index = context.index().await?;
-            let password = index
-                .metadata
-                .iter()
-                .find(|entry| entry.kind.eq_ignore_ascii_case("password"))
-                .map(|entry| entry.value.clone());
-            let entries = nzb_unpack::stage_archive(
-                &context.store,
-                &mut job,
-                &volumes.iter().collect::<Vec<_>>(),
-                &archive.prefix,
-                |_| password,
-                &context.cancel,
-            )
-            .await
-            .map_err(|e| error(e.to_string()))?;
-            let artifacts: Vec<_> = entries
-                .into_iter()
-                .map(|(name, artifact)| Artifact {
-                    scope: scope.clone(),
-                    key: format!("unpacked/{name}"),
-                    name,
-                    bytes: artifact.bytes(),
-                    complete: true,
-                })
-                .collect();
-            let manifest = serde_json::to_vec(&artifacts)
-                .map_err(|_| error("could not record archive output"))?;
-            if manifest.len() > MAX_MANIFEST || artifacts.is_empty() {
-                return Err(error("empty or oversized archive output manifest"));
-            }
-            // A manifest is bounded metadata. File payloads always use staging multipart writes.
-            let key = manifest_key(&scope);
-            journal.track(&key, None).await.map_err(storage_error)?;
-            context.store.0.put(key, manifest).execute().await?;
-            Ok(true)
-        })
+    async fn unpack(&self, scope: &str, archive: Unpack<'_>, direct: bool) -> Result<Option<bool>> {
+        self.phase(
+            if direct {
+                "Direct Unpack"
+            } else {
+                "Extracting archives"
+            },
+            async |context| {
+                let journal = context.journal();
+                let mut volumes = Vec::new();
+                let prefix = match &archive {
+                    Unpack::Ready(archive) => {
+                        for volume in &archive.volumes {
+                            volumes.push(context.open(volume).await?);
+                        }
+                        &archive.prefix
+                    }
+                    Unpack::Rar(plan, _) => &plan.archive.prefix,
+                };
+                let index = context.index().await?;
+                let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+                let mut seen = BTreeSet::new();
+                let mut passwords = index
+                    .metadata
+                    .iter()
+                    .filter(|entry| {
+                        entry.kind.eq_ignore_ascii_case("password")
+                            && !entry.value.is_empty()
+                            && entry.value.len() <= 256
+                    })
+                    .map(|entry| entry.value.as_str())
+                    .take(4);
+                let first = passwords.next();
+                let candidates = std::iter::once(first)
+                    .chain(passwords.map(Some))
+                    .chain(
+                        settings
+                            .passwords
+                            .iter()
+                            .flatten()
+                            .map(|password| Some(password.as_str())),
+                    )
+                    .filter(|password| seen.insert(*password));
+                let mut candidates = candidates.peekable();
+                let volumes = volumes.iter().collect::<Vec<_>>();
+                let entries = loop {
+                    let pool = crate::window::DictionaryPool::new(&self.env, direct)?;
+                    let password = candidates.next().expect("at least one attempt");
+                    let mut job = context.fresh(&journal, scope).await?;
+                    let entries = match archive {
+                        Unpack::Ready(_) => {
+                            nzb_unpack::stage_archive_with_pool(
+                                &context.store,
+                                &mut job,
+                                &volumes,
+                                prefix,
+                                |_| password.map(str::to_owned),
+                                &context.cancel,
+                                Some(&pool),
+                            )
+                            .await
+                        }
+                        Unpack::Rar(plan, files) => {
+                            nzb_unpack::stage_streaming_rar(
+                                &context.store,
+                                &mut job,
+                                &direct::DirectVolumes {
+                                    context,
+                                    files,
+                                    plan,
+                                },
+                                prefix,
+                                password.map(str::to_owned),
+                                &context.cancel,
+                                &pool,
+                            )
+                            .await
+                        }
+                    };
+                    pool.close().await;
+                    match entries {
+                        Ok(entries) => break entries,
+                        Err(err) if err.is_password_error() && candidates.peek().is_some() => {}
+                        Err(err) => return Err(error(err.to_string())),
+                    }
+                };
+                let mut artifacts: Vec<_> = entries
+                    .into_iter()
+                    .map(|(name, artifact)| Artifact {
+                        scope: scope.into(),
+                        key: format!("unpacked/{name}"),
+                        name,
+                        bytes: artifact.bytes(),
+                        complete: true,
+                    })
+                    .collect();
+                normalize_archive_outputs(context, &mut artifacts, prefix).await?;
+                let manifest = serde_json::to_vec(&artifacts)
+                    .map_err(|_| error("could not record archive output"))?;
+                if manifest.len() > MAX_MANIFEST || artifacts.is_empty() {
+                    return Err(error("empty or oversized archive output manifest"));
+                }
+                // A manifest is bounded metadata. File payloads always use staging multipart writes.
+                let key = manifest_key(scope);
+                journal.track(&key, None).await.map_err(storage_error)?;
+                context.store.0.put(key, manifest).execute().await?;
+                Ok(true)
+            },
+        )
         .await
     }
 
-    async fn output(&self, scope: Option<usize>, singles: Vec<Artifact>) -> Result<Option<String>> {
+    async fn output(&self, scope: Option<&str>, singles: Vec<Artifact>) -> Result<Option<String>> {
         self.phase("Publishing", async |context| {
             let job = context
                 .db
@@ -479,7 +588,13 @@ impl Pipeline {
                 .await?
                 .ok_or_else(|| error("missing job"))?;
             let settings = config::snapshot(&self.env, context.db, &self.id).await?;
-            let root = format!("{}/{}-{}", job.category, job.name, self.id);
+            let directory = settings
+                .category_rules
+                .get(&job.category)
+                .map(|rule| rule.directory.as_str())
+                .filter(|directory| !directory.is_empty())
+                .unwrap_or(&job.category);
+            let root = format!("{directory}/{}-{}", job.name, self.id);
             let (r2, s3);
             let destination: WorkerDestination<'_> = match &settings.destination {
                 config::Destination::R2 => {
@@ -491,8 +606,8 @@ impl Pipeline {
                     Destination::ExternalS3(&s3)
                 }
             };
-            let artifacts = if let Some(number) = scope {
-                let key = manifest_key(&format!("{}-unpack{number}", self.id));
+            let artifacts = if let Some(scope) = scope {
+                let key = manifest_key(scope);
                 let manifest = context
                     .store
                     .0
@@ -581,7 +696,7 @@ impl PipelineRunner {
 
 async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let cancelled = Outcome { output: None };
-    let Some(sizes) = step(workflow, "read NZB", {
+    let Some(sizes) = step(workflow, "read NZB file plan", {
         let pipeline = pipeline.clone();
         move || {
             let pipeline = pipeline.clone();
@@ -592,10 +707,101 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     else {
         return Ok(cancelled);
     };
-    let mut downloads = Vec::with_capacity(sizes.len());
+    let plans = direct::plan(&sizes);
+    let plans_empty = plans.is_empty();
+    let ready = Rc::new(direct::Ready::new(sizes.len()));
+    let downloads = async {
+        let result = download_all(&pipeline, workflow, &sizes, &ready, !plans_empty).await;
+        ready.finish();
+        result
+    };
+    let direct_unpack = direct::run(&pipeline, workflow, ready.clone(), plans);
+    let (downloads, extracted) = futures_util::future::join(downloads, direct_unpack).await;
+    let Some(downloads) = downloads? else {
+        return Ok(cancelled);
+    };
+
+    let Some(files) = step(workflow, "PAR2 verification and repair", {
+        let pipeline = pipeline.clone();
+        move || {
+            let (pipeline, downloads) = (pipeline.clone(), downloads.clone());
+            async move { pipeline.verify(downloads).await }
+        }
+    })
+    .await?
+    else {
+        return Ok(cancelled);
+    };
+
+    let (archives, singles) = group_archives(files);
+    let mut scopes = Vec::with_capacity(archives.len());
+    for (position, archive) in archives.into_iter().enumerate() {
+        if let Some((_, scope)) = extracted
+            .iter()
+            .find(|(candidate, _)| candidate == &archive)
+        {
+            scopes.push(scope.clone());
+            continue;
+        }
+        let scope = format!("{}-unpack{position}", pipeline.id);
+        let Some(true) = step(workflow, &format!("extract archive {position}"), {
+            let (pipeline, scope) = (pipeline.clone(), scope.clone());
+            move || {
+                let (pipeline, archive, scope) = (pipeline.clone(), archive.clone(), scope.clone());
+                async move {
+                    pipeline
+                        .unpack(&scope, Unpack::Ready(&archive), false)
+                        .await
+                }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        scopes.push(scope);
+    }
+    let Some(mut output) = step(workflow, "publish standalone files", {
+        let pipeline = pipeline.clone();
+        move || {
+            let (pipeline, singles) = (pipeline.clone(), singles.clone());
+            async move { pipeline.output(None, singles).await }
+        }
+    })
+    .await?
+    else {
+        return Ok(cancelled);
+    };
+    for (position, scope) in scopes.into_iter().enumerate() {
+        let Some(path) = step(workflow, &format!("publish archive {position}"), {
+            let pipeline = pipeline.clone();
+            move || {
+                let (pipeline, scope) = (pipeline.clone(), scope.clone());
+                async move { pipeline.output(Some(&scope), Vec::new()).await }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        output = path;
+    }
+    Ok(Outcome {
+        output: Some(output),
+    })
+}
+
+async fn download_all(
+    pipeline: &Pipeline,
+    workflow: &WorkflowStep,
+    files: &[FilePlan],
+    ready: &direct::Ready,
+    concurrent: bool,
+) -> Result<Option<Vec<Artifact>>> {
+    let mut downloads = Vec::with_capacity(files.len());
     let mut offset = 0;
     let mut steps = 0;
-    for (index, bytes) in sizes.into_iter().enumerate() {
+    for (index, file) in files.iter().enumerate() {
         let scope = format!("{}-d{index}", pipeline.id);
         let Some(upload) = step(workflow, &format!("open file {index}"), {
             let (pipeline, scope) = (pipeline.clone(), scope.clone());
@@ -606,7 +812,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         })
         .await?
         else {
-            return Ok(cancelled);
+            return Ok(None);
         };
         let mut cursor = download::Cursor::default();
         let mut parts = Vec::new();
@@ -631,14 +837,21 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     );
                     async move {
                         pipeline
-                            .download_part(index, part, &scope, &upload, offset, cursor)
+                            .download_part(
+                                index,
+                                part,
+                                (&scope, &upload),
+                                offset,
+                                cursor,
+                                concurrent,
+                            )
                             .await
                     }
                 }
             })
             .await?
             else {
-                return Ok(cancelled);
+                return Ok(None);
             };
             cursor = receipt.cursor;
             if let Some(etag) = receipt.etag {
@@ -651,7 +864,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 return Err(error("file exceeds the R2 multipart part limit"));
             }
         }
-        offset += bytes;
+        offset += file.bytes;
         let Some(artifact) = step(workflow, &format!("commit file {index}"), {
             let pipeline = pipeline.clone();
             move || {
@@ -671,66 +884,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         })
         .await?
         else {
-            return Ok(cancelled);
+            return Ok(None);
         };
+        ready.commit(index, &artifact);
         downloads.push(artifact);
     }
 
-    let Some(files) = step(workflow, "PAR2 verification and repair", {
-        let pipeline = pipeline.clone();
-        move || {
-            let (pipeline, downloads) = (pipeline.clone(), downloads.clone());
-            async move { pipeline.verify(downloads).await }
-        }
-    })
-    .await?
-    else {
-        return Ok(cancelled);
-    };
-
-    let (archives, singles) = group_archives(files);
-    let count = archives.len();
-    for (position, archive) in archives.into_iter().enumerate() {
-        let Some(true) = step(workflow, &format!("extract archive {position}"), {
-            let pipeline = pipeline.clone();
-            move || {
-                let (pipeline, archive) = (pipeline.clone(), archive.clone());
-                async move { pipeline.unpack(position, archive).await }
-            }
-        })
-        .await?
-        else {
-            return Ok(cancelled);
-        };
-    }
-    let Some(mut output) = step(workflow, "publish standalone files", {
-        let pipeline = pipeline.clone();
-        move || {
-            let (pipeline, singles) = (pipeline.clone(), singles.clone());
-            async move { pipeline.output(None, singles).await }
-        }
-    })
-    .await?
-    else {
-        return Ok(cancelled);
-    };
-    for position in 0..count {
-        let Some(path) = step(workflow, &format!("publish archive {position}"), {
-            let pipeline = pipeline.clone();
-            move || {
-                let pipeline = pipeline.clone();
-                async move { pipeline.output(Some(position), Vec::new()).await }
-            }
-        })
-        .await?
-        else {
-            return Ok(cancelled);
-        };
-        output = path;
-    }
-    Ok(Outcome {
-        output: Some(output),
-    })
+    Ok(Some(downloads))
 }
 
 fn storage_error(err: nzb_storage::StorageError) -> worker::Error {
@@ -762,9 +922,10 @@ fn parity_name(name: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Archive {
     prefix: String,
+    format: &'static str,
     volumes: Vec<Artifact>,
 }
 
@@ -807,6 +968,7 @@ fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
         }
         archives.push(Archive {
             prefix,
+            format,
             volumes: volumes.into_iter().map(|entry| entry.1).collect(),
         });
     }
@@ -843,4 +1005,130 @@ fn archive_volume(name: &str) -> Option<(&str, &'static str, u32)> {
         }
         _ => None,
     }
+}
+
+fn subject_filename(subject: &str) -> Option<&str> {
+    let mut quoted = subject
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| safe_name(name));
+    let first = quoted.next()?;
+    std::iter::once(first)
+        .chain(quoted)
+        .find(|name| recognized_filename(name))
+        .or(Some(first))
+}
+
+fn recognized_filename(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    archive_volume(&name).is_some() || parity_name(&name).is_some()
+}
+
+fn signature_extension(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Some("rar"),
+        [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Some("7z"),
+        [b'P', b'K', 3 | 5 | 7, 4 | 6 | 8, ..] => Some("zip"),
+        _ => None,
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn match_parity_names(
+    context: &Phase<'_>,
+    set: &RecoverySet<'_>,
+    files: &mut BTreeMap<String, Artifact>,
+    unknown: &mut usize,
+) -> Result<()> {
+    use md5::{Digest, Md5};
+    use nzb_storage::RangeStore;
+
+    let mut expected = BTreeMap::<_, Vec<_>>::new();
+    let mut named = BTreeSet::new();
+    for file in set.files() {
+        if let Ok(name) = std::str::from_utf8(&file.name) {
+            named.insert(name);
+            if safe_name(name) && !files.contains_key(name) && file.length != 0 {
+                expected
+                    .entry(file.length)
+                    .or_default()
+                    .push((file.first_16k_md5, name));
+            }
+        }
+    }
+    let mut matches = BTreeMap::<_, Vec<_>>::new();
+    for (name, artifact) in files.iter() {
+        let Some(wanted) = expected.get(&artifact.bytes) else {
+            continue;
+        };
+        if named.contains(name.as_str()) {
+            continue;
+        }
+        let staged = context.open(artifact).await?;
+        let bytes = context
+            .store
+            .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
+            .await
+            .map_err(storage_error)?;
+        let digest: [u8; 16] = Md5::digest(&bytes).into();
+        let mut matching = wanted.iter().filter(|(hash, _)| *hash == digest);
+        if let (Some((_, target)), None) = (matching.next(), matching.next()) {
+            matches.entry(*target).or_default().push(name.clone());
+        }
+    }
+    for (target, names) in matches {
+        if let [old] = names.as_slice() {
+            let mut artifact = files.remove(old).expect("matched file exists");
+            if old == &format!("unknown-{}", artifact.scope) {
+                *unknown -= 1;
+            }
+            artifact.name = target.into();
+            files.insert(artifact.name.clone(), artifact);
+        }
+    }
+    Ok(())
+}
+
+async fn normalize_archive_outputs(
+    context: &Phase<'_>,
+    artifacts: &mut [Artifact],
+    prefix: &str,
+) -> Result<()> {
+    use nzb_storage::RangeStore;
+
+    // A single opaque payload can inherit the download title once its bytes
+    // identify a supported media format. Leave ambiguous multi-file names alone.
+    let [artifact] = artifacts else { return Ok(()) };
+    let leaf = artifact.name.rsplit('/').next().unwrap_or(&artifact.name);
+    let stem = leaf.split_once('.').map_or(leaf, |(stem, _)| stem);
+    let opaque = stem.len() >= 24 && stem.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !opaque || artifact.bytes < 12 {
+        return Ok(());
+    }
+    let input = context.open(artifact).await?;
+    let head = context
+        .store
+        .read_range(input.key(), 0, 12)
+        .await
+        .map_err(storage_error)?;
+    let extension = if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "mkv"
+    } else if head.get(4..8) == Some(b"ftyp") {
+        "mp4"
+    } else if head.starts_with(b"fLaC") {
+        "flac"
+    } else {
+        return Ok(());
+    };
+    let job = context
+        .db
+        .job(context.id)
+        .await?
+        .ok_or_else(|| error("missing job"))?;
+    artifact.name = format!("{prefix}/{}.{extension}", job.name);
+    Ok(())
 }

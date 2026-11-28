@@ -1,4 +1,6 @@
-use std::io;
+use std::{io, sync::Arc};
+
+use nzb_window::{WindowFactory, CACHE_BYTES, MAX_WINDOW_BYTES};
 
 use sevenz_rust2::{Archive, ArchiveReader, EncoderMethod, Password};
 use unrar_rs::{ArchiveFormat, DecodeMode, LimitKind, Limits, RarArchive, RarError};
@@ -15,21 +17,100 @@ pub(crate) fn decode(
     sizes: Vec<u64>,
     password: Option<&str>,
     bridge: Bridge,
+    paged: Option<usize>,
 ) -> Result<()> {
     let reader = Reader::new(bridge.clone(), &sizes)?;
+    let pool = paged.map(|heap| (heap, crate::window::factory(bridge.clone())));
     match format {
-        Format::Rar => rar(reader, password, &bridge),
-        Format::SevenZip => seven_zip(reader, password, &bridge),
+        Format::Rar => rar(reader, password, &bridge, pool),
+        Format::SevenZip => seven_zip(reader, password, &bridge, pool),
         Format::Zip => zip(reader, password, &bridge),
     }
 }
 
-fn rar(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
+fn rar(
+    reader: Reader,
+    password: Option<&str>,
+    bridge: &Bridge,
+    pool: Option<(usize, WindowFactory)>,
+) -> Result<()> {
     reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
     let mut volumes = reader.volumes();
     let first = volumes
         .next()
         .ok_or(Error::Invalid("missing first RAR volume"))?;
+    let mut archive = rar_open(first, password, pool)?;
+    for (index, volume) in volumes.enumerate() {
+        archive
+            .add_volume(index + 1, Box::new(volume))
+            .map_err(rar_error)?;
+        check_rar_entries(&archive)?;
+    }
+    if archive.more_volumes() {
+        return Err(Error::Invalid("missing RAR volumes"));
+    }
+    reader.set_catalog_budget(None)?;
+    check_rar_entries(&archive)?;
+    for index in 0..archive.len() {
+        rar_entry(&mut archive, index, bridge)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_streaming_rar(
+    count: usize,
+    password: Option<&str>,
+    bridge: Bridge,
+    heap: usize,
+) -> Result<()> {
+    let pool = Some((heap, crate::window::factory(bridge.clone())));
+    let reader = Reader::new(bridge.clone(), &[])?;
+    let first = reader.await_volume(0)?;
+    reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
+    let mut archive = rar_open(first, password, pool)?;
+    let mut budget = reader.set_catalog_budget(None)?;
+    let mut decoded = 0;
+    for volume in 0..count {
+        if volume != 0 {
+            if !archive.more_volumes() {
+                return Err(Error::Invalid("unexpected extra RAR volume"));
+            }
+            let input = reader.await_volume(volume)?;
+            reader.set_catalog_budget(budget)?;
+            archive
+                .add_volume(volume, Box::new(input))
+                .map_err(rar_error)?;
+            budget = reader.set_catalog_budget(None)?;
+        }
+        if !archive.has_volume(volume) {
+            return Err(Error::Invalid("RAR volumes are out of order"));
+        }
+        check_rar_entries(&archive)?;
+        // Keep the solid decoder in order. A split member is ready once its
+        // final segment is registered in a committed volume.
+        while decoded < archive.len() && archive.is_index_extractable(decoded) {
+            rar_entry(&mut archive, decoded, &bridge)?;
+            decoded += 1;
+        }
+    }
+    if archive.more_volumes() || decoded != archive.len() {
+        return Err(Error::Invalid("missing RAR volumes"));
+    }
+    Ok(())
+}
+
+fn check_rar_entries(archive: &RarArchive) -> Result<()> {
+    if archive.len() > MAX_ENTRIES {
+        return Err(Error::Invalid("too many RAR entries"));
+    }
+    Ok(())
+}
+
+fn rar_open(
+    first: Reader,
+    password: Option<&str>,
+    pool: Option<(usize, WindowFactory)>,
+) -> Result<RarArchive> {
     let mut archive = match password {
         Some(password) => RarArchive::open_with_password(first, password),
         None => RarArchive::open(first),
@@ -38,44 +119,39 @@ fn rar(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
     if !matches!(archive.format(), ArchiveFormat::Rar4 | ArchiveFormat::Rar5) {
         return Err(Error::Format);
     }
-    for (index, volume) in volumes.enumerate() {
-        archive
-            .add_volume(index + 1, Box::new(volume))
-            .map_err(rar_error)?;
-        if archive.len() > MAX_ENTRIES {
-            return Err(Error::Invalid("too many RAR entries"));
-        }
-    }
-    if archive.more_volumes() {
-        return Err(Error::Invalid("missing RAR volumes"));
-    }
-    reader.set_catalog_budget(None)?;
     let mut limits = Limits::default();
-    limits.max_dict_size = MAX_DICTIONARY_BYTES;
-    limits.max_ppmd_arena_size = MAX_DICTIONARY_BYTES;
+    let heap = pool
+        .as_ref()
+        .map_or(MAX_DICTIONARY_BYTES as usize, |(heap, _)| *heap);
+    limits.max_dict_size = heap as u64;
+    limits.max_ppmd_arena_size = heap as u64;
+    if let Some((_, pool)) = pool {
+        limits = limits
+            .with_window_allocator(Arc::new(crate::window::RarAllocator(pool)))
+            .with_max_allocated_dict_size(MAX_WINDOW_BYTES as u64);
+    }
     archive.set_limits(limits);
     archive.set_decode_mode(DecodeMode::Serial);
     archive.set_verify(true);
-    if archive.len() > MAX_ENTRIES {
-        return Err(Error::Invalid("too many RAR entries"));
+    Ok(archive)
+}
+
+fn rar_entry(archive: &mut RarArchive, index: usize, bridge: &Bridge) -> Result<()> {
+    let entry = archive.by_index(index).map_err(rar_error)?;
+    let metadata = entry.info();
+    if metadata.is_directory {
+        return Ok(());
     }
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index).map_err(rar_error)?;
-        let metadata = entry.info();
-        if metadata.is_directory {
-            continue;
-        }
-        if metadata.is_symlink || metadata.is_hardlink || metadata.is_file_copy {
-            return Err(Error::Invalid("RAR link entry"));
-        }
-        let size = entry
-            .size()
-            .ok_or(Error::Invalid("unknown RAR entry size"))?;
-        let path = metadata.raw_name.replace('\\', "/");
-        let mut output = Output::begin(bridge, path, size)?;
-        entry.copy_to(&mut output).map_err(rar_error)?;
-        output.finish()?;
+    if metadata.is_symlink || metadata.is_hardlink || metadata.is_file_copy {
+        return Err(Error::Invalid("RAR link entry"));
     }
+    let size = entry
+        .size()
+        .ok_or(Error::Invalid("unknown RAR entry size"))?;
+    let path = metadata.raw_name.replace('\\', "/");
+    let mut output = Output::begin(bridge, path, size)?;
+    entry.copy_to(&mut output).map_err(rar_error)?;
+    output.finish()?;
     Ok(())
 }
 
@@ -99,7 +175,12 @@ fn rar_error(error: RarError) -> Error {
     }
 }
 
-fn seven_zip(mut reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
+fn seven_zip(
+    mut reader: Reader,
+    password: Option<&str>,
+    bridge: &Bridge,
+    pool: Option<(usize, WindowFactory)>,
+) -> Result<()> {
     // Bound both the raw and decoded catalog before allocating payload decoders.
     const HEADER_LIMIT_KIB: usize = 512;
     let password = password.map_or_else(Password::empty, Password::from);
@@ -108,6 +189,9 @@ fn seven_zip(mut reader: Reader, password: Option<&str>, bridge: &Bridge) -> Res
     if catalog.files.len() > MAX_ENTRIES {
         return Err(Error::Invalid("too many 7z entries"));
     }
+    let heap = pool
+        .as_ref()
+        .map_or(MAX_DICTIONARY_BYTES, |(heap, _)| *heap as u64);
     for block in &catalog.blocks {
         let mut window_bytes = 0;
         for coder in &block.coders {
@@ -126,17 +210,40 @@ fn seven_zip(mut reader: Reader, password: Option<&str>, bridge: &Bridge) -> Res
                 },
                 _ => 0,
             };
+            let lz = coder.encoder_method_id() != EncoderMethod::ID_PPMD;
+            let limit = if lz && pool.is_some() {
+                MAX_WINDOW_BYTES as u64
+            } else {
+                heap
+            };
+            if dictionary > limit {
+                return Err(Error::DictionaryTooLarge {
+                    required: dictionary,
+                    limit,
+                });
+            }
+            // The decoder rounds up to a 16-byte boundary and uses at least 4 KiB.
+            let dictionary = if lz && dictionary > heap {
+                CACHE_BYTES as u64
+            } else if dictionary != 0 {
+                dictionary.max(4096).next_multiple_of(16)
+            } else {
+                0
+            };
             window_bytes += dictionary;
-            if window_bytes > MAX_DICTIONARY_BYTES {
+            if window_bytes > heap {
                 return Err(Error::DictionaryTooLarge {
                     required: window_bytes,
-                    limit: MAX_DICTIONARY_BYTES,
+                    limit: heap,
                 });
             }
         }
     }
     let mut archive = ArchiveReader::from_archive(catalog, reader, password);
     archive.set_thread_count(1);
+    if let Some((heap, pool)) = pool {
+        archive.set_paged_window(heap, pool);
+    }
     archive
         .for_each_entries(|entry, input| {
             if entry.is_directory() {

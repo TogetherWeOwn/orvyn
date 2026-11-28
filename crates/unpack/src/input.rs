@@ -20,7 +20,8 @@ struct Cache {
 struct Input {
     bridge: Bridge,
     offsets: Vec<u64>,
-    cache: Mutex<Cache>,
+    cache: Arc<Mutex<Cache>>,
+    volume_base: usize,
 }
 
 pub(crate) struct Reader {
@@ -45,12 +46,13 @@ impl Reader {
             input: Arc::new(Input {
                 bridge,
                 offsets,
-                cache: Mutex::new(Cache {
+                volume_base: 0,
+                cache: Arc::new(Mutex::new(Cache {
                     volume: usize::MAX,
                     offset: 0,
                     bytes: Vec::new(),
                     catalog_budget: None,
-                }),
+                })),
             }),
             start: 0,
             size,
@@ -58,13 +60,35 @@ impl Reader {
         })
     }
 
-    pub(crate) fn set_catalog_budget(&self, budget: Option<(usize, usize)>) -> io::Result<()> {
-        self.input
+    pub(crate) fn await_volume(&self, index: usize) -> Result<Self> {
+        let bridge = self.input.bridge.clone();
+        let size = bridge.call(|reply| Event::VolumeSize(index, reply))?;
+        if size == 0 {
+            return Err(Error::Invalid("empty RAR volume"));
+        }
+        Ok(Self {
+            input: Arc::new(Input {
+                bridge,
+                offsets: vec![0, size],
+                cache: self.input.cache.clone(),
+                volume_base: index,
+            }),
+            start: 0,
+            size,
+            position: 0,
+        })
+    }
+
+    pub(crate) fn set_catalog_budget(
+        &self,
+        budget: Option<(usize, usize)>,
+    ) -> io::Result<Option<(usize, usize)>> {
+        let mut cache = self
+            .input
             .cache
             .lock()
-            .map_err(|_| io::Error::other("archive range cache poisoned"))?
-            .catalog_budget = budget;
-        Ok(())
+            .map_err(|_| io::Error::other("archive range cache poisoned"))?;
+        Ok(std::mem::replace(&mut cache.catalog_budget, budget))
     }
 
     pub(crate) fn volumes(&self) -> impl Iterator<Item = Self> + '_ {
@@ -107,7 +131,8 @@ impl Read for Reader {
         let cached_offset = relative
             .checked_sub(cache.offset)
             .filter(|&offset| offset < cache.bytes.len() as u64);
-        let start = match (cache.volume == volume, cached_offset) {
+        let volume_id = self.input.volume_base + volume;
+        let start = match (cache.volume == volume_id, cached_offset) {
             (true, Some(offset)) => offset as usize,
             _ => {
                 let length = (self.input.offsets[volume + 1] - absolute).min(MAX_RANGE_BYTES as u64)
@@ -116,11 +141,11 @@ impl Read for Reader {
                 let bytes = self
                     .input
                     .bridge
-                    .call(|reply| Event::Read(volume, relative, length, reply))?;
+                    .call(|reply| Event::Read(volume_id, relative, length, reply))?;
                 if bytes.len() != length {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                cache.volume = volume;
+                cache.volume = volume_id;
                 cache.offset = relative;
                 cache.bytes = bytes;
                 0

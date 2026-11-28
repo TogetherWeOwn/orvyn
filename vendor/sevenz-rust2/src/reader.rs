@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -13,7 +14,12 @@ use crc32fast::Hasher;
 use lzma_rust2::filter::bcj2::Bcj2Reader;
 
 use crate::{
-    ByteReader, Password, archive::*, bitset::BitSet, block::*, decoder::add_decoder, error::Error,
+    ByteReader, Password,
+    archive::*,
+    bitset::BitSet,
+    block::*,
+    decoder::{add_decoder, add_decoder_paged},
+    error::Error,
 };
 
 const MAX_MEM_LIMIT_KB: usize = usize::MAX / 1024;
@@ -79,6 +85,8 @@ impl<R: Read> Read for BoundedReader<R> {
 }
 
 /// The parts of a block that stay the same while the decoder resolves its coder graph.
+type WindowConfig = (usize, nzb_window::WindowFactory);
+
 struct CoderGraph<'a, 'r, R> {
     block: &'a Block,
     sources: &'a [SharedBoundedReader<'r, R>],
@@ -86,6 +94,7 @@ struct CoderGraph<'a, 'r, R> {
     password: &'a Password,
     thread_count: u32,
     memory_limit_kb: usize,
+    window: Option<&'a WindowConfig>,
 }
 
 /// A special reader that shares it's inner reader with other instances and
@@ -1679,6 +1688,7 @@ pub struct ArchiveReader<R: Read + Seek> {
     thread_count: u32,
     memory_limit_kb: usize,
     index: OnceLock<HashMap<String, IndexEntry>>,
+    window: Option<WindowConfig>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1718,6 +1728,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             thread_count: 1,
             memory_limit_kb,
             index: OnceLock::new(),
+            window: None,
         };
 
         let thread_count =
@@ -1745,6 +1756,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             thread_count: 1,
             memory_limit_kb: MAX_MEM_LIMIT_KB,
             index: OnceLock::new(),
+            window: None,
         };
 
         let thread_count =
@@ -1760,6 +1772,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// Defaults to `std::thread::available_parallelism()` if not set manually.
     pub fn set_thread_count(&mut self, thread_count: u32) {
         self.thread_count = thread_count.clamp(1, 256);
+    }
+
+    /// Back payload LZMA dictionaries above the given threshold with external pages.
+    pub fn set_paged_window(&mut self, threshold: usize, factory: nzb_window::WindowFactory) {
+        self.window = Some((threshold, factory));
     }
 
     /// Returns the index from entry names to entries. The first call builds it. A failed
@@ -1808,6 +1825,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         password: &Password,
         thread_count: u32,
         memory_limit_kb: usize,
+        window: Option<&WindowConfig>,
     ) -> Result<Box<dyn Read + 'r>, Error> {
         let block = &archive.blocks[block_index];
         if block.total_input_streams > block.total_output_streams {
@@ -1818,6 +1836,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 password,
                 thread_count,
                 memory_limit_kb,
+                window,
             );
         }
         let first_pack_stream_index = archive.stream_map.block_first_pack_stream_index[block_index];
@@ -1856,13 +1875,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     "Multi input/output stream coders are not supported",
                 ));
             }
-            let next = add_decoder(
+            let next = add_decoder_paged(
                 decoder,
                 block.get_unpack_size_at_index(index),
                 coder,
                 password,
                 memory_limit_kb,
                 thread_count,
+                window,
             )?;
             decoder = Box::new(next);
         }
@@ -1884,6 +1904,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         password: &Password,
         thread_count: u32,
         memory_limit_kb: usize,
+        window: Option<&WindowConfig>,
     ) -> Result<Box<dyn Read + 'r>, Error> {
         const MAX_CODER_COUNT: usize = 32;
         let block = &archive.blocks[block_index];
@@ -1961,6 +1982,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             password,
             thread_count,
             memory_limit_kb,
+            window,
         };
         let mut decoder = Self::get_in_stream2(&graph, main_coder_index, 0)?;
         if block.has_crc {
@@ -2029,13 +2051,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
         if coder.num_in_streams == 1 {
             let input = Self::get_in_stream(graph, start_index, depth + 1)?;
 
-            let decoder = add_decoder(
+            let decoder = add_decoder_paged(
                 input,
                 uncompressed_len,
                 coder,
                 graph.password,
                 graph.memory_limit_kb,
                 graph.thread_count,
+                graph.window,
             )?;
             return Ok(Box::new(decoder));
         }
@@ -2142,7 +2165,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 &self.archive,
                 &self.password,
                 &mut self.source,
-            );
+            )
+            .with_window(self.window.as_ref());
             match forder_dec.for_each_entries_with_decision(&mut each, allow_surplus)? {
                 EntryDecision::Continue | EntryDecision::SkipBlock => {}
                 EntryDecision::Stop => return Ok(()),
@@ -2193,6 +2217,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     &self.password,
                     &mut self.source,
                 )
+                .with_window(self.window.as_ref())
                 .for_each_entries(&mut |archive_entry, reader| {
                     let mut data = Vec::with_capacity(
                         archive_entry.size.min(MAX_PREALLOC_BYTES as u64) as usize,
@@ -2226,6 +2251,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     &self.password,
                     self.thread_count,
                     self.memory_limit_kb,
+                    self.window.as_ref(),
                 )?;
 
                 let mut data =
@@ -2304,6 +2330,7 @@ pub struct BlockDecoder<'a, R: Read + Seek> {
     archive: &'a Archive,
     password: &'a Password,
     source: &'a mut R,
+    window: Option<&'a WindowConfig>,
 }
 
 impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
@@ -2330,6 +2357,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             archive,
             password,
             source,
+            window: None,
         }
     }
 
@@ -2352,7 +2380,13 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             archive,
             password,
             source,
+            window: None,
         }
+    }
+
+    fn with_window(mut self, window: Option<&'a WindowConfig>) -> Self {
+        self.window = window;
+        self
     }
 
     /// Sets the thread count to use when multi-threading is supported by the de-compression
@@ -2416,6 +2450,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             archive,
             password,
             source,
+            window,
         } = self;
         if archive.blocks[block_index].num_unpack_sub_streams == 0 {
             return Ok(EntryDecision::Continue);
@@ -2427,6 +2462,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             password,
             thread_count,
             memory_limit_kb,
+            window,
         )?;
         let mut block_reader = CountingReader::new(block_reader);
         let start = archive.stream_map.block_first_file_index[block_index];

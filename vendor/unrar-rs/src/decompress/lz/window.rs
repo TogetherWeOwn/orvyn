@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 //! Sliding window / ring buffer for LZ decompression.
 //!
 //! The window holds previously decompressed output. Length-distance pairs
@@ -167,6 +168,7 @@ struct WindowStorage {
 }
 
 enum StorageOwner {
+    Paged(std::sync::Mutex<nzb_window::PagedWindow>),
     /// From the global allocator through `alloc_zeroed`, freed with
     /// `Layout::array::<u8>(len)`.
     Heap,
@@ -238,6 +240,13 @@ impl WindowStorage {
                 "window length exceeds isize::MAX",
             )));
         }
+        if let Some(window) = allocator.allocate_paged(len).map_err(failed)? {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                len,
+                owner: StorageOwner::Paged(std::sync::Mutex::new(window)),
+            });
+        }
         let mut memory = allocator.allocate(len).map_err(failed)?;
         // `len` and `as_mut_ptr` are each called once, as the contract says.
         // On every refusal below, `memory` is dropped and so released.
@@ -281,6 +290,37 @@ impl WindowStorage {
         Self::try_contiguous(len).map_err(|_| RarError::AllocationFailed { bytes: len as u64 })
     }
 
+    fn paged(&self) -> Option<std::sync::MutexGuard<'_, nzb_window::PagedWindow>> {
+        match &self.owner {
+            StorageOwner::Paged(window) => Some(window.lock().expect("decoder window poisoned")),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn paged_mut(&mut self) -> Option<&mut nzb_window::PagedWindow> {
+        match &mut self.owner {
+            StorageOwner::Paged(window) => Some(window.get_mut().expect("decoder window poisoned")),
+            _ => None,
+        }
+    }
+
+    fn is_paged(&self) -> bool {
+        matches!(&self.owner, StorageOwner::Paged(_))
+    }
+
+    fn status(&self) -> RarResult<()> {
+        if let Some(window) = self.paged() {
+            window
+                .status()
+                .map_err(|error| RarError::WindowAllocatorFailed {
+                    bytes: self.len as u64,
+                    error,
+                })?;
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn len(&self) -> usize {
         self.len
@@ -288,6 +328,7 @@ impl WindowStorage {
 
     #[inline(always)]
     fn as_slice(&self) -> &[u8] {
+        assert!(!self.is_paged());
         // SAFETY: `ptr` addresses `len` initialized bytes this storage owns
         // exclusively (zeroed heap memory, or caller memory, which the
         // `WindowMemory` contract makes readable for its whole length).
@@ -296,22 +337,31 @@ impl WindowStorage {
 
     #[inline(always)]
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        assert!(!self.is_paged());
         // SAFETY: as `as_slice`, and `&mut self` makes the borrow unique.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
     #[inline(always)]
     fn as_mut_ptr(&mut self) -> *mut u8 {
+        assert!(!self.is_paged());
         self.ptr.as_ptr()
     }
 
     #[inline(always)]
     fn get(&self, idx: usize) -> u8 {
+        if let Some(mut window) = self.paged() {
+            return window.byte(idx);
+        }
         self.as_slice()[idx]
     }
 
     #[inline(always)]
     fn set(&mut self, idx: usize, value: u8) {
+        if let Some(window) = self.paged_mut() {
+            window.put(idx, value);
+            return;
+        }
         self.as_mut_slice()[idx] = value;
     }
 
@@ -323,22 +373,45 @@ impl WindowStorage {
     #[inline(always)]
     unsafe fn set_unchecked(&mut self, idx: usize, value: u8) {
         debug_assert!(idx < self.len);
+        if let Some(window) = self.paged_mut() {
+            window.put(idx, value);
+            return;
+        }
         unsafe { *self.ptr.as_ptr().add(idx) = value };
     }
 
     fn copy_from_slice(&mut self, start: usize, bytes: &[u8]) {
+        if let Some(window) = self.paged_mut() {
+            window.write(start, bytes);
+            return;
+        }
         self.as_mut_slice()[start..start + bytes.len()].copy_from_slice(bytes);
     }
 
     fn fill(&mut self, start: usize, len: usize, value: u8) {
+        if let Some(window) = self.paged_mut() {
+            window.fill(start, len, value);
+            return;
+        }
         self.as_mut_slice()[start..start + len].fill(value);
     }
 
     fn fill_all(&mut self, value: u8) {
+        if let Some(window) = self.paged_mut() {
+            debug_assert_eq!(value, 0);
+            window.reset();
+            return;
+        }
         self.as_mut_slice().fill(value);
     }
 
     fn extend_from_range(&self, start: usize, len: usize, out: &mut Vec<u8>) {
+        if let Some(mut window) = self.paged() {
+            let offset = out.len();
+            out.resize(offset + len, 0);
+            window.read(start, &mut out[offset..]);
+            return;
+        }
         out.extend_from_slice(&self.as_slice()[start..start + len]);
     }
 
@@ -348,6 +421,19 @@ impl WindowStorage {
         len: usize,
         writer: &mut W,
     ) -> std::io::Result<()> {
+        if self.is_paged() {
+            let mut buffer = [0; 16 * 1024];
+            for offset in (0..len).step_by(buffer.len()) {
+                let count = buffer.len().min(len - offset);
+                {
+                    let mut window = self.paged().expect("paged window");
+                    window.read(start + offset, &mut buffer[..count]);
+                    window.status()?;
+                }
+                writer.write_all(&buffer[..count])?;
+            }
+            return Ok(());
+        }
         writer.write_all(&self.as_slice()[start..start + len])
     }
 
@@ -672,7 +758,7 @@ impl Window {
     #[inline(always)]
     pub fn put_literal_batch(&mut self, bytes: &[u8; 8], n: usize) {
         debug_assert!((1..=8).contains(&n));
-        if n == 8 && self.pos + 8 <= self.dict_size {
+        if n == 8 && self.pos + 8 <= self.dict_size && !self.buf.is_paged() {
             // SAFETY: `pos + 8 <= dict_size <= buf.len()`, so the 8 byte store
             // is fully in bounds. `bytes` is a caller-owned array and cannot
             // alias the window.
@@ -705,7 +791,7 @@ impl Window {
         let dst = self.pos;
 
         if dst + length <= dict_size {
-            if length <= 8 {
+            if length <= 8 && !self.buf.is_paged() {
                 // Short literal runs — the parallel apply loop's tail batches
                 // and the RAR4 filter tails — are cheaper as inline stores than
                 // as the `memcpy` call `copy_from_slice` lowers to.
@@ -885,6 +971,27 @@ impl Window {
         } else {
             dict_size - (distance - self.pos)
         };
+
+        if self.buf.is_paged() {
+            let bytes = self.buf.len() as u64;
+            let window = self.buf.paged_mut().expect("paged window");
+            let mut src = src;
+            let mut dst = self.pos;
+            let mut remaining = length;
+            while remaining != 0 {
+                let count = remaining.min(dict_size - src).min(dict_size - dst);
+                window.copy_forward(src, dst, count);
+                src = (src + count) % dict_size;
+                dst = (dst + count) % dict_size;
+                remaining -= count;
+            }
+            self.pos = dst;
+            self.total_written += length as u64;
+            self.first_win_done = self.total_written >= dict_size as u64;
+            return window
+                .status()
+                .map_err(|error| RarError::WindowAllocatorFailed { bytes, error });
+        }
 
         // Fast path: distance=1 is byte-fill (very common RLE pattern).
         if distance == 1 {
@@ -1118,6 +1225,7 @@ impl Window {
             remaining -= contig;
         }
 
+        self.buf.status()?;
         Ok(result)
     }
 
@@ -1179,7 +1287,7 @@ impl Window {
             remaining -= contig;
         }
 
-        Ok(())
+        self.buf.status()
     }
 
     #[cfg(test)]

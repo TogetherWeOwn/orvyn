@@ -205,3 +205,89 @@ fn seven_zip_dictionary(property: u8) -> Vec<u8> {
     fixture[8..12].copy_from_slice(&crc.to_le_bytes());
     fixture
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn extracts_paged_rar_and_seven_zip_dictionaries() {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+        io,
+    };
+
+    #[derive(Default)]
+    struct Store {
+        pages: RefCell<BTreeMap<(u32, usize), Vec<u8>>>,
+        written: Cell<usize>,
+    }
+
+    impl WindowPool for Store {
+        async fn read(&self, window: u32, page: usize) -> io::Result<Vec<u8>> {
+            self.pages
+                .borrow()
+                .get(&(window, page))
+                .cloned()
+                .ok_or_else(|| io::Error::other("expected an evicted page"))
+        }
+
+        async fn write(&self, window: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+            self.written.set(self.written.get() + 1);
+            self.pages.borrow_mut().insert((window, page), bytes);
+            Ok(())
+        }
+
+        async fn release(&self, window: u32) {
+            self.pages.borrow_mut().retain(|(id, _), _| *id != window);
+        }
+    }
+
+    let inputs: &[&[u8]] = &[
+        include_bytes!("../fixtures/history-128.rar"),
+        include_bytes!("../fixtures/history-1024.7z"),
+    ];
+    for input in inputs {
+        let storage = support::Memory::default();
+        let pool = Store::default();
+        let cancel = CancellationToken::new();
+        futures_executor::block_on(run_job(
+            &storage,
+            &storage,
+            "history",
+            &cancel,
+            async |job| {
+                let volume = job
+                    .stage("input", stream::iter([Ok(input.to_vec())]))
+                    .await?;
+                let [(name, output)] = stage_archive_with_pool(
+                    &storage,
+                    job,
+                    &[&volume],
+                    "decoded",
+                    |_| None,
+                    &cancel,
+                    Some(&pool),
+                )
+                .await
+                .unwrap()
+                .try_into()
+                .expect("one output");
+                assert_eq!(name, "decoded/payload.bin");
+                assert!(pool.written.get() > 24);
+                assert!(pool.pages.borrow().is_empty());
+                let bytes = storage.get(output.key()).expect("staged output");
+                assert_eq!(bytes.len(), 64 * 1024 * 1024 + 16_384);
+                let marker: Vec<_> = (0..8192).map(|i| (i * 37 + (i >> 8) * 11) as u8).collect();
+                assert_eq!(&bytes[..8192], marker);
+                assert_eq!(&bytes[bytes.len() - 8192..], marker);
+                for (i, chunk) in bytes[8192..bytes.len() - 8192]
+                    .chunks_exact(1024 * 1024)
+                    .enumerate()
+                {
+                    assert!(chunk.iter().all(|&byte| usize::from(byte) == i + 1));
+                }
+                Ok(())
+            },
+        ))
+        .unwrap();
+    }
+}

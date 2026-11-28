@@ -6,10 +6,8 @@ use nzb_index::NzbDocument;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use url::{Host, Url};
 use worker::{
-    js_sys::Uint8Array, Env, Fetch, FormEntry, Headers, Method, Request, RequestInit,
-    RequestRedirect, Response, Result,
+    js_sys::Uint8Array, Env, FormEntry, Headers, Method, Request, RequestInit, Response, Result,
 };
 
 use crate::{
@@ -169,17 +167,31 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             let categories: Vec<_> = categories(&settings)
                 .iter()
                 .map(|category| {
+                    let rule = settings.category_rules.get(category);
+                    let dir = rule.map(|rule| rule.directory.as_str())
+                        .filter(|dir| !dir.is_empty())
+                        .unwrap_or(if category == "*" { "default" } else { category });
                     json!({
-                        "name": category, "dir": if category == "*" { "default" } else { category },
-                        "priority": 0, "pp": "3", "script": "None"
+                        "name": category, "dir": dir, "priority": rule.map_or(0, |rule| rule.priority),
+                        "pp": "3", "script": "None"
                     })
                 })
                 .collect();
+            let servers = settings
+                .servers
+                .iter()
+                .map(|server| {
+                    json!({
+                        "name": server.host, "host": server.host, "port": server.port,
+                        "connections": server.connections, "priority": server.tier, "ssl": true
+                    })
+                })
+                .collect::<Vec<_>>();
             Response::from_json(&json!({"config": {
                 "misc": {"complete_dir": settings.completed_path, "pre_check": false,
                     "enable_tv_sorting": false, "enable_date_sorting": false, "enable_movie_sorting": false,
                     "history_retention": "", "history_retention_option": "all", "history_retention_number": 0},
-                "categories": categories, "servers": [], "sorters": []
+                "categories": categories, "servers": servers, "sorters": []
             }}))
         }
         _ => failure("Unsupported API mode", 400),
@@ -212,6 +224,11 @@ async fn native(mut request: Request, env: &Env, path: &str) -> Result<Response>
                 return failure(message, 400);
             }
             config::save(env, &db, &settings).await?;
+            coordinator::command(env, Command::Wake).await?;
+            success()
+        }
+        (Method::Post, "/api/feeds/poll") => {
+            coordinator::command(env, Command::PollFeeds).await?;
             success()
         }
         (Method::Get, "/api/jobs") => Response::from_json(&json!({
@@ -340,8 +357,8 @@ async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Re
     let Ok(index) = NzbDocument::parse(&xml) else {
         return failure("Invalid NZB index", 400);
     };
-    let size = index.total_bytes();
-    if index.files().len() > MAX_FILES || size > MAX_SAFE_INTEGER {
+    let bytes = index.total_bytes();
+    if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
         return failure("NZB exceeds the supported file count or size", 413);
     }
     let name = [arg(&params, "nzbname"), &filename, "Download"]
@@ -358,32 +375,80 @@ async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Re
     if !config::valid_category(category) {
         return failure("Invalid category", 400);
     }
+    let db = Db::new(env)?;
+    let settings = config::current(env, &db).await?;
     let priority = match arg(&params, "priority") {
-        "" | "-100" => 0,
+        "" | "-100" => settings
+            .category_rules
+            .get(category)
+            .map_or(0, |rule| rule.priority),
         value => match value.parse::<i32>() {
             Ok(priority @ -2..=3) => priority,
             _ => return failure("Invalid priority", 400),
         },
     };
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| error("could not allocate job ID"))?;
-    let id = format!("{ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
-    coordinator::command(
-        env,
-        Command::Add(NewJob {
-            id: id.clone(),
-            name,
-            category: category.into(),
-            priority,
-            bytes: size,
-            xml,
-        }),
-    )
-    .await?;
+    let job = new_job(
+        xml,
+        &index,
+        name,
+        category,
+        priority,
+        settings.reject_duplicates,
+    )?;
+    let id = job.id.clone();
+    if !coordinator::command(env, Command::Add(job)).await? {
+        return failure("This download is already queued or completed", 409);
+    }
     Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
 }
 
-fn clean_name(name: &str) -> String {
+pub(crate) fn new_job(
+    xml: String,
+    index: &NzbDocument,
+    name: String,
+    category: &str,
+    priority: i32,
+    reject_duplicates: bool,
+) -> Result<NewJob> {
+    let bytes = index.total_bytes();
+    if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
+        return Err(error("NZB exceeds the supported file count or size"));
+    }
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| error("could not allocate job ID"))?;
+    Ok(NewJob {
+        id: format!("{ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(random)),
+        name,
+        category: category.into(),
+        priority,
+        bytes,
+        fingerprint: reject_duplicates.then(|| fingerprint(index)),
+        xml,
+    })
+}
+
+fn fingerprint(index: &NzbDocument) -> String {
+    let mut files = index
+        .files()
+        .iter()
+        .map(|file| {
+            let mut digest = Sha256::new();
+            for segment in file.segments() {
+                digest.update((segment.message_id.len() as u32).to_le_bytes());
+                digest.update(segment.message_id.as_bytes());
+            }
+            digest.finalize()
+        })
+        .collect::<Vec<_>>();
+    files.sort_unstable();
+    let mut digest = Sha256::new();
+    for file in files {
+        digest.update(file);
+    }
+    URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+pub(crate) fn clean_name(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let name = if name.to_ascii_lowercase().ends_with(".nzb") {
         &name[..name.len() - 4]
@@ -436,56 +501,23 @@ async fn upload_index(mut req: Request, params: &mut Params) -> Result<(String, 
     Ok((file.name(), file.bytes().await?))
 }
 
-async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
-    let mut url = Url::parse(value).map_err(|_| error("invalid NZB URL"))?;
-    for _ in 0..=4 {
-        if !allowed_index_url(&url) {
-            return Err(error("NZB URL must use public HTTPS"));
-        }
-        let mut init = RequestInit::new();
-        init.with_redirect(RequestRedirect::Manual);
-        let request = Request::new_with_init(url.as_str(), &init)?;
-        let mut response = Fetch::Request(request).send().await?;
-        if (300..400).contains(&response.status_code()) {
-            let redirect = response
-                .headers()
-                .get("location")?
-                .ok_or_else(|| error("missing redirect location"))?;
-            url = url
-                .join(&redirect)
-                .map_err(|_| error("invalid redirect location"))?;
-        } else if response.status_code() == 200 {
-            let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
-            let filename = if filename.to_ascii_lowercase().ends_with(".nzb") {
-                filename.to_owned()
-            } else {
-                response
-                    .headers()
-                    .get("content-disposition")?
-                    .and_then(|value| {
-                        value.split(';').find_map(|part| {
-                            part.trim()
-                                .strip_prefix("filename=")
-                                .map(|name| name.trim_matches('"').to_owned())
-                        })
-                    })
-                    .unwrap_or_default()
-            };
-            return Ok((filename, bounded(response.stream()?, MAX_INDEX).await?));
-        } else {
-            return Err(error("index server returned an error"));
-        }
-    }
-    Err(error("too many NZB URL redirects"))
-}
-
-fn allowed_index_url(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && matches!(url.host(), Some(Host::Domain(host)) if {
-            let host = host.trim_end_matches('.');
-            host.contains('.') && ![".localhost", ".local", ".internal", ".lan", ".home", ".test", ".invalid"]
-                .iter().any(|suffix| host.ends_with(suffix))
-        })
+pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
+    let (url, mut response) = crate::outbound::get(value).await?;
+    let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
+    let filename = if filename.to_ascii_lowercase().ends_with(".nzb") {
+        filename.to_owned()
+    } else {
+        response
+            .headers()
+            .get("content-disposition")?
+            .and_then(|value| {
+                value.split(';').find_map(|part| {
+                    part.trim()
+                        .strip_prefix("filename=")
+                        .map(|name| name.trim_matches('"').to_owned())
+                })
+            })
+            .unwrap_or_default()
+    };
+    Ok((filename, bounded(response.stream()?, MAX_INDEX).await?))
 }

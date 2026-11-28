@@ -3,6 +3,7 @@
 mod bridge;
 mod codecs;
 mod input;
+mod window;
 
 use std::{collections::BTreeSet, io, pin::pin};
 
@@ -17,6 +18,8 @@ use nzb_storage::{
 };
 
 use bridge::Event;
+
+pub use window::{VolumeSource, WindowPool};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -56,6 +59,20 @@ pub enum Error {
     Runtime,
 }
 
+impl Error {
+    pub fn is_password_error(&self) -> bool {
+        matches!(
+            self,
+            Self::PasswordRequired
+                | Self::Rar(
+                    unrar_rs::RarError::InvalidPassword | unrar_rs::RarError::WrongPassword { .. }
+                )
+                | Self::SevenZip(sevenz_rust2::Error::MaybeBadPassword(_))
+                | Self::Zip(zip::result::ZipError::InvalidPassword)
+        )
+    }
+}
+
 /// The password provider is called once after format detection. Volume
 /// order is supplied by the caller, with index zero as the first volume.
 pub async fn extract<B: StagingStore + RangeStore, J: CleanupJournal>(
@@ -83,6 +100,19 @@ pub async fn stage_archive<B: StagingStore + RangeStore, J: CleanupJournal>(
     password: impl FnOnce(Format) -> Option<String>,
     cancel: &CancellationToken,
 ) -> Result<Vec<(String, StagedArtifact)>> {
+    stage_archive_with_pool(store, job, volumes, prefix, password, cancel, None::<&()>).await
+}
+
+/// Decode with a remote history pool for large RAR and 7z dictionaries.
+pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJournal>(
+    store: &B,
+    job: &mut StagingJob<'_, B, J>,
+    volumes: &[&StagedArtifact],
+    prefix: &str,
+    password: impl FnOnce(Format) -> Option<String>,
+    cancel: &CancellationToken,
+    pool: Option<&impl WindowPool>,
+) -> Result<Vec<(String, StagedArtifact)>> {
     if volumes.is_empty()
         || volumes.len() > MAX_VOLUMES
         || volumes.iter().any(|volume| volume.bytes() == 0)
@@ -107,14 +137,58 @@ pub async fn stage_archive<B: StagingStore + RangeStore, J: CleanupJournal>(
     };
     let password = password(format);
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes()).collect();
-    let receiver =
-        bridge::start(move |bridge| codecs::decode(format, sizes, password.as_deref(), bridge))?;
-    let mut events = Events {
+    let paged = pool.map(WindowPool::heap_limit);
+    let receiver = bridge::start(move |bridge| {
+        codecs::decode(format, sizes, password.as_deref(), bridge, paged)
+    })?;
+    let events = Events {
         store,
         volumes,
         receiver,
         cancel,
+        pool,
     };
+    stage_output(job, events, prefix).await
+}
+
+/// Open each RAR volume when its download commits. One decoder and its solid
+/// history are retained across the group. Output remains staged until verified.
+pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal>(
+    store: &B,
+    job: &mut StagingJob<'_, B, J>,
+    source: &impl VolumeSource,
+    prefix: &str,
+    password: Option<String>,
+    cancel: &CancellationToken,
+    pool: &impl WindowPool,
+) -> Result<Vec<(String, StagedArtifact)>> {
+    let count = source.volume_count();
+    if count == 0 || count > MAX_VOLUMES {
+        return Err(Error::Invalid("invalid archive volume count"));
+    }
+    validate_path(prefix)?;
+    let heap = pool.heap_limit();
+    let receiver = bridge::start(move |bridge| {
+        codecs::decode_streaming_rar(count, password.as_deref(), bridge, heap)
+    })?;
+    let events = Events {
+        store,
+        volumes: StreamingVolumes {
+            source,
+            ready: vec![None; count],
+        },
+        receiver,
+        cancel,
+        pool: Some(pool),
+    };
+    stage_output(job, events, prefix).await
+}
+
+async fn stage_output<B: StagingStore + RangeStore, J: CleanupJournal>(
+    job: &mut StagingJob<'_, B, J>,
+    mut events: Events<'_, B, impl WindowPool, impl Volumes>,
+    prefix: &str,
+) -> Result<Vec<(String, StagedArtifact)>> {
     let mut paths = BTreeSet::new();
     let mut staged = Vec::new();
 
@@ -184,14 +258,48 @@ pub async fn stage_archive<B: StagingStore + RangeStore, J: CleanupJournal>(
     }
 }
 
-struct Events<'a, S> {
-    store: &'a S,
-    volumes: &'a [&'a StagedArtifact],
-    receiver: mpsc::UnboundedReceiver<Event>,
-    cancel: &'a CancellationToken,
+trait Volumes {
+    async fn locate(&mut self, index: usize) -> Result<(&str, u64)>;
 }
 
-impl<S: RangeStore> Events<'_, S> {
+impl Volumes for &[&StagedArtifact] {
+    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+        let artifact = self
+            .get(index)
+            .ok_or(Error::Invalid("missing archive volume"))?;
+        Ok((artifact.key(), artifact.bytes()))
+    }
+}
+
+struct StreamingVolumes<'a, V> {
+    source: &'a V,
+    ready: Vec<Option<(String, u64)>>,
+}
+
+impl<V: VolumeSource> Volumes for StreamingVolumes<'_, V> {
+    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+        let current = self
+            .ready
+            .get_mut(index)
+            .ok_or(Error::Invalid("unexpected archive volume"))?;
+        if current.is_none() {
+            let artifact = self.source.volume(index).await?;
+            *current = Some((artifact.key().to_owned(), artifact.bytes()));
+        }
+        let (key, size) = current.as_ref().expect("volume is ready");
+        Ok((key, *size))
+    }
+}
+
+struct Events<'a, S, P, V> {
+    store: &'a S,
+    volumes: V,
+    receiver: mpsc::UnboundedReceiver<Event>,
+    cancel: &'a CancellationToken,
+    pool: Option<&'a P>,
+}
+
+impl<S: RangeStore, P: WindowPool, V: Volumes> Events<'_, S, P, V> {
     async fn next(&mut self) -> Result<Event> {
         loop {
             let event = match select(pin!(self.cancel.cancelled()), self.receiver.next()).await {
@@ -199,20 +307,44 @@ impl<S: RangeStore> Events<'_, S> {
                 Either::Right((event, _)) => event.ok_or(Error::Runtime)?,
             };
             match event {
+                Event::VolumeSize(volume, reply) => {
+                    let (_, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+                    let _ = reply.send(Ok(size));
+                }
                 Event::Read(volume, offset, length, reply) => {
-                    let artifact = self
-                        .volumes
-                        .get(volume)
-                        .ok_or(Error::Invalid("missing archive volume"))?;
-                    let bytes = self
-                        .store
-                        .read_range(artifact.key(), offset, length)
-                        .await?;
+                    let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+                    if offset > size || length as u64 > size - offset {
+                        return Err(Error::Invalid("range exceeds archive volume"));
+                    }
+                    let bytes = self.store.read_range(key, offset, length).await?;
                     let _ = reply.send(Ok(bytes));
+                }
+                Event::ReadPage(window, page, reply) => {
+                    let pool = self.pool.ok_or(Error::Runtime)?;
+                    let _ = reply.send(pool.read(window, page).await);
+                }
+                Event::WritePage(window, page, bytes, reply) => {
+                    let pool = self.pool.ok_or(Error::Runtime)?;
+                    let _ = reply.send(pool.write(window, page, bytes).await);
+                }
+                Event::ReleaseWindow(window) => {
+                    let pool = self.pool.ok_or(Error::Runtime)?;
+                    pool.release(window).await;
                 }
                 event => return Ok(event),
             }
         }
+    }
+}
+
+async fn locate<'a>(
+    volumes: &'a mut impl Volumes,
+    cancel: &CancellationToken,
+    index: usize,
+) -> Result<(&'a str, u64)> {
+    match select(pin!(cancel.cancelled()), pin!(volumes.locate(index))).await {
+        Either::Left(_) => Err(StorageError::Cancelled.into()),
+        Either::Right((volume, _)) => volume,
     }
 }
 

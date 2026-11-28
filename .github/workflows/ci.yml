@@ -52,3 +52,13 @@ jobs:
           cargo +stable test -p nzb-transport --lib --target wasm32-unknown-unknown --locked
           cargo +stable test -p nzb-storage --lib --target wasm32-unknown-unknown --locked
           cargo +stable test -p nzb-unpack --lib --target wasm32-unknown-unknown --locked
+      - name: Build workerd fixtures
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          cargo +stable install --locked worker-build --version 0.9.0
+          worker-build workers/control --release --no-opt
+          worker-build workers/par2-repair --release --no-opt
+      - name: Run queue, archive, and integration smoke tests
+        run: |
+          npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'

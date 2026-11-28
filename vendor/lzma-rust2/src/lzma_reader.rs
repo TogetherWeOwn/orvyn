@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 use alloc::vec::Vec;
 
 use crate::{
@@ -222,6 +223,19 @@ impl<R: Read> crate::range_dec::RangeReader for ReaderInput<R> {
 }
 
 impl<R> LzmaReader<R> {
+    /// Use an external history store for an unused reader without a preset dictionary.
+    #[cfg(feature = "std")]
+    pub fn page_large_window(
+        &mut self,
+        above: usize,
+        factory: &nzb_window::WindowFactory,
+    ) -> crate::Result<()> {
+        if self.lz.dictionary_size() > above {
+            self.lz.page_window(factory)?;
+        }
+        Ok(())
+    }
+
     /// Controls whether a known-size raw LZMA stream may stop without the
     /// range coder reaching its canonical terminal state.
     ///

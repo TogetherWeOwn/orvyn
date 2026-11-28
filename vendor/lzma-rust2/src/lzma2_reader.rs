@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 use alloc::vec::Vec;
 
 use super::{
@@ -88,6 +89,19 @@ fn decode_lzma2_props(props: u8) -> crate::Result<LzmaDecoder> {
 }
 
 impl<R> Lzma2Reader<R> {
+    /// Use an external history store for an unused reader without a preset dictionary.
+    #[cfg(feature = "std")]
+    pub fn page_large_window(
+        &mut self,
+        above: usize,
+        factory: &nzb_window::WindowFactory,
+    ) -> crate::Result<()> {
+        if self.lz.dictionary_size() > above {
+            self.lz.page_window(factory)?;
+        }
+        Ok(())
+    }
+
     /// Unwraps the reader, returning the underlying reader.
     pub fn into_inner(self) -> R {
         self.inner

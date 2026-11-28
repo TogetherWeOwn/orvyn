@@ -1,3 +1,4 @@
+// Modified to support externally paged decoder history.
 //! Caller-supplied memory for the LZ dictionary window.
 //!
 //! RAR5 and RAR7 archives may declare a dictionary of up to 64 GiB. By default
@@ -134,6 +135,12 @@ pub unsafe trait WindowMemory: Send {
 /// the parallel decoder's workers are unchanged, and the workers never touch
 /// the window.
 pub trait WindowAllocator: Send + Sync {
+    /// Supply a paged LZ window without exposing a contiguous pointer.
+    /// PPMd arenas still use `allocate`.
+    fn allocate_paged(&self, _len: usize) -> io::Result<Option<nzb_window::PagedWindow>> {
+        Ok(None)
+    }
+
     /// Supply at least `len` bytes of window or arena memory.
     ///
     /// An error fails the member's extraction with

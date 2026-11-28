@@ -9,7 +9,11 @@ use crate::{Error, Result};
 pub(crate) type Reply<T> = oneshot::Sender<io::Result<T>>;
 
 pub(crate) enum Event {
+    VolumeSize(usize, Reply<u64>),
     Read(usize, u64, usize, Reply<Vec<u8>>),
+    ReadPage(u32, usize, Reply<Vec<u8>>),
+    WritePage(u32, usize, Vec<u8>, Reply<()>),
+    ReleaseWindow(u32),
     Begin(String, u64, Reply<()>),
     Write(Vec<u8>, Reply<()>),
     End(Reply<()>),
@@ -20,6 +24,10 @@ pub(crate) enum Event {
 pub(crate) struct Bridge(mpsc::UnboundedSender<Event>);
 
 impl Bridge {
+    pub(crate) fn release_window(&self, window: u32) {
+        let _ = self.0.unbounded_send(Event::ReleaseWindow(window));
+    }
+
     pub(crate) fn call<T: Send + 'static>(
         &self,
         event: impl FnOnce(Reply<T>) -> Event,

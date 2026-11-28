@@ -49,7 +49,7 @@ default = [
 encoder = []
 lzip = []
 optimization = []
-std = []
+std = ["dep:nzb-window"]
 xz = ["sha2"]
 
 [lib]
@@ -58,4 +58,9 @@ path = "src/lib.rs"
 
 [dependencies.sha2]
 version = "0.11"
+optional = true
+
+
+[dependencies.nzb-window]
+path = "../../crates/window"
 optional = true

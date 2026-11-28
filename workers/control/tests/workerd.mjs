@@ -1,7 +1,7 @@
 // Run after building both Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
@@ -35,22 +35,47 @@ const parts = new Map([
   ["<cancelled>", ["cancelled.txt", empty]],
 ]);
 
+const rarPart1 = await read(root, "tests/fixtures/large.part00001.rar");
+const rarPart2 = await read(root, "tests/fixtures/large.part00002.rar");
+const damagedPart2 = Buffer.from(rarPart2);
+damagedPart2[200] ^= 0x80;
+parts.set("<rar-first>", ["e6347ce0b6ab4b82a1b6f168", rarPart1]);
+parts.set("<rar-last>", ["e0d4148a1a954d0db92bfd0f", rarPart2]);
+parts.set("<rar-damaged>", ["e0d4148a1a954d0db92bfd0f", damagedPart2]);
+parts.set("<rar-repair-first>", parts.get("<rar-first>"));
+parts.set("<rar-parity>", ["049112b805304a6ea293b04f", await read(root, "tests/fixtures/volume.par2")]);
+parts.set("<rar-recovery>", ["2d52092be0024b789f4bd12f", await read(root, "tests/fixtures/volume.vol0+6.par2")]);
+parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures/history-1024.7z")]);
+parts.set("<feed>", ["feed.txt", empty]);
+parts.set("<following>", ["following.txt", empty]);
+parts.set("<zip-list>", parts.get("<zip>"));
+
+const subjects = new Map([
+  ["rar-first", "large.part00001.rar"],
+  ["rar-repair-first", "large.part00001.rar"],
+  ["rar-last", "large.part00002.rar"],
+  ["rar-damaged", "large.part00002.rar"],
+]);
+
 function index(ids, password = "") {
   return `<nzb><head>${password}</head>${ids.map((id) => {
     const part = parts.get(`<${id}>`);
-    const name = part?.[0] ?? "beta.bin";
+    const name = subjects.get(id) ?? part?.[0] ?? "beta.bin";
     return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments><segment bytes="${part?.[1].length ?? 11}" number="1">${id}</segment></segments></file>`;
   }).join("")}</nzb>`;
 }
 
 const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
-const segmentBytes = 768 * 1024 + 137;
+const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
 const filler = Buffer.alloc(segmentBytes, 0x61);
 const segmentCount = Math.ceil(largeBytes / segmentBytes);
 let firstSegmentCalls = 0;
 let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
+let releaseRarVolume;
+const calls = [];
+const notifications = [];
 
 function largeIndex() {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -67,7 +92,11 @@ function segment(id) {
 }
 
 async function articles(request) {
-  const { ids } = await request.json();
+  const { ids, server } = await request.json();
+  for (const id of ids) calls.push([id, server]);
+  if (ids.includes("<rar-last>") && server === 1) {
+    await new Promise((resolve) => { releaseRarVolume = resolve; });
+  }
   if (ids.includes("<paused>")) await new Promise((resolve) => { releasePaused = resolve; });
   if (ids.includes("<cancelled>")) await new Promise((resolve) => { releaseCancelled = resolve; });
   if (ids.includes("<large-0>")) firstSegmentCalls += 1;
@@ -75,7 +104,7 @@ async function articles(request) {
     simulatedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
   }
-  const segments = ids.map(segment);
+  const segments = ids.map((id) => id === "<feed>" && server === 1 ? null : segment(id));
   const payloads = segments.flatMap((part) => part ? [part[1]] : []);
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
@@ -93,7 +122,16 @@ const final = new Map();
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "index.example.net") {
-    return new Response(index(["plain"]), { headers: { "content-type": "application/x-nzb" } });
+    if (url.pathname === "/rss.xml") return new Response(`<rss><channel>
+      <item><title>Fixture Movie</title><guid>movie-01</guid><enclosure url="/feed.nzb"/></item>
+      <item><title>Fixture Movie sample</title><guid>sample</guid><enclosure url="/excluded.nzb"/></item>
+    </channel></rss>`);
+    assert.notEqual(url.pathname, "/excluded.nzb");
+    return new Response(index([url.pathname === "/feed.nzb" ? "feed" : "plain"]));
+  }
+  if (url.hostname === "hooks.example.net") {
+    notifications.push([request.headers.get("idempotency-key"), await request.json()]);
+    return new Response(null, { status: 204 });
   }
   assert.equal(url.hostname, "objects.example.net");
   assert.match(request.headers.get("authorization"), /^AWS4-HMAC-SHA256 /);
@@ -115,11 +153,14 @@ async function outbound(request) {
 
 const key = randomBytes(24).toString("base64url");
 const inputConfig = {
-  servers: [{
-    host: "news.example.net", port: 563, connections: 2,
-    login: { username: "fixture-user", password: randomBytes(12).toString("base64url") },
-    transport: { mode: "direct_tls" },
-  }],
+  servers: [
+    { host: "backup.example.net", port: 563, tier: 3, connections: 1, transport: { mode: "direct_tls" } },
+    {
+      host: "news.example.net", port: 563, tier: 0, connections: 2,
+      login: { username: "fixture-user", password: randomBytes(12).toString("base64url") },
+      transport: { mode: "direct_tls" },
+    }
+  ],
   destination: { kind: "r2" }, completed_path: "/media/incoming", categories: ["tv"],
 };
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -129,7 +170,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       modules: await modules(root, "entry.mjs"),
       bindings: { API_KEY: key, CONFIG_KEY: randomBytes(32).toString("base64"), APP_NAME: "Fixture <Worker>" },
       d1Databases: { DB: "smoke-db" }, r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
-      durableObjects: { QUEUE: { className: "QueueCoordinator", useSQLite: true } },
+      durableObjects: {
+        QUEUE: { className: "QueueCoordinator", useSQLite: true },
+        DICTIONARIES: { className: "DictionaryShard", useSQLite: true },
+      },
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
       serviceBindings: { ARTICLES: articles, PAR2: "repair" },
       outboundService: outbound,
@@ -161,8 +205,20 @@ async function add(name, ids, priority, password) {
   });
   return result.nzo_ids[0];
 }
+async function assertPayload(bucket, path) {
+  const object = await bucket.get(path);
+  assert.equal(object.size, 64 * 1024 ** 2 + 16_384);
+  const actual = createHash("sha256");
+  for await (const chunk of object.body) actual.update(chunk);
+  const marker = Buffer.from(Array.from({ length: 8192 }, (_, i) => (i * 37 + (i >> 8) * 11) % 256));
+  const expected = createHash("sha256").update(marker);
+  const fill = Buffer.alloc(1024 * 1024);
+  for (let i = 1; i <= 64; i += 1) expected.update(fill.fill(i));
+  expected.update(marker);
+  assert.equal(actual.digest("hex"), expected.digest("hex"));
+}
 async function until(get) {
-  for (let attempt = 0; attempt < (largeBytes > 1024 ** 3 ? 600 : 75); attempt += 1) {
+  for (let attempt = 0; attempt < (largeBytes > 1024 ** 3 ? 600 : 120); attempt += 1) {
     const result = await get();
     if (result) return result;
     await setTimeout(1000);
@@ -170,7 +226,14 @@ async function until(get) {
   throw new Error("Timed out waiting for the durable job");
 }
 async function finished(id) {
-  return until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.nzo_id === id));
+  try {
+    return await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.nzo_id === id));
+  } catch (error) {
+    const audit = await api(`/api/audit/${id}`);
+    const { PIPELINE } = await mf.getBindings("control");
+    const status = await (await PIPELINE.get(id)).status();
+    throw new Error(`${error.message} ${id} ${JSON.stringify({ status, audit })}`, { cause: error });
+  }
 }
 
 try {
@@ -180,16 +243,23 @@ try {
   for (const statement of lines.filter((line) => line.trim())) {
     await db.exec(statement.replace(/\s+/g, " ").trim());
   }
+  const integrations = await read(root, "migrations/0002_integrations.sql");
+  await db.batch(integrations.toString().split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   assert.equal((await request("/api?mode=version")).status, 401);
   assert.equal((await request(`/api?mode=version&apikey=${key}`)).status, 200);
   assert.match(await (await request("/")).text(), /Fixture &lt;Worker&gt;/);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
   const settings = await api("/api/settings");
-  assert.equal(settings.servers[0].login.password, "");
+  assert.equal(settings.servers[1].login.password, "");
   assert.equal((await api("/api?mode=fullstatus")).status.complete_dir, "/media/incoming");
 
   await api("/api?mode=pause");
   const low = await add("Queued", ["plain"], -1);
+  const duplicate = await request("/api?mode=addfile&name=Duplicate.nzb", {
+    method: "POST", body: index(["plain"], '<meta type="note">different metadata</meta>'),
+    headers: { "X-API-Key": key },
+  });
+  assert.equal(duplicate.status, 409);
   const job = await add("Reconstruction", ["alpha", "missing", "par2", "recovery", "zip"], 1,
     '<meta type="password">fixture-pass</meta>');
   assert.deepEqual((await api("/api?mode=queue")).queue.slots.map((slot) => slot.nzo_id), [job, low]);
@@ -235,6 +305,66 @@ try {
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
   assert.deepEqual((await staging.list()).objects, []);
+  console.log("Queue, PAR2, S3 and multipart fixtures passed");
+  const direct = await add("Direct RAR", ["rar-first", "rar-last"], 0);
+  try {
+    await until(() => releaseRarVolume);
+    const marker = await until(() => staging.get(`_staging/${direct}-direct0/unpacked/large/marker.txt`));
+    assert.equal(await marker.text(), "first entry ready\n");
+    assert.equal((await bucket.list({ prefix: `tv/Direct RAR-${direct}/` })).objects.length, 0);
+  } finally {
+    releaseRarVolume?.();
+  }
+  const directResult = await finished(direct);
+  assert.equal(directResult.status, "Completed", directResult.fail_message);
+  await assertPayload(bucket, `tv/Direct RAR-${direct}/large/payload.bin`);
+  const directAudit = await api(`/api/audit/${direct}`);
+  assert.ok(directAudit.some((event) => event.phase === "Direct Unpack"));
+  assert.ok(directAudit.every((event) => event.phase !== "Extracting archives"));
+
+  const repaired = await add("Repaired RAR", ["rar-repair-first", "rar-damaged", "rar-parity", "rar-recovery"], 0);
+  const repairedResult = await finished(repaired);
+  assert.equal(repairedResult.status, "Completed", repairedResult.fail_message);
+  await assertPayload(bucket, `tv/Repaired RAR-${repaired}/large/payload.bin`);
+  const repairedAudit = await api(`/api/audit/${repaired}`);
+  assert.ok(repairedAudit.some((event) => event.phase === "Direct Unpack"));
+  assert.ok(repairedAudit.some((event) => event.phase === "Extracting archives"));
+  assert.deepEqual((await staging.list()).objects, []);
+
+  const seven = await add("Large dictionary", ["dictionary-7z"], 0);
+  const sevenResult = await finished(seven);
+  assert.equal(sevenResult.status, "Completed", sevenResult.fail_message);
+  await assertPayload(bucket, `tv/Large dictionary-${seven}/history/payload.bin`);
+
+  console.log("Direct Unpack, repaired volumes and large dictionaries passed");
+  settings.categories.push("movies");
+  settings.category_rules = { movies: { directory: "films", priority: 1 } };
+  settings.passwords = ["wrong-password", "fixture-pass"];
+  settings.feeds = [{ name: "movies", url: "https://index.example.net/rss.xml",
+    filters: [{ include: "movie", exclude: "sample", category: "movies" }] }];
+  settings.webhooks = [{ name: "finished", url: "https://hooks.example.net/events", completed: true, failed: false }];
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const saved = await api("/api/settings");
+  assert.equal(saved.password_count, 2);
+  assert.equal(saved.passwords, null);
+  assert.equal(saved.feeds[0].url, "");
+  assert.equal(saved.webhooks[0].url, "");
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(saved) });
+  await api("/api/feeds/poll", { method: "POST" });
+  const feed = await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.name === "Fixture Movie"));
+  assert.equal(feed.status, "Completed", feed.fail_message);
+  assert.equal(feed.storage, `/media/incoming/films/Fixture Movie-${feed.nzo_id}`);
+  assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
+  await until(() => notifications.find(([, payload]) => payload.id === feed.nzo_id));
+  assert.deepEqual(notifications.find(([, payload]) => payload.id === feed.nzo_id), [
+    `${feed.nzo_id}-finished`,
+    { event: "download.completed", id: feed.nzo_id, name: "Fixture Movie", category: "movies", output: feed.storage },
+  ]);
+  await api("/api/feeds/poll", { method: "POST" });
+  const passwordJob = await add("Password list", ["zip-list"], 0);
+  assert.equal((await finished(passwordJob)).status, "Completed");
+  assert.equal((await api("/api?mode=history")).history.slots.filter((job) => job.name === "Fixture Movie").length, 1);
+
   if (process.env.NZB_SMOKE_ACTIVE === "1") {
     const paused = await add("Active pause", ["paused"], 0);
     await until(() => releasePaused);
@@ -244,7 +374,7 @@ try {
     await until(async () => ["waitingForPause", "paused"].includes((await instance.status()).status));
     releasePaused();
     await until(async () => (await instance.status()).status === "paused");
-    const following = await add("Following", ["plain"], 0);
+    const following = await add("Following", ["following"], 0);
     assert.equal((await finished(following)).status, "Completed");
     await api(`/api?mode=queue&name=resume&value=${paused}`);
     assert.equal((await finished(paused)).status, "Completed");
