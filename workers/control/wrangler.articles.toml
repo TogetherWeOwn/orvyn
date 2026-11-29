@@ -20,4 +20,4 @@ command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-op
 [[d1_databases]]
 binding = "DB"
 database_name = "nzb-control"
-database_id = "00000000-0000-0000-0000-000000000001"
+database_id = "9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5"
