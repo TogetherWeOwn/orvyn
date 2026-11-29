@@ -8,6 +8,7 @@ publish = false
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 nzb-storage = { path = "../storage" }
+nzb-window = { path = "../window" }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256_wasm", "deflate", "ppmd"] }
 thiserror = "2"
 unrar-rs = { version = "0.16.8", default-features = false, features = ["crypto-rust"] }

@@ -236,7 +236,9 @@ impl ArticleSource<'_> {
     ) -> nzb_storage::Result<VecDeque<Option<Article>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
         let mut errors = vec![false; segments.len()];
-        for (index, server) in self.servers.iter().enumerate() {
+        let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
+        tiers.sort_by_key(|(_, server)| server.tier);
+        for (index, server) in tiers {
             let pending: Vec<_> = articles
                 .iter()
                 .enumerate()
@@ -338,6 +340,7 @@ struct FileStream<'a> {
     max_size: u64,
     // Each service wave is bounded by both provider connections and body bytes.
     fetched: usize,
+    wave_limit: usize,
 }
 
 impl FileStream<'_> {
@@ -360,7 +363,7 @@ impl FileStream<'_> {
                 let expected = segments[self.cursor.segment].bytes.max(1);
                 let count = remaining
                     .div_ceil(expected.min(PART_SIZE as u64) as usize)
-                    .clamp(1, MAX_WAVE);
+                    .clamp(1, self.wave_limit);
                 let end = (self.cursor.segment + count).min(segments.len());
                 self.fetched += end - self.cursor.segment;
                 if self.fetched > 1_024 {
@@ -446,6 +449,7 @@ pub async fn next_part(
     file: &nzb_index::NzbFile,
     servers: &[config::Server],
     cursor: Cursor,
+    concurrent: bool,
 ) -> Result<Data> {
     if servers.is_empty() {
         return Err(error("Configure a Usenet server before downloading"));
@@ -465,6 +469,7 @@ pub async fn next_part(
             .saturating_mul(4)
             .saturating_add(32 * 1024 * 1024),
         fetched: 0,
+        wave_limit: if concurrent { 4 } else { MAX_WAVE },
     };
     let mut body = Vec::with_capacity(PART_SIZE);
     let done = download

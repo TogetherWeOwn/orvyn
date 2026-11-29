@@ -6,10 +6,17 @@ members = [
     "crates/nzb",
     "crates/par2",
     "crates/unpack",
+    "crates/window",
     "workers/par2-repair",
     "workers/control",
 ]
+exclude = ["vendor/unrar-rs", "vendor/sevenz-rust2", "vendor/lzma-rust2"]
 resolver = "2"
+
+[patch.crates-io]
+unrar-rs = { path = "vendor/unrar-rs" }
+sevenz-rust2 = { path = "vendor/sevenz-rust2" }
+lzma-rust2 = { path = "vendor/lzma-rust2" }
 
 [profile.test.package."*"]
 opt-level = 3

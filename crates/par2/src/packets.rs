@@ -15,6 +15,20 @@ const HEADER: usize = 64;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
 
+/// Identify a set from the first packet header. Full packet checksums
+/// must still be verified by `RecoverySet::read`.
+pub fn probe_set_id(bytes: &[u8]) -> Option<[u8; 16]> {
+    if bytes.len() < HEADER || !bytes.starts_with(MAGIC) {
+        return None;
+    }
+    let length = u64_at(bytes, 8);
+    if length < HEADER as u64 || !length.is_multiple_of(4) || !bytes[48..].starts_with(b"PAR 2.0\0")
+    {
+        return None;
+    }
+    Some(array_at(bytes, 32))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct SliceChecksum {
     pub md5: Digest,

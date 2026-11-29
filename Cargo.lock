@@ -948,8 +948,9 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lzma-rust2"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+dependencies = [
+ "nzb-window",
+]
 
 [[package]]
 name = "matchit"
@@ -1039,15 +1040,19 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "base64",
+ "futures-channel",
  "futures-util",
  "getrandom 0.4.3",
  "js-sys",
+ "md-5",
  "nzb-core",
  "nzb-index",
  "nzb-par2",
  "nzb-storage",
  "nzb-transport",
  "nzb-unpack",
+ "nzb-window",
+ "roxmltree",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
@@ -1140,6 +1145,7 @@ dependencies = [
  "futures-util",
  "js-sys",
  "nzb-storage",
+ "nzb-window",
  "sevenz-rust2",
  "thiserror",
  "unrar-rs",
@@ -1148,6 +1154,10 @@ dependencies = [
  "wasm-bindgen-test",
  "zip",
 ]
+
+[[package]]
+name = "nzb-window"
+version = "0.1.0"
 
 [[package]]
 name = "once_cell"
@@ -1689,8 +1699,6 @@ dependencies = [
 [[package]]
 name = "sevenz-rust2"
 version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e668242e054ba8b7360918104c30c6685bdedf847909a784cf267d002f40a6a"
 dependencies = [
  "aes",
  "cbc",
@@ -1699,6 +1707,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "lzma-rust2",
+ "nzb-window",
  "ppmd-rust",
  "sha2",
  "wasm-bindgen",
@@ -1995,8 +2004,6 @@ dependencies = [
 [[package]]
 name = "unrar-rs"
 version = "0.16.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6baf20fd1d5ca100a72e822e105df57a005eb7327a216dd2a81d5663a8a5839b"
 dependencies = [
  "aes",
  "blake2s_simd",
@@ -2006,6 +2013,7 @@ dependencies = [
  "hmac",
  "libc",
  "memchr",
+ "nzb-window",
  "ppmd-turbo",
  "rayon",
  "reedsolomon-rs",

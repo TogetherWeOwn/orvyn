@@ -50,7 +50,9 @@ function lock() {
   settings.reset();
   add.reset();
   toggleSource();
-  byId("servers").replaceChildren();
+  for (const id of ["servers", "category-rules", "feeds", "passwords", "webhooks"]) {
+    byId(id).replaceChildren();
+  }
   byId("queue-rows").replaceChildren();
   byId("history-rows").replaceChildren();
   byId("locked").hidden = false;
@@ -274,6 +276,7 @@ function addServer(server) {
     get("host").value = server.host;
     get("port").value = server.port;
     get("connections").value = server.connections;
+    get("tier").value = server.tier;
     get("rate").value = Math.floor(server.bytes_per_second / 1024);
     get("username").value = server.login.username;
     if (server.transport.mode === "socks5") {
@@ -312,6 +315,7 @@ function fillSettings(config) {
   byId("servers").replaceChildren();
   for (const server of config.servers) addServer(server);
   showServerEmpty();
+  fillIntegrations(config);
   const category = byId("category");
   const selected = category.value;
   category.replaceChildren(new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
@@ -339,17 +343,175 @@ submit(settings, async () => {
     }
     return {
       host: val("host").trim(), port: +val("port"), connections: +val("connections"),
+      tier: +val("tier"),
       bytes_per_second: +val("rate") * 1024, transport,
       login: { username: val("username"), password: val("password") },
     };
   });
   const config = {
     servers, destination, completed_path: fields.get("completed_path").trim(),
-    categories: [...new Set(fields.get("categories").split(",").map((value) => value.trim()).filter(Boolean))],
+    categories: categoryNames(),
+    category_rules: readCategoryRules(),
+    reject_duplicates: fields.has("reject_duplicates"),
+    feeds: [...byId("feeds").children].map(readFeed),
+    webhooks: [...byId("webhooks").children].map(readWebhook),
   };
+  const passwords = fields.getAll("archive_password").filter(Boolean);
+  if (fields.has("clear_passwords") && passwords.length) {
+    throw new Error("Clear saved passwords or enter a replacement list.");
+  }
+  if (fields.has("clear_passwords") || passwords.length) config.passwords = passwords;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(config) });
   fillSettings(await api("/api/settings"));
   notice("Settings saved.");
+});
+
+function input(row, name) {
+  return row.querySelector(`[name="${name}"]`);
+}
+
+function template(name) {
+  return byId(`${name}-template`).content.cloneNode(true).firstElementChild;
+}
+
+function categoryNames() {
+  return [...new Set(settings.elements.categories.value.split(",").map((value) => value.trim()).filter(Boolean))];
+}
+
+function readCategoryRules() {
+  return Object.fromEntries([...byId("category-rules").children].map((row) => [
+    row.dataset.category,
+    { priority: +input(row, "rule_priority").value, directory: input(row, "rule_directory").value.trim() },
+  ]));
+}
+
+function categoryOptions(select, value) {
+  select.replaceChildren(new Option("Default", ""), ...categoryNames().map((name) => new Option(name, name)));
+  if ([...select.options].some((option) => option.value === value)) select.value = value;
+}
+
+function renderCategoryRules(rules) {
+  const rows = categoryNames().map((name) => {
+    const row = template("category-rule");
+    const rule = Object.hasOwn(rules, name) ? rules[name] : undefined;
+    row.dataset.category = name;
+    row.querySelector("legend").textContent = name;
+    input(row, "rule_priority").value = rule?.priority ?? 0;
+    input(row, "rule_directory").value = rule?.directory ?? "";
+    input(row, "rule_directory").placeholder = name;
+    return row;
+  });
+  byId("category-rules").replaceChildren(...rows);
+  for (const select of settings.querySelectorAll('[name="feed_category"]')) {
+    categoryOptions(select, select.value);
+  }
+}
+
+function listRow(list, name, addButton, limit, minimum = 0) {
+  const row = template(name);
+  const synchronize = () => {
+    addButton.disabled = list.childElementCount >= limit;
+    for (const item of list.children) {
+      item.querySelector(":scope > .remove-item").disabled = list.childElementCount <= minimum;
+    }
+  };
+  const remove = row.querySelector(":scope > .remove-item");
+  remove.addEventListener("click", () => {
+    const neighbor = row.nextElementSibling || row.previousElementSibling;
+    row.remove();
+    synchronize();
+    (neighbor?.querySelector("input") || addButton).focus();
+  });
+  list.append(row);
+  synchronize();
+  return row;
+}
+
+function addFilter(list, addButton, filter = {}) {
+  const row = listRow(list, "filter", addButton, 16, 1);
+  input(row, "include").value = filter.include || "";
+  input(row, "exclude").value = filter.exclude || "";
+  categoryOptions(input(row, "feed_category"), filter.category);
+  return input(row, "include");
+}
+
+function addIntegration(type, existing) {
+  const isFeed = type === "feed";
+  const list = byId(`${type}s`);
+  const row = listRow(list, type, byId(`add-${type}`), isFeed ? 8 : 4);
+  const name = input(row, "integration_name");
+  const url = input(row, "integration_url");
+  name.value = existing?.name || "";
+  url.required = !existing;
+  if (isFeed) {
+    const rules = row.querySelector(".feed-filters");
+    const button = row.querySelector(".add-filter");
+    for (const filter of existing?.filters || [{}]) addFilter(rules, button, filter);
+    button.addEventListener("click", () => addFilter(rules, button).focus());
+  } else {
+    input(row, "completed").checked = existing?.completed ?? true;
+    input(row, "failed").checked = existing?.failed ?? true;
+  }
+  return name;
+}
+
+function integrationFields(row) {
+  return {
+    name: input(row, "integration_name").value.trim(),
+    url: input(row, "integration_url").value.trim(),
+  };
+}
+
+function readFeed(row) {
+  return {
+    ...integrationFields(row),
+    filters: [...row.querySelector(".feed-filters").children].map((filter) => ({
+      include: input(filter, "include").value.trim(),
+      exclude: input(filter, "exclude").value.trim(),
+      category: input(filter, "feed_category").value,
+    })),
+  };
+}
+
+function readWebhook(row) {
+  return {
+    ...integrationFields(row),
+    completed: input(row, "completed").checked,
+    failed: input(row, "failed").checked,
+  };
+}
+
+function fillIntegrations(config) {
+  renderCategoryRules(config.category_rules);
+  settings.elements.reject_duplicates.checked = config.reject_duplicates;
+  settings.elements.clear_passwords.checked = false;
+  byId("passwords").replaceChildren();
+  byId("add-password").disabled = false;
+  byId("password-count").textContent = config.password_count
+    ? `${config.password_count} saved. Enter a new list to replace them.`
+    : "Passwords are tried after the NZB password.";
+  for (const [type, items] of [["feed", config.feeds], ["webhook", config.webhooks]]) {
+    byId(`${type}s`).replaceChildren();
+    byId(`add-${type}`).disabled = false;
+    for (const item of items) addIntegration(type, item);
+  }
+  byId("poll-feeds").disabled = config.feeds.length === 0;
+}
+
+settings.elements.categories.addEventListener("change", () => renderCategoryRules(readCategoryRules()));
+byId("add-feed").addEventListener("click", () => addIntegration("feed").focus());
+byId("add-webhook").addEventListener("click", () => addIntegration("webhook").focus());
+byId("add-password").addEventListener("click", (event) => {
+  const row = listRow(byId("passwords"), "password", event.currentTarget, 16);
+  input(row, "archive_password").focus();
+});
+byId("poll-feeds").addEventListener("click", async () => {
+  try {
+    await api("/api/feeds/poll", { method: "POST" });
+    notice("RSS poll scheduled.");
+  } catch (error) {
+    notice(error.message, true);
+  }
 });
 
 byId("lock").addEventListener("click", lock);

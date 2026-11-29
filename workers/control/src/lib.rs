@@ -5,13 +5,17 @@ mod config;
 mod coordinator;
 mod db;
 mod download;
+mod integrations;
+mod outbound;
 mod pipeline;
 mod runtime;
+mod window;
 
 use futures_util::{Stream, StreamExt};
 use worker::{event, Context, Env, Error, Request, Response, Result};
 
 pub use coordinator::QueueCoordinator;
+pub use window::DictionaryShard;
 
 fn error(message: impl Into<String>) -> Error {
     Error::RustError(message.into())
@@ -47,4 +51,14 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     )?;
     Ok(response)
+}
+
+#[event(scheduled)]
+async fn scheduled(_: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
+    if coordinator::command(&env, coordinator::Command::PollFeeds)
+        .await
+        .is_err()
+    {
+        worker::console_error!("Could not schedule RSS polling");
+    }
 }

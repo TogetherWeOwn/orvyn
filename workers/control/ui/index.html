@@ -73,7 +73,7 @@
             </div>
             <div class="field">
               <label for="priority">Priority</label>
-              <select id="priority" name="priority"><option value="0">Normal</option><option value="1">High</option><option value="-1">Low</option><option value="-2">Paused</option></select>
+              <select id="priority" name="priority"><option value="">Category default</option><option value="0">Normal</option><option value="1">High</option><option value="-1">Low</option><option value="-2">Paused</option></select>
             </div>
           </div>
           <button type="submit">Add to queue</button>
@@ -131,11 +131,42 @@
         </div>
         <div class="card settings-card">
           <div class="section-heading">
-            <div><h2>Usenet servers</h2><p>Servers are tried in the order listed.</p></div>
+            <div><h2>Usenet servers</h2><p>Lower server tiers are tried first. Servers in the same tier follow list order.</p></div>
             <button id="add-server" type="button" class="neutral">Add server</button>
           </div>
           <p id="servers-empty">Add a server to start downloading.</p>
           <div id="servers"></div>
+        </div>
+        <div class="card settings-card">
+          <h2>Category defaults</h2>
+          <div id="category-rules"></div>
+          <label class="check"><input type="checkbox" name="reject_duplicates" checked> Reject downloads already queued or completed</label>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <h2>RSS feeds</h2>
+            <div class="actions">
+              <button id="poll-feeds" type="button" class="neutral">Poll saved feeds</button>
+              <button id="add-feed" type="button" class="neutral">Add feed</button>
+            </div>
+          </div>
+          <div id="feeds"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <h2>Archive passwords</h2>
+            <button id="add-password" type="button" class="neutral">Add password</button>
+          </div>
+          <p id="password-count"></p>
+          <div id="passwords"></div>
+          <label class="check"><input type="checkbox" name="clear_passwords"> Clear saved archive passwords</label>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <h2>Webhooks</h2>
+            <button id="add-webhook" type="button" class="neutral">Add webhook</button>
+          </div>
+          <div id="webhooks"></div>
         </div>
         <p class="help">Leave a saved password or secret key blank to keep it.</p>
         <button type="submit">Save settings</button>
@@ -151,6 +182,7 @@
         <label>TLS port <input name="port" type="number" min="1" max="65535" value="563" required></label>
         <label>Username <input name="username" autocomplete="username" spellcheck="false"></label>
         <label>Password <input name="password" type="password" autocomplete="new-password"></label>
+        <label>Priority tier (0 first, 7 last) <input name="tier" type="number" min="0" max="7" value="0" required></label>
         <label>Concurrent connections <input name="connections" type="number" min="1" max="4" value="2" required></label>
         <label>Rate limit (KiB/s, 0 for unlimited) <input name="rate" type="number" min="0" max="4194303" value="0" required></label>
       </div>
@@ -169,6 +201,65 @@
         </div>
       </fieldset>
       <button class="neutral compact remove-server" type="button">Remove server</button>
+    </fieldset>
+  </template>
+  <template id="category-rule-template">
+    <fieldset class="server">
+      <legend></legend>
+      <div class="form-grid">
+        <label>Default priority
+          <select name="rule_priority">
+            <option value="0">Normal</option><option value="1">High</option><option value="2">Very high</option>
+            <option value="3">Force</option><option value="-1">Low</option><option value="-2">Paused</option>
+          </select>
+        </label>
+        <label>Output directory <input name="rule_directory" pattern="[A-Za-z0-9_\-]{1,40}" spellcheck="false"></label>
+      </div>
+    </fieldset>
+  </template>
+
+  <template id="feed-template">
+    <fieldset class="server">
+      <legend>Feed</legend>
+      <div class="form-grid">
+        <label>Name <input name="integration_name" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
+        <label>HTTPS feed URL <input name="integration_url" type="url" spellcheck="false"></label>
+      </div>
+      <div class="feed-filters"></div>
+      <button type="button" class="neutral compact add-filter">Add filter</button>
+      <button type="button" class="neutral compact remove-item">Remove feed</button>
+    </fieldset>
+  </template>
+
+  <template id="filter-template">
+    <fieldset class="server">
+      <legend>Filter</legend>
+      <div class="form-grid">
+        <label>Title contains <input name="include" maxlength="128"></label>
+        <label>Title excludes <input name="exclude" maxlength="128"></label>
+        <label>Category <select name="feed_category"></select></label>
+      </div>
+      <button type="button" class="neutral compact remove-item">Remove filter</button>
+    </fieldset>
+  </template>
+
+  <template id="password-template">
+    <div class="form-grid">
+      <label>New archive password <input name="archive_password" type="password" maxlength="256" autocomplete="new-password"></label>
+      <button type="button" class="neutral compact remove-item">Remove password</button>
+    </div>
+  </template>
+
+  <template id="webhook-template">
+    <fieldset class="server">
+      <legend>Webhook</legend>
+      <div class="form-grid">
+        <label>Name <input name="integration_name" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
+        <label>HTTPS webhook URL <input name="integration_url" type="url" spellcheck="false"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="completed" checked> Download completed</label>
+      <label class="check"><input type="checkbox" name="failed" checked> Download failed</label>
+      <button type="button" class="neutral compact remove-item">Remove webhook</button>
     </fieldset>
   </template>
 </body>
