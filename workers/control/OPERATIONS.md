@@ -78,22 +78,26 @@ receive a retry with the same `Idempotency-Key` header.
 Compatibility queue mutations use `value` for the job ID and `value2` for the
 new category, priority, name, or switch destination. A switch destination is a
 queued job ID or a zero-based position in the full queue. Moving across priority
-groups gives the job the destination's priority. Failed jobs can be retried with
+groups gives the job the destination's priority, including its pause behavior.
+Failed jobs can be retried with
 the same job ID. The failed job's NZB stays in staging until a successful retry,
 cancellation, or removal from history. Failed jobs from before this release may
 need a fresh submission if their NZB was already removed.
 
-`addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify),
-`2` (verify and repair), and `3` (verify, repair, and extract). The default is
-`3`. A submitted archive `password` is tried before NZB metadata and configured
+`addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
+repair), `2` (verify, repair, and extract while retaining the archives), and
+`3` (verify, repair, and extract). The default is `3`. A submitted archive
+`password` is tried before NZB metadata and configured
 passwords.
 
 Set `global_bytes_per_second` in `/api/settings` for a baseline cap. Zero is
-unlimited. The compatibility speed-limit commands accept KiB/s or a value such
-as `50%`. Percentages use the configured global cap or the highest configured
+unlimited. `mode=config&name=speedlimit` interprets a bare number as a percent.
+`mode=config&name=set_speedlimit` and `mode=speedlimit` use KiB/s for a bare
+number. All accept explicit values such as `50%`, `400K` (KiB/s), and `1M`
+(MiB/s). Percentages use the configured global cap or the highest configured
 provider cap if the global cap is zero. `100%` restores the settings baseline.
-An absolute value of `0` overrides the baseline with unlimited speed. Changes
-persist across restarts. `/api/speedlimit` reports the current cap and schedule.
+Zero overrides the baseline with unlimited speed. Changes persist across
+restarts. `/api/speedlimit` reports the current cap and schedule.
 
 `bandwidth_schedules` uses UTC weekdays (`0` for Sunday) and whole hours.
 Ranges include the start hour and end before the end hour. An end hour earlier
@@ -108,7 +112,9 @@ before the downloader paces the next wave.
 Set `events` to `completed`, `failed`, or both. Omitting it defaults to both
 events for new webhooks. An optional `secret` signs the exact JSON request body
 with HMAC-SHA256. The `X-Webhook-Signature` header contains `sha256=` followed by
-the lowercase hexadecimal digest. Verify the raw request body before parsing it.
+the lowercase hexadecimal digest. Verify the raw request body before parsing it
+and use delivery keys to deduplicate valid retries. Set `secret` to an empty
+string to remove a saved signing secret.
 
 Send `POST /api/webhooks/test` with the usual `X-API-Key` header and a JSON body
 such as `{"name":"automation","event":"completed"}`. The event is optional.

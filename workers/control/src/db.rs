@@ -26,6 +26,8 @@ pub struct Job {
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub queue_index: Option<usize>,
 }
 
 impl Job {
@@ -50,6 +52,8 @@ pub struct QueueStats {
 }
 
 pub struct Db(pub D1Database);
+
+pub const QUEUE_ORDER: &str = "priority DESC, queue_position IS NULL, queue_position, sequence";
 
 impl Db {
     pub fn new(env: &Env) -> Result<Self> {
@@ -124,11 +128,14 @@ impl Db {
             "SELECT jobs.*, (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
                 FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
              FROM jobs WHERE finished IS NOT NULL AND hidden = 0 AND (?1 = '' OR category = ?1)
-             ORDER BY finished DESC, sequence DESC LIMIT ?2 OFFSET ?3"
+             ORDER BY finished DESC, sequence DESC LIMIT ?2 OFFSET ?3".into()
         } else {
-            "SELECT * FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 = '' OR category = ?1) ORDER BY running DESC, priority DESC, coalesce(queue_position, sequence), sequence LIMIT ?2 OFFSET ?3"
+            format!("SELECT * FROM (
+                SELECT jobs.*, row_number() OVER (ORDER BY running DESC, {QUEUE_ORDER}) - 1 AS queue_index
+                FROM jobs WHERE finished IS NULL AND hidden = 0
+             ) WHERE (?1 = '' OR category = ?1) ORDER BY queue_index LIMIT ?2 OFFSET ?3")
         };
-        self.sql(query, &[category.into(), limit.into(), start.into()])?
+        self.sql(&query, &[category.into(), limit.into(), start.into()])?
             .all()
             .await?
             .results()
@@ -183,7 +190,7 @@ impl Db {
             .await?;
         row.and_then(|row| row.sealed_password)
             .map(|value| {
-                String::from_utf8(crate::config::unseal(env, &value)?)
+                String::from_utf8(crate::config::unseal(env, &value, id.as_bytes())?)
                     .map_err(|_| crate::error("invalid stored archive password"))
             })
             .transpose()
@@ -193,13 +200,13 @@ impl Db {
         // Materialize the original order before writing any new ranks. The moving job takes
         // the destination's priority so the scheduler and displayed queue use the same order.
         let result = self.sql(
-            "WITH ranked AS MATERIALIZED (
+            &format!("WITH ranked AS MATERIALIZED (
                 SELECT id, priority, state, running, row_number() OVER (
-                    ORDER BY running DESC, priority DESC, coalesce(queue_position, sequence), sequence
+                    ORDER BY running DESC, {QUEUE_ORDER}
                 ) - 1 AS position FROM jobs WHERE hidden = 0 AND finished IS NULL
              ), origin AS (SELECT position FROM ranked WHERE id = ?1 AND running = 0 AND state IN ('queued', 'paused')),
-             target AS (SELECT position, priority FROM ranked WHERE (id = ?2 OR position = ?3)
-                        AND running = 0 AND state IN ('queued', 'paused')),
+             target AS (SELECT position, priority FROM ranked WHERE (id = ?2 OR ?3 IS NOT NULL)
+                        AND running = 0 AND state IN ('queued', 'paused') ORDER BY abs(position - ?3), position LIMIT 1),
              route AS MATERIALIZED (SELECT origin.position AS source, target.position AS destination,
                                      target.priority FROM origin CROSS JOIN target),
              moved AS (SELECT ranked.id, CASE
@@ -209,8 +216,12 @@ impl Db {
                   ELSE ranked.position END AS position, route.priority
                 FROM ranked CROSS JOIN route WHERE ranked.running = 0 AND ranked.state IN ('queued', 'paused'))
              UPDATE jobs SET queue_position = moved.position,
-                  priority = CASE WHEN jobs.id = ?1 THEN moved.priority ELSE jobs.priority END
-             FROM moved WHERE jobs.id = moved.id",
+                  priority = CASE WHEN jobs.id = ?1 THEN moved.priority ELSE jobs.priority END,
+                  state = CASE WHEN jobs.id <> ?1 THEN jobs.state
+                      WHEN moved.priority = -2 THEN 'paused'
+                      WHEN jobs.priority = -2 AND jobs.state = 'paused' THEN 'queued'
+                      ELSE jobs.state END
+             FROM moved WHERE jobs.id = moved.id"),
             &[id.into(), target.into(), position.map_or(JsValue::NULL, Into::into)],
         )?.run().await?;
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) > 0)

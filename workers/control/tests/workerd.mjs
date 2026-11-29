@@ -299,6 +299,18 @@ try {
   assert.equal(queue[1].cat, "music");
   assert.equal(queue[1].status, "Paused");
   assert.equal(queue[0].priority, "1");
+  assert.equal((await api("/api?mode=queue&category=music")).queue.slots[0].index, 1);
+  await api(`/api?mode=queue&name=priority&value=${low}&value2=-2`);
+  await api(`/api?mode=queue&name=switch&value=${moved}&value2=999`);
+  const pausedMove = (await api("/api?mode=queue")).queue.slots.at(-1);
+  assert.equal(pausedMove.nzo_id, moved);
+  assert.equal(pausedMove.priority, "-2");
+  assert.equal(pausedMove.status, "Paused");
+  await api(`/api?mode=queue&name=switch&value=${moved}&value2=0`);
+  const resumedMove = (await api("/api?mode=queue")).queue.slots[0];
+  assert.equal(resumedMove.nzo_id, moved);
+  assert.equal(resumedMove.priority, "1");
+  assert.equal(resumedMove.status, "Queued");
   await api(`/api?mode=queue&name=delete&value=${moved},${low}`);
   await api("/api?mode=resume");
 
@@ -333,11 +345,15 @@ try {
 
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
+  assert.equal((await finished(repairOnly)).status, "Completed");
+  assert.equal(await (await bucket.get(`tv/Repair only-${repairOnly}/beta.bin`)).text(), "ABCDEFGHijk");
   const zip = new URLSearchParams({ mode: "addurl", name: "https://index.example.net/signed-upload.nzb",
-    nzbname: "Remote secured archive", password: "fixture-pass", cat: "tv", priority: "1", pp: "3" });
+    nzbname: "Remote secured archive", password: "fixture-pass", cat: "tv", priority: "1", pp: "2" });
   const secured = (await api(`/api?${zip}`)).nzo_ids[0];
   assert.equal((await finished(secured)).status, "Completed");
   assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}/encrypted/` })).objects.length, 1);
+  assert.ok(await bucket.head(`tv/Remote secured archive-${secured}/encrypted.zip`));
   const multipart = await api("/api?mode=addfile&name=Multipart.nzb", { method: "POST", body: largeIndex() });
   const multipartId = multipart.nzo_ids[0];
   const finishedMultipart = await finished(multipartId);
@@ -385,6 +401,10 @@ try {
   settings.global_bytes_per_second = 512 * 1024;
   settings.bandwidth_schedules = [{ ...allDay, action: "pause" }];
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await api("/api?mode=config&name=speedlimit&value=400K");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 400 * 1024);
+  await api("/api?mode=config&name=speedlimit&value=50");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 256 * 1024);
   await api("/api?mode=config&name=set_speedlimit&value=50%25");
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 256 * 1024);
   const throttle = await add("Upload filename", ["throttle", "throttle-next"], 1, "", {
@@ -421,6 +441,8 @@ try {
   settings.bandwidth_schedules = [];
   settings.global_bytes_per_second = 0;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await api("/api?mode=config&name=speedlimit&value=100");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 0);
   await api("/api?mode=speedlimit&value=1024");
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 1024 ** 2);
   await api("/api?mode=speedlimit&value=0");
@@ -494,6 +516,23 @@ try {
   assert.equal(signed(retryDelivery).event, "download.completed");
   assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
   assert.equal(await staging.head(`_indexes/${retry}.nzb`), null);
+
+  const expired = await add("Expired workflow", ["expired-article"], 0, "", {
+    pp: "0", password: "expiry-fixture",
+  });
+  assert.equal((await finished(expired)).status, "Failed");
+  assert.ok(await staging.head(`_indexes/${expired}.nzb`));
+  const retained = await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(expired).first();
+  assert.ok(retained.sealed_password);
+  // A finished job may outlive its instance. Point at an instance ID that does not exist.
+  await db.prepare("UPDATE jobs SET attempt = 1000 WHERE id = ?").bind(expired).run();
+  await api(`/api?mode=history&name=delete&value=${expired}`);
+  const removed = await until(async () => {
+    const row = await db.prepare("SELECT hidden, cleanup, sealed_password FROM jobs WHERE id = ?").bind(expired).first();
+    return row.hidden === 1 && row.cleanup === 0 && row;
+  });
+  assert.equal(removed.sealed_password, null);
+  assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
 
   if (process.env.NZB_SMOKE_ACTIVE === "1") {
     const paused = await add("Active pause", ["paused"], 0);

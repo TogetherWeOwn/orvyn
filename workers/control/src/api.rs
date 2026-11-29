@@ -167,7 +167,10 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             edit(env, value, |id| Command::Retry { id }).await
         }
         ("get_scripts", _) => Response::from_json(&json!({"scripts": []})),
-        ("config", "set_speedlimit") | ("speedlimit", _) => set_speedlimit(env, &db, &params).await,
+        ("config", command @ ("set_speedlimit" | "speedlimit")) => {
+            set_speedlimit(env, &db, &params, command == "speedlimit").await
+        }
+        ("speedlimit", _) => set_speedlimit(env, &db, &params, false).await,
         ("queue", "delete") | ("history", "delete") => {
             mutate(env, arg(&params, "value"), |id| Command::Delete {
                 id,
@@ -353,10 +356,33 @@ fn normalized_category(category: &str) -> &str {
     }
 }
 
-async fn set_speedlimit(env: &Env, db: &Db, params: &Params) -> Result<Response> {
+async fn set_speedlimit(
+    env: &Env,
+    db: &Db,
+    params: &Params,
+    bare_percent: bool,
+) -> Result<Response> {
     let value = first_arg(params, &["value", "speedlimit", "name"]).trim();
-    let limit = if let Some(percent) = value.strip_suffix('%') {
-        match percent.trim().parse::<i64>() {
+    let (value, unit) = if let Some(value) = value.strip_suffix(['k', 'K']) {
+        (value, Some(1024.0))
+    } else if let Some(value) = value.strip_suffix(['m', 'M']) {
+        (value, Some(1_048_576.0))
+    } else if let Some(value) = value.strip_suffix('%') {
+        (value, None)
+    } else {
+        (value, (!bare_percent).then_some(1024.0))
+    };
+    let limit = if let Some(unit) = unit {
+        let Ok(rate) = value.trim().parse::<f64>() else {
+            return failure("Enter a bandwidth limit in KiB/s or as a percentage", 400);
+        };
+        let bytes = (rate * unit).round();
+        if !(0.0..=f64::from(u32::MAX)).contains(&bytes) || rate < 0.0 {
+            return failure("Invalid bandwidth limit", 400);
+        }
+        Some(bytes as i64)
+    } else {
+        match value.trim().parse::<i64>() {
             Ok(0) => Some(0),
             Ok(100) => None,
             Ok(percent @ 1..=99) => {
@@ -370,15 +396,6 @@ async fn set_speedlimit(env: &Env, db: &Db, params: &Params) -> Result<Response>
             }
             _ => return failure("Invalid bandwidth percentage", 400),
         }
-    } else {
-        let Ok(kib) = value.parse::<f64>() else {
-            return failure("Enter a bandwidth limit in KiB/s or as a percentage", 400);
-        };
-        let bytes = (kib * 1024.0).round();
-        if !(0.0..=f64::from(u32::MAX)).contains(&bytes) || kib < 0.0 {
-            return failure("Invalid bandwidth limit", 400);
-        }
-        Some(bytes as i64)
     };
     coordinator::command(env, Command::SpeedLimit { limit }).await?;
     success()
@@ -438,11 +455,10 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
     let (stats, paused, mut queue) = queue_metrics(db, &settings, category).await?;
     let slots: Vec<_> = slots
         .iter()
-        .enumerate()
-        .map(|(position, job)| {
+        .map(|job| {
             let rate =
                 stats.rate * u64::from(!paused && stats.active_id.as_deref() == Some(&job.id));
-            queue_slot(job, start as usize + position, paused, rate)
+            queue_slot(job, paused, rate)
         })
         .collect();
     queue.extend([
@@ -523,7 +539,7 @@ fn category(job: &Job) -> &str {
     }
 }
 
-fn queue_slot(job: &Job, position: usize, paused: bool, rate: u64) -> Value {
+fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
     let status = match (job.state.as_str(), paused) {
         ("paused", _) | ("active", true) => "Paused",
         ("queued", _) => "Queued",
@@ -532,7 +548,7 @@ fn queue_slot(job: &Job, position: usize, paused: bool, rate: u64) -> Value {
     };
     json!({
         "nzo_id": job.id, "filename": job.name, "cat": category(job), "status": status,
-        "index": position, "priority": job.priority.to_string(), "stage": job.phase,
+        "index": job.queue_index, "priority": job.priority.to_string(), "stage": job.phase,
         "mb": mib(job.bytes), "mbleft": mib(job.bytes.saturating_sub(job.done_bytes)),
         "percentage": (job.done_bytes.saturating_mul(100) / job.bytes.max(1)).min(100).to_string(),
         "timeleft": timeleft(job.bytes.saturating_sub(job.done_bytes), rate), "time_added": job.created
@@ -597,7 +613,7 @@ async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Re
         },
     };
     let post_processing = match arg(&params, "pp") {
-        "" | "-1" => 3,
+        "" | "-1" => coordinator::default_post_processing(),
         value => match value.parse::<u8>() {
             Ok(value @ 0..=3) => value,
             _ => return failure("Invalid post-processing level", 400),
@@ -617,7 +633,7 @@ async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Re
     )?;
     job.post_processing = post_processing;
     if !password.is_empty() {
-        job.sealed_password = Some(config::seal(env, password.as_bytes())?);
+        job.sealed_password = Some(config::seal(env, password.as_bytes(), job.id.as_bytes())?);
     }
     let id = job.id.clone();
     if !coordinator::command(env, Command::Add(job)).await? {
@@ -647,7 +663,7 @@ pub(crate) fn new_job(
         priority,
         bytes,
         fingerprint: reject_duplicates.then(|| fingerprint(index)),
-        post_processing: 3,
+        post_processing: coordinator::default_post_processing(),
         sealed_password: None,
         xml,
     })

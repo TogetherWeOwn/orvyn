@@ -338,11 +338,7 @@ impl Pipeline {
         .await
     }
 
-    async fn verify(
-        &self,
-        downloads: Vec<Artifact>,
-        repair: bool,
-    ) -> Result<Option<Vec<Artifact>>> {
+    async fn verify(&self, downloads: Vec<Artifact>) -> Result<Option<Vec<Artifact>>> {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
             let mut files = BTreeMap::new();
@@ -426,9 +422,6 @@ impl Pipeline {
                     }
                 }
                 if !missing.is_empty() {
-                    if !repair {
-                        return Err(error("PAR2 found damage and repair is disabled"));
-                    }
                     let plan = verified.repair_plan().map_err(|e| error(e.to_string()))?;
                     let repaired = plan
                         .stage_files(
@@ -731,7 +724,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     else {
         return Ok(cancelled);
     };
-    let plans = if pp == 3 {
+    let plans = if pp >= 2 {
         direct::plan(&sizes)
     } else {
         Vec::new()
@@ -765,7 +758,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let pipeline = pipeline.clone();
             move || {
                 let (pipeline, downloads) = (pipeline.clone(), downloads.clone());
-                async move { pipeline.verify(downloads, pp >= 2).await }
+                async move { pipeline.verify(downloads).await }
             }
         })
         .await?
@@ -775,11 +768,18 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         files
     };
 
-    let (archives, singles) = if pp == 3 {
+    let (archives, mut singles) = if pp >= 2 {
         group_archives(files)
     } else {
         (Vec::new(), files)
     };
+    if pp == 2 {
+        singles.extend(
+            archives
+                .iter()
+                .flat_map(|archive| archive.volumes.iter().cloned()),
+        );
+    }
     let mut scopes = Vec::with_capacity(archives.len());
     for (position, archive) in archives.into_iter().enumerate() {
         if let Some((_, scope)) = extracted

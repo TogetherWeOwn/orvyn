@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -531,18 +531,24 @@ fn cipher(env: &Env) -> Result<Aes256Gcm> {
     Aes256Gcm::new_from_slice(&key).map_err(|_| error("invalid configuration encryption key"))
 }
 
-pub(crate) fn seal(env: &Env, data: &[u8]) -> Result<String> {
+pub(crate) fn seal(env: &Env, data: &[u8], context: &[u8]) -> Result<String> {
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| error("could not generate configuration nonce"))?;
     let ciphertext = cipher(env)?
-        .encrypt(&Nonce::from(nonce), data)
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: data,
+                aad: context,
+            },
+        )
         .map_err(|_| error("could not encrypt configuration"))?;
     let mut encoded = nonce.to_vec();
     encoded.extend(ciphertext);
     Ok(STANDARD.encode(encoded))
 }
 
-pub(crate) fn unseal(env: &Env, value: &str) -> Result<Vec<u8>> {
+pub(crate) fn unseal(env: &Env, value: &str, context: &[u8]) -> Result<Vec<u8>> {
     let data = STANDARD
         .decode(value)
         .map_err(|_| error("invalid stored configuration"))?;
@@ -550,7 +556,13 @@ pub(crate) fn unseal(env: &Env, value: &str) -> Result<Vec<u8>> {
         .split_first_chunk::<12>()
         .ok_or_else(|| error("invalid stored configuration"))?;
     cipher(env)?
-        .decrypt(&Nonce::from(*nonce), ciphertext)
+        .decrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: ciphertext,
+                aad: context,
+            },
+        )
         .map_err(|_| error("could not decrypt stored configuration"))
 }
 
@@ -558,7 +570,7 @@ pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
     let Some(value) = value else {
         return Ok(Settings::default());
     };
-    let bytes = unseal(env, &value)?;
+    let bytes = unseal(env, &value, &[])?;
     serde_json::from_slice(&bytes).map_err(|_| error("invalid stored configuration"))
 }
 
@@ -590,7 +602,7 @@ pub async fn snapshot(env: &Env, db: &Db, id: &str) -> Result<Settings> {
 
 pub async fn save(env: &Env, db: &Db, settings: &Settings) -> Result<()> {
     let data = serde_json::to_vec(settings).map_err(|_| error("invalid configuration"))?;
-    let sealed = seal(env, &data)?;
+    let sealed = seal(env, &data, &[])?;
     db.sql("INSERT INTO configuration VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed",
         &[sealed.into()])?.run().await?;
     Ok(())

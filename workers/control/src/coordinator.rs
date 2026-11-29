@@ -6,7 +6,7 @@ use worker::{durable_object, DurableObject, Env, Method, Request, Response, Resu
 
 use crate::{
     config::{self, WebhookEvent},
-    db::{Db, Job, Journal, Upload},
+    db::{Db, Job, Journal, Upload, QUEUE_ORDER},
     error, integrations,
     pipeline::index_key,
     runtime::Workflow,
@@ -26,7 +26,12 @@ pub struct NewJob {
     #[serde(default)]
     pub fingerprint: Option<String>,
     pub sealed_password: Option<String>,
+    #[serde(default = "default_post_processing")]
     pub post_processing: u8,
+}
+
+pub(crate) const fn default_post_processing() -> u8 {
+    3
 }
 
 #[derive(Serialize, Deserialize)]
@@ -229,7 +234,7 @@ impl QueueCoordinator {
             return Ok(false);
         }
         changed(db.sql(
-            "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0,
+            "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0, queue_position = NULL,
                 attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0,
                 download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL
              WHERE id = ? AND state = 'failed' AND cleanup = 0 AND running = 0 AND hidden = 0",
@@ -274,12 +279,12 @@ impl QueueCoordinator {
             None
         } else {
             db.sql(
-                "UPDATE jobs SET state = 'active', phase = 'Starting', running = 1,
+                &format!("UPDATE jobs SET state = 'active', phase = 'Starting', running = 1,
                  started_at_ms = coalesce(started_at_ms, ?), download_rate = 0, rate_updated_ms = 0,
                  snapshot = CASE started WHEN 1 THEN snapshot ELSE (SELECT sealed FROM configuration WHERE id = 1) END
-                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' ORDER BY priority DESC, coalesce(queue_position, sequence), sequence LIMIT 1)
+                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' ORDER BY {QUEUE_ORDER} LIMIT 1)
                  AND (SELECT paused FROM queue_control WHERE id = 1) = 0
-                 RETURNING *",
+                 RETURNING *"),
                 &[(worker::Date::now().as_millis() as f64).into()],
             )?.first(None).await?
         };
@@ -291,12 +296,12 @@ impl QueueCoordinator {
                 db.0.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
                     .first::<String>(Some("id"))
                     .await?;
-            let scheduled_work = bandwidth.paused && db.count(false, "").await? != 0;
-            Ok(cleaning.is_some()
-                || ingesting.is_some()
-                || pending_notifications
-                || polled
-                || scheduled_work)
+            if bandwidth.paused && !manual_pause && db.count(false, "").await? != 0 {
+                const HOUR_MS: u64 = 3_600_000;
+                let until_next_hour = HOUR_MS - worker::Date::now().as_millis() % HOUR_MS;
+                self.wake(Duration::from_millis(until_next_hour)).await?;
+            }
+            Ok(cleaning.is_some() || ingesting.is_some() || pending_notifications || polled)
         }
     }
 
@@ -377,7 +382,7 @@ impl QueueCoordinator {
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
-        if job.running == 0 && job.started == 1 {
+        if job.state == "deleted" && job.running == 0 && job.started == 1 {
             // A paused job can be removed after its workflow has released the queue slot.
             let instance = Workflow::new(&self.env)?
                 .instance(&instance_id(&job))
