@@ -135,7 +135,8 @@ async fn poll_feed(
         };
         let seen: Option<u64> = db
             .sql(
-                "SELECT seen FROM feed_items WHERE feed = ? AND item = ?",
+                "SELECT seen FROM feed_items WHERE feed = ? AND item = ?
+                 AND (retry_after = 0 OR retry_after > unixepoch())",
                 &[feed_id.as_str().into(), item.identity.as_str().into()],
             )?
             .first(Some("seen"))
@@ -147,6 +148,14 @@ async fn poll_feed(
             break;
         }
         fetched += 1;
+        let item_key = [feed_id.as_str().into(), item.identity.as_str().into()];
+        // Reserve this attempt before fetching. Unavailable entries should
+        // yield the next poll's fetch budget to other entries.
+        db.sql(
+            "INSERT INTO feed_items (feed, item, retry_after) VALUES (?, ?, unixepoch() + 3600)
+             ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), retry_after = excluded.retry_after",
+            &item_key,
+        )?.run().await?;
         let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
             continue;
         };
@@ -190,8 +199,8 @@ async fn poll_feed(
         );
         queue.add(db, job).await?;
         db.sql(
-            "INSERT OR IGNORE INTO feed_items (feed, item) VALUES (?, ?)",
-            &[feed_id.as_str().into(), item.identity.into()],
+            "UPDATE feed_items SET retry_after = 0 WHERE feed = ? AND item = ?",
+            &item_key,
         )?
         .run()
         .await?;

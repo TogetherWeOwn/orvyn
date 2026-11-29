@@ -251,6 +251,7 @@ impl Settings {
                 server.host.trim_end_matches('.').to_ascii_lowercase(),
                 server.port,
             )) || !(1..=4).contains(&server.connections)
+                || server.tier > 7
                 || (server.bytes_per_second != 0 && server.bytes_per_second < 64 * 1024)
                 || server.origin().is_err()
                 || server.credentials().is_err()
@@ -426,7 +427,7 @@ pub async fn current(env: &Env, db: &Db) -> Result<Settings> {
     )
 }
 
-pub async fn snapshot(env: &Env, db: &Db, id: &str) -> Result<Settings> {
+pub async fn sealed_snapshot(db: &Db, id: &str) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct Snapshot {
         snapshot: Option<String>,
@@ -436,7 +437,11 @@ pub async fn snapshot(env: &Env, db: &Db, id: &str) -> Result<Settings> {
         .first(None)
         .await?
         .ok_or_else(|| error("job has no active configuration"))?;
-    decode(env, row.snapshot)
+    Ok(row.snapshot)
+}
+
+pub async fn snapshot(env: &Env, db: &Db, id: &str) -> Result<Settings> {
+    decode(env, sealed_snapshot(db, id).await?)
 }
 
 pub async fn save(env: &Env, db: &Db, settings: &Settings) -> Result<()> {

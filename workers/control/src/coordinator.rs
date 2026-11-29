@@ -313,19 +313,26 @@ impl QueueCoordinator {
             store.0.delete(index_key(id)).await?;
             let mut statements = Vec::new();
             if matches!(job.state.as_str(), "completed" | "failed") {
-                let settings = crate::config::snapshot(&self.env, db, id).await?;
-                for hook in settings.webhooks.iter().filter(|hook| {
-                    if job.state == "completed" {
-                        hook.completed
-                    } else {
-                        hook.failed
+                let sealed = crate::config::sealed_snapshot(db, id).await?;
+                match crate::config::decode(&self.env, sealed) {
+                    Ok(settings) => {
+                        for hook in settings.webhooks.iter().filter(|hook| {
+                            if job.state == "completed" {
+                                hook.completed
+                            } else {
+                                hook.failed
+                            }
+                        }) {
+                            statements.push(db.sql(
+                                "INSERT OR IGNORE INTO notification_outbox (job_id, hook, sealed)
+                                 SELECT id, ?, snapshot FROM jobs WHERE id = ? AND cleanup = 1 AND snapshot IS NOT NULL",
+                                &[hook.name.as_str().into(), id.into()],
+                            )?);
+                        }
                     }
-                }) {
-                    statements.push(db.sql(
-                        "INSERT OR IGNORE INTO notification_outbox (job_id, hook, sealed)
-                         SELECT id, ?, snapshot FROM jobs WHERE id = ? AND cleanup = 1 AND snapshot IS NOT NULL",
-                        &[hook.name.as_str().into(), id.into()],
-                    )?);
+                    Err(_) => {
+                        worker::console_error!("Could not read completed job notification settings")
+                    }
                 }
             }
             statements.push(db.sql(

@@ -12,6 +12,7 @@ CREATE TABLE feed_items (
     feed TEXT NOT NULL,
     item TEXT NOT NULL,
     seen INTEGER NOT NULL DEFAULT (unixepoch()),
+    retry_after INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (feed, item)
 ) WITHOUT ROWID;
 CREATE INDEX feed_items_expiration ON feed_items(seen);

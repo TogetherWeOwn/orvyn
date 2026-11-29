@@ -29,6 +29,8 @@ window unit test additionally simulates 50 GiB of logical decoder history.
 
 ## Bindings and storage
 
+Apply the D1 migrations before updating the control Worker.
+
 The Worker configuration uses the Workers Paid CPU and subrequest budgets for
 large jobs. Use the development runtime to check the bindings and pipeline
 before deploying.

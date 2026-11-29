@@ -76,6 +76,7 @@ let releaseCancelled;
 let releaseRarVolume;
 const calls = [];
 const notifications = [];
+const rejectedFeedItems = [];
 
 function largeIndex() {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -122,7 +123,12 @@ const final = new Map();
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "index.example.net") {
+    if (url.pathname.startsWith("/unavailable-")) {
+      rejectedFeedItems.push(url.pathname);
+      return new Response(null, { status: 503 });
+    }
     if (url.pathname === "/rss.xml") return new Response(`<rss><channel>
+      ${Array.from({ length: 6 }, (_, i) => `<item><title>Unavailable Movie ${i}</title><guid>unavailable-${i}</guid><enclosure url="/unavailable-${i}.nzb"/></item>`).join("")}
       <item><title>Fixture Movie</title><guid>movie-01</guid><enclosure url="/feed.nzb"/></item>
       <item><title>Fixture Movie sample</title><guid>sample</guid><enclosure url="/excluded.nzb"/></item>
     </channel></rss>`);
@@ -351,9 +357,12 @@ try {
   assert.equal(saved.webhooks[0].url, "");
   await api("/api/settings", { method: "PUT", body: JSON.stringify(saved) });
   await api("/api/feeds/poll", { method: "POST" });
+  await until(() => rejectedFeedItems.length === 6);
+  await api("/api/feeds/poll", { method: "POST" });
   const feed = await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.name === "Fixture Movie"));
   assert.equal(feed.status, "Completed", feed.fail_message);
   assert.equal(feed.storage, `/media/incoming/films/Fixture Movie-${feed.nzo_id}`);
+  assert.equal(rejectedFeedItems.length, 6);
   assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
   await until(() => notifications.find(([, payload]) => payload.id === feed.nzo_id));
   assert.deepEqual(notifications.find(([, payload]) => payload.id === feed.nzo_id), [
