@@ -5,17 +5,19 @@ use futures_util::future::{select, Either};
 use nzb_index::NzbDocument;
 use roxmltree::Node;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
+use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen_futures::JsFuture;
 use worker::{Delay, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Result};
 
 use crate::{
     api::{clean_name, fetch_index, new_job},
     bounded,
-    config::{self, Feed, Settings},
+    config::{self, Feed, Settings, Webhook, WebhookEvent},
     coordinator::QueueCoordinator,
-    db::Db,
+    db::{Db, Job},
     error, outbound,
 };
 
@@ -237,49 +239,70 @@ pub async fn poll(queue: &QueueCoordinator, env: &Env, db: &Db) -> Result<bool> 
 #[derive(Deserialize)]
 struct Delivery {
     job_id: String,
+    attempt: u32,
     hook: String,
     sealed: String,
+    payload: Option<String>,
     attempts: u8,
 }
 
 pub async fn deliver(env: &Env, db: &Db) -> Result<bool> {
     let next: Option<Delivery> =
         db.0.prepare(
-            "SELECT job_id, hook, sealed, attempts
-        FROM notification_outbox WHERE next_attempt <= unixepoch() ORDER BY next_attempt LIMIT 1",
+            "SELECT job_id, attempt, hook, sealed, payload, attempts, next_attempt FROM webhook_deliveries
+             WHERE next_attempt <= unixepoch()
+             UNION ALL
+             SELECT job_id, 0, hook, sealed, NULL, attempts, next_attempt FROM notification_outbox
+             WHERE next_attempt <= unixepoch()
+             ORDER BY next_attempt LIMIT 1",
         )
         .first(None)
         .await?;
     let Some(next) = next else {
         return Ok(db
             .0
-            .prepare("SELECT 1 AS pending FROM notification_outbox LIMIT 1")
+            .prepare("SELECT 1 AS pending FROM webhook_deliveries UNION ALL SELECT 1 FROM notification_outbox LIMIT 1")
             .first::<u8>(Some("pending"))
             .await?
             .is_some());
     };
     let delivered = send_notification(env, db, &next).await.unwrap_or(false);
     let attempts = next.attempts + 1;
-    let args = [next.job_id.as_str().into(), next.hook.as_str().into()];
+    // The old outbox remains readable while Workers from before the migration drain.
+    let (table, key) = if next.payload.is_some() {
+        (
+            "webhook_deliveries",
+            "job_id = ?1 AND hook = ?2 AND attempt = ?3",
+        )
+    } else {
+        (
+            "notification_outbox",
+            "job_id = ?1 AND hook = ?2 AND ?3 = 0",
+        )
+    };
+    let args = [
+        next.job_id.as_str().into(),
+        next.hook.as_str().into(),
+        next.attempt.into(),
+    ];
     if delivered || attempts >= RETRIES {
         if !delivered {
             worker::console_error!("Notification attempts exhausted");
         }
-        db.sql(
-            "DELETE FROM notification_outbox WHERE job_id = ? AND hook = ?",
-            &args,
-        )?
-        .run()
-        .await?;
+        db.sql(&format!("DELETE FROM {table} WHERE {key}"), &args)?
+            .run()
+            .await?;
     } else {
         db.sql(
-            "UPDATE notification_outbox SET attempts = ?, next_attempt = unixepoch() + ?
-            WHERE job_id = ? AND hook = ?",
+            &format!(
+                "UPDATE {table} SET attempts = ?4, next_attempt = unixepoch() + ?5 WHERE {key}"
+            ),
             &[
-                attempts.into(),
-                (10u32 << attempts).into(),
                 args[0].clone(),
                 args[1].clone(),
+                args[2].clone(),
+                attempts.into(),
+                (10u32 << attempts).into(),
             ],
         )?
         .run()
@@ -295,17 +318,137 @@ async fn send_notification(env: &Env, db: &Db, next: &Delivery) -> Result<bool> 
         .iter()
         .find(|hook| hook.name == next.hook)
         .ok_or_else(|| error("webhook missing from snapshot"))?;
-    let job = db
-        .job(&next.job_id)
-        .await?
-        .ok_or_else(|| error("missing notification job"))?;
-    let event = format!("download.{}", job.state);
-    let key = format!("{}-{}", job.id, hook.name);
-    let payload = json!({
-        "event": event, "id": job.id, "name": job.name,
-        "category": job.category, "output": job.output,
-    })
-    .to_string();
+    let key = if next.attempt == 0 {
+        format!("{}-{}", next.job_id, hook.name)
+    } else {
+        format!("{}-{}-{}", next.job_id, next.attempt, hook.name)
+    };
+    let payload = if let Some(payload) = &next.payload {
+        payload.clone()
+    } else {
+        let job = db
+            .job(&next.job_id)
+            .await?
+            .ok_or_else(|| error("missing notification job"))?;
+        job_payload(&job, &settings, job.finished.unwrap_or(job.created) * 1_000).to_string()
+    };
+    send(hook, &key, payload).await
+}
+
+pub fn job_payload(job: &Job, settings: &Settings, finished: u64) -> Value {
+    let output_prefix = job.output_prefix.as_deref().or_else(|| {
+        job.output
+            .as_deref()?
+            .strip_prefix(settings.completed_path.trim_end_matches('/'))?
+            .strip_prefix('/')
+    });
+    let mut payload = json!({
+        "event": if job.state == "completed" { "download.completed" } else { "download.failed" },
+        "id": job.id, "name": job.name, "category": job.category,
+        "output_prefix": output_prefix, "output": job.output, "bytes": job.done_bytes,
+        "duration_ms": job.duration_ms(finished),
+        "timestamp": timestamp(finished),
+    });
+    if let Some(failure) = &job.failure {
+        payload["failure"] = json!(failure);
+    }
+    payload
+}
+
+#[derive(Deserialize)]
+pub struct WebhookTest {
+    pub name: String,
+    #[serde(default)]
+    pub event: Option<WebhookEvent>,
+}
+
+pub async fn test_webhook(hook: &Webhook, event: Option<WebhookEvent>) -> Result<bool> {
+    let event = event.unwrap_or(if hook.sends(WebhookEvent::Completed) {
+        WebhookEvent::Completed
+    } else {
+        WebhookEvent::Failed
+    });
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|_| error("could not allocate webhook test ID"))?;
+    let id = format!("test-{}", URL_SAFE_NO_PAD.encode(nonce));
+    let mut payload = json!({
+        "event": if event == WebhookEvent::Completed { "download.completed" } else { "download.failed" },
+        "id": id, "name": "Webhook test", "category": "default", "output_prefix": null,
+        "output": null, "bytes": 0, "duration_ms": 0, "test": true,
+        "timestamp": timestamp(worker::Date::now().as_millis()),
+    });
+    if event == WebhookEvent::Failed {
+        payload["failure"] = json!("Webhook test event");
+    }
+    send(hook, &id, payload.to_string()).await
+}
+
+fn timestamp(millis: u64) -> String {
+    js_sys::Date::new(&(millis as f64).into())
+        .to_iso_string()
+        .into()
+}
+
+#[wasm_bindgen]
+extern "C" {
+    type CryptoScope;
+    type Crypto;
+    type SubtleCrypto;
+    type CryptoKey;
+
+    #[wasm_bindgen(method, getter)]
+    fn crypto(this: &CryptoScope) -> Crypto;
+
+    #[wasm_bindgen(method, getter)]
+    fn subtle(this: &Crypto) -> SubtleCrypto;
+
+    #[wasm_bindgen(method, catch, js_name = importKey)]
+    fn import_key(
+        this: &SubtleCrypto,
+        format: &str,
+        bytes: &js_sys::Uint8Array,
+        algorithm: &JsValue,
+        extractable: bool,
+        usages: &js_sys::Array,
+    ) -> std::result::Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch)]
+    fn sign(
+        this: &SubtleCrypto,
+        algorithm: &str,
+        key: &CryptoKey,
+        bytes: &js_sys::Uint8Array,
+    ) -> std::result::Result<js_sys::Promise, JsValue>;
+}
+
+async fn signature(secret: &str, payload: &str) -> Result<String> {
+    let crypto = js_sys::global()
+        .unchecked_into::<CryptoScope>()
+        .crypto()
+        .subtle();
+    let algorithm = js_sys::Object::new();
+    js_sys::Reflect::set(&algorithm, &"name".into(), &"HMAC".into())?;
+    js_sys::Reflect::set(&algorithm, &"hash".into(), &"SHA-256".into())?;
+    let usages = js_sys::Array::of1(&"sign".into());
+    let key = JsFuture::from(crypto.import_key(
+        "raw",
+        &secret.as_bytes().into(),
+        &algorithm,
+        false,
+        &usages,
+    )?)
+    .await?
+    .unchecked_into();
+    let signed = JsFuture::from(crypto.sign("HMAC", &key, &payload.as_bytes().into())?).await?;
+    let hex: String = js_sys::Uint8Array::new(&signed)
+        .to_vec()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("sha256={hex}"))
+}
+
+async fn send(hook: &Webhook, key: &str, payload: String) -> Result<bool> {
     timed(async {
         if !outbound::valid_url(&hook.url) {
             return Err(error("invalid webhook URL"));
@@ -313,7 +456,10 @@ async fn send_notification(env: &Env, db: &Db, next: &Delivery) -> Result<bool> 
         let mut init = RequestInit::new();
         let headers = worker::Headers::new();
         headers.set("content-type", "application/json")?;
-        headers.set("idempotency-key", &key)?;
+        headers.set("idempotency-key", key)?;
+        if let Some(secret) = hook.secret.as_deref().filter(|secret| !secret.is_empty()) {
+            headers.set("x-webhook-signature", &signature(secret, &payload).await?)?;
+        }
         init.with_method(Method::Post)
             .with_redirect(RequestRedirect::Manual)
             .with_headers(headers)

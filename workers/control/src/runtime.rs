@@ -75,13 +75,13 @@ impl Workflow {
         Ok(await_call(self.0.get(id)).await?.unchecked_into())
     }
 
-    pub async fn ensure_started(&self, id: &str) -> Result<Instance> {
+    pub async fn ensure_started(&self, id: &str, job_id: &str) -> Result<Instance> {
         #[derive(Serialize)]
         struct Options<'a> {
             id: &'a str,
             params: &'a str,
         }
-        let options = serde_wasm_bindgen::to_value(&Options { id, params: id })?;
+        let options = serde_wasm_bindgen::to_value(&Options { id, params: job_id })?;
         match await_call(self.0.create(&options)).await {
             Ok(instance) => Ok(instance.unchecked_into()),
             Err(_) => {
@@ -129,6 +129,20 @@ where
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
+    step_with_timeout(workflow, name, "2 hours", action).await
+}
+
+pub async fn step_with_timeout<T, F, Fut>(
+    workflow: &WorkflowStep,
+    name: &str,
+    timeout: &str,
+    action: F,
+) -> Result<T>
+where
+    T: Serialize + DeserializeOwned + 'static,
+    F: Fn() -> Fut + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
+{
     let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
         let future = action();
         future_to_promise(async move {
@@ -146,7 +160,7 @@ where
     Reflect::set(&retries, &"delay".into(), &"10 seconds".into())?;
     Reflect::set(&retries, &"backoff".into(), &"exponential".into())?;
     Reflect::set(&options, &"retries".into(), &retries)?;
-    Reflect::set(&options, &"timeout".into(), &"2 hours".into())?;
+    Reflect::set(&options, &"timeout".into(), &timeout.into())?;
     let value =
         await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await?;
     Ok(serde_wasm_bindgen::from_value(value)?)

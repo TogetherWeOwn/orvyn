@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use worker::{durable_object, DurableObject, Env, Method, Request, Response, Result, State};
 
 use crate::{
+    config::{self, WebhookEvent},
     db::{Db, Job, Journal, Upload},
     error, integrations,
     pipeline::index_key,
@@ -24,6 +25,8 @@ pub struct NewJob {
     pub xml: String,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    pub sealed_password: Option<String>,
+    pub post_processing: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,8 +35,45 @@ pub enum Command {
     Add(NewJob),
     Wake,
     PollFeeds,
-    Pause { id: Option<String>, paused: bool },
-    Delete { id: String, history: bool },
+    Pause {
+        id: Option<String>,
+        paused: bool,
+    },
+    Delete {
+        id: String,
+        history: bool,
+    },
+    Category {
+        id: String,
+        category: String,
+    },
+    Priority {
+        id: String,
+        priority: i32,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Move {
+        id: String,
+        target: String,
+        position: Option<u32>,
+    },
+    Retry {
+        id: String,
+    },
+    SpeedLimit {
+        limit: Option<i64>,
+    },
+}
+
+fn instance_id(job: &Job) -> String {
+    if job.attempt == 0 {
+        job.id.clone()
+    } else {
+        format!("{}-{}", job.id, job.attempt)
+    }
 }
 
 #[durable_object]
@@ -85,7 +125,8 @@ impl DurableObject for QueueCoordinator {
             }
             Command::Delete { id, history } => {
                 let sql = if history {
-                    "UPDATE jobs SET hidden = 1 WHERE id = ? AND finished IS NOT NULL AND hidden = 0"
+                    "UPDATE jobs SET hidden = 1, cleanup = CASE WHEN state = 'failed' THEN 1 ELSE cleanup END
+                     WHERE id = ? AND finished IS NOT NULL AND hidden = 0"
                 } else {
                     "UPDATE jobs SET state = CASE running WHEN 1 THEN 'cancelling' ELSE 'deleted' END,
                      hidden = 1, cleanup = CASE running WHEN 1 THEN 0 ELSE 1 END,
@@ -94,6 +135,27 @@ impl DurableObject for QueueCoordinator {
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
+            Command::Category { id, category } => changed(db.sql(
+                "UPDATE jobs SET category = ? WHERE id = ? AND state IN ('queued', 'paused') AND hidden = 0",
+                &[category.into(), id.into()],
+            )?.run().await?)?,
+            Command::Priority { id, priority } => changed(db.sql(
+                "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
+                 WHEN ?1 = -2 THEN 'paused'
+                 WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
+                 ELSE state END WHERE id = ?2 AND state IN ('queued', 'paused', 'active') AND hidden = 0",
+                &[priority.into(), id.into()],
+            )?.run().await?)?,
+            Command::Rename { id, name } => changed(db.sql(
+                "UPDATE jobs SET name = ? WHERE id = ? AND state IN ('queued', 'paused') AND hidden = 0",
+                &[name.into(), id.into()],
+            )?.run().await?)?,
+            Command::Move { id, target, position } => db.move_job(&id, &target, position).await?,
+            Command::Retry { id } => self.retry(&db, &id).await?,
+            Command::SpeedLimit { limit } => changed(db.sql(
+                "UPDATE queue_control SET speed_limit = ? WHERE id = 1",
+                &[limit.map_or(worker::wasm_bindgen::JsValue::NULL, |rate| (rate as f64).into())],
+            )?.run().await?)?,
         };
         self.wake(Duration::from_millis(100)).await?;
         Response::from_json(&changed)
@@ -117,10 +179,11 @@ impl QueueCoordinator {
     pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
         let id = job.id.as_str();
         let inserted = db.sql(
-            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint)
-             VALUES (?, ?, ?, ?, ?, 'ingesting', 1, ?)",
+            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing)
+             VALUES (?, ?, ?, ?, ?, 'ingesting', 1, ?, ?, ?)",
             &[id.into(), job.name.into(), job.category.into(), job.priority.into(),
-              (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
+              (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+              job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into), job.post_processing.into()],
         )?.run().await?;
         if !changed(inserted)? {
             return Ok(false);
@@ -155,6 +218,25 @@ impl QueueCoordinator {
         Ok(true)
     }
 
+    async fn retry(&self, db: &Db, id: &str) -> Result<bool> {
+        if self
+            .env
+            .bucket("STAGING")?
+            .head(index_key(id))
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        changed(db.sql(
+            "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0,
+                attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0,
+                download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL
+             WHERE id = ? AND state = 'failed' AND cleanup = 0 AND running = 0 AND hidden = 0",
+            &[id.into()],
+        )?.run().await?)
+    }
+
     async fn wake(&self, delay: Duration) -> Result<()> {
         let storage = self.state.storage();
         let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
@@ -183,19 +265,23 @@ impl QueueCoordinator {
 
         let pending_notifications = integrations::deliver(&self.env, db).await?;
         let polled = integrations::poll(self, &self.env, db).await?;
-        let paused = db.paused().await?;
+        let (manual_pause, bandwidth) =
+            futures_util::try_join!(db.paused(), config::live_bandwidth(&self.env, db))?;
+        let paused = manual_pause || bandwidth.paused;
         let active = if let Some(active) = db.active().await? {
             Some(active)
         } else if paused {
             None
         } else {
-            db.0.prepare(
+            db.sql(
                 "UPDATE jobs SET state = 'active', phase = 'Starting', running = 1,
+                 started_at_ms = coalesce(started_at_ms, ?), download_rate = 0, rate_updated_ms = 0,
                  snapshot = CASE started WHEN 1 THEN snapshot ELSE (SELECT sealed FROM configuration WHERE id = 1) END
-                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' ORDER BY priority DESC, sequence LIMIT 1)
+                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' ORDER BY priority DESC, coalesce(queue_position, sequence), sequence LIMIT 1)
                  AND (SELECT paused FROM queue_control WHERE id = 1) = 0
-                 RETURNING *"
-            ).first(None).await?
+                 RETURNING *",
+                &[(worker::Date::now().as_millis() as f64).into()],
+            )?.first(None).await?
         };
         if let Some(job) = active {
             self.sync(db, job, paused).await?;
@@ -205,15 +291,21 @@ impl QueueCoordinator {
                 db.0.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
                     .first::<String>(Some("id"))
                     .await?;
-            Ok(cleaning.is_some() || ingesting.is_some() || pending_notifications || polled)
+            let scheduled_work = bandwidth.paused && db.count(false, "").await? != 0;
+            Ok(cleaning.is_some()
+                || ingesting.is_some()
+                || pending_notifications
+                || polled
+                || scheduled_work)
         }
     }
 
     async fn sync(&self, db: &Db, job: Job, paused: bool) -> Result<()> {
         let workflow = Workflow::new(&self.env)?;
+        let instance_id = instance_id(&job);
         let instance = if job.started == 0 {
             // Deterministic instance ID makes a retry after an ambiguous create response safe.
-            let instance = workflow.ensure_started(&job.id).await?;
+            let instance = workflow.ensure_started(&instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
                 &[job.id.as_str().into()],
@@ -222,7 +314,7 @@ impl QueueCoordinator {
             .await?;
             instance
         } else {
-            workflow.instance(&job.id).await?
+            workflow.instance(&instance_id).await?
         };
         let status = instance.status().await?;
         match status.status.as_str() {
@@ -242,7 +334,8 @@ impl QueueCoordinator {
                      WHEN ?1 IS NOT NULL THEN 'completed' ELSE 'failed' END,
                      failure = CASE WHEN state = 'cancelling' OR ?1 IS NOT NULL THEN NULL
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
-                     phase = 'Cleaning staging', cleanup = 1, output = ?1,
+                     phase = 'Cleaning staging', cleanup = 1, output = ?1, download_rate = 0,
+                     output_prefix = CASE WHEN ?1 IS NOT NULL THEN output_prefix END,
                      done_bytes = CASE WHEN ?1 IS NOT NULL THEN bytes ELSE done_bytes END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",
                     &[
@@ -286,7 +379,9 @@ impl QueueCoordinator {
             .ok_or_else(|| error("missing cleanup job"))?;
         if job.running == 0 && job.started == 1 {
             // A paused job can be removed after its workflow has released the queue slot.
-            let instance = Workflow::new(&self.env)?.instance(id).await?;
+            let instance = Workflow::new(&self.env)?
+                .instance(&instance_id(&job))
+                .await?;
             match instance.status().await?.status.as_str() {
                 "paused" => {
                     instance.terminate().await?;
@@ -310,23 +405,28 @@ impl QueueCoordinator {
             if !self.clean_outputs(db, id).await? {
                 return Ok(());
             }
-            store.0.delete(index_key(id)).await?;
+            let keep_index = job.state == "failed" && job.finished.is_none();
+            if !keep_index {
+                store.0.delete(index_key(id)).await?;
+            }
             let mut statements = Vec::new();
-            if matches!(job.state.as_str(), "completed" | "failed") {
+            let finished = worker::Date::now().as_millis();
+            if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
                 let sealed = crate::config::sealed_snapshot(db, id).await?;
                 match crate::config::decode(&self.env, sealed) {
                     Ok(settings) => {
-                        for hook in settings.webhooks.iter().filter(|hook| {
-                            if job.state == "completed" {
-                                hook.completed
-                            } else {
-                                hook.failed
-                            }
-                        }) {
+                        let event = if job.state == "completed" {
+                            WebhookEvent::Completed
+                        } else {
+                            WebhookEvent::Failed
+                        };
+                        let payload =
+                            integrations::job_payload(&job, &settings, finished).to_string();
+                        for hook in settings.webhooks.iter().filter(|hook| hook.sends(event)) {
                             statements.push(db.sql(
-                                "INSERT OR IGNORE INTO notification_outbox (job_id, hook, sealed)
-                                 SELECT id, ?, snapshot FROM jobs WHERE id = ? AND cleanup = 1 AND snapshot IS NOT NULL",
-                                &[hook.name.as_str().into(), id.into()],
+                                "INSERT OR IGNORE INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
+                                 SELECT id, attempt, ?1, snapshot, ?2 FROM jobs WHERE id = ?3 AND cleanup = 1 AND snapshot IS NOT NULL",
+                                &[hook.name.as_str().into(), payload.as_str().into(), id.into()],
                             )?);
                         }
                     }
@@ -337,10 +437,11 @@ impl QueueCoordinator {
             }
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL,
-                 finished = coalesce(finished, unixepoch()),
+                 finished = coalesce(finished, ?2),
+                 sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
                  phase = CASE state WHEN 'completed' THEN 'Completed' WHEN 'failed' THEN 'Failed' ELSE 'Deleted' END
-                 WHERE id = ? AND cleanup = 1",
-                &[id.into()],
+                 WHERE id = ?1 AND cleanup = 1",
+                &[id.into(), ((finished / 1_000) as f64).into(), u8::from(keep_index).into()],
             )?);
             db.0.batch(statements).await?;
         } else {

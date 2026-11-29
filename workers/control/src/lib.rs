@@ -55,10 +55,10 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
 
 #[event(scheduled)]
 async fn scheduled(_: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
-    if coordinator::command(&env, coordinator::Command::PollFeeds)
+    if coordinator::command(&env, coordinator::Command::Wake)
         .await
         .is_err()
     {
-        worker::console_error!("Could not schedule RSS polling");
+        worker::console_error!("Could not wake the download queue");
     }
 }
