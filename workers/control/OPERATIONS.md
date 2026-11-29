@@ -1,7 +1,8 @@
 # Control Worker
 
-Run the commands from the workspace root. Install the matching Rust Worker build
-tool with `cargo install --locked worker-build --version 0.9.0`.
+Run the commands from the workspace root. Install the matching build tool for this checkout with
+`cargo install --locked worker-build --version 0.9.0 --root "$PWD/target/lane-tools/worker-build"`.
+In the same shell, run `export PATH="$PWD/target/lane-tools/worker-build/bin:$PATH"` before building or deploying.
 
 ## Local Worker
 
