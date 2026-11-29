@@ -27,8 +27,14 @@ pub enum Error {
     Invalid(&'static str),
     #[error("PAR2 limit exceeded: {0}")]
     Limit(&'static str),
-    #[error("need {missing} independent recovery slices, found {available}")]
+    #[error("PAR2 repair needs {missing} independent recovery blocks, {available} available")]
     InsufficientRecovery { missing: usize, available: usize },
+    #[error("PAR2 repair needs {missing} blocks, {available} recovery blocks indexed, repair matrix limit {limit}")]
+    RepairMatrixLimit {
+        missing: usize,
+        available: usize,
+        limit: usize,
+    },
     #[error("repair worker failed: {0}")]
     Worker(String),
 }

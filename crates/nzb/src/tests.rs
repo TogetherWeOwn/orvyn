@@ -142,6 +142,114 @@ fn preserves_missing_segment_numbers_for_downstream_repair() {
 }
 
 #[test]
+fn preserves_zero_size_hints_and_empty_files_for_parity() {
+    let zero = SEGMENT.replace("bytes=\"9\"", "bytes=\"0\"");
+    let unindexed = file("").replace(
+        "subject=\"subject\"",
+        "subject=\"[01/50] 893fe.PART02.RAR\"",
+    );
+    let document = parse_files(&format!("{}{}", file(&zero), unindexed)).unwrap();
+    assert_eq!(document.total_bytes(), 0);
+    assert_eq!(document.segment_count(), 1);
+    assert_eq!(
+        document.files()[0].segments()[0].message_id,
+        "<part@example>"
+    );
+    assert!(document.files()[1].segments().is_empty());
+    assert_eq!(
+        document.files()[1].filename_hint(),
+        Some("893fe.PART02.RAR")
+    );
+}
+
+#[test]
+fn finds_obfuscated_and_unicode_names_in_posting_subjects() {
+    for (subject, expected) in [
+        (
+            r#"[01/50] "tag" - "581f69.Vol01+09.PaR2" yEnc (1/2)"#,
+            "581f69.Vol01+09.PaR2",
+        ),
+        (r#""nested "9bd9.PAR2"" [01/50]"#, "9bd9.PAR2"),
+        (r#"[01/50] "9bd9.PAR2 yEnc (1/2)"#, "9bd9.PAR2"),
+        (r#"[01/50] 9bd9.PAR2" yEnc"#, "9bd9.PAR2"),
+        (
+            "(01/50) Café & 雪! [1080p].mkv(02/12)",
+            "Café & 雪! [1080p].mkv",
+        ),
+        (
+            "prelude - “Été & 夜.Part01.RAR” yEnc (1/6)",
+            "Été & 夜.Part01.RAR",
+        ),
+        (
+            "[00/50] 015ab04fdc3a846988f256aa yEnc",
+            "015ab04fdc3a846988f256aa",
+        ),
+        (
+            r#"tag "filename without extension" yEnc"#,
+            "filename without extension",
+        ),
+    ] {
+        assert_eq!(subject_filename(subject), Some(expected), "{subject}");
+    }
+    for subject in [
+        "[01/50] (2/10)",
+        "ordinary words yEnc",
+        "../bad.rar",
+        "folder\\bad.rar",
+    ] {
+        assert_eq!(subject_filename(subject), None, "{subject}");
+    }
+}
+
+#[test]
+fn interprets_conventional_volume_names_without_folding_unicode() {
+    use nzb_unpack::Format;
+
+    for (name, base, format, index) in [
+        ("Café.PART01.RAR", "Café", Format::Rar, 1),
+        ("00ab.RAR", "00ab", Format::Rar, 0),
+        ("21bc.R00", "21bc", Format::Rar, 1),
+        ("21bc.R99", "21bc", Format::Rar, 100),
+        ("雪.7Z.004", "雪", Format::SevenZip, 4),
+        ("00ab.ZIP.003", "00ab", Format::Zip, 3),
+        ("00ab.Z01", "00ab", Format::Zip, 1),
+        ("00ab.ZIP", "00ab", Format::Zip, u32::MAX),
+    ] {
+        assert_eq!(
+            archive_volume(name),
+            Some(ArchiveVolume {
+                base,
+                format,
+                index
+            })
+        );
+    }
+    assert_eq!(
+        parity_name("雪.VoL001+12.PaR2"),
+        Some(ParityName {
+            base: "雪",
+            range: Some((1, 12))
+        })
+    );
+    assert_eq!(
+        parity_name("9ab.PAR2"),
+        Some(ParityName {
+            base: "9ab",
+            range: None
+        })
+    );
+    assert_eq!(
+        parity_name("9ab.vol1+wrong.par2"),
+        Some(ParityName {
+            base: "9ab.vol1+wrong",
+            range: None
+        })
+    );
+    assert!(archive_volume("prefix.é0").is_none());
+    assert!(parity_name("9ab.vol01+09.par2.bak").is_none());
+}
+
+#[test]
 fn rejects_duplicate_numbers_and_checked_byte_overflow() {
     assert!(matches!(
         parse_files(&file(&SEGMENT.repeat(2))),
@@ -177,7 +285,7 @@ fn rejects_invalid_message_ids_and_malformed_structure() {
     ));
     assert!(matches!(NzbDocument::parse("<nzb>"), Err(NzbError::Xml(_))));
     assert!(matches!(
-        parse_files(&file("")),
+        parse_files(&file("").replace("<segments></segments>", "")),
         Err(NzbError::Structure { .. })
     ));
     assert!(matches!(

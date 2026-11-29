@@ -177,6 +177,92 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
 }
 
 #[test]
+fn wrong_size_duplicate_and_foreign_packets_do_not_inflate_recovery() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let first = b"one";
+    let second = b"two";
+    let parity = two_file_parity(8, first, second);
+    let recovery = parity
+        .windows(16)
+        .position(|kind| kind == b"PAR 2.0\0RecvSlic")
+        .unwrap()
+        - 48;
+    let (index, slices) = parity.split_at(recovery);
+    let set_id = &index[32..48];
+    let valid = &slices[..76];
+    let mut wrong_size = Vec::new();
+    append_packet(&mut wrong_size, &[0x92; 16], b"PAR 2.0\0Creator\0", b"test");
+    for exponent in [0u32, 1] {
+        let mut body = exponent.to_le_bytes().to_vec();
+        body.extend([0; 4]);
+        append_packet(&mut wrong_size, set_id, b"PAR 2.0\0RecvSlic", &body);
+    }
+    let mut same_row = 65_535u32.to_le_bytes().to_vec();
+    same_row.extend(&valid[68..]);
+    append_packet(&mut wrong_size, set_id, b"PAR 2.0\0RecvSlic", &same_row);
+
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "copies",
+        &cancel,
+        async |job| {
+            let bad = job.stage("extra", stream::iter([Ok(wrong_size)])).await?;
+            let metadata = job
+                .stage("index", stream::iter([Ok(index.to_vec())]))
+                .await?;
+            let good = job
+                .stage("recovery", stream::iter([Ok(valid.to_vec())]))
+                .await?;
+            let empty = job.stage("empty", stream::empty()).await?;
+            let listed = [&bad, &empty, &metadata, &metadata, &good, &good];
+            let set = RecoverySet::read(&storage, &listed, &cancel).await.unwrap();
+            assert_eq!(set.recovery_slices(), 1);
+            assert_eq!(set.recovery.keys().copied().collect::<Vec<_>>(), [0]);
+            let missing = set
+                .verify(&storage, |_| Some(&empty), &cancel)
+                .await
+                .unwrap();
+            assert!(matches!(
+                missing.repair_plan(),
+                Err(Error::InsufficientRecovery {
+                    missing: 2,
+                    available: 1
+                })
+            ));
+
+            let intact = job
+                .stage("intact", stream::iter([Ok(second.to_vec())]))
+                .await?;
+            let verified = set
+                .verify(
+                    &storage,
+                    |name| (name == b"two!").then_some(&intact),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let repaired = verified
+                .repair_plan()
+                .unwrap()
+                .stage_files(
+                    &InlineExecutor(&storage),
+                    &storage,
+                    job,
+                    &[(0, "repaired".into())],
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(storage.get(repaired[0].key()).unwrap(), first);
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
 fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
@@ -226,24 +312,11 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
 fn two_file_parity(block_size: usize, first: &[u8], second: &[u8]) -> Vec<u8> {
     use md5::{Digest as _, Md5};
 
-    fn append(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
-        let mut digest = Md5::new();
-        digest.update(set);
-        digest.update(kind);
-        digest.update(body);
-        packets.extend(b"PAR2\0PKT");
-        packets.extend((64 + body.len() as u64).to_le_bytes());
-        packets.extend(digest.finalize());
-        packets.extend(set);
-        packets.extend(kind);
-        packets.extend(body);
-    }
-
     let mut main = (block_size as u64).to_le_bytes().to_vec();
     main.extend(2u32.to_le_bytes());
     let mut files = Vec::new();
     for (name, data) in [(b"one!", first), (b"two!", second)] {
-        let mut identity = Md5::digest(&data[..16 * 1024]).to_vec();
+        let mut identity = Md5::digest(&data[..data.len().min(16 * 1024)]).to_vec();
         identity.extend((data.len() as u64).to_le_bytes());
         identity.extend(name);
         let id = Md5::digest(&identity);
@@ -261,10 +334,10 @@ fn two_file_parity(block_size: usize, first: &[u8], second: &[u8]) -> Vec<u8> {
 
     let set = Md5::digest(&main);
     let mut packets = Vec::new();
-    append(&mut packets, &set, b"PAR 2.0\0Main\0\0\0\0", &main);
+    append_packet(&mut packets, &set, b"PAR 2.0\0Main\0\0\0\0", &main);
     for (desc, checks, _) in &files {
-        append(&mut packets, &set, b"PAR 2.0\0FileDesc", desc);
-        append(&mut packets, &set, b"PAR 2.0\0IFSC\0\0\0\0", checks);
+        append_packet(&mut packets, &set, b"PAR 2.0\0FileDesc", desc);
+        append_packet(&mut packets, &set, b"PAR 2.0\0IFSC\0\0\0\0", checks);
     }
     for exponent in 0u32..=1 {
         let mut body = exponent.to_le_bytes().to_vec();
@@ -285,7 +358,22 @@ fn two_file_parity(block_size: usize, first: &[u8], second: &[u8]) -> Vec<u8> {
             };
             body.extend(word.to_le_bytes());
         }
-        append(&mut packets, &set, b"PAR 2.0\0RecvSlic", &body);
+        append_packet(&mut packets, &set, b"PAR 2.0\0RecvSlic", &body);
     }
     packets
+}
+
+fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
+    use md5::{Digest as _, Md5};
+
+    let mut digest = Md5::new();
+    digest.update(set);
+    digest.update(kind);
+    digest.update(body);
+    packets.extend(b"PAR2\0PKT");
+    packets.extend((64 + body.len() as u64).to_le_bytes());
+    packets.extend(digest.finalize());
+    packets.extend(set);
+    packets.extend(kind);
+    packets.extend(body);
 }
