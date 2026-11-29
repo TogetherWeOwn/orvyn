@@ -3,6 +3,7 @@
 mod bridge;
 mod codecs;
 mod input;
+mod output_paths;
 mod window;
 
 use std::{collections::BTreeSet, io, pin::pin};
@@ -19,6 +20,7 @@ use nzb_storage::{
 
 use bridge::Event;
 
+pub use output_paths::publication_paths;
 pub use window::{VolumeSource, WindowPool};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -47,6 +49,10 @@ pub enum Error {
     Format,
     #[error("an archive password is required")]
     PasswordRequired,
+    #[error("the archive rejected the supplied password")]
+    PasswordRejected,
+    #[error("7z password could not be verified or encrypted data is damaged: {0}")]
+    EncryptedSevenZip(#[source] sevenz_rust2::Error),
     #[error("archive dictionary or decoder memory requires {required} bytes (limit {limit})")]
     DictionaryTooLarge { required: u64, limit: u64 },
     #[error("RAR extraction failed: {0}")]
@@ -64,6 +70,8 @@ impl Error {
         matches!(
             self,
             Self::PasswordRequired
+                | Self::PasswordRejected
+                | Self::EncryptedSevenZip(_)
                 | Self::Rar(
                     unrar_rs::RarError::InvalidPassword | unrar_rs::RarError::WrongPassword { .. }
                 )
@@ -73,8 +81,8 @@ impl Error {
     }
 }
 
-/// The password provider is called once after format detection. Volume
-/// order is supplied by the caller, with index zero as the first volume.
+/// The password provider is called once after format detection. Supply volumes
+/// in logical order where their headers do not identify their position.
 pub async fn extract<B: StagingStore + RangeStore, J: CleanupJournal>(
     store: &B,
     job: &mut StagingJob<'_, B, J>,
@@ -85,10 +93,15 @@ pub async fn extract<B: StagingStore + RangeStore, J: CleanupJournal>(
     cancel: &CancellationToken,
 ) -> Result<usize> {
     let staged = stage_archive(store, job, volumes, prefix, password, cancel).await?;
-    for (key, artifact) in &staged {
-        job.publish(artifact, key, destination).await?;
+    let paths = staged
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect::<Vec<_>>();
+    let paths = publication_paths(prefix, &paths)?;
+    for (index, key) in &paths {
+        job.publish(&staged[*index].1, key, destination).await?;
     }
-    Ok(staged.len())
+    Ok(paths.len())
 }
 
 /// Decode and validate an entire archive group before returning any publishable outputs.
@@ -125,17 +138,9 @@ pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJou
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
     }
-    let first = volumes[0];
-    let signature = store
-        .read_range(first.key(), 0, first.bytes().min(8) as usize)
-        .await?;
-    let format = match signature.as_slice() {
-        [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Format::Rar,
-        [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Format::SevenZip,
-        [b'P', b'K', 3 | 5 | 7, 4 | 6 | 8, ..] => Format::Zip,
-        _ => return Err(Error::Format),
-    };
-    let password = password(format);
+    let mut volumes = volumes.to_vec();
+    let format = identify(&mut volumes, store, cancel).await?;
+    let password = password(format).filter(|value| !value.is_empty());
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes()).collect();
     let paged = pool.map(WindowPool::heap_limit);
     let receiver = bridge::start(move |bridge| {
@@ -143,12 +148,37 @@ pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJou
     })?;
     let events = Events {
         store,
-        volumes,
+        volumes: volumes.as_slice(),
         receiver,
         cancel,
         pool,
     };
     stage_output(job, events, prefix).await
+}
+
+async fn identify(
+    volumes: &mut [&StagedArtifact],
+    store: &impl RangeStore,
+    cancel: &CancellationToken,
+) -> Result<Format> {
+    for (index, volume) in volumes.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        let signature = store
+            .read_range(volume.key(), 0, volume.bytes().min(8) as usize)
+            .await?;
+        let format = match signature.as_slice() {
+            [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Format::Rar,
+            [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Format::SevenZip,
+            [b'P', b'K', 3, 4, ..] | [b'P', b'K', 7, 8, ..] => Format::Zip,
+            [b'P', b'K', 5, 6, ..] if volumes.len() == 1 => Format::Zip,
+            _ => continue,
+        };
+        volumes[..=index].rotate_right(1);
+        return Ok(format);
+    }
+    Err(Error::Format)
 }
 
 /// Open each RAR volume when its download commits. One decoder and its solid
@@ -168,6 +198,7 @@ pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal
     }
     validate_path(prefix)?;
     let heap = pool.heap_limit();
+    let password = password.filter(|value| !value.is_empty());
     let receiver = bridge::start(move |bridge| {
         codecs::decode_streaming_rar(count, password.as_deref(), bridge, heap)
     })?;

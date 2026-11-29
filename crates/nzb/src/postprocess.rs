@@ -9,18 +9,21 @@ use nzb_storage::{
 };
 use nzb_unpack::Format;
 
+use crate::archive_volume;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Repair(#[from] nzb_par2::Error),
     #[error(transparent)]
     Unpack(#[from] nzb_unpack::Error),
-    #[error("archive volume {0} is missing or damaged and has no PAR2 recovery data")]
+    #[error("archive volume {0} is missing or damaged and has no usable PAR2 recovery data")]
     MissingVolume(usize),
 }
 
 /// All names come from the download manifest. Archive and PAR2 volumes are
-/// provided in their logical order, including archive volumes missing in R2.
+/// provided in their logical order when their filenames lack volume numbers.
+/// Include the names of archive volumes missing in R2.
 pub struct ArchiveGroup<'a> {
     /// Files indexed by their decoded filenames. Partial files retain their
     /// original byte positions so PAR2 can verify slices independently.
@@ -76,17 +79,32 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
             repaired.extend(volume_indices.into_iter().zip(files));
         }
     }
-    let volumes = group
+    let mut volumes = group
         .archive_names
         .iter()
         .enumerate()
         .map(|(volume, name)| {
-            repaired
+            let artifact = repaired
                 .get(&volume)
                 .or_else(|| group.downloaded.get(name).copied())
-                .ok_or(Error::MissingVolume(volume))
+                .filter(|artifact| artifact.bytes() != 0)
+                .ok_or(Error::MissingVolume(volume))?;
+            let order = std::str::from_utf8(name).ok().and_then(archive_volume);
+            Ok::<_, Error>((order, artifact))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some((Some(first), _)) = volumes.first() {
+        if volumes
+            .iter()
+            .all(|(order, _)| order.is_some_and(|order| order.format == first.format))
+        {
+            volumes.sort_by_key(|(order, _)| order.map(|order| order.index));
+        }
+    }
+    let volumes = volumes
+        .into_iter()
+        .map(|(_, artifact)| artifact)
+        .collect::<Vec<_>>();
     Ok(nzb_unpack::extract(
         store,
         job,

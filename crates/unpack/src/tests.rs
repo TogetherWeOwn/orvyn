@@ -40,8 +40,10 @@ async fn extract_encrypted_archives() {
     let s3 = support::Memory::default();
     let cancel = CancellationToken::new();
     let destination = Destination::<support::Memory, _>::ExternalS3(&s3);
-    let seven_zip = vec![&SEVEN_ZIP[..54], &SEVEN_ZIP[54..]];
+    let seven_zip = vec![&SEVEN_ZIP[54..], &SEVEN_ZIP[..54]];
     let split_zip = split_zip_fixture();
+    let mut split_rar = SPLIT_RAR5.to_vec();
+    split_rar.reverse();
     let split_rar_output = TEXT.repeat(5);
 
     for (id, format, volumes, expected) in [
@@ -49,18 +51,13 @@ async fn extract_encrypted_archives() {
         (
             "zip-split",
             Format::Zip,
-            split_zip.iter().map(Vec::as_slice).collect(),
+            split_zip.iter().rev().map(Vec::as_slice).collect(),
             TEXT,
         ),
         ("7z", Format::SevenZip, seven_zip, TEXT),
         ("rar4", Format::Rar, vec![RAR4], TEXT),
         ("rar5", Format::Rar, vec![RAR5], TEXT),
-        (
-            "rar5-split",
-            Format::Rar,
-            SPLIT_RAR5.to_vec(),
-            &split_rar_output,
-        ),
+        ("rar5-split", Format::Rar, split_rar, &split_rar_output),
     ] {
         run_job(&storage, &storage, id, &cancel, async |job| {
             let mut staged = Vec::new();
@@ -97,30 +94,187 @@ async fn extract_encrypted_archives() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn wrong_password_publishes_nothing() {
+fn distinguishes_missing_and_rejected_passwords_without_publishing() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
     let destination = Destination::<_, support::Memory>::R2(&storage);
-    futures_executor::block_on(run_job(&storage, &storage, "wrong", &cancel, async |job| {
-        let volume = job
-            .stage("archive", stream::iter([Ok(ZIP.to_vec())]))
-            .await?;
-        let result = extract(
-            &storage,
-            job,
-            &[&volume],
-            &destination,
-            "test",
-            |_| Some("bad".into()),
-            &cancel,
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Zip(_))));
-        Err::<(), _>(StorageError::Cancelled)
-    }))
-    .unwrap_err();
-    assert!(storage.get("test/payload.txt").is_none());
-    assert!(storage.get("_staging/wrong/archive").is_none());
+    for (id, data, supplied) in [
+        ("zip-missing", ZIP, None),
+        ("zip-wrong", ZIP, Some("bad")),
+        ("7z-missing", SEVEN_ZIP, None),
+        ("7z-wrong", SEVEN_ZIP, Some("bad")),
+        ("rar-missing", RAR5, None),
+        ("rar-wrong", RAR5, Some("bad")),
+    ] {
+        futures_executor::block_on(run_job(&storage, &storage, id, &cancel, async |job| {
+            let volume = job
+                .stage("archive", stream::iter([Ok(data.to_vec())]))
+                .await?;
+            let error = extract(
+                &storage,
+                job,
+                &[&volume],
+                &destination,
+                id,
+                |_| supplied.map(str::to_owned),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.is_password_error(), "{id}: {error}");
+            match supplied {
+                None => assert!(matches!(error, Error::PasswordRequired), "{id}: {error}"),
+                Some(_) => assert!(
+                    matches!(error, Error::PasswordRejected | Error::EncryptedSevenZip(_)),
+                    "{id}: {error}"
+                ),
+            }
+            Err::<(), _>(StorageError::Cancelled)
+        }))
+        .unwrap_err();
+        assert!(storage.get(&format!("{id}/payload.txt")).is_none());
+        assert!(storage.get(&format!("_staging/{id}/archive")).is_none());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn publishes_inner_release_name_and_keeps_multifile_layout() {
+    const HASH: &str = "015ab04fdc3a846988f256aa";
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let destination = Destination::<_, support::Memory>::R2(&storage);
+    let main = "Wrapper/Inner/Été & 雪.mkv";
+    let extras = [
+        "Wrapper/notes.NFO",
+        "Wrapper/readme.txt",
+        "Wrapper/check.SFV",
+        "Wrapper/Sample/clip.mkv",
+        "Wrapper/Proof/cover.jpg",
+    ];
+    let paths = [main].into_iter().chain(extras).collect::<Vec<_>>();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "single",
+        &cancel,
+        async |job| {
+            let volume = job
+                .stage("opaque", stream::iter([Ok(zip_members(&paths))]))
+                .await?;
+            let staged = stage_archive(&storage, job, &[&volume], HASH, |_| None, &cancel)
+                .await
+                .unwrap();
+            let keys = staged
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                publication_paths(HASH, &keys).unwrap(),
+                [(0, "Été & 雪.mkv".into())]
+            );
+            assert_eq!(
+                staged[0].1.key(),
+                format!("_staging/single/unpacked/{HASH}/{main}")
+            );
+            Ok(())
+        },
+    ))
+    .unwrap();
+    for (id, prefix, paths, expected) in [
+        ("promoted", HASH, paths.as_slice(), vec!["Été & 雪.mkv"]),
+        (
+            "multiple",
+            "collection",
+            &[main, "Wrapper/Alt/Été & 雪.mkv", extras[0]],
+            vec![
+                "collection/Inner/Été & 雪.mkv",
+                "collection/Alt/Été & 雪.mkv",
+                "collection/notes.NFO",
+            ],
+        ),
+        (
+            "all-text",
+            "docs",
+            &["Wrapper/chapter1.txt", "Wrapper/chapter2.txt"],
+            vec!["docs/chapter1.txt", "docs/chapter2.txt"],
+        ),
+    ] {
+        futures_executor::block_on(run_job(&storage, &storage, id, &cancel, async |job| {
+            let volume = job
+                .stage("opaque", stream::iter([Ok(zip_members(paths))]))
+                .await?;
+            let count = extract(
+                &storage,
+                job,
+                &[&volume],
+                &destination,
+                prefix,
+                |_| None,
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(count, expected.len());
+            for key in expected {
+                assert_eq!(storage.get(key).unwrap(), TEXT);
+            }
+            Ok(())
+        }))
+        .unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn damaged_payload_is_not_reported_as_a_password_error() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let destination = Destination::<_, support::Memory>::R2(&storage);
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "bad-crc",
+        &cancel,
+        async |job| {
+            let mut zip = zip_members(&["Nested/Release.mkv"]);
+            let offset = zip
+                .windows(TEXT.len())
+                .position(|data| data == TEXT)
+                .unwrap();
+            zip[offset] ^= 1;
+            let volume = job.stage("opaque", stream::iter([Ok(zip)])).await?;
+            let error = extract(
+                &storage,
+                job,
+                &[&volume],
+                &destination,
+                "release",
+                |_| Some("supplied".into()),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+            assert!(!error.is_password_error(), "{error}");
+            assert!(storage.get("release/Release.mkv").is_none());
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn zip_members(paths: &[&str]) -> Vec<u8> {
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for path in paths {
+        writer.start_file(*path, options).unwrap();
+        writer.write_all(TEXT).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
 }
 
 // Use the encrypted fixture's local header on disk zero and its central

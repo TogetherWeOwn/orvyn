@@ -1,9 +1,12 @@
-use std::{io, sync::Arc};
+use std::{collections::BTreeSet, io, sync::Arc};
 
 use nzb_window::{WindowFactory, CACHE_BYTES, MAX_WINDOW_BYTES};
 
 use sevenz_rust2::{Archive, ArchiveReader, EncoderMethod, Password};
-use unrar_rs::{ArchiveFormat, DecodeMode, LimitKind, Limits, RarArchive, RarError};
+use unrar_rs::{
+    crypto::KdfCache, probe_volume, ArchiveFormat, DecodeMode, LimitKind, Limits, RarArchive,
+    RarError,
+};
 use zip::{result::ZipError, ZipArchive};
 
 use crate::{
@@ -34,26 +37,110 @@ fn rar(
     bridge: &Bridge,
     pool: Option<(usize, WindowFactory)>,
 ) -> Result<()> {
-    reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
-    let mut volumes = reader.volumes();
+    let budget = Some((64 * 1024, 4 * 1024 * 1024));
+    let cache = Arc::new(KdfCache::new());
+    let mut volumes = reader.volumes().collect::<Vec<_>>();
+    if volumes.len() > 1 {
+        reader.set_catalog_budget(budget)?;
+        order_rar_volumes(&mut volumes, password, &cache)?;
+    }
+    reader.set_catalog_budget(budget)?;
+    let mut volumes = volumes.into_iter();
     let first = volumes
         .next()
         .ok_or(Error::Invalid("missing first RAR volume"))?;
-    let mut archive = rar_open(first, password, pool)?;
+    let mut archive = rar_open(first, password, pool, cache)?;
+    let mut count = 1;
     for (index, volume) in volumes.enumerate() {
         archive
             .add_volume(index + 1, Box::new(volume))
             .map_err(rar_error)?;
         check_rar_entries(&archive)?;
+        count += 1;
     }
-    if archive.more_volumes() {
+    if archive.more_volumes() || archive.present_volumes().into_iter().ne(0..count) {
         return Err(Error::Invalid("missing RAR volumes"));
     }
     reader.set_catalog_budget(None)?;
     check_rar_entries(&archive)?;
     for index in 0..archive.len() {
+        if !archive.is_index_extractable(index) {
+            return Err(Error::Invalid("missing RAR volumes"));
+        }
         rar_entry(&mut archive, index, bridge)?;
     }
+    Ok(())
+}
+
+fn order_rar_volumes(
+    volumes: &mut [Reader],
+    password: Option<&str>,
+    cache: &Arc<KdfCache>,
+) -> Result<()> {
+    let mut numbered = vec![None; volumes.len()];
+    let mut unknown = Vec::new();
+    let mut first = None;
+    let mut possible_firsts = 0;
+    let mut format = None;
+    for (index, volume) in volumes.iter().enumerate() {
+        let probe = probe_volume(&mut volume.clone()).map_err(rar_error)?;
+        if format
+            .replace(probe.format)
+            .is_some_and(|format| format != probe.format)
+        {
+            return Err(Error::Invalid("RAR volume format changed"));
+        }
+        let number = if probe.is_header_encrypted {
+            let password = password.ok_or(Error::PasswordRequired)?;
+            let facts = RarArchive::parse_volume_facts_with_shared_kdf_cache(
+                volume.clone(),
+                Some(password),
+                cache.clone(),
+            )
+            .map_err(rar_error)?;
+            if !facts.is_volume {
+                return Err(Error::Invalid("standalone RAR in a split archive"));
+            }
+            facts.volume_number.map(|number| number as usize)
+        } else {
+            if !probe.is_multi_volume {
+                return Err(Error::Invalid("standalone RAR in a split archive"));
+            }
+            if probe.is_first_volume {
+                first = Some(index);
+                possible_firsts += 1;
+            }
+            probe.volume_number
+        };
+        match number.or_else(|| (probe.format == ArchiveFormat::Rar5).then_some(0)) {
+            Some(number) => {
+                let slot = numbered
+                    .get_mut(number)
+                    .ok_or(Error::Invalid("missing RAR volumes"))?;
+                if slot.replace(index).is_some() {
+                    return Err(Error::Invalid("duplicate RAR volume number"));
+                }
+            }
+            None => unknown.push(index),
+        }
+    }
+    if let Some(first) = first.filter(|_| possible_firsts == 1 && numbered[0].is_none()) {
+        if let Some(position) = unknown.iter().position(|&index| index == first) {
+            numbered[0] = Some(first);
+            unknown.remove(position);
+        }
+    }
+    let mut unknown = unknown.into_iter();
+    let ordered = numbered
+        .into_iter()
+        .map(|index| {
+            index
+                .or_else(|| unknown.next())
+                .map(|index| volumes[index].clone())
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::Invalid("missing RAR volumes"))?;
+    volumes.clone_from_slice(&ordered);
     Ok(())
 }
 
@@ -67,7 +154,7 @@ pub(crate) fn decode_streaming_rar(
     let reader = Reader::new(bridge.clone(), &[])?;
     let first = reader.await_volume(0)?;
     reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
-    let mut archive = rar_open(first, password, pool)?;
+    let mut archive = rar_open(first, password, pool, Arc::new(KdfCache::new()))?;
     let mut budget = reader.set_catalog_budget(None)?;
     let mut decoded = 0;
     for volume in 0..count {
@@ -110,10 +197,13 @@ fn rar_open(
     first: Reader,
     password: Option<&str>,
     pool: Option<(usize, WindowFactory)>,
+    cache: Arc<KdfCache>,
 ) -> Result<RarArchive> {
     let mut archive = match password {
-        Some(password) => RarArchive::open_with_password(first, password),
-        None => RarArchive::open(first),
+        Some(password) => {
+            RarArchive::open_with_password_and_shared_kdf_cache(first, password, cache)
+        }
+        None => RarArchive::open_with_shared_kdf_cache(first, cache),
     }
     .map_err(rar_error)?;
     if !matches!(archive.format(), ArchiveFormat::Rar4 | ArchiveFormat::Rar5) {
@@ -171,6 +261,7 @@ fn rar_error(error: RarError) -> Error {
             limit: max,
         },
         RarError::EncryptedArchive | RarError::EncryptedMember { .. } => Error::PasswordRequired,
+        RarError::InvalidPassword | RarError::WrongPassword { .. } => Error::PasswordRejected,
         other => Error::Rar(other),
     }
 }
@@ -184,10 +275,26 @@ fn seven_zip(
     // Bound both the raw and decoded catalog before allocating payload decoders.
     const HEADER_LIMIT_KIB: usize = 512;
     let password = password.map_or_else(Password::empty, Password::from);
-    let catalog = Archive::read_with_memory_limit(&mut reader, &password, HEADER_LIMIT_KIB)
+    let catalog =
+        match Archive::read_with_memory_limit(&mut reader, &Password::empty(), HEADER_LIMIT_KIB) {
+            Err(sevenz_rust2::Error::PasswordRequired) if !password.is_empty() => {
+                Archive::read_with_memory_limit(&mut reader, &password, HEADER_LIMIT_KIB)
+            }
+            result => result,
+        }
         .map_err(seven_zip_error)?;
     if catalog.files.len() > MAX_ENTRIES {
         return Err(Error::Invalid("too many 7z entries"));
+    }
+    let encrypted = catalog
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| catalog.is_file_encrypted(*index))
+        .map(|(_, file)| file.name().to_owned())
+        .collect::<BTreeSet<_>>();
+    if !encrypted.is_empty() && password.is_empty() {
+        return Err(Error::PasswordRequired);
     }
     let heap = pool
         .as_ref()
@@ -252,11 +359,19 @@ fn seven_zip(
             // Windows reparse points and Unix symbolic links carry special data.
             let attributes = entry.windows_attributes();
             if attributes & 0x400 != 0 || (attributes >> 16) & 0o170000 == 0o120000 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "7z link entry").into());
+                return Err(sevenz_rust2::Error::Other("7z link entry".into()));
             }
-            let mut output = Output::begin(bridge, entry.name().to_owned(), entry.size())?;
-            io::copy(input, &mut output)?;
-            output.finish()?;
+            let output_error = |error| sevenz_rust2::Error::Io(error, "stage 7z entry".into());
+            let mut output = Output::begin(bridge, entry.name().to_owned(), entry.size())
+                .map_err(output_error)?;
+            io::copy(input, &mut output).map_err(|error| {
+                if encrypted.contains(entry.name()) {
+                    sevenz_rust2::Error::MaybeBadPassword(error)
+                } else {
+                    sevenz_rust2::Error::Io(error, "decode unencrypted 7z entry".into())
+                }
+            })?;
+            output.finish().map_err(output_error)?;
             Ok(true)
         })
         .map_err(seven_zip_error)?;
@@ -266,6 +381,7 @@ fn seven_zip(
 fn seven_zip_error(error: sevenz_rust2::Error) -> Error {
     match error {
         sevenz_rust2::Error::PasswordRequired => Error::PasswordRequired,
+        error @ sevenz_rust2::Error::MaybeBadPassword(_) => Error::EncryptedSevenZip(error),
         sevenz_rust2::Error::MaxMemLimited { actaul_kb, .. }
             if actaul_kb as u64 * 1024 > MAX_DICTIONARY_BYTES =>
         {
@@ -311,12 +427,9 @@ fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
 }
 
 fn zip_error(error: ZipError) -> Error {
-    if matches!(
-        error,
-        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)
-    ) {
-        Error::PasswordRequired
-    } else {
-        Error::Zip(error)
+    match error {
+        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => Error::PasswordRequired,
+        ZipError::InvalidPassword => Error::PasswordRejected,
+        error => Error::Zip(error),
     }
 }

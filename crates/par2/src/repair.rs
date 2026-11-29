@@ -117,11 +117,19 @@ pub struct RepairPlan<'a> {
 
 impl<'a> Verification<'a> {
     pub fn repair_plan(&'a self) -> Result<RepairPlan<'a>> {
-        let field = Field::new();
         let missing = self.missing_blocks();
-        if missing > MAX_MISSING {
-            return Err(Error::Limit("missing blocks in one repair matrix"));
+        let available = self.set.recovery_slices();
+        if missing != 0 && available == 0 {
+            return Err(Error::InsufficientRecovery { missing, available });
         }
+        if missing > MAX_MISSING {
+            return Err(Error::RepairMatrixLimit {
+                missing,
+                available,
+                limit: MAX_MISSING,
+            });
+        }
+        let field = Field::new();
         let block_size = self.set.block_size();
         let mut blocks = Vec::new();
         let mut file_block_offsets = Vec::new();

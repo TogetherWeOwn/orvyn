@@ -57,7 +57,6 @@ struct Main {
 pub(crate) struct RecoverySlice {
     pub(crate) volume: usize,
     pub(crate) offset: u64,
-    length: u64,
 }
 
 #[derive(Debug)]
@@ -84,7 +83,7 @@ struct Index {
 
 impl<'a> RecoverySet<'a> {
     /// Index ordered PAR2 volumes. Recovery payloads are hashed in place and
-    /// retained as ranges. Damaged framing and packets with bad checksums are skipped.
+    /// retained as ranges. The first valid Main packet selects the recovery set.
     pub async fn read(
         store: &impl RangeStore,
         volumes: &'a [&'a StagedArtifact],
@@ -96,7 +95,20 @@ impl<'a> RecoverySet<'a> {
         let mut index = Index::default();
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
-            let result = index.read_volume(&mut reader, number, cancel).await;
+            match index.read_volume(&mut reader, number, cancel, true).await {
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
+                result => result?,
+            }
+            if index.main.is_some() {
+                break;
+            }
+        }
+        if index.main.is_none() {
+            return Err(Error::MissingIndex("missing main packet"));
+        }
+        for (number, volume) in volumes.iter().enumerate() {
+            let mut reader = Window::new(store, volume);
+            let result = index.read_volume(&mut reader, number, cancel, false).await;
             match result {
                 // Validated metadata stays usable, but the unreadable volume
                 // cannot supply recovery bytes later.
@@ -140,6 +152,7 @@ impl Index {
         reader: &mut Window<'_, impl RangeStore>,
         volume: usize,
         cancel: &CancellationToken,
+        find_main: bool,
     ) -> Result<()> {
         let size = reader.artifact.bytes();
         let mut position = 0;
@@ -162,8 +175,19 @@ impl Index {
                 continue;
             }
             let packet_type: &[u8; 16] = header[48..64].try_into().unwrap();
+            if find_main && packet_type != MAIN {
+                continue;
+            }
             let start = candidate + HEADER as u64;
             let body_size = end - start;
+            if packet_type == RECOVERY
+                && self
+                    .main
+                    .as_ref()
+                    .is_none_or(|main| body_size.checked_sub(4) != Some(main.block_size))
+            {
+                continue;
+            }
             let retained = match packet_type {
                 MAIN => 12 + 16 * MAX_FILES,
                 FILE_DESC => 56 + MAX_NAME,
@@ -203,23 +227,26 @@ impl Index {
             }
             self.id = Some(set_id);
             match packet_type {
-                MAIN => self.add_main(set_id, &body)?,
+                MAIN => {
+                    self.add_main(set_id, &body)?;
+                    if find_main {
+                        return Ok(());
+                    }
+                }
                 FILE_DESC => self.add_file(&body)?,
                 IFSC => self.add_checksums(&body)?,
                 CREATOR => {
                     self.creator
                         .get_or_insert_with(|| trim_padding(&body).to_vec());
                 }
-                RECOVERY if body.len() == 4 && body_size > 4 => {
+                RECOVERY => {
                     // GF(2^16) coefficients repeat with period 65535.
                     let exponent = (u32_at(&body, 0) % 65_535) as u16;
                     self.recovery.entry(exponent).or_insert(RecoverySlice {
                         volume,
                         offset: start + 4,
-                        length: body_size - 4,
                     });
                 }
-                RECOVERY => {}
                 _ => unreachable!(),
             }
         }
@@ -339,8 +366,6 @@ impl Index {
         if blocks > MAX_BLOCKS {
             return Err(Error::Limit("source blocks"));
         }
-        self.recovery
-            .retain(|_, slice| slice.length == main.block_size);
         Ok(RecoverySet {
             id: self.id.unwrap(),
             block_size: main.block_size,

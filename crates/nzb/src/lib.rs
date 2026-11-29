@@ -1,6 +1,9 @@
 //! Parse NZB indexes and normalize each file's segments into download order.
 
+mod names;
 pub mod postprocess;
+
+pub use names::{archive_volume, parity_name, subject_filename, ArchiveVolume, ParityName};
 
 use quick_xml::{events::Event, Reader};
 use roxmltree::{Node, ParsingOptions, TextPos};
@@ -181,9 +184,6 @@ impl NzbFile {
             total_bytes = add_bytes(total_bytes, segment.bytes)?;
             segments.push(segment);
         }
-        if segments.is_empty() {
-            return Err(structure(segments_node, "at least one <segment>"));
-        }
         segments.sort_unstable_by_key(|segment| segment.number);
         if let Some(pair) = segments
             .windows(2)
@@ -207,6 +207,10 @@ impl NzbFile {
 
     pub fn segments(&self) -> &[NzbSegment] {
         &self.segments
+    }
+
+    pub fn filename_hint(&self) -> Option<&str> {
+        subject_filename(&self.subject)
     }
 
     pub fn total_bytes(&self) -> u64 {

@@ -24,6 +24,7 @@ struct Input {
     volume_base: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Reader {
     input: Arc<Input>,
     start: u64,
