@@ -24,7 +24,7 @@ use crate::{
     config,
     db::{Db, Journal},
     download, error,
-    runtime::{step, WorkflowStep},
+    runtime::{step, step_with_timeout, WorkflowStep},
 };
 
 mod direct;
@@ -246,7 +246,7 @@ impl Pipeline {
                 context,
                 file,
                 &settings.servers,
-                cursor,
+                (cursor, prior),
                 concurrent,
             )
             .await?;
@@ -489,6 +489,7 @@ impl Pipeline {
                 };
                 let index = context.index().await?;
                 let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+                let password = context.db.archive_password(&self.env, &self.id).await?;
                 let mut seen = BTreeSet::new();
                 let mut passwords = index
                     .metadata
@@ -500,7 +501,7 @@ impl Pipeline {
                     })
                     .map(|entry| entry.value.as_str())
                     .take(4);
-                let first = passwords.next();
+                let first = password.as_deref().or_else(|| passwords.next());
                 let candidates = std::iter::once(first)
                     .chain(passwords.map(Some))
                     .chain(
@@ -594,7 +595,17 @@ impl Pipeline {
                 .map(|rule| rule.directory.as_str())
                 .filter(|directory| !directory.is_empty())
                 .unwrap_or(&job.category);
-            let root = format!("{directory}/{}-{}", job.name, self.id);
+            let root = job
+                .output_prefix
+                .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
+            context
+                .db
+                .sql(
+                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
+                    &[root.as_str().into(), self.id.as_str().into()],
+                )?
+                .run()
+                .await?;
             let (r2, s3);
             let destination: WorkerDestination<'_> = match &settings.destination {
                 config::Destination::R2 => {
@@ -696,6 +707,12 @@ impl PipelineRunner {
 
 async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let cancelled = Outcome { output: None };
+    let db = Db::new(&pipeline.env)?;
+    let pp = db
+        .job(&pipeline.id)
+        .await?
+        .ok_or_else(|| error("job unavailable"))?
+        .post_processing;
     let Some(sizes) = step(workflow, "read NZB file plan", {
         let pipeline = pipeline.clone();
         move || {
@@ -707,12 +724,17 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     else {
         return Ok(cancelled);
     };
-    let plans = direct::plan(&sizes);
+    let plans = if pp >= 2 {
+        direct::plan(&sizes)
+    } else {
+        Vec::new()
+    };
     let plans_empty = plans.is_empty();
     let ready = Rc::new(direct::Ready::new(sizes.len()));
     let downloads = async {
         let result = download_all(&pipeline, workflow, &sizes, &ready, !plans_empty).await;
         ready.finish();
+        db.download_sample(&pipeline.id, 0, 0).await?;
         result
     };
     let direct_unpack = direct::run(&pipeline, workflow, ready.clone(), plans);
@@ -721,19 +743,43 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     };
 
-    let Some(files) = step(workflow, "PAR2 verification and repair", {
-        let pipeline = pipeline.clone();
-        move || {
-            let (pipeline, downloads) = (pipeline.clone(), downloads.clone());
-            async move { pipeline.verify(downloads).await }
+    let files = if pp == 0 {
+        let mut names = BTreeSet::new();
+        if downloads.iter().any(|file| {
+            !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
+        }) {
+            return Err(error(
+                "download has missing or damaged files or invalid filenames",
+            ));
         }
-    })
-    .await?
-    else {
-        return Ok(cancelled);
+        downloads
+    } else {
+        let Some(files) = step(workflow, "PAR2 verification and repair", {
+            let pipeline = pipeline.clone();
+            move || {
+                let (pipeline, downloads) = (pipeline.clone(), downloads.clone());
+                async move { pipeline.verify(downloads).await }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        files
     };
 
-    let (archives, singles) = group_archives(files);
+    let (archives, mut singles) = if pp >= 2 {
+        group_archives(files)
+    } else {
+        (Vec::new(), files)
+    };
+    if pp == 2 {
+        singles.extend(
+            archives
+                .iter()
+                .flat_map(|archive| archive.volumes.iter().cloned()),
+        );
+    }
     let mut scopes = Vec::with_capacity(archives.len());
     for (position, archive) in archives.into_iter().enumerate() {
         if let Some((_, scope)) = extracted
@@ -821,34 +867,40 @@ async fn download_all(
             if steps > MAX_DOWNLOAD_STEPS {
                 return Err(error("NZB exceeds the workflow multipart step budget"));
             }
-            let Some(receipt) = step(workflow, &format!("download file {index} part {part}"), {
-                let (pipeline, scope, upload, cursor) = (
-                    pipeline.clone(),
-                    scope.clone(),
-                    upload.clone(),
-                    cursor.clone(),
-                );
-                move || {
+            // Low limits and scheduled pauses can extend the wall time of a multipart step.
+            let Some(receipt) = step_with_timeout(
+                workflow,
+                &format!("download file {index} part {part}"),
+                "7 days",
+                {
                     let (pipeline, scope, upload, cursor) = (
                         pipeline.clone(),
                         scope.clone(),
                         upload.clone(),
                         cursor.clone(),
                     );
-                    async move {
-                        pipeline
-                            .download_part(
-                                index,
-                                part,
-                                (&scope, &upload),
-                                offset,
-                                cursor,
-                                concurrent,
-                            )
-                            .await
+                    move || {
+                        let (pipeline, scope, upload, cursor) = (
+                            pipeline.clone(),
+                            scope.clone(),
+                            upload.clone(),
+                            cursor.clone(),
+                        );
+                        async move {
+                            pipeline
+                                .download_part(
+                                    index,
+                                    part,
+                                    (&scope, &upload),
+                                    offset,
+                                    cursor,
+                                    concurrent,
+                                )
+                                .await
+                        }
                     }
-                }
-            })
+                },
+            )
             .await?
             else {
                 return Ok(None);

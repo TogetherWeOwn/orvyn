@@ -1,7 +1,7 @@
 // Run after building both Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
@@ -49,6 +49,11 @@ parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures
 parts.set("<feed>", ["feed.txt", empty]);
 parts.set("<following>", ["following.txt", empty]);
 parts.set("<zip-list>", parts.get("<zip>"));
+parts.set("<zip-remote>", parts.get("<zip>"));
+parts.set("<queue-move>", ["move.txt", empty]);
+parts.set("<throttle>", ["throttle.bin", Buffer.alloc(384 * 1024)]);
+parts.set("<throttle-next>", ["next.txt", empty]);
+parts.set("<retry>", ["retry.txt", empty]);
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -76,7 +81,9 @@ let releaseCancelled;
 let releaseRarVolume;
 const calls = [];
 const notifications = [];
+const throttleTimes = [];
 const rejectedFeedItems = [];
+let retryArticleAvailable = false;
 
 function largeIndex() {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -95,6 +102,7 @@ function segment(id) {
 async function articles(request) {
   const { ids, server } = await request.json();
   for (const id of ids) calls.push([id, server]);
+  if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
   }
@@ -105,7 +113,8 @@ async function articles(request) {
     simulatedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
   }
-  const segments = ids.map((id) => id === "<feed>" && server === 1 ? null : segment(id));
+  const segments = ids.map((id) => (id === "<feed>" && server === 1)
+    || (id === "<retry>" && !retryArticleAvailable) ? null : segment(id));
   const payloads = segments.flatMap((part) => part ? [part[1]] : []);
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
@@ -133,10 +142,13 @@ async function outbound(request) {
       <item><title>Fixture Movie sample</title><guid>sample</guid><enclosure url="/excluded.nzb"/></item>
     </channel></rss>`);
     assert.notEqual(url.pathname, "/excluded.nzb");
+    if (url.pathname === "/signed-upload.nzb") return new Response(index(["zip-remote"]));
     return new Response(index([url.pathname === "/feed.nzb" ? "feed" : "plain"]));
   }
   if (url.hostname === "hooks.example.net") {
-    notifications.push([request.headers.get("idempotency-key"), await request.json()]);
+    const body = await request.text();
+    notifications.push([request.headers.get("idempotency-key"), JSON.parse(body),
+      request.headers.get("x-webhook-signature"), body]);
     return new Response(null, { status: 204 });
   }
   assert.equal(url.hostname, "objects.example.net");
@@ -201,9 +213,10 @@ async function api(path, options = {}) {
   assert.notEqual(data.status, false);
   return data;
 }
-async function add(name, ids, priority, password) {
+async function add(name, ids, priority, password, fields = {}) {
   const payload = new FormData();
   payload.set("name", new File([index(ids, password)], `${name}.nzb`, { type: "application/x-nzb" }));
+  for (const [key, value] of Object.entries(fields)) payload.set(key, value);
   const upload = new Request("https://fixture/", { method: "POST", body: payload });
   const result = await api(`/api?mode=addfile&cat=tv&priority=${priority}`, {
     method: "POST", body: await upload.arrayBuffer(),
@@ -249,8 +262,10 @@ try {
   for (const statement of lines.filter((line) => line.trim())) {
     await db.exec(statement.replace(/\s+/g, " ").trim());
   }
-  const integrations = await read(root, "migrations/0002_integrations.sql");
-  await db.batch(integrations.toString().split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  for (const migration of ["0002_integrations.sql", "0003_download_controls.sql"]) {
+    const sql = (await read(root, `migrations/${migration}`)).toString();
+    await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  }
   assert.equal((await request("/api?mode=version")).status, 401);
   assert.equal((await request(`/api?mode=version&apikey=${key}`)).status, 200);
   assert.match(await (await request("/")).text(), /Fixture &lt;Worker&gt;/);
@@ -258,6 +273,7 @@ try {
   const settings = await api("/api/settings");
   assert.equal(settings.servers[1].login.password, "");
   assert.equal((await api("/api?mode=fullstatus")).status.complete_dir, "/media/incoming");
+  assert.deepEqual(await api("/api?mode=get_scripts"), { scripts: [] });
 
   await api("/api?mode=pause");
   const low = await add("Queued", ["plain"], -1);
@@ -271,12 +287,41 @@ try {
   assert.deepEqual((await api("/api?mode=queue")).queue.slots.map((slot) => slot.nzo_id), [job, low]);
   await api(`/api?mode=queue&name=pause&value=${low}`);
   assert.equal((await api("/api?mode=queue")).queue.slots[1].status, "Paused");
-  await api(`/api?mode=queue&name=delete&value=${low}`);
+  await api(`/api?mode=change_cat&value=${low}&value2=music`);
+  await api(`/api?mode=queue&name=rename&value=${low}&value2=Retitled.nzb`);
+  const moved = await add("Moving", ["queue-move"], 0);
+  await api(`/api?mode=queue&name=priority&value=${moved}&value2=1`);
+  await api(`/api?mode=queue&name=switch&value=${moved}&value2=${job}`);
+  await api(`/api?mode=queue&name=switch&value=${low}&value2=1`);
+  const queue = (await api("/api?mode=queue")).queue.slots;
+  assert.deepEqual(queue.map((slot) => slot.nzo_id), [moved, low, job]);
+  assert.equal(queue[1].filename, "Retitled");
+  assert.equal(queue[1].cat, "music");
+  assert.equal(queue[1].status, "Paused");
+  assert.equal(queue[0].priority, "1");
+  assert.equal((await api("/api?mode=queue&category=music")).queue.slots[0].index, 1);
+  await api(`/api?mode=queue&name=priority&value=${low}&value2=-2`);
+  await api(`/api?mode=queue&name=switch&value=${moved}&value2=999`);
+  const pausedMove = (await api("/api?mode=queue")).queue.slots.at(-1);
+  assert.equal(pausedMove.nzo_id, moved);
+  assert.equal(pausedMove.priority, "-2");
+  assert.equal(pausedMove.status, "Paused");
+  await api(`/api?mode=queue&name=switch&value=${moved}&value2=0`);
+  const resumedMove = (await api("/api?mode=queue")).queue.slots[0];
+  assert.equal(resumedMove.nzo_id, moved);
+  assert.equal(resumedMove.priority, "1");
+  assert.equal(resumedMove.status, "Queued");
+  await api(`/api?mode=queue&name=delete&value=${moved},${low}`);
   await api("/api?mode=resume");
 
   const result = await finished(job);
   assert.equal(result.status, "Completed", result.fail_message);
   assert.equal(result.storage, `/media/incoming/tv/Reconstruction-${job}`);
+  assert.equal(result.category, "tv");
+  assert.equal(result.fail_message, "");
+  assert.equal(result.script_line, "");
+  assert.equal(result.action_line, "Completed");
+  assert.ok(result.stage_log[0].actions.length > 0);
   const bucket = await mf.getR2Bucket("COMPLETED", "control");
   const prefix = `tv/Reconstruction-${job}/`;
   assert.equal(await (await bucket.get(`${prefix}alpha.bin`)).text(), "12345678abcdefghZ");
@@ -300,6 +345,15 @@ try {
 
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
+  assert.equal((await finished(repairOnly)).status, "Completed");
+  assert.equal(await (await bucket.get(`tv/Repair only-${repairOnly}/beta.bin`)).text(), "ABCDEFGHijk");
+  const zip = new URLSearchParams({ mode: "addurl", name: "https://index.example.net/signed-upload.nzb",
+    nzbname: "Remote secured archive", password: "fixture-pass", cat: "tv", priority: "1", pp: "2" });
+  const secured = (await api(`/api?${zip}`)).nzo_ids[0];
+  assert.equal((await finished(secured)).status, "Completed");
+  assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}/encrypted/` })).objects.length, 1);
+  assert.ok(await bucket.head(`tv/Remote secured archive-${secured}/encrypted.zip`));
   const multipart = await api("/api?mode=addfile&name=Multipart.nzb", { method: "POST", body: largeIndex() });
   const multipartId = multipart.nzo_ids[0];
   const finishedMultipart = await finished(multipartId);
@@ -343,19 +397,85 @@ try {
   await assertPayload(bucket, `tv/Large dictionary-${seven}/history/payload.bin`);
 
   console.log("Direct Unpack, repaired volumes and large dictionaries passed");
+  const allDay = { days: [0, 1, 2, 3, 4, 5, 6], start_hour: 0, end_hour: 24 };
+  settings.global_bytes_per_second = 512 * 1024;
+  settings.bandwidth_schedules = [{ ...allDay, action: "pause" }];
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await api("/api?mode=config&name=speedlimit&value=400K");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 400 * 1024);
+  await api("/api?mode=config&name=speedlimit&value=50");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 256 * 1024);
+  await api("/api?mode=config&name=set_speedlimit&value=50%25");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 256 * 1024);
+  const throttle = await add("Upload filename", ["throttle", "throttle-next"], 1, "", {
+    nzbname: "Scheduled", password: "unused-fixture", pp: "0",
+  });
+  assert.equal((await api("/api?mode=queue")).queue.paused, true);
+  assert.equal((await api("/api/speedlimit")).schedule, "pause");
+  assert.deepEqual(throttleTimes, []);
+  assert.equal((await db.prepare("SELECT started FROM jobs WHERE id = ?").bind(throttle).first()).started, 0);
+  await api("/api?mode=pause");
+  settings.bandwidth_schedules.push({ ...allDay, action: "resume" });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  assert.equal((await api("/api/speedlimit")).paused, false);
+  assert.equal((await api("/api?mode=status")).status.paused, true);
+  settings.bandwidth_schedules.push({ ...allDay, action: "throttle", bytes_per_second: 128 * 1024 });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  assert.equal((await api("/api/jobs")).bandwidth.schedule, "throttle");
+  await api("/api?mode=resume");
+  const live = await until(async () => {
+    const { queue } = await api("/api?mode=queue");
+    return Number(queue.kbpersec) > 0 && queue;
+  });
+  assert.ok(Number(live.kbpersec) > 0 && Number(live.kbpersec) <= 128);
+  assert.equal(Number(live.speedlimit_abs), 128);
+  assert.equal(Number(live.speedlimit), 50);
+  assert.notEqual(live.speed, "0");
+  assert.notEqual(live.timeleft, "0:00:00");
+  const liveStatus = (await api("/api?mode=status")).status;
+  assert.ok(Number(liveStatus.kbpersec) > 0);
+  assert.equal(Number(liveStatus.speedlimit_abs), 128);
+  assert.equal((await finished(throttle)).storage, `/media/incoming/tv/Scheduled-${throttle}`);
+  assert.ok(throttleTimes[1] - throttleTimes[0] >= 2_800, "pace article waves at the scheduled cap");
+  assert.ok((await api(`/api/audit/${throttle}`)).every((event) => event.phase !== "Verifying and repairing"));
+  settings.bandwidth_schedules = [];
+  settings.global_bytes_per_second = 0;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await api("/api?mode=config&name=speedlimit&value=100");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 0);
+  await api("/api?mode=speedlimit&value=1024");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 1024 ** 2);
+  await api("/api?mode=speedlimit&value=0");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 0);
+
   settings.categories.push("movies");
   settings.category_rules = { movies: { directory: "films", priority: 1 } };
   settings.passwords = ["wrong-password", "fixture-pass"];
   settings.feeds = [{ name: "movies", url: "https://index.example.net/rss.xml",
     filters: [{ include: "movie", exclude: "sample", category: "movies" }] }];
-  settings.webhooks = [{ name: "finished", url: "https://hooks.example.net/events", completed: true, failed: false }];
+  const signingSecret = randomBytes(32).toString("base64url");
+  settings.webhooks = [
+    { name: "finished", url: "https://hooks.example.net/events", events: ["completed"], secret: signingSecret },
+    { name: "failed", url: "https://hooks.example.net/events", events: ["failed"], secret: signingSecret },
+  ];
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const saved = await api("/api/settings");
   assert.equal(saved.password_count, 2);
   assert.equal(saved.passwords, null);
   assert.equal(saved.feeds[0].url, "");
   assert.equal(saved.webhooks[0].url, "");
+  assert.equal(saved.webhooks[0].secret, undefined);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(saved) });
+  function signed([idempotencyKey, payload, signature, body]) {
+    assert.ok(idempotencyKey);
+    assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
+    assert.ok(Number.isFinite(Date.parse(payload.timestamp)));
+    return payload;
+  }
+  await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name: "failed" }) });
+  const test = signed(notifications.find(([, payload]) => payload.test));
+  assert.equal(test.event, "download.failed");
+  assert.equal(test.failure, "Webhook test event");
   await api("/api/feeds/poll", { method: "POST" });
   await until(() => rejectedFeedItems.length === 6);
   await api("/api/feeds/poll", { method: "POST" });
@@ -365,14 +485,54 @@ try {
   assert.equal(rejectedFeedItems.length, 6);
   assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
   await until(() => notifications.find(([, payload]) => payload.id === feed.nzo_id));
-  assert.deepEqual(notifications.find(([, payload]) => payload.id === feed.nzo_id), [
-    `${feed.nzo_id}-finished`,
-    { event: "download.completed", id: feed.nzo_id, name: "Fixture Movie", category: "movies", output: feed.storage },
-  ]);
+  const feedDelivery = notifications.find(([, payload]) => payload.id === feed.nzo_id);
+  const feedEvent = signed(feedDelivery);
+  assert.equal(feedDelivery[0], `${feed.nzo_id}-finished`);
+  assert.equal(feedEvent.event, "download.completed");
+  assert.equal(feedEvent.name, "Fixture Movie");
+  assert.equal(feedEvent.category, "movies");
+  assert.equal(feedEvent.output_prefix, `films/Fixture Movie-${feed.nzo_id}`);
+  assert.equal(feedEvent.output, feed.storage);
+  assert.equal(feedEvent.bytes, feed.bytes);
+  assert.ok(feedEvent.duration_ms >= 0);
+  assert.equal(feedEvent.failure, undefined);
   await api("/api/feeds/poll", { method: "POST" });
   const passwordJob = await add("Password list", ["zip-list"], 0);
   assert.equal((await finished(passwordJob)).status, "Completed");
   assert.equal((await api("/api?mode=history")).history.slots.filter((job) => job.name === "Fixture Movie").length, 1);
+
+  const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
+  const failed = await finished(retry);
+  assert.equal(failed.status, "Failed");
+  assert.match(failed.fail_message, /missing or damaged/);
+  const failureDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-failed`));
+  assert.equal(signed(failureDelivery).failure, failed.fail_message);
+  await api(`/api?mode=retry&value=${retry}`);
+  assert.equal((await finished(retry)).status, "Failed");
+  retryArticleAvailable = true;
+  await api(`/api?mode=restart&value=${retry}`);
+  assert.equal((await finished(retry)).status, "Completed");
+  const retryDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-2-finished`));
+  assert.equal(signed(retryDelivery).event, "download.completed");
+  assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
+  assert.equal(await staging.head(`_indexes/${retry}.nzb`), null);
+
+  const expired = await add("Expired workflow", ["expired-article"], 0, "", {
+    pp: "0", password: "expiry-fixture",
+  });
+  assert.equal((await finished(expired)).status, "Failed");
+  assert.ok(await staging.head(`_indexes/${expired}.nzb`));
+  const retained = await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(expired).first();
+  assert.ok(retained.sealed_password);
+  // A finished job may outlive its instance. Point at an instance ID that does not exist.
+  await db.prepare("UPDATE jobs SET attempt = 1000 WHERE id = ?").bind(expired).run();
+  await api(`/api?mode=history&name=delete&value=${expired}`);
+  const removed = await until(async () => {
+    const row = await db.prepare("SELECT hidden, cleanup, sealed_password FROM jobs WHERE id = ?").bind(expired).first();
+    return row.hidden === 1 && row.cleanup === 0 && row;
+  });
+  assert.equal(removed.sealed_password, null);
+  assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
 
   if (process.env.NZB_SMOKE_ACTIVE === "1") {
     const paused = await add("Active pause", ["paused"], 0);

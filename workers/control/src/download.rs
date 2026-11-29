@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, num::NonZeroU16, time::Duration};
 
-use futures_util::future::join_all;
+use futures_util::future::{join_all, select, Either};
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -224,15 +224,57 @@ async fn fetch_batch(
 
 struct ArticleSource<'a> {
     service: Fetcher,
+    env: &'a Env,
+    db: &'a Db,
     id: &'a str,
     servers: &'a [config::Server],
     cancel: &'a CancellationToken,
+    bandwidth: Option<(u64, config::Bandwidth)>,
 }
 
 impl ArticleSource<'_> {
+    async fn limit(&mut self) -> nzb_storage::Result<u32> {
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
+            let now = worker::Date::now().as_millis();
+            let bandwidth = match self.bandwidth {
+                Some((at, state)) if now.saturating_sub(at) < 1_000 => state,
+                _ => {
+                    let state = config::live_bandwidth(self.env, self.db)
+                        .await
+                        .map_err(|_| download_error("could not read the bandwidth limit"))?;
+                    self.bandwidth = Some((now, state));
+                    state
+                }
+            };
+            if !bandwidth.paused {
+                return Ok(bandwidth.bytes_per_second);
+            }
+            self.wait(5_000).await?;
+        }
+    }
+
+    async fn wait(&self, millis: u64) -> nzb_storage::Result<()> {
+        let delay = Delay::from(Duration::from_millis(millis));
+        if matches!(
+            select(
+                std::pin::pin!(self.cancel.cancelled()),
+                std::pin::pin!(delay),
+            )
+            .await,
+            Either::Left(_)
+        ) {
+            return Err(StorageError::Cancelled);
+        }
+        Ok(())
+    }
+
     async fn fetch(
-        &self,
+        &mut self,
         segments: &[NzbSegment],
+        progress: u64,
     ) -> nzb_storage::Result<VecDeque<Option<Article>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
         let mut errors = vec![false; segments.len()];
@@ -249,19 +291,18 @@ impl ArticleSource<'_> {
             let lanes = connections.min(pending.len().div_ceil(DEPTH)).max(1);
             let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
             for wave in pending.chunks(batch * lanes) {
-                if self.cancel.is_cancelled() {
-                    return Err(StorageError::Cancelled);
-                }
+                let global_limit = self.limit().await?;
                 let start = worker::Date::now().as_millis();
+                let source = &*self;
                 let responses = join_all(wave.chunks(batch).map(|positions| async move {
                     let ids: Vec<_> = positions
                         .iter()
                         .map(|&position| segments[position].message_id.as_str())
                         .collect();
-                    match fetch_batch(&self.service, self.id, index, &ids).await {
-                        Err(_) if !self.cancel.is_cancelled() => {
+                    match fetch_batch(&source.service, source.id, index, &ids).await {
+                        Err(_) if !source.cancel.is_cancelled() => {
                             Delay::from(Duration::from_millis(250)).await;
-                            fetch_batch(&self.service, self.id, index, &ids).await
+                            fetch_batch(&source.service, source.id, index, &ids).await
                         }
                         result => result,
                     }
@@ -284,15 +325,43 @@ impl ArticleSource<'_> {
                         }
                     }
                 }
-                if server.bytes_per_second != 0 {
-                    let elapsed = worker::Date::now().as_millis().saturating_sub(start);
-                    let period = (wire_bytes * 1000).div_ceil(u64::from(server.bytes_per_second));
-                    let delay = Delay::from(Duration::from_millis(period.saturating_sub(elapsed)));
-                    futures_util::future::select(
-                        std::pin::pin!(self.cancel.cancelled()),
-                        std::pin::pin!(delay),
-                    )
-                    .await;
+                let elapsed = worker::Date::now().as_millis().saturating_sub(start).max(1);
+                let sent = wire_bytes * 1_000;
+                let provider = u64::from(server.bytes_per_second);
+                let provider_delay = if provider == 0 {
+                    0
+                } else {
+                    sent.div_ceil(provider).saturating_sub(elapsed)
+                };
+                let mut remaining = sent.saturating_sub(elapsed * u64::from(global_limit));
+                let mut limit = global_limit;
+                let deadline = worker::Date::now().as_millis() + provider_delay;
+                loop {
+                    let now = worker::Date::now().as_millis();
+                    let global_delay = if limit == 0 {
+                        0
+                    } else {
+                        remaining.div_ceil(u64::from(limit))
+                    };
+                    let delay = global_delay.max(deadline.saturating_sub(now));
+                    if wire_bytes != 0 {
+                        let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay);
+                        self.db
+                            .download_sample(self.id, progress, rate)
+                            .await
+                            .map_err(|_| download_error("could not record download progress"))?;
+                    }
+                    if delay == 0 {
+                        break;
+                    }
+                    let wait = delay.min(5_000);
+                    self.wait(wait).await?;
+                    remaining = if limit == 0 {
+                        0
+                    } else {
+                        remaining.saturating_sub(wait * u64::from(limit))
+                    };
+                    limit = self.limit().await?;
                 }
             }
         }
@@ -341,6 +410,7 @@ struct FileStream<'a> {
     // Each service wave is bounded by both provider connections and body bytes.
     fetched: usize,
     wave_limit: usize,
+    prior: u64,
 }
 
 impl FileStream<'_> {
@@ -373,7 +443,10 @@ impl FileStream<'_> {
                 }
                 self.buffered = self
                     .source
-                    .fetch(&segments[self.cursor.segment..end])
+                    .fetch(
+                        &segments[self.cursor.segment..end],
+                        self.prior + self.cursor.received,
+                    )
                     .await?;
             }
 
@@ -448,7 +521,7 @@ pub async fn next_part(
     context: &crate::pipeline::Phase<'_>,
     file: &nzb_index::NzbFile,
     servers: &[config::Server],
-    cursor: Cursor,
+    (cursor, prior): (Cursor, u64),
     concurrent: bool,
 ) -> Result<Data> {
     if servers.is_empty() {
@@ -457,9 +530,12 @@ pub async fn next_part(
     let mut download = FileStream {
         source: ArticleSource {
             service: env.service("ARTICLES")?,
+            env,
+            db: context.db,
             id: context.id,
             servers,
             cancel: &context.cancel,
+            bandwidth: None,
         },
         file,
         cursor,
@@ -469,6 +545,7 @@ pub async fn next_part(
             .saturating_mul(4)
             .saturating_add(32 * 1024 * 1024),
         fetched: 0,
+        prior,
         wave_limit: if concurrent { 4 } else { MAX_WAVE },
     };
     let mut body = Vec::with_capacity(PART_SIZE);

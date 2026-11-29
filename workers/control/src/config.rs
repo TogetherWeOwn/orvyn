@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -154,6 +154,67 @@ pub struct Webhook {
     pub completed: bool,
     #[serde(default = "enabled")]
     pub failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<WebhookEvent>>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookEvent {
+    Completed,
+    Failed,
+}
+
+impl Webhook {
+    pub fn sends(&self, event: WebhookEvent) -> bool {
+        self.events.as_ref().map_or_else(
+            || match event {
+                WebhookEvent::Completed => self.completed,
+                WebhookEvent::Failed => self.failed,
+            },
+            |events| events.contains(&event),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleAction {
+    Throttle,
+    Pause,
+    Resume,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct BandwidthSchedule {
+    pub days: Vec<u8>,
+    pub start_hour: u8,
+    pub end_hour: u8,
+    pub action: ScheduleAction,
+    #[serde(default)]
+    pub bytes_per_second: u32,
+}
+
+impl BandwidthSchedule {
+    fn matches(&self, day: u8, hour: u8) -> bool {
+        if self.start_hour < self.end_hour {
+            self.days.contains(&day) && (self.start_hour..self.end_hour).contains(&hour)
+        } else {
+            (hour >= self.start_hour && self.days.contains(&day))
+                || (hour < self.end_hour && self.days.contains(&((day + 6) % 7)))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Bandwidth {
+    pub bytes_per_second: u32,
+    pub configured_bytes_per_second: u32,
+    pub percent: u8,
+    pub schedule: Option<ScheduleAction>,
+    pub paused: bool,
 }
 
 fn enabled() -> bool {
@@ -178,6 +239,10 @@ pub struct Settings {
     pub password_count: usize,
     #[serde(default = "enabled")]
     pub reject_duplicates: bool,
+    #[serde(default)]
+    pub global_bytes_per_second: u32,
+    #[serde(default)]
+    pub bandwidth_schedules: Vec<BandwidthSchedule>,
 }
 
 impl Default for Settings {
@@ -193,6 +258,8 @@ impl Default for Settings {
             passwords: None,
             password_count: 0,
             reject_duplicates: true,
+            global_bytes_per_second: 0,
+            bandwidth_schedules: Vec::new(),
         }
     }
 }
@@ -206,7 +273,72 @@ pub fn valid_category(category: &str) -> bool {
 }
 
 impl Settings {
+    pub fn bandwidth(&self, limit: Option<i64>, now_ms: u64) -> Bandwidth {
+        let percent = limit
+            .filter(|rate| *rate < 0)
+            .map_or(100, |rate| (-rate) as u8);
+        let base = match limit {
+            Some(rate) if rate >= 0 => rate as u32,
+            _ if percent < 100 => {
+                (u64::from(self.percentage_base()) * u64::from(percent)).div_ceil(100) as u32
+            }
+            _ => self.global_bytes_per_second,
+        };
+        let day = ((now_ms / 86_400_000 + 4) % 7) as u8;
+        let hour = ((now_ms / 3_600_000) % 24) as u8;
+        let schedule = self
+            .bandwidth_schedules
+            .iter()
+            .rev()
+            .find(|rule| rule.matches(day, hour));
+        let bytes_per_second = match schedule {
+            Some(rule) if matches!(rule.action, ScheduleAction::Throttle) => {
+                if base == 0 {
+                    rule.bytes_per_second
+                } else {
+                    base.min(rule.bytes_per_second)
+                }
+            }
+            _ => base,
+        };
+        Bandwidth {
+            bytes_per_second,
+            configured_bytes_per_second: self.global_bytes_per_second,
+            percent,
+            schedule: schedule.map(|rule| rule.action),
+            paused: schedule.is_some_and(|rule| matches!(rule.action, ScheduleAction::Pause)),
+        }
+    }
+
+    pub fn percentage_base(&self) -> u32 {
+        if self.global_bytes_per_second > 0 {
+            self.global_bytes_per_second
+        } else {
+            self.servers
+                .iter()
+                .map(|server| server.bytes_per_second)
+                .max()
+                .unwrap_or(0)
+        }
+    }
+
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if self.bandwidth_schedules.len() > 32
+            || self.bandwidth_schedules.iter().any(|rule| {
+                rule.days.is_empty()
+                    || rule.days.len() > 7
+                    || rule.days.iter().any(|day| *day > 6)
+                    || rule.start_hour > 23
+                    || rule.end_hour > 24
+                    || rule.start_hour == rule.end_hour
+                    || (matches!(rule.action, ScheduleAction::Throttle)
+                        && rule.bytes_per_second == 0)
+            })
+        {
+            return Err(
+                "Use up to 32 bandwidth schedules with valid UTC hours, weekdays and limits",
+            );
+        }
         if self.categories.len() > 40 || self.categories.iter().any(|name| !valid_category(name)) {
             return Err("Enter up to 40 categories using letters, numbers, underscores or hyphens");
         }
@@ -297,12 +429,15 @@ impl Settings {
                 return Err("Use up to 16 filters per feed with configured categories");
             }
         }
-        if self
-            .webhooks
-            .iter()
-            .any(|hook| !hook.completed && !hook.failed)
-        {
-            return Err("Select at least one event for each webhook");
+        if self.webhooks.iter().any(|hook| {
+            (!hook.sends(WebhookEvent::Completed) && !hook.sends(WebhookEvent::Failed))
+                || hook.events.as_ref().is_some_and(|events| events.len() > 2)
+                || hook
+                    .secret
+                    .as_ref()
+                    .is_some_and(|secret| secret.len() > 256)
+        }) {
+            return Err("Select webhook events and use a secret of at most 256 bytes");
         }
         Ok(())
     }
@@ -314,6 +449,9 @@ impl Settings {
         }
         for webhook in &mut self.webhooks {
             webhook.url.clear();
+            webhook.secret = None;
+            webhook.completed = webhook.sends(WebhookEvent::Completed);
+            webhook.failed = webhook.sends(WebhookEvent::Failed);
         }
         for server in &mut self.servers {
             server.login.password.clear();
@@ -340,9 +478,12 @@ impl Settings {
             }
         }
         for webhook in &mut self.webhooks {
-            if webhook.url.is_empty() {
-                if let Some(previous) = old.webhooks.iter().find(|item| item.name == webhook.name) {
+            if let Some(previous) = old.webhooks.iter().find(|item| item.name == webhook.name) {
+                if webhook.url.is_empty() {
                     webhook.url.clone_from(&previous.url);
+                }
+                if webhook.secret.is_none() && webhook.url == previous.url {
+                    webhook.secret.clone_from(&previous.secret);
                 }
             }
         }
@@ -390,31 +531,46 @@ fn cipher(env: &Env) -> Result<Aes256Gcm> {
     Aes256Gcm::new_from_slice(&key).map_err(|_| error("invalid configuration encryption key"))
 }
 
-fn encode(env: &Env, settings: &Settings) -> Result<String> {
+pub(crate) fn seal(env: &Env, data: &[u8], context: &[u8]) -> Result<String> {
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| error("could not generate configuration nonce"))?;
-    let data = serde_json::to_vec(settings).map_err(|_| error("invalid configuration"))?;
     let ciphertext = cipher(env)?
-        .encrypt(&Nonce::from(nonce), data.as_slice())
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: data,
+                aad: context,
+            },
+        )
         .map_err(|_| error("could not encrypt configuration"))?;
     let mut encoded = nonce.to_vec();
     encoded.extend(ciphertext);
     Ok(STANDARD.encode(encoded))
 }
 
-pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
-    let Some(value) = value else {
-        return Ok(Settings::default());
-    };
+pub(crate) fn unseal(env: &Env, value: &str, context: &[u8]) -> Result<Vec<u8>> {
     let data = STANDARD
         .decode(value)
         .map_err(|_| error("invalid stored configuration"))?;
     let (nonce, ciphertext) = data
         .split_first_chunk::<12>()
         .ok_or_else(|| error("invalid stored configuration"))?;
-    let bytes = cipher(env)?
-        .decrypt(&Nonce::from(*nonce), ciphertext)
-        .map_err(|_| error("could not decrypt stored configuration"))?;
+    cipher(env)?
+        .decrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: ciphertext,
+                aad: context,
+            },
+        )
+        .map_err(|_| error("could not decrypt stored configuration"))
+}
+
+pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
+    let Some(value) = value else {
+        return Ok(Settings::default());
+    };
+    let bytes = unseal(env, &value, &[])?;
     serde_json::from_slice(&bytes).map_err(|_| error("invalid stored configuration"))
 }
 
@@ -445,8 +601,14 @@ pub async fn snapshot(env: &Env, db: &Db, id: &str) -> Result<Settings> {
 }
 
 pub async fn save(env: &Env, db: &Db, settings: &Settings) -> Result<()> {
-    let sealed = encode(env, settings)?;
+    let data = serde_json::to_vec(settings).map_err(|_| error("invalid configuration"))?;
+    let sealed = seal(env, &data, &[])?;
     db.sql("INSERT INTO configuration VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed",
         &[sealed.into()])?.run().await?;
     Ok(())
+}
+
+pub async fn live_bandwidth(env: &Env, db: &Db) -> Result<Bandwidth> {
+    let (settings, limit) = futures_util::try_join!(current(env, db), db.speed_limit())?;
+    Ok(settings.bandwidth(limit, worker::Date::now().as_millis()))
 }
