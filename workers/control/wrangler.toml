@@ -4,6 +4,16 @@ compatibility_date = "2026-04-01"
 workers_dev = false
 preview_urls = false
 
+[observability]
+# Opt in to account telemetry when benchmarking, with query strings redacted.
+enabled = false
+redact_query_string = true
+
+[vars]
+BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2"
+BENCHMARK_STAGING_BUCKET = "nzb-staging"
+BENCHMARK_COMPLETED_BUCKET = "nzb-completed"
+
 [triggers]
 crons = ["*/15 * * * *"]
 

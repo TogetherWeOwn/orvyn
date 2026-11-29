@@ -96,3 +96,17 @@ button.compact { min-block-size: 2.4rem; padding: .35rem .58rem; font-size: .86r
 @media (pointer: coarse) {
   button.compact, nav a { min-block-size: 3rem; }
 }
+
+nav { flex-wrap: wrap; }
+.actions { flex-wrap: wrap; }
+#speed-form, #job-edit-form, .schedule-heading, .sample { margin-block-start: .85rem; }
+.benchmark-metrics { grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); }
+#access-status { font-size: 1.15rem; }
+#job-editor:modal {
+  max-inline-size: min(30rem, calc(100% - 2rem));
+  inline-size: 100%;
+  color: var(--text);
+  padding: 1.25rem;
+  overscroll-behavior: contain;
+}
+#job-editor::backdrop { background: #080b13bf; overflow: hidden; overscroll-behavior: contain; }
