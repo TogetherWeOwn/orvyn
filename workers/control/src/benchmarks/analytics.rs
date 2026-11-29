@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 
+use js_sys::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result};
@@ -90,8 +91,14 @@ impl Config {
     }
 }
 
+struct CachedUsage {
+    end: u64,
+    refresh_after_ms: f64,
+    usage: Usage,
+}
+
 thread_local! {
-    static CACHE: RefCell<Option<(u64, Usage)>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<CachedUsage>> = const { RefCell::new(None) };
 }
 
 pub async fn usage(env: &Env, start: u64, end: u64) -> Usage {
@@ -101,8 +108,8 @@ pub async fn usage(env: &Env, start: u64, end: u64) -> Usage {
     if let Some(cached) = CACHE.with_borrow(|cache| {
         cache
             .as_ref()
-            .filter(|(cached_end, _)| *cached_end == end)
-            .map(|(_, usage)| usage.clone())
+            .filter(|cached| cached.end == end && Date::now() < cached.refresh_after_ms)
+            .map(|cached| cached.usage.clone())
     }) {
         return cached;
     }
@@ -119,7 +126,19 @@ pub async fn usage(env: &Env, start: u64, end: u64) -> Usage {
         durable_objects: durable_objects.ok(),
         r2: r2.ok(),
     };
-    CACHE.with_borrow_mut(|cache| *cache = Some((end, usage.clone())));
+    let complete = usage.workers.is_some() && usage.durable_objects.is_some() && usage.r2.is_some();
+    let refresh_after_ms = if complete {
+        f64::INFINITY
+    } else {
+        Date::now() + 30_000.0
+    };
+    CACHE.with_borrow_mut(|cache| {
+        *cache = Some(CachedUsage {
+            end,
+            refresh_after_ms,
+            usage: usage.clone(),
+        });
+    });
     usage
 }
 
@@ -159,13 +178,11 @@ async fn compute(config: &Config, start: u64, end: u64, durable: bool) -> Result
     let aggregates: Vec<Sum> =
         serde_json::from_value(data["result"]["calculations"][0]["aggregates"].clone())
             .map_err(|_| error("Cloudflare Workers Logs totals unavailable"))?;
-    let Some(sum) = aggregates.first() else {
-        return Ok(Compute {
-            operations: 0.0,
-            milliseconds: 0.0,
-        });
+    // No matching logs cannot establish that the scripts had zero usage.
+    let [sum] = aggregates.as_slice() else {
+        return Err(error("Cloudflare Workers Logs totals unavailable"));
     };
-    if aggregates.len() != 1 || sum.count < 0.0 || sum.value < 0.0 {
+    if sum.count <= 0.0 || sum.value < 0.0 {
         return Err(error("Invalid Cloudflare Workers Logs totals"));
     }
     Ok(Compute {

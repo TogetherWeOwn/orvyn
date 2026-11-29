@@ -176,9 +176,14 @@ async function outbound(request) {
     assert.equal(body.timeframe.to - body.timeframe.from, 86_400_000);
     assert.equal(body.parameters.calculations[0].key, durable ? "$workers.wallTimeMs" : "$workers.cpuTimeMs");
     assert.equal(body.parameters.filters[1].operation, durable ? "exists" : "is_null");
-    return Response.json({ success: true, result: { calculations: [{
-      aggregates: [durable ? { count: 12, value: 15_000 } : { count: 100, value: 250_000 }],
-    }] } });
+    const scriptFilter = body.parameters.filters[0];
+    assert.equal(scriptFilter.operation, "in");
+    const noLogs = scriptFilter.value === "fixture-unobserved";
+    if (!noLogs) assert.equal(scriptFilter.value, "fixture-control,fixture-articles,fixture-repair");
+    const aggregates = noLogs
+      ? (durable ? [{ count: 0, value: 0 }] : [])
+      : [durable ? { count: 12, value: 15_000 } : { count: 100, value: 250_000 }];
+    return Response.json({ success: true, result: { calculations: [{ aggregates }] } });
   }
   assert.equal(url.hostname, "objects.example.net");
   assert.match(request.headers.get("authorization"), /^AWS4-HMAC-SHA256 /);
@@ -218,6 +223,10 @@ const token = (claims = {}, header = {}) => {
 const validAssertion = token();
 const key = randomBytes(24).toString("base64url");
 const analyticsToken = randomBytes(24).toString("base64url");
+const benchmarkBindings = {
+  BENCHMARK_ACCOUNT_ID: "a".repeat(32), BENCHMARK_API_TOKEN: analyticsToken,
+  BENCHMARK_STAGING_BUCKET: "fixture-staging", BENCHMARK_COMPLETED_BUCKET: "fixture-completed",
+};
 const inputConfig = {
   servers: [
     { host: "backup.example.net", port: 563, tier: 3, connections: 1, transport: { mode: "direct_tls" } },
@@ -238,9 +247,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       bindings: {
         API_KEY: key, CONFIG_KEY: randomBytes(32).toString("base64"), APP_NAME: "Fixture <Worker>",
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
-        BENCHMARK_ACCOUNT_ID: "a".repeat(32), BENCHMARK_API_TOKEN: analyticsToken,
-        BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
-        BENCHMARK_STAGING_BUCKET: "fixture-staging", BENCHMARK_COMPLETED_BUCKET: "fixture-completed",
+        ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
       },
       d1Databases: { DB: "smoke-db" }, r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
       durableObjects: {
@@ -258,6 +265,14 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     {
       name: "partial-access", compatibilityDate: "2026-04-01", modules: controlModules,
       bindings: { CF_ACCESS_DEV_BYPASS: "true", CF_ACCESS_AUD: audience },
+    },
+    {
+      name: "unobserved", compatibilityDate: "2026-04-01", modules: controlModules,
+      bindings: {
+        ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-unobserved",
+        API_KEY: key, CF_ACCESS_DEV_BYPASS: "true",
+      },
+      d1Databases: { DB: "smoke-db" }, outboundService: outbound,
     },
     {
       name: "repair", compatibilityDate: "2026-04-01", r2Buckets: { STAGING: "staging" },
@@ -396,6 +411,18 @@ try {
   if (measured.window.end_ms === liveReport.window.end_ms) {
     assert.equal(analyticsRequests.length, 3, "dashboard reads share cached usage for the closed window");
   }
+  const unobserved = await mf.getWorker("unobserved");
+  const withoutLogs = await unobserved.fetch("http://localhost/api/benchmarks", {
+    headers: { "X-API-Key": key },
+  });
+  assert.equal(withoutLogs.status, 200);
+  const partialReport = await withoutLogs.json();
+  assert.equal(partialReport.downloads.measured_jobs, 1);
+  assert.equal(partialReport.usage.configured, true);
+  assert.equal(partialReport.usage.workers, null);
+  assert.equal(partialReport.usage.durable_objects, null);
+  assert.deepEqual(partialReport.r2_ops_per_gb, { class_a: 5, class_b: 5 });
+  assert.equal(partialReport.estimated_usd_per_gb, null, "R2 data alone cannot establish compute cost");
   await db.prepare("DELETE FROM job_audit WHERE job_id = ?").bind(legacy).run();
   await db.prepare("DELETE FROM jobs WHERE id = ?").bind(legacy).run();
   assert.equal((await request("/api/benchmarks/run", { method: "POST" })).status, 401);
