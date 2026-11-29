@@ -112,9 +112,10 @@ before the downloader paces the next wave.
 Set `events` to `completed`, `failed`, or both. Omitting it defaults to both
 events for new webhooks. An optional `secret` signs the exact JSON request body
 with HMAC-SHA256. The `X-Webhook-Signature` header contains `sha256=` followed by
-the lowercase hexadecimal digest. Verify the raw request body before parsing it
-and use delivery keys to deduplicate valid retries. Set `secret` to an empty
-string to remove a saved signing secret.
+the lowercase hexadecimal digest. Verify the raw request body before parsing it.
+After verification, use a digest of that same body to deduplicate retries. The
+signed `timestamp` lets receivers apply a freshness window. Set `secret` to an
+empty string to remove a saved signing secret.
 
 Send `POST /api/webhooks/test` with the usual `X-API-Key` header and a JSON body
 such as `{"name":"automation","event":"completed"}`. The event is optional.
