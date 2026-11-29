@@ -1,6 +1,8 @@
 #![cfg(target_arch = "wasm32")]
 
+mod access;
 mod api;
+mod benchmarks;
 mod config;
 mod coordinator;
 mod db;
@@ -46,10 +48,17 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
     headers.set("cache-control", "no-store")?;
     headers.set("x-content-type-options", "nosniff")?;
     headers.set("referrer-policy", "no-referrer")?;
+    headers.set("x-frame-options", "DENY")?;
     headers.set(
-        "content-security-policy",
-        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
     )?;
+    if !headers.has("content-security-policy")? {
+        headers.set(
+            "content-security-policy",
+            "default-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        )?;
+    }
     Ok(response)
 }
 

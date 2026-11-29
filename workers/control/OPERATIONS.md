@@ -15,6 +15,9 @@ wrangler dev --local -c workers/control/wrangler.toml \
 
 Set `API_KEY` and `CONFIG_KEY` in the ignored `workers/control/.dev.vars`
 file. Use a fresh random API key and a Base64-encoded 32-byte encryption key.
+Set `CF_ACCESS_DEV_BYPASS=true` in that file for local HTTP development on
+`localhost`, `127.0.0.1`, or `[::1]`. Both Access settings must be absent.
+API routes still require the API key.
 Set `APP_NAME` there or as a Worker variable to customize the dashboard title.
 
 For the deterministic workerd smoke, build the control and repair Workers with
@@ -26,6 +29,19 @@ dictionaries, and stubbed NNTP, S3, RSS and webhook endpoints. Set
 `NZB_SMOKE_BYTES=2147483661` for a 2 GiB multipart transfer or
 `NZB_SMOKE_ACTIVE=1` to exercise active pause, resume, and cancellation. The
 window unit test additionally simulates 50 GiB of logical decoder history.
+
+## Cloudflare Access
+
+Place the control route behind a Cloudflare Access application. Set
+`CF_ACCESS_TEAM_DOMAIN` to your team domain, such as
+`https://team.cloudflareaccess.com`, and `CF_ACCESS_AUD` to the application's
+AUD tag. The Worker checks Access's signed assertion on the dashboard, its
+assets and the API. Missing or partial configuration denies requests outside the
+explicit local development case.
+
+For automated API clients, use an Access policy that accepts a service token or
+another noninteractive Access identity. Configure the client or its gateway to
+present that credential in addition to the Worker API key.
 
 ## Bindings and storage
 
@@ -42,6 +58,8 @@ Set `API_KEY` on the control Worker. Keep the article and repair Workers
 service-only and configure the public route on the control Worker.
 
 Enable incomplete multipart upload expiry on the staging and final buckets.
+Set object expiry on the staging bucket's `_benchmarks/` prefix to cover a
+benchmark invocation interrupted before cleanup.
 The queue aborts known staging uploads and deletes their temporary objects when
 a workflow ends. The lifecycle rule covers an invocation that stops before its
 upload ID reaches the journal.
@@ -121,3 +139,41 @@ Send `POST /api/webhooks/test` with the usual `X-API-Key` header and a JSON body
 such as `{"name":"automation","event":"completed"}`. The event is optional.
 The test uses the configured destination and signing secret and sets `test` to
 `true` in the payload.
+
+## Benchmarks
+
+`GET /api/benchmarks` reports the current download speed in decimal MB/s and
+usage for a closed 24-hour window. The window ends at a five-minute boundary
+at least five minutes in the past to allow for analytics ingestion. D1 sums
+decoded bytes from completed downloads, including jobs hidden from history.
+Cost per GB uses those decoded bytes, including downloaded parity and archive
+volumes. A download finished by an older Worker lacks a measurement, so the API
+withholds the cost estimate until the 24-hour window contains only measured
+completions. Failed jobs contribute to the failure count and their Cloudflare
+usage remains in the numerator.
+
+For live Cloudflare usage, set the `BENCHMARK_ACCOUNT_ID` Worker variable and
+the `BENCHMARK_API_TOKEN` Worker secret. Scope the token to the deployment account
+with Analytics Read and Workers Observability Read access. Set the script and
+bucket variables in the control Wrangler config to the deployed names. Enable
+Workers Logs invocation telemetry on each listed script, with query string
+redaction enabled to protect compatibility API keys. Keep invocation sampling
+at 100% for benchmark comparisons. The API can report download throughput
+before Cloudflare analytics are configured.
+
+The cost model uses Workers Paid marginal request and CPU rates, Durable Object
+request and duration rates, and Standard R2 Class A and B rates. Durable Object
+duration sums invocation wall time at 128 MB, which can differ from billed
+active duration. The estimate excludes included allowances, subscription fees,
+stored bytes, Workflow steps and state, database and Durable Object storage,
+logging, and external provider charges. Missing usage sources and unclassified
+R2 operations suppress the total estimate. Cloudflare may sample or delay
+analytics data.
+
+`POST /api/benchmarks/run` decodes a fixed 16 MiB yEnc fixture, writes one R2
+multipart part, checks the SHA-256 on readback, and deletes the object. It
+returns elapsed time, throughput, and the Standard R2 operation estimate for
+that sample. The fixture and checksum are repeatable. Latency varies by
+runtime and storage location. Run it from the dashboard or call it with a
+valid Access assertion and `X-API-Key`. The workerd integration runs it twice
+and compares the payload checksum, operation counts, and cleanup.

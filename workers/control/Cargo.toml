@@ -33,4 +33,5 @@ sha2 = "0.11"
 subtle = "2"
 url = "2"
 wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["AbortSignal", "Crypto", "CryptoKey", "SubtleCrypto", "WorkerGlobalScope"] }
 worker = { version = "0.9", features = ["d1"] }

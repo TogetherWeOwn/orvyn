@@ -12,7 +12,8 @@ use worker::{
 };
 
 use crate::{
-    bounded,
+    access::{self, Access},
+    benchmarks, bounded,
     config::{self, Bandwidth, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
     db::{Db, Job, QueueStats},
@@ -45,14 +46,13 @@ fn escape(text: &str) -> String {
 
 pub async fn serve(req: Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
+    let Some(access) = access::authorize(&req, env, &url).await else {
+        return failure("Cloudflare Access authorization required", 401);
+    };
     let path = url.path().trim_end_matches('/');
     if req.method() == Method::Get {
         match path {
-            "" => {
-                return Response::from_html(
-                    include_str!("../ui/index.html").replace("{{app_name}}", &escape(&brand(env))),
-                )
-            }
+            "" => return dashboard(env),
             "/app.js" => {
                 return asset(
                     "text/javascript; charset=utf-8",
@@ -81,14 +81,34 @@ pub async fn serve(req: Request, env: &Env) -> Result<Response> {
     if path == "/api" {
         compatible(req, env, params).await
     } else {
-        native(req, env, path).await
+        native(req, env, path, access).await
     }
 }
 
+fn dashboard(env: &Env) -> Result<Response> {
+    let mut entropy = [0; 18];
+    getrandom::fill(&mut entropy).map_err(|_| error("Could not create CSP nonce"))?;
+    let nonce = URL_SAFE_NO_PAD.encode(entropy);
+    let mut response = Response::from_html(
+        include_str!("../ui/index.html")
+            .replace("{{csp_nonce}}", &nonce)
+            .replace("{{app_name}}", &escape(&brand(env))),
+    )?;
+    response.headers_mut().set(
+        "content-security-policy",
+        &format!(
+            "default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'self'; \
+             connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
+             form-action 'self'; require-trusted-types-for 'script'"
+        ),
+    )?;
+    Ok(response)
+}
+
 fn asset(content_type: &str, text: &str) -> Result<Response> {
-    Response::builder()
-        .with_header("content-type", content_type)?
-        .ok(text)
+    let mut response = Response::ok(text)?;
+    response.headers_mut().set("content-type", content_type)?;
+    Ok(response)
 }
 
 fn authorized(expected: Option<&str>, supplied: Option<&str>) -> bool {
@@ -265,9 +285,11 @@ fn categories(settings: &Settings) -> Vec<String> {
     categories
 }
 
-async fn native(mut request: Request, env: &Env, path: &str) -> Result<Response> {
+async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> Result<Response> {
     let db = Db::new(env)?;
     match (request.method(), path) {
+        (Method::Get, "/api/benchmarks") => benchmarks::live(env, &db).await,
+        (Method::Post, "/api/benchmarks/run") => benchmarks::run(env).await,
         (Method::Get, "/api/settings") => {
             Response::from_json(&config::current(env, &db).await?.without_secrets())
         }
@@ -326,7 +348,7 @@ async fn native(mut request: Request, env: &Env, path: &str) -> Result<Response>
             }
         }
         (Method::Get, "/api/jobs") => Response::from_json(&json!({
-            "app_name": brand(env), "version": API_VERSION,
+            "app_name": brand(env), "version": API_VERSION, "access": access.status(),
             "paused": db.paused().await?, "bandwidth": config::live_bandwidth(env, &db).await?,
             "queue": db.list(false, 0, 200, "").await?,
             "history": db.list(true, 0, 100, "").await?

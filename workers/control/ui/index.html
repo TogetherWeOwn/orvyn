@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{app_name}}</title>
   <link rel="stylesheet" href="/app.css">
-  <script type="module" src="/app.js"></script>
+  <script type="module" nonce="{{csp_nonce}}" src="/app.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -14,6 +14,7 @@
     <nav aria-label="Dashboard" id="navigation" hidden>
       <a href="#queue" aria-current="page">Queue</a>
       <a href="#history">History</a>
+      <a href="#benchmarks">Benchmarks</a>
       <a href="#settings">Settings</a>
     </nav>
     <button id="lock" class="neutral compact" type="button" hidden>Lock</button>
@@ -42,6 +43,20 @@
         <div class="card"><dt>Waiting</dt><dd id="waiting-count">0</dd></div>
         <div class="card"><dt>Completed recently</dt><dd id="complete-count">0</dd></div>
       </dl>
+      <div class="card settings-card">
+        <h2 id="speed-heading">Speed limit</h2>
+        <p id="live-bandwidth"></p>
+        <form id="speed-form" aria-labelledby="speed-heading" action="/api" method="post">
+          <div class="form-grid">
+            <div class="field">
+              <label for="speed-limit">Manual override</label>
+              <input id="speed-limit" name="value" required aria-describedby="speed-help" spellcheck="false">
+              <small id="speed-help">Use KiB/s, a value such as 1M or 50%, 0 for unlimited, or 100% to restore the baseline.</small>
+            </div>
+          </div>
+          <button type="submit" class="neutral compact">Apply limit</button>
+        </form>
+      </div>
       <div class="card table-card">
         <div class="table-wrapper" tabindex="0" role="region" aria-label="Download jobs">
           <table>
@@ -95,9 +110,35 @@
       </div>
     </section>
 
+    <section id="benchmarks" hidden aria-labelledby="benchmarks-heading">
+      <div class="section-heading">
+        <div><h1 id="benchmarks-heading" tabindex="-1">Benchmarks</h1><p id="benchmark-window">Rolling 24-hour usage</p></div>
+        <button id="refresh-benchmarks" class="neutral" type="button">Refresh metrics</button>
+      </div>
+      <dl class="metrics benchmark-metrics">
+        <div class="card"><dt>Live download throughput</dt><dd id="benchmark-throughput">—</dd></div>
+        <div class="card"><dt>Estimated cost per GB</dt><dd id="benchmark-cost">—</dd></div>
+        <div class="card"><dt>Cloudflare Access</dt><dd id="access-status">—</dd></div>
+        <div class="card"><dt>Worker CPU time</dt><dd id="worker-cpu">—</dd></div>
+        <div class="card"><dt>Durable Object operations</dt><dd id="do-operations">—</dd></div>
+        <div class="card"><dt>Durable Object request duration</dt><dd id="do-duration">—</dd></div>
+        <div class="card"><dt>R2 Class A ops per GB</dt><dd id="r2-class-a">—</dd></div>
+        <div class="card"><dt>R2 Class B ops per GB</dt><dd id="r2-class-b">—</dd></div>
+        <div class="card"><dt>Decoded download volume</dt><dd id="decoded-volume">—</dd></div>
+      </dl>
+      <p id="benchmark-status" class="help" role="status"></p>
+      <div class="card settings-card sample">
+        <div class="section-heading">
+          <div><h2>Repeatable benchmark</h2><p>Decode 16 MiB, write it to staging, and verify the contents on readback.</p></div>
+          <button id="run-benchmark" type="button">Run benchmark</button>
+        </div>
+        <p id="benchmark-result" role="status"></p>
+      </div>
+    </section>
+
     <section id="settings" hidden aria-labelledby="settings-heading">
       <div class="section-heading">
-        <div><h1 id="settings-heading" tabindex="-1">Settings</h1><p>Changes apply when the next job starts.</p></div>
+        <div><h1 id="settings-heading" tabindex="-1">Settings</h1><p>Bandwidth changes also apply to running downloads.</p></div>
       </div>
       <form id="settings-form" aria-labelledby="settings-heading" action="/api/settings" method="post">
         <div class="card settings-card">
@@ -138,6 +179,19 @@
           <div id="servers"></div>
         </div>
         <div class="card settings-card">
+          <h2>Bandwidth</h2>
+          <div class="field">
+            <label for="global-bandwidth">Baseline cap (KiB/s)</label>
+            <input id="global-bandwidth" name="global_bandwidth" type="number" min="0" max="4194303.9990234375" step="any" required>
+            <small>Enter 0 for unlimited.</small>
+          </div>
+          <div class="section-heading schedule-heading">
+            <div><h2>Bandwidth schedules</h2><p>Hours are in UTC. The last matching schedule applies. An earlier end hour continues into the next day.</p></div>
+            <button id="add-schedule" class="neutral" type="button">Add schedule</button>
+          </div>
+          <div id="schedules"></div>
+        </div>
+        <div class="card settings-card">
           <h2>Category defaults</h2>
           <div id="category-rules"></div>
           <label class="check"><input type="checkbox" name="reject_duplicates" checked> Reject downloads already queued or completed</label>
@@ -166,6 +220,7 @@
             <h2>Webhooks</h2>
             <button id="add-webhook" type="button" class="neutral">Add webhook</button>
           </div>
+          <p class="help">Re-enter the signing secret when changing a webhook URL. Save changes before testing.</p>
           <div id="webhooks"></div>
         </div>
         <p class="help">Leave a saved password or secret key blank to keep it.</p>
@@ -173,6 +228,58 @@
       </form>
     </section>
   </main>
+
+  <dialog id="job-editor" class="card" aria-labelledby="job-editor-heading">
+    <h1 id="job-editor-heading">Edit download</h1>
+    <form id="job-edit-form" aria-labelledby="job-editor-heading" method="dialog">
+      <div class="field" id="job-name-field">
+        <label for="job-name">Download name</label>
+        <input id="job-name" required maxlength="80" autofocus>
+      </div>
+      <div class="field" id="job-priority-field">
+        <label for="job-priority">Priority</label>
+        <select id="job-priority">
+          <option value="-2">Paused</option><option value="-1">Low</option><option value="0">Normal</option>
+          <option value="1">High</option><option value="2">Force</option><option value="3">Highest</option>
+        </select>
+      </div>
+      <div class="field" id="job-category-field">
+        <label for="job-category">Category</label>
+        <select id="job-category"></select>
+      </div>
+      <p id="job-edit-notice" class="notice" role="status" data-error></p>
+      <div class="actions">
+        <button type="submit">Save change</button>
+        <button id="close-editor" type="button" class="neutral">Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <template id="schedule-template">
+    <fieldset class="server">
+      <legend>Schedule</legend>
+      <fieldset class="choices">
+        <legend>Start days (UTC)</legend>
+        <label><input type="checkbox" name="schedule_day" value="0"> Sun</label>
+        <label><input type="checkbox" name="schedule_day" value="1"> Mon</label>
+        <label><input type="checkbox" name="schedule_day" value="2"> Tue</label>
+        <label><input type="checkbox" name="schedule_day" value="3"> Wed</label>
+        <label><input type="checkbox" name="schedule_day" value="4"> Thu</label>
+        <label><input type="checkbox" name="schedule_day" value="5"> Fri</label>
+        <label><input type="checkbox" name="schedule_day" value="6"> Sat</label>
+      </fieldset>
+      <div class="form-grid">
+        <label>Start hour <input name="start_hour" type="number" min="0" max="23" value="0" required></label>
+        <label>End hour <input name="end_hour" type="number" min="0" max="24" value="24" required></label>
+        <label>Action <select name="schedule_action">
+          <option value="throttle">Limit speed</option><option value="pause">Pause downloads</option>
+          <option value="resume">Restore baseline</option>
+        </select></label>
+        <label>Limit (KiB/s) <input name="schedule_rate" type="number" min="0.0009765625" max="4194303.9990234375" step="any" required></label>
+      </div>
+      <button type="button" class="neutral compact remove-item">Remove schedule</button>
+    </fieldset>
+  </template>
 
   <template id="server-template">
     <fieldset class="server">
@@ -256,9 +363,12 @@
       <div class="form-grid">
         <label>Name <input name="integration_name" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
         <label>HTTPS webhook URL <input name="integration_url" type="url" spellcheck="false"></label>
+        <label>Signing secret <input name="webhook_secret" type="password" autocomplete="new-password" maxlength="256"></label>
       </div>
       <label class="check"><input type="checkbox" name="completed" checked> Download completed</label>
       <label class="check"><input type="checkbox" name="failed" checked> Download failed</label>
+      <label class="check"><input type="checkbox" name="webhook_clear_secret"> Remove saved signing secret</label>
+      <button type="button" class="neutral compact test-webhook">Test saved webhook</button>
       <button type="button" class="neutral compact remove-item">Remove webhook</button>
     </fieldset>
   </template>

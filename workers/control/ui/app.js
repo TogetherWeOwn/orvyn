@@ -1,14 +1,20 @@
 const byId = (id) => document.getElementById(id);
-const tabs = ["queue", "history", "settings"];
+const tabs = ["queue", "history", "benchmarks", "settings"];
 const unlock = byId("unlock");
 const add = byId("add");
 const settings = byId("settings-form");
+const speed = byId("speed-form");
+const editor = byId("job-editor");
+const editForm = byId("job-edit-form");
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 let key = "";
 let generation = 0;
 let refreshing = false;
 let data;
 let serverCount = 0;
+let editing;
+let benchmarksRefreshing = false;
+let benchmarksUpdated = 0;
 
 function notice(text, error = false) {
   const element = byId("notice");
@@ -40,6 +46,7 @@ function showPage(focus = false) {
     if (id === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  if (key && page === "benchmarks") loadBenchmarks();
   if (focus && key && hash !== "main") byId(`${page}-heading`).focus();
 }
 
@@ -49,8 +56,12 @@ function lock() {
   data = undefined;
   settings.reset();
   add.reset();
+  speed.reset();
+  benchmarksUpdated = 0;
+  byId("benchmark-result").textContent = "";
+  if (editor.open) editor.close();
   toggleSource();
-  for (const id of ["servers", "category-rules", "feeds", "passwords", "webhooks"]) {
+  for (const id of ["servers", "category-rules", "feeds", "passwords", "webhooks", "schedules"]) {
     byId(id).replaceChildren();
   }
   byId("queue-rows").replaceChildren();
@@ -104,17 +115,23 @@ function cell(tag, text = "") {
   return element;
 }
 
-function jobAction(text, action, job, history) {
+function jobButton(text, action, job) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "neutral compact";
   button.textContent = text;
   button.dataset.action = action;
   button.setAttribute("aria-label", `${text} ${job.name}`);
+  return button;
+}
+
+function jobAction(text, action, job, history) {
+  const button = jobButton(text, action, job);
   button.addEventListener("click", async () => {
     button.disabled = true;
     try {
-      await mode({ mode: history ? "history" : "queue", name: action, value: job.id }, { method: "POST" });
+      const target = action === "retry" ? "retry" : history ? "history" : "queue";
+      await mode({ mode: target, name: action, value: job.id }, { method: "POST" });
       await refresh();
       if (!button.isConnected && document.activeElement === document.body) {
         byId(history ? "history-heading" : "queue-heading").focus();
@@ -127,6 +144,68 @@ function jobAction(text, action, job, history) {
   });
   return button;
 }
+
+const editActions = {
+  name: { label: "Rename", mode: "queue", name: "rename" },
+  priority: { label: "Set priority", mode: "queue", name: "priority" },
+  category: { label: "Set category", mode: "change_cat" },
+};
+
+function editJob(field, job) {
+  const action = editActions[field];
+  const button = jobButton(action.label, field, job);
+  button.addEventListener("click", () => {
+    editing = { job, field, action };
+    byId("job-editor-heading").textContent = `${action.label} · ${job.name}`;
+    byId("job-edit-notice").textContent = "";
+    for (const name of Object.keys(editActions)) {
+      const control = byId(`job-${name}`);
+      const visible = name === field;
+      byId(`job-${name}-field`).hidden = !visible;
+      control.disabled = !visible;
+      control.toggleAttribute("autofocus", visible);
+    }
+    const control = byId(`job-${field}`);
+    if (field === "category") {
+      const categories = [...byId("category").options].map((option) => option.value).filter((name) => name !== "*");
+      if (job.category && !categories.includes(job.category)) categories.push(job.category);
+      control.replaceChildren(new Option("Default", ""), ...categories.map((name) => new Option(name, name)));
+    }
+    control.value = job[field];
+    editor.showModal();
+  });
+  return button;
+}
+
+byId("close-editor").addEventListener("click", () => editor.close());
+editor.addEventListener("close", () => {
+  const edit = editing;
+  editing = undefined;
+  if (edit && key && document.activeElement === document.body) {
+    const row = [...byId("queue-rows").rows].find((row) => row.dataset.id === edit.job.id);
+    (row?.querySelector(`[data-action="${edit.field}"]`) || byId("queue-heading")).focus();
+  }
+});
+editForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const edit = editing;
+  const { job, field, action } = edit;
+  const button = event.submitter;
+  const value2 = byId(`job-${field}`).value;
+  const params = { mode: action.mode, value: job.id, value2 };
+  if (action.name) params.name = action.name;
+  button.disabled = true;
+  byId("job-edit-notice").textContent = "";
+  try {
+    await mode(params, { method: "POST" });
+    if (editing === edit && editor.open) editor.close();
+    await refresh();
+  } catch (error) {
+    if (editing === edit && editor.open) byId("job-edit-notice").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function jobRow(job, history, paused) {
   const row = document.createElement("tr");
@@ -144,6 +223,7 @@ function jobRow(job, history, paused) {
   if (history) {
     if (job.output || job.failure) title.append(cell("small", job.failure || job.output));
     if (job.finished) detail.textContent = date.format(job.finished * 1000);
+    if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true));
     actions.append(jobAction("Hide", "delete", job, true));
   } else {
     status.append(cell("small", job.phase));
@@ -155,7 +235,11 @@ function jobRow(job, history, paused) {
     progress.className = "progress";
     progress.prepend(meter);
     detail.append(progress);
+    if (["queued", "paused"].includes(job.state)) {
+      actions.append(editJob("name", job), editJob("category", job));
+    }
     if (["queued", "active", "paused"].includes(job.state)) {
+      actions.append(editJob("priority", job));
       const action = job.state === "paused" ? "resume" : "pause";
       actions.append(jobAction(action === "pause" ? "Pause" : "Resume", action, job, false));
       actions.append(jobAction("Cancel", "delete", job, false));
@@ -199,6 +283,12 @@ function render(jobs) {
   byId("waiting-count").textContent = jobs.queue.filter((job) => job.state === "queued" || job.state === "paused").length;
   byId("complete-count").textContent = jobs.history.filter((job) => job.state === "completed").length;
   byId("queue-pause").textContent = jobs.paused ? "Resume queue" : "Pause queue";
+  const { bandwidth } = jobs;
+  const cap = bandwidth.bytes_per_second ? `${number(bandwidth.bytes_per_second / 1024)} KiB/s` : "Unlimited";
+  const schedule = { pause: "Schedule paused", throttle: "Schedule limiting speed", resume: "Schedule restored baseline" };
+  byId("live-bandwidth").textContent = [bandwidth.paused ? "Downloads paused by schedule" : cap,
+    bandwidth.paused ? "" : schedule[bandwidth.schedule]].filter(Boolean).join(" · ");
+  byId("access-status").textContent = jobs.access === "verified" ? "Verified" : "Local development bypass";
 }
 
 async function refresh() {
@@ -207,7 +297,10 @@ async function refresh() {
   refreshing = true;
   try {
     const jobs = await api("/api/jobs");
-    if (current === generation) render(jobs);
+    if (current === generation) {
+      render(jobs);
+      if (!byId("benchmarks").hidden && Date.now() - benchmarksUpdated > 30_000) loadBenchmarks();
+    }
   } catch (error) {
     if (current === generation) notice(error.message, true);
   } finally {
@@ -226,6 +319,13 @@ byId("queue-pause").addEventListener("click", async (event) => {
   } finally {
     button.disabled = false;
   }
+});
+
+submit(speed, async () => {
+  await mode({ mode: "speedlimit", value: speed.elements.value.value.trim() }, { method: "POST" });
+  speed.reset();
+  notice("Speed limit updated.");
+  await refresh();
 });
 
 function toggleSource() {
@@ -315,6 +415,10 @@ function fillSettings(config) {
   byId("servers").replaceChildren();
   for (const server of config.servers) addServer(server);
   showServerEmpty();
+  settings.elements.global_bandwidth.value = config.global_bytes_per_second / 1024;
+  byId("schedules").replaceChildren();
+  byId("add-schedule").disabled = false;
+  for (const schedule of config.bandwidth_schedules) addSchedule(schedule);
   fillIntegrations(config);
   const category = byId("category");
   const selected = category.value;
@@ -352,6 +456,8 @@ submit(settings, async () => {
     servers, destination, completed_path: fields.get("completed_path").trim(),
     categories: categoryNames(),
     category_rules: readCategoryRules(),
+    global_bytes_per_second: Math.round(+fields.get("global_bandwidth") * 1024),
+    bandwidth_schedules: [...byId("schedules").children].map(readSchedule),
     reject_duplicates: fields.has("reject_duplicates"),
     feeds: [...byId("feeds").children].map(readFeed),
     webhooks: [...byId("webhooks").children].map(readWebhook),
@@ -427,6 +533,35 @@ function listRow(list, name, addButton, limit, minimum = 0) {
   return row;
 }
 
+function addSchedule(schedule = {}) {
+  const row = listRow(byId("schedules"), "schedule", byId("add-schedule"), 32);
+  const action = input(row, "schedule_action");
+  const rate = input(row, "schedule_rate");
+  const days = [...row.querySelectorAll('[name="schedule_day"]')];
+  for (const day of days) day.checked = schedule.days?.includes(+day.value) ?? true;
+  action.value = schedule.action ?? "throttle";
+  input(row, "start_hour").value = schedule.start_hour ?? 0;
+  input(row, "end_hour").value = schedule.end_hour ?? 24;
+  rate.value = schedule.bytes_per_second ? schedule.bytes_per_second / 1024 : "";
+  const toggleRate = () => {
+    rate.disabled = action.value !== "throttle";
+    rate.closest("label").hidden = rate.disabled;
+  };
+  action.addEventListener("change", toggleRate);
+  toggleRate();
+  return days[0];
+}
+
+function readSchedule(row) {
+  return {
+    days: [...row.querySelectorAll('[name="schedule_day"]:checked')].map((day) => +day.value),
+    start_hour: +input(row, "start_hour").value,
+    end_hour: +input(row, "end_hour").value,
+    action: input(row, "schedule_action").value,
+    bytes_per_second: input(row, "schedule_rate").disabled ? 0 : Math.round(+input(row, "schedule_rate").value * 1024),
+  };
+}
+
 function addFilter(list, addButton, filter = {}) {
   const row = listRow(list, "filter", addButton, 16, 1);
   input(row, "include").value = filter.include || "";
@@ -451,6 +586,13 @@ function addIntegration(type, existing) {
   } else {
     input(row, "completed").checked = existing?.completed ?? true;
     input(row, "failed").checked = existing?.failed ?? true;
+    input(row, "webhook_clear_secret").disabled = !existing;
+    const test = row.querySelector(".test-webhook");
+    test.disabled = !existing;
+    if (existing) {
+      test.setAttribute("aria-label", `Test saved webhook ${existing.name}`);
+      test.addEventListener("click", () => testWebhook(test, existing.name));
+    }
   }
   return name;
 }
@@ -474,11 +616,28 @@ function readFeed(row) {
 }
 
 function readWebhook(row) {
+  const secret = input(row, "webhook_secret").value;
+  const clear = input(row, "webhook_clear_secret").checked;
+  if (clear && secret) throw new Error("Remove the saved signing secret or enter a replacement.");
   return {
     ...integrationFields(row),
     completed: input(row, "completed").checked,
     failed: input(row, "failed").checked,
+    secret: clear || secret ? secret : undefined,
   };
+}
+
+async function testWebhook(button, name) {
+  const current = generation;
+  button.disabled = true;
+  try {
+    await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name }) });
+    if (current === generation) notice(`Test delivered to ${name}.`);
+  } catch (error) {
+    if (current === generation) notice(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function fillIntegrations(config) {
@@ -499,6 +658,7 @@ function fillIntegrations(config) {
 }
 
 settings.elements.categories.addEventListener("change", () => renderCategoryRules(readCategoryRules()));
+byId("add-schedule").addEventListener("click", () => addSchedule().focus());
 byId("add-feed").addEventListener("click", () => addIntegration("feed").focus());
 byId("add-webhook").addEventListener("click", () => addIntegration("webhook").focus());
 byId("add-password").addEventListener("click", (event) => {
@@ -511,6 +671,68 @@ byId("poll-feeds").addEventListener("click", async () => {
     notice("RSS poll scheduled.");
   } catch (error) {
     notice(error.message, true);
+  }
+});
+
+const decimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const dollars = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumSignificantDigits: 3 });
+const number = (value) => decimal.format(value);
+
+function metric(id, value, unit = "") {
+  byId(id).textContent = value == null ? "—" : `${number(value)}${unit}`;
+}
+
+async function loadBenchmarks(force = false) {
+  if (!key || benchmarksRefreshing || (!force && Date.now() - benchmarksUpdated < 30_000)) return;
+  const current = generation;
+  const refreshButton = byId("refresh-benchmarks");
+  benchmarksRefreshing = true;
+  refreshButton.disabled = true;
+  benchmarksUpdated = Date.now();
+  try {
+    const report = await api("/api/benchmarks");
+    if (current !== generation) return;
+    const { usage, downloads } = report;
+    byId("benchmark-window").textContent = `24 hours ending ${date.format(report.window.end_ms)}`;
+    metric("benchmark-throughput", report.live_throughput_mb_s, " MB/s");
+    metric("worker-cpu", usage.workers?.milliseconds, " ms");
+    metric("do-operations", usage.durable_objects?.operations);
+    metric("do-duration", usage.durable_objects?.milliseconds, " ms");
+    metric("r2-class-a", report.r2_ops_per_gb?.class_a);
+    metric("r2-class-b", report.r2_ops_per_gb?.class_b);
+    metric("decoded-volume", downloads.decoded_bytes / 1_000_000_000, " GB");
+    byId("benchmark-cost").textContent = report.estimated_usd_per_gb == null ? "—" : dollars.format(report.estimated_usd_per_gb);
+    const details = [`${downloads.completed_jobs} completed · ${downloads.failed_jobs} failed`];
+    if (!usage.configured) details.push("Cloudflare usage analytics are unconfigured.");
+    else if (!usage.workers || !usage.durable_objects || !usage.r2) details.push("Some Cloudflare usage metrics are unavailable.");
+    if (downloads.measured_jobs !== downloads.completed_jobs) details.push("Some completed jobs have no decoded-byte measurement.");
+    if (usage.r2?.unclassified_ops) details.push("R2 reported operations with an unknown pricing class.");
+    if (report.estimated_usd_per_gb != null) details.push("Compute and operation estimate at standard rates.");
+    byId("benchmark-status").textContent = details.join(" ");
+  } catch (error) {
+    if (current === generation) byId("benchmark-status").textContent = error.message;
+  } finally {
+    benchmarksRefreshing = false;
+    refreshButton.disabled = false;
+  }
+}
+
+byId("refresh-benchmarks").addEventListener("click", () => loadBenchmarks(true));
+byId("run-benchmark").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const output = byId("benchmark-result");
+  const current = generation;
+  button.disabled = true;
+  output.textContent = "Running benchmark…";
+  try {
+    const result = await api("/api/benchmarks/run", { method: "POST" });
+    if (current !== generation) return;
+    const throughput = result.throughput_mb_s == null ? "" : ` · ${number(result.throughput_mb_s)} MB/s`;
+    output.textContent = `Verified ${result.decoded_bytes / 1024 ** 2} MiB in ${number(result.elapsed_ms)} ms${throughput} · R2 operations ${dollars.format(result.r2_usd_per_gb)}/GB`;
+  } catch (error) {
+    if (current === generation) output.textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 });
 

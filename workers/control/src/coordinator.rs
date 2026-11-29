@@ -324,6 +324,10 @@ impl QueueCoordinator {
         let status = instance.status().await?;
         match status.status.as_str() {
             "complete" | "errored" | "terminated" => {
+                let download_bytes = status
+                    .output
+                    .as_ref()
+                    .and_then(|outcome| outcome.download_bytes);
                 let output = status.output.and_then(|outcome| outcome.output);
                 let failure = status.error.and_then(|error| {
                     let message: String = error
@@ -341,7 +345,9 @@ impl QueueCoordinator {
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = 'Cleaning staging', cleanup = 1, output = ?1, download_rate = 0,
                      output_prefix = CASE WHEN ?1 IS NOT NULL THEN output_prefix END,
-                     done_bytes = CASE WHEN ?1 IS NOT NULL THEN bytes ELSE done_bytes END
+                     done_bytes = CASE WHEN ?1 IS NOT NULL THEN bytes ELSE done_bytes END,
+                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL
+                       THEN ?4 END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",
                     &[
                         output
@@ -351,6 +357,9 @@ impl QueueCoordinator {
                         failure
                             .as_deref()
                             .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+                        download_bytes.map_or(worker::wasm_bindgen::JsValue::NULL, |bytes| {
+                            (bytes as f64).into()
+                        }),
                     ],
                 )?
                 .run()

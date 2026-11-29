@@ -73,6 +73,8 @@ enum Unpack<'a> {
 #[derive(Serialize, Deserialize)]
 pub struct Outcome {
     pub output: Option<String>,
+    #[serde(default)]
+    pub download_bytes: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -706,7 +708,10 @@ impl PipelineRunner {
 }
 
 async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
-    let cancelled = Outcome { output: None };
+    let cancelled = Outcome {
+        output: None,
+        download_bytes: None,
+    };
     let db = Db::new(&pipeline.env)?;
     let pp = db
         .job(&pipeline.id)
@@ -739,7 +744,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     };
     let direct_unpack = direct::run(&pipeline, workflow, ready.clone(), plans);
     let (downloads, extracted) = futures_util::future::join(downloads, direct_unpack).await;
-    let Some(downloads) = downloads? else {
+    let Some((downloads, download_bytes)) = downloads? else {
         return Ok(cancelled);
     };
 
@@ -834,6 +839,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
     Ok(Outcome {
         output: Some(output),
+        download_bytes: Some(download_bytes),
     })
 }
 
@@ -843,7 +849,8 @@ async fn download_all(
     files: &[FilePlan],
     ready: &direct::Ready,
     concurrent: bool,
-) -> Result<Option<Vec<Artifact>>> {
+) -> Result<Option<(Vec<Artifact>, u64)>> {
+    let mut download_bytes = 0u64;
     let mut downloads = Vec::with_capacity(files.len());
     let mut offset = 0;
     let mut steps = 0;
@@ -916,6 +923,7 @@ async fn download_all(
                 return Err(error("file exceeds the R2 multipart part limit"));
             }
         }
+        download_bytes = download_bytes.saturating_add(cursor.received);
         offset += file.bytes;
         let Some(artifact) = step(workflow, &format!("commit file {index}"), {
             let pipeline = pipeline.clone();
@@ -942,7 +950,7 @@ async fn download_all(
         downloads.push(artifact);
     }
 
-    Ok(Some(downloads))
+    Ok(Some((downloads, download_bytes)))
 }
 
 fn storage_error(err: nzb_storage::StorageError) -> worker::Error {
@@ -1086,7 +1094,7 @@ fn signature_extension(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

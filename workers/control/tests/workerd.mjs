@@ -1,7 +1,7 @@
 // Run after building both Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 import assert from "node:assert/strict";
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
@@ -151,6 +151,40 @@ async function outbound(request) {
       request.headers.get("x-webhook-signature"), body]);
     return new Response(null, { status: 204 });
   }
+  if (url.hostname === team) {
+    assert.equal(url.pathname, "/cdn-cgi/access/certs");
+    jwksRequests += 1;
+    return Response.json(jwks);
+  }
+  if (url.hostname === "api.cloudflare.com") {
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.get("authorization"), `Bearer ${analyticsToken}`);
+    const body = await request.json();
+    analyticsRequests.push(body);
+    if (url.pathname === "/client/v4/graphql") {
+      assert.match(body.query, /r2OperationsAdaptiveGroups/);
+      assert.equal(body.variables.staging, "fixture-staging");
+      assert.equal(body.variables.completed, "fixture-completed");
+      const row = (actionType, requests) => ({ dimensions: { actionType }, sum: { requests } });
+      return Response.json({ data: { viewer: { accounts: [{
+        staging: [row("UploadPart", 5), row("CreateMultipartUpload", 2), row("DeleteObject", 9)],
+        completed: [row("GetObject", 10), row("PutObject", 3)],
+      }] } }, errors: null });
+    }
+    assert.match(url.pathname, /^\/client\/v4\/accounts\/[a-f0-9]{32}\/workers\/observability\/telemetry\/query$/);
+    const durable = body.queryId === "benchmark_durable_objects";
+    assert.equal(body.timeframe.to - body.timeframe.from, 86_400_000);
+    assert.equal(body.parameters.calculations[0].key, durable ? "$workers.wallTimeMs" : "$workers.cpuTimeMs");
+    assert.equal(body.parameters.filters[1].operation, durable ? "exists" : "is_null");
+    const scriptFilter = body.parameters.filters[0];
+    assert.equal(scriptFilter.operation, "in");
+    const noLogs = scriptFilter.value === "fixture-unobserved";
+    if (!noLogs) assert.equal(scriptFilter.value, "fixture-control,fixture-articles,fixture-repair");
+    const aggregates = noLogs
+      ? (durable ? [{ count: 0, value: 0 }] : [])
+      : [durable ? { count: 12, value: 15_000 } : { count: 100, value: 250_000 }];
+    return Response.json({ success: true, result: { calculations: [{ aggregates }] } });
+  }
   assert.equal(url.hostname, "objects.example.net");
   assert.match(request.headers.get("authorization"), /^AWS4-HMAC-SHA256 /);
   if (url.searchParams.has("uploads")) {
@@ -169,7 +203,30 @@ async function outbound(request) {
   return new Response("", { status: 404 });
 }
 
+const team = "fixture.cloudflareaccess.com";
+const issuer = `https://${team}`;
+const audience = "fixture-audience";
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const kid = "fixture-signing-key";
+const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" }] };
+let jwksRequests = 0;
+const analyticsRequests = [];
+const token = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const message = [
+    encode({ alg: "RS256", kid, ...header }),
+    encode({ iss: issuer, aud: ["another-app", audience], exp: now + 7200, nbf: now - 1, ...claims }),
+  ].join(".");
+  return `${message}.${sign("RSA-SHA256", Buffer.from(message), privateKey).toString("base64url")}`;
+};
+const validAssertion = token();
 const key = randomBytes(24).toString("base64url");
+const analyticsToken = randomBytes(24).toString("base64url");
+const benchmarkBindings = {
+  BENCHMARK_ACCOUNT_ID: "a".repeat(32), BENCHMARK_API_TOKEN: analyticsToken,
+  BENCHMARK_STAGING_BUCKET: "fixture-staging", BENCHMARK_COMPLETED_BUCKET: "fixture-completed",
+};
 const inputConfig = {
   servers: [
     { host: "backup.example.net", port: 563, tier: 3, connections: 1, transport: { mode: "direct_tls" } },
@@ -181,12 +238,17 @@ const inputConfig = {
   ],
   destination: { kind: "r2" }, completed_path: "/media/incoming", categories: ["tv"],
 };
+const controlModules = await modules(root, "entry.mjs");
 const mf = new Miniflare(convertV4MiniflareOptions({
   workers: [
     {
       name: "control", compatibilityDate: "2026-04-01",
-      modules: await modules(root, "entry.mjs"),
-      bindings: { API_KEY: key, CONFIG_KEY: randomBytes(32).toString("base64"), APP_NAME: "Fixture <Worker>" },
+      modules: controlModules,
+      bindings: {
+        API_KEY: key, CONFIG_KEY: randomBytes(32).toString("base64"), APP_NAME: "Fixture <Worker>",
+        CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
+        ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
+      },
       d1Databases: { DB: "smoke-db" }, r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
       durableObjects: {
         QUEUE: { className: "QueueCoordinator", useSQLite: true },
@@ -197,14 +259,32 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       outboundService: outbound,
     },
     {
+      name: "development", compatibilityDate: "2026-04-01", modules: controlModules,
+      bindings: { CF_ACCESS_DEV_BYPASS: "true" },
+    },
+    {
+      name: "partial-access", compatibilityDate: "2026-04-01", modules: controlModules,
+      bindings: { CF_ACCESS_DEV_BYPASS: "true", CF_ACCESS_AUD: audience },
+    },
+    {
+      name: "unobserved", compatibilityDate: "2026-04-01", modules: controlModules,
+      bindings: {
+        ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-unobserved",
+        API_KEY: key, CF_ACCESS_DEV_BYPASS: "true",
+      },
+      d1Databases: { DB: "smoke-db" }, outboundService: outbound,
+    },
+    {
       name: "repair", compatibilityDate: "2026-04-01", r2Buckets: { STAGING: "staging" },
       modules: await modules(repair, "build/index.js"),
     },
   ],
 }));
 
-function request(path, options = {}) {
-  return mf.dispatchFetch(`http://fixture${path}`, options);
+function request(path, { assertion = validAssertion, ...options } = {}) {
+  const headers = new Headers(options.headers);
+  if (assertion !== null) headers.set("Cf-Access-Jwt-Assertion", assertion);
+  return mf.dispatchFetch(`http://localhost${path}`, { ...options, headers });
 }
 async function api(path, options = {}) {
   const response = await request(path, { ...options, headers: { ...options.headers, "X-API-Key": key } });
@@ -262,13 +342,104 @@ try {
   for (const statement of lines.filter((line) => line.trim())) {
     await db.exec(statement.replace(/\s+/g, " ").trim());
   }
-  for (const migration of ["0002_integrations.sql", "0003_download_controls.sql"]) {
+  for (const migration of ["0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql"]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   }
+  const development = await mf.getWorker("development");
+  assert.equal((await development.fetch("http://localhost/")).status, 200);
+  assert.equal((await development.fetch("http://fixture.example/")).status, 401);
+  assert.equal((await development.fetch("https://localhost/")).status, 401);
+  assert.equal((await development.fetch("http://localhost/api/jobs")).status, 401);
+  const partial = await mf.getWorker("partial-access");
+  assert.equal((await partial.fetch("http://localhost/")).status, 401);
+  const missing = await request("/", { assertion: null, headers: { "X-API-Key": key } });
+  assert.equal(missing.status, 401, "configured Access always requires a JWT, including on loopback");
+  assert.equal(missing.headers.get("x-frame-options"), "DENY");
+  assert.equal((await request("/app.js", { assertion: null })).status, 401);
+  const [header, claims, signature] = validAssertion.split(".");
+  const badSignature = `${signature[0] === "A" ? "B" : "A"}${signature.slice(1)}`;
+  for (const assertion of [
+    "not-a-jwt", `${header}.${claims}.${badSignature}`, token({}, { alg: "HS256" }),
+    token({}, { kid: "unknown" }), token({}, { crit: ["fixture"] }),
+    token({ aud: ["different-app"] }), token({ iss: "https://other.cloudflareaccess.com" }),
+    token({ exp: Math.floor(Date.now() / 1000) }), token({ nbf: Math.floor(Date.now() / 1000) + 60 }),
+    token({ nbf: null }),
+  ]) {
+    assert.equal((await request("/api/jobs", { assertion, headers: { "X-API-Key": key } })).status, 401);
+  }
+  assert.equal((await request("/", { assertion: token({ nbf: undefined }) })).status, 200);
+  const shell = await request("/");
+  const policy = shell.headers.get("content-security-policy");
+  const nonce = policy.match(/'nonce-([^']+)'/)[1];
+  const html = await shell.text();
+  assert.ok(html.includes(`nonce="${nonce}" src="/app.js"`));
+  assert.match(html, /Fixture &lt;Worker&gt;/);
+  assert.match(policy, /frame-ancestors 'none'/);
+  assert.match(policy, /style-src 'self'/);
+  assert.equal(shell.headers.get("x-frame-options"), "DENY");
+  assert.equal(shell.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(shell.headers.get("referrer-policy"), "no-referrer");
+  assert.match(shell.headers.get("permissions-policy"), /geolocation=\(\)/);
+  const stylesheet = await request("/app.css");
+  assert.equal(stylesheet.status, 200);
+  assert.match(stylesheet.headers.get("content-type"), /^text\/css/);
+  assert.match((await request("/app.js")).headers.get("content-type"), /^text\/javascript/);
+  assert.equal(jwksRequests, 1, "valid key is cached and unknown keys are rate-limited");
   assert.equal((await request("/api?mode=version")).status, 401);
   assert.equal((await request(`/api?mode=version&apikey=${key}`)).status, 200);
-  assert.match(await (await request("/")).text(), /Fixture &lt;Worker&gt;/);
+  assert.equal((await api("/api/jobs")).access, "verified");
+  const liveReport = await api("/api/benchmarks");
+  assert.equal(liveReport.estimated_usd_per_gb, null, "no completed data to normalize against");
+  assert.equal(liveReport.downloads.decoded_bytes, 0);
+  assert.deepEqual(liveReport.usage.workers, { operations: 100, milliseconds: 250_000 });
+  assert.equal(liveReport.usage.durable_objects.milliseconds, 15_000);
+  assert.equal(liveReport.usage.r2.class_a_ops, 10);
+  assert.equal(liveReport.usage.r2.class_b_ops, 10);
+  const past = Math.floor(liveReport.window.end_ms / 1000) - 1;
+  const legacy = "fixture-legacy-metrics";
+  await db.prepare(`INSERT INTO jobs (id, name, category, state, priority, hidden, bytes, finished)
+      VALUES (?, 'Legacy benchmark', '', 'completed', 0, 1, 42, ?)`).bind(legacy, past).run();
+  const noMeasurement = await api("/api/benchmarks");
+  assert.equal(noMeasurement.downloads.completed_jobs, 1);
+  assert.equal(noMeasurement.downloads.measured_jobs, 0);
+  assert.equal(noMeasurement.estimated_usd_per_gb, null);
+  await db.prepare("UPDATE jobs SET benchmark_download_bytes = 2000000000 WHERE id = ?").bind(legacy).run();
+  const measured = await api("/api/benchmarks");
+  assert.deepEqual(measured.r2_ops_per_gb, { class_a: 5, class_b: 5 });
+  assert.ok(Math.abs(measured.estimated_usd_per_gb - 0.0025522) < 1e-12);
+  if (measured.window.end_ms === liveReport.window.end_ms) {
+    assert.equal(analyticsRequests.length, 3, "dashboard reads share cached usage for the closed window");
+  }
+  const unobserved = await mf.getWorker("unobserved");
+  const withoutLogs = await unobserved.fetch("http://localhost/api/benchmarks", {
+    headers: { "X-API-Key": key },
+  });
+  assert.equal(withoutLogs.status, 200);
+  const partialReport = await withoutLogs.json();
+  assert.equal(partialReport.downloads.measured_jobs, 1);
+  assert.equal(partialReport.usage.configured, true);
+  assert.equal(partialReport.usage.workers, null);
+  assert.equal(partialReport.usage.durable_objects, null);
+  assert.deepEqual(partialReport.r2_ops_per_gb, { class_a: 5, class_b: 5 });
+  assert.equal(partialReport.estimated_usd_per_gb, null, "R2 data alone cannot establish compute cost");
+  await db.prepare("DELETE FROM job_audit WHERE job_id = ?").bind(legacy).run();
+  await db.prepare("DELETE FROM jobs WHERE id = ?").bind(legacy).run();
+  assert.equal((await request("/api/benchmarks/run", { method: "POST" })).status, 401);
+  const checksum = createHash("sha256").update(Buffer.alloc(16 * 1024 ** 2, "A")).digest("hex");
+  for (let run = 0; run < 2; run += 1) {
+    const sample = await api("/api/benchmarks/run", { method: "POST" });
+    assert.equal(sample.fixture, "yenc-r2-round-trip-v1");
+    assert.equal(sample.decoded_bytes, 16 * 1024 ** 2);
+    assert.equal(sample.sha256, checksum);
+    assert.equal(sample.r2_class_a_ops, 3);
+    assert.equal(sample.r2_class_b_ops, 1);
+    assert.ok(sample.elapsed_ms >= 0);
+    assert.equal(sample.throughput_mb_s, sample.elapsed_ms === 0 ? null : sample.decoded_bytes / sample.elapsed_ms / 1000);
+  }
+  const benchmarkBucket = await mf.getR2Bucket("STAGING", "control");
+  assert.deepEqual((await benchmarkBucket.list({ prefix: "_benchmarks/" })).objects, []);
+  console.log("Access, security headers and repeatable benchmarks passed");
   await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
   const settings = await api("/api/settings");
   assert.equal(settings.servers[1].login.password, "");
@@ -512,6 +683,8 @@ try {
   retryArticleAvailable = true;
   await api(`/api?mode=restart&value=${retry}`);
   assert.equal((await finished(retry)).status, "Completed");
+  const retryBytes = await db.prepare("SELECT benchmark_download_bytes FROM jobs WHERE id = ?").bind(retry).first();
+  assert.equal(retryBytes.benchmark_download_bytes, empty.length);
   const retryDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-2-finished`));
   assert.equal(signed(retryDelivery).event, "download.completed");
   assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
