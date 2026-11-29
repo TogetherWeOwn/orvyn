@@ -362,13 +362,16 @@ try {
   for (const assertion of [
     "not-a-jwt", `${header}.${claims}.${badSignature}`, token({}, { alg: "HS256" }),
     token({}, { kid: "unknown" }), token({}, { crit: ["fixture"] }),
-    token({ aud: ["different-app"] }), token({ iss: "https://other.cloudflareaccess.com" }),
+    token({ aud: ["different-app"] }), token({ aud: "different-app", nbf: undefined }),
+    token({ iss: "https://other.cloudflareaccess.com" }),
     token({ exp: Math.floor(Date.now() / 1000) }), token({ nbf: Math.floor(Date.now() / 1000) + 60 }),
     token({ nbf: null }),
   ]) {
     assert.equal((await request("/api/jobs", { assertion, headers: { "X-API-Key": key } })).status, 401);
   }
   assert.equal((await request("/", { assertion: token({ nbf: undefined }) })).status, 200);
+  const serviceAssertion = token({ aud: audience, nbf: undefined });
+  assert.equal((await request("/", { assertion: serviceAssertion })).status, 200);
   const shell = await request("/");
   const policy = shell.headers.get("content-security-policy");
   const nonce = policy.match(/'nonce-([^']+)'/)[1];

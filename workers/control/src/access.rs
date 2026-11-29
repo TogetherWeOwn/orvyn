@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use js_sys::{Array, Date, Object};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -10,6 +10,10 @@ use web_sys::{CryptoKey, WorkerGlobalScope};
 use worker::{Env, Fetch, Request, RequestInit, RequestRedirect, Result, Url};
 
 use crate::{bounded, error};
+
+mod claims;
+
+use claims::Claims;
 
 const KEY_TTL_MS: f64 = 300_000.0;
 const REFRESH_INTERVAL_MS: f64 = 10_000.0;
@@ -40,22 +44,6 @@ struct Header {
     kid: String,
     #[serde(default)]
     crit: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Claims {
-    iss: String,
-    aud: Vec<String>,
-    exp: u64,
-    #[serde(default, deserialize_with = "not_before")]
-    nbf: Option<u64>,
-}
-
-fn not_before<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<u64>, D::Error> {
-    // Access service tokens omit nbf. When present it must be a NumericDate.
-    u64::deserialize(deserializer).map(Some)
 }
 
 impl Claims {
