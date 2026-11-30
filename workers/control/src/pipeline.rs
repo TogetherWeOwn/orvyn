@@ -128,6 +128,7 @@ struct Pipeline {
 pub struct Phase<'a> {
     pub db: &'a Db,
     pub id: &'a str,
+    grab_index: Option<&'a str>,
     pub cancel: CancellationToken,
     store: R2Store,
     env: &'a Env,
@@ -164,7 +165,7 @@ impl Phase<'_> {
     }
 
     async fn index(&self) -> Result<NzbDocument> {
-        let object = staging::read_index(self.env, &self.store.0, self.id)
+        let object = staging::read_index(self.env, &self.store.0, self.id, self.grab_index)
             .await?
             .ok_or_else(|| error("missing NZB index"))?;
         if object.size() > MAX_INDEX as u64 {
@@ -214,6 +215,7 @@ impl Pipeline {
         let context = Phase {
             db: &db,
             id: &self.id,
+            grab_index: active.grab_index_key.as_deref(),
             cancel: CancellationToken::new(),
             store: R2Store(self.env.bucket("STAGING")?),
             env: &self.env,

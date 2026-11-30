@@ -306,6 +306,11 @@ async fn poll_feed(
         let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
             continue;
         };
+        let Ok((filename, bytes)) =
+            crate::api::grab_index(filename, bytes, &crate::api::Params::new()).await
+        else {
+            continue;
+        };
         let Ok((filename, xml)) = decode_index(filename, bytes) else {
             continue;
         };

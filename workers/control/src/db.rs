@@ -25,6 +25,8 @@ pub struct Job {
     pub attempt: u32,
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
+    pub grab_index_key: Option<String>,
+    #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
@@ -394,7 +396,7 @@ impl Db {
         let (membership, update) = if history {
             (
                 "finished IS NOT NULL AND state IN ('completed', 'failed')",
-                "hidden = 1",
+                "hidden = 1, history_pinned = 0",
             )
         } else {
             (
@@ -418,7 +420,7 @@ impl Db {
         self.sql(
             "UPDATE jobs SET hidden = 1 WHERE id IN (
                 SELECT id FROM jobs WHERE finished IS NOT NULL AND hidden = 0
-                   AND state IN ('completed', 'failed')
+                   AND history_pinned = 0 AND state IN ('completed', 'failed')
                 ORDER BY finished DESC, sequence DESC LIMIT -1 OFFSET ?
              )",
             &[limit.into()],

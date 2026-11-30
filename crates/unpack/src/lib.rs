@@ -182,7 +182,14 @@ async fn archive_events<'a, B: RangeStore, P: WindowPool>(
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes()).collect();
     let paged = pool.map(|pool| (pool.heap_limit(), pool.batches_reads()));
     let receiver = bridge::start(move |bridge| {
-        codecs::decode(format, sizes, password.as_deref(), bridge, paged)
+        codecs::decode(
+            format,
+            sizes,
+            password.as_deref(),
+            bridge,
+            paged,
+            MAX_DICTIONARY_BYTES,
+        )
     })?;
     Ok(Events {
         store,
@@ -216,9 +223,17 @@ pub async fn index_bundle(
     let Some(format) = signature_format(input) else {
         return Ok(None);
     };
+    const MAX_INTAKE_DICTIONARY: u64 = 8 * 1024 * 1024;
     let size = input.len() as u64;
     let mut decoder = bridge::start(move |bridge| {
-        codecs::decode(format, vec![size], password.as_deref(), bridge, None)
+        codecs::decode(
+            format,
+            vec![size],
+            password.as_deref(),
+            bridge,
+            None,
+            MAX_INTAKE_DICTIONARY,
+        )
     })?;
     let mut entries = Vec::new();
     let mut paths = BTreeSet::new();

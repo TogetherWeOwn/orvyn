@@ -79,7 +79,8 @@ an S3-compatible rclone remote using the selected destination's endpoint and
 region, then mount its bucket at the client's download mount point.
 
 ```sh
-rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cache-mode off
+rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cache-mode off \
+  --exclude '/_duplicates/**' --exclude '/_indexes/**'
 ```
 
 If the Worker reports `/downloads/complete`, map that remote path to
@@ -92,13 +93,23 @@ file from the exact `storage` directory reported in history.
 
 ZIP, RAR and 7z intake accepts up to 24 members in a single-volume archive.
 NZBs have a 2 MiB per-index limit and the bundle has an 8 MiB decoded limit.
-Public HTTPS grabs return a job ID before fetching. A transient fetch failure
+Public HTTPS grabs return a job ID before fetching. A grab can contain one
+NZB, including one member from a ZIP, RAR or 7z archive. Upload archives with
+multiple indexes as files. A transient fetch failure
 gets up to three attempts. Failed grabs show the error in history and can be
 retried with the same ID. The Worker encrypts the URL while it needs it for
-retry and clears it after a successful grab or deletion. If duplicate index
-backups are enabled, rejected indexes are written to the reserved
-`_duplicates/` prefix in completed R2, even for an external final destination.
-A bucket lifecycle rule can expire that prefix on your preferred schedule.
+retry and clears it after a successful grab or deletion. The history archive
+retains failed jobs for retry, and restored rows stay visible until archived
+again. If duplicate index backups are enabled, rejected indexes go to
+`_duplicates/` in completed R2, even for an external final destination. These
+indexes can contain archive password metadata. Exclude this prefix and
+`_indexes/` from client mounts. A bucket lifecycle rule can expire duplicates.
+
+Before rolling back to a build that predates migration 0010, record any timed
+pause and let URL grabs and the jobs they created finish. If work must be
+recovered after rollback, use
+the verified pre-deploy D1 bookmark or re-submit any affected source URLs.
+Reset a lingering manual pause after rollback when it came from a timer.
 
 
 RAR and 7z LZ dictionaries up to 1 GiB can use the internal dictionary

@@ -5,6 +5,7 @@ use worker::{Bucket, Env, Object, Result};
 use crate::{api::valid_id, db::Db, error, pipeline::MAX_INDEX};
 
 const INDEX_PREFIX: &str = "_indexes/";
+const GRAB_INDEX_PREFIX: &str = "_indexes/grab/";
 const ARTIFACT_PREFIX: &str = "_staging/";
 const BENCHMARK_PREFIX: &str = "_benchmarks/";
 const ORPHAN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -22,9 +23,18 @@ pub(crate) async fn backup_duplicate(env: &Env, id: &str, xml: String) -> Result
     Ok(())
 }
 
-pub(crate) async fn read_index(env: &Env, staging: &Bucket, id: &str) -> Result<Option<Object>> {
+pub(crate) fn grab_index_key(id: &str, generation: u32, attempt: u32) -> String {
+    format!("{GRAB_INDEX_PREFIX}{id}/{generation}-{attempt}.nzb")
+}
+
+pub(crate) async fn read_index(
+    env: &Env,
+    staging: &Bucket,
+    id: &str,
+    grab_index: Option<&str>,
+) -> Result<Option<Object>> {
     let key = index_key(id);
-    match staging.get(&key).execute().await? {
+    match staging.get(grab_index.unwrap_or(&key)).execute().await? {
         Some(object) => Ok(Some(object)),
         None => env.bucket("COMPLETED")?.get(key).execute().await,
     }
@@ -37,13 +47,20 @@ pub(crate) async fn index_exists(env: &Env, id: &str) -> Result<bool> {
 }
 
 /// The coordinator calls this after the writer stops and all journaled uploads are gone.
-pub(crate) async fn finish(env: &Env, staging: &Bucket, id: &str, retryable: bool) -> Result<()> {
+pub(crate) async fn finish(
+    env: &Env,
+    staging: &Bucket,
+    id: &str,
+    retryable: bool,
+    grab_index: Option<&str>,
+) -> Result<()> {
     let archive = env.bucket("COMPLETED")?;
     let key = index_key(id);
+    let staged = grab_index.unwrap_or(&key);
     if retryable {
         // Keep the NZB used for retry in a reserved namespace in the permanent bucket.
         // Copy before deleting so an interrupted cleanup can be repeated safely.
-        if let Some(index) = staging.get(&key).execute().await? {
+        if let Some(index) = staging.get(staged).execute().await? {
             if index.size() > MAX_INDEX as u64 {
                 return Err(error("Oversized NZB in staging"));
             }
@@ -53,7 +70,7 @@ pub(crate) async fn finish(env: &Env, staging: &Bucket, id: &str, retryable: boo
     } else {
         archive.delete(&key).await?;
     }
-    staging.delete(key).await?;
+    staging.delete(staged).await?;
 
     // Reclaim objects even if their journal entry was lost. The separator prevents
     // one job's prefix from matching another job ID.
@@ -92,6 +109,25 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
                     continue;
                 }
                 let key = object.key();
+                if let Some(id) = key
+                    .strip_prefix(GRAB_INDEX_PREFIX)
+                    .and_then(|tail| tail.split_once('/'))
+                    .map(|(id, _)| id)
+                {
+                    let current = db
+                        .sql(
+                            "SELECT 1 AS retained FROM jobs WHERE id = ? AND grab_index_key = ?
+                           AND (finished IS NULL OR cleanup = 1)",
+                            &[id.into(), key.as_str().into()],
+                        )?
+                        .first::<u8>(Some("retained"))
+                        .await?
+                        .is_some();
+                    if !current {
+                        expired.push(key);
+                    }
+                    continue;
+                }
                 if let Some(id) = staging_owner(&key) {
                     let owned = match protected_jobs.get(id) {
                         Some(owned) => *owned,

@@ -288,7 +288,8 @@ async function outbound(request) {
   if (url.hostname === "index.example.net") {
     if (url.pathname === "/grab-retry.nzb") {
       grabRequests += 1;
-      return new Response(grabRequests === 1 ? "invalid index" : index(["grab-retry"]));
+      return new Response(grabRequests === 1 ? "invalid index"
+        : storedZip([["Grab retry.nzb", index(["grab-retry"])]]));
     }
     if (url.pathname.startsWith("/unavailable-")) {
       rejectedFeedItems.push(url.pathname);
@@ -869,8 +870,13 @@ try {
   await until(async () => (await arr("queue", { nzo_ids: grab })).queue.slots.some(
     ({ status, cat }) => status === "Paused" && cat === "tv"));
   assert.equal(grabRequests, 2);
-  assert.equal((await db.prepare("SELECT grab_payload FROM jobs WHERE id = ?").bind(grab).first()).grab_payload, null);
+  const grabRow = await db.prepare("SELECT grab_payload, grab_index_key FROM jobs WHERE id = ?").bind(grab).first();
+  assert.equal(grabRow.grab_payload, null);
+  assert.equal(grabRow.grab_index_key, `_indexes/grab/${grab}/1-1.nzb`);
+  const stageBucket = await mf.getR2Bucket("STAGING", "control");
+  assert.ok(await stageBucket.head(grabRow.grab_index_key));
   await arr("queue", { name: "delete", value: grab });
+  await until(async () => (await stageBucket.head(grabRow.grab_index_key)) === null);
   const named = (await arr("addfile", { name: "Existing title.nzb", cat: "music" }, {
     method: "POST", body: index(["existing-name"]),
   })).nzo_ids[0];
@@ -898,6 +904,29 @@ try {
   assert.match((await expanded.json()).error, /Expanded NZB exceeds/);
   await api(`/api?mode=queue&name=delete&value=${gzip.nzo_ids[0]},${bzip.nzo_ids[0]}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const historyIds = Array.from({ length: 3 }, () => `job-${randomBytes(16).toString("base64url")}`);
+  const finishedFixture = (id, age) => db.prepare(
+    "INSERT INTO jobs(id,name,category,priority,bytes,state,finished) VALUES (?, 'Retention fixture', 'tv', 0, 1, 'completed', unixepoch() - ?)"
+  ).bind(id, age).run();
+  await finishedFixture(historyIds[0], 300);
+  await finishedFixture(historyIds[1], 200);
+  const retentionSettings = { ...settings, history_max_entries: 1 };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(retentionSettings) });
+  await until(async () => (await arr("history", { archive: 1, nzo_ids: historyIds[0] })).history.noofslots === 1);
+  await arr("history", { name: "restore", value: historyIds[0] });
+  await finishedFixture(historyIds[2], 100);
+  await db.prepare("UPDATE jobs SET cleanup = 1 WHERE id = ?").bind(historyIds[2]).run();
+  await arr("pause");
+  await until(async () => (await arr("history", { archive: 1, nzo_ids: historyIds[1] })).history.noofslots === 1);
+  assert.equal((await arr("history", { nzo_ids: historyIds[0] })).history.noofslots, 1,
+    "a user-restored history entry stays visible on subsequent retention passes");
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  for (const id of historyIds) {
+    await db.batch([
+      db.prepare("DELETE FROM job_audit WHERE job_id = ?").bind(id),
+      db.prepare("DELETE FROM jobs WHERE id = ?").bind(id),
+    ]);
+  }
   const indexer = {
     name: "fixture", endpoint: "https://search.example.net", api_path: "/v1/api",
     enabled: true, api_key: indexerKey, notes: "Newznab smoke fixture",

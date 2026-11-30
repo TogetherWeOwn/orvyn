@@ -24,6 +24,7 @@ pub(crate) fn decode(
     password: Option<&str>,
     bridge: Bridge,
     paged: Option<(usize, bool)>,
+    local_heap: u64,
 ) -> Result<()> {
     let reader = Reader::new(bridge.clone(), &sizes)?;
     let pool = paged.map(|(heap, batch_reads)| {
@@ -33,8 +34,8 @@ pub(crate) fn decode(
         )
     });
     match format {
-        Format::Rar => rar(reader, password, &bridge, pool),
-        Format::SevenZip => seven_zip(reader, password, &bridge, pool),
+        Format::Rar => rar(reader, password, &bridge, pool, local_heap),
+        Format::SevenZip => seven_zip(reader, password, &bridge, pool, local_heap),
         Format::Zip => zip(reader, password, &bridge),
         Format::Tar => tar::decode(reader, &bridge),
     }
@@ -45,6 +46,7 @@ fn rar(
     password: Option<&str>,
     bridge: &Bridge,
     pool: Option<(usize, WindowFactory)>,
+    local_heap: u64,
 ) -> Result<()> {
     let budget = Some((64 * 1024, 4 * 1024 * 1024));
     let cache = Arc::new(KdfCache::new());
@@ -58,7 +60,7 @@ fn rar(
     let first = volumes
         .next()
         .ok_or(Error::Invalid("missing first RAR volume"))?;
-    let mut archive = rar_open(first, password, pool, cache)?;
+    let mut archive = rar_open(first, password, pool, cache, local_heap)?;
     let mut count = 1;
     for (index, volume) in volumes.enumerate() {
         archive
@@ -164,7 +166,13 @@ pub(crate) fn decode_streaming_rar(
     let reader = Reader::new(bridge.clone(), &[])?;
     let first = reader.await_volume(0)?;
     reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
-    let mut archive = rar_open(first, password, pool, Arc::new(KdfCache::new()))?;
+    let mut archive = rar_open(
+        first,
+        password,
+        pool,
+        Arc::new(KdfCache::new()),
+        MAX_DICTIONARY_BYTES,
+    )?;
     let mut budget = reader.set_catalog_budget(None)?;
     let mut decoded = 0;
     for volume in 0..count {
@@ -208,6 +216,7 @@ fn rar_open(
     password: Option<&str>,
     pool: Option<(usize, WindowFactory)>,
     cache: Arc<KdfCache>,
+    local_heap: u64,
 ) -> Result<RarArchive> {
     let mut archive = match password {
         Some(password) => {
@@ -220,11 +229,9 @@ fn rar_open(
         return Err(Error::Format);
     }
     let mut limits = Limits::default();
-    let heap = pool
-        .as_ref()
-        .map_or(MAX_DICTIONARY_BYTES as usize, |(heap, _)| *heap);
-    limits.max_dict_size = heap as u64;
-    limits.max_ppmd_arena_size = heap as u64;
+    let heap = pool.as_ref().map_or(local_heap, |(heap, _)| *heap as u64);
+    limits.max_dict_size = heap;
+    limits.max_ppmd_arena_size = heap;
     if let Some((_, pool)) = pool {
         limits = limits
             .with_window_allocator(Arc::new(crate::window::RarAllocator(pool)))
@@ -281,6 +288,7 @@ fn seven_zip(
     password: Option<&str>,
     bridge: &Bridge,
     pool: Option<(usize, WindowFactory)>,
+    local_heap: u64,
 ) -> Result<()> {
     // Bound both the raw and decoded catalog before allocating payload decoders.
     const HEADER_LIMIT_KIB: usize = 512;
@@ -306,9 +314,7 @@ fn seven_zip(
     if !encrypted.is_empty() && password.is_empty() {
         return Err(Error::PasswordRequired);
     }
-    let heap = pool
-        .as_ref()
-        .map_or(MAX_DICTIONARY_BYTES, |(heap, _)| *heap as u64);
+    let heap = pool.as_ref().map_or(local_heap, |(heap, _)| *heap as u64);
     for block in &catalog.blocks {
         let mut window_bytes = 0;
         for coder in &block.coders {

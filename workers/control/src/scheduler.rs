@@ -292,7 +292,8 @@ async fn apply(
                 let state = if matches!(action, HideCompleted { .. }) { "completed" } else { "failed" };
                 let cutoff = (due * 60).saturating_sub(u64::from(*age_days) * 86_400);
                 guarded(
-                    "UPDATE jobs SET hidden = 1, cleanup = CASE state WHEN 'failed' THEN 1 ELSE cleanup END
+                    "UPDATE jobs SET hidden = 1, history_pinned = 0, grab_payload = NULL,
+                        cleanup = CASE state WHEN 'failed' THEN 1 ELSE cleanup END
                      WHERE state = ?3 AND finished <= ?4 AND running = 0 AND hidden = 0 AND @guard",
                     &[state.into(), (cutoff as f64).into()],
                 )?

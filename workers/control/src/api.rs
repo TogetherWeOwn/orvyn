@@ -358,7 +358,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             Response::from_json(&json!({"config": {
                 "misc": {"complete_dir": settings.completed_path, "pre_check": false,
                     "enable_tv_sorting": false, "enable_date_sorting": false, "enable_movie_sorting": false,
-                    "history_retention": "", "history_retention_option": "all",
+                    "history_retention": "", "history_retention_option": if settings.history_max_entries == 0 { "all" } else { "number" },
                     "history_retention_number": settings.history_max_entries},
                 "categories": categories, "servers": servers, "sorters": []
             }}))
@@ -1441,6 +1441,31 @@ pub(crate) async fn register_index(
     register_indexes(env, params, vec![(filename, bytes)]).await
 }
 
+async fn unpack_indexes(bytes: &[u8], password: &str) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+    nzb_unpack::index_bundle(
+        bytes,
+        (!password.is_empty()).then(|| password.to_owned()),
+        MAX_UPLOAD_ENTRIES,
+        MAX_INDEX,
+        MAX_EXPANDED_BUNDLE,
+    )
+    .await
+    .map_err(|_| error("Could not read the NZB bundle. Check the format, password and size."))
+}
+
+pub(crate) async fn grab_index(
+    filename: String,
+    bytes: Vec<u8>,
+    params: &Params,
+) -> std::result::Result<(String, Vec<u8>), &'static str> {
+    match unpack_indexes(&bytes, arg(params, "password")).await {
+        Ok(None) => Ok((filename, bytes)),
+        Ok(Some(mut bundle)) if bundle.len() == 1 => Ok(bundle.pop().expect("one index")),
+        Ok(Some(_)) => Err("This URL contains more than one NZB. Upload the archive to submit its members separately."),
+        Err(_) => Err("Could not read the NZB archive. Check the format, password and size."),
+    }
+}
+
 async fn register_indexes(
     env: &Env,
     params: &Params,
@@ -1452,22 +1477,9 @@ async fn register_indexes(
         return failure("Invalid archive password", 400);
     }
     for (name, bytes) in uploads {
-        let bundle = match nzb_unpack::index_bundle(
-            &bytes,
-            (!password.is_empty()).then(|| password.to_owned()),
-            MAX_UPLOAD_ENTRIES,
-            MAX_INDEX,
-            MAX_EXPANDED_BUNDLE,
-        )
-        .await
-        {
+        let bundle = match unpack_indexes(&bytes, password).await {
             Ok(bundle) => bundle,
-            Err(_) => {
-                return failure(
-                    "Could not read the NZB bundle. Check the format, password and size.",
-                    400,
-                )
-            }
+            Err(error) => return failure(&error.to_string(), 400),
         };
         files.extend(bundle.unwrap_or_else(|| vec![(name, bytes)]));
         if files.len() > MAX_UPLOAD_ENTRIES {

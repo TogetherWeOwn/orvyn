@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use nzb_storage::{workers::R2Store, MultipartStore};
 use serde::{Deserialize, Serialize};
@@ -119,11 +119,16 @@ fn instance_id(job: &Job) -> String {
 pub struct QueueCoordinator {
     state: State,
     env: Env,
+    applied_history_limit: Cell<u32>,
 }
 
 impl DurableObject for QueueCoordinator {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            applied_history_limit: Cell::new(0),
+        }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
@@ -180,7 +185,7 @@ impl DurableObject for QueueCoordinator {
             }
             Command::Delete { id, history } => {
                 let sql = if history {
-                    "UPDATE jobs SET hidden = 1, grab_payload = NULL,
+                    "UPDATE jobs SET hidden = 1, grab_payload = NULL, history_pinned = 0,
                      cleanup = CASE WHEN state = 'failed' THEN 1 ELSE cleanup END
                      WHERE id = ? AND finished IS NOT NULL AND hidden = 0"
                 } else {
@@ -196,7 +201,7 @@ impl DurableObject for QueueCoordinator {
                 true
             }
             Command::Archive { id } => changed(db.sql(
-                "UPDATE jobs SET hidden = 1 WHERE id = ? AND finished IS NOT NULL AND hidden = 0
+                "UPDATE jobs SET hidden = 1, history_pinned = 0 WHERE id = ? AND finished IS NOT NULL AND hidden = 0
                     AND state IN ('completed', 'failed')",
                 &[id.into()],
             )?.run().await?)?,
@@ -208,7 +213,7 @@ impl DurableObject for QueueCoordinator {
                     false
                 } else {
                     changed(db.sql(
-                        "UPDATE jobs SET hidden = 0 WHERE id = ? AND finished IS NOT NULL
+                        "UPDATE jobs SET hidden = 0, history_pinned = 1 WHERE id = ? AND finished IS NOT NULL
                             AND state IN ('completed', 'failed') AND hidden = 1 AND cleanup = 0",
                         &[id.into()],
                     )?.run().await?)?
@@ -290,7 +295,7 @@ impl QueueCoordinator {
         )?.run().await?;
         if !changed(inserted)? {
             if settings.backup_duplicate_indexes {
-                staging::backup_duplicate(&self.env, id, job.xml).await?;
+                self.backup_duplicate(id, job.xml).await;
             }
             return Ok(false);
         }
@@ -336,58 +341,79 @@ impl QueueCoordinator {
         Ok(())
     }
 
-    async fn grab(&self, db: &Db, settings: &config::Settings) -> Result<()> {
+    async fn grab(&self, db: &Db, settings: &config::Settings) -> Result<bool> {
         #[derive(Deserialize)]
         struct Claimed {
             id: String,
             grab_payload: String,
+            attempt: u32,
             grab_attempts: u32,
         }
-        // The lease lets a fresh alarm recover if a Worker stops after claiming
-        // a request. Three failed or interrupted attempts surface in history.
-        db.0.prepare(
-            "UPDATE jobs SET state = 'failed', phase = 'Grab failed',
-            failure = 'Could not fetch the NZB after three attempts', finished = unixepoch()
-            WHERE state = 'ingesting' AND hidden = 0 AND grab_payload IS NOT NULL
-                AND grab_after <= unixepoch() AND grab_attempts >= 3",
-        )
-        .run()
-        .await?;
+        // An expired lease can be reclaimed after a Worker stops mid-request.
+        let expired = changed(
+            db.0.prepare(
+                "UPDATE jobs SET state = 'failed', phase = 'Grab failed',
+              failure = 'Could not fetch the NZB after three attempts', finished = unixepoch()
+              WHERE state = 'ingesting' AND hidden = 0 AND grab_payload IS NOT NULL
+                  AND grab_after <= unixepoch() AND grab_attempts >= 3",
+            )
+            .run()
+            .await?,
+        )?;
         let claim: Option<Claimed> =
             db.0.prepare(
                 "UPDATE jobs SET grab_attempts = grab_attempts + 1, grab_after = unixepoch() + 60
              WHERE id = (SELECT id FROM jobs WHERE state = 'ingesting' AND hidden = 0
                 AND grab_payload IS NOT NULL AND grab_after <= unixepoch() AND grab_attempts < 3
                 ORDER BY grab_after, sequence LIMIT 1)
-             RETURNING id, grab_payload, grab_attempts",
+             RETURNING id, grab_payload, attempt, grab_attempts",
             )
             .first(None)
             .await?;
-        let Some(claim) = claim else { return Ok(()) };
+        let Some(claim) = claim else {
+            return Ok(expired);
+        };
         let id = claim.id;
-        let options: Grab = serde_json::from_slice(&config::unseal(
-            &self.env,
-            &claim.grab_payload,
-            id.as_bytes(),
-        )?)?;
-        let (filename, bytes) = match integrations::timed(api::fetch_index(&options.url)).await {
-            Ok(index) => index,
-            Err(_) => {
-                db.sql("UPDATE jobs SET phase = 'Waiting to retry NZB fetch', grab_after = unixepoch() + ?
-                    WHERE id = ? AND state = 'ingesting' AND grab_attempts = ?",
-                    &[if claim.grab_attempts >= 3 { 0u32 } else { 10 * claim.grab_attempts }.into(),
-                        id.as_str().into(), claim.grab_attempts.into()])?.run().await?;
-                if claim.grab_attempts >= 3 {
-                    self.fail_grab(
+        let lease = (claim.attempt, claim.grab_attempts);
+        let options: Grab = match config::unseal(&self.env, &claim.grab_payload, id.as_bytes())
+            .ok()
+            .and_then(|value| serde_json::from_slice(&value).ok())
+        {
+            Some(options) => options,
+            None => {
+                return self
+                    .fail_grab(
                         db,
                         &id,
-                        claim.grab_attempts,
+                        lease,
+                        "Could not open the stored URL. Submit the source URL again.",
+                    )
+                    .await
+            }
+        };
+        let (filename, bytes) = match integrations::timed(api::fetch_index(&options.url)).await {
+            Ok(index) => index,
+            Err(_) if lease.1 >= 3 => {
+                return self
+                    .fail_grab(
+                        db,
+                        &id,
+                        lease,
                         "Could not fetch the NZB after three attempts",
                     )
-                    .await?;
-                }
-                return Ok(());
+                    .await;
             }
+            Err(_) => {
+                db.sql("UPDATE jobs SET phase = 'Waiting to retry NZB fetch', grab_after = unixepoch() + ?1
+                    WHERE id = ?2 AND state = 'ingesting' AND attempt = ?3 AND grab_attempts = ?4",
+                    &[(10 * lease.1).into(), id.as_str().into(), lease.0.into(), lease.1.into()],
+                )?.run().await?;
+                return Ok(expired);
+            }
+        };
+        let (filename, bytes) = match api::grab_index(filename, bytes, &options.options).await {
+            Ok(index) => index,
+            Err(message) => return self.fail_grab(db, &id, lease, message).await,
         };
         let job = match api::prepare_index(
             &self.env,
@@ -398,18 +424,20 @@ impl QueueCoordinator {
             id.clone(),
         ) {
             Ok(job) => job,
-            Err(error) => {
-                self.fail_grab(db, &id, claim.grab_attempts, &error.message)
-                    .await?;
-                return Ok(());
-            }
+            Err(error) => return self.fail_grab(db, &id, lease, &error.message).await,
         };
         let staging = self.env.bucket("STAGING")?;
-        let key = index_key(&id);
-        staging
+        let key = staging::grab_index_key(&id, lease.0, lease.1);
+        if staging
             .put(&key, job.xml.as_bytes().to_vec())
             .execute()
-            .await?;
+            .await
+            .is_err()
+        {
+            return self
+                .fail_grab(db, &id, lease, "Could not store the NZB. Retry the grab.")
+                .await;
+        }
         let state = if job.priority == -2 {
             "paused"
         } else {
@@ -417,8 +445,8 @@ impl QueueCoordinator {
         };
         let result = db.sql("UPDATE OR IGNORE jobs SET name = ?1, category = ?2, priority = ?3, bytes = ?4,
                 fingerprint = ?5, sealed_password = coalesce(sealed_password, ?6), post_processing = ?7,
-                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0
-            WHERE id = ?10 AND state = 'ingesting' AND hidden = 0 AND grab_attempts = ?11
+                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0, grab_index_key = ?14
+            WHERE id = ?10 AND state = 'ingesting' AND hidden = 0 AND grab_attempts = ?11 AND attempt = ?13
               AND (NOT ?12 OR NOT EXISTS (
                 SELECT 1 FROM jobs AS other WHERE other.id <> ?10 AND other.name = ?1 COLLATE NOCASE
                 AND other.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
@@ -428,46 +456,42 @@ impl QueueCoordinator {
                 job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                 job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                 job.post_processing.into(), (job.posted_at as f64).into(), state.into(),
-                id.as_str().into(), claim.grab_attempts.into(), u8::from(settings.reject_duplicate_names).into()],
+                id.as_str().into(), lease.1.into(), u8::from(settings.reject_duplicate_names).into(),
+                lease.0.into(), key.as_str().into()],
         )?.run().await?;
         if changed(result)? {
             self.sort_on_arrival(db, settings).await?;
-        } else {
-            // Only this lease's duplicate or a cancelled grab can discard the
-            // staging object. A newer lease may still be writing that object.
-            let duplicate = self
-                .fail_grab(
-                    db,
-                    &id,
-                    claim.grab_attempts,
-                    "This download is already queued or completed",
-                )
-                .await?;
-            if duplicate && settings.backup_duplicate_indexes {
-                staging::backup_duplicate(&self.env, &id, job.xml).await?;
-            }
-            if db
-                .job(&id)
-                .await?
-                .is_some_and(|job| matches!(job.state.as_str(), "failed" | "deleted"))
-            {
-                staging.delete(key).await?;
-            }
+            return Ok(expired);
         }
-        Ok(())
+        // A cancelled, expired or duplicate lease owns only its own object.
+        staging.delete(&key).await?;
+        let duplicate = self
+            .fail_grab(
+                db,
+                &id,
+                lease,
+                "This download is already queued or completed",
+            )
+            .await?;
+        if duplicate && settings.backup_duplicate_indexes {
+            self.backup_duplicate(&id, job.xml).await;
+        }
+        Ok(expired || duplicate)
     }
 
-    async fn fail_grab(&self, db: &Db, id: &str, attempt: u32, message: &str) -> Result<bool> {
-        changed(
-            db.sql(
-                "UPDATE jobs SET state = 'failed', phase = 'Grab failed', failure = ?,
-            finished = unixepoch(), grab_after = 0
-            WHERE id = ? AND state = 'ingesting' AND hidden = 0 AND grab_attempts = ?",
-                &[message.into(), id.into(), attempt.into()],
-            )?
-            .run()
-            .await?,
-        )
+    async fn fail_grab(&self, db: &Db, id: &str, lease: (u32, u32), message: &str) -> Result<bool> {
+        changed(db.sql(
+            "UPDATE jobs SET state = 'failed', phase = 'Grab failed', failure = ?,
+             finished = unixepoch(), grab_after = 0
+             WHERE id = ? AND state = 'ingesting' AND hidden = 0 AND attempt = ? AND grab_attempts = ?",
+            &[message.into(), id.into(), lease.0.into(), lease.1.into()],
+        )?.run().await?)
+    }
+
+    async fn backup_duplicate(&self, id: &str, xml: String) {
+        if staging::backup_duplicate(&self.env, id, xml).await.is_err() {
+            worker::console_error!("Could not retain a rejected duplicate index");
+        }
     }
 
     async fn retry(
@@ -479,7 +503,7 @@ impl QueueCoordinator {
     ) -> Result<bool> {
         if !resume_extensions && changed(db.sql(
             "UPDATE jobs SET state = 'ingesting', phase = 'Fetching NZB', finished = NULL,
-                failure = NULL, grab_attempts = 0, grab_after = 0, attempt = attempt + 1,
+                failure = NULL, grab_attempts = 0, grab_after = 0, attempt = attempt + 1, history_pinned = 0,
                 sealed_password = coalesce(?2, sealed_password)
              WHERE id = ?1 AND state = 'failed' AND hidden = 0 AND cleanup = 0 AND grab_payload IS NOT NULL",
             &[id.into(), sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
@@ -491,7 +515,7 @@ impl QueueCoordinator {
         }
         changed(db.sql(
             "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0, queue_position = NULL,
-                attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0,
+                attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0, history_pinned = 0,
                 download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL,
                 sealed_password = coalesce(?2, sealed_password)
              WHERE id = ?1 AND cleanup = 0 AND running = 0 AND hidden = 0 AND
@@ -554,10 +578,16 @@ impl QueueCoordinator {
             self.cleanup(db, &job.id).await?;
         }
 
-        if settings.history_max_entries > 0 {
-            db.retain_history(settings.history_max_entries).await?;
+        let grab_finished = self.grab(db, &settings).await?;
+        let history_limit = settings.history_max_entries;
+        if history_limit > 0
+            && (history_limit != self.applied_history_limit.get()
+                || !cleaning.is_empty()
+                || grab_finished)
+        {
+            db.retain_history(history_limit).await?;
         }
-        self.grab(db, &settings).await?;
+        self.applied_history_limit.set(history_limit);
         if let Some(until) = db.pause_until().await? {
             let now = worker::Date::now().as_millis();
             self.wake(Duration::from_millis(
@@ -757,7 +787,14 @@ impl QueueCoordinator {
             let held = job.state == "paused"
                 && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
             let keep_index = held || job.state == "failed" && job.finished.is_none();
-            staging::finish(&self.env, &store.0, id, keep_index).await?;
+            staging::finish(
+                &self.env,
+                &store.0,
+                id,
+                keep_index,
+                job.grab_index_key.as_deref(),
+            )
+            .await?;
             if !self.clean_outputs(db, id).await? {
                 return Ok(());
             }
@@ -792,7 +829,7 @@ impl QueueCoordinator {
                 }
             }
             statements.push(db.sql(
-                "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL,
+                "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
                  sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
                  phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
