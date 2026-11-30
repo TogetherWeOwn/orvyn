@@ -560,7 +560,8 @@ try {
   })).nzo_ids[0];
   const hopelessResult = await finished(hopeless);
   assert.equal(hopelessResult.status, "Failed");
-  assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 8 missing or damaged blocks, 3 recovery blocks available/);
+  // The 11-byte and 17-byte missing files occupy two and three 8-byte blocks.
+  assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 5 missing or damaged blocks, 3 recovery blocks available/);
   assert.ok(calls.some(([id]) => id === "<tail-first>"), "probe must rule out obfuscated parity");
   assert.ok(!calls.some(([id]) => id === "<tail-second>"), "abort must skip the rest of the pending file");
   await api(`/api?mode=history&name=delete&value=${hopeless}`);
