@@ -895,7 +895,10 @@ try {
     db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state) VALUES (?, ?, ?, ?, ?, ?)")
       .bind("schedule-held", "Schedule hold", "tv", 0, 1, "queued"),
   ]);
-  assert.deepEqual((await api("/api/warnings")).alerts.map((alert) => alert.failure), ["Fixture failure"]);
+  assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state, failure }) => [id, state, failure]), [
+    ["schedule-failed", "failed", "Fixture failure"],
+    ["providers", "warning", null],
+  ]);
   // Allow enough time within the UTC minute for the coordinator alarm to run.
   const millisIntoMinute = Date.now() % 60_000;
   if (millisIntoMinute > 57_000) {
@@ -925,7 +928,9 @@ try {
   assert.equal((await api("/api/jobs")).paused, false);
   assert.equal((await api("/api/settings")).servers[0].enabled, false);
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = 'schedule-held'").first()).state, "paused");
-  assert.deepEqual((await api("/api/warnings")).alerts, []);
+  assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state }) => [id, state]), [
+    ["providers", "warning"],
+  ]);
   await api("/api/admin/restore", { method: "POST" });
   assert.equal((await api("/api/settings")).servers[0].enabled, true, "backup captures state at its place in the action list");
   await until(async () => (await db.prepare("SELECT cleanup FROM jobs WHERE id = 'schedule-failed'").first()).cleanup === 0);
