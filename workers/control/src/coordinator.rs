@@ -311,7 +311,7 @@ impl QueueCoordinator {
         }
 
         let pending_notifications = integrations::deliver(&self.env, db).await?;
-        let polled = integrations::poll(self, &self.env, db).await?;
+        let polled = integrations::poll(self, db, &settings).await?;
         let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
@@ -510,7 +510,11 @@ impl QueueCoordinator {
                         };
                         let payload =
                             integrations::job_payload(&job, &settings, finished).to_string();
-                        for hook in settings.webhooks.iter().filter(|hook| hook.sends(event)) {
+                        for hook in settings
+                            .webhooks
+                            .iter()
+                            .filter(|hook| hook.subscribes(event, &job.category))
+                        {
                             statements.push(db.sql(
                                 "INSERT OR IGNORE INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
                                  SELECT id, attempt, ?1, snapshot, ?2 FROM jobs WHERE id = ?3 AND cleanup = 1 AND snapshot IS NOT NULL",

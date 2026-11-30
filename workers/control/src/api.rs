@@ -265,19 +265,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         }
         ("get_config", _) => {
             let settings = config::current(env, &db).await?;
-            let categories: Vec<_> = categories(&settings)
-                .iter()
-                .map(|category| {
-                    let rule = settings.category_rules.get(category);
-                    let dir = rule.map(|rule| rule.directory.as_str())
-                        .filter(|dir| !dir.is_empty())
-                        .unwrap_or(if category == "*" { "default" } else { category });
-                    json!({
-                        "name": category, "dir": dir, "priority": rule.map_or(0, |rule| rule.priority),
-                        "pp": "3", "script": "None"
-                    })
-                })
-                .collect();
+            let categories = client_categories(&settings);
             let servers = settings
                 .servers
                 .iter()
@@ -305,6 +293,23 @@ fn categories(settings: &Settings) -> Vec<String> {
     categories.dedup();
     categories.insert(0, "*".into());
     categories
+}
+
+fn client_categories(settings: &Settings) -> Vec<Value> {
+    categories(settings)
+        .iter()
+        .map(|category| {
+            let rule = settings.category_rules.get(category);
+            let dir = rule
+                .map(|rule| rule.directory.as_str())
+                .filter(|dir| !dir.is_empty())
+                .unwrap_or(if category == "*" { "default" } else { category });
+            json!({
+                "name": category, "dir": dir, "priority": rule.map_or(0, |rule| rule.priority),
+                "pp": "3", "script": "None"
+            })
+        })
+        .collect()
 }
 
 async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> Result<Response> {
@@ -369,10 +374,46 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("alerts").is_none() {
                 settings.alerts.clone_from(&previous.alerts);
             }
+            if fields.get("feed_poll_minutes").is_none() {
+                settings.feed_poll_minutes = previous.feed_poll_minutes;
+            }
             if let Some(servers) = fields.get("servers").and_then(Value::as_array) {
                 for (server, fields) in settings.servers.iter_mut().zip(servers) {
                     if fields.get("enabled").is_none() {
                         server.enabled = previous.server_enabled(server);
+                    }
+                }
+            }
+            if let Some(feeds) = fields.get("feeds").and_then(Value::as_array) {
+                for (feed, fields) in settings.feeds.iter_mut().zip(feeds) {
+                    if let Some(old) = previous.feeds.iter().find(|old| old.name == feed.name) {
+                        if fields.get("enabled").is_none() {
+                            feed.enabled = old.enabled;
+                        }
+                        if fields.get("category").is_none() {
+                            feed.category.clone_from(&old.category);
+                        }
+                        if fields.get("priority").is_none() {
+                            feed.priority = old.priority;
+                        }
+                        if fields.get("post_processing").is_none() {
+                            feed.post_processing = old.post_processing;
+                        }
+                        if fields.get("prefer_filename").is_none() {
+                            feed.prefer_filename = old.prefer_filename;
+                        }
+                    }
+                }
+            }
+            if let Some(webhooks) = fields.get("webhooks").and_then(Value::as_array) {
+                for (hook, fields) in settings.webhooks.iter_mut().zip(webhooks) {
+                    if let Some(old) = previous.webhooks.iter().find(|old| old.name == hook.name) {
+                        if fields.get("enabled").is_none() {
+                            hook.enabled = old.enabled;
+                        }
+                        if fields.get("categories").is_none() {
+                            hook.categories.clone_from(&old.categories);
+                        }
                     }
                 }
             }
@@ -441,6 +482,33 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         (Method::Post, "/api/feeds/poll") => {
             coordinator::command(env, Command::PollFeeds).await?;
             success()
+        }
+        (Method::Post, "/api/feeds/preview") => {
+            #[derive(Deserialize)]
+            struct Preview {
+                name: String,
+            }
+            let Ok(bytes) = bounded(request.stream()?, 4096).await else {
+                return failure("Feed preview request exceeds the size limit", 413);
+            };
+            let Ok(preview) = serde_json::from_slice::<Preview>(&bytes) else {
+                return failure("Provide a saved feed name", 400);
+            };
+            let settings = config::current(env, &db).await?;
+            let Some(feed) = settings.feeds.iter().find(|feed| feed.name == preview.name) else {
+                return failure("Unknown feed", 404);
+            };
+            match integrations::preview_feed(feed).await {
+                Ok(preview) => Response::from_json(&preview),
+                Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
+            }
+        }
+        (Method::Get, "/api/media-client") => {
+            let settings = config::current(env, &db).await?;
+            Response::from_json(&json!({
+                "api_path": "/api", "completed_path": settings.completed_path,
+                "categories": client_categories(&settings),
+            }))
         }
         (Method::Get, "/api/speedlimit") => {
             Response::from_json(&config::live_bandwidth(env, &db).await?)

@@ -83,7 +83,7 @@ function lock() {
   byId("history-state").value = "";
   byId("settings-fields").disabled = false;
   for (const id of ["server-stats", "warning-items", "warnings-status", "server-stats-status", "admin-access",
-    "settings-lock-status", "backup-status", "quota-status"]) byId(id).replaceChildren();
+    "settings-lock-status", "backup-status", "quota-status", "media-client"]) byId(id).replaceChildren();
   for (const id of ["settings-lock", "backup-settings", "restore-settings", "post-processing-pause", "quota-toggle"]) {
     byId(id).disabled = true;
   }
@@ -367,7 +367,7 @@ async function refresh() {
       if (!byId("benchmarks").hidden && Date.now() - benchmarksUpdated > 30_000) loadBenchmarks();
       if (Date.now() - panelUpdated > 15_000) {
         for (const page of ["settings", "warnings"]) {
-          if (!byId(page).hidden) loadPanel(page);
+          if (!byId(page).hidden) loadPanel(page, false);
         }
       }
     }
@@ -556,6 +556,7 @@ submit(settings, async () => {
     },
     reject_duplicates: fields.has("reject_duplicates"),
     output: readOutput(),
+    feed_poll_minutes: Number(fields.get("feed_poll_minutes")),
     feeds: [...byId("feeds").children].map(readFeed),
     webhooks: [...byId("webhooks").children].map(readWebhook),
   };
@@ -611,6 +612,11 @@ function addSorter(sorter = {
   const list = byId("sorters");
   const row = listRow(list, "sorter", byId("add-sorter"), 12);
   for (const key of sorterOptions) fillOutputField(input(row, `sorter_${key}`), sorter[key]);
+  bindReorder(list, row);
+  return input(row, "sorter_kind");
+}
+
+function bindReorder(list, row) {
   for (const button of row.querySelectorAll("[data-direction]")) {
     button.addEventListener("click", () => {
       if (button.dataset.direction === "up" && row.previousElementSibling) {
@@ -621,7 +627,6 @@ function addSorter(sorter = {
       button.focus();
     });
   }
-  return input(row, "sorter_kind");
 }
 
 function fillOutput(policy) {
@@ -676,7 +681,12 @@ function readCategoryRules() {
 }
 
 function categoryOptions(select, value) {
-  select.replaceChildren(new Option("Default", ""), ...categoryNames().map((name) => new Option(name, name)));
+  const inherit = select.dataset.emptyLabel;
+  const names = categoryNames().filter((name) => name !== "default");
+  const options = [new Option(inherit || "Uncategorized", "")];
+  if (inherit) options.push(new Option("Uncategorized", "default"));
+  select.replaceChildren(...options, ...names.map((name) => new Option(name, name)));
+  if (!inherit && value === "default") value = "";
   if ([...select.options].some((option) => option.value === value)) select.value = value;
 }
 
@@ -908,7 +918,19 @@ function renderWarnings(alerts) {
   }));
 }
 
-async function loadPanel(page) {
+function renderMediaClient({ api_path, completed_path, categories }) {
+  const mappings = cell("ul");
+  for (const { name, dir } of categories) {
+    mappings.append(cell("li", `${name === "*" ? "Default" : name} → ${dir}`));
+  }
+  byId("media-client").replaceChildren(
+    cell("p", `Host ${location.hostname} · Port ${location.port || "443"} · API ${api_path}`),
+    cell("p", `Completed path ${completed_path}`),
+    cell("p", "Categories and destination folders"), mappings,
+  );
+}
+
+async function loadPanel(page, includeMedia = true) {
   const request = ++panelRequest;
   panelUpdated = Date.now();
   const open = () => request === panelRequest && !byId(page).hidden;
@@ -921,12 +943,18 @@ async function loadPanel(page) {
     }
     return;
   }
-  const [status, stats] = await Promise.allSettled([api("/api/admin"), api("/api/server-stats")]);
+  const [status, stats, media] = await Promise.allSettled([
+    api("/api/admin"), api("/api/server-stats"), includeMedia && api("/api/media-client"),
+  ]);
   if (!open()) return;
   if (status.status === "fulfilled") renderAdmin(status.value);
   else byId("admin-access").textContent = status.reason.message;
   if (stats.status === "fulfilled") renderServerStats(stats.value.servers);
   else byId("server-stats-status").textContent = stats.reason.message;
+  if (includeMedia) {
+    if (media.status === "fulfilled") renderMediaClient(media.value);
+    else byId("media-client").textContent = media.reason.message;
+  }
 }
 
 async function reloadSettings() {
@@ -988,11 +1016,27 @@ function addFilter(list, addButton, filter = {}) {
   input(row, "filter_action").value = filter.action || "accept";
   input(row, "include").value = filter.include || "";
   input(row, "exclude").value = filter.exclude || "";
+  input(row, "filter_disabled").checked = filter.disabled ?? false;
   for (const name of ["title_pattern", "category_pattern", "min_bytes", "max_bytes"]) {
     input(row, name).value = filter[name] ?? "";
   }
-  categoryOptions(input(row, "feed_category"), filter.category);
+  fillFeedDefaults(row, filter, "Feed default", "Feed default");
+  bindReorder(list, row);
   return input(row, "filter_action");
+}
+
+function fillFeedDefaults(row, config, inheritedPriority, inheritedProcessing) {
+  const controls = row.querySelector(":scope > .form-grid");
+  categoryOptions(input(controls, "feed_category"), config?.category);
+  for (const [name, source, inherited, value] of [
+    ["feed_priority", "job-priority", inheritedPriority, config?.priority],
+    ["feed_processing", "add-processing", inheritedProcessing, config?.post_processing],
+  ]) {
+    const select = input(controls, name);
+    select.replaceChildren(new Option(inherited, ""),
+      ...[...byId(source).options].map((option) => new Option(option.text, option.value)));
+    select.value = value ?? "";
+  }
 }
 
 function addIntegration(type, existing) {
@@ -1004,19 +1048,32 @@ function addIntegration(type, existing) {
   name.value = existing?.name || "";
   url.required = !existing;
   if (isFeed) {
+    fillFeedDefaults(row, existing, "Category priority", "Extract and discard archives (default)");
+    input(row, "feed_enabled").checked = existing?.enabled ?? true;
+    input(row, "feed_prefer_filename").checked = existing?.prefer_filename ?? false;
     const rules = row.querySelector(".feed-filters");
     const button = row.querySelector(".add-filter");
     for (const filter of existing?.filters || [{}]) addFilter(rules, button, filter);
     button.addEventListener("click", () => addFilter(rules, button).focus());
+    const preview = row.querySelector(".preview-feed");
+    preview.disabled = !existing;
+    if (existing) {
+      preview.setAttribute("aria-label", `Preview saved feed ${existing.name}`);
+      preview.addEventListener("click", () => previewFeed(row, preview, existing.name));
+    }
   } else {
+    input(row, "webhook_enabled").checked = existing?.enabled ?? true;
+    input(row, "webhook_categories").value = existing?.categories.join(", ") ?? "";
     input(row, "completed").checked = existing?.completed ?? true;
     input(row, "failed").checked = existing?.failed ?? true;
     input(row, "webhook_clear_secret").disabled = !existing;
     const test = row.querySelector(".test-webhook");
     test.disabled = !existing;
+    const event = input(row, "webhook_test_event");
+    event.disabled = !existing;
     if (existing) {
       test.setAttribute("aria-label", `Test saved webhook ${existing.name}`);
-      test.addEventListener("click", () => testWebhook(test, existing.name));
+      test.addEventListener("click", () => testWebhook(test, existing.name, event.value));
     }
   }
   return name;
@@ -1030,17 +1087,30 @@ function integrationFields(row) {
 }
 
 function readFeed(row) {
+  const optionalNumber = (value) => value === "" ? null : Number(value);
+  const defaults = (field) => {
+    const controls = field.querySelector(":scope > .form-grid");
+    return {
+      category: input(controls, "feed_category").value,
+      priority: optionalNumber(input(controls, "feed_priority").value),
+      post_processing: optionalNumber(input(controls, "feed_processing").value),
+    };
+  };
   return {
     ...integrationFields(row),
+    ...defaults(row),
+    enabled: input(row, "feed_enabled").checked,
+    prefer_filename: input(row, "feed_prefer_filename").checked,
     filters: [...row.querySelector(".feed-filters").children].map((filter) => ({
+      ...defaults(filter),
       action: input(filter, "filter_action").value,
+      disabled: input(filter, "filter_disabled").checked,
       include: input(filter, "include").value.trim(),
       exclude: input(filter, "exclude").value.trim(),
       title_pattern: input(filter, "title_pattern").value,
       category_pattern: input(filter, "category_pattern").value,
-      min_bytes: input(filter, "min_bytes").value === "" ? null : input(filter, "min_bytes").valueAsNumber,
-      max_bytes: input(filter, "max_bytes").value === "" ? null : input(filter, "max_bytes").valueAsNumber,
-      category: input(filter, "feed_category").value,
+      min_bytes: optionalNumber(input(filter, "min_bytes").value),
+      max_bytes: optionalNumber(input(filter, "max_bytes").value),
     })),
   };
 }
@@ -1051,17 +1121,46 @@ function readWebhook(row) {
   if (clear && secret) throw new Error("Remove the saved signing secret or enter a replacement.");
   return {
     ...integrationFields(row),
+    enabled: input(row, "webhook_enabled").checked,
+    categories: commaList(input(row, "webhook_categories").value),
     completed: input(row, "completed").checked,
     failed: input(row, "failed").checked,
     secret: clear || secret ? secret : undefined,
   };
 }
 
-async function testWebhook(button, name) {
+async function previewFeed(row, button, name) {
+  const report = row.querySelector(".feed-preview");
+  report.textContent = "Reading saved feed…";
+  button.disabled = true;
+  try {
+    const { entries, truncated } = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name }) });
+    if (!entries.length) {
+      report.textContent = "No downloadable entries were found in this feed.";
+      return;
+    }
+    const reasons = {
+      rejected: "Reject rule matched", required_rule_failed: "Require rule did not match",
+      no_accept_rule: "No Accept rule matched", needs_size: "NZB size needed to decide",
+    };
+    const list = cell("ul");
+    for (const { title, result, category } of entries) {
+      const outcome = result === "accepted" ? `Accepted for ${category}` : reasons[result];
+      list.append(cell("li", `${title} · ${outcome}`));
+    }
+    report.replaceChildren(cell("p", `${truncated ? "First " : ""}${entries.length} entries from the saved feed`), list);
+  } catch (error) {
+    report.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function testWebhook(button, name, event) {
   const current = generation;
   button.disabled = true;
   try {
-    await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name }) });
+    await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name, event: event || undefined }) });
     if (current === generation) notice(`Test delivered to ${name}.`);
   } catch (error) {
     if (current === generation) notice(error.message, true);
@@ -1074,6 +1173,7 @@ function fillIntegrations(config) {
   renderCategoryRules(config.category_rules);
   settings.elements.reject_duplicates.checked = config.reject_duplicates;
   settings.elements.clear_passwords.checked = false;
+  settings.elements.feed_poll_minutes.value = config.feed_poll_minutes;
   byId("passwords").replaceChildren();
   byId("add-password").disabled = false;
   byId("password-count").textContent = config.password_count
@@ -1084,7 +1184,7 @@ function fillIntegrations(config) {
     byId(`add-${type}`).disabled = false;
     for (const item of items) addIntegration(type, item);
   }
-  byId("poll-feeds").disabled = config.feeds.length === 0;
+  byId("poll-feeds").disabled = !config.feeds.some((feed) => feed.enabled);
 }
 
 settings.elements.categories.addEventListener("change", () => renderCategoryRules(readCategoryRules()));
@@ -1096,12 +1196,17 @@ byId("add-password").addEventListener("click", (event) => {
   const row = listRow(byId("passwords"), "password", event.currentTarget, 16);
   input(row, "archive_password").focus();
 });
-byId("poll-feeds").addEventListener("click", async () => {
+byId("poll-feeds").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const current = generation;
+  button.disabled = true;
   try {
     await api("/api/feeds/poll", { method: "POST" });
-    notice("RSS poll scheduled.");
+    if (current === generation) notice("RSS poll scheduled.");
   } catch (error) {
-    notice(error.message, true);
+    if (current === generation) notice(error.message, true);
+  } finally {
+    if (current === generation) button.disabled = false;
   }
 });
 

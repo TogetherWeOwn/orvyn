@@ -95,8 +95,8 @@ batches in parallel. Known aliases for the same provider share the lowest
 configured connection cap. A provider that reports a connection limit or an
 account that fails authentication cools down while the downloader tries backups.
 Category defaults control priority and the output directory.
-RSS and Atom feeds are checked every 15 minutes or on demand using the feed
-rules below. Feed URLs, webhook URLs and the archive password list are stored
+Enabled RSS and Atom feeds are checked at the configured interval or on demand
+using the feed rules below. Feed URLs, webhook URLs and the archive password list are stored
 in the encrypted configuration. Webhook receivers may receive a retry with the
 same `Idempotency-Key` header.
 
@@ -319,10 +319,16 @@ After verification, use a digest of that same body to deduplicate retries. The
 signed `timestamp` lets receivers apply a freshness window. Set `secret` to an
 empty string to remove a saved signing secret.
 
+Set `enabled` to `false` to pause automatic deliveries. Set `categories` to
+configured category names, using `default` for uncategorized jobs. An empty list
+subscribes to all categories. Jobs use the webhook settings captured when they
+start, including the target URL and signing secret.
+
 Send `POST /api/webhooks/test` with the usual `X-API-Key` header and a JSON body
 such as `{"name":"automation","event":"completed"}`. The event is optional.
-The test uses the configured destination and signing secret and sets `test` to
-`true` in the payload.
+The test uses the saved destination and signing secret and sets `test` to
+`true` in the payload. A test can exercise either event even while automatic
+deliveries are disabled.
 
 ## Benchmarks
 
@@ -369,11 +375,17 @@ and compares the payload checksum, operation counts, and cleanup.
 
 ## Feed rules
 
-The queue checks saved feeds on the 15-minute schedule. **Poll feeds now**
-requests a check immediately. A release must satisfy every Require rule and
-match no Reject rule. The first matching Accept rule assigns its download
-category. Title and category regular expressions are case-insensitive by
-default. Existing title substrings can be combined with the new criteria.
+The queue checks enabled feeds on UTC quarter-hours that match
+`feed_poll_minutes`. If a scheduled poll is missed, the next queue wake picks
+it up. The interval defaults to 15 and accepts multiples of 15 through 1440.
+**Poll enabled feeds** requests an immediate check outside that schedule.
+A release must satisfy every enabled Require rule and match no
+enabled Reject rule. The first matching Accept rule can override the feed's
+category, priority and processing level. Missing priority inherits the category
+priority and missing processing level inherits the standard extract-and-discard
+behavior. Leave **Prefer NZB filename** off to use the feed title first.
+Title and category regular expressions are case-insensitive by default. Existing
+title substrings can be combined with the new criteria.
 Feed category matching uses the categories in the entry, such as an RSS
 category name, an Atom category term, or a Newznab category ID.
 
@@ -383,7 +395,18 @@ the decision needs a size, it reads the NZB and uses the sum of its segment
 sizes. A successfully handled entry is remembered by its feed and GUID or
 Atom ID, with its link as a fallback. Unavailable NZBs back off for an hour.
 
+**Preview saved feed** calls `POST /api/feeds/preview` with `{"name":"movies"}`
+and the API key header. It evaluates up to 25 downloadable entries using the
+saved rules, even for a disabled feed. Preview only fetches the feed. It leaves
+the queue and item history untouched and marks decisions that require an NZB
+size as pending. The response omits the saved feed URL and download links.
+
 ## Verify a Radarr grab and import
+
+The **Sonarr and Radarr** settings panel shows the host, API path, completed
+path and category directories. The authenticated `GET /api/media-client`
+endpoint returns the same path and category mappings used by compatibility
+clients. Set the path and categories under **Completed downloads**.
 
 1. Run Radarr 7.0.3.10918 on loopback with a temporary data directory and a
    separate empty library. Use the official Linux release with

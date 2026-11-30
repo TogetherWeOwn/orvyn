@@ -220,6 +220,12 @@
           </div>
         </div>
         <div class="card settings-card">
+          <h2>Sonarr and Radarr</h2>
+          <p>Use the compatible Usenet download client in Sonarr or Radarr. Enter this service’s host over HTTPS and the Worker API key you used to unlock the dashboard. Configure Cloudflare Access for the client, then use its Test button.</p>
+          <p>Mount the destination bucket on the media client. If it uses a different mount path, add a remote path mapping from the completed path shown below.</p>
+          <div id="media-client" role="status"></div>
+        </div>
+        <div class="card settings-card">
           <div class="section-heading">
             <div><h2>Usenet servers</h2><p>Tier 0 is primary. Higher tiers are backups. Set the connection cap within your provider account limit.</p></div>
             <button id="add-server" type="button" class="neutral">Add server</button>
@@ -278,10 +284,18 @@
           <div class="section-heading">
             <h2>RSS feeds</h2>
             <div class="actions">
-              <button id="poll-feeds" type="button" class="neutral">Poll saved feeds</button>
+              <button id="poll-feeds" type="button" class="neutral">Poll enabled feeds</button>
               <button id="add-feed" type="button" class="neutral">Add feed</button>
             </div>
           </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="feed-poll-minutes">Poll interval (minutes)</label>
+              <input id="feed-poll-minutes" name="feed_poll_minutes" type="number" min="15" max="1440" step="15" value="15" required aria-describedby="feed-poll-help">
+              <small id="feed-poll-help">Choose a multiple of 15. Polling uses saved settings and can queue matching releases.</small>
+            </div>
+          </div>
+          <p class="help">Saved feed and webhook URLs may contain credentials. Leave a URL blank to keep it for the same name. Enter the URL again when renaming.</p>
           <div id="feeds"></div>
         </div>
         <div class="card settings-card">
@@ -357,7 +371,7 @@
             <h2>Webhooks</h2>
             <button id="add-webhook" type="button" class="neutral">Add webhook</button>
           </div>
-          <p class="help">Re-enter the signing secret when changing a webhook URL. Save changes before testing.</p>
+          <p class="help">Re-enter the signing secret when changing a webhook URL. Test requests use the saved URL and secret.</p>
           <div id="webhooks"></div>
         </div>
         <p class="help">Leave a saved password or secret key blank to keep it.</p>
@@ -536,11 +550,20 @@
       <legend>Feed</legend>
       <div class="form-grid">
         <label>Name <input name="integration_name" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
-        <label>HTTPS feed URL <input name="integration_url" type="url" spellcheck="false"></label>
+        <label>HTTPS feed URL <input name="integration_url" type="url" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
+        <label>Default download category <select name="feed_category"></select></label>
+        <label>Default priority <select name="feed_priority"></select></label>
+        <label>Default processing <select name="feed_processing"></select></label>
       </div>
-      <p>Every Require rule must match. Any Reject match skips the release. The first matching Accept rule assigns its download category.</p>
+      <label class="check"><input type="checkbox" name="feed_enabled" checked> Include in polling</label>
+      <label class="check"><input type="checkbox" name="feed_prefer_filename"> Prefer NZB filename over feed title</label>
+      <p>Every enabled Require rule must match. Any enabled Reject match skips the release. The first matching Accept rule can override the feed defaults.</p>
       <div class="feed-filters"></div>
-      <button type="button" class="neutral compact add-filter">Add filter</button>
+      <div class="actions">
+        <button type="button" class="neutral compact add-filter">Add filter</button>
+        <button type="button" class="neutral compact preview-feed">Preview saved feed</button>
+      </div>
+      <div class="feed-preview help" role="status"></div>
       <button type="button" class="neutral compact remove-item">Remove feed</button>
     </fieldset>
   </template>
@@ -560,8 +583,13 @@
         <label>Feed category regular expression <input name="category_pattern" maxlength="128" spellcheck="false"></label>
         <label>Minimum release size (bytes) <input name="min_bytes" type="number" min="0" max="9007199254740991" step="1"></label>
         <label>Maximum release size (bytes) <input name="max_bytes" type="number" min="0" max="9007199254740991" step="1"></label>
-        <label>Download category <select name="feed_category"></select></label>
+        <label>Download category <select name="feed_category" data-empty-label="Feed default"></select></label>
+        <label>Priority <select name="feed_priority"></select></label>
+        <label>Processing <select name="feed_processing"></select></label>
       </div>
+      <label class="check"><input type="checkbox" name="filter_disabled"> Skip this filter</label>
+      <button type="button" class="neutral compact" data-direction="up">Move filter up</button>
+      <button type="button" class="neutral compact" data-direction="down">Move filter down</button>
       <button type="button" class="neutral compact remove-item">Remove filter</button>
     </fieldset>
   </template>
@@ -578,12 +606,21 @@
       <legend>Webhook</legend>
       <div class="form-grid">
         <label>Name <input name="integration_name" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
-        <label>HTTPS webhook URL <input name="integration_url" type="url" spellcheck="false"></label>
+        <label>HTTPS webhook URL <input name="integration_url" type="url" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
         <label>Signing secret <input name="webhook_secret" type="password" autocomplete="new-password" maxlength="256"></label>
+        <label>Categories <input name="webhook_categories"><small>Separate names with commas. Use default for uncategorized downloads or leave blank for all.</small></label>
       </div>
+      <label class="check"><input type="checkbox" name="webhook_enabled" checked> Send automatic deliveries</label>
       <label class="check"><input type="checkbox" name="completed" checked> Download completed</label>
       <label class="check"><input type="checkbox" name="failed" checked> Download failed</label>
       <label class="check"><input type="checkbox" name="webhook_clear_secret"> Remove saved signing secret</label>
+      <div class="field">
+        <label>Test event <select name="webhook_test_event">
+          <option value="">First saved event</option>
+          <option value="completed">Download completed</option>
+          <option value="failed">Download failed</option>
+        </select></label>
+      </div>
       <button type="button" class="neutral compact test-webhook">Test saved webhook</button>
       <button type="button" class="neutral compact remove-item">Remove webhook</button>
     </fieldset>
