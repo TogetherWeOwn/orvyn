@@ -485,3 +485,10 @@ Deploy the corresponding control and article Worker versions together. Before
 rolling back to a release that accepts hour-based bandwidth windows, restore
 a pre-upgrade settings copy or remove the minute-based windows while the new
 Worker is active. Keep the additive D1 migration in place.
+
+## NNTP connection diagnostics
+
+The article Worker's live logs report rising `NNTP connection peak` values
+for each job and endpoint. The count measures shared socket permits, including
+connections that are dialing or closing. Compare the highest reported `peak`
+with `cap` and use the server counters to confirm successful article retrieval.

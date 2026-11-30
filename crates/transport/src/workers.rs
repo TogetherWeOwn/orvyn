@@ -1,5 +1,6 @@
 //! Workers connector for direct TLS or SOCKS5 with verified origin TLS.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -79,6 +80,7 @@ pub struct ConnectionLimit {
     slots: Arc<Semaphore>,
     capacity: usize,
     cap: usize,
+    peak: Cell<usize>,
 }
 
 impl ConnectionLimit {
@@ -88,6 +90,7 @@ impl ConnectionLimit {
             slots: Arc::new(Semaphore::new(capacity)),
             capacity,
             cap: capacity,
+            peak: Cell::new(0),
         }
     }
 
@@ -97,17 +100,27 @@ impl ConnectionLimit {
             slots: self.slots.clone(),
             capacity: self.capacity,
             cap: self.cap.min(usize::from(max.get())),
+            peak: Cell::new(0),
         }
     }
 
+    /// Highest shared occupancy seen when this caller acquired a socket permit.
+    pub fn peak(&self) -> usize {
+        self.peak.get()
+    }
+
     fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
-        if self.capacity - self.slots.available_permits() >= self.cap {
+        let in_use = self.capacity - self.slots.available_permits();
+        if in_use >= self.cap {
             return Err(nntp::Error::LocalConnectionLimit);
         }
-        self.slots
+        let permit = self
+            .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| nntp::Error::LocalConnectionLimit)
+            .map_err(|_| nntp::Error::LocalConnectionLimit)?;
+        self.peak.set(self.peak.get().max(in_use + 1));
+        Ok(permit)
     }
 }
 
@@ -284,12 +297,19 @@ mod tests {
     fn capped_callers_share_open_connections() {
         let limit = ConnectionLimit::new(NonZeroU16::new(4).unwrap());
         let one = limit.capped(NonZeroU16::MIN);
+        let another = limit.capped(NonZeroU16::new(2).unwrap());
         let first = limit.acquire().unwrap();
         assert!(one.acquire().is_err());
-        let second = limit.acquire().unwrap();
+        assert_eq!(one.peak(), 0);
+        let second = another.acquire().unwrap();
+        assert_eq!(limit.peak(), 1);
+        assert_eq!(another.peak(), 2);
+        assert!(another.acquire().is_err());
         drop(first);
         assert!(one.acquire().is_err());
         drop(second);
         assert!(one.acquire().is_ok());
+        assert_eq!(one.peak(), 1);
+        assert_eq!(another.peak(), 2);
     }
 }
