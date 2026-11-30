@@ -1,5 +1,22 @@
 # Engineering Guidelines
 
+## Production facts
+
+> Ground truth for measuring, optimizing or changing infra in this repo. Read this before any climb, cost/perf work or deploy change. Each fact cites the file and line on `main` it comes from; `t3-prodfacts` (server, hourly + before every climb/codepass) fails when a cited snippet no longer matches. If you change a cited config, update the fact in the same PR.
+
+- **Hosting/runtime:** three pure-Rust Workers built by worker-build without wasm-opt: control (public), articles and par2 (service-only). [`workers/control/wrangler.toml:1`] `name = "nzb-control"` [`workers/control/wrangler.toml:27`] `worker-build --release --no-opt` [`workers/control/wrangler.articles.toml:1`] `name = "nzb-articles"` [`workers/par2-repair/wrangler.toml:1`] `name = "nzb-par2"`
+- **Database:** Cloudflare D1 is the only SQL backend in production, one database shared by control and articles; no Postgres/Hyperdrive anywhere. [`workers/control/wrangler.toml:29`] `[[d1_databases]]` [`workers/control/wrangler.articles.toml:20`] `[[d1_databases]]` [`workers/control/wrangler.toml`] !`hyperdrive`
+- **Durable Objects:** SQLite-backed QueueCoordinator (job queue) and DictionaryShard (paged RAR/7z dictionary RAM pool). [`workers/control/wrangler.toml:53`] `new_sqlite_classes = ["QueueCoordinator"]` [`workers/control/wrangler.toml:57`] `new_sqlite_classes = ["DictionaryShard"]`
+- **Workflows:** each download runs as the DownloadPipeline Workflow. [`workers/control/wrangler.toml:62`] `class_name = "DownloadPipeline"`
+- **Storage:** R2 only: a staging bucket (also bound by par2) and a completed bucket, written in 16 MiB multipart parts; no Containers. [`workers/control/wrangler.toml:37`] `bucket_name = "nzb-staging"` [`workers/control/wrangler.toml:41`] `bucket_name = "nzb-completed"` [`workers/par2-repair/wrangler.toml:22`] `bucket_name = "nzb-staging"` [`crates/storage/src/multipart.rs:8`] `pub const PART_SIZE: usize = 16 * 1024 * 1024;`
+- **Service bindings:** control fans out article fetch/yEnc decode to nzb-articles and PAR2 verify/repair to nzb-par2. [`workers/control/wrangler.toml:69`] `service = "nzb-articles"` [`workers/control/wrangler.toml:73`] `service = "nzb-par2"`
+- **Hot path:** the articles Worker is ArticleService in the control crate; it dominates download CPU-ms and is what the climb benchmarks. [`workers/control/articles.mjs:1`] `import { ArticleService }` [`workers/control/src/download.rs:52`] `pub struct ArticleService;`
+- **Costs:** Workers Paid requests and CPU, Durable Object requests/duration and R2 Class A/B operations; large-job limits are raised. [`workers/control/OPERATIONS.md:165`] `The cost model uses Workers Paid marginal request and CPU rates` [`workers/control/wrangler.toml:22`] `cpu_ms = 300000`
+- **Background load:** a 15-minute cron (RSS/feed checks) runs even when idle. [`workers/control/wrangler.toml:19`] `crons = ["*/15 * * * *"]`
+- **Observability:** Workers telemetry is off by default; enable it only for benchmark runs. [`workers/control/wrangler.toml:10`] `enabled = false`
+- **Deploy path:** no CI deploy job; CI on PR and push to main only builds and tests, and deploys are manual wrangler runs after applying D1 migrations. [`.github/workflows/ci.yml:6`] `branches: [main]` [`.github/workflows/ci.yml`] !`wrangler deploy` [`workers/control/OPERATIONS.md:49`] `Apply the D1 migrations before updating the control Worker.`
+- **Environments:** one production environment only (no staging env); control is served on a custom domain, workers.dev and preview URLs are off. [`workers/control/wrangler.toml`] !`[env.` [`workers/control/wrangler.toml:4`] `workers_dev = false` [`workers/control/wrangler.toml:6`] `custom_domain = true`
+
 ## Runtime & Architecture
 - **100% pure Rust on Cloudflare Workers + R2 + Durable Objects + Workflows + D1.**
 - **No Cloudflare Containers:** keep all downloading, yEnc decoding, parity verification/repair, and archive extraction inside Cloudflare Workers and Durable Objects.
