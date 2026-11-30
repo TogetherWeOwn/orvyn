@@ -681,8 +681,12 @@ function readCategoryRules() {
 }
 
 function categoryOptions(select, value) {
-  select.replaceChildren(new Option(select.dataset.emptyLabel || "Default", ""),
-    ...categoryNames().map((name) => new Option(name, name)));
+  const inherit = select.dataset.emptyLabel;
+  const names = categoryNames().filter((name) => name !== "default");
+  const options = [new Option(inherit || "Uncategorized", "")];
+  if (inherit) options.push(new Option("Uncategorized", "default"));
+  select.replaceChildren(...options, ...names.map((name) => new Option(name, name)));
+  if (!inherit && value === "default") value = "";
   if ([...select.options].some((option) => option.value === value)) select.value = value;
 }
 

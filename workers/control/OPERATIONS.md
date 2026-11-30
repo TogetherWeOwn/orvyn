@@ -376,9 +376,10 @@ and compares the payload checksum, operation counts, and cleanup.
 ## Feed rules
 
 The queue checks enabled feeds on UTC quarter-hours that match
-`feed_poll_minutes`. The interval defaults to 15 and accepts multiples of 15
-through 1440. **Poll enabled feeds** requests an immediate check outside that
-schedule. A release must satisfy every enabled Require rule and match no
+`feed_poll_minutes`. If a scheduled poll is missed, the next queue wake picks
+it up. The interval defaults to 15 and accepts multiples of 15 through 1440.
+**Poll enabled feeds** requests an immediate check outside that schedule.
+A release must satisfy every enabled Require rule and match no
 enabled Reject rule. The first matching Accept rule can override the feed's
 category, priority and processing level. Missing priority inherits the category
 priority and missing processing level inherits the standard extract-and-discard

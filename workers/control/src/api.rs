@@ -384,6 +384,39 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                     }
                 }
             }
+            if let Some(feeds) = fields.get("feeds").and_then(Value::as_array) {
+                for (feed, fields) in settings.feeds.iter_mut().zip(feeds) {
+                    if let Some(old) = previous.feeds.iter().find(|old| old.name == feed.name) {
+                        if fields.get("enabled").is_none() {
+                            feed.enabled = old.enabled;
+                        }
+                        if fields.get("category").is_none() {
+                            feed.category.clone_from(&old.category);
+                        }
+                        if fields.get("priority").is_none() {
+                            feed.priority = old.priority;
+                        }
+                        if fields.get("post_processing").is_none() {
+                            feed.post_processing = old.post_processing;
+                        }
+                        if fields.get("prefer_filename").is_none() {
+                            feed.prefer_filename = old.prefer_filename;
+                        }
+                    }
+                }
+            }
+            if let Some(webhooks) = fields.get("webhooks").and_then(Value::as_array) {
+                for (hook, fields) in settings.webhooks.iter_mut().zip(webhooks) {
+                    if let Some(old) = previous.webhooks.iter().find(|old| old.name == hook.name) {
+                        if fields.get("enabled").is_none() {
+                            hook.enabled = old.enabled;
+                        }
+                        if fields.get("categories").is_none() {
+                            hook.categories.clone_from(&old.categories);
+                        }
+                    }
+                }
+            }
             settings.reuse_secrets(&previous);
             if let Err(message) = settings.validate() {
                 return failure(message, 400);

@@ -619,7 +619,9 @@ impl Settings {
         }
         for feed in &self.feeds {
             let valid_defaults = |category: &str, priority: Option<i32>, processing: Option<u8>| {
-                (category.is_empty() || self.categories.iter().any(|name| name == category))
+                (category.is_empty()
+                    || category == "default"
+                    || self.categories.iter().any(|name| name == category))
                     && priority.is_none_or(|priority| (-2..=3).contains(&priority))
                     && processing.is_none_or(|level| level <= 3)
             };

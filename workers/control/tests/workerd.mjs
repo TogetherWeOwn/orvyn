@@ -958,7 +958,8 @@ try {
       { action: "reject", disabled: true },
     ],
   }, {
-    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, filters: [{}],
+    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, category: "tv",
+    filters: [{ category: "default" }],
   }];
   // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
   const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
@@ -1003,7 +1004,17 @@ try {
   assert.equal(saved.webhooks[0].secret, undefined);
   assert.deepEqual(saved.webhooks[0].categories, ["movies", "tv"]);
   assert.equal(saved.webhooks[3].enabled, false);
-  await api("/api/settings", { method: "PUT", body: JSON.stringify(saved) });
+  const legacySettings = structuredClone(saved);
+  for (const feed of legacySettings.feeds) {
+    for (const key of ["enabled", "category", "priority", "post_processing", "prefer_filename"]) delete feed[key];
+  }
+  for (const hook of legacySettings.webhooks) {
+    delete hook.enabled;
+    delete hook.categories;
+  }
+  delete legacySettings.feed_poll_minutes;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(legacySettings) });
+  assert.deepEqual(await api("/api/settings"), saved, "older settings clients preserve saved integration controls");
   const sealed = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
   assert.ok(!sealed.includes(signingSecret) && !sealed.includes("fixture-feed-token"));
   const { categories: mappings } = await api("/api/media-client");
@@ -1075,7 +1086,9 @@ try {
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
   assert.equal(feedEvent.failure, undefined);
-  await pollScheduledFeed();
+  await db.prepare("UPDATE feed_poll SET next_poll = CAST(unixepoch() / ?1 AS INTEGER) * ?1")
+    .bind(settings.feed_poll_minutes * 60).run();
+  await runSweep(Date.now());
   await until(() => feedRequests.filter((path) => path === "/rss.xml").length === 3);
   const passwordJob = await add("Password list", ["zip-list"], 0);
   assert.equal((await finished(passwordJob)).status, "Completed");

@@ -369,13 +369,14 @@ async fn poll_feed(
 }
 
 pub async fn poll(queue: &QueueCoordinator, db: &Db, settings: &Settings) -> Result<bool> {
-    // Reserve the current UTC quarter-hour. Zero also admits an explicit poll outside the interval.
+    // Claim the latest interval boundary to catch up if its cron wake was missed.
+    // An explicit poll sets next_poll to zero, which is due at any time.
+    let interval = u32::from(settings.feed_poll_minutes.max(15)) * 60;
     let due: Option<u64> = db
         .sql(
             "UPDATE feed_poll SET next_poll = (unixepoch() / 900 + 1) * 900
-         WHERE id = 1 AND next_poll <= unixepoch()
-           AND (next_poll = 0 OR (unixepoch() / 900) % ? = 0) RETURNING next_poll",
-            &[u16::max(settings.feed_poll_minutes / 15, 1).into()],
+             WHERE id = 1 AND next_poll <= CAST(unixepoch() / ?1 AS INTEGER) * ?1 RETURNING next_poll",
+            &[interval.into()],
         )?
         .first(Some("next_poll"))
         .await?;
