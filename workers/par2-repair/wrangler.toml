@@ -5,9 +5,12 @@ workers_dev = false
 preview_urls = false
 
 [observability]
-# Opt in to account telemetry when benchmarking, with query strings redacted.
+# Enable invocation telemetry separately for benchmark windows.
 enabled = false
 redact_query_string = true
+
+[observability.issues]
+enabled = true
 
 [limits]
 cpu_ms = 300000
@@ -15,8 +18,17 @@ subrequests = 100000
 
 [build]
 cwd = "workers/par2-repair"
-command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
+command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
 
 [[r2_buckets]]
 binding = "STAGING"
 bucket_name = "nzb-staging"
+
+[env.staging]
+name = "nzb-par2-staging"
+workers_dev = false
+preview_urls = false
+
+[[env.staging.r2_buckets]]
+binding = "STAGING"
+bucket_name = "nzb-stage-input"

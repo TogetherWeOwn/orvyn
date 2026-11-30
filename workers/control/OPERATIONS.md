@@ -46,17 +46,14 @@ present that credential in addition to the Worker API key.
 
 ## Bindings and storage
 
-Apply the D1 migrations before updating the control or article Worker.
-
 The Worker configuration uses the Workers Paid CPU and subrequest budgets for
 large jobs. Use the development runtime to check the bindings and pipeline
 before deploying.
 
-Provision one shared D1 database, one staging R2 bucket, and one completed R2
-bucket. Replace the placeholder D1 ID in both control and article Wrangler
-configurations. Both configurations need the same `CONFIG_KEY` Worker secret.
-Set `API_KEY` on the control Worker. Keep the article and repair Workers
-service-only and configure the public route on the control Worker.
+Control and articles share the D1 database in their Wrangler configs. Both
+need the same `CONFIG_KEY` Worker secret. Set `API_KEY` on control. Keep the
+article and repair Workers service-only. Production control serves
+`https://dl.pyr8zdl.com` behind Access.
 
 Set the staging bucket's incomplete multipart expiry to one day. Enable
 incomplete multipart expiry on each final bucket, including an external S3
@@ -102,6 +99,134 @@ RSS and Atom feeds are checked every 15 minutes or on demand. Each entry uses
 the first matching title filter. Feed URLs, webhook URLs and the archive
 password list are stored in the encrypted configuration. Webhook receivers may
 receive a retry with the same `Idempotency-Key` header.
+
+## Staging and production releases
+
+The default Wrangler targets are the existing production services. Stage with
+`--env staging` on all three configs. Provision the D1 database and two R2
+buckets named in those blocks. Staging uses its own Workflow, Durable Objects,
+and service bindings, with Cron disabled. For remote smoke tests, give
+staging control a separate Access-protected custom domain using
+`--domains "$STAGING_HOST"`. Configure the staging Access settings, a fresh
+API key, and a fresh shared control/articles encryption key. Use synthetic
+fixtures and keep external integrations disabled.
+
+On a push to `main`, **Rust CI** runs checks and saves the tested build
+directories as the `workers-<SHA>` artifact. In a checkout of that SHA,
+download the artifact into `workers/` from that run. With Wrangler 4.169.0,
+use the same builds for staging:
+
+```sh
+export WRANGLER_BUILD_PREBUILT=1
+wrangler d1 migrations apply DB --remote --env staging -c workers/control/wrangler.toml
+wrangler deploy --env staging --keep-vars -c workers/control/wrangler.articles.toml
+wrangler deploy --env staging --keep-vars -c workers/par2-repair/wrangler.toml
+wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/control/wrangler.toml
+```
+
+From a staging Access client, verify the dashboard and authenticated API
+respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
+Record the SHA, staging smoke, and release review before authorizing the SHA.
+Review any pending schema migration and rehearse its undo in isolation first.
+Keep the production gate closed for feature SHAs until the final cut.
+
+The GitHub `production` environment restricts deployments to `main` and
+disables administrator bypass. The CI release gate uses the full reviewed SHA
+in the repository variable `PRODUCTION_RELEASE_SHA`. After applying the
+release gate, set the variable and rerun the **Check production release SHA**
+job and its dependents in the original push run. This reuses the staged
+artifact from the Rust job. Clear the variable after the release.
+To revoke an in-progress release, clear the variable and cancel the run.
+If the seven-day artifact has expired, clear authorization, rerun all jobs,
+and repeat staging and release verification using the rebuilt artifact.
+
+Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
+Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
+Workers Scripts Edit, D1 Edit, and permission to update the production custom
+domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
+
+**Deploy production** waits for Rust checks and the matching release SHA.
+It rechecks authorization and the tip of `main` before applying changes.
+The job records the current
+versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
+articles, PAR2, and control in that order. The workflow summary records the
+revision, attempt, and verified serving version of each Worker. Each Worker
+version carries the full Git SHA and a link back to the run. A first proof
+against the existing deployment should use an approved operations-only
+revision. Follow the production hostname and Worker Issues for 30 minutes
+after release and record the run and observed health.
+
+For a failed or partial deployment, use the run summary and Cloudflare's
+Deployments tab to identify the services that changed. If the previous Worker
+versions support the current schema, use Cloudflare version rollback on the
+affected services and verify authenticated health. If a migration needs an
+undo, pause writers and use the rehearsed recovery procedure and the recorded
+bookmark. Time Travel replaces data written after the bookmark, so reconcile
+that data before restoring. Recheck the queue, service bindings and API after
+recovery.
+
+## Failure alerts
+
+The deploy and backup jobs POST a short JSON `text` message with the SHA and
+run link to `OPS_ALERT_WEBHOOK` when a step fails. Configure an HTTPS
+receiver that accepts this payload. A failed delivery also fails the alert
+step and appears in the Actions run.
+
+The Cloudflare Workers real-time issue alert policy routes errors to the
+operations channel. Use a restricted receiver because Cloudflare can include
+diagnostics with the event. If the policy covers the full account, filter
+the alert by the production Worker name during triage. Use the deployment
+run to correlate errors and keep request contents and credentials out of
+notifications.
+
+## D1 backup and restore
+
+**D1 backup** exports production D1 at 04:23 UTC daily and can be run manually
+from `main`. Use a separate `production-backup` GitHub environment restricted
+to `main`, with scheduled runs allowed. Set `CLOUDFLARE_ACCOUNT_ID` and
+`D1_BACKUP_BUCKET` as environment variables, and have the Operator provision
+its own D1/R2 API token and alert URL as `CLOUDFLARE_API_TOKEN` and
+`OPS_ALERT_WEBHOOK` secrets.
+
+Use a dedicated R2 bucket with private access and a 30-day expiration rule on
+`d1/`. The job gzips the export, includes its SHA-256 in the object key,
+verifies the upload by reading it back, and records the object in the job
+summary. It deletes temporary files and keeps SQL out of Actions logs and
+artifacts. Export holds up other D1 requests while running, and Wrangler's R2
+upload accepts compressed archives up to 300 MiB. Review backup failures and
+the age of the latest verified object before a release.
+
+Use an empty, isolated D1 database and a local private scratch directory to
+recover a backup. Keep Cron, queue runners and external integrations off
+during verification. Use the object key from the backup run summary and the
+temporary database UUID from Cloudflare:
+
+```sh
+umask 077
+wrangler r2 object get "$BACKUP_OBJECT" --remote --file d1.sql.gz
+archive_name=${BACKUP_OBJECT##*/}
+expected_sha=${archive_name##*-}
+printf '%s  d1.sql.gz\n' "${expected_sha%.sql.gz}" | sha256sum -c -
+gzip -dc d1.sql.gz > d1.sql
+wrangler d1 execute "$RESTORE_DB_ID" --remote --yes --file d1.sql
+```
+
+The SQL includes schema, data, and migration history. Check row counts for
+jobs, audits, configuration and final objects, then check foreign keys and
+the migration count. If recovering a live database, verify control and
+article reads with their normal bindings and retain access to the original
+encryption key. Plan how to resume queue and R2 state before switching both
+Workers to the recovered database. Delete rehearsal resources and temporary
+files, and confirm deletion in Cloudflare.
+
+**Rehearsal on 2026-11-30.** With Wrangler 4.169.0, applied the five migrations
+to a synthetic source on Cloudflare. Exported to a temporary R2 bucket,
+verified the gzip SHA-256 on download, and imported into a fresh remote D1
+database. Readback found one completed job, two audit rows, one configuration
+row, one final-object row, 123 decoded bytes, five migration records, and
+zero foreign-key violations. Updating the job phase added a third audit row.
+Cloudflare listed zero rehearsal databases and zero rehearsal buckets after
+cleanup.
 
 ## Queue and bandwidth controls
 
@@ -200,6 +325,11 @@ The test uses the configured destination and signing secret and sets `test` to
 `true` in the payload.
 
 ## Benchmarks
+
+Open **Benchmarks → Estimated cost per GB** for the marginal USD/GB view.
+The staging smoke on 2026-11-29 processed 111.4 MB at an estimated
+`$0.026/GB`. Use that run as a reference for comparable samples. Volume,
+parity and retries affect the estimate.
 
 `GET /api/benchmarks` reports the current download speed in decimal MB/s and
 usage for a closed 24-hour window. The window ends at a five-minute boundary

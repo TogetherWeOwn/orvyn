@@ -8,14 +8,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   rust:
     name: Rust checks
     runs-on: ubuntu-latest
+    concurrency:
+      group: rust-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -56,9 +55,80 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+simd128
         run: |
-          cargo +stable install --locked worker-build --version 0.9.0
+          tool_root="$RUNNER_TEMP/worker-build"
+          cargo +stable install --locked worker-build --version 0.9.0 --root "$tool_root"
+          export PATH="$tool_root/bin:$PATH"
           worker-build workers/control --release --no-opt
           worker-build workers/par2-repair --release --no-opt
       - name: Run queue, archive, and integration smoke tests
         run: |
+          # shellcheck disable=SC2016
           npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
+      - name: Save tested Worker builds
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: workers-${{ github.sha }}
+          path: |
+            workers/control/build/
+            workers/par2-repair/build/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Check production release SHA
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: rust
+    runs-on: ubuntu-latest
+    outputs:
+      approved: ${{ steps.release.outputs.approved }}
+    steps:
+      - id: release
+        env:
+          RELEASE_SHA: ${{ vars.PRODUCTION_RELEASE_SHA }}
+        run: |
+          if [[ "$RELEASE_SHA" == "$GITHUB_SHA" ]]; then
+            echo 'approved=true' >> "$GITHUB_OUTPUT"
+          else
+            printf 'Production release held for %s\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  deploy:
+    name: Deploy production
+    if: needs.release.outputs.approved == 'true'
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+      url: https://dl.pyr8zdl.com
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: workers-${{ github.sha }}
+          path: workers
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+      - name: Install Wrangler
+        run: npm exec --yes --package=wrangler@4.169.0 -- wrangler --version
+      - name: Verify and deploy the approved revision
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ vars.PRODUCTION_RELEASE_SHA }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bash .github/workflows/ops/deploy.sh
+      - name: Alert on failure
+        if: failure() || cancelled()
+        env:
+          OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
+        run: bash .github/workflows/ops/alert.sh "Production deploy failed"

@@ -6,9 +6,12 @@ preview_urls = false
 routes = [{ pattern = "dl.pyr8zdl.com", custom_domain = true }]
 
 [observability]
-# Opt in to account telemetry when benchmarking, with query strings redacted.
+# Enable invocation telemetry separately for benchmark windows.
 enabled = false
 redact_query_string = true
+
+[observability.issues]
+enabled = true
 
 [vars]
 BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2"
@@ -24,7 +27,7 @@ subrequests = 100000
 
 [build]
 cwd = "workers/control"
-command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
+command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-opt"
 
 [[d1_databases]]
 binding = "DB"
@@ -71,3 +74,52 @@ service = "nzb-articles"
 [[services]]
 binding = "PAR2"
 service = "nzb-par2"
+
+[env.staging]
+name = "nzb-control-staging"
+workers_dev = false
+preview_urls = false
+routes = []
+
+[env.staging.vars]
+BENCHMARK_WORKER_SCRIPTS = "nzb-control-staging,nzb-articles-staging,nzb-par2-staging"
+BENCHMARK_STAGING_BUCKET = "nzb-stage-input"
+BENCHMARK_COMPLETED_BUCKET = "nzb-stage-output"
+
+[env.staging.triggers]
+crons = []
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "nzb-control-staging"
+migrations_dir = "migrations"
+
+[[env.staging.r2_buckets]]
+binding = "STAGING"
+bucket_name = "nzb-stage-input"
+
+[[env.staging.r2_buckets]]
+binding = "COMPLETED"
+bucket_name = "nzb-stage-output"
+
+[[env.staging.durable_objects.bindings]]
+name = "QUEUE"
+class_name = "QueueCoordinator"
+
+[[env.staging.durable_objects.bindings]]
+name = "DICTIONARIES"
+class_name = "DictionaryShard"
+
+[[env.staging.workflows]]
+binding = "PIPELINE"
+name = "nzb-download-staging"
+class_name = "DownloadPipeline"
+limits = { steps = 25000 }
+
+[[env.staging.services]]
+binding = "ARTICLES"
+service = "nzb-articles-staging"
+
+[[env.staging.services]]
+binding = "PAR2"
+service = "nzb-par2-staging"
