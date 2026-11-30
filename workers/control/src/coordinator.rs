@@ -539,14 +539,19 @@ impl QueueCoordinator {
         )
         .run()
         .await?;
-        let cleaning: Option<String> =
+        #[derive(Deserialize)]
+        struct Cleaning {
+            id: String,
+        }
+        let cleaning: Vec<Cleaning> =
             db.0.prepare(
-                "SELECT id FROM jobs WHERE cleanup = 1 ORDER BY running DESC, sequence LIMIT 1",
+                "SELECT id FROM jobs WHERE cleanup = 1 ORDER BY running DESC, sequence LIMIT 8",
             )
-            .first(Some("id"))
-            .await?;
-        if let Some(id) = &cleaning {
-            self.cleanup(db, id).await?;
+            .all()
+            .await?
+            .results()?;
+        for job in &cleaning {
+            self.cleanup(db, &job.id).await?;
         }
 
         if settings.history_max_entries > 0 {
@@ -625,7 +630,7 @@ impl QueueCoordinator {
                     self.wake(Duration::from_millis(delay)).await?;
                 }
             }
-            Ok(cleaning.is_some() || ingesting.is_some() || pending_notifications || polled)
+            Ok(!cleaning.is_empty() || ingesting.is_some() || pending_notifications || polled)
         }
     }
 

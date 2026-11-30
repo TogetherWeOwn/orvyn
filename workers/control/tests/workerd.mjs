@@ -539,7 +539,7 @@ try {
   for (const migration of [
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
-    "0008_queue_grabs.sql",
+    "0010_queue_grabs.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
