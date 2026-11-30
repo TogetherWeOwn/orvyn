@@ -323,9 +323,9 @@ async fn identify(
         if signature.starts_with(b"PK\x05\x06") && volumes.len() != 1 {
             continue;
         }
-        let Some(format) = signature_format(&signature)
-            .or_else(|| (volumes.len() == 1 && codecs::is_tar_header(&signature)).then_some(Format::Tar))
-        else {
+        let Some(format) = signature_format(&signature).or_else(|| {
+            (volumes.len() == 1 && codecs::is_tar_header(&signature)).then_some(Format::Tar)
+        }) else {
             continue;
         };
         volumes[..=index].rotate_right(1);
