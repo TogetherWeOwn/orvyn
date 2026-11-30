@@ -224,7 +224,13 @@ impl Pipeline {
                 worker::console_error!("Could not record the post-processing event");
             }
         }
-        db.progress(&self.id, name, active.done_bytes).await?;
+        if name == "Publishing" {
+            if !db.begin_publication(&self.id).await? {
+                return Ok(None);
+            }
+        } else {
+            db.progress(&self.id, name, active.done_bytes).await?;
+        }
         let context = Phase {
             db: &db,
             id: &self.id,

@@ -168,7 +168,7 @@ parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
 parts.set("<recovery-cancel>", parts.get("<recovery>"));
 parts.set("<processing-cancel>", ["processing.txt", empty]);
 parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
-  ["content/alpha.bin", parts.get("<alpha>")[1]],
+  ["content/ALPHA.BIN", parts.get("<alpha>")[1]],
   ["content/set.par2", parts.get("<par2>")[1]],
   ["content/set.vol1+3.par2", parts.get("<recovery>")[1]],
 ])]);
@@ -205,7 +205,6 @@ let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
 const calls = [];
-const par2Requests = [];
 const notifications = [];
 const throttleTimes = [];
 const rejectedFeedItems = [];
@@ -275,6 +274,7 @@ async function articles(request) {
   return new Response(Buffer.concat([length, header, ...payloads]));
 }
 
+const par2Requests = [];
 const uploads = new Map();
 const final = new Map();
 const feedRequests = [];
@@ -2020,7 +2020,7 @@ try {
   const extractedRoot = `tv/Repair extracted parity-${extractedParity}/`;
   const extractedKeys = (await bucket.list({ prefix: extractedRoot })).objects.map(({ key }) => key);
   assert.equal(extractedKeys.length, 2);
-  assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/alpha.bin")))).text(), "12345678abcdefghZ");
+  assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/ALPHA.BIN")))).text(), "12345678abcdefghZ");
   assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/beta.bin")))).text(), "ABCDEFGHijk");
   settings.output.quick_verify_ignored_extensions = [];
   settings.output.verify_extracted_parity = false;
@@ -2070,6 +2070,10 @@ try {
   const cancelledPublish = await add("Cancel publish", ["filter-plain"], 0);
   try {
     await until(() => releasePublish);
+    const lateCancel = await request(`/api?mode=cancel_pp&value=${cancelledPublish}`, {
+      method: "POST", headers: { "X-API-Key": key },
+    });
+    assert.equal(lateCancel.status, 409);
     await api(`/api?mode=queue&name=delete&value=${cancelledPublish}`);
     assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(cancelledPublish).first("state"), "cancelling");
   } finally {

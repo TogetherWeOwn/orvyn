@@ -93,6 +93,13 @@ impl Pipeline {
             if parity.is_empty() {
                 return Ok(false);
             }
+            let mut paths = BTreeMap::new();
+            for name in files.keys() {
+                paths
+                    .entry(name.to_lowercase())
+                    .and_modify(|path| *path = None)
+                    .or_insert(Some(name.clone()));
+            }
             let journal = context.journal();
             let mut output = context.fresh(&journal, target).await?;
             let executor = ServiceExecutor(context.env.service("PAR2")?);
@@ -118,6 +125,11 @@ impl Pipeline {
                     if !output::safe_path(&path) || !covered.insert(path.to_lowercase()) {
                         return Err(error("conflicting extracted PAR2 output paths"));
                     }
+                    let path = match paths.get(&path.to_lowercase()) {
+                        Some(Some(existing)) => existing.clone(),
+                        Some(None) => return Err(error("ambiguous extracted PAR2 filename")),
+                        None => path,
+                    };
                     checked_bytes = checked_bytes.saturating_add(file.length);
                     if checked_bytes > MAX_RANGE_SCAN_BYTES {
                         return Err(error("extracted PAR2 exceeds the range-read budget"));

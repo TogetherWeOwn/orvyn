@@ -215,7 +215,8 @@ impl DurableObject for QueueCoordinator {
                  WHERE id = ? AND running = 1 AND finished IS NULL AND cleanup = 0 AND hidden = 0
                  AND state IN ('active', 'paused') AND post_processing > 0
                  AND phase IN ('Waiting for post-processing', 'Verifying and repairing',
-                     'Extracting archives', 'Preparing output', 'Publishing')",
+                     'Extracting archives', 'Preparing output')
+                 AND output_prefix IS NULL",
                 &[id.into()],
             )?.run().await?)?,
             Command::Purge { history, filters } => {

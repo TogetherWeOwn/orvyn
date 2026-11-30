@@ -346,8 +346,8 @@ function jobRow(job, history, paused) {
         }
       }
       actions.append(jobAction("Cancel", "delete", job, false));
-      if (job.running && job.post_processing > 0 && [
-        "Waiting for post-processing", "Verifying and repairing", "Extracting archives", "Preparing output", "Publishing",
+      if (job.running && job.post_processing > 0 && !job.output_prefix && [
+        "Waiting for post-processing", "Verifying and repairing", "Extracting archives", "Preparing output",
       ].includes(job.phase)) {
         actions.append(jobAction("Cancel post-processing", "cancel_pp", job, false));
       }
