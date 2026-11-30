@@ -798,7 +798,8 @@ impl LzDecoder {
         // Precompute the bitstream position at which this block ends.
         // This replaces per-symbol block_bits_remaining decrement with a
         // single comparison per iteration.
-        let block_end_pos = reader.position() as i64 + self.block_bits_remaining;
+        let block_start = reader.position();
+        let block_end_pos = block_start.saturating_add(self.block_bits_remaining.max(0) as u64);
 
         // Hoist the per-block tables out of the symbol loop. Cloning the Arcs
         // (a refcount bump per block) keeps `self` free for mutable window and
@@ -826,7 +827,7 @@ impl LzDecoder {
 
         let mut literals = [0; 256];
         let mut literal_count = 0;
-        while *output_size < decode_limit && (reader.position() as i64) < block_end_pos {
+        while *output_size < decode_limit && reader.position() < block_end_pos {
             if !reader.has_bits() {
                 break;
             }
@@ -906,7 +907,7 @@ impl LzDecoder {
         self.window.put_bytes(&literals[..literal_count]);
 
         // Update block_bits_remaining from final position.
-        self.block_bits_remaining = block_end_pos - reader.position() as i64;
+        self.block_bits_remaining -= (reader.position() - block_start) as i64;
 
         Ok(())
     }
@@ -1800,7 +1801,7 @@ impl LzDecoder {
             )?;
             let decoded_this_round = output_size - prev_output;
 
-            let byte_pos = reader.byte_position() as u64;
+            let byte_pos = reader.byte_position();
             let boundary = {
                 let guard = transitions.lock().map_err(|_| RarError::CorruptArchive {
                     detail: "RAR5 chunked transition state poisoned".into(),

@@ -491,8 +491,8 @@ impl BitRead for BlockReader<'_> {
     }
 
     #[inline(always)]
-    fn position(&self) -> usize {
-        BlockReader::position(self)
+    fn position(&self) -> u64 {
+        BlockReader::position(self) as u64
     }
 
     #[inline(always)]

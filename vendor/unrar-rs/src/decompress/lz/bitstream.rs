@@ -148,8 +148,8 @@ pub trait BitRead {
         Ok(None)
     }
     fn has_exact_bits(&mut self, bits: usize) -> RarResult<bool>;
-    fn position(&self) -> usize;
-    fn byte_position(&self) -> usize {
+    fn position(&self) -> u64;
+    fn byte_position(&self) -> u64 {
         self.position() / 8
     }
     fn read_bits(&mut self, count: u8) -> RarResult<u32>;
@@ -739,8 +739,8 @@ impl BitRead for BitReader<'_> {
         Ok(BitReader::bits_remaining(self) >= bits)
     }
 
-    fn position(&self) -> usize {
-        BitReader::position(self)
+    fn position(&self) -> u64 {
+        BitReader::position(self) as u64
     }
 
     fn read_bits(&mut self, count: u8) -> RarResult<u32> {
@@ -824,7 +824,8 @@ pub struct StreamingBitReader<R: Read> {
     acc: u64,
     acc_bits: u8,
     eof: bool,
-    bit_pos: usize,
+    // A streaming bit offset must cover large members on wasm32.
+    bit_pos: u64,
     /// Zero bytes invented past the end of the input; see
     /// [`BitRead::zero_bytes_past_eof`].
     zero_bytes_past_eof: u32,
@@ -974,7 +975,7 @@ impl<R: Read> StreamingBitReader<R> {
             let result = (self.acc >> (64 - count as u32)) as u32;
             self.acc <<= count as u32;
             self.acc_bits -= count;
-            self.bit_pos += count as usize;
+            self.bit_pos += u64::from(count);
             self.refill_if_needed()?;
             return Ok(result);
         }
@@ -1207,7 +1208,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
             border_bit,
         });
         debug_assert!((start_bit..=self.buf_len * 8).contains(&end_bit));
-        self.bit_pos += end_bit - start_bit;
+        self.bit_pos += (end_bit - start_bit) as u64;
         self.seek_to_buffer_bit(end_bit)?;
         Ok(Some(value))
     }
@@ -1218,7 +1219,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
         Ok(buffered >= bits)
     }
 
-    fn position(&self) -> usize {
+    fn position(&self) -> u64 {
         self.bit_pos
     }
 
@@ -1233,7 +1234,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
             let result = (self.acc >> (64 - count as u32)) as u32;
             self.acc <<= count as u32;
             self.acc_bits -= count;
-            self.bit_pos += count as usize;
+            self.bit_pos += u64::from(count);
             self.refill_if_needed()?;
             return Ok(result);
         }
@@ -1313,7 +1314,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
             return;
         };
         debug_assert!(bit / 8 + count <= self.buf_len);
-        self.bit_pos += count * 8;
+        self.bit_pos += count as u64 * 8;
         // A byte-aligned commit never reloads, so it cannot fail.
         let committed = self.seek_to_buffer_bit(bit + count * 8);
         debug_assert!(committed.is_ok());
@@ -1383,7 +1384,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
         if self.acc_bits >= count {
             self.acc <<= count as u32;
             self.acc_bits -= count;
-            self.bit_pos += count as usize;
+            self.bit_pos += u64::from(count);
             self.refill_if_needed()?;
             return Ok(());
         }
@@ -1393,7 +1394,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
         if self.acc_bits >= count {
             self.acc <<= count as u32;
             self.acc_bits -= count;
-            self.bit_pos += count as usize;
+            self.bit_pos += u64::from(count);
             self.refill_if_needed()?;
             return Ok(());
         }
@@ -1416,7 +1417,7 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
 
         self.acc <<= count as u32;
         self.acc_bits -= count;
-        self.bit_pos += count as usize;
+        self.bit_pos += u64::from(count);
         self.refill_if_needed()?;
         Ok(())
     }
@@ -1443,6 +1444,17 @@ impl<R: Read> BitRead for StreamingBitReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_bit_position_crosses_wasm32_boundary() {
+        let mut reader = StreamingBitReader::new(&[0xa5, 0x5a][..]);
+        reader.bit_pos = u64::from(u32::MAX) - 7;
+        assert_eq!(reader.read_bits(8).unwrap(), 0xa5);
+        assert_eq!(reader.position(), 1u64 << 32);
+        assert_eq!(reader.byte_position(), 1u64 << 29);
+        assert_eq!(reader.read_byte().unwrap(), 0x5a);
+        assert_eq!(reader.position(), (1u64 << 32) + 8);
+    }
 
     #[test]
     fn test_read_single_bits() {
@@ -1661,7 +1673,7 @@ mod tests {
                     actual.read_byte().unwrap(),
                     expected.read_bits(8).unwrap() as u8
                 );
-                assert_eq!(actual.position(), expected.position());
+                assert_eq!(actual.position(), expected.position() as u64);
             }
             assert!(actual.read_byte().is_err());
         }
@@ -1911,7 +1923,7 @@ mod tests {
             assert!(span == &data[at..at + span.len()], "back {back}");
             reader.consume_byte_span(MIN);
             at += MIN;
-            assert_eq!(reader.position(), at * 8, "back {back}");
+            assert_eq!(reader.position(), (at * 8) as u64, "back {back}");
             assert_eq!(reader.read_bits(8).unwrap() as u8, data[at], "back {back}");
             at += 1;
 
@@ -1932,7 +1944,7 @@ mod tests {
                 }
             }
             assert_eq!(at, data.len(), "back {back}");
-            assert_eq!(reader.position(), at * 8, "back {back}");
+            assert_eq!(reader.position(), (at * 8) as u64, "back {back}");
         }
     }
 }
