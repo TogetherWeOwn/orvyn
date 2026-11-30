@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nzb_storage::{CleanupJournal, StorageError};
+use nzb_storage::{CleanupJournal, PublicationJournal, StorageError};
 use serde::{Deserialize, Serialize};
 use worker::{wasm_bindgen::JsValue, D1Database, D1PreparedStatement, Env, Result};
 
@@ -346,6 +346,48 @@ impl CleanupJournal for Journal<'_> {
             .sql(
                 "DELETE FROM staging_uploads WHERE job_id = ? AND object_key = ?",
                 &[self.job_id.into(), key.into()],
+            )
+            .map_err(journal_error)?
+            .run()
+            .await
+            .map_err(journal_error)?;
+        Ok(())
+    }
+}
+
+pub struct FinalJournal<'a> {
+    pub db: &'a Db,
+    pub job_id: &'a str,
+}
+
+impl PublicationJournal for FinalJournal<'_> {
+    async fn reserve(&self, key: &str) -> nzb_storage::Result<Option<String>> {
+        self.db
+            .sql(
+                "INSERT OR IGNORE INTO final_objects (job_id, object_key) VALUES (?, ?)",
+                &[self.job_id.into(), key.into()],
+            )
+            .map_err(journal_error)?
+            .run()
+            .await
+            .map_err(journal_error)?;
+        self.db
+            .sql(
+                "SELECT upload_id FROM final_uploads WHERE job_id = ? AND object_key = ?",
+                &[self.job_id.into(), key.into()],
+            )
+            .map_err(journal_error)?
+            .first(Some("upload_id"))
+            .await
+            .map_err(journal_error)
+    }
+
+    async fn record_upload(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {
+        self.db
+            .sql(
+                "INSERT INTO final_uploads (job_id, object_key, upload_id) VALUES (?, ?, ?)
+                 ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = excluded.upload_id",
+                &[self.job_id.into(), key.into(), upload_id.into()],
             )
             .map_err(journal_error)?
             .run()

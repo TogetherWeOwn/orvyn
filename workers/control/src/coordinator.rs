@@ -573,7 +573,9 @@ impl QueueCoordinator {
         }
         let objects: Vec<Upload> = db
             .sql(
-                "SELECT object_key, NULL AS upload_id FROM final_objects WHERE job_id = ? LIMIT 24",
+                "SELECT object_key, upload_id FROM final_objects
+                 LEFT JOIN final_uploads USING (job_id, object_key)
+                 WHERE final_objects.job_id = ? LIMIT 24",
                 &[id.into()],
             )?
             .all()
@@ -583,7 +585,7 @@ impl QueueCoordinator {
             return Ok(true);
         }
         let settings = crate::config::snapshot(&self.env, db, id).await?;
-        let r2 = self.env.bucket("COMPLETED")?;
+        let r2 = R2Store(self.env.bucket("COMPLETED")?);
         let s3 = match settings.destination {
             crate::config::Destination::R2 => None,
             crate::config::Destination::S3 { external } => Some(S3Store::new(
@@ -592,13 +594,20 @@ impl QueueCoordinator {
             )),
         };
         for entry in objects {
+            if let Some(upload_id) = entry.upload_id {
+                match &s3 {
+                    Some(store) => store.abort(&entry.object_key, &upload_id).await,
+                    None => r2.abort(&entry.object_key, &upload_id).await,
+                }
+                .map_err(|e| error(e.to_string()))?;
+            }
             if let Some(store) = &s3 {
                 store
                     .delete(&entry.object_key)
                     .await
                     .map_err(|e| error(e.to_string()))?;
             } else {
-                r2.delete(&entry.object_key).await?;
+                r2.0.delete(&entry.object_key).await?;
             }
             db.sql(
                 "DELETE FROM final_objects WHERE job_id = ? AND object_key = ?",
