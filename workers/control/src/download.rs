@@ -208,6 +208,9 @@ impl DurableObject for ProviderConnections {
             config::current(&self.env, &db),
         )?;
         let server = provider(&snapshot, batch.server)?;
+        if !current.server_enabled(server) {
+            return Ok(Response::empty()?.with_status(204));
+        }
         let cap = NonZeroU16::new(u16::from(
             server.connection_cap(snapshot.servers.iter().chain(&current.servers)),
         ))
@@ -443,6 +446,13 @@ async fn fetch_batch(
             .await
             .map_err(|err| error(err.to_string()))?;
     };
+    if result.status_code() == 204 {
+        return Ok(BatchResult {
+            replies: (0..ids.len()).map(|_| Reply::Missing).collect(),
+            bytes: 0,
+            blocked: true,
+        });
+    }
     if result.status_code() == 503 {
         return Ok(BatchResult {
             replies: (0..ids.len()).map(|_| Reply::Error).collect(),
@@ -526,28 +536,37 @@ struct ArticleSource<'a> {
     id: &'a str,
     servers: &'a [config::Server],
     cancel: &'a CancellationToken,
-    bandwidth: Option<(u64, config::Bandwidth)>,
+    controls: Option<(u64, config::Bandwidth, [bool; config::MAX_SERVERS])>,
 }
 
 impl ArticleSource<'_> {
-    async fn limit(&mut self) -> nzb_storage::Result<u32> {
+    async fn controls(&mut self) -> nzb_storage::Result<(u32, [bool; config::MAX_SERVERS])> {
         loop {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
             let now = worker::Date::now().as_millis();
-            let bandwidth = match self.bandwidth {
-                Some((at, state)) if now.saturating_sub(at) < 1_000 => state,
+            let (bandwidth, available) = match self.controls {
+                Some((at, state, available)) if now.saturating_sub(at) < 1_000 => {
+                    (state, available)
+                }
                 _ => {
-                    let state = config::live_bandwidth(self.env, self.db)
-                        .await
-                        .map_err(|_| download_error("could not read the bandwidth limit"))?;
-                    self.bandwidth = Some((now, state));
-                    state
+                    let (settings, limit) = futures_util::try_join!(
+                        config::current(self.env, self.db),
+                        self.db.speed_limit()
+                    )
+                    .map_err(|_| download_error("could not read the bandwidth limit"))?;
+                    let state = settings.bandwidth(limit, now);
+                    let mut available = [false; config::MAX_SERVERS];
+                    for (enabled, server) in available.iter_mut().zip(self.servers) {
+                        *enabled = settings.server_enabled(server);
+                    }
+                    self.controls = Some((now, state, available));
+                    (state, available)
                 }
             };
-            if !bandwidth.paused {
-                return Ok(bandwidth.bytes_per_second);
+            if !bandwidth.paused && available.contains(&true) {
+                return Ok((bandwidth.bytes_per_second, available));
             }
             self.wait(5_000).await?;
         }
@@ -588,7 +607,10 @@ impl ArticleSource<'_> {
             let lanes = connections.min(pending.len().div_ceil(DEPTH)).max(1);
             let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
             for wave in pending.chunks(batch * lanes) {
-                let global_limit = self.limit().await?;
+                let (global_limit, available) = self.controls().await?;
+                if !available[index] {
+                    break;
+                }
                 let start = worker::Date::now().as_millis();
                 let source = &*self;
                 let responses = join_all(wave.chunks(batch).map(|positions| async move {
@@ -649,7 +671,7 @@ impl ArticleSource<'_> {
                     } else {
                         remaining.saturating_sub(wait * u64::from(limit))
                     };
-                    limit = self.limit().await?;
+                    limit = self.controls().await?.0;
                 }
             }
         }
@@ -855,7 +877,7 @@ impl<'a> ArticleSource<'a> {
             id: context.id,
             servers,
             cancel: &context.cancel,
-            bandwidth: None,
+            controls: None,
         })
     }
 }

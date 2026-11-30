@@ -282,6 +282,22 @@ impl QueueCoordinator {
     }
 
     async fn tick(&self, db: &Db) -> Result<bool> {
+        let sealed = config::sealed_current(db).await?;
+        let mut settings = config::decode(&self.env, sealed.clone())?;
+        let schedule_time = worker::Date::now().as_millis();
+        if let Some(wait) =
+            crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?
+        {
+            self.wake(Duration::from_millis(
+                wait.saturating_sub(
+                    worker::Date::now()
+                        .as_millis()
+                        .saturating_sub(schedule_time),
+                )
+                .max(100),
+            ))
+            .await?;
+        }
         db.0.prepare("UPDATE jobs SET state = 'deleted', cleanup = 1 WHERE state = 'ingesting' AND created < unixepoch() - 600")
             .run().await?;
         let cleaning: Option<String> =
@@ -296,11 +312,12 @@ impl QueueCoordinator {
 
         let pending_notifications = integrations::deliver(&self.env, db).await?;
         let polled = integrations::poll(self, &self.env, db).await?;
-        let (manual_pause, settings, limit) = futures_util::try_join!(
-            db.paused(),
-            config::current(&self.env, db),
-            db.speed_limit()
-        )?;
+        let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
+        let quota_reached = settings.monthly_quota_bytes != 0
+            && crate::scheduler::state(db).await?.quota_enabled != 0
+            && crate::scheduler::monthly_bytes(db).await? >= settings.monthly_quota_bytes;
+        let servers_disabled =
+            !settings.servers.is_empty() && !settings.servers.iter().any(|server| server.enabled);
         let now = worker::Date::now().as_millis();
         let bandwidth = settings.bandwidth(limit, now);
         let delay = u64::from(settings.propagation_delay_seconds);
@@ -315,10 +332,11 @@ impl QueueCoordinator {
                 &format!("UPDATE jobs SET state = 'active', phase = 'Starting', running = 1,
                  started_at_ms = coalesce(started_at_ms, ?), download_rate = 0, rate_updated_ms = 0,
                  snapshot = CASE started WHEN 1 THEN snapshot ELSE (SELECT sealed FROM configuration WHERE id = 1) END
-                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' AND (started = 1 OR posted_at <= ?) ORDER BY {QUEUE_ORDER} LIMIT 1)
+                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued'
+                    AND (started = 1 OR (posted_at <= ? AND NOT ?)) ORDER BY {QUEUE_ORDER} LIMIT 1)
                  AND (SELECT paused FROM queue_control WHERE id = 1) = 0
                  RETURNING *"),
-                &[(now as f64).into(), (eligible as f64).into()],
+                &[(now as f64).into(), (eligible as f64).into(), u8::from(quota_reached || servers_disabled).into()],
             )?.first(None).await?
         };
         if let Some(job) = active {
@@ -341,9 +359,12 @@ impl QueueCoordinator {
                     .first::<String>(Some("id"))
                     .await?;
             if bandwidth.paused && !manual_pause && db.count(false, "").await? != 0 {
-                const HOUR_MS: u64 = 3_600_000;
-                let until_next_hour = HOUR_MS - worker::Date::now().as_millis() % HOUR_MS;
-                self.wake(Duration::from_millis(until_next_hour)).await?;
+                if let Some(edge) = settings.next_bandwidth_edge(now) {
+                    let delay = edge
+                        .saturating_sub(worker::Date::now().as_millis())
+                        .max(100);
+                    self.wake(Duration::from_millis(delay)).await?;
+                }
             }
             Ok(cleaning.is_some() || ingesting.is_some() || pending_notifications || polled)
         }

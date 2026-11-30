@@ -31,7 +31,7 @@ pub fn failure(message: &str, status: u16) -> Result<Response> {
     Ok(Response::from_json(&json!({"status": false, "error": message}))?.with_status(status))
 }
 
-fn success() -> Result<Response> {
+pub(crate) fn success() -> Result<Response> {
     Response::from_json(&json!({"status": true}))
 }
 
@@ -316,7 +316,14 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         }
         (Method::Post, "/api/benchmarks/run") => benchmarks::run(env).await,
         (Method::Get, "/api/settings") => {
-            Response::from_json(&config::current(env, &db).await?.without_secrets())
+            let sealed = config::sealed_current(&db).await?;
+            let revision = settings_revision(sealed.as_deref());
+            let mut response =
+                Response::from_json(&config::decode(env, sealed)?.without_secrets())?;
+            response
+                .headers_mut()
+                .set("x-settings-revision", &revision)?;
+            Ok(response)
         }
         (Method::Put, "/api/settings") => {
             let Ok(bytes) = bounded(request.stream()?, 48 * 1024).await else {
@@ -328,7 +335,15 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             let Ok(mut settings) = Settings::deserialize(&fields) else {
                 return failure("Invalid settings", 400);
             };
-            let previous = config::current(env, &db).await?;
+            let sealed = config::sealed_current(&db).await?;
+            if request
+                .headers()
+                .get("x-settings-revision")?
+                .is_some_and(|revision| revision != settings_revision(sealed.as_deref()))
+            {
+                return failure("Settings changed. Reload them before saving.", 412);
+            }
+            let previous = config::decode(env, sealed.clone())?;
             if fields.get("propagation_delay_seconds").is_none() {
                 settings.propagation_delay_seconds = previous.propagation_delay_seconds;
             }
@@ -343,13 +358,40 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("output").is_none() {
                 settings.output.clone_from(&previous.output);
             }
+            if fields.get("scheduled_actions").is_none() {
+                settings
+                    .scheduled_actions
+                    .clone_from(&previous.scheduled_actions);
+            }
+            if fields.get("monthly_quota_bytes").is_none() {
+                settings.monthly_quota_bytes = previous.monthly_quota_bytes;
+            }
+            if fields.get("alerts").is_none() {
+                settings.alerts.clone_from(&previous.alerts);
+            }
+            if let Some(servers) = fields.get("servers").and_then(Value::as_array) {
+                for (server, fields) in settings.servers.iter_mut().zip(servers) {
+                    if fields.get("enabled").is_none() {
+                        server.enabled = previous.server_enabled(server);
+                    }
+                }
+            }
             settings.reuse_secrets(&previous);
             if let Err(message) = settings.validate() {
                 return failure(message, 400);
             }
-            config::save(env, &db, &settings).await?;
-            coordinator::command(env, Command::Wake).await?;
-            success()
+            crate::admin::save(
+                env,
+                &db,
+                sealed.as_deref(),
+                &settings,
+                settings.scheduled_actions != previous.scheduled_actions,
+            )
+            .await
+        }
+        (Method::Get, "/api/warnings") => {
+            let settings = config::current(env, &db).await?;
+            crate::admin::warnings(&db, &settings.alerts).await
         }
         (Method::Post, "/api/jobs/retry") => {
             #[derive(Deserialize)]
@@ -436,8 +478,15 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             }
             Response::from_json(&db.audit(id).await?)
         }
+        (_, path) if path == "/api/admin" || path.starts_with("/api/admin/") => {
+            crate::admin::serve(request, env, &db, path, access).await
+        }
         _ => failure("Unknown API route", 404),
     }
+}
+
+fn settings_revision(sealed: Option<&str>) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(sealed.unwrap_or("").as_bytes()))
 }
 
 fn first_arg<'a>(params: &'a Params, keys: &[&str]) -> &'a str {

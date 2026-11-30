@@ -463,7 +463,7 @@ try {
   }
   for (const migration of [
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
-    "0005_download_robustness.sql",
+    "0005_download_robustness.sql", "0006_scheduled_actions.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -577,6 +577,127 @@ try {
   const wrongKey = await request("/api?mode=get_config&apikey=wrong&output=json");
   assert.equal(wrongKey.status, 401);
   assert.equal((await wrongKey.json()).status, false);
+  const configuration = await request("/api/settings", { headers: { "X-API-Key": key } });
+  const revision = configuration.headers.get("x-settings-revision");
+  assert.ok(revision);
+  const proxyPassword = randomBytes(12).toString("base64url");
+  const storageSecret = randomBytes(24).toString("base64url");
+  const scheduled = {
+    ...settings,
+    destination: {
+      kind: "s3",
+      external: {
+        endpoint: "https://s3.example.net", bucket: "test-outputs", region: "auto",
+        access_key: "fixture-access", secret_key: storageSecret, virtual_hosted: true,
+      },
+    },
+    servers: [{
+      ...settings.servers[1], enabled: false, connections: 1, tier: 7, bytes_per_second: 65_537,
+      transport: {
+        mode: "socks5",
+        proxy: { host: "proxy.example.net", port: 1080, login: { username: "proxy-user", password: proxyPassword } },
+      },
+    }],
+    propagation_delay_seconds: 25,
+    global_bytes_per_second: 750_001,
+    monthly_quota_bytes: 9_007_199_254_740_991,
+    bandwidth_schedules: [
+      { days: [0, 1, 2, 3, 4, 5, 6], start_hour: 0, end_hour: 24, action: "throttle", bytes_per_second: 123_456 },
+      { days: [0, 1, 2, 3, 4, 5, 6], start_minute: 0, end_minute: 1440, action: "pause", enabled: false },
+    ],
+    scheduled_actions: [{ days: [2], minute: 85, action: "enable_server", host: "news.example.net", port: 563, enabled: false }],
+    alerts: { failures: true, completions: true, categories: ["tv"] },
+  };
+  await api("/api/settings", { method: "PUT", headers: { "X-Settings-Revision": revision }, body: JSON.stringify(scheduled) });
+  const redacted = await api("/api/settings");
+  assert.deepEqual(redacted.destination, {
+    ...scheduled.destination, external: { ...scheduled.destination.external, secret_key: "" },
+  });
+  assert.deepEqual(redacted.servers, scheduled.servers.map((server) => ({
+    ...server,
+    transport: {
+      ...server.transport, proxy: {
+        ...server.transport.proxy, login: { username: "proxy-user", password: "" },
+      },
+    },
+  })));
+  assert.deepEqual(redacted.scheduled_actions, scheduled.scheduled_actions);
+  assert.deepEqual(redacted.alerts, scheduled.alerts);
+  assert.equal(redacted.propagation_delay_seconds, 25);
+  assert.equal(redacted.monthly_quota_bytes, scheduled.monthly_quota_bytes);
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 123_456);
+  assert.equal((await request("/api/settings", {
+    method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(settings),
+  })).status, 412);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
+  assert.equal((await request("/api/admin/backup", { method: "POST" })).status, 401);
+  await api("/api/admin/backup", { method: "POST" });
+  await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  assert.equal((await api("/api/admin")).settings_locked, true);
+  assert.equal((await request("/api/settings", {
+    method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(settings),
+  })).status, 423);
+  assert.equal((await request("/api/admin/restore", {
+    method: "POST", headers: { "X-API-Key": key },
+  })).status, 423);
+  await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: false }) });
+  // Keep the NNTP credential available while changing the rest of the settings.
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    ...settings, servers: inputConfig.servers,
+  }) });
+  await api("/api/admin/restore", { method: "POST" });
+  assert.deepEqual(await api("/api/settings"), redacted);
+
+  await api("/api?mode=pause");
+  const day = new Date(Date.now() - 2 * 86_400_000);
+  await db.batch([
+    db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, failure, finished) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind("schedule-failed", "Schedule failure", "tv", 0, 1, "failed", "Fixture failure", Math.floor(day / 1000)),
+    db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind("schedule-held", "Schedule hold", "tv", 0, 1, "queued"),
+  ]);
+  assert.deepEqual((await api("/api/warnings")).alerts.map((alert) => alert.failure), ["Fixture failure"]);
+  // Allow enough time within the UTC minute for the coordinator alarm to run.
+  const millisIntoMinute = Date.now() % 60_000;
+  if (millisIntoMinute > 57_000) {
+    await setTimeout(60_000 - millisIntoMinute + 25);
+  }
+  const now = new Date();
+  const slot = { days: [now.getUTCDay()], minute: now.getUTCHours() * 60 + now.getUTCMinutes() };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    ...redacted,
+    scheduled_actions: [
+      { ...slot, action: "pause_all" },
+      { ...slot, action: "resume_downloads" },
+      { ...slot, action: "pause_priority", priority: 0 },
+      { ...slot, action: "resume_category", category: "tv" },
+      { ...slot, action: "pause_category", category: "tv" },
+      { ...slot, action: "enable_server", host: "news.example.net", port: 563 },
+      { ...slot, action: "backup_settings" },
+      { ...slot, action: "disable_server", host: "news.example.net", port: 563 },
+      { ...slot, action: "hide_failed", age_days: 1 },
+      { ...slot, action: "disable_quota" },
+    ],
+  }) });
+  await until(async () => !(await api("/api/admin")).quota_enabled);
+  const controls = await api("/api/admin");
+  assert.equal(controls.post_processing_paused, true);
+  assert.ok(controls.backup_at);
+  assert.equal((await api("/api/jobs")).paused, false);
+  assert.equal((await api("/api/settings")).servers[0].enabled, false);
+  assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = 'schedule-held'").first()).state, "paused");
+  assert.deepEqual((await api("/api/warnings")).alerts, []);
+  await api("/api/admin/restore", { method: "POST" });
+  assert.equal((await api("/api/settings")).servers[0].enabled, true, "backup captures state at its place in the action list");
+  await until(async () => (await db.prepare("SELECT cleanup FROM jobs WHERE id = 'schedule-failed'").first()).cleanup === 0);
+  await db.batch([
+    db.prepare("DELETE FROM job_audit WHERE job_id IN ('schedule-failed', 'schedule-held')"),
+    db.prepare("DELETE FROM jobs WHERE id IN ('schedule-failed', 'schedule-held')"),
+  ]);
+  await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: false }) });
+  await api("/api/admin/quota", { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, servers: inputConfig.servers }) });
+  console.log("Settings round trips, credential redaction, scheduler, alerts and administrative controls passed");
   assert.equal((await api("/api?mode=fullstatus")).status.complete_dir, "/media/incoming");
   assert.deepEqual(await api("/api?mode=get_scripts"), { scripts: [] });
 
@@ -621,7 +742,11 @@ try {
   assert.equal(resumedMove.priority, "1");
   assert.equal(resumedMove.status, "Queued");
   await api(`/api?mode=queue&name=delete&value=${moved},${low}`);
+  await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   await api("/api?mode=resume");
+  await until(async () => (await api("/api/jobs")).queue.some((entry) =>
+    entry.id === job && entry.phase === "Waiting for post-processing"));
+  await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: false }) });
 
   const result = await finished(job);
   const history = (await arr("history", { start: 0, limit: 20, category: "tv" })).history.slots;

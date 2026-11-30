@@ -1,6 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 
 mod access;
+mod admin;
 mod api;
 mod benchmarks;
 mod config;
@@ -12,6 +13,7 @@ mod outbound;
 mod output;
 mod pipeline;
 mod runtime;
+mod scheduler;
 mod staging;
 mod window;
 

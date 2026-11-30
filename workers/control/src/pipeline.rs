@@ -179,16 +179,30 @@ impl Pipeline {
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         let db = Db::new(&self.env)?;
-        let active = db
-            .job(&self.id)
-            .await?
-            .ok_or_else(|| error("job unavailable"))?;
-        if active.state == "cancelling" {
-            return Ok(None);
-        }
-        if active.running == 0 {
-            return Err(error("waiting for the job to regain the queue slot"));
-        }
+        let post_processing = matches!(
+            name,
+            "Verifying and repairing" | "Extracting archives" | "Preparing output" | "Publishing"
+        );
+        let active = loop {
+            let active = db
+                .job(&self.id)
+                .await?
+                .ok_or_else(|| error("job unavailable"))?;
+            if active.state == "cancelling" {
+                return Ok(None);
+            }
+            if active.running == 0 {
+                return Err(error("waiting for the job to regain the queue slot"));
+            }
+            if !post_processing || !crate::scheduler::post_processing_paused(&db).await? {
+                break active;
+            }
+            if active.phase != "Waiting for post-processing" {
+                db.progress(&self.id, "Waiting for post-processing", active.done_bytes)
+                    .await?;
+            }
+            Delay::from(Duration::from_secs(10)).await;
+        };
         db.progress(&self.id, name, active.done_bytes).await?;
         let context = Phase {
             db: &db,
@@ -642,6 +656,10 @@ impl Pipeline {
         direct: bool,
         output_planning: bool,
     ) -> Result<Option<bool>> {
+        if direct && crate::scheduler::post_processing_paused(&Db::new(&self.env)?).await? {
+            // The normal extraction phase will use the complete staged archive after resume.
+            return Ok(Some(false));
+        }
         self.phase(
             if direct {
                 "Direct Unpack"
@@ -982,7 +1000,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             } else {
                 format!("PAR2 verification after recovery {round}")
             };
-            let Some(verified) = step(workflow, &name, {
+            let Some(verified) = step_with_timeout(workflow, &name, "7 days", {
                 let (pipeline, downloads, parity_hints) = (
                     pipeline.clone(),
                     state.artifacts.clone(),
@@ -1084,17 +1102,23 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             continue;
         }
         let scope = format!("{}-unpack{position}", pipeline.id);
-        let Some(unpacked) = step(workflow, &format!("extract archive {position}"), {
-            let (pipeline, scope, archive) = (pipeline.clone(), scope.clone(), archive.clone());
-            move || {
-                let (pipeline, archive, scope) = (pipeline.clone(), archive.clone(), scope.clone());
-                async move {
-                    pipeline
-                        .unpack(&scope, Unpack::Ready(&archive), false, output_planning)
-                        .await
+        let Some(unpacked) = step_with_timeout(
+            workflow,
+            &format!("extract archive {position}"),
+            "7 days",
+            {
+                let (pipeline, scope, archive) = (pipeline.clone(), scope.clone(), archive.clone());
+                move || {
+                    let (pipeline, archive, scope) =
+                        (pipeline.clone(), archive.clone(), scope.clone());
+                    async move {
+                        pipeline
+                            .unpack(&scope, Unpack::Ready(&archive), false, output_planning)
+                            .await
+                    }
                 }
-            }
-        })
+            },
+        )
         .await?
         else {
             return Ok(cancelled);
@@ -1111,7 +1135,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     if output_planning {
-        let Some(prepared) = step(workflow, "prepare publication", {
+        let Some(prepared) = step_with_timeout(workflow, "prepare publication", "7 days", {
             let (pipeline, singles, scopes) = (pipeline.clone(), singles.clone(), scopes.clone());
             move || {
                 let (pipeline, singles, scopes) =
@@ -1139,7 +1163,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
     }
-    let Some(mut output) = step(workflow, "publish standalone files", {
+    let Some(mut output) = step_with_timeout(workflow, "publish standalone files", "7 days", {
         let pipeline = pipeline.clone();
         move || {
             let (pipeline, singles) = (pipeline.clone(), singles.clone());
@@ -1158,20 +1182,25 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     };
     for (position, scope) in scopes.into_iter().enumerate() {
-        let Some(path) = step(workflow, &format!("publish archive {position}"), {
-            let pipeline = pipeline.clone();
-            move || {
-                let (pipeline, scope) = (pipeline.clone(), scope.clone());
-                async move {
-                    let scope = if output_planning {
-                        publication::scope(&pipeline.id, position + 1)
-                    } else {
-                        scope
-                    };
-                    pipeline.output(Some(&scope), Vec::new()).await
+        let Some(path) = step_with_timeout(
+            workflow,
+            &format!("publish archive {position}"),
+            "7 days",
+            {
+                let pipeline = pipeline.clone();
+                move || {
+                    let (pipeline, scope) = (pipeline.clone(), scope.clone());
+                    async move {
+                        let scope = if output_planning {
+                            publication::scope(&pipeline.id, position + 1)
+                        } else {
+                            scope
+                        };
+                        pipeline.output(Some(&scope), Vec::new()).await
+                    }
                 }
-            }
-        })
+            },
+        )
         .await?
         else {
             return Ok(cancelled);

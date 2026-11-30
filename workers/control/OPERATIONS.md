@@ -423,3 +423,42 @@ Atom ID, with its link as a fallback. Unavailable NZBs back off for an hour.
    same download ID in Radarr's history and verify the size or SHA-256 of the
    file it put in the library. Stop the temporary client and gateway, revoke
    test credentials and remove the test data.
+
+## Dashboard scheduling and administration
+
+Settings use UTC. Bandwidth windows accept minute offsets from midnight and
+continue to accept existing hour-based rules. The last enabled matching window
+wins. An end offset of 1440 is midnight at the end of the start day. The
+scheduler runs enabled events in saved order once per UTC minute. It can recover
+events from the previous 15 minutes after an alarm interruption. Download
+resume clears the persistent queue pause, while active bandwidth windows still
+apply. Post-processing pause takes effect before the next verification,
+extraction, or publication step. A job waiting in that phase keeps its queue slot.
+
+The monthly quota counts completed download bytes within the current UTC month,
+including hidden history. When it reaches the configured limit, the queue holds
+new jobs. Jobs already started can finish. This quota can be enabled or disabled
+under Access and administration or set by a scheduled action.
+
+GET /api/settings returns redacted settings and an X-Settings-Revision header.
+Send that revision header on PUT to protect against concurrent changes. Blank
+credential fields reuse saved credentials when their endpoint and identity match.
+
+The Access and administration panel shows the current Cloudflare Access mode
+and links to Access sign-out. Manage Access identities, sessions and automation
+tokens in Cloudflare Zero Trust. The settings lock blocks settings edits and
+restore. Scheduled actions and queue controls continue to run. The lock uses
+the same Access and API key requirements as the other administrative controls.
+When a manual queue or quota change overlaps a scheduled action, the last
+committed change determines the state.
+
+A manual or scheduled settings backup replaces the latest encrypted settings
+copy in D1. Restore uses the deployment's configuration encryption key and
+replaces the saved configuration, including credentials and schedules. The
+backup covers settings only. History actions that hide old jobs preserve
+completed objects.
+
+Deploy the corresponding control and article Worker versions together. Before
+rolling back to a release that accepts hour-based bandwidth windows, restore
+a pre-upgrade settings copy or remove the minute-based windows while the new
+Worker is active. Keep the additive D1 migration in place.

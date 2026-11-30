@@ -14,6 +14,7 @@
     <nav aria-label="Dashboard" id="navigation" hidden>
       <a href="#queue" aria-current="page">Queue</a>
       <a href="#history">History</a>
+      <a href="#warnings">Warnings</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#settings">Settings</a>
     </nav>
@@ -58,8 +59,8 @@
         </form>
       </div>
       <div class="card table-card">
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Download jobs">
-          <table>
+        <div class="table-wrapper jobs-table" tabindex="0" role="region" aria-label="Download jobs">
+          <table role="table">
             <thead><tr><th scope="col">Download</th><th scope="col">State</th><th scope="col">Progress</th><th scope="col">Actions</th></tr></thead>
             <tbody id="queue-rows"></tbody>
           </table>
@@ -108,14 +109,28 @@
       <div class="section-heading">
         <div><h1 id="history-heading" tabindex="-1">Download history</h1><p>Recent completed and failed downloads.</p></div>
       </div>
+      <div class="form-grid history-filters">
+        <label>Find a download <input id="history-search" type="search" placeholder="Name or category"></label>
+        <label>Result <select id="history-state">
+          <option value="">All results</option><option value="completed">Completed</option><option value="failed">Failed</option>
+        </select></label>
+      </div>
       <div class="card table-card">
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent downloads">
-          <table>
+        <div class="table-wrapper jobs-table" tabindex="0" role="region" aria-label="Recent downloads">
+          <table role="table">
             <thead><tr><th scope="col">Download</th><th scope="col">Result</th><th scope="col">Finished</th><th scope="col">Actions</th></tr></thead>
             <tbody id="history-rows"></tbody>
           </table>
         </div>
       </div>
+    </section>
+
+    <section id="warnings" hidden aria-labelledby="warnings-heading">
+      <div class="section-heading">
+        <div><h1 id="warnings-heading" tabindex="-1">Warnings</h1><p>Recent download failures and configured dashboard alerts.</p></div>
+      </div>
+      <p id="warnings-status" role="status"></p>
+      <ul id="warning-items" class="warning-items"></ul>
     </section>
 
     <section id="benchmarks" hidden aria-labelledby="benchmarks-heading">
@@ -146,9 +161,35 @@
 
     <section id="settings" hidden aria-labelledby="settings-heading">
       <div class="section-heading">
-        <div><h1 id="settings-heading" tabindex="-1">Settings</h1><p>Bandwidth changes also apply to running downloads.</p></div>
+        <h1 id="settings-heading" tabindex="-1">Settings</h1>
+      </div>
+      <div class="card settings-card">
+        <h2>Access and administration</h2>
+        <p id="admin-access"></p>
+        <p class="help">Manage identities, sessions and service tokens in Cloudflare Zero Trust. The API key is a Worker secret.</p>
+        <a id="access-logout" href="/cdn-cgi/access/logout" hidden>Sign out of Cloudflare Access</a>
+        <p id="settings-lock-status" class="help"></p>
+        <div class="actions admin-actions">
+          <button id="settings-lock" class="neutral" type="button" disabled>Lock settings</button>
+          <button id="settings-reload" class="neutral" type="button">Reload settings</button>
+        </div>
+        <h3>Settings backup</h3>
+        <p id="backup-status" class="help"></p>
+        <div class="actions admin-actions">
+          <button id="backup-settings" class="neutral" type="button" disabled>Back up now</button>
+          <button id="restore-settings" class="neutral" type="button" disabled>Restore backup</button>
+        </div>
+        <h3>Download controls</h3>
+        <p class="help">A job waiting for post-processing holds the queue until it resumes.</p>
+        <p id="quota-status" class="help"></p>
+        <div class="actions admin-actions">
+          <button id="post-processing-pause" class="neutral" type="button" disabled>Pause post-processing</button>
+          <button id="quota-toggle" class="neutral" type="button" disabled>Disable quota</button>
+        </div>
       </div>
       <form id="settings-form" aria-labelledby="settings-heading" action="/api/settings" method="post">
+        <fieldset id="settings-fields" class="settings-fields">
+          <legend class="visually-hidden">Editable settings</legend>
         <div class="card settings-card">
           <h2>Completed downloads</h2>
           <fieldset class="choices">
@@ -180,24 +221,53 @@
         </div>
         <div class="card settings-card">
           <div class="section-heading">
-            <div><h2>Usenet servers</h2><p>Lower server tiers are tried first. Servers in the same tier follow list order.</p></div>
+            <div><h2>Usenet servers</h2><p>Tier 0 is primary. Higher tiers are backups. Set the connection cap within your provider account limit.</p></div>
             <button id="add-server" type="button" class="neutral">Add server</button>
           </div>
           <p id="servers-empty">Add a server to start downloading.</p>
           <div id="servers"></div>
+          <h3>Saved server statistics</h3>
+          <p id="server-stats-status" class="help" role="status"></p>
+          <ul id="server-stats" class="server-stats"></ul>
         </div>
         <div class="card settings-card">
           <h2>Bandwidth</h2>
-          <div class="field">
-            <label for="global-bandwidth">Baseline cap (KiB/s)</label>
-            <input id="global-bandwidth" name="global_bandwidth" type="number" min="0" max="4194303.9990234375" step="any" required>
-            <small>Enter 0 for unlimited.</small>
+          <div class="form-grid">
+            <label>Baseline cap (KiB/s)
+              <input name="global_bandwidth" type="number" min="0" max="4194303.9990234375" step="any" required>
+              <small>Enter 0 for unlimited.</small>
+            </label>
+            <label>Propagation delay (seconds)
+              <input name="propagation_delay_seconds" type="number" min="0" max="604800" required>
+              <small>Wait at least this long after the Usenet posting date.</small>
+            </label>
+            <label>Monthly quota (GiB)
+              <input name="monthly_quota" type="number" min="0" max="8388607.999999999" step="any" required>
+              <small>Hold new jobs after completed downloads reach this quota. Resets at the start of each UTC month. Enter 0 for unlimited.</small>
+            </label>
           </div>
           <div class="section-heading schedule-heading">
-            <div><h2>Bandwidth schedules</h2><p>Hours are in UTC. The last matching schedule applies. An earlier end hour continues into the next day.</p></div>
+            <div><h2>Bandwidth schedules</h2><p>Times are in UTC. The last matching window applies. An earlier end time continues into the next day. Midnight to midnight covers a full day.</p></div>
             <button id="add-schedule" class="neutral" type="button">Add schedule</button>
           </div>
           <div id="schedules"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <div><h2>Scheduled actions</h2><p>Actions run at the selected UTC minute in list order. Pause, server and quota changes stay in effect until changed.</p></div>
+            <button id="add-action" class="neutral" type="button">Add action</button>
+          </div>
+          <div id="scheduled-actions"></div>
+        </div>
+        <div class="card settings-card">
+          <h2>Dashboard alerts</h2>
+          <label class="check"><input type="checkbox" name="alert_failures" checked> Download failures</label>
+          <label class="check"><input type="checkbox" name="alert_completions"> Completed downloads</label>
+          <div class="field">
+            <label for="alert-categories">Alert categories</label>
+            <input id="alert-categories" name="alert_categories" aria-describedby="alert-help">
+            <small id="alert-help">Separate category names with commas, or leave blank for all categories.</small>
+          </div>
         </div>
         <div class="card settings-card">
           <h2>Category defaults</h2>
@@ -292,6 +362,7 @@
         </div>
         <p class="help">Leave a saved password or secret key blank to keep it.</p>
         <button type="submit">Save settings</button>
+        </fieldset>
       </form>
     </section>
   </main>
@@ -350,9 +421,7 @@
     </fieldset>
   </template>
 
-  <template id="schedule-template">
-    <fieldset class="server">
-      <legend>Schedule</legend>
+  <template id="weekdays-template">
       <fieldset class="choices">
         <legend>Start days (UTC)</legend>
         <label><input type="checkbox" name="schedule_day" value="0"> Sun</label>
@@ -363,9 +432,16 @@
         <label><input type="checkbox" name="schedule_day" value="5"> Fri</label>
         <label><input type="checkbox" name="schedule_day" value="6"> Sat</label>
       </fieldset>
+  </template>
+
+  <template id="schedule-template">
+    <fieldset class="server">
+      <legend>Bandwidth schedule</legend>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+      <div class="weekdays"></div>
       <div class="form-grid">
-        <label>Start hour <input name="start_hour" type="number" min="0" max="23" value="0" required></label>
-        <label>End hour <input name="end_hour" type="number" min="0" max="24" value="24" required></label>
+        <label>Start time (UTC) <input name="start_time" type="time" value="00:00" required></label>
+        <label>End time (UTC) <input name="end_time" type="time" value="00:00" required></label>
         <label>Action <select name="schedule_action">
           <option value="throttle">Limit speed</option><option value="pause">Pause downloads</option>
           <option value="resume">Restore baseline</option>
@@ -376,17 +452,52 @@
     </fieldset>
   </template>
 
+  <template id="action-template">
+    <fieldset class="server">
+      <legend>Scheduled action</legend>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+      <div class="weekdays"></div>
+      <div class="form-grid">
+        <label>Time (UTC) <input name="action_time" type="time" required></label>
+        <label>Action <select name="action">
+          <option value="pause_downloads">Pause downloads</option>
+          <option value="resume_downloads">Resume downloads</option>
+          <option value="pause_all">Pause downloads and post-processing</option>
+          <option value="pause_post_processing">Pause post-processing</option>
+          <option value="resume_post_processing">Resume post-processing</option>
+          <option value="enable_server">Enable server</option>
+          <option value="disable_server">Disable server</option>
+          <option value="backup_settings">Back up settings</option>
+          <option value="hide_completed">Hide old completed jobs</option>
+          <option value="hide_failed">Hide old failed jobs</option>
+          <option value="enable_quota">Enable quota</option>
+          <option value="disable_quota">Disable quota</option>
+          <option value="pause_priority">Pause jobs by priority</option>
+          <option value="resume_priority">Resume jobs by priority</option>
+          <option value="pause_category">Pause jobs by category</option>
+          <option value="resume_category">Resume jobs by category</option>
+        </select></label>
+        <label>Saved server <select name="action_server" required></select></label>
+        <label>Category <select name="action_category" required></select></label>
+        <label>Priority <select name="priority"><option value="-1">Low</option><option value="0">Normal</option><option value="1">High</option></select></label>
+        <label>Older than (days) <input name="age_days" type="number" min="1" max="3650" value="30" required></label>
+      </div>
+      <button type="button" class="neutral compact remove-item">Remove action</button>
+    </fieldset>
+  </template>
+
   <template id="server-template">
     <fieldset class="server">
       <legend>Usenet server</legend>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
       <div class="form-grid">
         <label>Host <input name="host" required spellcheck="false"></label>
         <label>TLS port <input name="port" type="number" min="1" max="65535" value="563" required></label>
         <label>Username <input name="username" autocomplete="username" spellcheck="false"></label>
         <label>Password <input name="password" type="password" autocomplete="new-password"></label>
         <label>Priority tier (0 first, 7 last) <input name="tier" type="number" min="0" max="7" value="0" required></label>
-        <label>Concurrent connections <input name="connections" type="number" min="1" max="4" value="2" required></label>
-        <label>Rate limit (KiB/s, 0 for unlimited) <input name="rate" type="number" min="0" max="4194303" value="0" required></label>
+        <label>Concurrent connections <input name="connections" type="number" min="1" max="4" value="1" required></label>
+        <label>Rate limit (KiB/s, 0 for unlimited) <input name="rate" type="number" min="0" max="4194303.9990234375" step="any" value="0" required></label>
       </div>
       <fieldset class="choices mode">
         <legend>Transport</legend>
