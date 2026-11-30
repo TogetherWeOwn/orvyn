@@ -316,7 +316,12 @@ async fn poll_feed(
             FeedSelection::FetchForSize => select_item(&item, &rules, Some(index.total_bytes())),
             selection => selection,
         };
+        let finish_item = db.sql(
+            "UPDATE feed_items SET retry_after = 0 WHERE feed = ? AND item = ?",
+            &item_key,
+        )?;
         let FeedSelection::Accept(filter) = selection else {
+            finish_item.run().await?;
             continue;
         };
         let mut names = [item.title.as_str(), filename.as_str(), "Download"];
@@ -358,12 +363,7 @@ async fn poll_feed(
             URL_SAFE_NO_PAD.encode(&identity.finalize()[..16])
         );
         queue.add(db, job).await?;
-        db.sql(
-            "UPDATE feed_items SET retry_after = 0 WHERE feed = ? AND item = ?",
-            &item_key,
-        )?
-        .run()
-        .await?;
+        finish_item.run().await?;
     }
     Ok(())
 }

@@ -235,9 +235,10 @@ async function outbound(request) {
         <item><title>Fixture Movie large</title><guid>large</guid><category>Movies</category><enclosure url="/excluded-large.nzb" length="2000001"/></item>
         <item><title>Documentary</title><guid>wrong-title</guid><category>Movies</category><enclosure url="/excluded-title.nzb" length="1000000"/></item>
         <item><title>Size from Index</title><guid>size-from-index</guid><category>Movies</category><enclosure url="/sized.nzb"/></item>
+        <item><title>Size rejected after fetch</title><guid>size-rejected</guid><category>Movies</category><enclosure url="/size-rejected.nzb"/></item>
       </channel></rss>`);
     }
-    if (url.pathname === "/feed.nzb" || url.pathname === "/sized.nzb" || url.pathname.startsWith("/excluded-")) {
+    if (["/feed.nzb", "/sized.nzb", "/size-rejected.nzb"].includes(url.pathname) || url.pathname.startsWith("/excluded-")) {
       feedRequests.push(url.pathname);
     }
     if (url.pathname === "/sized.nzb") return new Response(index(["feed-sized"]));
@@ -953,6 +954,7 @@ try {
       { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
       { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
       { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100 },
+      { action: "accept", include: "Size rejected after fetch", min_bytes: 1_000_000 },
       { action: "require", category_pattern: "^(movies|2040)$" },
       { action: "reject", title_pattern: "\\bsample\\b" },
       { action: "reject", disabled: true },
@@ -1042,6 +1044,7 @@ try {
   assert.equal(decisions["Fixture Movie sample"].result, "rejected");
   assert.equal(decisions["Fixture Movie category"].result, "required_rule_failed");
   assert.equal(decisions["Size from Index"].result, "needs_size");
+  assert.equal(decisions["Size rejected after fetch"].result, "needs_size");
   assert.ok(!JSON.stringify(entries).includes(".nzb"));
   assert.equal(await db.prepare("SELECT count(*) AS count FROM feed_items").first("count"), 0);
   assert.deepEqual(feedRequests.splice(0), ["/disabled.xml", "/rss.xml"]);
@@ -1086,6 +1089,9 @@ try {
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
   assert.equal(feedEvent.failure, undefined);
+  const rejectedItem = createHash("sha256").update("size-rejected").digest("base64url");
+  await db.prepare("UPDATE feed_items SET retry_after = 1 WHERE item = ? AND retry_after > 0")
+    .bind(rejectedItem).run();
   await db.prepare("UPDATE feed_poll SET next_poll = CAST(unixepoch() / ?1 AS INTEGER) * ?1")
     .bind(settings.feed_poll_minutes * 60).run();
   await runSweep(Date.now());
@@ -1095,7 +1101,9 @@ try {
   await until(() => notifications.find(([delivery]) => delivery === `${passwordJob}-tv-only`));
   assert.ok(notifications.every(([delivery]) => delivery !== `${feed.nzo_id}-tv-only` && !delivery.endsWith("-muted")));
   assert.equal((await api("/api?mode=history")).history.slots.filter((job) => job.name === "feed").length, 1);
-  assert.deepEqual(feedRequests, ["/rss.xml", "/rss.xml", "/feed.nzb", "/sized.nzb", "/rss.xml"]);
+  assert.deepEqual(feedRequests, ["/rss.xml", "/rss.xml", "/feed.nzb", "/sized.nzb", "/size-rejected.nzb", "/rss.xml"]);
+  assert.equal(await db.prepare("SELECT retry_after FROM feed_items WHERE item = ?")
+    .bind(rejectedItem).first("retry_after"), 0);
 
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
   const failed = await finished(retry);
