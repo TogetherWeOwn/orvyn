@@ -8,6 +8,7 @@ mod config;
 mod coordinator;
 mod db;
 mod download;
+mod inbox;
 mod indexers;
 mod integrations;
 mod outbound;

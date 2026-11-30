@@ -49,6 +49,7 @@ pub enum Action {
     EnableServer { host: String, port: u16 },
     DisableServer { host: String, port: u16 },
     BackupSettings,
+    PollFeeds,
     HideCompleted { age_days: u16 },
     HideFailed { age_days: u16 },
     EnableQuota,
@@ -304,6 +305,10 @@ async fn apply(
                 }
                 continue;
             }
+            PollFeeds => guarded(
+                "UPDATE feed_poll SET next_poll = 0 WHERE id = 1 AND @guard",
+                &[],
+            )?,
             BackupSettings => {
                 let snapshot = if changed_servers {
                     config::encode(env, settings)?

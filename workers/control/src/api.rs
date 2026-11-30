@@ -125,7 +125,7 @@ fn authorized(expected: Option<&str>, supplied: Option<&str>) -> bool {
     }
 }
 
-fn arg<'a>(params: &'a Params, key: &str) -> &'a str {
+pub(crate) fn arg<'a>(params: &'a Params, key: &str) -> &'a str {
     params.get(key).map_or("", String::as_str)
 }
 
@@ -137,6 +137,13 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
     let db = Db::new(env)?;
     match (mode, arg(&params, "name")) {
         ("version", _) => Response::from_json(&json!({"version": CLIENT_VERSION})),
+        ("rss_now", _) => {
+            coordinator::command(env, Command::PollFeeds).await?;
+            success()
+        }
+        ("nzbsearch", "" | "caps" | "download") | ("config", "test_indexer") => {
+            crate::indexers::compatible(env, &db, &params).await
+        }
         ("auth", _) => Response::from_json(&json!({"auth": "apikey"})),
         ("addfile", _) if req.method() == Method::Post => ingest(req, env, params, false).await,
         ("addurl", _) => ingest(req, env, params, true).await,
@@ -555,6 +562,12 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("feed_poll_minutes").is_none() {
                 settings.feed_poll_minutes = previous.feed_poll_minutes;
             }
+            if fields.get("enable_nzbsearch").is_none() {
+                settings.enable_nzbsearch = previous.enable_nzbsearch;
+            }
+            if fields.get("inbox").is_none() {
+                settings.inbox.clone_from(&previous.inbox);
+            }
             if fields.get("indexers").is_none() {
                 settings.indexers.clone_from(&previous.indexers);
             }
@@ -595,6 +608,15 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                         }
                         if fields.get("post_processing").is_none() {
                             feed.post_processing = old.post_processing;
+                        }
+                        if fields.get("alternate_urls").is_none() {
+                            feed.alternate_urls.clone_from(&old.alternate_urls);
+                        }
+                        if fields.get("fetch_duplicates").is_none() {
+                            feed.fetch_duplicates = old.fetch_duplicates;
+                        }
+                        if fields.get("title_cleanup").is_none() {
+                            feed.title_cleanup.clone_from(&old.title_cleanup);
                         }
                         if fields.get("prefer_filename").is_none() {
                             feed.prefer_filename = old.prefer_filename;
@@ -717,25 +739,16 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             coordinator::command(env, Command::PollFeeds).await?;
             success()
         }
-        (Method::Post, "/api/feeds/preview") => {
-            #[derive(Deserialize)]
-            struct Preview {
-                name: String,
+        (Method::Post, "/api/inbox/scan") => {
+            if config::current(env, &db).await?.inbox.is_none() {
+                return failure("Enable the managed inbox before scanning", 409);
             }
-            let Ok(bytes) = bounded(request.stream()?, 4096).await else {
-                return failure("Feed preview request exceeds the size limit", 413);
-            };
-            let Ok(preview) = serde_json::from_slice::<Preview>(&bytes) else {
-                return failure("Provide a saved feed name", 400);
-            };
-            let settings = config::current(env, &db).await?;
-            let Some(feed) = settings.feeds.iter().find(|feed| feed.name == preview.name) else {
-                return failure("Unknown feed", 404);
-            };
-            match integrations::preview_feed(feed).await {
-                Ok(preview) => Response::from_json(&preview),
-                Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
-            }
+            coordinator::command(env, Command::ScanInbox).await?;
+            success()
+        }
+        (Method::Post, "/api/feeds/preview" | "/api/feeds/grab" | "/api/feeds/activity")
+        | (Method::Delete, "/api/feeds/activity") => {
+            integrations::serve_feed(request, env, &db, path).await
         }
         (Method::Get, "/api/media-client") => {
             let settings = config::current(env, &db).await?;

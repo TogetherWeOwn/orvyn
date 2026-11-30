@@ -297,9 +297,10 @@ async function outbound(request) {
     }
     assert.equal(url.searchParams.get("t"), "search");
     assert.equal(url.searchParams.get("q"), "Fixture & Movies");
-    assert.equal(url.searchParams.get("cat"), "2040");
+    assert.ok(["2040", "2040,2050"].includes(url.searchParams.get("cat")));
     assert.equal(url.searchParams.get("limit"), "25");
-    return new Response(`<rss><channel>
+    return new Response(`<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+      <newznab:response offset="0" total="42"/>
       <item><title>Fixture Search Release</title><guid>guid-containing-${indexerKey}</guid><enclosure url="/release.nzb?credential=fixture" length="1234"/></item>
       <item><title>Redirected release</title><guid>redirected</guid><enclosure url="/redirect.nzb"/></item>
       <item><title>Invalid download origin</title><guid>invalid</guid><enclosure url="https://offsite.example.net/release.nzb"/></item>
@@ -310,6 +311,24 @@ async function outbound(request) {
       grabRequests += 1;
       return new Response(grabRequests === 1 ? "invalid index"
         : storedZip([["Grab retry.nzb", index(["grab-retry"])]]));
+    }
+    if (url.pathname === "/episodes.xml") {
+      const published = new Date(Date.now() - 3_600_000).toUTCString();
+      return new Response(`<rss><channel>
+        <item><title>[Mirror] Some.Show.S02E03</title><guid>named</guid><pubDate>${published}</pubDate><enclosure url="/episode.nzb"/></item>
+        <item><title>[Mirror] Other.Show.S02E04</title><guid>wrong-show</guid><pubDate>${published}</pubDate><enclosure url="/other.nzb"/></item>
+        <item><title>Some.Show.S02E02</title><guid>early-episode</guid><pubDate>${published}</pubDate><enclosure url="/early.nzb"/></item>
+      </channel></rss>`);
+    }
+    if (url.pathname === "/seasons.atom") {
+      assert.equal(url.searchParams.get("token"), "alternate-fixture-token");
+      const old = new Date(Date.now() - 86_400_000).toISOString();
+      const fresh = new Date(Date.now() - 3_600_000).toISOString();
+      return new Response(`<feed xmlns="http://www.w3.org/2005/Atom">
+        <entry><title>Some Show S02E03 from mirror</title><id>named</id><link rel="enclosure" href="/mirror.nzb"/></entry>
+        <entry><title>Some Show 3x01</title><id>old</id><published>${old}</published><link rel="enclosure" href="/old.nzb"/></entry>
+        <entry><title>Second feed S05E04</title><id>second</id><published>${fresh}</published><link rel="enclosure" href="/second.nzb"/></entry>
+      </feed>`);
     }
     if (url.pathname.startsWith("/unavailable-")) {
       rejectedFeedItems.push(url.pathname);
@@ -614,6 +633,7 @@ try {
   for (const migration of [
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
+    "0008_automation_intake.sql",
     "0010_queue_grabs.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
@@ -1070,6 +1090,31 @@ try {
   assert.equal(results.releases.length, 2);
   assert.equal(disabledIndexerRequests, 0);
   assert.ok(!JSON.stringify(results).includes(indexerKey) && !JSON.stringify(results).includes("credential=fixture"));
+  const compatibility = (await arr("nzbsearch", { search: criteria.query, cat: "2040,2050" })).nzbsearch;
+  assert.equal(compatibility.query, criteria.query);
+  assert.equal(compatibility.total, 2);
+  assert.equal(compatibility.total_available, 42);
+  assert.ok(!JSON.stringify(compatibility).includes(indexerKey) && !JSON.stringify(compatibility).includes("credential=fixture"));
+  const protectedLink = compatibility.results[0].url;
+  const download = await request(protectedLink, { headers: { "X-API-Key": key } });
+  assert.equal(download.headers.get("content-type"), "application/x-nzb");
+  assert.equal(await download.text(), index(["search-result"]));
+  assert.equal((await request(protectedLink)).status, 401);
+  assert.deepEqual((await arr("nzbsearch", { name: "caps" })).nzbsearch, {
+    indexers: ["fixture"],
+    categories: [{ id: 2000, name: "Movies", subcats: [{ id: 2040, name: "HD", subcats: [] }] }],
+  });
+  assert.equal((await arr("config", { name: "test_indexer", indexer: "fixture" })).result, true);
+  assert.equal((await arr("config", {
+    name: "test_indexer", indexer: "fixture", host: "https://offsite.example.net", api_key: "****",
+  })).result, false);
+  await api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ ...indexerSettings, enable_nzbsearch: false }),
+  });
+  assert.equal((await request("/api/indexers/search", {
+    method: "POST", headers: { "X-API-Key": key }, body: JSON.stringify(criteria),
+  })).status, 409);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(indexerSettings) });
   const redirect = results.releases.find(({ title }) => title === "Redirected release");
   assert.equal((await request("/api/indexers/grab", {
     method: "POST", headers: { "X-API-Key": key }, body: JSON.stringify({ ...criteria, ...redirect }),
@@ -1531,6 +1576,7 @@ try {
   assert.equal(notifications.at(-1)[1].test, true);
   const quietPreview = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name: "quiet" }) });
   assert.deepEqual(quietPreview.entries.find(({ title }) => title === "Fixture Movie"), {
+    id: createHash("sha256").update("movie-01").digest("base64url"),
     title: "Fixture Movie", result: "accepted", category: "default",
   });
   const { entries } = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name: "movies" }) });
@@ -1554,7 +1600,7 @@ try {
     await db.prepare("UPDATE feed_poll SET next_poll = 0").run();
     await runSweep(Date.now());
   }
-  await api("/api/feeds/poll", { method: "POST" });
+  await arr("rss_now", {});
   await until(() => rejectedFeedItems.length === 6);
   const nextPoll = await db.prepare("SELECT next_poll FROM feed_poll").first("next_poll");
   assert.equal(nextPoll % 900, 0, "automatic polls remain aligned with the cron");
@@ -1599,6 +1645,101 @@ try {
   assert.deepEqual(feedRequests, ["/rss.xml", "/rss.xml", "/feed.nzb", "/sized.nzb", "/size-rejected.nzb", "/rss.xml"]);
   assert.equal(await db.prepare("SELECT retry_after FROM feed_items WHERE item = ?")
     .bind(rejectedItem).first("retry_after"), 0);
+
+  const automation = structuredClone(await api("/api/settings"));
+  automation.feeds.forEach((feed) => { feed.enabled = false; });
+  automation.feeds.push({
+    name: "episodes", url: "https://index.example.net/episodes.xml",
+    alternate_urls: ["https://index.example.net/seasons.atom?token=alternate-fixture-token"],
+    title_cleanup: "^\\[Mirror\\] +", fetch_duplicates: true, priority: -2,
+    filters: [
+      { episode: { season: 2, episode: 3, show: "Some Show" }, min_age_hours: 0, max_age_hours: 2, job_name: "Named episode" },
+      { episode: { season: 5, episode: 4 }, min_age_hours: 0, max_age_hours: 2, job_name: "Global episode" },
+    ],
+  });
+  automation.inbox = { prefix: "inbox/fixture/", minutes: 30, category: "movies" };
+  automation.category_rules.movies.priority = -2;
+  // Ensure intake has to cross an R2 cursor before reaching the valid NZB.
+  const inboxKey = "inbox/fixture/watched.nzb";
+  const fillerKeys = Array.from({ length: 12 }, (_, i) => `inbox/fixture/ignored-${i}.txt`);
+  await Promise.all(fillerKeys.map((name) => staging.put(name, "not a NZB")));
+  const inboxObject = await staging.put(inboxKey, index(["plain"]));
+  const inboxVersion = createHash("sha256").update(inboxKey).update("\0").update(inboxObject.version).digest();
+  const inboxId = "job-" + createHash("sha256").update("r2-inbox").update(inboxVersion)
+    .digest().subarray(0, 16).toString("base64url");
+  await db.prepare("UPDATE inbox_scan SET prefix = ?, next_scan = unixepoch() + 900").bind(automation.inbox.prefix).run();
+  const utc = new Date();
+  await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
+  automation.scheduled_actions = [{
+    action: "poll_feeds", enabled: true,
+    minute: utc.getUTCHours() * 60 + utc.getUTCMinutes(), days: [utc.getUTCDay()],
+  }];
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(automation) });
+  const savedAutomation = await api("/api/settings");
+  assert.deepEqual(savedAutomation.feeds.at(-1).alternate_urls, [""]);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(savedAutomation) });
+  const feedAction = (action, body, method = "POST") => api(`/api/feeds/${action}`, {
+    method, body: JSON.stringify({ name: "episodes", ...body }),
+  });
+  const advanced = await feedAction("preview");
+  assert.deepEqual(advanced.entries.map(({ title, result }) => [title, result]), [
+    ["Some.Show.S02E03", "accepted"], ["Other.Show.S02E04", "no_accept_rule"],
+    ["Some.Show.S02E02", "no_accept_rule"], ["Some Show 3x01", "no_accept_rule"],
+    ["Second feed S05E04", "accepted"],
+  ]);
+  assert.equal(advanced.unavailable_sources, 0);
+  const manual = (await feedAction("grab", { id: advanced.entries[3].id })).nzo_ids[0];
+  assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(manual).first()).state, "paused");
+
+  await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
+    .bind(Math.floor(+utc / 60_000), Math.floor(+utc / 60_000) - 1).run();
+  await runSweep(Date.now());
+  const automatic = await until(async () => {
+    const { results } = await db.prepare("SELECT id, name, state FROM jobs WHERE name IN ('Named episode','Global episode') ORDER BY name").all();
+    return results.length === 2 && results;
+  });
+  assert.deepEqual(automatic.map(({ name, state }) => [name, state]), [
+    ["Global episode", "paused"], ["Named episode", "paused"],
+  ]);
+  const { entries: activity } = await until(async () => {
+    const activity = await feedAction("activity");
+    return activity.entries.length === 5 && activity;
+  });
+  assert.ok(activity.some(({ result }) => result === "queued_manually"));
+  assert.ok(activity.some(({ result }) => result === "no_accept_rule"));
+  await feedAction("activity", {}, "DELETE");
+  assert.deepEqual((await feedAction("activity")).entries, []);
+  const feedKey = createHash("sha256").update(automation.feeds.at(-1).url).digest("base64url");
+  assert.deepEqual((await db.prepare("SELECT retry_after, outcome FROM feed_items WHERE feed = ?").bind(feedKey).all()).results, [
+    { retry_after: 0, outcome: null }, { retry_after: 0, outcome: null }, { retry_after: 0, outcome: null },
+  ]);
+
+  assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs WHERE name = 'watched'").first("total"), 0);
+  // The same NZB was downloaded earlier. Drop global fingerprint enforcement for
+  // the inbox check so a second scan exercises the independent R2 version fence.
+  savedAutomation.reject_duplicates = false;
+  savedAutomation.scheduled_actions = [];
+  // Reproduce the durable state left after a failed index write and cleanup.
+  await db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden) VALUES (?, 'Failed inbox intake', 'movies', -2, 1, 'deleted', 'Intake failed', 1)")
+    .bind(inboxId).run();
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(savedAutomation) });
+  await api("/api/inbox/scan", { method: "POST" });
+  const inboxJob = await until(() => db.prepare("SELECT id, state, category FROM jobs WHERE name = 'watched'").first());
+  assert.deepEqual([inboxJob.id, inboxJob.state, inboxJob.category], [inboxId, "paused", "movies"]);
+  await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0").first("next_scan")) > Date.now() / 1000);
+  await api("/api/inbox/scan", { method: "POST" });
+  await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0").first("next_scan")) > Date.now() / 1000);
+  assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs WHERE name = 'watched'").first("total"), 1);
+  assert.ok(await staging.head(inboxKey));
+  await staging.delete([...fillerKeys, inboxKey]);
+  const intakeJobs = [manual, inboxJob.id, ...automatic.map(({ id }) => id)];
+  await api(`/api?mode=queue&name=delete&value=${intakeJobs.join(",")}`);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, inbox: null }) });
+  // The coordinator cleans staged indexes asynchronously after queue deletion.
+  await until(async () => {
+    const indexes = await Promise.all(intakeJobs.map((id) => staging.head(`_indexes/${id}.nzb`)));
+    return indexes.every((index) => index === null);
+  });
 
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
   const failed = await finished(retry);

@@ -227,6 +227,12 @@ pub struct Feed {
     pub name: String,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub alternate_urls: Vec<String>,
+    #[serde(default)]
+    pub fetch_duplicates: bool,
+    #[serde(default)]
+    pub title_cleanup: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -251,9 +257,21 @@ pub struct FeedFilter {
     pub category_pattern: String,
     pub min_bytes: Option<u64>,
     pub max_bytes: Option<u64>,
+    pub min_age_hours: Option<u32>,
+    pub max_age_hours: Option<u32>,
+    pub episode: Option<EpisodeFloor>,
+    pub job_name: String,
     pub category: String,
     pub priority: Option<i32>,
     pub post_processing: Option<u8>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct EpisodeFloor {
+    pub season: u16,
+    pub episode: u16,
+    #[serde(default)]
+    pub show: String,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -415,6 +433,10 @@ pub struct Settings {
     pub feeds: Vec<Feed>,
     #[serde(default = "default_feed_poll_minutes")]
     pub feed_poll_minutes: u16,
+    #[serde(default = "enabled")]
+    pub enable_nzbsearch: bool,
+    #[serde(default)]
+    pub inbox: Option<crate::inbox::Inbox>,
     #[serde(default)]
     pub indexers: Vec<crate::indexers::Indexer>,
     #[serde(default)]
@@ -491,6 +513,8 @@ impl Default for Settings {
             category_rules: BTreeMap::new(),
             feeds: Vec::new(),
             feed_poll_minutes: default_feed_poll_minutes(),
+            enable_nzbsearch: true,
+            inbox: None,
             indexers: Vec::new(),
             webhooks: Vec::new(),
             passwords: None,
@@ -770,6 +794,9 @@ impl Settings {
         }
         self.validate_integrations()?;
         crate::indexers::validate(&self.indexers)?;
+        if let Some(inbox) = &self.inbox {
+            inbox.validate(self)?;
+        }
         self.output.validate()?;
         if self.completed_path.len() > 512
             || !self.completed_path.starts_with('/')
@@ -842,6 +869,17 @@ impl Settings {
             }
         }
         for feed in &self.feeds {
+            if feed.alternate_urls.len() > 3
+                || feed
+                    .alternate_urls
+                    .iter()
+                    .any(|url| url == &feed.url || !crate::outbound::valid_url(url))
+                || feed.alternate_urls.iter().collect::<BTreeSet<_>>().len()
+                    != feed.alternate_urls.len()
+            {
+                return Err("Use up to three distinct alternate public HTTPS feed URLs");
+            }
+            feed_pattern(&feed.title_cleanup)?;
             let valid_defaults = |category: &str, priority: Option<i32>, processing: Option<u8>| {
                 (category.is_empty()
                     || category == "default"
@@ -865,6 +903,18 @@ impl Settings {
             for rule in &feed.filters {
                 feed_pattern(&rule.title_pattern)?;
                 feed_pattern(&rule.category_pattern)?;
+                if rule.job_name.len() > 180
+                    || rule.job_name.chars().any(char::is_control)
+                    || rule.episode.as_ref().is_some_and(|floor| {
+                        floor.show.len() > 128 || floor.show.chars().any(char::is_control)
+                    })
+                    || rule
+                        .min_age_hours
+                        .zip(rule.max_age_hours)
+                        .is_some_and(|(min, max)| min > max)
+                {
+                    return Err("Use ordered RSS age limits and bounded episode and job titles");
+                }
                 if rule
                     .min_bytes
                     .zip(rule.max_bytes)
@@ -905,6 +955,7 @@ impl Settings {
         self.password_count = self.passwords.take().map_or(0, |passwords| passwords.len());
         for feed in &mut self.feeds {
             feed.url.clear();
+            feed.alternate_urls.iter_mut().for_each(String::clear);
         }
         for indexer in &mut self.indexers {
             indexer.api_key.clear();
@@ -933,9 +984,14 @@ impl Settings {
             self.passwords.clone_from(&old.passwords);
         }
         for feed in &mut self.feeds {
-            if feed.url.is_empty() {
-                if let Some(previous) = old.feeds.iter().find(|item| item.name == feed.name) {
+            if let Some(previous) = old.feeds.iter().find(|item| item.name == feed.name) {
+                if feed.url.is_empty() {
                     feed.url.clone_from(&previous.url);
+                }
+                if feed.alternate_urls.len() == previous.alternate_urls.len()
+                    && feed.alternate_urls.iter().all(String::is_empty)
+                {
+                    feed.alternate_urls.clone_from(&previous.alternate_urls);
                 }
             }
         }

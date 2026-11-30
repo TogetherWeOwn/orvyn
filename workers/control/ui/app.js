@@ -905,6 +905,12 @@ submit(settings, async () => {
     history_max_entries: +fields.get("history_max_entries"),
     output: readOutput(),
     feed_poll_minutes: Number(fields.get("feed_poll_minutes")),
+    enable_nzbsearch: fields.has("enable_nzbsearch"),
+    inbox: fields.get("inbox_prefix").trim() ? {
+      prefix: fields.get("inbox_prefix").trim(),
+      minutes: Number(fields.get("inbox_minutes")),
+      category: fields.get("inbox_category"),
+    } : null,
     feeds: [...byId("feeds").children].map(readFeed),
     indexers: [...byId("indexers").children].map(readIndexer),
     webhooks: [...byId("webhooks").children].map(readWebhook),
@@ -1375,9 +1381,13 @@ function addFilter(list, addButton, filter = {}) {
   input(row, "include").value = filter.include || "";
   input(row, "exclude").value = filter.exclude || "";
   input(row, "filter_disabled").checked = filter.disabled ?? false;
-  for (const name of ["title_pattern", "category_pattern", "min_bytes", "max_bytes"]) {
+  for (const name of ["title_pattern", "category_pattern", "min_bytes", "max_bytes", "min_age_hours", "max_age_hours"]) {
     input(row, name).value = filter[name] ?? "";
   }
+  input(row, "from_season").value = filter.episode?.season ?? "";
+  input(row, "from_episode").value = filter.episode?.episode ?? "";
+  input(row, "show_name").value = filter.episode?.show ?? "";
+  input(row, "feed_job_name").value = filter.job_name ?? "";
   fillFeedDefaults(row, filter, "Feed default", "Feed default");
   bindReorder(list, row);
   return input(row, "filter_action");
@@ -1410,15 +1420,28 @@ function addIntegration(type, existing) {
     fillFeedDefaults(row, existing, "Category priority", "Category post-processing");
     input(row, "feed_enabled").checked = existing?.enabled ?? true;
     input(row, "feed_prefer_filename").checked = existing?.prefer_filename ?? false;
+    input(row, "feed_fetch_duplicates").checked = existing?.fetch_duplicates ?? false;
+    input(row, "feed_title_cleanup").value = existing?.title_cleanup ?? "";
+    const alternates = input(row, "feed_alternate_urls");
+    const savedCount = existing?.alternate_urls?.length ?? 0;
+    input(row, "feed_clear_alternates").disabled = !savedCount;
+    if (savedCount) {
+      const label = alternates.closest("label");
+      label.prepend(cell("span", `${savedCount} saved. Leave blank to keep them. `));
+    }
     const rules = row.querySelector(".feed-filters");
     const button = row.querySelector(".add-filter");
     for (const filter of existing?.filters || [{}]) addFilter(rules, button, filter);
     button.addEventListener("click", () => addFilter(rules, button).focus());
-    const preview = row.querySelector(".preview-feed");
-    preview.disabled = !existing;
-    if (existing) {
-      preview.setAttribute("aria-label", `Preview saved feed ${existing.name}`);
-      preview.addEventListener("click", () => previewFeed(row, preview, existing.name));
+    for (const [selector, action] of [
+      [".preview-feed", "preview"], [".feed-activity", "activity"], [".clear-feed-activity", "clear"],
+    ]) {
+      const button = row.querySelector(selector);
+      button.disabled = !existing;
+      if (existing) {
+        button.setAttribute("aria-label", `${button.textContent} for ${existing.name}`);
+        button.addEventListener("click", () => feedActivity(row, existing.name, action));
+      }
     }
   } else {
     input(row, "webhook_enabled").checked = existing?.enabled ?? true;
@@ -1455,12 +1478,17 @@ function readFeed(row) {
       post_processing: optionalNumber(input(controls, "feed_processing").value),
     };
   };
-  return {
-    ...integrationFields(row),
-    ...defaults(row),
-    enabled: input(row, "feed_enabled").checked,
-    prefer_filename: input(row, "feed_prefer_filename").checked,
-    filters: [...row.querySelector(".feed-filters").children].map((filter) => ({
+  const alternates = input(row, "feed_alternate_urls").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const clear = input(row, "feed_clear_alternates").checked;
+  if (clear && alternates.length) throw new Error("Remove the saved alternate URLs or enter replacements.");
+  const filters = [...row.querySelector(".feed-filters").children].map((filter) => {
+    const season = optionalNumber(input(filter, "from_season").value);
+    const episode = optionalNumber(input(filter, "from_episode").value);
+    const show = input(filter, "show_name").value.trim();
+    if ((season === null) !== (episode === null) || (show && season === null)) {
+      throw new Error("Enter both a starting season and episode to use an episode rule.");
+    }
+    return {
       ...defaults(filter),
       action: input(filter, "filter_action").value,
       disabled: input(filter, "filter_disabled").checked,
@@ -1470,7 +1498,21 @@ function readFeed(row) {
       category_pattern: input(filter, "category_pattern").value,
       min_bytes: optionalNumber(input(filter, "min_bytes").value),
       max_bytes: optionalNumber(input(filter, "max_bytes").value),
-    })),
+      min_age_hours: optionalNumber(input(filter, "min_age_hours").value),
+      max_age_hours: optionalNumber(input(filter, "max_age_hours").value),
+      episode: season === null ? null : { season, episode, show },
+      job_name: input(filter, "feed_job_name").value.trim(),
+    };
+  });
+  return {
+    ...integrationFields(row),
+    ...defaults(row),
+    enabled: input(row, "feed_enabled").checked,
+    prefer_filename: input(row, "feed_prefer_filename").checked,
+    fetch_duplicates: input(row, "feed_fetch_duplicates").checked,
+    alternate_urls: clear || alternates.length ? alternates : undefined,
+    title_cleanup: input(row, "feed_title_cleanup").value,
+    filters,
   };
 }
 
@@ -1488,30 +1530,66 @@ function readWebhook(row) {
   };
 }
 
-async function previewFeed(row, button, name) {
-  const report = row.querySelector(".feed-preview");
-  report.textContent = "Reading saved feed…";
-  button.disabled = true;
+const feedOutcomes = {
+  rejected: "Reject rule matched", required_rule_failed: "Require rule did not match",
+  no_accept_rule: "No Accept rule matched", needs_size: "NZB size needed to decide",
+  queued: "Queued by poll", queued_manually: "Queued manually", duplicate: "Duplicate download",
+  fetch_failed: "Could not fetch or read the NZB", job_size_limit: "Download exceeds the configured size limit",
+  invalid_index: "NZB exceeds the supported file count or size",
+  incomplete_index: "NZB is incomplete",
+};
+
+async function feedActivity(row, name, action) {
+  if (action === "clear" && !window.confirm(`Clear saved RSS activity for ${name}?`)) return;
+  const status = row.querySelector(".feed-status");
+  const list = row.querySelector(".feed-preview");
+  const preview = action === "preview";
+  status.textContent = "Reading saved feed activity…";
+  list.replaceChildren();
+  for (const control of row.querySelectorAll(".preview-feed, .feed-activity, .clear-feed-activity")) {
+    control.disabled = true;
+  }
   try {
-    const { entries, truncated } = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name }) });
-    if (!entries.length) {
-      report.textContent = "No downloadable entries were found in this feed.";
+    if (action === "clear") {
+      await api("/api/feeds/activity", { method: "DELETE", body: JSON.stringify({ name }) });
+      status.textContent = "Feed activity cleared.";
       return;
     }
-    const reasons = {
-      rejected: "Reject rule matched", required_rule_failed: "Require rule did not match",
-      no_accept_rule: "No Accept rule matched", needs_size: "NZB size needed to decide",
-    };
-    const list = cell("ul");
-    for (const { title, result, category } of entries) {
-      const outcome = result === "accepted" ? `Accepted for ${category}` : reasons[result];
-      list.append(cell("li", `${title} · ${outcome}`));
+    const route = preview ? "preview" : "activity";
+    const { entries, truncated, unavailable_sources } = await api(`/api/feeds/${route}`, {
+      method: "POST", body: JSON.stringify({ name }),
+    });
+    const sourceStatus = unavailable_sources ? ` ${unavailable_sources} feed source(s) unavailable.` : "";
+    status.textContent = `${truncated ? "First " : ""}${entries.length} ${preview ? "feed entries" : "activity records"}.${sourceStatus}`;
+    for (const { id, title, result, category, seen } of entries) {
+      const outcome = result === "accepted" ? `Accepted for ${category}` : feedOutcomes[result];
+      const entry = cell("li", `${title} · ${outcome}`);
+      if (seen) entry.append(document.createTextNode(` · ${new Date(seen * 1000).toLocaleString()}`));
+      if (preview) {
+        const grab = cell("button", "Queue");
+        grab.type = "button";
+        grab.className = "neutral compact";
+        grab.setAttribute("aria-label", `Queue ${title}`);
+        grab.addEventListener("click", async () => {
+          grab.disabled = true;
+          try {
+            await api("/api/feeds/grab", { method: "POST", body: JSON.stringify({ name, id }) });
+            status.textContent = `Queued ${title}.`;
+          } catch (error) {
+            status.textContent = error.message;
+            grab.disabled = false;
+          }
+        });
+        entry.append(" ", grab);
+      }
+      list.append(entry);
     }
-    report.replaceChildren(cell("p", `${truncated ? "First " : ""}${entries.length} entries from the saved feed`), list);
   } catch (error) {
-    report.textContent = error.message;
+    status.textContent = error.message;
   } finally {
-    button.disabled = false;
+    for (const control of row.querySelectorAll(".preview-feed, .feed-activity, .clear-feed-activity")) {
+      control.disabled = false;
+    }
   }
 }
 
@@ -1635,6 +1713,12 @@ function fillIntegrations(config) {
   settings.elements.reject_duplicates.checked = config.reject_duplicates;
   settings.elements.clear_passwords.checked = false;
   settings.elements.feed_poll_minutes.value = config.feed_poll_minutes;
+  settings.elements.enable_nzbsearch.checked = config.enable_nzbsearch;
+  byId("indexer-search").querySelector('button[type="submit"]').disabled = !config.enable_nzbsearch;
+  settings.elements.inbox_prefix.value = config.inbox?.prefix ?? "";
+  settings.elements.inbox_minutes.value = config.inbox?.minutes ?? 15;
+  categoryOptions(settings.elements.inbox_category, config.inbox?.category);
+  byId("scan-inbox").disabled = !config.inbox;
   byId("passwords").replaceChildren();
   byId("add-password").disabled = false;
   byId("password-count").textContent = config.password_count
@@ -1661,6 +1745,19 @@ byId("add-password").addEventListener("click", (event) => {
   const row = listRow(byId("passwords"), "password", event.currentTarget, 16);
   input(row, "archive_password").focus();
 });
+byId("scan-inbox").addEventListener("click", async ({ currentTarget: button }) => {
+  const status = byId("inbox-status");
+  button.disabled = true;
+  try {
+    await api("/api/inbox/scan", { method: "POST" });
+    status.textContent = "Inbox scan scheduled.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 byId("poll-feeds").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   const current = generation;

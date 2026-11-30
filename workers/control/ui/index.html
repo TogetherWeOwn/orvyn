@@ -416,10 +416,24 @@
         </div>
         <div class="card settings-card">
           <div class="section-heading">
+            <h2>Managed R2 inbox</h2>
+            <button id="scan-inbox" type="button" class="neutral" disabled>Scan saved inbox</button>
+          </div>
+          <p id="inbox-help">Leave the prefix blank to disable intake. An enabled inbox scans this prefix in the staging bucket and keeps the source objects.</p>
+          <div class="form-grid">
+            <label>Prefix <input name="inbox_prefix" maxlength="120" pattern="inbox/([A-Za-z0-9_\-]+/)*" aria-describedby="inbox-help" autocapitalize="none" spellcheck="false"></label>
+            <label>Scan interval (minutes) <input name="inbox_minutes" type="number" min="15" max="1440" step="15" value="15" required></label>
+            <label>Download category <select name="inbox_category"></select></label>
+          </div>
+          <p id="inbox-status" role="status"></p>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
             <h2>Newznab indexers</h2>
             <button id="add-indexer" type="button" class="neutral">Add indexer</button>
           </div>
           <p class="help">Save an indexer before testing it. Leave its key blank to keep the saved key for the same name, origin and path.</p>
+          <label class="check"><input type="checkbox" name="enable_nzbsearch" checked> Enable indexer search</label>
           <div id="indexers"></div>
         </div>
         <div class="card settings-card">
@@ -619,6 +633,7 @@
           <option value="enable_server">Enable server</option>
           <option value="disable_server">Disable server</option>
           <option value="backup_settings">Back up settings</option>
+          <option value="poll_feeds">Poll enabled RSS feeds</option>
           <option value="hide_completed">Hide old completed jobs</option>
           <option value="hide_failed">Hide old failed jobs</option>
           <option value="enable_quota">Enable quota</option>
@@ -741,13 +756,24 @@
       </div>
       <label class="check"><input type="checkbox" name="feed_enabled" checked> Include in polling</label>
       <label class="check"><input type="checkbox" name="feed_prefer_filename"> Prefer NZB filename over feed title</label>
+      <label class="check"><input type="checkbox" name="feed_fetch_duplicates"> Allow duplicate NZBs from this feed</label>
+      <label>Alternate HTTPS URLs (one per line, up to three)
+        <textarea name="feed_alternate_urls" rows="2" autocapitalize="none" spellcheck="false"></textarea>
+      </label>
+      <label class="check"><input type="checkbox" name="feed_clear_alternates"> Remove all saved alternate URLs</label>
+      <label>Remove matching text from titles (regular expression)
+        <input name="feed_title_cleanup" maxlength="128" spellcheck="false">
+      </label>
       <p>Every enabled Require rule must match. Any enabled Reject match skips the release. The first matching Accept rule can override the feed defaults.</p>
       <div class="feed-filters"></div>
       <div class="actions">
         <button type="button" class="neutral compact add-filter">Add filter</button>
         <button type="button" class="neutral compact preview-feed">Preview saved feed</button>
+        <button type="button" class="neutral compact feed-activity">View activity</button>
+        <button type="button" class="neutral compact clear-feed-activity">Clear activity</button>
       </div>
-      <div class="feed-preview help" role="status"></div>
+      <p class="feed-status help" role="status"></p>
+      <ul class="feed-preview"></ul>
       <button type="button" class="neutral compact remove-item">Remove feed</button>
     </fieldset>
   </template>
@@ -767,6 +793,12 @@
         <label>Feed category regular expression <input name="category_pattern" maxlength="128" spellcheck="false"></label>
         <label>Minimum release size (bytes) <input name="min_bytes" type="number" min="0" max="9007199254740991" step="1"></label>
         <label>Maximum release size (bytes) <input name="max_bytes" type="number" min="0" max="9007199254740991" step="1"></label>
+        <label>Minimum age (hours) <input name="min_age_hours" type="number" min="0" max="4294967295"></label>
+        <label>Maximum age (hours) <input name="max_age_hours" type="number" min="0" max="4294967295"></label>
+        <label>From season <input name="from_season" type="number" min="0" max="65535"></label>
+        <label>From episode <input name="from_episode" type="number" min="0" max="65535"></label>
+        <label>Show name (optional) <input name="show_name" maxlength="128"></label>
+        <label>Override download name <input name="feed_job_name" maxlength="180"></label>
         <label>Download category <select name="feed_category" data-empty-label="Feed default"></select></label>
         <label>Priority <select name="feed_priority"></select></label>
         <label>Processing <select name="feed_processing"></select></label>
