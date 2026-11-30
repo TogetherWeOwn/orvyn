@@ -143,6 +143,25 @@ impl NzbDocument {
         &self.files
     }
 
+    /// Keep a subset of the original file positions in the supplied order.
+    pub fn into_selection(mut self, positions: &[usize]) -> Option<Self> {
+        if positions.is_empty() {
+            return None;
+        }
+        let mut files: Vec<_> = std::mem::take(&mut self.files)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let selected = positions
+            .iter()
+            .map(|&position| files.get_mut(position)?.take())
+            .collect::<Option<Vec<_>>>()?;
+        self.total_bytes = selected.iter().map(NzbFile::total_bytes).sum();
+        self.total_segments = selected.iter().map(NzbFile::segment_count).sum();
+        self.files = selected;
+        Some(self)
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
     }

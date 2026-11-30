@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nzb_index::NzbDocument;
 use worker::{Bucket, Env, Object, Result};
 
 use crate::{api::valid_id, db::Db, error, pipeline::MAX_INDEX};
@@ -27,17 +28,46 @@ pub(crate) fn grab_index_key(id: &str, generation: u32, attempt: u32) -> String 
     format!("{GRAB_INDEX_PREFIX}{id}/{generation}-{attempt}.nzb")
 }
 
+pub(crate) fn replacement_index_key(id: &str, nonce: &str) -> String {
+    format!("{GRAB_INDEX_PREFIX}{id}/replace-{nonce}.nzb")
+}
+
 pub(crate) async fn read_index(
     env: &Env,
     staging: &Bucket,
     id: &str,
     grab_index: Option<&str>,
 ) -> Result<Option<Object>> {
+    if let Some(key) = grab_index {
+        return staging.get(key).execute().await;
+    }
     let key = index_key(id);
-    match staging.get(grab_index.unwrap_or(&key)).execute().await? {
+    match staging.get(&key).execute().await? {
         Some(object) => Ok(Some(object)),
         None => env.bucket("COMPLETED")?.get(key).execute().await,
     }
+}
+
+pub(crate) async fn load_index(
+    env: &Env,
+    staging: &Bucket,
+    id: &str,
+    key: Option<&str>,
+) -> Result<Option<NzbDocument>> {
+    let Some(object) = read_index(env, staging, id, key).await? else {
+        return Ok(None);
+    };
+    if object.size() > MAX_INDEX as u64 {
+        return Err(error("NZB exceeds size limit"));
+    }
+    let xml = object
+        .body()
+        .ok_or_else(|| error("missing index body"))?
+        .text()
+        .await?;
+    NzbDocument::parse(&xml)
+        .map(Some)
+        .map_err(|_| error("invalid NZB index"))
 }
 
 pub(crate) async fn index_exists(env: &Env, id: &str) -> Result<bool> {

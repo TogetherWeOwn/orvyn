@@ -660,6 +660,7 @@ try {
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
     "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql",
+    "0013_queue_files.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -2215,6 +2216,80 @@ try {
     await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...inputConfig, notifications: [] }) });
   }
 
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    ...inputConfig, destination: { kind: "r2" }, notifications: [], retain_completed_nzbs: false,
+  }) });
+  await api("/api?mode=resume");
+  parts.set("<compat-first>", ["compat-first.txt", Buffer.from("first")]);
+  parts.set("<compat-second>", ["compat-second.txt", Buffer.from("second")]);
+  parts.set("<compat-third>", ["compat-third.txt", Buffer.from("third")]);
+  const fileJob = await add("Compatibility files", ["compat-first", "compat-second", "compat-third"], -2, "", { pp: "0" });
+  const listFiles = (nzo_id) => arr("get_files", { nzo_id });
+  const initialFiles = await listFiles(fileJob);
+  assert.equal(initialFiles.editable, true);
+  assert.deepEqual(initialFiles.files.map(({ nzf_id }) => nzf_id), ["file-1", "file-2", "file-3"]);
+  await arr("move_nzf_bulk", { name: "top", value: fileJob, nzf_ids: "file-2,file-3" });
+  assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-2", "file-3", "file-1"]);
+  await arr("queue", { name: "delete_nzf", nzo_id: fileJob, nzf_ids: "file-2" });
+  assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-3", "file-1"]);
+
+  const renamePassword = randomBytes(12).toString("base64url");
+  await arr("queue", { name: "rename", value: fileJob, value2: "Compatibility & <files>", value3: renamePassword });
+  const sealedPassword = await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(fileJob).first("sealed_password");
+  assert.ok(sealedPassword && !sealedPassword.includes(renamePassword));
+  const xmlQueue = await request(`/api?mode=queue&output=xml&nzo_ids=${fileJob}`, { headers: { "X-API-Key": key } });
+  assert.equal(xmlQueue.status, 200);
+  assert.ok(xmlQueue.headers.get("content-type").startsWith("text/xml"));
+  const reportXml = await xmlQueue.text();
+  assert.match(reportXml, /<queue>.*<slots><slot>.*<filename>Compatibility &amp; &lt;files&gt;<\/filename>/);
+  assert.ok(!reportXml.includes(renamePassword));
+  await arr("queue", { name: "rename", value: fileJob, value2: "Compatibility files", value3: "" });
+  assert.equal(await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(fileJob).first("sealed_password"), null);
+  const filtered = (await arr("queue", { search: "Compatibility files", status: "Paused", limit: 1 })).queue;
+  assert.equal(filtered.noofslots, 1);
+  assert.equal(filtered.limit, 1);
+  assert.equal(filtered.mb, "0.000");
+  assert.equal(filtered.slots[0].nzo_id, fileJob);
+
+  const cancellation = await add("Compatibility cancellation", ["compat-cancel"], -2);
+  assert.deepEqual(await arr("queue", { name: "delete", search: "compatibility cancellation", del_files: "0" }),
+    { status: true, nzo_ids: [cancellation] });
+  assert.equal((await arr("queue", { nzo_ids: fileJob })).queue.noofslots, 1);
+  assert.equal((await arr("status")).status.storage.kind, "r2");
+  assert.ok(Array.isArray((await arr("fullstatus")).status.servers));
+
+  await arr("queue", { name: "resume", value: fileJob });
+  assert.equal((await finished(fileJob)).status, "Completed");
+  const filesAfter = await listFiles(fileJob);
+  assert.equal(filesAfter.editable, false);
+  assert.deepEqual(filesAfter.files.map(({ filename, status, bytes_downloaded }) => [filename, status, bytes_downloaded]),
+    [["compat-third.txt", "finished", 5], ["compat-first.txt", "finished", 5]]);
+  assert.equal((await request(`/api?mode=queue&name=delete_nzf&nzo_id=${fileJob}&nzf_ids=file-3`,
+    { headers: { "X-API-Key": key } })).status, 409);
+
+  const replacementJob = await add("Compatibility replacement", ["compat-not-found"], 0, "", { pp: "0" });
+  assert.equal((await finished(replacementJob)).status, "Failed");
+  assert.equal((await request(`/api?mode=retry&value=${replacementJob}`, {
+    method: "POST", body: "<invalid>", headers: { "X-API-Key": key, "Content-Type": "application/x-nzb" },
+  })).status, 400);
+  assert.equal((await finished(replacementJob)).status, "Failed");
+  parts.set("<compat-replacement>", ["compat-replacement.txt", Buffer.from("replacement")]);
+  const replacement = await arr("retry", { value: replacementJob }, {
+    method: "POST", body: index(["compat-replacement"]), headers: { "Content-Type": "application/x-nzb" },
+  });
+  assert.equal(replacement.nzo_id, replacementJob);
+  assert.equal((await finished(replacementJob)).status, "Completed");
+  assert.deepEqual((await listFiles(replacementJob)).files.map(({ filename }) => filename), ["compat-replacement.txt"]);
+  await arr("pause");
+  parts.set("<compat-force>", ["compat-force.txt", Buffer.from("forced")]);
+  const normal = await add("Compatibility normal", ["compat-normal"], 0, "", { pp: "0" });
+  const forced = await add("Compatibility force", ["compat-force"], 2, "", { pp: "0" });
+  assert.equal((await finished(forced)).status, "Completed");
+  assert.equal((await arr("queue", { nzo_ids: normal })).queue.slots[0].status, "Queued");
+  assert.deepEqual(await arr("queue", { name: "delete", value: "all", search: "Compatibility normal" }),
+    { status: true, nzo_ids: [normal] });
+  await arr("resume");
+  process.stdout.write("Queue file controls, replacement retry, XML and compatibility status passed\n");
   process.stdout.write("workerd smoke passed\n");
 } finally {
   await mf.dispose();

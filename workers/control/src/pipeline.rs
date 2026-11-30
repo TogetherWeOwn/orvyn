@@ -72,6 +72,8 @@ struct FilePlan {
     output_planning: bool,
     #[serde(default)]
     defer_parity: bool,
+    #[serde(default)]
+    manual_order: bool,
 }
 
 enum Unpack<'a> {
@@ -129,6 +131,7 @@ pub struct Phase<'a> {
     pub db: &'a Db,
     pub id: &'a str,
     grab_index: Option<&'a str>,
+    file_order: Option<Vec<usize>>,
     pub cancel: CancellationToken,
     store: R2Store,
     env: &'a Env,
@@ -165,18 +168,21 @@ impl Phase<'_> {
     }
 
     async fn index(&self) -> Result<NzbDocument> {
-        let object = staging::read_index(self.env, &self.store.0, self.id, self.grab_index)
+        let index = staging::load_index(self.env, &self.store.0, self.id, self.grab_index)
             .await?
             .ok_or_else(|| error("missing NZB index"))?;
-        if object.size() > MAX_INDEX as u64 {
-            return Err(error("NZB exceeds size limit"));
+        match &self.file_order {
+            Some(order) => index
+                .into_selection(order)
+                .ok_or_else(|| error("invalid NZB file order")),
+            None => Ok(index),
         }
-        let xml = object
-            .body()
-            .ok_or_else(|| error("missing index body"))?
-            .text()
-            .await?;
-        NzbDocument::parse(&xml).map_err(|_| error("invalid NZB index"))
+    }
+
+    fn file_id(&self, position: usize) -> usize {
+        self.file_order
+            .as_ref()
+            .map_or(position, |order| order[position])
     }
 }
 
@@ -225,6 +231,7 @@ impl Pipeline {
             db: &db,
             id: &self.id,
             grab_index: active.grab_index_key.as_deref(),
+            file_order: crate::queue_files::selection(&active)?,
             cancel: CancellationToken::new(),
             store: R2Store(self.env.bucket("STAGING")?),
             env: &self.env,
@@ -266,7 +273,9 @@ impl Pipeline {
                     hint: subject_filename(&file.subject).unwrap_or_default().into(),
                     early_recovery: true,
                     output_planning: true,
-                    defer_parity: !settings.output.download_all_parity,
+                    defer_parity: context.file_order.is_none()
+                        && !settings.output.download_all_parity,
+                    manual_order: context.file_order.is_some(),
                 })
                 .collect())
         })
@@ -321,7 +330,24 @@ impl Pipeline {
                 concurrent,
             )
             .await?;
+            let progress = crate::queue_files::FileProgress {
+                file_id: context.file_id(number),
+                position: number,
+                name: subject_filename(&file.subject)
+                    .unwrap_or(&file.subject)
+                    .chars()
+                    .take(240)
+                    .collect(),
+                posted_at: file.date,
+                bytes: file.total_bytes(),
+                done_bytes: data.cursor.received,
+                complete: (download_only && data.cursor.partial).then_some(0),
+            };
             if download_only && data.cursor.partial {
+                context
+                    .db
+                    .file_progress(&self.id, &progress, prior + data.cursor.received)
+                    .await?;
                 return Ok(PartReceipt {
                     cursor: data.cursor,
                     etag: None,
@@ -343,7 +369,7 @@ impl Pipeline {
             };
             context
                 .db
-                .progress(&self.id, "Downloading", prior + data.cursor.received)
+                .file_progress(&self.id, &progress, prior + data.cursor.received)
                 .await?;
             Ok(PartReceipt {
                 cursor: data.cursor,
@@ -386,11 +412,6 @@ impl Pipeline {
             }
             let journal = context.journal();
             journal.track(&key, None).await.map_err(storage_error)?;
-            context
-                .db
-                .progress(&self.id, "Downloading", progress)
-                .await?;
-
             let complete = cursor.meta.is_some() && !cursor.partial;
             let name = cursor.meta.map(|meta| meta.name).unwrap_or_default();
             let name = if name.is_empty() || !name.contains('.') {
@@ -403,6 +424,10 @@ impl Pipeline {
             } else {
                 name
             };
+            context
+                .db
+                .file_committed(&self.id, context.file_id(number), &name, complete, progress)
+                .await?;
             Ok(Artifact {
                 scope,
                 key: "file".into(),
@@ -961,7 +986,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
     });
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
-    if early_recovery && pp != 0 {
+    if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
     }
     let mut state = DownloadState::default();

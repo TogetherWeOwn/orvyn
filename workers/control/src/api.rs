@@ -21,6 +21,7 @@ use crate::{
     download::{self, ProviderAction},
     error, integrations, output,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
+    staging,
 };
 
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -92,7 +93,18 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         return failure("API key required or invalid", 401);
     }
     if path == "/api" {
-        compatible(req, env, params).await
+        let xml = arg(&params, "output").eq_ignore_ascii_case("xml");
+        let mode = if xml {
+            arg(&params, "mode").to_owned()
+        } else {
+            String::new()
+        };
+        let response = compatible(req, env, params).await?;
+        if xml {
+            crate::client_xml::encode(response, &mode).await
+        } else {
+            Ok(response)
+        }
     } else {
         native(req, env, path, access).await
     }
@@ -163,17 +175,22 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         ("auth", _) => Response::from_json(&json!({"auth": "apikey"})),
         ("addfile", _) if req.method() == Method::Post => ingest(req, env, params, false).await,
         ("addurl", _) => ingest(req, env, params, true).await,
+        ("get_files", _) => crate::queue_files::list(env, &db, &params).await,
+        ("move_nzf_bulk", _) => crate::queue_files::edit(env, &db, &params, false).await,
+        ("queue", "delete_nzf") => crate::queue_files::edit(env, &db, &params, true).await,
         ("change_cat", _) => {
             let category = normalized_category(first_arg(&params, &["value2", "cat"]));
             if !config::valid_category(category) {
                 return failure("Invalid category", 400);
             }
-            mutate(env, first_arg(&params, &["value", "nzo_id"]), |id| {
-                Command::Category {
+            mutate(
+                env,
+                first_arg(&params, &["value", "nzo_ids", "nzo_id"]),
+                |id| Command::Category {
                     id,
                     category: category.into(),
-                }
-            })
+                },
+            )
             .await
         }
         ("queue", "priority") => {
@@ -197,9 +214,25 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             if name.is_empty() {
                 return failure("Invalid job name", 400);
             }
-            edit(env, arg(&params, "value"), |id| Command::Rename {
+            let id = first_arg(&params, &["value", "nzo_id"]);
+            if !valid_id(id) {
+                return failure("Invalid job ID", 400);
+            }
+            let password = params.get("value3").or_else(|| params.get("password"));
+            let sealed_password = match password {
+                Some(password) if !valid_password(password) => {
+                    return failure("Invalid archive password", 400)
+                }
+                Some(password) if !password.is_empty() => {
+                    Some(config::seal(env, password.as_bytes(), id.as_bytes())?)
+                }
+                _ => None,
+            };
+            edit(env, id, |id| Command::Rename {
                 id,
                 name,
+                update_password: password.is_some(),
+                sealed_password,
             })
             .await
         }
@@ -259,6 +292,9 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             .await
         }
         ("retry_all", _) => retry_all(env, &db, &params).await,
+        ("retry" | "restart", _) if is_replacement(&req)? => {
+            replace_index(req, env, &db, params).await
+        }
         ("retry" | "restart", _) => {
             let id = first_arg(&params, &["value", "nzo_id", "name"]);
             retry(env, id, arg(&params, "password")).await
@@ -303,16 +339,19 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             timed_pause(env, first_arg(&params, &["value", "minutes"])).await
         }
         ("queue", "purge") | ("history", "purge") => purge(env, &params, mode == "history").await,
-        ("queue", "delete") | ("history", "delete") => {
+        ("queue", "delete") => delete_queue(env, &db, &params).await,
+        ("history", "delete") => {
+            if matches!(arg(&params, "del_files"), "1" | "true") {
+                return failure(
+                    "Completed files cannot be removed through this history command",
+                    409,
+                );
+            }
             let value = arg(&params, "value");
             if matches!(value, "all" | "filtered" | "page") {
-                return purge(env, &params, mode == "history").await;
+                return purge(env, &params, true).await;
             }
-            mutate(env, value, |id| Command::Delete {
-                id,
-                history: mode == "history",
-            })
-            .await
+            mutate(env, value, |id| Command::Delete { id, history: true }).await
         }
         ("history", "archive") => {
             mutate(env, arg(&params, "value"), |id| Command::Archive { id }).await
@@ -366,20 +405,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             success()
         }
         ("queue", "") | ("history", "") => list(env, &db, &params, mode == "history").await,
-        ("status" | "fullstatus", _) => {
-            let settings = config::current(env, &db).await?;
-            let (_, _, mut status) = queue_metrics(&db, &settings, "").await?;
-            status.extend([
-                ("version".into(), json!(CLIENT_VERSION)),
-                ("app_name".into(), json!(brand(env))),
-                ("complete_dir".into(), json!(settings.completed_path)),
-                (
-                    "noofslots".into(),
-                    json!(db.count(false, &JobFilters::default()).await?),
-                ),
-            ]);
-            Response::from_json(&json!({"status": status}))
-        }
+        ("status" | "fullstatus", "") => compatible_status(env, &db).await,
         ("get_cats", _) => {
             let settings = config::current(env, &db).await?;
             let categories = categories(&settings);
@@ -926,7 +952,7 @@ fn settings_revision(sealed: Option<&str>) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(sealed.unwrap_or("").as_bytes()))
 }
 
-fn first_arg<'a>(params: &'a Params, keys: &[&str]) -> &'a str {
+pub(crate) fn first_arg<'a>(params: &'a Params, keys: &[&str]) -> &'a str {
     keys.iter()
         .find_map(|key| params.get(*key))
         .map_or("", String::as_str)
@@ -1023,6 +1049,75 @@ async fn retry(env: &Env, id: &str, password: &str) -> Result<Response> {
     } else {
         failure("Job is unavailable for this operation", 409)
     }
+}
+
+fn is_replacement(req: &Request) -> Result<bool> {
+    let content_type = req.headers().get("content-type")?.unwrap_or_default();
+    Ok(req.method() == Method::Post
+        && matches!(
+            content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "multipart/form-data" | "application/x-nzb" | "application/xml" | "text/xml"
+        ))
+}
+
+async fn replace_index(req: Request, env: &Env, db: &Db, mut params: Params) -> Result<Response> {
+    use worker::wasm_bindgen::JsValue;
+    let mut uploads = match upload_indexes(req, &mut params).await {
+        Ok(uploads) if uploads.len() == 1 => uploads,
+        _ => return failure("Provide one replacement NZB", 400),
+    };
+    let id = first_arg(&params, &["value", "nzo_id", "name"]);
+    if !valid_id(id) {
+        return failure("Invalid job ID", 400);
+    }
+    let Some(existing) = db.job(id).await? else {
+        return failure("Job not found", 404);
+    };
+    if existing.state != "failed" || existing.finished.is_none() {
+        return failure("A replacement NZB can only retry a failed job", 409);
+    }
+    let settings = config::current(env, db).await?;
+    let (filename, bytes) = uploads.pop().expect("one replacement");
+    let job = match prepare_index(env, &settings, &params, filename, bytes, id.into()) {
+        Ok(job) => job,
+        Err(error) => return error.response(),
+    };
+    let key = staging::replacement_index_key(id, &job_id()?);
+    let staging = env.bucket("STAGING")?;
+    staging.put(&key, job.xml.into_bytes()).execute().await?;
+    let saved: Option<String> = db
+        .sql(
+            "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0, queue_position = NULL,
+                attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0, history_pinned = 0,
+                download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL,
+                grab_payload = NULL, grab_attempts = 0, grab_after = 0, file_order = NULL,
+                grab_index_key = ?3, bytes = ?4, posted_at = ?5, fingerprint = ?6,
+                sealed_password = coalesce(?7, sealed_password)
+             WHERE id = ?1 AND state = 'failed' AND finished IS NOT NULL AND cleanup = 0 AND running = 0
+                AND hidden = 0 AND attempt = ?2 RETURNING id",
+            &[
+                id.into(), existing.attempt.into(), key.as_str().into(), (job.bytes as f64).into(),
+                (job.posted_at as f64).into(), job.fingerprint.map_or(JsValue::NULL, Into::into),
+                job.sealed_password.map_or(JsValue::NULL, Into::into),
+            ],
+        )?
+        .first(Some("id"))
+        .await?;
+    if saved.is_none() {
+        staging.delete(&key).await?;
+        return failure(
+            "Job cannot be retried or the replacement is a duplicate",
+            409,
+        );
+    }
+    coordinator::command(env, Command::Wake).await?;
+    Response::from_json(&json!({"status": true, "nzo_id": id}))
 }
 
 async fn retry_all(env: &Env, db: &Db, params: &Params) -> Result<Response> {
@@ -1156,6 +1251,57 @@ async fn mutate(env: &Env, value: &str, command: impl Fn(String) -> Command) -> 
     }
 }
 
+async fn delete_queue(env: &Env, db: &Db, params: &Params) -> Result<Response> {
+    if !matches!(arg(params, "del_files"), "" | "0" | "1" | "false" | "true") {
+        return failure("Invalid del_files value", 400);
+    }
+    let value = first_arg(params, &["value", "nzo_ids", "nzo_id"]);
+    let mut query = match JobQuery::parse(params, 500) {
+        Ok(query) => query,
+        Err(message) => return failure(message, 400),
+    };
+    if query.filters.archive {
+        return failure("Only current queue jobs can be cancelled", 400);
+    }
+    if value == "filtered" && !query.filters.has_conditions() {
+        return failure("Choose a queue filter or explicitly request all jobs", 400);
+    }
+    let selection = match value {
+        "all" | "filtered" => {
+            db.selection(false, &query.filters, MAX_BULK_SELECTION + 1)
+                .await?
+        }
+        "page" if !query.filters.ids.is_empty() => query.filters.ids,
+        "" if !query.filters.search.is_empty() => {
+            db.selection(false, &query.filters, MAX_BULK_SELECTION + 1)
+                .await?
+        }
+        _ => {
+            query.filters.ids = value.split(',').map(str::trim).map(str::to_owned).collect();
+            if query.filters.ids.len() > MAX_BULK_SELECTION as usize
+                || query.filters.ids.iter().any(|id| !valid_id(id))
+            {
+                return failure("Invalid job IDs", 400);
+            }
+            query.filters.ids
+        }
+    };
+    if selection.len() > MAX_BULK_SELECTION as usize {
+        return failure("Refine the selection before cancelling jobs", 413);
+    }
+    let changed = db.cancel_queue(&selection).await?;
+    if !changed.is_empty() {
+        coordinator::command(env, Command::Wake).await?;
+    }
+    let chosen: std::collections::BTreeSet<_> = changed.iter().collect();
+    let mut emitted = std::collections::BTreeSet::new();
+    let ids: Vec<_> = selection
+        .iter()
+        .filter(|id| chosen.contains(id) && emitted.insert(*id))
+        .collect();
+    Response::from_json(&json!({"status": true, "nzo_ids": ids}))
+}
+
 async fn purge(env: &Env, params: &Params, history: bool) -> Result<Response> {
     let query = match JobQuery::parse(params, 500) {
         Ok(query) => query,
@@ -1199,11 +1345,11 @@ impl JobQuery {
                 .collect::<Vec<_>>()
         };
         let search = first_arg(params, &["search", "q"]).trim();
-        let categories: Vec<_> = split(first_arg(params, &["category", "cat"]))
+        let categories: Vec<_> = split(first_arg(params, &["category", "categories", "cat"]))
             .iter()
             .map(|category| normalized_category(category).to_owned())
             .collect();
-        let requested_statuses = split(arg(params, "status"));
+        let requested_statuses = split(first_arg(params, &["status", "statuses"]));
         let statuses: Vec<_> = requested_statuses
             .iter()
             .map(|status| {
@@ -1220,11 +1366,19 @@ impl JobQuery {
                 .to_owned()
             })
             .collect();
-        let priorities = split(arg(params, "priority"))
+        let priorities = split(first_arg(params, &["priority", "priorities"]))
             .iter()
-            .map(|priority| match priority.parse() {
-                Ok(priority @ -2..=3) => Ok(priority),
-                _ => Err("Invalid priority filter"),
+            .map(|priority| match priority.to_ascii_lowercase().as_str() {
+                "paused" => Ok(-2),
+                "low" => Ok(-1),
+                "normal" => Ok(0),
+                "high" => Ok(1),
+                "force" => Ok(2),
+                "repair" => Ok(3),
+                _ => match priority.parse() {
+                    Ok(priority @ -2..=3) => Ok(priority),
+                    _ => Err("Invalid priority filter"),
+                },
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let ids = split(first_arg(params, &["nzo_ids", "nzo_id"]));
@@ -1303,6 +1457,7 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
         return failure("Invalid queue or history filters", 400);
     };
     let settings = config::current(env, db).await?;
+    let all_jobs = JobFilters::default();
     let (
         (queue, queue_total),
         (history, history_total),
@@ -1314,7 +1469,7 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
     ) = futures_util::try_join!(
         queue.page(db, false),
         history.page(db, true),
-        queue_metrics(db, &settings, ""),
+        queue_metrics(db, &settings, &all_jobs),
         db.paused(),
         config::live_bandwidth(env, db),
         db.recent_completed(),
@@ -1324,8 +1479,8 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
         "app_name": brand(env), "version": API_VERSION, "access": access.status(),
         "paused": manual_pause, "effective_pause": paused, "bandwidth": bandwidth,
         "queue": queue, "history": history, "queue_total": queue_total, "history_total": history_total,
-        "queue_rate": if paused { 0 } else { stats.rate }, "queue_eta": metrics["timeleft"],
-        "queue_active": if paused { 0 } else { stats.active }, "queue_size": stats.jobs,
+        "queue_rate": stats.rate, "queue_eta": metrics["timeleft"],
+        "queue_active": stats.active, "queue_size": stats.jobs,
         "queue_running": stats.running, "recent_completed": recent_completed, "pause_until": pause_until,
     }))
 }
@@ -1355,25 +1510,35 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         }}));
     }
     let settings = config::current(env, db).await?;
-    let category = match query.filters.categories.as_slice() {
-        [category] => category,
-        _ => "",
+    let (stats, paused, mut queue) = queue_metrics(db, &settings, &query.filters).await?;
+    let queue_total = if query.filters.has_conditions() {
+        db.count(false, &JobFilters::default()).await?
+    } else {
+        total
     };
-    let (stats, paused, mut queue) = queue_metrics(db, &settings, category).await?;
     let slots: Vec<_> = slots
         .iter()
         .map(|job| {
-            let rate =
-                stats.rate * u64::from(!paused && stats.active_id.as_deref() == Some(&job.id));
-            queue_slot(job, paused, rate)
+            let active = stats.active != 0 && stats.active_id.as_deref() == Some(&job.id);
+            queue_slot(job, paused && !active, stats.rate * u64::from(active))
         })
         .collect();
     queue.extend([
         ("slots".into(), json!(slots)),
         ("noofslots".into(), json!(total)),
+        ("noofslots_total".into(), json!(queue_total)),
         ("mb".into(), json!(mib(stats.bytes))),
         ("mbleft".into(), json!(mib(stats.left))),
         ("default_root_folder".into(), json!(settings.completed_path)),
+        ("version".into(), json!(CLIENT_VERSION)),
+        ("start".into(), json!(query.start)),
+        ("limit".into(), json!(query.limit)),
+        (
+            "finish".into(),
+            json!(query.start.saturating_add(query.limit)),
+        ),
+        ("size".into(), json!(client_size(stats.bytes))),
+        ("sizeleft".into(), json!(client_size(stats.left))),
     ]);
     Response::from_json(&json!({"queue": queue}))
 }
@@ -1381,10 +1546,10 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
 async fn queue_metrics(
     db: &Db,
     settings: &Settings,
-    category: &str,
+    filters: &JobFilters,
 ) -> Result<(QueueStats, bool, serde_json::Map<String, Value>)> {
-    let (stats, manual_pause, limit) =
-        futures_util::try_join!(db.queue_stats(category), db.paused(), db.speed_limit())?;
+    let (mut stats, manual_pause, limit) =
+        futures_util::try_join!(db.queue_stats(filters), db.paused(), db.speed_limit())?;
     let Bandwidth {
         bytes_per_second,
         percent,
@@ -1392,7 +1557,11 @@ async fn queue_metrics(
         ..
     } = settings.bandwidth(limit, worker::Date::now().as_millis());
     let paused = manual_pause || scheduled_pause;
-    let rate = if paused { 0 } else { stats.rate };
+    if scheduled_pause || (manual_pause && stats.active_priority != Some(2)) {
+        stats.rate = 0;
+        stats.active = 0;
+    }
+    let rate = stats.rate;
     let speed = if rate >= 1_048_576 {
         format!("{} M", mib(rate))
     } else if rate > 0 {
@@ -1402,6 +1571,18 @@ async fn queue_metrics(
     };
     let fields = [
         ("paused".into(), json!(paused)),
+        (
+            "status".into(),
+            json!(if paused {
+                "Paused"
+            } else if stats.active != 0 {
+                "Downloading"
+            } else if stats.jobs != 0 {
+                "Queued"
+            } else {
+                "Idle"
+            }),
+        ),
         ("kbpersec".into(), json!(kib(rate))),
         ("speed".into(), json!(speed)),
         ("timeleft".into(), json!(timeleft(stats.left, rate))),
@@ -1414,6 +1595,56 @@ async fn queue_metrics(
     .into_iter()
     .collect();
     Ok((stats, paused, fields))
+}
+
+async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
+    let settings = config::current(env, db).await?;
+    let filters = JobFilters::default();
+    let ((stats, _, mut report), controls, quota, counters, pause_until) = futures_util::try_join!(
+        queue_metrics(db, &settings, &filters),
+        crate::scheduler::state(db),
+        crate::scheduler::quota_usage(db, &settings),
+        db.server_stats(),
+        db.pause_until(),
+    )?;
+    let servers: Vec<_> = settings
+        .servers
+        .iter()
+        .map(|server| {
+            json!({
+                "name": server.label(), "host": server.host, "port": server.port,
+                "connections": server.connections, "enabled": server.enabled,
+                "priority": server.tier, "ssl": true,
+            "servername": server.label(),
+            "serveractive": server.enabled,
+            "servertotalconn": server.connections,
+            "serverpriority": server.tier, "serverssl": true,
+            "serveroptional": !server.policy.required,
+            })
+        })
+        .collect();
+    report.extend([
+        ("version".into(), json!(CLIENT_VERSION)),
+        ("app_name".into(), json!(brand(env))),
+        ("complete_dir".into(), json!(settings.completed_path)),
+        ("completedir".into(), json!(settings.completed_path)),
+        ("noofslots".into(), json!(stats.jobs)),
+        ("active_downloads".into(), json!(stats.active)),
+        ("pause_until".into(), json!(pause_until)),
+        ("paused_post_processing".into(), json!(controls.post_processing_paused != 0)),
+        ("storage".into(), json!({
+            "kind": match settings.destination { config::Destination::R2 => "r2", config::Destination::S3 { .. } => "s3" },
+            "path": settings.completed_path,
+        })),
+        ("quota".into(), json!({
+            "enabled": controls.quota_enabled != 0 && settings.monthly_quota_bytes > 0,
+            "period": settings.quota_period, "started": quota.started, "used_bytes": quota.bytes,
+            "limit_bytes": settings.monthly_quota_bytes,
+        })),
+        ("servers".into(), json!(servers)),
+        ("server_stats".into(), json!(counters)),
+    ]);
+    Response::from_json(&json!({"status": report}))
 }
 
 fn timeleft(bytes: u64, rate: u64) -> String {
@@ -1434,8 +1665,34 @@ fn kib(bytes: u64) -> String {
     }
 }
 
-fn mib(bytes: u64) -> String {
+pub(crate) fn mib(bytes: u64) -> String {
     format!("{:.3}", bytes as f64 / 1_048_576.0)
+}
+
+pub(crate) fn posting_age(posted_at: u64) -> String {
+    if posted_at < 946_684_800 {
+        return "-".into();
+    }
+    let seconds = (worker::Date::now().as_millis() / 1000).saturating_sub(posted_at);
+    if seconds >= 86_400 {
+        format!("{}d", seconds / 86_400)
+    } else if seconds >= 3600 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}m", seconds / 60)
+    }
+}
+
+fn client_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let magnitude = (bytes.ilog2() / 10).min(5);
+    let unit = ["B", "KB", "MB", "GB", "TB", "PB"][magnitude as usize];
+    format!(
+        "{:.2} {unit}",
+        bytes as f64 / (1_u64 << (10 * magnitude)) as f64
+    )
 }
 
 fn category(job: &Job) -> &str {
@@ -1454,12 +1711,16 @@ fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
         ("active", _) => "Downloading",
         _ => "Running",
     };
+    let remaining = job.bytes.saturating_sub(job.done_bytes);
     json!({
         "nzo_id": job.id, "filename": job.name, "cat": category(job), "status": status,
         "index": job.queue_index, "priority": job.priority.to_string(), "stage": job.phase,
-        "mb": mib(job.bytes), "mbleft": mib(job.bytes.saturating_sub(job.done_bytes)),
+        "mb": mib(job.bytes), "mbleft": mib(remaining),
+        "size": client_size(job.bytes), "sizeleft": client_size(remaining),
+        "unpackopts": job.post_processing.to_string(),
+        "script": "None", "labels": [], "password": "",
         "percentage": (job.done_bytes.saturating_mul(100) / job.bytes.max(1)).min(100).to_string(),
-        "timeleft": timeleft(job.bytes.saturating_sub(job.done_bytes), rate), "time_added": job.created
+        "timeleft": timeleft(remaining, rate), "time_added": job.created
     })
 }
 
@@ -1968,7 +2229,7 @@ async fn upload_indexes(mut req: Request, params: &mut Params) -> Result<Vec<(St
     let form = Request::new_with_init("https://upload.internal/", &init)?
         .form_data()
         .await?;
-    for key in ["nzbname", "cat", "priority", "password", "pp"] {
+    for key in ["nzbname", "nzo_id", "cat", "priority", "password", "pp"] {
         if let Some(value) = form.get_field(key) {
             params.entry(key.into()).or_insert(value);
         }

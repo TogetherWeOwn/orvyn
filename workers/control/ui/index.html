@@ -87,6 +87,7 @@
         <button id="queue-apply-sort" class="neutral compact" type="button" disabled>Apply order within each priority</button>
         <button id="queue-pause-selected" class="neutral compact" type="button" disabled>Pause selected</button>
         <button id="queue-resume-selected" class="neutral compact" type="button" disabled>Resume selected</button>
+        <button id="queue-category-selected" class="neutral compact" type="button" disabled>Set category</button>
         <button id="queue-cancel-selected" class="neutral compact" type="button" disabled>Cancel selected</button>
         <button id="queue-cancel-matching" class="neutral compact" type="button" disabled>Cancel matches</button>
       </div>
@@ -128,7 +129,7 @@
             </div>
             <div class="field">
               <label for="priority">Priority</label>
-              <select id="priority" name="priority"><option value="">Category default</option><option value="0">Normal</option><option value="1">High</option><option value="-1">Low</option><option value="-2">Paused</option></select>
+              <select id="priority" name="priority"><option value="">Category default</option><option value="0">Normal</option><option value="1">High</option><option value="2">Force</option><option value="-1">Low</option><option value="-2">Paused</option></select>
             </div>
             <div class="field">
               <label for="add-processing">Post-processing</label>
@@ -536,8 +537,30 @@
   <dialog id="job-history-detail" class="card job-dialog" aria-labelledby="job-history-title">
     <h1 id="job-history-title"></h1>
     <p id="job-history-summary"></p>
+    <dl id="job-history-metrics" class="job-detail-metrics"></dl>
+    <h2>Activity</h2>
     <p id="job-history-status" role="status"></p>
     <ol id="job-history-events"></ol>
+    <h2>File activity</h2>
+    <p id="job-history-files-status" role="status"></p>
+    <ul id="job-history-files"></ul>
+    <form method="dialog"><button class="neutral" autofocus>Close</button></form>
+  </dialog>
+
+  <dialog id="job-files" class="card job-dialog" aria-labelledby="job-files-title">
+    <h1 id="job-files-title">Download files</h1>
+    <p id="job-files-status" role="status"></p>
+    <ul id="job-files-list" class="job-files-list"></ul>
+    <div id="job-files-actions" class="actions" hidden>
+      <label>Move checked files
+        <select id="job-files-direction">
+          <option value="top">To top</option><option value="up">Up</option>
+          <option value="down">Down</option><option value="bottom">To bottom</option>
+        </select>
+      </label>
+      <button id="job-files-move" type="button" class="neutral compact">Move</button>
+      <button id="job-files-delete" type="button" class="neutral compact">Exclude files</button>
+    </div>
     <form method="dialog"><button class="neutral" autofocus>Close</button></form>
   </dialog>
 
@@ -566,6 +589,10 @@
       <div class="field" id="job-password-field">
         <label for="job-password">New archive password</label>
         <input id="job-password" type="password" autocomplete="new-password" maxlength="256" required>
+      </div>
+      <div class="field" id="job-replacement-field">
+        <label for="job-replacement">Replacement NZB</label>
+        <input id="job-replacement" type="file" accept=".nzb,.gz,.bz2,application/x-nzb" required>
       </div>
       <p id="job-edit-notice" class="notice" role="status" data-error></p>
       <div class="actions">
