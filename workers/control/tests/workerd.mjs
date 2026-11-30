@@ -329,6 +329,9 @@ async function outbound(request) {
     </channel></rss>`);
   }
   if (url.hostname === "index.example.net") {
+    if (url.pathname === "/notify-grab.nzb") {
+      return new Response(index(["notification-grab"]));
+    }
     if (url.pathname === "/grab-retry.nzb") {
       grabRequests += 1;
       return new Response(grabRequests === 1 ? "invalid index"
@@ -2183,6 +2186,16 @@ try {
       url.hostname === "mail-notify.example.net" && payload.event === "completed" && payload.text === "Notification fixture"
     )));
     assert.equal(emitted("new_login").length, 1);
+    const remoteNotified = (await arr("addurl", {
+      name: "https://index.example.net/notify-grab.nzb", nzbname: "Notification grab", priority: -2, cat: "tv",
+    })).nzo_ids[0];
+    await until(() => emitted("job_added", "Notification grab").length === 1);
+    const remoteRow = await db.prepare("SELECT state, category, grab_index_key FROM jobs WHERE id = ?")
+      .bind(remoteNotified).first();
+    assert.deepEqual([remoteRow.state, remoteRow.category], ["paused", "tv"]);
+    await arr("queue", { name: "delete", value: remoteNotified });
+    const notificationStaging = await mf.getR2Bucket("STAGING", "control");
+    await until(async () => (await notificationStaging.head(remoteRow.grab_index_key)) === null);
 
     const quota = { ...notificationSettings, monthly_quota_bytes: 1 };
     await api("/api/settings", { method: "PUT", body: JSON.stringify(quota) });

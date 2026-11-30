@@ -505,7 +505,7 @@ impl QueueCoordinator {
                 AND other.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (other.state <> 'ingesting' OR other.grab_payload IS NULL)
               ))",
-            &[job.name.into(), job.category.into(), job.priority.into(), (job.bytes as f64).into(),
+            &[job.name.as_str().into(), job.category.as_str().into(), job.priority.into(), (job.bytes as f64).into(),
                 job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                 job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                 job.post_processing.into(), (job.posted_at as f64).into(), state.into(),
@@ -513,6 +513,28 @@ impl QueueCoordinator {
                 lease.0.into(), key.as_str().into()],
         )?.run().await?;
         if changed(result)? {
+            let notice = async {
+                if !settings.notifications.is_empty() {
+                    if let Some(sealed) = config::sealed_current(db).await? {
+                        let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+                        if let Some(insert) = events::prepare(
+                            db,
+                            settings,
+                            &sealed,
+                            &format!("{id}-added"),
+                            &message,
+                            Guard::Always,
+                        )? {
+                            insert.run().await?;
+                        }
+                    }
+                }
+                Ok::<(), worker::Error>(())
+            }
+            .await;
+            if notice.is_err() {
+                worker::console_error!("Could not record the remote intake notification");
+            }
             self.sort_on_arrival(db, settings).await?;
             return Ok(expired);
         }
