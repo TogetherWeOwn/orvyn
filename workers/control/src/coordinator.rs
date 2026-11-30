@@ -600,10 +600,13 @@ impl QueueCoordinator {
         let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
-            && crate::scheduler::monthly_bytes(db).await? >= settings.monthly_quota_bytes;
-        let servers_disabled =
-            !settings.servers.is_empty() && !settings.servers.iter().any(|server| server.enabled);
+            && crate::scheduler::quota_bytes(db, &settings).await? >= settings.monthly_quota_bytes;
         let now = worker::Date::now().as_millis();
+        let servers_disabled = !settings.servers.is_empty()
+            && !settings
+                .servers
+                .iter()
+                .any(|server| server.enabled && server.policy.eligible(0, now));
         let bandwidth = settings.bandwidth(limit, now);
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
@@ -787,11 +790,30 @@ impl QueueCoordinator {
             let held = job.state == "paused"
                 && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
             let keep_index = held || job.state == "failed" && job.finished.is_none();
+            let settings =
+                if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
+                    let sealed = config::sealed_snapshot(db, id).await?;
+                    match config::decode(&self.env, sealed) {
+                        Ok(settings) => Some(settings),
+                        Err(_) => {
+                            worker::console_error!(
+                            "Could not read terminal job settings for NZB backup or notifications"
+                        );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+            let backup_index = job.state == "completed"
+                && settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.retain_completed_nzbs);
             staging::finish(
                 &self.env,
                 &store.0,
                 id,
-                keep_index,
+                keep_index || backup_index,
                 job.grab_index_key.as_deref(),
             )
             .await?;
@@ -800,32 +822,23 @@ impl QueueCoordinator {
             }
             let mut statements = Vec::new();
             let finished = worker::Date::now().as_millis();
-            if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
-                let sealed = crate::config::sealed_snapshot(db, id).await?;
-                match crate::config::decode(&self.env, sealed) {
-                    Ok(settings) => {
-                        let event = if job.state == "completed" {
-                            WebhookEvent::Completed
-                        } else {
-                            WebhookEvent::Failed
-                        };
-                        let payload =
-                            integrations::job_payload(&job, &settings, finished).to_string();
-                        for hook in settings
-                            .webhooks
-                            .iter()
-                            .filter(|hook| hook.subscribes(event, &job.category))
-                        {
-                            statements.push(db.sql(
-                                "INSERT OR IGNORE INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
-                                 SELECT id, attempt, ?1, snapshot, ?2 FROM jobs WHERE id = ?3 AND cleanup = 1 AND snapshot IS NOT NULL",
-                                &[hook.name.as_str().into(), payload.as_str().into(), id.into()],
-                            )?);
-                        }
-                    }
-                    Err(_) => {
-                        worker::console_error!("Could not read completed job notification settings")
-                    }
+            if let Some(settings) = settings {
+                let event = if job.state == "completed" {
+                    WebhookEvent::Completed
+                } else {
+                    WebhookEvent::Failed
+                };
+                let payload = integrations::job_payload(&job, &settings, finished).to_string();
+                for hook in settings
+                    .webhooks
+                    .iter()
+                    .filter(|hook| hook.subscribes(event, &job.category))
+                {
+                    statements.push(db.sql(
+                        "INSERT OR IGNORE INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
+                         SELECT id, attempt, ?1, snapshot, ?2 FROM jobs WHERE id = ?3 AND cleanup = 1 AND snapshot IS NOT NULL",
+                        &[hook.name.as_str().into(), payload.as_str().into(), id.into()],
+                    )?);
                 }
             }
             statements.push(db.sql(

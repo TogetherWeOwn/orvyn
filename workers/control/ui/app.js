@@ -703,6 +703,11 @@ function addServer(server) {
     get("connections").value = server.connections;
     get("tier").value = server.tier;
     get("rate").value = server.bytes_per_second / 1024;
+    for (const name of ["pipeline_depth", "timeout_seconds", "article_attempts", "retention_days", "outage_backoff_seconds"]) {
+      get(name).value = server.policy[name];
+    }
+    get("expires_at").value = server.policy.expires_at === null ? "" : new Date(server.policy.expires_at * 1000).toISOString().slice(0, 10);
+    get("required_provider").checked = server.policy.required;
     get("username").value = server.login.username;
     if (server.transport.mode === "socks5") {
       get("proxy_host").value = server.transport.proxy.host;
@@ -719,6 +724,36 @@ function addServer(server) {
     proxy.disabled = proxy.hidden;
   }
   item.querySelector(".mode").addEventListener("change", toggleProxy);
+  const providerStatus = item.querySelector("[data-provider-status]");
+  const providerButtons = [...item.querySelectorAll("[data-provider-action]")];
+  for (const button of providerButtons) {
+    button.addEventListener("click", async () => {
+      const host = get("host").value.trim();
+      const port = Number(get("port").value);
+      if (!server || host !== server.host || port !== server.port) {
+        providerStatus.textContent = "Save this endpoint before running a server action.";
+        return;
+      }
+      const action = button.dataset.providerAction;
+      providerStatus.textContent = action === "test" ? "Testing saved connection…" : "Updating server…";
+      for (const control of providerButtons) control.disabled = true;
+      try {
+        const result = await api("/api/servers/control", {
+          method: "POST", body: JSON.stringify({ host, port, action, ...(action === "block" ? { seconds: 300 } : {}) }),
+        });
+        providerStatus.textContent = {
+          test: "Secure NNTP connection established.", block: "Server blocked for five minutes.",
+          unblock: result.connection_limit_cooldown
+            ? "Local block cleared. The provider connection-limit cooldown is still active."
+            : "Server block cleared.",
+        }[action];
+      } catch (error) {
+        providerStatus.textContent = error.message;
+      } finally {
+        for (const control of providerButtons) control.disabled = false;
+      }
+    });
+  }
   item.querySelector(".remove-server").addEventListener("click", () => {
     const next = item.nextElementSibling || item.previousElementSibling;
     item.remove();
@@ -758,6 +793,9 @@ function fillSettings(config) {
   settings.elements.propagation_delay_seconds.value = config.propagation_delay_seconds;
   settings.elements.max_job_size.value = config.max_job_bytes / 1024 ** 3;
   settings.elements.monthly_quota.value = config.monthly_quota_bytes / 1024 ** 3;
+  settings.elements.quota_period.value = config.quota_period;
+  settings.elements.quota_rollover_day.value = config.quota_rollover_day;
+  settings.elements.retain_completed_nzbs.checked = config.retain_completed_nzbs;
   settings.elements.alert_failures.checked = config.alerts.failures;
   settings.elements.alert_completions.checked = config.alerts.completions;
   settings.elements.alert_categories.value = config.alerts.categories.join(", ");
@@ -829,6 +867,13 @@ submit(settings, async () => {
       display_name: val("display_name").trim(), notes: val("notes").trim(),
       tier: +val("tier"),
       enabled: input(item, "enabled").checked,
+      policy: {
+        pipeline_depth: +val("pipeline_depth"), timeout_seconds: +val("timeout_seconds"),
+        article_attempts: +val("article_attempts"), retention_days: +val("retention_days"),
+        expires_at: val("expires_at") ? input(item, "expires_at").valueAsNumber / 1000 : null,
+        required: input(item, "required_provider").checked,
+        outage_backoff_seconds: +val("outage_backoff_seconds"),
+      },
       bytes_per_second: Math.round(+val("rate") * 1024), transport,
       login: { username: val("username"), password: val("password") },
     };
@@ -841,6 +886,8 @@ submit(settings, async () => {
     propagation_delay_seconds: +fields.get("propagation_delay_seconds"),
     max_job_bytes: Math.round(+fields.get("max_job_size") * 1024 ** 3),
     monthly_quota_bytes: Math.round(+fields.get("monthly_quota") * 1024 ** 3),
+    quota_period: fields.get("quota_period"), quota_rollover_day: +fields.get("quota_rollover_day"),
+    retain_completed_nzbs: fields.has("retain_completed_nzbs"),
     bandwidth_schedules: [...byId("schedules").children].map(readSchedule),
     scheduled_actions: [...byId("scheduled-actions").children].map(readScheduledAction),
     alerts: {
@@ -1184,9 +1231,10 @@ function renderAdmin(status) {
   byId("backup-status").textContent = status.backup_at
     ? `Latest backup: ${date.format(status.backup_at * 1000)}. Backing up replaces this copy.`
     : "No backup yet. Backups keep an encrypted copy of your saved settings.";
+  const quotaPeriod = { daily: "day", weekly: "week", monthly: "monthly cycle" }[status.quota_period];
   byId("quota-status").textContent = status.quota_limit_bytes
-    ? `${formatSize(status.quota_used_bytes)} of ${formatSize(status.quota_limit_bytes)} used this UTC month${status.quota_enabled ? "" : " · quota disabled"}${status.quota_reached ? " · new downloads held" : ""}.`
-    : "No monthly quota configured.";
+    ? `${formatSize(status.quota_used_bytes)} of ${formatSize(status.quota_limit_bytes)} used this UTC ${quotaPeriod}${status.quota_enabled ? "" : " · quota disabled"}${status.quota_reached ? " · new downloads held" : ""}.`
+    : "No transfer quota configured.";
   for (const [id, text] of [
     ["settings-lock", status.settings_locked ? "Unlock settings" : "Lock settings"],
     ["post-processing-pause", status.post_processing_paused ? "Resume post-processing" : "Pause post-processing"],

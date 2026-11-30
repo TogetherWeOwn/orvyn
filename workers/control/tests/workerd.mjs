@@ -62,6 +62,15 @@ parts.set("<tail-first>", ["tail.bin", Buffer.from("abc"), 0, 6]);
 parts.set("<tail-second>", ["tail.bin", Buffer.from("def"), 3, 6]);
 parts.set("<fresh>", ["fresh.txt", empty]);
 parts.set("<aged>", ["aged.txt", empty]);
+parts.set("<policy-aged>", ["policy-aged.txt", empty]);
+parts.set("<policy-expired>", ["policy-expired.txt", empty]);
+parts.set("<policy-outage-required>", ["policy-outage-required.txt", empty]);
+parts.set("<policy-outage-optional>", ["policy-outage-optional.txt", empty]);
+parts.set("<policy-retry-limit>", ["policy-retry-limit.txt", empty]);
+const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
+for (const [position, segment] of cooldownSegments.entries()) {
+  parts.set(`<${segment}>`, ["cooldown.bin", Buffer.from([position]), position, cooldownSegments.length]);
+}
 
 function storedZip(files) {
   const local = [];
@@ -210,6 +219,9 @@ function segment(id) {
 }
 
 async function articles(request) {
+  if (new URL(request.url).pathname === "/provider") {
+    return (await mf.getWorker("provider-controls")).fetch(request);
+  }
   const { ids, server } = await request.json();
   for (const id of ids) calls.push([id, server]);
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
@@ -226,8 +238,15 @@ async function articles(request) {
     simulatedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
   }
-  if (server === 1 && ids.includes("<feed>")) return new Response("Cooling down", { status: 503 });
-  const segments = ids.map((id) => id === "<retry>" && !retryArticleAvailable ? null : segment(id));
+  if (server === 1 && ids.some((id) => ["<feed>", "<policy-outage-required>", "<policy-outage-optional>"].includes(id))) {
+    return new Response("Cooling down", { status: 503 });
+  }
+  if (server === 1 && ids.includes("<policy-retry-limit>")) return new Response("Temporary provider failure", { status: 502 });
+  if (server === 1 && ids.includes("<policy-cooldown-0>")) return new Response("Cooling down", { status: 503 });
+  const segments = ids.map((id) => {
+    if ((id === "<retry>" && !retryArticleAvailable) || (server === 0 && id === "<policy-cooldown-15>")) return null;
+    return segment(id);
+  });
   const errors = [];
   const retryPosition = ids.indexOf("<retry-second>");
   if (server === 1 && retryPosition >= 0) {
@@ -408,6 +427,7 @@ const token = (claims = {}, header = {}) => {
 };
 const validAssertion = token();
 const key = randomBytes(24).toString("base64url");
+const configKey = randomBytes(32).toString("base64");
 const analyticsToken = randomBytes(24).toString("base64url");
 const benchmarkBindings = {
   BENCHMARK_ACCOUNT_ID: "a".repeat(32), BENCHMARK_API_TOKEN: analyticsToken,
@@ -431,7 +451,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       name: "control", compatibilityDate: "2026-04-01",
       modules: controlModules,
       bindings: {
-        API_KEY: key, CONFIG_KEY: randomBytes(32).toString("base64"), APP_NAME: "Fixture <Worker>",
+        API_KEY: key, CONFIG_KEY: configKey, APP_NAME: "Fixture <Worker>",
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
       },
@@ -443,6 +463,12 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
       serviceBindings: { ARTICLES: articles, PAR2: "repair" },
       outboundService: outbound,
+    },
+    {
+      name: "provider-controls", compatibilityDate: "2026-04-01",
+      modules: await modules(root, "articles.mjs"),
+      bindings: { CONFIG_KEY: configKey }, d1Databases: { DB: "smoke-db" },
+      durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
     },
     {
       name: "development", compatibilityDate: "2026-04-01", modules: controlModules,
@@ -649,6 +675,21 @@ try {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
   const settings = await api("/api/settings");
   assert.equal(settings.servers[1].login.password, "");
+  assert.equal(settings.servers[1].policy.pipeline_depth, 4);
+  const savedEndpoint = { host: settings.servers[1].host, port: settings.servers[1].port };
+  const serverAction = (action, extra = {}) => ({ method: "POST", body: JSON.stringify({ ...savedEndpoint, action, ...extra }) });
+  const unknownProvider = await request("/api/servers/control", {
+    ...serverAction("test", { host: "unknown.example.net" }), headers: { "X-API-Key": key },
+  });
+  assert.equal(unknownProvider.status, 404);
+  await api("/api/servers/control", serverAction("block", { seconds: 300 }));
+  const blocked = await request("/api?mode=config&name=test_server&value=1", { headers: { "X-API-Key": key } });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.headers.get("cache-control"), "no-store");
+  assert.equal(blocked.headers.get("x-content-type-options"), "nosniff");
+  assert.match((await blocked.json()).error, /cooling down/);
+  await api("/api?mode=status&name=unblock_server&value=1");
+  await api("/api/servers/control", serverAction("unblock"));
   assert.equal(settings.feed_poll_minutes, 15);
   assert.match((await arr("version")).version, /^\d+\.\d+\.\d+$/);
   assert.deepEqual(await arr("get_cats"), { categories: ["*", "tv"] });
@@ -656,6 +697,28 @@ try {
   assert.equal(arrConfig.misc.complete_dir, "/media/incoming");
   assert.equal(arrConfig.categories.find((category) => category.name === "tv").dir, "tv");
   assert.deepEqual(arrConfig.sorters, []);
+  assert.deepEqual(arrConfig.servers[1].policy, settings.servers[1].policy);
+  const nowUtc = new Date();
+  const todayStart = Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate());
+  const weekStart = todayStart - ((nowUtc.getUTCDay() + 6) % 7) * 86_400_000;
+  const cycleStart = Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth() - Number(nowUtc.getUTCDate() < 28), 28);
+  for (const [period, start] of [["daily", todayStart], ["weekly", weekStart], ["monthly", cycleStart]]) {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({
+      ...settings, monthly_quota_bytes: 100000, quota_period: period, quota_rollover_day: 28,
+    }) });
+    const before = (await api("/api/admin")).quota_used_bytes;
+    await db.batch([1, 0].map((ago) => db.prepare(
+      "INSERT INTO jobs (id, name, category, priority, bytes, state, finished) VALUES (?, 'Quota fixture', 'tv', 0, 30, 'completed', ?)",
+    ).bind(`quota-boundary-${ago}`, start / 1000 - ago)));
+    const usage = await api("/api/admin");
+    assert.equal(usage.quota_period, period);
+    assert.equal(usage.quota_used_bytes, before + 30);
+    await db.batch([
+      db.prepare("DELETE FROM job_audit WHERE job_id IN ('quota-boundary-0', 'quota-boundary-1')"),
+      db.prepare("DELETE FROM jobs WHERE id IN ('quota-boundary-0', 'quota-boundary-1')"),
+    ]);
+  }
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   assert.deepEqual(await api("/api/media-client"), {
     api_path: "/api", completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
   });
@@ -1036,11 +1099,11 @@ try {
   assert.deepEqual((await arr("queue")).queue.slots.map((slot) => slot.nzo_id), [moved, job]);
   assert.deepEqual(await arr("queue", { name: "delete", value: moved }),
     { status: true, nzo_ids: [moved] });
-  await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  await api("/api?mode=pause_pp");
   await api("/api?mode=resume");
   await until(async () => (await api("/api/jobs")).queue.some((entry) =>
     entry.id === job && entry.phase === "Waiting for post-processing"));
-  await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: false }) });
+  await api("/api?mode=resume_pp");
 
   const result = await finished(job);
   const history = (await arr("history", { start: 0, limit: 20, category: "tv" })).history.slots;
@@ -1081,12 +1144,15 @@ try {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
     access_key: "fixture-client", secret_key: randomBytes(16).toString("base64url"),
   } };
+  settings.retain_completed_nzbs = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const external = await api("/api?mode=addurl&name=https%3A%2F%2Findex.example.net%2Fplain.nzb");
   assert.equal((await finished(external.nzo_ids[0])).status, "Completed");
   assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}/plain.txt`), empty);
+  assert.equal(await (await bucket.get(`_indexes/${external.nzo_ids[0]}.nzb`)).text(), index(["plain"]));
   assert.deepEqual((await staging.list()).objects, []);
 
+  settings.retain_completed_nzbs = false;
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
@@ -1139,6 +1205,51 @@ try {
   settings.output.fast_fail = true;
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const defaultProviderPolicy = structuredClone(settings.servers[1].policy);
+  for (const [id, patch, firstProvider, state] of [
+    ["policy-aged", { retention_days: 1 }, 0, "Completed"],
+    ["policy-expired", { expires_at: 86400 }, 0, "Completed"],
+    ["policy-outage-required", { required: true }, 1, "Failed"],
+    ["policy-outage-optional", { required: false }, 1, "Completed"],
+    ["policy-retry-limit", { article_attempts: 1 }, 1, "Completed"],
+  ]) {
+    settings.servers[1].policy = { ...defaultProviderPolicy, ...patch };
+    settings.retain_completed_nzbs = id === "policy-retry-limit";
+    await saveSettings();
+    const job = await add(id, [id], 0, "", { pp: "0" });
+    const result = await finished(job);
+    assert.equal(result.status, state, result.fail_message);
+    const attempts = calls.filter(([article]) => article === `<${id}>`).map(([, server]) => server);
+    assert.equal(attempts[0], firstProvider);
+    if (id === "policy-outage-required") assert.ok(attempts.every((server) => server === 1));
+    if (id === "policy-outage-optional") assert.ok(attempts.includes(0));
+    if (id === "policy-retry-limit") {
+      assert.deepEqual(attempts, [1, 0]);
+      const archivedIndex = `_indexes/${job}.nzb`;
+      assert.equal(await (await bucket.get(archivedIndex)).text(), index([id]));
+      assert.equal(await staging.head(archivedIndex), null);
+      assert.equal((await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(job).first()).sealed_password, null);
+    }
+  }
+  settings.servers[1].policy = defaultProviderPolicy;
+  settings.retain_completed_nzbs = false;
+  const previousConnections = settings.servers[1].connections;
+  settings.servers[1].connections = 3;
+  await saveSettings();
+  const skipped = (await api("/api?mode=addfile&name=Provider%20cooldown.nzb&pp=0", {
+    method: "POST", body: `<nzb><file poster="fixture" date="1" subject="cooldown.bin">
+      <groups><group>alt.test</group></groups><segments>
+      ${cooldownSegments.map((id, i) => `<segment bytes="1" number="${i + 1}">${id}</segment>`).join("")}
+      </segments></file></nzb>`,
+  })).nzo_ids[0];
+  const skippedResult = await finished(skipped);
+  assert.equal(skippedResult.status, "Failed");
+  assert.match(skippedResult.fail_message, /provider errors prevented confirming/);
+  const skippedRequests = calls.filter(([id]) => id === "<policy-cooldown-15>");
+  assert.ok(skippedRequests.length > 0, "the backup must try the skipped article");
+  assert.ok(skippedRequests.every(([, server]) => server === 0), "every Workflow attempt must skip the cooling-down provider");
+  settings.servers[1].connections = previousConnections;
+  await saveSettings();
   settings.output.download_all_parity = false;
   settings.propagation_delay_seconds = 12;
   await saveSettings();
@@ -1218,6 +1329,9 @@ try {
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 400 * 1024);
   await api("/api?mode=config&name=speedlimit&value=50");
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 256 * 1024);
+  await api("/api?mode=config&name=speedlimit&value=394216");
+  assert.equal((await api("/api/speedlimit")).bytes_per_second, 394216);
+  assert.equal((await request("/api?mode=config&name=speedlimit&value=101%25", { headers: { "X-API-Key": key } })).status, 400);
   await api("/api?mode=config&name=set_speedlimit&value=50%25");
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 256 * 1024);
   const throttle = await add("Upload filename", ["throttle", "throttle-next"], 1, "", {

@@ -18,6 +18,7 @@ use crate::{
     config::{self, Bandwidth, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
     db::{Db, Job, JobFilters, QueueSort, QueueStats},
+    download::{self, ProviderAction},
     error, integrations, output,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
 };
@@ -255,6 +256,25 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         ("config", command @ ("set_speedlimit" | "speedlimit")) => {
             set_speedlimit(env, &db, &params, command == "speedlimit").await
         }
+        ("config", "test_server") | ("status", "unblock_server") => {
+            let action = if mode == "config" {
+                ProviderAction::Test
+            } else {
+                ProviderAction::Unblock
+            };
+            let selector = first_arg(&params, &["value", "host", "server"]);
+            let port = match arg(&params, "port") {
+                "" => None,
+                port => match port.parse::<u16>() {
+                    Ok(port) if port != 0 => Some(port),
+                    _ => return failure("Invalid server port", 400),
+                },
+            };
+            provider_action(env, &db, selector, port, action, true).await
+        }
+        (mode @ ("pause_pp" | "resume_pp"), _) => {
+            crate::admin::post_processing_pause(env, &db, mode == "pause_pp").await
+        }
         ("speedlimit", _) => set_speedlimit(env, &db, &params, false).await,
         ("config", "set_pause") => {
             timed_pause(env, first_arg(&params, &["value", "minutes"])).await
@@ -351,12 +371,14 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
                 .map(|server| {
                     json!({
                         "name": server.label(), "host": server.host, "port": server.port,
-                        "connections": server.connections, "priority": server.tier, "ssl": true
+                        "connections": server.connections, "priority": server.tier, "ssl": true,
+                        "policy": server.policy,
                     })
                 })
                 .collect::<Vec<_>>();
             Response::from_json(&json!({"config": {
                 "misc": {"complete_dir": settings.completed_path, "pre_check": false,
+                    "quota_period": settings.quota_period, "quota_rollover_day": settings.quota_rollover_day,
                     "enable_tv_sorting": false, "enable_date_sorting": false, "enable_movie_sorting": false,
                     "history_retention": "", "history_retention_option": if settings.history_max_entries == 0 { "all" } else { "number" },
                     "history_retention_number": settings.history_max_entries},
@@ -399,6 +421,30 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         (Method::Get, "/api/benchmarks") => benchmarks::live(env, &db).await,
         (Method::Get, "/api/server-stats") => {
             Response::from_json(&json!({"servers": db.server_stats().await?}))
+        }
+        (Method::Post, "/api/servers/control") => {
+            #[derive(Deserialize)]
+            struct Control {
+                host: String,
+                port: u16,
+                #[serde(flatten)]
+                action: ProviderAction,
+            }
+            let Ok(bytes) = bounded(request.stream()?, 1024).await else {
+                return failure("Server control exceeds the size limit", 413);
+            };
+            let Ok(control) = serde_json::from_slice::<Control>(&bytes) else {
+                return failure("Provide a saved server endpoint and an action", 400);
+            };
+            provider_action(
+                env,
+                &db,
+                &control.host,
+                Some(control.port),
+                control.action,
+                false,
+            )
+            .await
         }
         (Method::Post, "/api/benchmarks/run") => benchmarks::run(env).await,
         (Method::Get, "/api/settings") => {
@@ -457,6 +503,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("history_max_entries").is_none() {
                 settings.history_max_entries = previous.history_max_entries;
             }
+            if fields.get("retain_completed_nzbs").is_none() {
+                settings.retain_completed_nzbs = previous.retain_completed_nzbs;
+            }
             for (category, rule) in &mut settings.category_rules {
                 if fields["category_rules"][category].get("aliases").is_none() {
                     if let Some(previous) = previous.category_rules.get(category) {
@@ -494,6 +543,12 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("monthly_quota_bytes").is_none() {
                 settings.monthly_quota_bytes = previous.monthly_quota_bytes;
             }
+            if fields.get("quota_period").is_none() {
+                settings.quota_period = previous.quota_period;
+            }
+            if fields.get("quota_rollover_day").is_none() {
+                settings.quota_rollover_day = previous.quota_rollover_day;
+            }
             if fields.get("alerts").is_none() {
                 settings.alerts.clone_from(&previous.alerts);
             }
@@ -519,6 +574,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                         }
                         if fields.get("notes").is_none() {
                             server.notes.clone_from(&old.notes);
+                        }
+                        if fields.get("policy").is_none() {
+                            server.policy = old.policy.clone();
                         }
                     }
                 }
@@ -786,6 +844,42 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
     }
 }
 
+async fn provider_action(
+    env: &Env,
+    db: &Db,
+    selector: &str,
+    port: Option<u16>,
+    action: ProviderAction,
+    allow_slot: bool,
+) -> Result<Response> {
+    if selector.is_empty() {
+        return failure("Choose a saved server", 400);
+    }
+    let settings = config::current(env, db).await?;
+    let saved =
+        if allow_slot && port.is_none() && selector.bytes().all(|byte| byte.is_ascii_digit()) {
+            selector
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| settings.servers.get(index))
+        } else {
+            let host = selector.trim_end_matches('.');
+            let mut matches = settings.servers.iter().filter(|server| {
+                server.host_key().eq_ignore_ascii_case(host)
+                    && port.is_none_or(|port| port == server.port)
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                return failure("Specify the saved server port", 400);
+            }
+            first
+        };
+    let Some(server) = saved else {
+        return failure("Unknown saved server", 404);
+    };
+    download::provider_command(env, server, action).await
+}
+
 fn settings_revision(sealed: Option<&str>) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(sealed.unwrap_or("").as_bytes()))
 }
@@ -811,6 +905,7 @@ async fn set_speedlimit(
     bare_percent: bool,
 ) -> Result<Response> {
     let value = first_arg(params, &["value", "speedlimit", "name"]).trim();
+    let bare_absolute = bare_percent && !value.ends_with('%');
     let (value, unit) = if let Some(value) = value.strip_suffix(['k', 'K']) {
         (value, Some(1024.0))
     } else if let Some(value) = value.strip_suffix(['m', 'M']) {
@@ -833,6 +928,7 @@ async fn set_speedlimit(
         match value.trim().parse::<i64>() {
             Ok(0) => Some(0),
             Ok(100) => None,
+            Ok(bytes @ 101..=4_294_967_295) if bare_absolute => Some(bytes),
             Ok(percent @ 1..=99) => {
                 if config::current(env, db).await?.percentage_base() == 0 {
                     return failure(

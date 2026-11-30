@@ -61,7 +61,7 @@ pub async fn serve(
                         .await
                 },)?;
             let bytes = if settings.monthly_quota_bytes > 0 {
-                scheduler::monthly_bytes(db).await?
+                scheduler::quota_bytes(db, &settings).await?
             } else {
                 0
             };
@@ -73,6 +73,8 @@ pub async fn serve(
                 "quota_enabled": state.quota_enabled != 0,
                 "quota_limit_bytes": settings.monthly_quota_bytes,
                 "quota_used_bytes": bytes,
+                "quota_period": settings.quota_period,
+                "quota_rollover_day": settings.quota_rollover_day,
                 "quota_reached": state.quota_enabled != 0 && settings.monthly_quota_bytes > 0
                     && bytes >= settings.monthly_quota_bytes,
             }))
@@ -91,12 +93,12 @@ pub async fn serve(
             let Ok(control) = serde_json::from_slice::<Control>(&bytes) else {
                 return failure("Provide an enabled boolean", 400);
             };
+            if path == "/api/admin/post-processing-pause" {
+                return post_processing_pause(env, db, control.enabled).await;
+            }
             let query = match path {
                 "/api/admin/settings-lock" => {
                     "UPDATE queue_control SET settings_locked = ? WHERE id = 1"
-                }
-                "/api/admin/post-processing-pause" => {
-                    "UPDATE queue_control SET post_processing_paused = ? WHERE id = 1"
                 }
                 _ => "UPDATE queue_control SET quota_enabled = ? WHERE id = 1",
             };
@@ -134,6 +136,17 @@ pub async fn serve(
         }
         _ => failure("Unknown API route", 404),
     }
+}
+
+pub(crate) async fn post_processing_pause(env: &Env, db: &Db, paused: bool) -> Result<Response> {
+    db.sql(
+        "UPDATE queue_control SET post_processing_paused = ? WHERE id = 1",
+        &[u8::from(paused).into()],
+    )?
+    .run()
+    .await?;
+    coordinator::command(env, Command::Wake).await?;
+    success()
 }
 
 pub async fn warnings(db: &Db, alerts: &DashboardAlerts) -> Result<Response> {

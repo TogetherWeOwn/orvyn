@@ -51,14 +51,14 @@ pub(crate) async fn finish(
     env: &Env,
     staging: &Bucket,
     id: &str,
-    retryable: bool,
+    retain_index: bool,
     grab_index: Option<&str>,
 ) -> Result<()> {
     let archive = env.bucket("COMPLETED")?;
     let key = index_key(id);
     let staged = grab_index.unwrap_or(&key);
-    if retryable {
-        // Keep the NZB used for retry in a reserved namespace in the permanent bucket.
+    if retain_index {
+        // Keep the original in a reserved namespace in the permanent bucket.
         // Copy before deleting so an interrupted cleanup can be repeated safely.
         if let Some(index) = staging.get(staged).execute().await? {
             if index.size() > MAX_INDEX as u64 {

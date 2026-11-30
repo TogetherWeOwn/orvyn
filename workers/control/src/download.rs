@@ -27,18 +27,44 @@ use crate::{
     error,
 };
 
-const DEPTH: usize = 4;
 const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_FRAME: usize = 4 + MAX_METADATA;
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ProviderAction {
+    Test,
+    Block { seconds: u16 },
+    Unblock,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProviderCommand {
+    host: String,
+    port: u16,
+    #[serde(flatten)]
+    action: ProviderAction,
+}
+
+impl ProviderCommand {
+    fn find<'a>(&self, settings: &'a config::Settings) -> Option<&'a config::Server> {
+        settings
+            .servers
+            .iter()
+            .find(|server| server.port == self.port && server.host_key() == self.host)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Batch {
     job: String,
     server: usize,
     ids: Vec<String>,
+    #[serde(default)]
+    posted_at: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,6 +88,8 @@ struct Envelope<T> {
     errors: Vec<usize>,
     #[serde(default)]
     blocked: bool,
+    #[serde(default)]
+    unavailable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +125,22 @@ impl ArticleService {
 }
 
 async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
+    if request.method() == Method::Post && request.path() == "/provider" {
+        let bytes = bounded(request.stream()?, 1024).await?;
+        let command: ProviderCommand =
+            serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
+        let settings = config::current(env, &Db::new(env)?).await?;
+        let Some(server) = command.find(&settings) else {
+            return crate::api::failure("Saved server is unavailable", 404);
+        };
+        return provider_object(
+            env,
+            server,
+            "provider",
+            String::from_utf8(bytes).map_err(|_| error("invalid provider control"))?,
+        )
+        .await;
+    }
     if request.method() != Method::Post || request.path() != "/articles" {
         return Response::error("Unknown article route", 404);
     }
@@ -105,23 +149,13 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     let db = Db::new(env)?;
     let settings = config::snapshot(env, &db, &batch.job).await?;
     let server = provider(&settings, batch.server)?;
-    let group = server.connection_group();
-    let stub = env
-        .durable_object("PROVIDERS")?
-        .id_from_name(&group)?
-        .get_stub()?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post).with_body(Some(
-        String::from_utf8(bytes)
-            .map_err(|_| error("invalid article batch"))?
-            .into(),
-    ));
-    let mut response = stub
-        .fetch_with_request(Request::new_with_init(
-            "https://provider.internal/articles",
-            &init,
-        )?)
-        .await?;
+    let mut response = provider_object(
+        env,
+        server,
+        "articles",
+        String::from_utf8(bytes).map_err(|_| error("invalid article batch"))?,
+    )
+    .await?;
     if response.status_code() != 200 {
         return Ok(response);
     }
@@ -140,6 +174,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         wire_bytes: raw.batch.wire_bytes,
         errors: raw.batch.errors,
         blocked: raw.batch.blocked,
+        unavailable: raw.batch.unavailable,
     };
     let mut counters = raw.counters;
     let mut output = Vec::new();
@@ -167,6 +202,48 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         worker::console_warn!("Could not update per-server download counters");
     }
     encode_batch(&envelope, output)
+}
+
+async fn provider_object(
+    env: &Env,
+    server: &config::Server,
+    route: &str,
+    body: String,
+) -> Result<Response> {
+    let stub = env
+        .durable_object("PROVIDERS")?
+        .id_from_name(&server.connection_group())?
+        .get_stub()?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(body.into()));
+    stub.fetch_with_request(Request::new_with_init(
+        &format!("https://provider.internal/{route}"),
+        &init,
+    )?)
+    .await
+}
+
+pub async fn provider_command(
+    env: &Env,
+    server: &config::Server,
+    action: ProviderAction,
+) -> Result<Response> {
+    let command = ProviderCommand {
+        host: server.host_key(),
+        port: server.port,
+        action,
+    };
+    let body = serde_json::to_string(&command).map_err(|_| error("invalid provider control"))?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(body.into()));
+    let response = env
+        .service("ARTICLES")?
+        .fetch("https://articles.internal/provider", Some(init))
+        .await?;
+    // Service binding responses have immutable headers. The public Worker adds
+    // its security headers before returning this response.
+    let headers = response.headers().entries().collect();
+    Ok(response.with_headers(headers))
 }
 
 fn parse_batch(bytes: &[u8]) -> Result<Batch> {
@@ -205,6 +282,12 @@ impl DurableObject for ProviderConnections {
     }
 
     async fn fetch(&self, mut request: Request) -> Result<Response> {
+        if request.method() == Method::Post && request.path() == "/provider" {
+            let bytes = bounded(request.stream()?, 1024).await?;
+            let command =
+                serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
+            return self.manage(command).await;
+        }
         if request.method() != Method::Post || request.path() != "/articles" {
             return Response::error("Unknown provider route", 404);
         }
@@ -215,7 +298,9 @@ impl DurableObject for ProviderConnections {
             config::current(&self.env, &db),
         )?;
         let server = provider(&snapshot, batch.server)?;
-        if !current.server_enabled(server) {
+        let live = current.saved_server(server).unwrap_or(server);
+        let now = worker::Date::now().as_millis();
+        if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             return Ok(Response::empty()?.with_status(204));
         }
         let cap = NonZeroU16::new(u16::from(
@@ -223,18 +308,8 @@ impl DurableObject for ProviderConnections {
         ))
         .ok_or_else(|| error("invalid provider cap"))?;
         let storage = self.state.storage();
-        let account = format!(
-            "account:{}",
-            crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()))
-        );
-        let (provider_retry, account_retry) = futures_util::try_join!(
-            storage.get::<u64>("retry_after"),
-            storage.get::<u64>(&account),
-        )?;
-        if provider_retry
-            .max(account_retry)
-            .is_some_and(|until| until > worker::Date::now().as_millis())
-        {
+        let keys = Cooldown::new(server);
+        if keys.active(&storage, now).await? {
             return Response::error("Provider is cooling down", 503);
         }
         // Bound aggregate response memory across unrelated callers of this object.
@@ -249,19 +324,102 @@ impl DurableObject for ProviderConnections {
         if matches!(failure, Some(NntpError::LocalConnectionLimit)) {
             return Response::error("Provider is busy", 429);
         }
-        let now = worker::Date::now().as_millis();
-        match failure {
-            Some(NntpError::ServerConnectionLimit(_)) => {
-                storage.put("retry_after", now + 60_000).await?
-            }
-            Some(NntpError::Authentication(_)) => storage.put(&account, now + 300_000).await?,
-            _ => {}
-        }
+        keys.record(&storage, server, failure.as_ref()).await?;
         encode_batch(&envelope, output)
     }
 }
 
 impl ProviderConnections {
+    async fn manage(&self, command: ProviderCommand) -> Result<Response> {
+        use crate::api::{failure, success};
+
+        let settings = config::current(&self.env, &Db::new(&self.env)?).await?;
+        let Some(server) = command.find(&settings) else {
+            return failure("Saved server is unavailable", 404);
+        };
+        let storage = self.state.storage();
+        let keys = Cooldown::new(server);
+        let now = worker::Date::now().as_millis();
+        match command.action {
+            ProviderAction::Block {
+                seconds: seconds @ 1..=3600,
+            } => {
+                storage
+                    .put(&keys.manual, now + u64::from(seconds) * 1000)
+                    .await?;
+                success()
+            }
+            ProviderAction::Block { .. } => {
+                failure("Choose a block between 1 and 3600 seconds", 400)
+            }
+            ProviderAction::Unblock => {
+                storage
+                    .delete_multiple(vec![keys.manual, keys.endpoint, keys.account])
+                    .await?;
+                let connection_limit_cooldown = storage
+                    .get::<u64>("retry_after")
+                    .await?
+                    .is_some_and(|until| now < until);
+                Response::from_json(
+                    &serde_json::json!({"status": true, "connection_limit_cooldown": connection_limit_cooldown}),
+                )
+            }
+            ProviderAction::Test => {
+                if keys.active(&storage, now).await? {
+                    return failure("Provider is cooling down", 409);
+                }
+                let cap = NonZeroU16::new(u16::from(server.connection_cap(&settings.servers)))
+                    .ok_or_else(|| error("invalid provider cap"))?;
+                let connections = self.connections.capped(cap);
+                let origin = server
+                    .origin()
+                    .map_err(|_| error("invalid provider origin"))?;
+                let route = server
+                    .route()
+                    .map_err(|_| error("invalid provider route"))?;
+                let credentials = server
+                    .credentials()
+                    .map_err(|_| error("invalid provider credentials"))?;
+                let timeout = Duration::from_secs(u64::from(server.policy.timeout_seconds.min(15)));
+                match Client::connect(
+                    &origin,
+                    &route,
+                    credentials.as_ref(),
+                    &connections,
+                    Limits::default(),
+                    timeout,
+                )
+                .await
+                {
+                    Ok(client) => {
+                        let _ = client.quit().await;
+                        success()
+                    }
+                    Err(ConnectError::Nntp(NntpError::LocalConnectionLimit)) => {
+                        failure("Provider connection capacity is busy", 429)
+                    }
+                    Err(err) => {
+                        let reason = match err {
+                            ConnectError::Nntp(reason) => reason,
+                            _ => NntpError::Closed,
+                        };
+                        keys.record(&storage, server, Some(&reason)).await?;
+                        let message = match reason {
+                            NntpError::Authentication(_) => {
+                                "Provider rejected the saved credentials"
+                            }
+                            NntpError::ServerConnectionLimit(_) => {
+                                "Provider reported its connection limit"
+                            }
+                            _ => "Could not establish a secure NNTP session",
+                        };
+                        failure(message, 502)
+                    }
+                }
+            }
+        }
+    }
+
     fn record_connection_peak(
         &self,
         batch: &Batch,
@@ -294,6 +452,63 @@ impl ProviderConnections {
     }
 }
 
+struct Cooldown {
+    account: String,
+    endpoint: String,
+    manual: String,
+}
+
+impl Cooldown {
+    fn new(server: &config::Server) -> Self {
+        let endpoint = format!("{}:{}", server.host_key(), server.port);
+        Self {
+            account: format!(
+                "account:{}",
+                crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()))
+            ),
+            endpoint: format!("endpoint:{endpoint}"),
+            manual: format!("manual:{endpoint}"),
+        }
+    }
+
+    async fn active(&self, storage: &worker::Storage, now: u64) -> Result<bool> {
+        let keys = ["retry_after", &self.account, &self.endpoint, &self.manual];
+        let values = storage.get_multiple(keys.to_vec()).await?;
+        for key in keys {
+            let value = values.get(&key.into());
+            if !value.is_undefined() && serde_wasm_bindgen::from_value::<u64>(value)? > now {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn record(
+        &self,
+        storage: &worker::Storage,
+        server: &config::Server,
+        failure: Option<&NntpError>,
+    ) -> Result<()> {
+        let now = worker::Date::now().as_millis();
+        match failure {
+            Some(NntpError::ServerConnectionLimit(_)) => {
+                storage.put("retry_after", now + 60_000).await?
+            }
+            Some(NntpError::Authentication(_)) => storage.put(&self.account, now + 300_000).await?,
+            Some(_) if server.policy.outage_backoff_seconds != 0 => {
+                storage
+                    .put(
+                        &self.endpoint,
+                        now + u64::from(server.policy.outage_backoff_seconds) * 1000,
+                    )
+                    .await?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 struct InFlight<'a>(&'a Cell<usize>, usize);
 
 impl<'a> InFlight<'a> {
@@ -317,12 +532,14 @@ async fn read_articles(
     let origin = server.origin().map_err(|e| error(e.to_string()))?;
     let route = server.route().map_err(|e| error(e.to_string()))?;
     let credentials = server.credentials().map_err(|e| error(e.to_string()))?;
-    let limits = Limits::new(DEPTH, ARTICLE_BYTES).map_err(|e| error(e.to_string()))?;
+    let depth = usize::from(server.policy.pipeline_depth);
+    let limits = Limits::new(depth, ARTICLE_BYTES).map_err(|e| error(e.to_string()))?;
     let mut envelope = Envelope {
         articles: vec![None; ids.len()],
         wire_bytes: 0,
         errors: Vec::new(),
         blocked: false,
+        unavailable: false,
     };
     let mut output = Vec::new();
     let mut counters = ServerCounters::default();
@@ -333,13 +550,13 @@ async fn read_articles(
         credentials.as_ref(),
         connections,
         limits,
-        Duration::from_secs(30),
+        Duration::from_secs(u64::from(server.policy.timeout_seconds)),
     )
     .await
     {
         Ok(mut client) => {
-            for (chunk, ids) in ids.chunks(DEPTH).enumerate() {
-                let start = chunk * DEPTH;
+            for (chunk, ids) in ids.chunks(depth).enumerate() {
+                let start = chunk * depth;
                 let requests: Vec<_> = ids.iter().map(|id| NntpRequest::Body(id)).collect();
                 let mut replies = Vec::with_capacity(ids.len());
                 let result = client.pipeline_into(&requests, &mut replies).await;
@@ -379,6 +596,7 @@ async fn read_articles(
         }
     }
     counters.bytes = envelope.wire_bytes;
+    envelope.unavailable = failure.is_some();
     envelope.blocked = matches!(
         failure,
         Some(NntpError::ServerConnectionLimit(_) | NntpError::Authentication(_))
@@ -454,6 +672,7 @@ struct BatchResult {
     replies: Vec<Reply>,
     bytes: u64,
     blocked: bool,
+    unavailable: bool,
 }
 
 async fn fetch_batch(
@@ -465,6 +684,7 @@ async fn fetch_batch(
         job: source.id.to_owned(),
         server,
         ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        posted_at: source.posted_at,
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
@@ -492,6 +712,7 @@ async fn fetch_batch(
             replies: (0..ids.len()).map(|_| Reply::Missing).collect(),
             bytes: 0,
             blocked: true,
+            unavailable: false,
         });
     }
     if result.status_code() == 503 {
@@ -499,6 +720,7 @@ async fn fetch_batch(
             replies: (0..ids.len()).map(|_| Reply::Error).collect(),
             bytes: 0,
             blocked: true,
+            unavailable: true,
         });
     }
     if result.status_code() != 200 {
@@ -534,35 +756,42 @@ async fn fetch_batch(
         replies: articles,
         bytes: u64::from(envelope.wire_bytes),
         blocked: envelope.blocked,
+        unavailable: envelope.unavailable,
     })
 }
 
 async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) -> BatchResult {
-    let fetch = |ids| async move {
+    let fetch = async |ids: &[&str]| {
         fetch_batch(source, server, ids)
             .await
             .unwrap_or_else(|_| BatchResult {
                 replies: (0..ids.len()).map(|_| Reply::Error).collect(),
                 bytes: (ids.len() * ARTICLE_BYTES) as u64,
                 blocked: false,
+                unavailable: true,
             })
     };
     let mut batch = fetch(ids).await;
-    if batch.blocked || source.cancel.is_cancelled() {
-        return batch;
-    }
-    let (positions, pending): (Vec<_>, Vec<_>) = batch
-        .replies
-        .iter()
-        .zip(ids)
-        .enumerate()
-        .filter_map(|(position, (reply, id))| {
-            matches!(reply, Reply::Error).then_some((position, *id))
-        })
-        .unzip();
-    if !pending.is_empty() && source.wait(250).await.is_ok() {
+    for _ in 1..source.servers[server].policy.article_attempts {
+        if batch.blocked || source.cancel.is_cancelled() {
+            break;
+        }
+        let (positions, pending): (Vec<_>, Vec<_>) = batch
+            .replies
+            .iter()
+            .zip(ids)
+            .enumerate()
+            .filter_map(|(position, (reply, id))| {
+                matches!(reply, Reply::Error).then_some((position, *id))
+            })
+            .unzip();
+        if pending.is_empty() || source.wait(250).await.is_err() {
+            break;
+        }
         let retry = fetch(&pending).await;
         batch.bytes += retry.bytes;
+        batch.blocked = retry.blocked;
+        batch.unavailable = retry.unavailable;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
@@ -575,6 +804,7 @@ struct ArticleSource<'a> {
     env: &'a Env,
     db: &'a Db,
     id: &'a str,
+    posted_at: u64,
     servers: &'a [config::Server],
     cancel: &'a CancellationToken,
     controls: Option<(u64, config::Bandwidth, [bool; config::MAX_SERVERS])>,
@@ -638,6 +868,12 @@ impl ArticleSource<'_> {
         let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
         tiers.sort_by_key(|(_, server)| server.tier);
         for (index, server) in tiers {
+            if !server
+                .policy
+                .eligible(self.posted_at, worker::Date::now().as_millis())
+            {
+                continue;
+            }
             let pending: Vec<_> = articles
                 .iter()
                 .enumerate()
@@ -645,9 +881,11 @@ impl ArticleSource<'_> {
                 .map(|(position, _)| position)
                 .collect();
             let connections = usize::from(server.connection_cap(self.servers));
-            let lanes = connections.min(pending.len().div_ceil(DEPTH)).max(1);
+            let depth = usize::from(server.policy.pipeline_depth);
+            let lanes = connections.min(pending.len().div_ceil(depth)).max(1);
             let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
-            for wave in pending.chunks(batch * lanes) {
+            let wave_size = batch * lanes;
+            for (group, wave) in pending.chunks(wave_size).enumerate() {
                 let (global_limit, available) = self.controls().await?;
                 if !available[index] {
                     break;
@@ -666,8 +904,12 @@ impl ArticleSource<'_> {
                     return Err(StorageError::Cancelled);
                 }
                 let mut wire_bytes = 0u64;
+                let mut unavailable = false;
+                let mut blocked = false;
                 for (positions, response) in wave.chunks(batch).zip(responses) {
                     wire_bytes += response.bytes;
+                    unavailable |= response.unavailable;
+                    blocked |= response.blocked;
                     for (&position, reply) in positions.iter().zip(response.replies) {
                         match reply {
                             Reply::Received(article) => articles[position] = Some(article),
@@ -713,6 +955,19 @@ impl ArticleSource<'_> {
                         remaining.saturating_sub(wait * u64::from(limit))
                     };
                     limit = self.controls().await?.0;
+                }
+                if unavailable && server.policy.required {
+                    return Err(download_error("a required provider is unavailable"));
+                }
+                if blocked {
+                    if unavailable {
+                        // A cooldown leaves later waves untested. A backup may still fill them.
+                        let next = group * wave_size + wave.len();
+                        for &position in &pending[next..] {
+                            errors[position] = true;
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -881,7 +1136,7 @@ pub async fn next_part(
         return Err(error("Configure a Usenet server before downloading"));
     }
     let mut download = FileStream {
-        source: ArticleSource::new(env, context, servers)?,
+        source: ArticleSource::new(env, context, servers, file.date)?,
         file,
         cursor,
         buffered: VecDeque::new(),
@@ -910,12 +1165,14 @@ impl<'a> ArticleSource<'a> {
         env: &'a Env,
         context: &'a crate::pipeline::Phase<'_>,
         servers: &'a [config::Server],
+        posted_at: u64,
     ) -> Result<Self> {
         Ok(Self {
             service: env.service("ARTICLES")?,
             env,
             db: context.db,
             id: context.id,
+            posted_at,
             servers,
             cancel: &context.cancel,
             controls: None,
@@ -936,7 +1193,7 @@ pub async fn probe_file(
     progress: u64,
 ) -> Option<FileProbe> {
     let first = file.segments().first()?;
-    let mut source = ArticleSource::new(env, context, servers).ok()?;
+    let mut source = ArticleSource::new(env, context, servers, file.date).ok()?;
     let article = source
         .fetch(std::slice::from_ref(first), progress)
         .await

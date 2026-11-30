@@ -342,10 +342,15 @@
               <input name="max_job_size" type="number" min="0" max="8388607.999999999" step="any" required>
               <small>Applies to uploads, URLs and RSS. Enter 0 for unlimited.</small>
             </label>
-            <label>Monthly quota (GiB)
+            <label>Transfer quota (GiB)
               <input name="monthly_quota" type="number" min="0" max="8388607.999999999" step="any" required>
-              <small>Hold new jobs after completed downloads reach this quota. Resets at the start of each UTC month. Enter 0 for unlimited.</small>
+              <small>Hold new jobs after completed downloads reach this quota. Enter 0 for unlimited.</small>
             </label>
+            <label>Quota period (UTC)
+              <select name="quota_period"><option value="daily">Daily</option><option value="weekly">Weekly, starting Monday</option><option value="monthly">Monthly</option></select>
+            </label>
+            <label>Monthly quota rollover day <input name="quota_rollover_day" type="number" min="1" max="28" required></label>
+            <label class="check"><input type="checkbox" name="retain_completed_nzbs"> Back up original NZBs for completed jobs in R2</label>
           </div>
           <div class="section-heading schedule-heading">
             <div><h2>Bandwidth schedules</h2><p>Times are in UTC. The last matching window applies. An earlier end time continues into the next day. Midnight to midnight covers a full day.</p></div>
@@ -646,7 +651,14 @@
         <label>Priority tier (0 first, 7 last) <input name="tier" type="number" min="0" max="7" value="0" required></label>
         <label>Concurrent connections <input name="connections" type="number" min="1" max="4" value="1" required></label>
         <label>Rate limit (KiB/s, 0 for unlimited) <input name="rate" type="number" min="0" max="4194303.9990234375" step="any" value="0" required></label>
+        <label>Pipeline depth <input name="pipeline_depth" type="number" min="1" max="8" value="4" required></label>
+        <label>NNTP timeout (seconds) <input name="timeout_seconds" type="number" min="1" max="120" value="30" required></label>
+        <label>Attempts per article <input name="article_attempts" type="number" min="1" max="5" value="2" required></label>
+        <label>Article retention (days, 0 for unlimited) <input name="retention_days" type="number" min="0" max="100000" value="0" required></label>
+        <label>Expires at midnight UTC <input name="expires_at" type="date" min="1970-01-02" max="9999-12-31"></label>
+        <label>Outage cooldown (seconds) <input name="outage_backoff_seconds" type="number" min="0" max="3600" value="0" required></label>
       </div>
+      <label class="check"><input type="checkbox" name="required_provider"> Stop on provider outage</label>
       <fieldset class="choices mode">
         <legend>Transport</legend>
         <label><input type="radio" value="direct_tls" checked> Direct TLS</label>
@@ -661,6 +673,12 @@
           <label>Proxy password <input name="proxy_password" type="password" autocomplete="new-password"></label>
         </div>
       </fieldset>
+      <div class="actions">
+        <button class="neutral compact" type="button" data-provider-action="test">Test saved connection</button>
+        <button class="neutral compact" type="button" data-provider-action="block">Block for 5 minutes</button>
+        <button class="neutral compact" type="button" data-provider-action="unblock">Unblock server</button>
+      </div>
+      <p class="help" data-provider-status role="status"></p>
       <button class="neutral compact remove-server" type="button">Remove server</button>
     </fieldset>
   </template>

@@ -15,6 +15,15 @@ pub fn week_minute(minute: u64) -> u64 {
     (minute + 4 * DAY_MINUTES) % WEEK_MINUTES
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPeriod {
+    Daily,
+    Weekly,
+    #[default]
+    Monthly,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Rule {
     pub days: Vec<u8>,
@@ -67,7 +76,10 @@ impl Rule {
 pub fn validate(settings: &Settings) -> std::result::Result<(), &'static str> {
     use Action::*;
     if settings.monthly_quota_bytes > 9_007_199_254_740_991 {
-        return Err("The monthly quota exceeds the supported byte limit");
+        return Err("The transfer quota exceeds the supported byte limit");
+    }
+    if !(1..=28).contains(&settings.quota_rollover_day) {
+        return Err("Set the monthly quota rollover day from 1 to 28");
     }
     if settings.scheduled_actions.len() > 32
         || settings.scheduled_actions.iter().any(|rule| {
@@ -127,14 +139,30 @@ pub async fn post_processing_paused(db: &Db) -> Result<bool> {
         == Some(1))
 }
 
-pub async fn monthly_bytes(db: &Db) -> Result<u64> {
-    Ok(db.0.prepare(
+pub async fn quota_bytes(db: &Db, settings: &Settings) -> Result<u64> {
+    let (start, bind) = match settings.quota_period {
+        QuotaPeriod::Daily => ("unixepoch('now', 'start of day')", Vec::new()),
+        QuotaPeriod::Weekly => (
+            "unixepoch('now', 'start of day', printf('-%d days', (CAST(strftime('%w', 'now') AS INTEGER) + 6) % 7))",
+            Vec::new(),
+        ),
+        QuotaPeriod::Monthly => (
+            "unixepoch('now', 'start of month', CASE WHEN CAST(strftime('%d', 'now') AS INTEGER) < ?1
+              THEN '-1 month' ELSE '+0 months' END, printf('+%d days', ?1 - 1))",
+            vec![settings.quota_rollover_day.into()],
+        ),
+    };
+    Ok(db
+        .sql(
+            &format!(
         "SELECT coalesce(sum(CAST(coalesce(benchmark_download_bytes, bytes) AS REAL)), 0) AS bytes
-         FROM jobs WHERE state = 'completed' AND finished >= unixepoch('now', 'start of month')",
-    )
-    .first(Some("bytes"))
-    .await?
-    .unwrap_or(0))
+         FROM jobs WHERE state = 'completed' AND finished >= {start}"
+    ),
+            &bind,
+        )?
+        .first(Some("bytes"))
+        .await?
+        .unwrap_or(0))
 }
 
 const CURRENT: &str = "(SELECT sealed FROM configuration WHERE id = 1)";
