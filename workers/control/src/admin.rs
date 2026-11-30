@@ -190,13 +190,12 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
     )?.all().await?.results()?;
     if settings.helpful_warnings {
         let now = worker::Date::now().as_millis();
-        let month = js_sys::Date::new(&(now as f64).into())
-            .to_iso_string()
-            .as_string()
-            .unwrap_or_default()
-            .chars()
-            .take(7)
-            .collect::<String>();
+        let quota =
+            if settings.monthly_quota_bytes > 0 && scheduler::state(db).await?.quota_enabled != 0 {
+                Some(scheduler::quota_usage(db, settings).await?)
+            } else {
+                None
+            };
         let revision = config::sealed_current(db).await?.unwrap_or_default();
         let revision = URL_SAFE_NO_PAD.encode(&Sha256::digest(revision)[..12]);
         let conditions = [
@@ -207,12 +206,12 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
                 revision,
             ),
             (
-                settings.monthly_quota_bytes > 0
-                    && scheduler::state(db).await?.quota_enabled != 0
-                    && scheduler::monthly_bytes(db).await? >= settings.monthly_quota_bytes,
+                quota
+                    .as_ref()
+                    .is_some_and(|usage| usage.bytes >= settings.monthly_quota_bytes),
                 "quota",
                 "Download quota reached",
-                month,
+                quota.map_or_else(String::new, |usage| usage.started.to_string()),
             ),
         ];
         for (present, id, name, period) in conditions {

@@ -140,7 +140,17 @@ pub async fn post_processing_paused(db: &Db) -> Result<bool> {
         == Some(1))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct QuotaUsage {
+    pub bytes: u64,
+    pub started: u64,
+}
+
 pub async fn quota_bytes(db: &Db, settings: &Settings) -> Result<u64> {
+    Ok(quota_usage(db, settings).await?.bytes)
+}
+
+pub(crate) async fn quota_usage(db: &Db, settings: &Settings) -> Result<QuotaUsage> {
     let (start, bind) = match settings.quota_period {
         QuotaPeriod::Daily => ("unixepoch('now', 'start of day')", Vec::new()),
         QuotaPeriod::Weekly => (
@@ -153,17 +163,17 @@ pub async fn quota_bytes(db: &Db, settings: &Settings) -> Result<u64> {
             vec![settings.quota_rollover_day.into()],
         ),
     };
-    Ok(db
-        .sql(
-            &format!(
-        "SELECT coalesce(sum(CAST(coalesce(benchmark_download_bytes, bytes) AS REAL)), 0) AS bytes
+    db.sql(
+        &format!(
+        "SELECT coalesce(sum(CAST(coalesce(benchmark_download_bytes, bytes) AS REAL)), 0) AS bytes,
+                {start} AS started
          FROM jobs WHERE state = 'completed' AND finished >= {start}"
     ),
-            &bind,
-        )?
-        .first(Some("bytes"))
-        .await?
-        .unwrap_or(0))
+        &bind,
+    )?
+    .first(None)
+    .await?
+    .ok_or_else(|| error("missing quota usage"))
 }
 
 const CURRENT: &str = "(SELECT sealed FROM configuration WHERE id = 1)";

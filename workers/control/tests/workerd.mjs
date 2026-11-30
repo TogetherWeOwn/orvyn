@@ -2094,6 +2094,7 @@ try {
   }
   {
     const notificationSettings = structuredClone(inputConfig);
+    notificationSettings.retain_completed_nzbs = true;
     const providerKey = randomBytes(23).toString("base64url");
     const webhookKey = randomBytes(29).toString("base64url");
     const allEvents = Object.fromEntries([
@@ -2179,6 +2180,8 @@ try {
     await until(() => emitted("job_added", "Notification fixture").length === 1);
     await arr("resume", {});
     assert.equal((await finished(notified)).status, "Completed");
+    const notificationArchive = await mf.getR2Bucket("COMPLETED", "control");
+    assert.ok(await notificationArchive.head(`_indexes/${notified}.nzb`));
     for (const kind of ["resumed", "processing", "completed", "queue_drained"]) {
       await until(() => emitted(kind).length > 0);
     }
@@ -2197,11 +2200,13 @@ try {
     const notificationStaging = await mf.getR2Bucket("STAGING", "control");
     await until(async () => (await notificationStaging.head(remoteRow.grab_index_key)) === null);
 
-    const quota = { ...notificationSettings, monthly_quota_bytes: 1 };
+    const quota = { ...notificationSettings, monthly_quota_bytes: 1, quota_period: "daily" };
     await api("/api/settings", { method: "PUT", body: JSON.stringify(quota) });
     await until(() => emitted("quota").length === 1);
     const quotaAlert = (await api("/api/warnings")).alerts.find(({ id }) => id === "quota");
     assert.ok(quotaAlert);
+    const quotaStart = await db.prepare("SELECT unixepoch('now', 'start of day') AS start").first("start");
+    assert.equal(quotaAlert.dismiss_id, `system-quota-${quotaStart}`);
     await api("/api/warnings", { method: "DELETE", body: JSON.stringify({ id: quotaAlert.dismiss_id }) });
     assert.ok(!(await api("/api/warnings")).alerts.some(({ id }) => id === "quota"));
     assert.ok(Array.isArray((await arr("warnings", { name: "show" })).warnings));
