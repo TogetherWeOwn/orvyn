@@ -14,6 +14,7 @@
     <nav aria-label="Dashboard" id="navigation" hidden>
       <a href="#queue" aria-current="page">Queue</a>
       <a href="#history">History</a>
+      <a href="#search">Search</a>
       <a href="#warnings">Warnings</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#settings">Settings</a>
@@ -128,6 +129,30 @@
             <tbody id="history-rows"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <section id="search" hidden aria-labelledby="search-heading">
+      <div class="section-heading"><h1 id="search-heading" tabindex="-1">Search indexers</h1></div>
+      <div class="card settings-card">
+        <search>
+          <form id="indexer-search" aria-labelledby="search-heading" action="/api/indexers/search" method="post">
+            <div class="form-grid">
+              <label for="indexer-query">Release title
+                <input id="indexer-query" type="search" name="query" maxlength="128" required>
+              </label>
+              <label for="indexer-category">Indexer category ID (optional)
+                <input id="indexer-category" type="number" name="category" min="1" max="4294967295" step="1">
+              </label>
+            </div>
+            <button type="submit">Search enabled indexers</button>
+          </form>
+        </search>
+      </div>
+      <div class="card settings-card" id="indexer-results" hidden>
+        <label for="indexer-job-category">Download category <select id="indexer-job-category" name="job_category"></select></label>
+        <p id="indexer-search-status" role="status"></p>
+        <ul id="indexer-releases" class="warning-items"></ul>
       </div>
     </section>
 
@@ -307,6 +332,14 @@
           </div>
           <p class="help">Saved feed and webhook URLs may contain credentials. Leave a URL blank to keep it for the same name. Enter the URL again when renaming.</p>
           <div id="feeds"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <h2>Newznab indexers</h2>
+            <button id="add-indexer" type="button" class="neutral">Add indexer</button>
+          </div>
+          <p class="help">Save an indexer before testing it. Leave its key blank to keep the saved key for the same name, origin and path.</p>
+          <div id="indexers"></div>
         </div>
         <div class="card settings-card">
           <h2>Post-processing</h2>
@@ -565,6 +598,24 @@
           <small>Use a relative path such as media/tv.</small>
         </label>
       </div>
+    </fieldset>
+  </template>
+
+  <template id="indexer-template">
+    <fieldset class="server">
+      <legend>Newznab indexer</legend>
+      <label class="check"><input type="checkbox" name="indexer_enabled" checked> Include in search</label>
+      <div class="form-grid">
+        <label>Name <input name="indexer_name" maxlength="40" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
+        <label>HTTPS origin <input name="indexer_endpoint" type="url" spellcheck="false" required></label>
+        <label>API path <input name="indexer_path" value="/api" maxlength="240" spellcheck="false" required></label>
+        <label>API key <input name="indexer_key" type="password" maxlength="256" autocomplete="new-password"></label>
+        <label>Notes <input name="indexer_notes" maxlength="240"></label>
+      </div>
+      <button class="neutral compact test-indexer" type="button" disabled>Test saved indexer</button>
+      <button class="neutral compact remove-item" type="button">Remove indexer</button>
+      <p class="indexer-capabilities" role="status"></p>
+      <ul class="indexer-categories"></ul>
     </fieldset>
   </template>
 

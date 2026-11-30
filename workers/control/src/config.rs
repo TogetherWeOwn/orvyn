@@ -362,6 +362,8 @@ pub struct Settings {
     #[serde(default = "default_feed_poll_minutes")]
     pub feed_poll_minutes: u16,
     #[serde(default)]
+    pub indexers: Vec<crate::indexers::Indexer>,
+    #[serde(default)]
     pub webhooks: Vec<Webhook>,
     #[serde(default)]
     pub passwords: Option<Vec<String>>,
@@ -415,6 +417,7 @@ impl Default for Settings {
             category_rules: BTreeMap::new(),
             feeds: Vec::new(),
             feed_poll_minutes: default_feed_poll_minutes(),
+            indexers: Vec::new(),
             webhooks: Vec::new(),
             passwords: None,
             password_count: 0,
@@ -600,6 +603,7 @@ impl Settings {
             return Err("Enter up to 16 archive passwords of at most 256 bytes each");
         }
         self.validate_integrations()?;
+        crate::indexers::validate(&self.indexers)?;
         self.output.validate()?;
         if self.completed_path.len() > 512
             || !self.completed_path.starts_with('/')
@@ -733,6 +737,9 @@ impl Settings {
         for feed in &mut self.feeds {
             feed.url.clear();
         }
+        for indexer in &mut self.indexers {
+            indexer.api_key.clear();
+        }
         for webhook in &mut self.webhooks {
             webhook.url.clear();
             webhook.secret = None;
@@ -760,6 +767,17 @@ impl Settings {
             if feed.url.is_empty() {
                 if let Some(previous) = old.feeds.iter().find(|item| item.name == feed.name) {
                     feed.url.clone_from(&previous.url);
+                }
+            }
+        }
+        for indexer in &mut self.indexers {
+            if indexer.api_key.is_empty() {
+                if let Some(previous) = old.indexers.iter().find(|item| {
+                    item.name == indexer.name
+                        && item.endpoint == indexer.endpoint
+                        && item.api_path == indexer.api_path
+                }) {
+                    indexer.api_key.clone_from(&previous.api_key);
                 }
             }
         }

@@ -492,3 +492,23 @@ The article Worker's live logs report rising `NNTP connection peak` values
 for each job and endpoint. The count measures shared socket permits, including
 connections that are dialing or closing. Compare the highest reported `peak`
 with `cap` and use the server counters to confirm successful article retrieval.
+
+## Search indexers
+
+Under **Settings → Newznab indexers**, enter the HTTPS origin, API path and
+provider API key, then save. **Test saved indexer** reads the supported
+operations and category IDs. The **Search** tab queries enabled indexers and
+lets operators queue a release in a download category. Search reports
+unavailable providers alongside any results. A grab rechecks that the release
+is still among the selected indexer's first 25 matches.
+
+The authenticated JSON API uses `POST /api/indexers/caps` with `name` and
+`POST /api/indexers/search` with `query` and an optional numeric `category`.
+Send the same search fields plus the returned `indexer` and `id` to
+`POST /api/indexers/grab`. An optional `job_category` applies the saved
+download category defaults.
+
+Settings store indexer keys encrypted and return empty key fields on reads.
+A blank key on save retains the current key only when the indexer name, origin
+and path match. Indexer requests, NZB links and redirects stay on the
+configured HTTPS origin.
