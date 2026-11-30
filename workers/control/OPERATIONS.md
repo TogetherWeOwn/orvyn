@@ -57,10 +57,10 @@ article and repair Workers service-only. Production control serves
 
 Set the staging bucket's incomplete multipart expiry to one day. Enable
 incomplete multipart expiry on each final bucket, including an external S3
-target. The queue aborts journaled staging uploads and removes temporary
-objects after the workflow stops on completion, failure, or cancellation.
-The staging lifecycle rule aborts interrupted uploads whose IDs never reached
-the journal. The scheduled handler sweeps orphaned job artifacts, NZBs, and
+target. When a workflow stops, the queue aborts journaled staging uploads and
+removes temporary objects. For unsuccessful jobs it also aborts journaled final
+uploads and deletes their output keys. Bucket lifecycle rules cover uploads
+whose IDs never reach D1. The scheduled handler sweeps orphaned job artifacts, NZBs, and
 benchmark objects older than 24 hours while protecting jobs that can still run.
 
 Set the completed path to the location where connected media managers can read

@@ -22,7 +22,7 @@ use worker::{Delay, Env, Result};
 
 use crate::{
     config,
-    db::{Db, Journal},
+    db::{Db, FinalJournal, Journal},
     download, error,
     runtime::{step, step_with_timeout, WorkflowStep},
     staging,
@@ -824,6 +824,10 @@ impl Pipeline {
                 singles
             };
             let journal = context.journal();
+            let final_journal = FinalJournal {
+                db: context.db,
+                job_id: self.id.as_str(),
+            };
             let mut current_scope = String::new();
             let mut stage = None;
             for artifact in artifacts {
@@ -845,16 +849,8 @@ impl Pipeline {
                     .artifact(&artifact.key, artifact.bytes)
                     .map_err(storage_error)?;
                 let key = format!("{root}/{}", artifact.name);
-                context
-                    .db
-                    .sql(
-                        "INSERT OR IGNORE INTO final_objects VALUES (?, ?)",
-                        &[self.id.as_str().into(), key.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
                 stage
-                    .publish(&staged, &key, &destination)
+                    .publish_journaled(&staged, &key, &destination, &final_journal)
                     .await
                     .map_err(storage_error)?;
             }

@@ -18,6 +18,27 @@ pub trait CleanupJournal {
     async fn forget(&self, key: &str) -> Result<()>;
 }
 
+/// Durable ownership of a final object and its latest multipart upload. The
+/// job coordinator retains the record until it handles the terminal outcome.
+#[allow(async_fn_in_trait, reason = "Worker storage futures are isolate-local")]
+pub trait PublicationJournal {
+    /// Reserve a final key without replacing an upload ID from an earlier attempt.
+    async fn reserve(&self, key: &str) -> Result<Option<String>>;
+    async fn record_upload(&self, key: &str, upload_id: &str) -> Result<()>;
+}
+
+struct UntrackedPublication;
+
+impl PublicationJournal for UntrackedPublication {
+    async fn reserve(&self, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn record_upload(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Runtime destination choice. Construct the external backend from the job's
 /// current S3 configuration, then reuse it for all artifacts in the job.
 pub enum Destination<'a, R, S> {
@@ -32,10 +53,11 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
         input: crate::ByteStream<'_>,
         bytes: u64,
         cancel: &CancellationToken,
+        journal: &impl PublicationJournal,
     ) -> Result<()> {
         match self {
-            Self::R2(store) => publish_to(*store, key, input, bytes, cancel).await,
-            Self::ExternalS3(store) => publish_to(*store, key, input, bytes, cancel).await,
+            Self::R2(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
+            Self::ExternalS3(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
         }
     }
 }
@@ -171,6 +193,19 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         final_key: &str,
         destination: &Destination<'_, impl MultipartStore, impl MultipartStore>,
     ) -> Result<()> {
+        self.publish_journaled(artifact, final_key, destination, &UntrackedPublication)
+            .await
+    }
+
+    /// Publish under durable ownership so a failed invocation can be cleaned up
+    /// by the coordinator, or retried with the same final key.
+    pub async fn publish_journaled(
+        &self,
+        artifact: &StagedArtifact,
+        final_key: &str,
+        destination: &Destination<'_, impl MultipartStore, impl MultipartStore>,
+        journal: &impl PublicationJournal,
+    ) -> Result<()> {
         check_cancel(self.cancel)?;
         if !matches!(self.entries.get(artifact.key()), Some(None)) {
             return Err(StorageError::ForeignArtifact);
@@ -180,7 +215,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         }
         let body = self.store.read(artifact.key()).await?;
         destination
-            .upload(final_key, body, artifact.bytes(), self.cancel)
+            .upload(final_key, body, artifact.bytes(), self.cancel, journal)
             .await
     }
 
@@ -235,15 +270,24 @@ async fn publish_to(
     body: crate::ByteStream<'_>,
     bytes: u64,
     cancel: &CancellationToken,
+    journal: &impl PublicationJournal,
 ) -> Result<()> {
+    check_cancel(cancel)?;
+    if let Some(previous) = journal.reserve(key).await? {
+        store.abort(key, &previous).await?;
+    }
     check_cancel(cancel)?;
     if bytes == 0 {
         return store.put_empty(key).await;
     }
     let upload_id = store.begin(key).await?;
-    let result = transfer(store, key, &upload_id, body, Some(bytes), cancel)
-        .await
-        .map(|_| ());
+    let result = async {
+        journal.record_upload(key, &upload_id).await?;
+        transfer(store, key, &upload_id, body, Some(bytes), cancel)
+            .await
+            .map(|_| ())
+    }
+    .await;
     if result.is_err() {
         return with_cleanup(
             result,

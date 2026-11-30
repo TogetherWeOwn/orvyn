@@ -34,6 +34,7 @@ struct StoreState {
     uploads: BTreeMap<String, Vec<Vec<u8>>>,
     files: BTreeMap<String, Vec<u8>>,
     calls: Vec<Call>,
+    hold_part: bool,
     fail_abort: bool,
     fail_delete: bool,
     fail_complete_response: bool,
@@ -56,6 +57,9 @@ impl MultipartStore for MockStore {
         number: u16,
         bytes: &[u8],
     ) -> Result<String> {
+        if self.state.borrow().hold_part {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.state.borrow_mut();
         let parts = state.uploads.get_mut(upload_id).unwrap();
         assert_eq!(number as usize, parts.len() + 1);
@@ -160,6 +164,21 @@ impl CleanupJournal for Journal {
     async fn forget(&self, key: &str) -> Result<()> {
         self.entries.borrow_mut().remove(key);
         Ok(())
+    }
+}
+
+impl PublicationJournal for Journal {
+    async fn reserve(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .entries
+            .borrow_mut()
+            .entry(key.into())
+            .or_default()
+            .clone())
+    }
+
+    async fn record_upload(&self, key: &str, upload_id: &str) -> Result<()> {
+        self.track(key, Some(upload_id)).await
     }
 }
 
@@ -620,4 +639,55 @@ fn publishes_empty_objects_and_rejects_reserved_final_keys() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].method, Method::Put);
     assert_eq!(calls[0].bytes, 0);
+}
+
+#[test]
+fn interrupted_publication_keeps_the_upload_id_for_cleanup() {
+    let staging = MockStore::default();
+    let final_store = MockStore::default();
+    final_store.state.borrow_mut().hold_part = true;
+    let journal = Journal::default();
+    let final_journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let destination: Destination<'_, MockStore, MockStore> = Destination::R2(&final_store);
+    let mut job = block_on(StagingJob::resume(
+        &staging,
+        &journal,
+        "interrupted",
+        &cancel,
+    ))
+    .unwrap();
+    let artifact = block_on(job.stage("file", stream::iter([Ok(vec![42])]))).unwrap();
+
+    {
+        use std::future::Future;
+        let mut publish = std::pin::pin!(job.publish_journaled(
+            &artifact,
+            "files/file",
+            &destination,
+            &final_journal,
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(publish.as_mut().poll(&mut context).is_pending());
+    }
+
+    assert!(final_store.state.borrow().uploads.contains_key("1"));
+    assert_eq!(
+        final_journal.entries.borrow().get("files/file"),
+        Some(&Some("1".to_owned()))
+    );
+
+    final_store.state.borrow_mut().hold_part = false;
+    block_on(job.publish_journaled(&artifact, "files/file", &destination, &final_journal)).unwrap();
+    let state = final_store.state.borrow();
+    assert!(state.uploads.is_empty());
+    assert_eq!(state.files["files/file"], [42]);
+    assert_eq!(
+        state.calls[..3],
+        [
+            Call::Begin("files/file".into()),
+            Call::Abort("files/file".into(), "1".into()),
+            Call::Begin("files/file".into()),
+        ]
+    );
 }

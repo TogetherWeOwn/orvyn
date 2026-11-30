@@ -153,6 +153,7 @@ let releaseCancelled;
 let releaseRarVolume;
 let releaseRecovery;
 let releasePublish;
+let releaseInterruptedPublish;
 const calls = [];
 const notifications = [];
 const throttleTimes = [];
@@ -304,6 +305,9 @@ async function outbound(request) {
       await new Promise((resolve) => { releasePublish = resolve; });
     }
     uploads.get(url.pathname).push(Buffer.from(await request.arrayBuffer()));
+    if (url.pathname.includes("Interrupt_publish") && !releaseInterruptedPublish) {
+      await new Promise((resolve) => { releaseInterruptedPublish = resolve; });
+    }
     return new Response(null, { headers: { etag: '"fixture"' } });
   }
   if (request.method === "POST" && url.searchParams.has("uploadId")) {
@@ -464,7 +468,7 @@ try {
   }
   for (const migration of [
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
-    "0005_download_robustness.sql", "0006_scheduled_actions.sql",
+    "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1371,6 +1375,26 @@ try {
   await waitDeleted(cancelledPublish);
   assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(cancelledPublish)));
   assert.equal((await staging.list({ prefix: `_staging/${cancelledPublish}-` })).objects.length, 0);
+
+  const interruptedPublish = await add("Interrupt publish", ["filter-plain"], 0);
+  try {
+    await until(() => releaseInterruptedPublish);
+    assert.equal(await db.prepare("SELECT upload_id FROM final_uploads WHERE job_id = ?")
+      .bind(interruptedPublish).first("upload_id"), "fixture");
+    assert.ok([...uploads.keys()].some((path) => path.includes(interruptedPublish)));
+    const { PIPELINE } = await mf.getBindings("control");
+    await (await PIPELINE.get(interruptedPublish)).terminate();
+    assert.equal((await finished(interruptedPublish)).status, "Failed");
+    assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(interruptedPublish)));
+    assert.equal((await staging.list({ prefix: `_staging/${interruptedPublish}-` })).objects.length, 0);
+    for (const table of ["staging_uploads", "final_objects", "final_uploads"]) {
+      assert.equal(await db.prepare(`SELECT count(*) AS count FROM ${table} WHERE job_id = ?`)
+        .bind(interruptedPublish).first("count"), 0);
+    }
+  } finally {
+    releaseInterruptedPublish?.();
+  }
+
   settings.destination = { kind: "r2" };
   settings.output = defaults;
   await saveSettings();
