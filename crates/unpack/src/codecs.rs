@@ -20,10 +20,15 @@ pub(crate) fn decode(
     sizes: Vec<u64>,
     password: Option<&str>,
     bridge: Bridge,
-    paged: Option<usize>,
+    paged: Option<(usize, bool)>,
 ) -> Result<()> {
     let reader = Reader::new(bridge.clone(), &sizes)?;
-    let pool = paged.map(|heap| (heap, crate::window::factory(bridge.clone())));
+    let pool = paged.map(|(heap, batch_reads)| {
+        (
+            heap,
+            crate::window::factory(bridge.clone(), batch_reads && format == Format::Rar),
+        )
+    });
     match format {
         Format::Rar => rar(reader, password, &bridge, pool),
         Format::SevenZip => seven_zip(reader, password, &bridge, pool),
@@ -149,8 +154,9 @@ pub(crate) fn decode_streaming_rar(
     password: Option<&str>,
     bridge: Bridge,
     heap: usize,
+    batch_reads: bool,
 ) -> Result<()> {
-    let pool = Some((heap, crate::window::factory(bridge.clone())));
+    let pool = Some((heap, crate::window::factory(bridge.clone(), batch_reads)));
     let reader = Reader::new(bridge.clone(), &[])?;
     let first = reader.await_volume(0)?;
     reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;

@@ -12,6 +12,7 @@ pub(crate) enum Event {
     VolumeSize(usize, Reply<u64>),
     Read(usize, u64, usize, Reply<Vec<u8>>),
     ReadPage(u32, usize, Reply<Vec<u8>>),
+    ReadFragments(u32, Vec<usize>, Reply<Vec<Vec<u8>>>),
     WritePage(u32, usize, Vec<u8>, Reply<()>),
     ReleaseWindow(u32),
     Begin(String, u64, Reply<()>),

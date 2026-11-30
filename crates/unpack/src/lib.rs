@@ -142,7 +142,7 @@ pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJou
     let format = identify(&mut volumes, store, cancel).await?;
     let password = password(format).filter(|value| !value.is_empty());
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes()).collect();
-    let paged = pool.map(WindowPool::heap_limit);
+    let paged = pool.map(|pool| (pool.heap_limit(), pool.batches_reads()));
     let receiver = bridge::start(move |bridge| {
         codecs::decode(format, sizes, password.as_deref(), bridge, paged)
     })?;
@@ -198,9 +198,10 @@ pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal
     }
     validate_path(prefix)?;
     let heap = pool.heap_limit();
+    let batch_reads = pool.batches_reads();
     let password = password.filter(|value| !value.is_empty());
     let receiver = bridge::start(move |bridge| {
-        codecs::decode_streaming_rar(count, password.as_deref(), bridge, heap)
+        codecs::decode_streaming_rar(count, password.as_deref(), bridge, heap, batch_reads)
     })?;
     let events = Events {
         store,
@@ -353,6 +354,10 @@ impl<S: RangeStore, P: WindowPool, V: Volumes> Events<'_, S, P, V> {
                 Event::ReadPage(window, page, reply) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;
                     let _ = reply.send(pool.read(window, page).await);
+                }
+                Event::ReadFragments(window, fragments, reply) => {
+                    let pool = self.pool.ok_or(Error::Runtime)?;
+                    let _ = reply.send(pool.read_fragments(window, &fragments).await);
                 }
                 Event::WritePage(window, page, bytes, reply) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;

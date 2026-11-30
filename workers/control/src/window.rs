@@ -1,8 +1,14 @@
-use std::{cell::RefCell, collections::BTreeSet, io, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    time::Duration,
+};
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use js_sys::Uint8Array;
 use nzb_unpack::WindowPool;
-use nzb_window::{MAX_WINDOW_BYTES, PAGE_BYTES};
+use nzb_window::{FRAGMENT_BYTES, MAX_FRAGMENTS, MAX_WINDOW_BYTES, PAGE_BYTES};
 use worker::{
     durable_object, DurableObject, Env, Method, ObjectNamespace, Request, RequestInit, Response,
     Result, State, Stub,
@@ -13,6 +19,7 @@ use crate::{bounded, error};
 const PAGES_PER_SHARD: usize = 32;
 const SQL_CHUNK_BYTES: usize = PAGE_BYTES / 2;
 const SHARDS: usize = MAX_WINDOW_BYTES / PAGE_BYTES / PAGES_PER_SHARD;
+const FRAGMENTS_PER_SHARD: usize = PAGES_PER_SHARD * PAGE_BYTES / FRAGMENT_BYTES;
 const LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// Each object retains its most-recent page in RAM. Its private SQLite spill
@@ -38,6 +45,18 @@ impl DurableObject for DictionaryShard {
             storage.delete_all().await?;
             storage.delete_alarm().await?;
             return Response::empty();
+        }
+        if request.path() == "/fragments" && request.method() == Method::Post {
+            let body = bounded(request.stream()?, 4096).await?;
+            let fragments: Vec<usize> =
+                serde_json::from_slice(&body).map_err(|_| error("invalid dictionary fragments"))?;
+            if fragments.is_empty()
+                || fragments.len() > MAX_FRAGMENTS
+                || fragments.iter().any(|&index| index >= FRAGMENTS_PER_SHARD)
+            {
+                return Response::error("Invalid dictionary fragments", 400);
+            }
+            return self.fragments(&fragments);
         }
         let Some(page) = request
             .path()
@@ -115,6 +134,46 @@ impl DurableObject for DictionaryShard {
     }
 }
 
+impl DictionaryShard {
+    fn fragments(&self, indices: &[usize]) -> Result<Response> {
+        let mut bytes = Vec::with_capacity(indices.len() * FRAGMENT_BYTES);
+        let storage = self.state.storage();
+        let sql = storage.sql();
+        let hot = self.hot.borrow();
+        for &index in indices {
+            let offset = index * FRAGMENT_BYTES;
+            let page = offset / PAGE_BYTES;
+            let within = offset % PAGE_BYTES;
+            if let Some((_, data)) = hot.as_ref().filter(|(cached, _)| *cached == page) {
+                bytes.extend_from_slice(&data[within..within + FRAGMENT_BYTES]);
+                continue;
+            }
+            let mut rows = sql
+                .exec(
+                    "SELECT substr(data, ?, ?) FROM pages WHERE page = ? AND chunk = ?",
+                    vec![
+                        ((within % SQL_CHUNK_BYTES + 1) as i32).into(),
+                        (FRAGMENT_BYTES as i32).into(),
+                        (page as i32).into(),
+                        ((within / SQL_CHUNK_BYTES) as i32).into(),
+                    ],
+                )?
+                .raw();
+            let Some(row) = rows.next().transpose()? else {
+                return Response::error("Dictionary fragment lost", 410);
+            };
+            let Some(worker::SqlStorageValue::Blob(data)) = row.into_iter().next() else {
+                return Err(error("invalid dictionary spill row"));
+            };
+            if data.len() != FRAGMENT_BYTES {
+                return Response::error("Dictionary fragment lost", 410);
+            }
+            bytes.extend(data);
+        }
+        Response::from_bytes(bytes)
+    }
+}
+
 pub struct DictionaryPool {
     namespace: ObjectNamespace,
     attempt: String,
@@ -181,6 +240,37 @@ impl DictionaryPool {
         Ok(())
     }
 
+    async fn shard_fragments(
+        &self,
+        window: u32,
+        shard: usize,
+        indices: Vec<(usize, usize)>,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        let local: Vec<_> = indices.iter().map(|(_, index)| *index).collect();
+        let body =
+            serde_json::to_string(&local).map_err(|_| error("invalid dictionary fragments"))?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post).with_body(Some(body.into()));
+        let request = Request::new_with_init("https://dictionary.internal/fragments", &init)?;
+        let mut response = self
+            .stub(window, shard)?
+            .fetch_with_request(request)
+            .await?;
+        if response.status_code() != 200 {
+            return Err(error("dictionary fragments unavailable"));
+        }
+        let length = indices.len() * FRAGMENT_BYTES;
+        let bytes = bounded(response.stream()?, length).await?;
+        if bytes.len() != length {
+            return Err(error("short dictionary fragment response"));
+        }
+        Ok(indices
+            .into_iter()
+            .zip(bytes.as_chunks::<FRAGMENT_BYTES>().0)
+            .map(|((position, _), bytes)| (position, bytes.to_vec()))
+            .collect())
+    }
+
     pub async fn close(&self) {
         let live: Vec<_> = self.live.borrow().iter().copied().collect();
         for (window, shard) in live {
@@ -201,6 +291,42 @@ impl WindowPool for DictionaryPool {
         } else {
             nzb_unpack::MAX_DICTIONARY_BYTES as usize
         }
+    }
+
+    fn batches_reads(&self) -> bool {
+        true
+    }
+
+    async fn read_fragments(&self, window: u32, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+        if indices.len() > MAX_FRAGMENTS
+            || indices.iter().any(|&i| i >= SHARDS * FRAGMENTS_PER_SHARD)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many dictionary fragments",
+            ));
+        }
+        let mut shards = BTreeMap::<_, Vec<_>>::new();
+        for (position, &index) in indices.iter().enumerate() {
+            shards
+                .entry(index / FRAGMENTS_PER_SHARD)
+                .or_default()
+                .push((position, index % FRAGMENTS_PER_SHARD));
+        }
+        let batches: Vec<_> = stream::iter(
+            shards
+                .into_iter()
+                .map(|(shard, indices)| self.shard_fragments(window, shard, indices)),
+        )
+        .buffer_unordered(4)
+        .try_collect()
+        .await
+        .map_err(pool_error)?;
+        let mut fragments = vec![Vec::new(); indices.len()];
+        for (position, bytes) in batches.into_iter().flatten() {
+            fragments[position] = bytes;
+        }
+        Ok(fragments)
     }
 
     async fn read(&self, window: u32, page: usize) -> io::Result<Vec<u8>> {

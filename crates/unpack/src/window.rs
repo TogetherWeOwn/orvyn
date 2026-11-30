@@ -18,7 +18,17 @@ pub trait WindowPool {
         crate::MAX_DICTIONARY_BYTES as usize
     }
 
+    fn batches_reads(&self) -> bool {
+        false
+    }
+
     async fn read(&self, window: u32, page: usize) -> io::Result<Vec<u8>>;
+    async fn read_fragments(&self, _: u32, _: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "batched history",
+        ))
+    }
     async fn write(&self, window: u32, page: usize, bytes: Vec<u8>) -> io::Result<()>;
     async fn release(&self, window: u32);
 }
@@ -43,17 +53,22 @@ impl WindowPool for () {
     async fn release(&self, _: u32) {}
 }
 
-pub(crate) fn factory(bridge: Bridge) -> WindowFactory {
+pub(crate) fn factory(bridge: Bridge, batch_reads: bool) -> WindowFactory {
     let next = AtomicU32::new(0);
     Arc::new(move |bytes| {
         let window = next.fetch_add(1, Ordering::Relaxed);
-        PagedWindow::new(
+        let window = PagedWindow::new(
             bytes,
             Box::new(Remote {
                 bridge: bridge.clone(),
                 window,
             }),
-        )
+        )?;
+        Ok(if batch_reads {
+            window.with_batched_history()
+        } else {
+            window
+        })
     })
 }
 
@@ -80,6 +95,11 @@ impl PageStore for Remote {
     fn write(&mut self, page: usize, bytes: &[u8]) -> io::Result<()> {
         self.bridge
             .call(|reply| Event::WritePage(self.window, page, bytes.to_vec(), reply))
+    }
+
+    fn read_fragments(&mut self, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+        self.bridge
+            .call(|reply| Event::ReadFragments(self.window, indices.to_vec(), reply))
     }
 }
 
