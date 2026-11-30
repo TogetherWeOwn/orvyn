@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nzb_storage::{CleanupJournal, RangeStore};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use worker::Result;
 
 use super::{manifest_key, storage_error, Artifact, Hold, Phase, Pipeline, MAX_MANIFEST};
@@ -25,7 +25,37 @@ pub(super) fn scope(id: &str, position: usize) -> String {
 }
 
 impl Phase<'_> {
+    pub(super) async fn write_manifest(&self, scope: &str, files: &[Artifact]) -> Result<()> {
+        if files.is_empty() {
+            return Err(error("empty archive output manifest"));
+        }
+        self.write_checkpoint(scope, files).await
+    }
+
+    pub(super) async fn write_checkpoint(
+        &self,
+        scope: &str,
+        data: &(impl Serialize + ?Sized),
+    ) -> Result<()> {
+        let manifest =
+            serde_json::to_vec(data).map_err(|_| error("could not record archive output"))?;
+        if manifest.len() > MAX_MANIFEST {
+            return Err(error("oversized archive output manifest"));
+        }
+        let key = manifest_key(scope);
+        self.journal()
+            .track(&key, None)
+            .await
+            .map_err(storage_error)?;
+        self.store.0.put(key, manifest).execute().await?;
+        Ok(())
+    }
+
     pub(super) async fn read_manifest(&self, scope: &str) -> Result<Vec<Artifact>> {
+        self.read_checkpoint(scope).await
+    }
+
+    pub(super) async fn read_checkpoint<T: DeserializeOwned>(&self, scope: &str) -> Result<T> {
         let object = self
             .store
             .0

@@ -1065,6 +1065,7 @@ dependencies = [
  "aes-gcm",
  "base64",
  "bzip2",
+ "crc32fast",
  "flate2",
  "futures-channel",
  "futures-util",

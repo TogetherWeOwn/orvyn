@@ -95,6 +95,40 @@ function storedZip(files) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
+function storedTar(name, data, type = 48, end = true) {
+  const header = Buffer.alloc(512);
+  header.write(name);
+  header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124);
+  header.fill(32, 148, 156);
+  header[156] = type;
+  header.write("ustar\0", 257);
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148);
+  return Buffer.concat([header, data, Buffer.alloc((512 - data.length % 512) % 512 + (end ? 1024 : 0))]);
+}
+
+const tar = Buffer.concat([
+  storedTar("pax", Buffer.from("16 comment=test\n"), 103, false),
+  storedTar("nested.zip", storedZip([["message.txt", empty]])),
+]);
+const unsafeTar = storedTar("../escape.txt", empty);
+const damagedZip = storedZip([["message.txt", empty]]);
+damagedZip[30 + "message.txt".length] ^= 1;
+const transportPacket = Buffer.alloc(188, 0xaa);
+transportPacket[0] = 0x47;
+parts.set("<bundle-tar>", ["bundle.tar", tar]);
+parts.set("<tar-passthrough>", ["passthrough.tar", unsafeTar]);
+parts.set("<verify-encrypted>", parts.get("<zip>"));
+parts.set("<unsafe-tar>", ["unsafe.tar", unsafeTar]);
+parts.set("<bad-checksum-zip>", ["damaged.zip", damagedZip]);
+parts.set("<numbered-first>", ["joined.bin.001", Buffer.from("begin ")]);
+parts.set("<numbered-second>", ["joined.bin.002", Buffer.from("end")]);
+parts.set("<stream-first>", ["clip.part01.ts", transportPacket]);
+parts.set("<stream-second>", ["clip.part02.ts", transportPacket]);
+parts.set("<sfv-target>", ["file with spaces.txt", empty]);
+parts.set("<sfv-ok>", ["files.sfv", Buffer.concat([Buffer.from([59, 233, 13, 10]), Buffer.from(`FILE WITH SPACES.TXT ${crc32(empty).toString(16).padStart(8, "0")}\r\nunknown.txt 00000000\r\n`)])]);
+parts.set("<sfv-bad>", ["files.sfv", Buffer.from("file with spaces.txt 00000000\n")]);
+
 const opaqueOne = "0123456789abcdef0123456789abcdef";
 const opaqueTwo = "fedcba9876543210fedcba9876543210";
 const mkv = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(28, 0xa1)]);
@@ -1326,6 +1360,49 @@ try {
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
+  const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
+  assert.equal((await finished(passthrough)).status, "Completed");
+  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}/passthrough.tar`)).arrayBuffer()), unsafeTar);
+  const previousPasswords = settings.passwords;
+  settings.passwords = [];
+  settings.output = {
+    ...defaults, unpack_tar: true, recursive_unpack: true, join_numbered_parts: true, join_transport_streams: true,
+  };
+  await saveSettings();
+  const archiveJob = await add("Archive processing fixtures", [
+    "bundle-tar", "numbered-second", "stream-second", "numbered-first", "stream-first",
+  ], 0);
+  const archiveHistory = await finished(archiveJob);
+  assert.equal(archiveHistory.status, "Completed", archiveHistory.fail_message);
+  const archiveRoot = `tv/Archive processing fixtures-${archiveJob}/`;
+  assert.equal(await (await bucket.get(`${archiveRoot}bundle/nested/message.txt`)).text(), empty.toString());
+  assert.equal(await (await bucket.get(`${archiveRoot}joined.bin`)).text(), "begin end");
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${archiveRoot}clip.ts`)).arrayBuffer()), Buffer.concat([transportPacket, transportPacket]));
+  assert.equal(await bucket.head(`${archiveRoot}bundle/nested.zip`), null);
+
+  const checkedArchive = await add("Verify archive fixture", ["bundle-tar"], 0, "", { pp: "1" });
+  const checkedHistory = await finished(checkedArchive);
+  assert.equal(checkedHistory.status, "Completed", checkedHistory.fail_message);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify archive fixture-${checkedArchive}/` })).objects.map(({ key }) => key.split("/").at(-1)), ["bundle.tar"]);
+  const encryptedCheck = await add("Verify encrypted fixture", ["verify-encrypted"], 0, "", { pp: "1" });
+  assert.equal((await finished(encryptedCheck)).status, "Completed");
+  assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}/encrypted.zip`));
+  const checkedSfv = await add("Verify SFV fixture", ["sfv-ok", "sfv-target"], 0, "", { pp: "1" });
+  assert.equal((await finished(checkedSfv)).status, "Completed");
+  for (const [name, ids, failure] of [
+    ["Reject corrupt archive", ["bad-checksum-zip"], /checksum/i],
+    ["Reject unsafe archive", ["unsafe-tar"], /invalid archive/],
+    ["Reject SFV mismatch", ["sfv-bad", "sfv-target"], /SFV checksum mismatch/],
+  ]) {
+    const id = await add(name, ids, 0, "", { pp: "1" });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed");
+    assert.match(result.fail_message, failure);
+    assert.equal((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects.length, 0);
+    assert.equal((await staging.list({ prefix: `_staging/${id}-` })).objects.length, 0);
+  }
+
+  settings.passwords = previousPasswords;
   settings.output = {
     ...defaults, direct_unpack: false, flat: true, collision: "suffix", replace_spaces: true,
     unwanted_extensions: [".exe"], unwanted_action: "skip", cleanup_extensions: ["url"], ignore_samples: true,

@@ -35,6 +35,7 @@ pub enum Format {
     Rar,
     SevenZip,
     Zip,
+    Tar,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -126,34 +127,70 @@ pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJou
     cancel: &CancellationToken,
     pool: Option<&impl WindowPool>,
 ) -> Result<Vec<(String, StagedArtifact)>> {
+    if !prefix.is_empty() {
+        validate_path(prefix)?;
+    }
+    let mut volumes = volumes.to_vec();
+    let events = archive_events(store, &mut volumes, password, cancel, pool).await?;
+    stage_output(job, events, prefix).await
+}
+
+/// Check the decoded bytes and paths without writing any extracted objects.
+pub async fn verify_archive<B: RangeStore>(
+    store: &B,
+    volumes: &[&StagedArtifact],
+    password: impl FnOnce(Format) -> Option<String>,
+    cancel: &CancellationToken,
+    pool: Option<&impl WindowPool>,
+) -> Result<()> {
+    let mut volumes = volumes.to_vec();
+    let mut events = archive_events(store, &mut volumes, password, cancel, pool).await?;
+    let mut paths = BTreeSet::new();
+    loop {
+        match events.next().await? {
+            Event::Begin(path, _, ack) => {
+                check_path(&mut paths, &path)?;
+                let _ = ack.send(Ok(()));
+            }
+            Event::Write(_, ack) | Event::End(ack) => {
+                let _ = ack.send(Ok(()));
+            }
+            Event::Done(result) => return result,
+            _ => return Err(Error::Invalid("unexpected decoder output")),
+        }
+    }
+}
+
+async fn archive_events<'a, B: RangeStore, P: WindowPool>(
+    store: &'a B,
+    volumes: &'a mut [&'a StagedArtifact],
+    password: impl FnOnce(Format) -> Option<String>,
+    cancel: &'a CancellationToken,
+    pool: Option<&'a P>,
+) -> Result<Events<'a, B, P, &'a [&'a StagedArtifact]>> {
     if volumes.is_empty()
         || volumes.len() > MAX_VOLUMES
         || volumes.iter().any(|volume| volume.bytes() == 0)
     {
         return Err(Error::Invalid("invalid archive volume list"));
     }
-    if !prefix.is_empty() {
-        validate_path(prefix)?;
-    }
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
     }
-    let mut volumes = volumes.to_vec();
-    let format = identify(&mut volumes, store, cancel).await?;
+    let format = identify(volumes, store, cancel).await?;
     let password = password(format).filter(|value| !value.is_empty());
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes()).collect();
     let paged = pool.map(|pool| (pool.heap_limit(), pool.batches_reads()));
     let receiver = bridge::start(move |bridge| {
         codecs::decode(format, sizes, password.as_deref(), bridge, paged)
     })?;
-    let events = Events {
+    Ok(Events {
         store,
-        volumes: volumes.as_slice(),
+        volumes: &*volumes,
         receiver,
         cancel,
         pool,
-    };
-    stage_output(job, events, prefix).await
+    })
 }
 
 async fn identify(
@@ -166,13 +203,14 @@ async fn identify(
             return Err(StorageError::Cancelled.into());
         }
         let signature = store
-            .read_range(volume.key(), 0, volume.bytes().min(8) as usize)
+            .read_range(volume.key(), 0, volume.bytes().min(512) as usize)
             .await?;
         let format = match signature.as_slice() {
             [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Format::Rar,
             [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Format::SevenZip,
             [b'P', b'K', 3, 4, ..] | [b'P', b'K', 7, 8, ..] => Format::Zip,
             [b'P', b'K', 5, 6, ..] if volumes.len() == 1 => Format::Zip,
+            bytes if volumes.len() == 1 && codecs::is_tar_header(bytes) => Format::Tar,
             _ => continue,
         };
         volumes[..=index].rotate_right(1);
@@ -227,10 +265,7 @@ async fn stage_output<B: StagingStore + RangeStore, J: CleanupJournal>(
     loop {
         match events.next().await? {
             Event::Begin(path, size, ack) => {
-                validate_path(&path)?;
-                if paths.len() == MAX_ENTRIES || !paths.insert(path.clone()) {
-                    return Err(Error::Invalid("duplicate path or too many entries"));
-                }
+                check_path(&mut paths, &path)?;
                 let key = if prefix.is_empty() {
                     path
                 } else {
@@ -288,6 +323,14 @@ async fn stage_output<B: StagingStore + RangeStore, J: CleanupJournal>(
             _ => return Err(Error::Invalid("unexpected decoder output")),
         }
     }
+}
+
+fn check_path(paths: &mut BTreeSet<String>, path: &str) -> Result<()> {
+    validate_path(path)?;
+    if paths.len() == MAX_ENTRIES || !paths.insert(path.to_owned()) {
+        return Err(Error::Invalid("duplicate path or too many entries"));
+    }
+    Ok(())
 }
 
 trait Volumes {
