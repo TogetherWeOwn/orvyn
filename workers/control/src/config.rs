@@ -66,6 +66,15 @@ impl Server {
             .map_or(host.clone(), str::to_owned)
     }
 
+    pub fn connection_cap<'a>(&self, servers: impl IntoIterator<Item = &'a Self>) -> u8 {
+        let group = self.connection_group();
+        servers
+            .into_iter()
+            .filter(|server| server.connection_group() == group)
+            .map(|server| server.connections)
+            .fold(self.connections, u8::min)
+    }
+
     pub fn origin(&self) -> std::result::Result<Endpoint, nzb_transport::workers::Error> {
         Endpoint::new(&self.host, self.port)
     }

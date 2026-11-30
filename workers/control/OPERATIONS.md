@@ -46,7 +46,7 @@ present that credential in addition to the Worker API key.
 
 ## Bindings and storage
 
-Apply the D1 migrations before updating the control Worker.
+Apply the D1 migrations before updating the control or article Worker.
 
 The Worker configuration uses the Workers Paid CPU and subrequest budgets for
 large jobs. Use the development runtime to check the bindings and pipeline
@@ -87,9 +87,10 @@ archive again.
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
 ties. Each server only receives requests for articles that earlier servers did
 not provide. The article Worker routes each provider to a shared Durable Object
-that owns its NNTP connections. Known aliases for the same provider share the
-lowest configured connection cap. A provider that reports a connection limit
-or authentication failure cools down while the downloader tries backups.
+that owns its NNTP connections. Article Worker invocations decode the returned
+batches in parallel. Known aliases for the same provider share the lowest
+configured connection cap. A provider that reports a connection limit or an
+account that fails authentication cools down while the downloader tries backups.
 Category defaults control priority and the output directory.
 RSS and Atom feeds are checked every 15 minutes or on demand. Each entry uses
 the first matching title filter. Feed URLs, webhook URLs and the archive

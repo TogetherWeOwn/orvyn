@@ -935,6 +935,8 @@ async fn download_all(
     let mut downloads = Vec::with_capacity(files.len());
     let mut offset = 0;
     let mut steps = 0;
+    let mut damaged_bytes = 0u64;
+    let mut check_after = 0u64;
     // Keep the step sequence of workflows that checkpointed the old file plan.
     let early_recovery = files.first().is_some_and(|file| file.early_recovery);
     let abort_download_only = download_only && early_recovery;
@@ -1042,8 +1044,14 @@ async fn download_all(
         };
         ready.commit(index, &artifact);
         let incomplete = !artifact.complete && parity_name(&artifact.name).is_none();
+        if incomplete {
+            damaged_bytes = damaged_bytes.saturating_add(artifact.bytes.max(file.bytes).max(1));
+        }
         downloads.push(artifact);
-        if early_recovery && !download_only && incomplete {
+        if early_recovery && !download_only && incomplete && damaged_bytes >= check_after {
+            // Check the first damaged file, then wait for the damaged byte count to
+            // double so rereading previous files stays linear in downloaded bytes.
+            check_after = damaged_bytes.saturating_mul(2);
             let failure = step(workflow, &format!("check recovery after file {index}"), {
                 let (pipeline, downloads, remaining) = (
                     pipeline.clone(),
@@ -1053,7 +1061,17 @@ async fn download_all(
                 move || {
                     let (pipeline, downloads, remaining) =
                         (pipeline.clone(), downloads.clone(), remaining.clone());
-                    async move { pipeline.unrecoverable(&downloads, &remaining, offset).await }
+                    async move {
+                        Ok(pipeline
+                            .unrecoverable(&downloads, &remaining, offset)
+                            .await
+                            .unwrap_or_else(|_| {
+                                worker::console_warn!(
+                                    "Could not check recovery capacity during download"
+                                );
+                                None
+                            }))
+                    }
                 }
             })
             .await?;

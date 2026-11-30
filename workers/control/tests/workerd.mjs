@@ -66,6 +66,7 @@ const subjects = new Map([
   ["rar-repair-first", "large.part00001.rar"],
   ["rar-last", "large.part00002.rar"],
   ["rar-damaged", "large.part00002.rar"],
+  ["missing-alpha", "alpha.bin"],
 ]);
 
 function index(ids, password = "") {
@@ -120,8 +121,8 @@ async function articles(request) {
     simulatedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
   }
-  const segments = ids.map((id) => (id === "<feed>" && server === 1)
-    || (id === "<retry>" && !retryArticleAvailable) ? null : segment(id));
+  if (server === 1 && ids.includes("<feed>")) return new Response("Cooling down", { status: 503 });
+  const segments = ids.map((id) => id === "<retry>" && !retryArticleAvailable ? null : segment(id));
   const errors = [];
   const retryPosition = ids.indexOf("<retry-second>");
   if (server === 1 && retryPosition >= 0) {
@@ -554,13 +555,16 @@ try {
   assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}/retry-parts.bin`)).text(), "abcdef");
 
   const hopeless = (await api("/api?mode=addfile&name=Hopeless.nzb&pp=1", {
-    method: "POST", body: index(["missing", "par2"]).replace("</nzb>", `${twoSegments("tail")}</nzb>`),
+    method: "POST", body: index(["missing", "missing-alpha", "par2", "recovery"])
+      .replace("</nzb>", `${twoSegments("tail")}</nzb>`),
   })).nzo_ids[0];
   const hopelessResult = await finished(hopeless);
   assert.equal(hopelessResult.status, "Failed");
-  assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: \d+ missing or damaged blocks, 0 recovery blocks available/);
+  assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 8 missing or damaged blocks, 3 recovery blocks available/);
   assert.ok(calls.some(([id]) => id === "<tail-first>"), "probe must rule out obfuscated parity");
   assert.ok(!calls.some(([id]) => id === "<tail-second>"), "abort must skip the rest of the pending file");
+  await api(`/api?mode=history&name=delete&value=${hopeless}`);
+  await until(async () => (await staging.head(`_indexes/${hopeless}.nzb`)) === null);
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   settings.propagation_delay_seconds = 12;
