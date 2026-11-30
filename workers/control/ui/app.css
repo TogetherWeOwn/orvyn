@@ -135,11 +135,16 @@ nav { flex-wrap: wrap; }
 #speed-form, #job-edit-form, .schedule-heading, .sample { margin-block-start: .85rem; }
 .benchmark-metrics { grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); }
 #access-status { font-size: 1.15rem; }
-#job-editor:modal {
+#job-editor:modal, .job-dialog:modal {
   max-inline-size: min(30rem, calc(100% - 2rem));
   inline-size: 100%;
   color: var(--text);
   padding: 1.25rem;
   overscroll-behavior: contain;
 }
-#job-editor::backdrop { background: #080b13bf; overflow: hidden; overscroll-behavior: contain; }
+#job-editor::backdrop, .job-dialog::backdrop { background: #080b13bf; overflow: hidden; overscroll-behavior: contain; }
+.job-tools { align-items: center; margin-block: .65rem 1rem; }
+.job-tools p { margin: 0; }
+.job-tools label { margin-inline-start: auto; }
+.job-tools select { inline-size: auto; }
+.job-select { margin-inline-end: .45rem; }
