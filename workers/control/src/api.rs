@@ -529,6 +529,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("dashboard").is_none() {
                 settings.dashboard.clone_from(&previous.dashboard);
             }
+            if fields.get("download").is_none() {
+                settings.download.clone_from(&previous.download);
+            }
             if fields.get("propagation_delay_seconds").is_none() {
                 settings.propagation_delay_seconds = previous.propagation_delay_seconds;
             }
@@ -667,6 +670,8 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                         }
                         if fields.get("policy").is_none() {
                             server.policy = old.policy.clone();
+                        } else if fields["policy"].get("disable_penalties").is_none() {
+                            server.policy.disable_penalties = old.policy.disable_penalties;
                         }
                     }
                 }
