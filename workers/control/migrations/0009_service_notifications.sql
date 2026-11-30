@@ -27,4 +27,3 @@ CREATE TABLE dismissed_warnings (
     id TEXT PRIMARY KEY,
     created INTEGER NOT NULL DEFAULT (unixepoch())
 ) WITHOUT ROWID;
-CREATE INDEX dismissed_warnings_expiry ON dismissed_warnings(created);

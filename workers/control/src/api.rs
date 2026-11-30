@@ -49,7 +49,7 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub async fn serve(req: Request, env: &Env) -> Result<Response> {
+pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let url = req.url()?;
     let Some(access) = access::authorize(&req, env, &url).await else {
         return failure("Cloudflare Access authorization required", 401);
@@ -59,24 +59,10 @@ pub async fn serve(req: Request, env: &Env) -> Result<Response> {
         match path {
             "" => {
                 if let Some(login_id) = access.login_id() {
-                    if let Ok(db) = Db::new(env) {
-                        use crate::notifications::{events, Kind, Message};
-                        if events::emit(
-                            env,
-                            &db,
-                            login_id,
-                            Message::new(
-                                Kind::NewLogin,
-                                "",
-                                "A browser session opened the dashboard.",
-                            ),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            worker::console_error!("Could not record the new login event");
-                        }
-                    }
+                    context.wait_until(crate::notifications::events::record_login(
+                        env.clone(),
+                        login_id.to_owned(),
+                    ));
                 }
                 return dashboard(env);
             }

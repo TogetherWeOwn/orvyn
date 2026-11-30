@@ -610,8 +610,9 @@ The HTTPS email endpoint accepts a JSON POST with `from`, `to`, `subject`,
 destinations, including job completion, failure, storage limits and RSS polls.
 The generic event webhook accepts JSON with `event`, `category`, `title`,
 `message`, `priority` and `test`, and can sign it with HMAC SHA-256. Requests
-carry an idempotency key that stays stable across delivery retries. The
-dashboard's **Test saved destination** button sends a test with saved settings.
+carry an idempotency key that stays stable across delivery retries. Editing a
+destination's provider settings or turning its subscription off cancels pending
+deliveries for the prior settings. The dashboard's **Test saved destination** button sends a test with saved settings.
 
 Compatibility modes `test_email`, `test_prowl`, `test_pushover` and
 `test_pushbullet` select a configured provider. Pass `notification` to

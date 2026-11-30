@@ -9,7 +9,10 @@ use crate::{
     config::{self, WebhookEvent},
     db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
     error, integrations,
-    notifications::{events, Kind, Message},
+    notifications::{
+        events::{self, Guard},
+        Kind, Message,
+    },
     pipeline::Hold,
     runtime::Workflow,
     staging::{self, index_key},
@@ -333,18 +336,26 @@ impl QueueCoordinator {
             .await?;
             return Err(error("could not store the NZB"));
         }
-        let mut statements = Vec::new();
-        if let Some(sealed) = config::sealed_current(db).await? {
+        let notification = async {
+            let Some(sealed) = config::sealed_current(db).await? else {
+                return Ok(None);
+            };
             let settings = config::decode(&self.env, Some(sealed.clone()))?;
             let message = Message::new(Kind::JobAdded, &job.category, &job.name);
-            statements.extend(events::prepare(
+            events::prepare(
                 db,
                 &settings,
                 &sealed,
                 &format!("{id}-added"),
                 &message,
-                "true",
-            )?);
+                Guard::Intake(id),
+            )
+        }
+        .await;
+        let mut statements = Vec::new();
+        match notification {
+            Ok(notification) => statements.extend(notification),
+            Err(_) => worker::console_error!("Could not record the job intake notification"),
         }
         statements.push(
             db.sql(
@@ -360,9 +371,16 @@ impl QueueCoordinator {
                 ],
             )?,
         );
-        db.0.batch(statements).await?;
-        self.sort_on_arrival(db, &settings).await?;
-        Ok(true)
+        let mut results = db.0.batch(statements).await?;
+        let added = changed(
+            results
+                .pop()
+                .ok_or_else(|| error("missing queue intake result"))?,
+        )?;
+        if added {
+            self.sort_on_arrival(db, &settings).await?;
+        }
+        Ok(added)
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
@@ -563,16 +581,26 @@ impl QueueCoordinator {
     }
 
     async fn wake(&self, delay: Duration) -> Result<()> {
+        wake_storage(&self.state.storage(), delay).await
+    }
+
+    fn deliver_service_notifications(&self) {
+        let env = self.env.clone();
         let storage = self.state.storage();
-        let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
-        if !storage
-            .get_alarm()
-            .await?
-            .is_some_and(|current| current <= deadline)
-        {
-            storage.set_alarm(delay).await?;
-        }
-        Ok(())
+        self.state.wait_until(async move {
+            let result = async {
+                let db = Db::new(&env)?;
+                if let Some(delay) = events::deliver(&env, &db).await? {
+                    wake_storage(&storage, Duration::from_secs(delay)).await?;
+                }
+                Ok::<(), worker::Error>(())
+            }
+            .await;
+            if result.is_err() {
+                worker::console_error!("Could not dispatch service notifications");
+                let _ = wake_storage(&storage, Duration::from_secs(30)).await;
+            }
+        });
     }
 
     async fn tick(&self, db: &Db) -> Result<bool> {
@@ -654,22 +682,27 @@ impl QueueCoordinator {
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
         let paused = manual_pause || bandwidth.paused;
-        if events::watches_queue(&settings) {
-            if let Some(sealed) = config::sealed_current(db).await? {
-                let busy = db.count(false, "").await? != 0;
-                let no_providers = !settings.servers.iter().any(|server| server.enabled);
-                let state = events::QueueState {
-                    paused,
-                    busy,
-                    quota: quota_reached,
-                    no_providers,
-                };
-                events::observe(db, &settings, &sealed, state).await?;
+        let observation = async {
+            if events::watches_queue(&settings) {
+                if let Some(sealed) = config::sealed_current(db).await? {
+                    let busy = db.count(false, &JobFilters::default()).await? != 0;
+                    let no_providers = !settings.servers.iter().any(|server| server.enabled);
+                    let state = events::QueueState {
+                        paused,
+                        busy,
+                        quota: quota_reached,
+                        no_providers,
+                    };
+                    events::observe(db, &settings, &sealed, state).await?;
+                }
             }
+            Ok::<(), worker::Error>(())
         }
-        if let Some(delay) = events::deliver(&self.env, db).await? {
-            self.wake(Duration::from_secs(delay)).await?;
+        .await;
+        if observation.is_err() {
+            worker::console_error!("Could not record the queue notification state");
         }
+        self.deliver_service_notifications();
         let active = if let Some(active) = db.active().await? {
             Some(active)
         } else if paused {
@@ -905,7 +938,12 @@ impl QueueCoordinator {
                         let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
                         let message = Message::new(kind, &job.category, &job.name);
                         statements.extend(events::prepare(
-                            db, &settings, sealed, &id, &message, "true",
+                            db,
+                            &settings,
+                            sealed,
+                            &id,
+                            &message,
+                            Guard::Always,
                         )?);
                     }
                 }
@@ -1018,6 +1056,18 @@ impl QueueCoordinator {
 
 fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+}
+
+async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> {
+    let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
+    if !storage
+        .get_alarm()
+        .await?
+        .is_some_and(|current| current <= deadline)
+    {
+        storage.set_alarm(delay).await?;
+    }
+    Ok(())
 }
 
 pub async fn command(env: &Env, command: Command) -> Result<bool> {

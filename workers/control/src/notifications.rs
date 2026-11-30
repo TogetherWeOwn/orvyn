@@ -91,7 +91,7 @@ pub struct Target {
     pub provider: Provider,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Provider {
     Email {

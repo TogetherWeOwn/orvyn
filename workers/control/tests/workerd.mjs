@@ -291,9 +291,11 @@ async function outbound(request) {
       access: request.headers.get("access-token"), signature: request.headers.get("x-webhook-signature"),
       id: request.headers.get("idempotency-key"),
     });
-    if (url.hostname === "service-hooks.example.net" && payload.event === "other" && !payload.test && retryOperator) {
-      retryOperator = false;
-      return new Response(null, { status: 503 });
+    if (url.hostname === "service-hooks.example.net" && payload.event === "other" && !payload.test) {
+      if (retryOperator || payload.message === "Retired destination retry") {
+        retryOperator = false;
+        return new Response(null, { status: 503 });
+      }
     }
     return new Response(null, { status: 200 });
   }
@@ -2141,6 +2143,21 @@ try {
     await until(() => emitted("other", "Controlled delivery retry").length === 2);
     assert.equal(emitted("other", "Controlled delivery retry")[0].id, emitted("other", "Controlled delivery retry")[1].id);
     assert.equal(emitted("service_ready").length, 1);
+
+    await event({ kind: "other", message: "Retired destination retry" });
+    await until(() => emitted("other", "Retired destination retry").length === 1);
+    const retired = await until(() => db.prepare(
+      "SELECT sequence FROM service_notifications WHERE target = 'service' AND finished = 0 AND attempts = 1",
+    ).first("sequence"));
+    const turnedOff = structuredClone(redacted);
+    turnedOff.notifications.find(({ name }) => name === "service").events.other = -3;
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(turnedOff) });
+    await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE sequence = ?").bind(retired).run();
+    await runSweep(Date.now());
+    await until(async () => (await db.prepare("SELECT finished FROM service_notifications WHERE sequence = ?")
+      .bind(retired).first("finished")) > 0);
+    assert.equal(emitted("other", "Retired destination retry").length, 1);
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
 
     const assertion = token({ email: "user@example.net", sub: "fixture-browser", iat: Math.floor(Date.now() / 1000) });
     assert.equal((await request("/", { assertion })).status, 200);

@@ -14,13 +14,19 @@ use super::{nonce, send, Kind, Message};
 
 const MAX_ATTEMPTS: u8 = 5;
 
+pub enum Guard<'a> {
+    Always,
+    Intake(&'a str),
+    Observation(u64),
+}
+
 pub fn prepare(
     db: &Db,
     settings: &Settings,
     sealed: &str,
     id: &str,
     message: &Message,
-    guard: &str,
+    guard: Guard<'_>,
 ) -> Result<Option<D1PreparedStatement>> {
     let targets: Vec<_> = settings
         .notifications
@@ -34,12 +40,23 @@ pub fn prepare(
     if targets.is_empty() {
         return Ok(None);
     }
-    let parameters = [
+    let mut parameters = vec![
         id.into(),
         serde_json::to_string(message)?.into(),
         sealed.into(),
         serde_json::to_string(&targets)?.into(),
     ];
+    let guard = match guard {
+        Guard::Always => "true",
+        Guard::Intake(id) => {
+            parameters.push(id.into());
+            "EXISTS (SELECT 1 FROM jobs WHERE id = ?5 AND state = 'ingesting')"
+        }
+        Guard::Observation(revision) => {
+            parameters.push((revision as f64).into());
+            "(SELECT revision FROM notification_observation WHERE id = 1) = ?5"
+        }
+    };
     Ok(Some(db.sql(
         &format!(
             "INSERT OR IGNORE INTO service_notifications (id, message, sealed, target, priority)
@@ -54,9 +71,8 @@ pub async fn emit(env: &Env, db: &Db, id: &str, message: Message) -> Result<()> 
         return Ok(());
     };
     let settings = config::decode(env, Some(sealed.clone()))?;
-    if let Some(insert) = prepare(db, &settings, &sealed, id, &message, "true")? {
-        insert.run().await?;
-        coordinator::command(env, Command::Wake).await?;
+    if let Some(insert) = prepare(db, &settings, &sealed, id, &message, Guard::Always)? {
+        wake_if_inserted(env, insert).await?;
     }
     Ok(())
 }
@@ -68,11 +84,44 @@ pub async fn from_job(env: &Env, db: &Db, job: &crate::db::Job, kind: Kind) -> R
     let settings = config::decode(env, Some(sealed.clone()))?;
     let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
     let message = Message::new(kind, &job.category, &job.name);
-    if let Some(insert) = prepare(db, &settings, &sealed, &id, &message, "true")? {
-        insert.run().await?;
+    if let Some(insert) = prepare(db, &settings, &sealed, &id, &message, Guard::Always)? {
+        wake_if_inserted(env, insert).await?;
+    }
+    Ok(())
+}
+
+async fn wake_if_inserted(env: &Env, insert: D1PreparedStatement) -> Result<()> {
+    let changes = insert
+        .run()
+        .await?
+        .meta()?
+        .and_then(|meta| meta.changes)
+        .unwrap_or_default();
+    if changes != 0 {
         coordinator::command(env, Command::Wake).await?;
     }
     Ok(())
+}
+
+pub async fn record_login(env: Env, login_id: String) {
+    let result = async {
+        let db = Db::new(&env)?;
+        emit(
+            &env,
+            &db,
+            &login_id,
+            Message::new(
+                Kind::NewLogin,
+                "",
+                "A browser session opened the dashboard.",
+            ),
+        )
+        .await
+    }
+    .await;
+    if result.is_err() {
+        worker::console_error!("Could not record the new login event");
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,7 +135,7 @@ struct Delivery {
     next_attempt: u64,
 }
 
-async fn deliver_one(env: &Env, row: &Delivery) -> Result<bool> {
+async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     let settings = config::decode(env, Some(row.sealed.clone()))?;
     let message: Message = serde_json::from_str(&row.message)?;
     let Some(target) = settings
@@ -100,6 +149,14 @@ async fn deliver_one(env: &Env, row: &Delivery) -> Result<bool> {
     let Some(priority) = target.priority(message.kind, &message.category) else {
         return Ok(true);
     };
+    let current = config::current(env, db).await?;
+    if !current.notifications.iter().any(|current| {
+        current.name == target.name
+            && current.provider == target.provider
+            && current.priority(message.kind, &message.category).is_some()
+    }) {
+        return Ok(true);
+    }
     send(
         env,
         target,
@@ -124,7 +181,7 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
         .first(None)
         .await?;
     if let Some(next) = delivery {
-        let success = deliver_one(env, &next).await.unwrap_or(false);
+        let success = deliver_one(env, db, &next).await.unwrap_or(false);
         let attempts = next.attempts + 1;
         let finished = success || attempts >= MAX_ATTEMPTS;
         if finished && !success {
@@ -189,7 +246,7 @@ pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueSta
     };
     let changes = [
         (
-            queue.paused != (previous.paused != 0),
+            previous.revision != 0 && queue.paused != (previous.paused != 0),
             if queue.paused {
                 Kind::Paused
             } else {
@@ -203,17 +260,14 @@ pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueSta
             Kind::Warning,
         ),
     ];
-    if !changes.iter().any(|(changed, _)| *changed)
+    if previous.revision != 0
+        && !changes.iter().any(|(changed, _)| *changed)
         && queue.busy == (previous.busy != 0)
         && queue.quota == (previous.quota != 0)
         && queue.no_providers == (previous.no_providers != 0)
     {
         return Ok(());
     }
-    let guard = format!(
-        "(SELECT revision FROM notification_observation WHERE id = 1) = {}",
-        previous.revision
-    );
     let mut statements = Vec::new();
     for (changed, kind) in changes {
         if changed {
@@ -224,7 +278,14 @@ pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueSta
             };
             let message = Message::new(kind, "", body);
             let id = format!("queue-{}-{}", previous.revision + 1, kind.key());
-            statements.extend(prepare(db, settings, sealed, &id, &message, &guard)?);
+            statements.extend(prepare(
+                db,
+                settings,
+                sealed,
+                &id,
+                &message,
+                Guard::Observation(previous.revision),
+            )?);
         }
     }
     statements.push(db.sql(
@@ -381,10 +442,11 @@ pub async fn poll_result(env: &Env, db: &Db, attempted: usize, failures: usize) 
     )
     .await?;
     if failures > 0 {
+        let hour = worker::Date::now().as_millis() / 3_600_000;
         emit(
             env,
             db,
-            &format!("rss-error-{id}"),
+            &format!("rss-error-{hour}"),
             Message::new(Kind::Error, "", "One or more RSS feeds failed."),
         )
         .await?;

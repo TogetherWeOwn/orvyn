@@ -47,8 +47,8 @@ async fn bounded(
 }
 
 #[event(fetch)]
-async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
-    let mut response = match api::serve(request, &env).await {
+async fn fetch(request: Request, env: Env, context: Context) -> Result<Response> {
+    let mut response = match api::serve(request, &env, &context).await {
         Ok(response) => response,
         Err(_) => api::failure("Request could not be processed", 503)?,
     };
