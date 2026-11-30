@@ -1048,6 +1048,10 @@ try {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
   redacted = await api("/api/settings");
   assert.deepEqual(redacted.dashboard, dashboardSettings);
+  assert.ok((await api("/api/admin/audit")).records.some(({ verified, entry }) =>
+    verified && entry.action === "save_dashboard_preferences" && entry.outcome === 200,
+  ));
+
   assert.equal((await request("/api/admin/backup", { method: "POST" })).status, 401);
   await api("/api/admin/backup", { method: "POST" });
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });

@@ -97,6 +97,7 @@ pub fn audit_action(method: Method, path: &str, params: &Params) -> Option<&'sta
     }
     match (method, path) {
         (Method::Put, "/api/settings") => Some("save_settings"),
+        (Method::Put, "/api/settings/dashboard") => Some("save_dashboard_preferences"),
         (Method::Post, "/api/categories/rename") => Some("rename_category"),
         (Method::Post, "/api/admin/backup") => Some("backup_settings"),
         (Method::Post, "/api/admin/restore") => Some("restore_settings"),
