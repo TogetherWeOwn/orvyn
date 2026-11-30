@@ -824,6 +824,8 @@ impl LzDecoder {
                 .ok_or_else(|| missing_table_error("repeat-length"))?,
         );
 
+        let mut literals = [0; 256];
+        let mut literal_count = 0;
         while *output_size < decode_limit && (reader.position() as i64) < block_end_pos {
             if !reader.has_bits() {
                 break;
@@ -831,17 +833,36 @@ impl LzDecoder {
 
             // One comparison per symbol against the precomputed border, as in
             // RAR's Unpack5 loop. The flush routines re-derive the border.
-            if self.window.total_written() >= self.flush_at {
+            if self.window.total_written() + literal_count as u64 >= self.flush_at {
+                self.window.put_bytes(&literals[..literal_count]);
+                literal_count = 0;
                 self.flush_stream_output(writer)?;
             }
 
-            let sym = nc_table.decode(reader)? as u32;
+            let sym = match nc_table.decode(reader) {
+                Ok(symbol) => u32::from(symbol),
+                Err(error) => {
+                    // A staged input retry can resume from this bit position.
+                    self.window.put_bytes(&literals[..literal_count]);
+                    return Err(error);
+                }
+            };
 
             if sym < 256 {
-                // Literal byte (most common case — first).
-                self.window.put_byte(sym as u8);
+                // Batch consecutive literals before touching paged history.
+                literals[literal_count] = sym as u8;
+                literal_count += 1;
                 *output_size += 1;
-            } else if sym >= 262 {
+                if literal_count == literals.len() {
+                    self.window.put_bytes(&literals);
+                    literal_count = 0;
+                }
+                continue;
+            }
+
+            self.window.put_bytes(&literals[..literal_count]);
+            literal_count = 0;
+            if sym >= 262 {
                 // Inline length-distance pair (second most common).
                 let length_idx = (sym - 262) as usize;
                 let mut length = Self::slot_to_length(reader, length_idx)?;
@@ -882,6 +903,7 @@ impl LzDecoder {
                 *output_size += length as u64;
             }
         }
+        self.window.put_bytes(&literals[..literal_count]);
 
         // Update block_bits_remaining from final position.
         self.block_bits_remaining = block_end_pos - reader.position() as i64;

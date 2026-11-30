@@ -47,6 +47,7 @@ parts.set("<rar-repair-first>", parts.get("<rar-first>"));
 parts.set("<rar-parity>", ["049112b805304a6ea293b04f", await read(root, "tests/fixtures/volume.par2")]);
 parts.set("<rar-recovery>", ["2d52092be0024b789f4bd12f", await read(root, "tests/fixtures/volume.vol0+6.par2")]);
 parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures/history-1024.7z")]);
+parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed.rar")]);
 parts.set("<feed>", ["feed.txt", empty]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
@@ -1015,6 +1016,21 @@ try {
   const repairedAudit = await api(`/api/audit/${repaired}`);
   assert.ok(repairedAudit.some((event) => event.phase === "Direct Unpack"));
   assert.ok(repairedAudit.some((event) => event.phase === "Extracting archives"));
+  assert.deepEqual((await staging.list()).objects, []);
+
+  // The 32 MiB dictionary wraps twice. The member mixes literal runs,
+  // short repeated matches and a match 24 MiB behind the output cursor.
+  const mixed = await add("Paged RAR literals", ["rar-literals"], 0);
+  const mixedResult = await finished(mixed);
+  assert.equal(mixedResult.status, "Completed", mixedResult.fail_message);
+  const mixedObject = await bucket.get(`tv/Paged RAR literals-${mixed}/mixed/mixed.bin`);
+  assert.equal(mixedObject.size, 75_497_472);
+  const mixedDigest = createHash("sha256");
+  for await (const chunk of mixedObject.body) mixedDigest.update(chunk);
+  assert.equal(mixedDigest.digest("hex"), "5e673d3a7fc8687b06fecfb69903dcf99aa0e317681f6b84dc7a30b4cd7bc551");
+  const mixedAudit = await api(`/api/audit/${mixed}`);
+  assert.ok(mixedAudit.some(({ phase }) => phase === "Direct Unpack"));
+  assert.ok(mixedAudit.every(({ phase }) => phase !== "Extracting archives"));
   assert.deepEqual((await staging.list()).objects, []);
 
   const seven = await add("Large dictionary", ["dictionary-7z"], 0);

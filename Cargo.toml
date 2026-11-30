@@ -31,3 +31,9 @@ opt-level = 3
 
 [profile.release.package.nzb-transport]
 opt-level = 3
+
+[profile.release.package.nzb-window]
+opt-level = 3
+
+[profile.release.package.unrar-rs]
+opt-level = 3
