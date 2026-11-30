@@ -95,10 +95,10 @@ batches in parallel. Known aliases for the same provider share the lowest
 configured connection cap. A provider that reports a connection limit or an
 account that fails authentication cools down while the downloader tries backups.
 Category defaults control priority and the output directory.
-RSS and Atom feeds are checked every 15 minutes or on demand. Each entry uses
-the first matching title filter. Feed URLs, webhook URLs and the archive
-password list are stored in the encrypted configuration. Webhook receivers may
-receive a retry with the same `Idempotency-Key` header.
+RSS and Atom feeds are checked every 15 minutes or on demand using the feed
+rules below. Feed URLs, webhook URLs and the archive password list are stored
+in the encrypted configuration. Webhook receivers may receive a retry with the
+same `Idempotency-Key` header.
 
 ## Staging and production releases
 
@@ -366,3 +366,60 @@ that sample. The fixture and checksum are repeatable. Latency varies by
 runtime and storage location. Run it from the dashboard or call it with a
 valid Access assertion and `X-API-Key`. The workerd integration runs it twice
 and compares the payload checksum, operation counts, and cleanup.
+
+## Feed rules
+
+The queue checks saved feeds on the 15-minute schedule. **Poll feeds now**
+requests a check immediately. A release must satisfy every Require rule and
+match no Reject rule. The first matching Accept rule assigns its download
+category. Title and category regular expressions are case-insensitive by
+default. Existing title substrings can be combined with the new criteria.
+Feed category matching uses the categories in the entry, such as an RSS
+category name, an Atom category term, or a Newznab category ID.
+
+Size bounds are inclusive and measured in bytes. The poller uses the Newznab
+size attribute first, then the enclosure length. If neither is present and
+the decision needs a size, it reads the NZB and uses the sum of its segment
+sizes. A successfully handled entry is remembered by its feed and GUID or
+Atom ID, with its link as a fallback. Unavailable NZBs back off for an hour.
+
+## Verify a Radarr grab and import
+
+1. Run Radarr 7.0.3.10918 on loopback with a temporary data directory and a
+   separate empty library. Use the official Linux release with
+   `Radarr -nobrowser -data=<data-dir>`. Bind it to `127.0.0.1` and set its
+   listening port before startup in `<data-dir>/config.xml`.
+2. Bind a gateway to another loopback port. Forward `/api` to
+   `https://dl.pyr8zdl.com`, preserving the query, HTTP method and multipart
+   body. Inject the Access service token headers at the gateway. Add the
+   compatible Usenet download client in Radarr with the gateway host and port,
+   no URL base, the Worker API key, and the `movies` category. Use the client's
+   **Test** action to verify the connection and category.
+3. Add a Remote Path Mapping for the gateway host. Use the Worker's
+   `get_config` value for `misc.complete_dir` as the remote path and a writable
+   scratch directory as the local path. Keep the category directory and job
+   folder under that directory exactly as returned in history. Mount the
+   completed bucket there or copy the one test job's objects there once it
+   completes.
+4. Add **Big Buck Bunny** (TMDb 10378) to the test library with the **Any**
+   quality profile and monitoring enabled. To obtain a small test NZB, search
+   Easynews for the standalone `Big_Buck_Bunny.mp4` posted in
+   `alt.binaries.test` on May 29, 2023 (196,796,887 bytes and 282 segments).
+   Confirm each segment is available with NNTP `STAT` before submitting.
+   Use a different posting if this download is already recorded and duplicate
+   rejection is enabled. Serve the NZB at a URL reachable by Radarr. The film
+   was released under Creative Commons Attribution.
+5. Grab the release by sending Radarr an authenticated
+   `POST /api/v3/release/push` with `title` set to
+   `Big.Buck.Bunny.2008.720p.WEB-DL.H264-M6F`, `downloadUrl` set to the NZB
+   URL, `protocol` set to `usenet`, `size` set to `196796887`, `publishDate`
+   set to the current UTC timestamp and `downloadClientId` set to the client
+   created in step 2. Check that Radarr sends a multipart `addfile` request
+   with `cat=movies` and that the successful response returns a job ID.
+6. Check the Worker's category-filtered `queue` and `history` for that job ID.
+   Once history reports `Completed`, check that the media file at the mapped
+   history path is readable. Run Radarr's `RefreshMonitoredDownloads` command
+   or wait for its scheduled import. Verify `downloadFolderImported` for the
+   same download ID in Radarr's history and verify the size or SHA-256 of the
+   file it put in the library. Stop the temporary client and gateway, revoke
+   test credentials and remove the test data.

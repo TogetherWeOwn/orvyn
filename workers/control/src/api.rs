@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nzb_core::AppBranding;
 use nzb_index::NzbDocument;
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -736,7 +737,7 @@ fn history_slot(job: &Job) -> Value {
         .and_then(|stages| serde_json::from_str::<Vec<Value>>(stages).ok())
         .unwrap_or_default();
     json!({
-        "nzo_id": job.id, "name": job.name, "category": category(job),
+        "nzo_id": job.id, "name": job.name, "nzb_name": format!("{}.nzb", job.name), "category": category(job),
         "status": if job.state == "completed" { "Completed" } else { "Failed" },
         "bytes": job.bytes, "storage": job.output.as_deref().unwrap_or(""), "fail_message": failure,
         "script_line": "", "action_line": job.phase,
@@ -977,7 +978,9 @@ pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
     let (url, mut response) = crate::outbound::get(value).await?;
     let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
     let filename = if filename.to_ascii_lowercase().ends_with(".nzb") {
-        filename.to_owned()
+        percent_decode_str(filename)
+            .decode_utf8_lossy()
+            .into_owned()
     } else {
         response
             .headers()
