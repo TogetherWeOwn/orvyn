@@ -1273,6 +1273,8 @@ try {
   assert.equal(processingResult.storage, "");
   assert.ok(await bucket.head(`_indexes/${processingCancel}.nzb`));
   assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}/` })).objects.length, 0);
+  await arr("history", { name: "delete", value: processingCancel });
+  await until(async () => (await bucket.head(`_indexes/${processingCancel}.nzb`)) === null);
   await until(async () => (await staging.list()).objects.length === 0);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
   const historyFilters = { search: "struction", status: "Completed", nzo_ids: job, category: "tv,music" };
