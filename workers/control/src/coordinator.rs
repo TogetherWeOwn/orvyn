@@ -52,6 +52,7 @@ pub enum Command {
     },
     Wake,
     PollFeeds,
+    ScanInbox,
     Pause {
         id: Option<String>,
         paused: bool,
@@ -152,6 +153,12 @@ impl DurableObject for QueueCoordinator {
             Command::Wake => true,
             Command::PollFeeds => {
                 db.0.prepare("UPDATE feed_poll SET next_poll = 0")
+                    .run()
+                    .await?;
+                true
+            }
+            Command::ScanInbox => {
+                db.0.prepare("UPDATE inbox_scan SET next_scan = 0 WHERE id = 1")
                     .run()
                     .await?;
                 true
@@ -287,7 +294,17 @@ impl QueueCoordinator {
                 SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE
                 AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (state <> 'ingesting' OR grab_payload IS NULL)
-             )",
+             )
+             ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
+                finished = NULL, name = excluded.name, category = excluded.category,
+                priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
+                sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
+                posted_at = excluded.posted_at
+             WHERE jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed'
+                AND (excluded.fingerprint IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
+                    AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+                ))",
             &[id.into(), job.name.into(), job.category.into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
@@ -307,9 +324,12 @@ impl QueueCoordinator {
             .await;
         if write.is_err() {
             db.sql(
-                "UPDATE jobs SET state = 'deleted', cleanup = 1 WHERE id = ? AND state = 'ingesting'",
+                "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
+                 WHERE id = ? AND state = 'ingesting'",
                 &[id.into()],
-            )?.run().await?;
+            )?
+            .run()
+            .await?;
             return Err(error("could not store the NZB"));
         }
         db.sql(
@@ -558,7 +578,7 @@ impl QueueCoordinator {
             .await?;
         }
         db.0.prepare(
-            "UPDATE jobs SET state = 'deleted', cleanup = 1 WHERE state = 'ingesting'
+            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
             AND grab_payload IS NULL AND created < unixepoch() - 600",
         )
         .run()
@@ -597,6 +617,7 @@ impl QueueCoordinator {
         }
         let pending_notifications = integrations::deliver(&self.env, db).await?;
         let polled = integrations::poll(self, db, &settings).await?;
+        let inbox_pending = crate::inbox::scan(self, &self.env, db, &settings).await?;
         let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
@@ -660,7 +681,11 @@ impl QueueCoordinator {
                     self.wake(Duration::from_millis(delay)).await?;
                 }
             }
-            Ok(!cleaning.is_empty() || ingesting.is_some() || pending_notifications || polled)
+            Ok(!cleaning.is_empty()
+                || ingesting.is_some()
+                || pending_notifications
+                || polled
+                || inbox_pending)
         }
     }
 
@@ -833,7 +858,8 @@ impl QueueCoordinator {
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
                  sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
                  phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
-                   WHEN 'paused' THEN phase ELSE 'Deleted' END
+                   WHEN 'paused' THEN phase ELSE
+                     CASE phase WHEN 'Intake failed' THEN phase ELSE 'Deleted' END END
                  WHERE id = ?1 AND cleanup = 1",
                 &[
                     id.into(),

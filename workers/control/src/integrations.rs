@@ -1,7 +1,11 @@
-use std::{future::Future, time::Duration};
+use std::{collections::HashSet, future::Future, sync::OnceLock, time::Duration};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use futures_util::future::{select, Either};
+use chrono::DateTime;
+use futures_util::{
+    future::{select, Either},
+    stream, StreamExt,
+};
 use nzb_index::NzbDocument;
 use regex::Regex;
 use serde::Deserialize;
@@ -10,13 +14,13 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::JsFuture;
-use worker::{Delay, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Result};
+use worker::{Delay, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Response, Result};
 
 use crate::{
-    api::{clean_name, decode_index, fetch_index, new_job},
+    api::{clean_name, decode_index, failure, fetch_index, new_job, success},
     bounded,
     config::{self, Feed, FeedAction, FeedFilter, Settings, Webhook, WebhookEvent},
-    coordinator::QueueCoordinator,
+    coordinator::{self, Command, NewJob, QueueCoordinator},
     db::{Db, Job},
     error, outbound,
 };
@@ -43,6 +47,9 @@ pub(crate) struct FeedItem {
     pub link: String,
     pub categories: Vec<String>,
     pub size: Option<u64>,
+    pub published: Option<i64>,
+    pub password: bool,
+    episode: Option<(u16, u16)>,
 }
 
 pub(crate) fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
@@ -118,12 +125,25 @@ pub(crate) fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
             let size = attributes("size")
                 .chain(enclosure.and_then(|child| child.attribute("length")))
                 .find_map(|size| size.trim().parse::<u64>().ok().filter(|size| *size > 0));
+            let published = ["pubDate", "published", "updated"]
+                .into_iter()
+                .filter_map(|field| child(field).and_then(|element| element.text()))
+                .find_map(|value| {
+                    DateTime::parse_from_rfc2822(value.trim())
+                        .or_else(|_| DateTime::parse_from_rfc3339(value.trim()))
+                        .ok()
+                        .map(|date| date.timestamp())
+                });
+            let number = |name| attributes(name).find_map(|value| value.parse::<u16>().ok());
             Some(FeedItem {
                 identity: URL_SAFE_NO_PAD.encode(Sha256::digest(identity.trim())),
                 title: title.into(),
                 link,
                 categories,
                 size,
+                published,
+                password: attributes("password").any(|value| value == "1"),
+                episode: number("season").zip(number("episode")),
             })
         })
         .collect())
@@ -155,7 +175,7 @@ impl<'a> FeedRule<'a> {
         })
     }
 
-    fn matches(&self, item: &FeedItem, title: &str, size: Option<u64>) -> RuleMatch {
+    fn matches(&self, item: &FeedItem, title: &str, size: Option<u64>, now: i64) -> RuleMatch {
         if !title.contains(&self.include)
             || (!self.exclude.is_empty() && title.contains(&self.exclude))
             || self
@@ -168,6 +188,36 @@ impl<'a> FeedRule<'a> {
                 .is_some_and(|re| !item.categories.iter().any(|category| re.is_match(category)))
         {
             return RuleMatch::No;
+        }
+        if self.filter.min_age_hours.is_some() || self.filter.max_age_hours.is_some() {
+            let Some(published) = item.published else {
+                return RuleMatch::No;
+            };
+            let age = now.saturating_sub(published).max(0);
+            if self
+                .filter
+                .min_age_hours
+                .is_some_and(|hours| age < i64::from(hours) * 3600)
+                || self
+                    .filter
+                    .max_age_hours
+                    .is_some_and(|hours| age > i64::from(hours) * 3600)
+            {
+                return RuleMatch::No;
+            }
+        }
+        if let Some(floor) = &self.filter.episode {
+            let title_parts = title_episode(&item.title);
+            let episode = item
+                .episode
+                .or_else(|| title_parts.map(|(_, episode)| episode));
+            if episode.is_none_or(|episode| episode < (floor.season, floor.episode))
+                || (!floor.show.is_empty()
+                    && normalize_show(title_parts.map_or(&item.title, |(show, _)| show))
+                        != normalize_show(&floor.show))
+            {
+                return RuleMatch::No;
+            }
         }
         match size {
             Some(size)
@@ -184,6 +234,39 @@ impl<'a> FeedRule<'a> {
     }
 }
 
+fn normalize_show(title: &str) -> String {
+    title
+        .split(|c: char| c.is_whitespace() || matches!(c, '.' | '_' | '-'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn title_episode(title: &str) -> Option<(&str, (u16, u16))> {
+    static EPISODE: OnceLock<Regex> = OnceLock::new();
+    let pattern = EPISODE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[ ._-])(?:s([0-9]{1,4})e([0-9]{1,4})|([0-9]{1,4})x([0-9]{1,4}))(?:[^0-9]|$)",
+        )
+        .expect("valid episode pattern")
+    });
+    let matched = pattern.captures(title)?;
+    let season = matched
+        .get(1)
+        .or_else(|| matched.get(3))?
+        .as_str()
+        .parse()
+        .ok()?;
+    let episode = matched
+        .get(2)
+        .or_else(|| matched.get(4))?
+        .as_str()
+        .parse()
+        .ok()?;
+    Some((&title[..matched.get(0)?.start()], (season, episode)))
+}
+
 enum FeedSelection<'a> {
     Skip(&'static str),
     FetchForSize,
@@ -194,13 +277,14 @@ fn select_item<'a>(
     item: &FeedItem,
     rules: &[FeedRule<'a>],
     size: Option<u64>,
+    now: i64,
 ) -> FeedSelection<'a> {
     let title = item.title.to_lowercase();
     let mut accept = None;
     let mut needs_size = false;
     let mut size_dependent_accept = false;
     for rule in rules {
-        let matched = rule.matches(item, &title, size);
+        let matched = rule.matches(item, &title, size, now);
         match (rule.filter.action, matched) {
             (FeedAction::Reject, RuleMatch::Yes) => {
                 return FeedSelection::Skip("rejected");
@@ -228,21 +312,58 @@ fn select_item<'a>(
     }
 }
 
-fn feed_category<'a>(feed: &'a Feed, filter: &'a FeedFilter) -> &'a str {
+fn feed_category<'a>(
+    settings: &'a Settings,
+    feed: &'a Feed,
+    filter: &'a FeedFilter,
+    item: &FeedItem,
+) -> &'a str {
     [filter.category.as_str(), feed.category.as_str()]
         .into_iter()
         .find(|category| !category.is_empty())
+        .or_else(|| settings.map_category(item.categories.iter().map(String::as_str)))
         .unwrap_or("default")
 }
 
-async fn fetch_feed(feed: &Feed) -> Result<Vec<FeedItem>> {
+async fn fetch_source(url: &str) -> Result<Vec<FeedItem>> {
     timed(async {
-        let (base, mut response) = outbound::get(&feed.url).await?;
+        let (base, mut response) = outbound::get(url).await?;
         let bytes = bounded(response.stream()?, MAX_FEED_BYTES).await?;
         let xml = std::str::from_utf8(&bytes).map_err(|_| error("feed must be UTF-8"))?;
         items(xml, &base)
     })
     .await
+}
+
+async fn fetch_feed(feed: &Feed) -> Result<(Vec<FeedItem>, usize)> {
+    let cleanup = config::feed_pattern(&feed.title_cleanup).map_err(error)?;
+    let mut items = Vec::new();
+    let mut identities = HashSet::new();
+    let mut links = HashSet::new();
+    let mut unavailable = 0;
+    for url in std::iter::once(&feed.url).chain(&feed.alternate_urls) {
+        let Ok(entries) = fetch_source(url).await else {
+            unavailable += 1;
+            continue;
+        };
+        for mut item in entries {
+            if !identities.insert(item.identity.clone()) || !links.insert(item.link.clone()) {
+                continue;
+            }
+            if let Some(pattern) = &cleanup {
+                let title = pattern.replace_all(&item.title, "");
+                let title = title.trim();
+                if !title.is_empty() {
+                    item.title = title.to_owned();
+                }
+            }
+            items.push(item);
+        }
+    }
+    if unavailable > feed.alternate_urls.len() {
+        return Err(error("saved feed sources unavailable"));
+    }
+    Ok((items, unavailable))
 }
 
 fn feed_rules(feed: &Feed) -> Result<Vec<FeedRule<'_>>> {
@@ -253,22 +374,192 @@ fn feed_rules(feed: &Feed) -> Result<Vec<FeedRule<'_>>> {
         .collect()
 }
 
-pub async fn preview_feed(feed: &Feed) -> Result<Value> {
-    let items = fetch_feed(feed).await?;
+fn now_seconds() -> i64 {
+    (worker::Date::now().as_millis() / 1_000) as i64
+}
+
+fn feed_id(feed: &Feed) -> String {
+    // Retain the published ledger identity for existing single-URL feeds.
+    URL_SAFE_NO_PAD.encode(Sha256::digest(feed.url.as_bytes()))
+}
+
+pub(crate) fn source_job_id(source: &str, item: &[u8]) -> String {
+    let mut identity = Sha256::new();
+    identity.update(source.as_bytes());
+    identity.update(item);
+    format!(
+        "{}{}",
+        coordinator::ID_PREFIX,
+        URL_SAFE_NO_PAD.encode(&identity.finalize()[..16])
+    )
+}
+
+async fn preview_feed(settings: &Settings, feed: &Feed) -> Result<Value> {
+    let (items, unavailable_sources) = fetch_feed(feed).await?;
     let rules = feed_rules(feed)?;
+    let now = now_seconds();
     let entries: Vec<_> = items
         .iter()
         .take(25)
         .map(|item| {
-            let (result, category) = match select_item(item, &rules, item.size) {
+            let (result, category) = match select_item(item, &rules, item.size, now) {
                 FeedSelection::Skip(reason) => (reason, None),
                 FeedSelection::FetchForSize => ("needs_size", None),
-                FeedSelection::Accept(filter) => ("accepted", Some(feed_category(feed, filter))),
+                FeedSelection::Accept(filter) => ("accepted", Some(feed_category(settings, feed, filter, item))),
             };
-            json!({"title": item.title, "result": result, "category": category})
+            json!({"id": item.identity, "title": item.title, "result": result, "category": category})
         })
         .collect();
-    Ok(json!({"entries": entries, "truncated": items.len() > entries.len()}))
+    Ok(
+        json!({"entries": entries, "truncated": items.len() > entries.len(), "unavailable_sources": unavailable_sources}),
+    )
+}
+
+fn feed_job(
+    settings: &Settings,
+    feed: &Feed,
+    filter: &FeedFilter,
+    item: &FeedItem,
+    filename: &str,
+    xml: String,
+    index: &NzbDocument,
+) -> Result<NewJob> {
+    let mut names = [item.title.as_str(), filename];
+    if feed.prefer_filename {
+        names.swap(0, 1);
+    }
+    let name = std::iter::once(filter.job_name.as_str())
+        .chain(names)
+        .chain(["Download"])
+        .map(clean_name)
+        .find(|name| !name.is_empty())
+        .expect("default title is valid");
+    let category = feed_category(settings, feed, filter, item);
+    let priority = filter.priority.or(feed.priority).unwrap_or_else(|| {
+        settings
+            .category_rules
+            .get(category)
+            .map_or(0, |rule| rule.priority)
+    });
+    let mut job = new_job(
+        xml,
+        index,
+        name,
+        category,
+        priority,
+        settings.reject_duplicates && !feed.fetch_duplicates,
+    )?;
+    job.post_processing = filter
+        .post_processing
+        .or(feed.post_processing)
+        .unwrap_or_else(|| settings.category_processing(category));
+    job.id = source_job_id(&feed_id(feed), item.identity.as_bytes());
+    Ok(job)
+}
+
+#[derive(Deserialize)]
+struct FeedRequest {
+    name: String,
+    #[serde(default)]
+    id: String,
+}
+
+pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<Response> {
+    let Ok(bytes) = bounded(req.stream()?, 4096).await else {
+        return failure("Feed request exceeds the size limit", 413);
+    };
+    let Ok(input) = serde_json::from_slice::<FeedRequest>(&bytes) else {
+        return failure("Provide a saved feed name", 400);
+    };
+    let settings = config::current(env, db).await?;
+    let Some(feed) = settings.feeds.iter().find(|feed| feed.name == input.name) else {
+        return failure("Unknown feed", 404);
+    };
+    let key = feed_id(feed);
+    match path {
+        "/api/feeds/preview" => match preview_feed(&settings, feed).await {
+            Ok(preview) => Response::from_json(&preview),
+            Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
+        },
+        "/api/feeds/activity" if req.method() == Method::Delete => {
+            db.sql(
+                "DELETE FROM feed_items WHERE feed = ? AND retry_after <= unixepoch()",
+                &[key.into()],
+            )?
+            .run()
+            .await?;
+            success()
+        }
+        "/api/feeds/activity" => {
+            let entries = db
+                .sql(
+                    "SELECT item AS id, title, outcome AS result, seen FROM feed_items
+                 WHERE feed = ? AND outcome IS NOT NULL ORDER BY seen DESC, item LIMIT 100",
+                    &[key.into()],
+                )?
+                .all()
+                .await?
+                .results::<Value>()?;
+            Response::from_json(&json!({"entries": entries}))
+        }
+        "/api/feeds/grab" => {
+            if input.id.len() != 43 {
+                return failure("Select an entry from the saved feed preview", 400);
+            }
+            let Ok((items, _)) = fetch_feed(feed).await else {
+                return failure("Could not read the saved RSS or Atom feed", 502);
+            };
+            let Some(item) = items
+                .into_iter()
+                .take(25)
+                .find(|item| item.identity == input.id)
+            else {
+                return failure("Entry is no longer in the feed preview", 404);
+            };
+            let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
+                return failure("Could not download the selected NZB", 502);
+            };
+            let Ok((filename, bytes)) =
+                crate::api::grab_index(filename, bytes, &crate::api::Params::new()).await
+            else {
+                return failure("Could not read the selected NZB", 400);
+            };
+            let Ok((filename, xml)) = decode_index(filename, bytes) else {
+                return failure("Could not decode the selected NZB", 400);
+            };
+            let Ok(index) = NzbDocument::parse(&xml) else {
+                return failure("Invalid NZB", 400);
+            };
+            if settings.exceeds_job_size(index.total_bytes()) {
+                return failure("Download exceeds the configured maximum job size", 413);
+            }
+            if !settings.allow_incomplete_nzb && index.is_incomplete() {
+                return failure("The selected NZB is incomplete", 400);
+            }
+            let rules = feed_rules(feed)?;
+            let fallback = FeedFilter::default();
+            let filter = match select_item(&item, &rules, Some(index.total_bytes()), now_seconds())
+            {
+                FeedSelection::Accept(filter) => filter,
+                _ => &fallback,
+            };
+            let Ok(job) = feed_job(&settings, feed, filter, &item, &filename, xml, &index) else {
+                return failure("NZB exceeds the supported file count or size", 413);
+            };
+            let id = job.id.clone();
+            if !coordinator::command(env, Command::Add(job)).await? {
+                return failure("This download is already queued or completed", 409);
+            }
+            db.sql(
+                "INSERT INTO feed_items (feed, item, title, outcome) VALUES (?, ?, ?, 'queued_manually')
+                 ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), retry_after = 0,
+                    title = excluded.title, outcome = excluded.outcome",
+                &[key.into(), item.identity.into(), item.title.into()],
+            )?.run().await?;
+            Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
+        }
+        _ => failure("Unknown feed action", 404),
+    }
 }
 
 async fn poll_feed(
@@ -277,31 +568,45 @@ async fn poll_feed(
     settings: &Settings,
     feed: &Feed,
 ) -> Result<()> {
-    let feed_id = URL_SAFE_NO_PAD.encode(Sha256::digest(feed.url.as_bytes()));
-    let items = fetch_feed(feed).await?;
+    let feed_id = feed_id(feed);
+    let (items, _) = fetch_feed(feed).await?;
     let rules = feed_rules(feed)?;
+    let now = now_seconds();
     let mut fetched = 0;
+    let mut skipped = Vec::new();
     for item in items {
-        let selection = select_item(&item, &rules, item.size);
-        if matches!(selection, FeedSelection::Skip(_)) {
+        let selection = select_item(&item, &rules, item.size, now);
+        if let FeedSelection::Skip(reason) = selection {
+            skipped.push((item.identity, item.title, reason));
             continue;
         }
         if fetched == 6 {
-            break;
-        }
-        let item_key = [feed_id.as_str().into(), item.identity.as_str().into()];
-        // Reserve this attempt before fetching. Unavailable entries should
-        // yield the next poll's fetch budget to other entries.
-        let reserved: Option<u64> = db.sql(
-            "INSERT INTO feed_items (feed, item, retry_after) VALUES (?, ?, unixepoch() + 3600)
-             ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), retry_after = excluded.retry_after
-             WHERE feed_items.retry_after != 0 AND feed_items.retry_after <= unixepoch()
-             RETURNING retry_after",
-            &item_key,
-        )?.first(Some("retry_after")).await?;
-        if reserved.is_none() {
             continue;
         }
+        let item_key = [
+            wasm_bindgen::JsValue::from_str(&feed_id),
+            item.identity.as_str().into(),
+        ];
+        // A soft rejection is evaluated again because publication-age thresholds can change.
+        let reserved: Option<u64> = db
+            .sql(
+                "INSERT INTO feed_items (feed, item, retry_after, title, outcome)
+             VALUES (?, ?, unixepoch() + 3600, ?, 'fetch_failed')
+             ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), title = excluded.title,
+                outcome = excluded.outcome, retry_after = excluded.retry_after
+             WHERE feed_items.retry_after != 0 AND feed_items.retry_after <= unixepoch()
+             RETURNING retry_after",
+                &[
+                    item_key[0].clone(),
+                    item_key[1].clone(),
+                    item.title.as_str().into(),
+                ],
+            )?
+            .first(Some("retry_after"))
+            .await?;
+        let Some(reserved) = reserved else {
+            continue;
+        };
         fetched += 1;
         let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
             continue;
@@ -318,70 +623,61 @@ async fn poll_feed(
             continue;
         };
         let selection = match selection {
-            FeedSelection::FetchForSize => select_item(&item, &rules, Some(index.total_bytes())),
+            FeedSelection::FetchForSize => {
+                select_item(&item, &rules, Some(index.total_bytes()), now)
+            }
             selection => selection,
         };
-        let finish_item = db.sql(
-            "UPDATE feed_items SET retry_after = 0 WHERE feed = ? AND item = ?",
-            &item_key,
-        )?;
-        if settings.exceeds_job_size(index.total_bytes())
-            || (!settings.allow_incomplete_nzb && index.is_incomplete())
-        {
-            finish_item.run().await?;
-            continue;
-        }
-        let FeedSelection::Accept(filter) = selection else {
-            finish_item.run().await?;
-            continue;
-        };
-        let mut names = [item.title.as_str(), filename.as_str(), "Download"];
-        if feed.prefer_filename {
-            names.swap(0, 1);
-        }
-        let name = names
-            .into_iter()
-            .map(clean_name)
-            .find(|name| !name.is_empty())
-            .expect("default title is valid");
-        let category = feed_category(feed, filter);
-        let category = if filter.category.is_empty() && feed.category.is_empty() {
-            settings
-                .map_category(item.categories.iter().map(String::as_str))
-                .unwrap_or(category)
+        let outcome = if settings.exceeds_job_size(index.total_bytes()) {
+            "job_size_limit"
+        } else if !settings.allow_incomplete_nzb && index.is_incomplete() {
+            "incomplete_index"
         } else {
-            category
+            match selection {
+                FeedSelection::Skip(reason) => reason,
+                FeedSelection::Accept(filter) => {
+                    match feed_job(settings, feed, filter, &item, &filename, xml, &index) {
+                        Ok(job) => {
+                            if queue.add(db, job).await? {
+                                "queued"
+                            } else {
+                                "duplicate"
+                            }
+                        }
+                        Err(_) => "invalid_index",
+                    }
+                }
+                FeedSelection::FetchForSize => unreachable!("decoded NZB size is available"),
+            }
         };
-        let priority = filter.priority.or(feed.priority).unwrap_or_else(|| {
-            settings
-                .category_rules
-                .get(category)
-                .map_or(0, |rule| rule.priority)
-        });
-        let Ok(mut job) = new_job(
-            xml,
-            &index,
-            name,
-            category,
-            priority,
-            settings.reject_duplicates,
-        ) else {
-            continue;
-        };
-        job.post_processing = filter
-            .post_processing
-            .or(feed.post_processing)
-            .unwrap_or_else(|| settings.category_processing(category));
-        let mut identity = Sha256::new();
-        identity.update(feed_id.as_bytes());
-        identity.update(item.identity.as_bytes());
-        job.id = format!(
-            "{}{}",
-            crate::coordinator::ID_PREFIX,
-            URL_SAFE_NO_PAD.encode(&identity.finalize()[..16])
-        );
-        queue.add(db, job).await?;
-        finish_item.run().await?;
+        db.sql(
+            "UPDATE feed_items SET retry_after = 0, outcome = ?3
+             WHERE feed = ?1 AND item = ?2 AND retry_after = ?4",
+            &[
+                item_key[0].clone(),
+                item_key[1].clone(),
+                outcome.into(),
+                (reserved as f64).into(),
+            ],
+        )?
+        .run()
+        .await?;
+    }
+
+    for chunk in skipped.chunks(12) {
+        let records =
+            serde_json::to_string(chunk).map_err(|_| error("could not encode feed activity"))?;
+        db.sql(
+            "INSERT INTO feed_items (feed, item, title, outcome, retry_after)
+             SELECT ?1, value ->> 0, value ->> 1, value ->> 2, -1 FROM json_each(?2) WHERE true
+             ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), title = excluded.title,
+                outcome = excluded.outcome
+             WHERE feed_items.retry_after = -1
+                AND (feed_items.outcome != excluded.outcome OR feed_items.title != excluded.title)",
+            &[feed_id.as_str().into(), records.into()],
+        )?
+        .run()
+        .await?;
     }
     Ok(())
 }
@@ -406,7 +702,7 @@ pub async fn poll(queue: &QueueCoordinator, db: &Db, settings: &Settings) -> Res
         .iter()
         .filter(|feed| feed.enabled)
         .map(|feed| poll_feed(queue, db, settings, feed));
-    let results = futures_util::future::join_all(work).await;
+    let results: Vec<_> = stream::iter(work).buffer_unordered(2).collect().await;
     if results.iter().any(Result::is_err) {
         worker::console_error!("One or more RSS feeds could not be processed");
     }

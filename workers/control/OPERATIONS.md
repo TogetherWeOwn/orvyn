@@ -440,6 +440,36 @@ saved rules, even for a disabled feed. Preview only fetches the feed. It leaves
 the queue and item history untouched and marks decisions that require an NZB
 size as pending. The response omits the saved feed URL and download links.
 
+A logical feed can read a primary URL and up to three alternate URLs. Save all
+replacements together, or leave the alternate URL field blank to keep them.
+The first source to present a GUID, Atom ID or download link wins. A title
+cleanup expression removes matching text before rule evaluation. Age rules
+use RSS publication dates or Atom timestamps. Episode thresholds compare
+season and episode in that order. They accept feed metadata, `S01E02`, and
+`1x02` release names. Set a show name to restrict the threshold to that show.
+An Accept rule can override the job name. The feed's duplicate override
+permits releases with the same NZB contents while continuing to dedupe the
+same feed entry.
+
+Queue an item with `POST /api/feeds/grab` using its preview `id` and the
+saved feed `name`. Manual selection can override a rule rejection and
+continues to enforce intake size limits. Read up to 100 recent outcomes with
+`POST /api/feeds/activity` and clear history with `DELETE /api/feeds/activity`,
+sending the feed name for either request. Activity expires after 90 days.
+Use **Poll enabled RSS feeds** in a scheduled action for a specific UTC
+time, or call compatibility mode `rss_now` to request a poll immediately.
+
+## Managed R2 inbox
+
+Under **Settings → Managed R2 inbox**, choose a prefix under `inbox/` in the
+bound staging bucket. End the prefix with a slash. Choose a scan interval
+in multiples of 15 minutes and an optional download category. Drop `.nzb`,
+`.nzb.gz` or `.nzb.bz2` objects there or use **Scan saved inbox** to request an
+immediate pass. The API exposes the same action as `POST /api/inbox/scan`.
+The coordinator scans in bounded pages and keeps each source object. It
+deduplicates queued items by R2 object key and version. Apply an R2 lifecycle
+policy or remove sources after intake when they no longer need to be retained.
+
 ## Verify a Radarr grab and import
 
 The **Sonarr and Radarr** settings panel shows the host, API path, completed
@@ -551,3 +581,12 @@ Settings store indexer keys encrypted and return empty key fields on reads.
 A blank key on save retains the current key only when the indexer name, origin
 and path match. Indexer requests, NZB links and redirects stay on the
 configured HTTPS origin.
+
+The global **Enable indexer search** setting controls searches and grabs.
+Saved indexer connectivity tests remain available while search is disabled.
+Compatibility clients can call `mode=nzbsearch&search=...` with an optional
+comma-separated `cat`, `mode=nzbsearch&name=caps`, or
+`mode=config&name=test_indexer&indexer=...`. Search results contain a
+same-origin NZB download path. Send the existing Access and API
+credentials when resolving that path. Provider download links and keys
+stay on the server.
