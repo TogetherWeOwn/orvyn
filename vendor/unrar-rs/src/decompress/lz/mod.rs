@@ -1140,10 +1140,14 @@ impl LzDecoder {
             return Ok(0);
         }
 
-        if !parallel::parallel_enabled() {
+        if !cfg!(target_family = "wasm") && !parallel::parallel_enabled() {
             return self.decompress_reader_to_writer_single_thread(input, unpacked_size, writer, 0);
         }
 
+        // Decode whole buffered blocks inline on Wasm, where the per-symbol
+        // streaming reader exhausts a Worker invocation on large members.
+        // Selecting serial mode keeps the native worker pool unreachable.
+        let _wasm_serial = cfg!(target_family = "wasm").then(|| crate::DecodeMode::Serial.enter());
         let mut staged = self.take_staged_input();
         let result =
             self.decompress_reader_to_writer_staged(&mut input, unpacked_size, writer, &mut staged);
