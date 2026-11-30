@@ -52,8 +52,57 @@ pub struct Server {
     #[serde(default)]
     pub bytes_per_second: u32,
     #[serde(default)]
+    pub policy: ProviderPolicy,
+    #[serde(default)]
     pub login: Login,
     pub transport: Transport,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ProviderPolicy {
+    pub pipeline_depth: u8,
+    pub timeout_seconds: u16,
+    pub article_attempts: u8,
+    pub retention_days: u32,
+    pub expires_at: Option<u64>,
+    pub required: bool,
+    pub outage_backoff_seconds: u16,
+}
+
+impl Default for ProviderPolicy {
+    fn default() -> Self {
+        Self {
+            pipeline_depth: 4,
+            timeout_seconds: 30,
+            article_attempts: 2,
+            retention_days: 0,
+            expires_at: None,
+            required: false,
+            outage_backoff_seconds: 0,
+        }
+    }
+}
+
+impl ProviderPolicy {
+    pub fn eligible(&self, posted_at: u64, now_ms: u64) -> bool {
+        let now = now_ms / 1000;
+        self.expires_at.is_none_or(|expiry| now < expiry)
+            && (self.retention_days == 0
+                || posted_at == 0
+                || now.saturating_sub(posted_at) <= u64::from(self.retention_days) * 86_400)
+    }
+
+    fn valid(&self) -> bool {
+        (1..=8).contains(&self.pipeline_depth)
+            && (1..=120).contains(&self.timeout_seconds)
+            && (1..=5).contains(&self.article_attempts)
+            && self.retention_days <= 100_000
+            && self.expires_at.is_none_or(|expiry| {
+                (86_400..=253_402_214_400).contains(&expiry) && expiry.is_multiple_of(86_400)
+            })
+            && self.outage_backoff_seconds <= 3600
+    }
 }
 
 impl Server {
@@ -346,6 +395,10 @@ fn enabled() -> bool {
     true
 }
 
+const fn first_day() -> u8 {
+    1
+}
+
 const fn default_feed_poll_minutes() -> u16 {
     15
 }
@@ -395,11 +448,17 @@ pub struct Settings {
     #[serde(default)]
     pub max_job_bytes: u64,
     #[serde(default)]
+    pub retain_completed_nzbs: bool,
+    #[serde(default)]
     pub output: crate::output::Policy,
     #[serde(default)]
     pub scheduled_actions: Vec<crate::scheduler::Rule>,
     #[serde(default)]
     pub monthly_quota_bytes: u64,
+    #[serde(default)]
+    pub quota_period: crate::scheduler::QuotaPeriod,
+    #[serde(default = "first_day")]
+    pub quota_rollover_day: u8,
     #[serde(default)]
     pub alerts: DashboardAlerts,
 }
@@ -448,9 +507,12 @@ impl Default for Settings {
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
             max_job_bytes: 0,
+            retain_completed_nzbs: false,
             output: crate::output::Policy::default(),
             scheduled_actions: Vec::new(),
             monthly_quota_bytes: 0,
+            quota_period: crate::scheduler::QuotaPeriod::default(),
+            quota_rollover_day: first_day(),
             alerts: DashboardAlerts::default(),
         }
     }
@@ -552,11 +614,15 @@ impl Settings {
     }
 
     pub fn server_enabled(&self, server: &Server) -> bool {
+        self.saved_server(server)
+            .map_or(server.enabled, |candidate| candidate.enabled)
+    }
+
+    pub fn saved_server(&self, server: &Server) -> Option<&Server> {
         let host = server.host_key();
         self.servers
             .iter()
             .find(|candidate| candidate.port == server.port && candidate.host_key() == host)
-            .map_or(server.enabled, |candidate| candidate.enabled)
     }
 
     pub fn bandwidth(&self, limit: Option<i64>, now_ms: u64) -> Bandwidth {
@@ -721,6 +787,9 @@ impl Settings {
         }
         let mut endpoints = std::collections::BTreeSet::new();
         for server in &self.servers {
+            if !server.policy.valid() {
+                return Err("Check the server pipeline depth, timeout, retry, retention, expiry and outage limits");
+            }
             if server.display_name.len() > 80
                 || server.notes.len() > 240
                 || server

@@ -600,10 +600,13 @@ impl QueueCoordinator {
         let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
-            && crate::scheduler::monthly_bytes(db).await? >= settings.monthly_quota_bytes;
-        let servers_disabled =
-            !settings.servers.is_empty() && !settings.servers.iter().any(|server| server.enabled);
+            && crate::scheduler::quota_bytes(db, &settings).await? >= settings.monthly_quota_bytes;
         let now = worker::Date::now().as_millis();
+        let servers_disabled = !settings.servers.is_empty()
+            && !settings
+                .servers
+                .iter()
+                .any(|server| server.enabled && server.policy.eligible(0, now));
         let bandwidth = settings.bandwidth(limit, now);
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
@@ -787,11 +790,15 @@ impl QueueCoordinator {
             let held = job.state == "paused"
                 && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
             let keep_index = held || job.state == "failed" && job.finished.is_none();
+            let backup_index = job.state == "completed"
+                && config::snapshot(&self.env, db, id)
+                    .await?
+                    .retain_completed_nzbs;
             staging::finish(
                 &self.env,
                 &store.0,
                 id,
-                keep_index,
+                keep_index || backup_index,
                 job.grab_index_key.as_deref(),
             )
             .await?;
