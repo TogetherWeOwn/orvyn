@@ -1,4 +1,9 @@
-use std::{cell::Cell, collections::VecDeque, num::NonZeroU16, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    num::NonZeroU16,
+    time::Duration,
+};
 
 use futures_util::future::{join_all, select, Either};
 use nzb_index::NzbSegment;
@@ -185,6 +190,7 @@ pub struct ProviderConnections {
     env: Env,
     connections: ConnectionLimit,
     in_flight: Cell<usize>,
+    connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
 }
 
 impl DurableObject for ProviderConnections {
@@ -194,6 +200,7 @@ impl DurableObject for ProviderConnections {
             env,
             connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap()),
             in_flight: Cell::new(0),
+            connection_peaks: RefCell::default(),
         }
     }
 
@@ -236,8 +243,9 @@ impl DurableObject for ProviderConnections {
             return Response::error("Provider is busy", 429);
         }
         let _batch = InFlight::new(&self.in_flight, count);
-        let (envelope, output, failure) =
-            read_articles(server, &batch.ids, &self.connections.capped(cap)).await?;
+        let limit = self.connections.capped(cap);
+        let (envelope, output, failure) = read_articles(server, &batch.ids, &limit).await?;
+        self.record_connection_peak(&batch, server, cap, limit.peak());
         if matches!(failure, Some(NntpError::LocalConnectionLimit)) {
             return Response::error("Provider is busy", 429);
         }
@@ -250,6 +258,39 @@ impl DurableObject for ProviderConnections {
             _ => {}
         }
         encode_batch(&envelope, output)
+    }
+}
+
+impl ProviderConnections {
+    fn record_connection_peak(
+        &self,
+        batch: &Batch,
+        server: &config::Server,
+        cap: NonZeroU16,
+        peak: usize,
+    ) {
+        if peak == 0 {
+            return;
+        }
+        let (job, peaks) = &mut *self.connection_peaks.borrow_mut();
+        if *job != batch.job {
+            job.clone_from(&batch.job);
+            peaks.fill(0);
+        }
+        let Some(previous) = peaks.get_mut(batch.server) else {
+            return;
+        };
+        if peak > *previous {
+            *previous = peak;
+            worker::console_log!(
+                "NNTP connection peak job={} endpoint={}:{} peak={} cap={}",
+                batch.job,
+                server.host_key(),
+                server.port,
+                peak,
+                cap,
+            );
+        }
     }
 }
 
