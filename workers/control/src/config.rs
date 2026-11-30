@@ -487,6 +487,76 @@ pub struct Settings {
     pub quota_rollover_day: u8,
     #[serde(default)]
     pub alerts: DashboardAlerts,
+    #[serde(default)]
+    pub dashboard: DashboardPreferences,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardPreferences {
+    pub refresh_seconds: u16,
+    pub compact: bool,
+    pub wide: bool,
+    pub combined: bool,
+    pub queue_size: bool,
+    pub queue_priority: bool,
+    pub history_size: bool,
+    pub history_category: bool,
+    pub date_style: DateStyle,
+    pub clock: Clock,
+    pub theme: Theme,
+    pub shortcuts: bool,
+    pub confirm_queue: bool,
+    pub confirm_history: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DateStyle {
+    Short,
+    #[default]
+    Medium,
+    Long,
+}
+
+#[derive(Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Clock {
+    #[default]
+    Locale,
+    H12,
+    H24,
+}
+
+#[derive(Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+    Plum,
+}
+
+impl Default for DashboardPreferences {
+    fn default() -> Self {
+        Self {
+            refresh_seconds: 3,
+            compact: false,
+            wide: false,
+            combined: false,
+            queue_size: false,
+            queue_priority: false,
+            history_size: false,
+            history_category: false,
+            date_style: DateStyle::default(),
+            clock: Clock::default(),
+            theme: Theme::default(),
+            shortcuts: false,
+            confirm_queue: true,
+            confirm_history: true,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -544,6 +614,7 @@ impl Default for Settings {
             quota_period: crate::scheduler::QuotaPeriod::default(),
             quota_rollover_day: first_day(),
             alerts: DashboardAlerts::default(),
+            dashboard: DashboardPreferences::default(),
         }
     }
 }
@@ -729,6 +800,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if !(2..=120).contains(&self.dashboard.refresh_seconds) {
+            return Err("Dashboard refresh must be between 2 and 120 seconds");
+        }
         if self.max_job_bytes > crate::api::MAX_SAFE_INTEGER {
             return Err("Enter a maximum job size from 0 to 9007199254740991 bytes");
         }

@@ -6,7 +6,7 @@ use worker::{Env, Method, Request, Response, Result};
 
 use crate::{
     access::Access,
-    api::{failure, success},
+    api::{failure, settings_revision, success},
     bounded,
     config::{self, Settings},
     coordinator::{self, Command},
@@ -44,7 +44,11 @@ pub async fn save_with_rename(
         return failure("Settings changed. Reload them before saving.", 409);
     }
     coordinator::command(env, Command::Wake).await?;
-    success()
+    let mut response = success()?;
+    response
+        .headers_mut()
+        .set("x-settings-revision", &settings_revision(Some(&sealed)))?;
+    Ok(response)
 }
 
 pub async fn serve(
