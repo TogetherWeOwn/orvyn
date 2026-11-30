@@ -43,6 +43,7 @@ pub async fn save_with_rename(
         }
         return failure("Settings changed. Reload them before saving.", 409);
     }
+    crate::diagnostics::invalidate_policy();
     coordinator::command(env, Command::Wake).await?;
     let mut response = success()?;
     response

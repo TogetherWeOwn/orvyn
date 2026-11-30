@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{Env, Method, Response, Result};
@@ -14,6 +16,38 @@ pub enum Level {
     #[default]
     Warn,
     Info,
+}
+
+#[derive(Clone, Copy)]
+struct Policy {
+    log_level: Level,
+    api_logging: bool,
+    api_warnings: bool,
+}
+
+thread_local! {
+    static POLICY: Cell<Option<(u64, Policy)>> = const { Cell::new(None) };
+}
+
+pub fn invalidate_policy() {
+    POLICY.set(None);
+}
+
+async fn get_policy(env: &Env, db: &Db, now: u64) -> Result<Policy> {
+    if let Some((_, policy)) = POLICY
+        .get()
+        .filter(|(at, _)| now.saturating_sub(*at) < 5_000)
+    {
+        return Ok(policy);
+    }
+    let settings = config::current(env, db).await?;
+    let policy = Policy {
+        log_level: settings.log_level,
+        api_logging: settings.api_logging,
+        api_warnings: settings.api_warnings,
+    };
+    POLICY.set(Some((now, policy)));
+    Ok(policy)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,7 +99,8 @@ pub async fn record(env: Env, activity: Activity, status: u16, started: u64) {
 
 async fn record_event(env: &Env, activity: Activity, status: u16, started: u64) -> Result<()> {
     let db = Db::new(env)?;
-    let settings = config::current(env, &db).await?;
+    let now = worker::Date::now().as_millis();
+    let settings = get_policy(env, &db, now).await?;
     let level = match status {
         500.. => Level::Error,
         400.. => Level::Warn,
@@ -80,7 +115,6 @@ async fn record_event(env: &Env, activity: Activity, status: u16, started: u64) 
         return Ok(());
     }
 
-    let now = worker::Date::now().as_millis();
     db.sql(
         "INSERT INTO diagnostic_events (minute,event,status,elapsed_ms) VALUES (?,?,?,?)
          ON CONFLICT (minute,event,status) DO UPDATE SET

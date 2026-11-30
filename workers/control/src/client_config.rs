@@ -33,20 +33,15 @@ fn view(settings: &Settings) -> Value {
             })
         })
         .collect();
-    let sorts = |kind| {
-        settings.output.sorters.iter().any(|sorter| {
-            sorter.enabled && std::mem::discriminant(&sorter.kind) == std::mem::discriminant(&kind)
-        })
-    };
     json!({
         "misc": {
             "complete_dir": settings.completed_path,
             "pre_check": false,
             "quota_period": settings.quota_period,
             "quota_rollover_day": settings.quota_rollover_day,
-            "enable_tv_sorting": sorts(crate::output::Kind::Episode),
-            "enable_date_sorting": sorts(crate::output::Kind::Date),
-            "enable_movie_sorting": sorts(crate::output::Kind::Movie),
+            "enable_tv_sorting": false,
+            "enable_date_sorting": false,
+            "enable_movie_sorting": false,
             "history_retention": "",
             "history_retention_option": if settings.history_max_entries == 0 { "all" } else { "number" },
             "history_retention_number": settings.history_max_entries,

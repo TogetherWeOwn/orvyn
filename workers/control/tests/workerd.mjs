@@ -798,6 +798,13 @@ try {
   assert.deepEqual(await arr("get_config", { section: "categories", keyword: "tv" }), {
     config: { categories: [arrConfig.categories.find(({ name }) => name === "tv")] },
   });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    ...settings,
+    output: { ...settings.output, sorters: [{ kind: "episode", categories: ["tv"], folder: "{release}" }] },
+  }) });
+  const { config: sortedConfig } = await arr("get_config");
+  assert.equal(sortedConfig.misc.enable_tv_sorting, false);
+  assert.deepEqual(sortedConfig.sorters[0].categories, ["tv"]);
   await arr("set_config", { section: "misc", keyword: "log_level", value: "info" });
   await arr("set_config", { section: "misc", keyword: "api_logging", value: "1" });
   await arr("set_config", { section: "misc", keyword: "api_warnings", value: "true" });

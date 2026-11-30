@@ -656,3 +656,7 @@ Compatibility clients can query the public settings projection with
 with `mode=set_config_default` or `mode=del_config`. Delete an unused category
 or a sorter by selecting its section and passing its name as the keyword.
 `mode=showlog` returns the redacted report. Add `name=download` for an attachment.
+
+The compatibility projection preserves the legacy global sorting indicators.
+Inspect the individual `sorters` entries for the configured category scope.
+Sorter names are zero-based positions in the current settings. Refresh after a deletion.
