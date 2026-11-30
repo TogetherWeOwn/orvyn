@@ -505,7 +505,8 @@ impl QueueCoordinator {
         };
         let result = db.sql("UPDATE OR IGNORE jobs SET name = ?1, category = ?2, priority = ?3, bytes = ?4,
                 fingerprint = ?5, sealed_password = coalesce(sealed_password, ?6), post_processing = ?7,
-                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0, grab_index_key = ?14
+                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0,
+                file_order = NULL, grab_index_key = ?14
             WHERE id = ?10 AND state = 'ingesting' AND hidden = 0 AND grab_attempts = ?11 AND attempt = ?13
               AND (NOT ?12 OR NOT EXISTS (
                 SELECT 1 FROM jobs AS other WHERE other.id <> ?10 AND other.name = ?1 COLLATE NOCASE

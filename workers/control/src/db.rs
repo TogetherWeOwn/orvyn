@@ -488,7 +488,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn cancel_queue(&self, ids: &[String]) -> Result<Vec<String>> {
+    pub async fn cancel_queue(&self, ids: Option<&[String]>) -> Result<Vec<String>> {
         #[derive(Deserialize)]
         struct Cancelled {
             id: String,
@@ -497,9 +497,12 @@ impl Db {
             .sql(
                 &format!(
                     "UPDATE jobs SET {CANCEL_QUEUE} WHERE finished IS NULL AND hidden = 0
-                AND id IN (SELECT value FROM json_each(?1)) RETURNING id"
+                AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) RETURNING id"
                 ),
-                &[serde_json::to_string(ids)?.into()],
+                &[ids
+                    .map(serde_json::to_string)
+                    .transpose()?
+                    .map_or(JsValue::NULL, Into::into)],
             )?
             .all()
             .await?

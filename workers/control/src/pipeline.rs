@@ -273,8 +273,7 @@ impl Pipeline {
                     hint: subject_filename(&file.subject).unwrap_or_default().into(),
                     early_recovery: true,
                     output_planning: true,
-                    defer_parity: context.file_order.is_none()
-                        && !settings.output.download_all_parity,
+                    defer_parity: !settings.output.download_all_parity,
                     manual_order: context.file_order.is_some(),
                 })
                 .collect())

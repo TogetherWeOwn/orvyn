@@ -405,7 +405,10 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             success()
         }
         ("queue", "") | ("history", "") => list(env, &db, &params, mode == "history").await,
-        ("status" | "fullstatus", "") => compatible_status(env, &db).await,
+        ("status", "delete_orphan" | "delete_all_orphan" | "add_orphan" | "add_all_orphan") => {
+            failure("Unsupported API mode", 400)
+        }
+        ("status" | "fullstatus", _) => compatible_status(env, &db).await,
         ("get_cats", _) => {
             let settings = config::current(env, &db).await?;
             let categories = categories(&settings);
@@ -1266,6 +1269,9 @@ async fn delete_queue(env: &Env, db: &Db, params: &Params) -> Result<Response> {
     if value == "filtered" && !query.filters.has_conditions() {
         return failure("Choose a queue filter or explicitly request all jobs", 400);
     }
+    if value == "all" && !query.filters.has_conditions() {
+        return cancellation_response(env, db.cancel_queue(None).await?).await;
+    }
     let selection = match value {
         "all" | "filtered" => {
             db.selection(false, &query.filters, MAX_BULK_SELECTION + 1)
@@ -1289,16 +1295,21 @@ async fn delete_queue(env: &Env, db: &Db, params: &Params) -> Result<Response> {
     if selection.len() > MAX_BULK_SELECTION as usize {
         return failure("Refine the selection before cancelling jobs", 413);
     }
-    let changed = db.cancel_queue(&selection).await?;
-    if !changed.is_empty() {
-        coordinator::command(env, Command::Wake).await?;
-    }
+    let changed = db.cancel_queue(Some(&selection)).await?;
     let chosen: std::collections::BTreeSet<_> = changed.iter().collect();
     let mut emitted = std::collections::BTreeSet::new();
-    let ids: Vec<_> = selection
+    let ids = selection
         .iter()
         .filter(|id| chosen.contains(id) && emitted.insert(*id))
+        .cloned()
         .collect();
+    cancellation_response(env, ids).await
+}
+
+async fn cancellation_response(env: &Env, ids: Vec<String>) -> Result<Response> {
+    if !ids.is_empty() {
+        coordinator::command(env, Command::Wake).await?;
+    }
     Response::from_json(&json!({"status": true, "nzo_ids": ids}))
 }
 

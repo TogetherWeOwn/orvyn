@@ -229,7 +229,7 @@ async function articles(request) {
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
   }
-  if (ids.includes("<paused>")) await new Promise((resolve) => { releasePaused = resolve; });
+  if (ids.includes("<paused>") || ids.includes("<compat-yield>")) await new Promise((resolve) => { releasePaused = resolve; });
   if (ids.includes("<cancelled>")) await new Promise((resolve) => { releaseCancelled = resolve; });
   if (ids.includes("<recovery-cancel>") && !releaseRecovery) {
     await new Promise((resolve) => { releaseRecovery = resolve; });
@@ -1028,12 +1028,17 @@ try {
   assert.match(failedGrab.fail_message, /Invalid NZB index/);
   const { grab_payload: sealedGrab } = await db.prepare("SELECT grab_payload FROM jobs WHERE id = ?").bind(grab).first();
   assert.ok(sealedGrab && !sealedGrab.includes("fixture-grab-query"));
+  // A freshly fetched index must never inherit positions from an earlier index.
+  await db.prepare("UPDATE jobs SET file_order = '[5]' WHERE id = ?").bind(grab).run();
   assert.deepEqual(await arr("retry_all", { nzo_ids: grab }), { status: true, nzo_ids: [grab] });
   await until(async () => (await arr("queue", { nzo_ids: grab })).queue.slots.some(
     ({ status, cat }) => status === "Paused" && cat === "tv"));
   assert.equal(grabRequests, 2);
-  const grabRow = await db.prepare("SELECT grab_payload, grab_index_key FROM jobs WHERE id = ?").bind(grab).first();
+  const grabRow = await db.prepare("SELECT grab_payload, grab_index_key, file_order, bytes FROM jobs WHERE id = ?").bind(grab).first();
   assert.equal(grabRow.grab_payload, null);
+  assert.equal(grabRow.file_order, null);
+  assert.equal(grabRow.bytes, 11);
+  assert.deepEqual((await arr("get_files", { value: grab })).files.map(({ nzf_id }) => nzf_id), ["file-1"]);
   assert.equal(grabRow.grab_index_key, `_indexes/grab/${grab}/1-1.nzb`);
   const stageBucket = await mf.getR2Bucket("STAGING", "control");
   assert.ok(await stageBucket.head(grabRow.grab_index_key));
@@ -2288,7 +2293,27 @@ try {
   assert.equal((await arr("queue", { nzo_ids: normal })).queue.slots[0].status, "Queued");
   assert.deepEqual(await arr("queue", { name: "delete", value: "all", search: "Compatibility normal" }),
     { status: true, nzo_ids: [normal] });
+  const all = await add("Compatibility all", ["compat-all"], -2);
+  assert.deepEqual(await arr("queue", { name: "delete", value: "all" }), { status: true, nzo_ids: [all] });
   await arr("resume");
+  if (process.env.NZB_SMOKE_ACTIVE === "1") {
+    releasePaused = undefined;
+    parts.set("<compat-yield>", ["compat-yield.txt", Buffer.from("yield")]);
+    parts.set("<compat-preempt>", ["compat-preempt.txt", Buffer.from("force")]);
+    const yielding = await add("Compatibility yielding", ["compat-yield"], 0, "", { pp: "0" });
+    await until(() => releasePaused);
+    await arr("pause");
+    const { PIPELINE } = await mf.getBindings("control");
+    const instance = await PIPELINE.get(yielding);
+    await until(async () => ["waitingForPause", "paused"].includes((await instance.status()).status));
+    const preempting = await add("Compatibility preempting", ["compat-preempt"], 2, "", { pp: "0" });
+    releasePaused();
+    assert.equal((await finished(preempting)).status, "Completed");
+    assert.equal((await instance.status()).status, "paused");
+    assert.equal((await arr("queue", { nzo_ids: yielding })).queue.slots[0].status, "Queued");
+    await arr("resume");
+    assert.equal((await finished(yielding)).status, "Completed");
+  }
   process.stdout.write("Queue file controls, replacement retry, XML and compatibility status passed\n");
   process.stdout.write("workerd smoke passed\n");
 } finally {
