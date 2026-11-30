@@ -320,7 +320,9 @@ async fn poll_feed(
             "UPDATE feed_items SET retry_after = 0 WHERE feed = ? AND item = ?",
             &item_key,
         )?;
-        if settings.exceeds_job_size(index.total_bytes()) {
+        if settings.exceeds_job_size(index.total_bytes())
+            || (!settings.allow_incomplete_nzb && index.is_incomplete())
+        {
             finish_item.run().await?;
             continue;
         }
@@ -338,6 +340,13 @@ async fn poll_feed(
             .find(|name| !name.is_empty())
             .expect("default title is valid");
         let category = feed_category(feed, filter);
+        let category = if filter.category.is_empty() && feed.category.is_empty() {
+            settings
+                .map_category(item.categories.iter().map(String::as_str))
+                .unwrap_or(category)
+        } else {
+            category
+        };
         let priority = filter.priority.or(feed.priority).unwrap_or_else(|| {
             settings
                 .category_rules

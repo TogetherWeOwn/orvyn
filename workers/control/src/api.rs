@@ -25,6 +25,8 @@ use crate::{
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT_VERSION: &str = "4.5.0";
 const MAX_BULK_SELECTION: u32 = 2_000;
+const MAX_UPLOAD_ENTRIES: usize = 24;
+const MAX_EXPANDED_BUNDLE: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) type Params = HashMap<String, String>;
 
@@ -358,10 +360,12 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
 }
 
 fn categories(settings: &Settings) -> Vec<String> {
-    let mut categories = settings.categories.clone();
-    categories.sort_unstable();
-    categories.dedup();
-    categories.insert(0, "*".into());
+    let mut categories = vec!["*".into()];
+    for category in &settings.categories {
+        if category != "default" && !categories.contains(category) {
+            categories.push(category.clone());
+        }
+    }
     categories
 }
 
@@ -373,6 +377,7 @@ fn client_categories(settings: &Settings) -> Vec<Value> {
             let rule = settings.category_rules.get(key);
             json!({
                 "name": category, "dir": settings.category_directory(key),
+                "newzbin": rule.map(|rule| rule.aliases.join(",")).unwrap_or_default(),
                 "priority": rule.map_or(0, |rule| rule.priority),
                 "pp": settings.category_processing(key).to_string(), "script": "None"
             })
@@ -423,7 +428,15 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("max_job_bytes").is_none() {
                 settings.max_job_bytes = previous.max_job_bytes;
             }
+            if fields.get("allow_incomplete_nzb").is_none() {
+                settings.allow_incomplete_nzb = previous.allow_incomplete_nzb;
+            }
             for (category, rule) in &mut settings.category_rules {
+                if fields["category_rules"][category].get("aliases").is_none() {
+                    if let Some(previous) = previous.category_rules.get(category) {
+                        rule.aliases.clone_from(&previous.aliases);
+                    }
+                }
                 if fields["category_rules"][category]
                     .get("post_processing")
                     .is_none()
@@ -1212,7 +1225,7 @@ fn history_slot(job: &Job) -> Value {
 }
 
 async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -> Result<Response> {
-    let data = if remote {
+    if remote {
         if req.method() == Method::Post
             && req
                 .headers()
@@ -1235,18 +1248,98 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
             params.entry("password".into()).or_insert(options.password);
             params.entry("nzbname".into()).or_insert(options.nzbname);
         }
-        fetch_index(arg(&params, "name")).await
-    } else {
-        upload_index(req, &mut params).await
+        let Ok((filename, bytes)) = fetch_index(arg(&params, "name")).await else {
+            return failure("Could not read the HTTPS URL", 400);
+        };
+        return register_index(env, &params, filename, bytes).await;
+    }
+    let Ok(files) = upload_indexes(req, &mut params).await else {
+        return failure(
+            "Provide up to 24 NZB files or supported archives within the upload limit",
+            400,
+        );
     };
-    let Ok((filename, bytes)) = data else {
-        return failure("Could not read the NZB upload or HTTPS URL", 400);
-    };
-    register_index(env, &params, filename, bytes).await
+    register_indexes(env, &params, files).await
 }
 
 pub(crate) async fn register_index(
     env: &Env,
+    params: &Params,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<Response> {
+    register_indexes(env, params, vec![(filename, bytes)]).await
+}
+
+async fn register_indexes(
+    env: &Env,
+    params: &Params,
+    uploads: Vec<(String, Vec<u8>)>,
+) -> Result<Response> {
+    let mut files = Vec::new();
+    let password = arg(params, "password");
+    if !valid_password(password) {
+        return failure("Invalid archive password", 400);
+    }
+    for (name, bytes) in uploads {
+        let bundle = match nzb_unpack::index_bundle(
+            &bytes,
+            (!password.is_empty()).then(|| password.to_owned()),
+            MAX_UPLOAD_ENTRIES,
+            MAX_INDEX,
+            MAX_EXPANDED_BUNDLE,
+        )
+        .await
+        {
+            Ok(bundle) => bundle,
+            Err(_) => {
+                return failure(
+                    "Could not read the NZB bundle. Check the format, password and size.",
+                    400,
+                )
+            }
+        };
+        files.extend(bundle.unwrap_or_else(|| vec![(name, bytes)]));
+        if files.len() > MAX_UPLOAD_ENTRIES {
+            return failure("Use up to 24 NZBs per submission", 413);
+        }
+        let expanded = files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+        if expanded > MAX_EXPANDED_BUNDLE {
+            return failure("Expanded NZB submission exceeds the size limit", 413);
+        }
+    }
+    let db = Db::new(env)?;
+    let settings = config::current(env, &db).await?;
+    if files.len() == 1 {
+        let (filename, bytes) = files.pop().expect("one file");
+        return register_single_index(env, &settings, params, filename, bytes).await;
+    }
+    if !arg(params, "nzbname").is_empty() {
+        return failure("A job name can only override a single NZB", 400);
+    }
+    let mut ids = Vec::new();
+    let mut errors = Vec::new();
+    for (name, bytes) in files {
+        let mut response =
+            register_single_index(env, &settings, params, name.clone(), bytes).await?;
+        let result: Value = response.json().await?;
+        if let Some(id) = result["nzo_ids"][0].as_str() {
+            ids.push(id.to_owned());
+        } else {
+            errors.push(json!({"name": clean_name(&name), "error": result["error"]}));
+        }
+    }
+    let success = !ids.is_empty();
+    let response = Response::from_json(&json!({
+        "status": success, "nzo_ids": ids, "errors": errors,
+        "error": if success { Value::Null } else { json!("No NZBs were queued") },
+    }))?;
+    Ok(response.with_status(if success { 200 } else { 400 }))
+}
+
+async fn register_single_index(
+    env: &Env,
+    settings: &Settings,
     params: &Params,
     filename: String,
     bytes: Vec<u8>,
@@ -1258,6 +1351,9 @@ pub(crate) async fn register_index(
     let Ok(index) = NzbDocument::parse(&xml) else {
         return failure("Invalid NZB index", 400);
     };
+    if !settings.allow_incomplete_nzb && index.is_incomplete() {
+        return failure("NZB contains missing segment numbers or empty files", 422);
+    }
     let bytes = index.total_bytes();
     if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
         return failure("NZB exceeds the supported file count or size", 413);
@@ -1269,12 +1365,29 @@ pub(crate) async fn register_index(
         .map(clean_name)
         .find(|name| !name.is_empty())
         .expect("default name is valid");
-    let category = normalized_category(arg(params, "cat"));
+    let submitted_category = arg(params, "cat");
+    let category = if submitted_category.is_empty() {
+        settings
+            .map_category(
+                index
+                    .metadata
+                    .iter()
+                    .filter(|meta| {
+                        ["category", "tag", "tags"]
+                            .iter()
+                            .any(|kind| meta.kind.eq_ignore_ascii_case(kind))
+                    })
+                    .flat_map(|meta| meta.value.split(',').map(str::trim)),
+            )
+            .unwrap_or("default")
+    } else {
+        settings
+            .map_category(std::iter::once(submitted_category))
+            .unwrap_or_else(|| normalized_category(submitted_category))
+    };
     if !config::valid_category(category) {
         return failure("Invalid category", 400);
     }
-    let db = Db::new(env)?;
-    let settings = config::current(env, &db).await?;
     if settings.exceeds_job_size(bytes) {
         return failure("Download exceeds the configured maximum job size", 413);
     }
@@ -1423,13 +1536,13 @@ pub(crate) fn clean_name(name: &str) -> String {
         .to_owned()
 }
 
-async fn upload_index(mut req: Request, params: &mut Params) -> Result<(String, Vec<u8>)> {
+async fn upload_indexes(mut req: Request, params: &mut Params) -> Result<Vec<(String, Vec<u8>)>> {
     let content = req.headers().get("content-type")?.unwrap_or_default();
     if !content.starts_with("multipart/form-data") {
-        return Ok((
+        return Ok(vec![(
             arg(params, "name").to_owned(),
             bounded(req.stream()?, MAX_INDEX).await?,
-        ));
+        )]);
     }
     let bytes = bounded(req.stream()?, MAX_INDEX + 64 * 1024).await?;
     let headers = Headers::new();
@@ -1446,13 +1559,25 @@ async fn upload_index(mut req: Request, params: &mut Params) -> Result<(String, 
             params.entry(key.into()).or_insert(value);
         }
     }
-    let Some(FormEntry::File(file)) = form.get("name").or_else(|| form.get("nzbfile")) else {
-        return Err(error("missing NZB file"));
-    };
-    if file.size() > MAX_INDEX {
-        return Err(error("NZB upload exceeds size limit"));
+    let entries = ["name", "nzbfile"]
+        .into_iter()
+        .flat_map(|key| form.get_all(key).unwrap_or_default());
+    let mut total = 0;
+    let mut uploads = Vec::new();
+    for entry in entries {
+        let FormEntry::File(file) = entry else {
+            continue;
+        };
+        total += file.size();
+        if total > MAX_INDEX || uploads.len() >= MAX_UPLOAD_ENTRIES {
+            return Err(error("NZB upload exceeds submission limits"));
+        }
+        uploads.push((file.name(), file.bytes().await?));
     }
-    Ok((file.name(), file.bytes().await?))
+    if uploads.is_empty() {
+        return Err(error("missing NZB file"));
+    }
+    Ok(uploads)
 }
 
 pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
@@ -1464,7 +1589,7 @@ pub(crate) async fn index_body(
 ) -> Result<(String, Vec<u8>)> {
     let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
     let lower = filename.to_ascii_lowercase();
-    let filename = if [".nzb", ".nzb.gz", ".nzb.bz2"]
+    let filename = if [".nzb", ".nzb.gz", ".nzb.bz2", ".zip", ".rar", ".7z"]
         .iter()
         .any(|suffix| lower.ends_with(suffix))
     {

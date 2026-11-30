@@ -193,6 +193,106 @@ async fn archive_events<'a, B: RangeStore, P: WindowPool>(
     })
 }
 
+fn signature_format(signature: &[u8]) -> Option<Format> {
+    match signature {
+        [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Some(Format::Rar),
+        [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Some(Format::SevenZip),
+        [b'P', b'K', 3, 4, ..] | [b'P', b'K', 7, 8, ..] | [b'P', b'K', 5, 6, ..] => {
+            Some(Format::Zip)
+        }
+        _ => None,
+    }
+}
+
+/// Read a single-volume bundle of NZBs without writing archive members to R2.
+/// Discard other members within the same aggregate expansion budget.
+pub async fn index_bundle(
+    input: &[u8],
+    password: Option<String>,
+    entry_limit: usize,
+    index_limit: usize,
+    total_limit: usize,
+) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+    let Some(format) = signature_format(input) else {
+        return Ok(None);
+    };
+    let size = input.len() as u64;
+    let mut decoder = bridge::start(move |bridge| {
+        codecs::decode(format, vec![size], password.as_deref(), bridge, None)
+    })?;
+    let mut entries = Vec::new();
+    let mut paths = BTreeSet::new();
+    let mut remaining = total_limit as u64;
+    let mut current: Option<(String, u64, Option<Vec<u8>>)> = None;
+    while let Some(event) = decoder.next().await {
+        match event {
+            Event::VolumeSize(0, reply) => {
+                let _ = reply.send(Ok(size));
+            }
+            Event::Read(0, offset, length, reply)
+                if offset <= size && length as u64 <= size - offset =>
+            {
+                let offset = offset as usize;
+                let _ = reply.send(Ok(input[offset..offset + length].to_vec()));
+            }
+            Event::Begin(path, size, reply) if current.is_none() => {
+                validate_path(&path)?;
+                if paths.len() >= entry_limit || !paths.insert(path.clone()) || size > remaining {
+                    return Err(Error::Invalid("bundle exceeds member or expansion limits"));
+                }
+                remaining -= size;
+                let name = path.rsplit('/').next().unwrap_or(&path);
+                let bytes = if name.to_ascii_lowercase().ends_with(".nzb") {
+                    if size == 0 || size > index_limit as u64 {
+                        return Err(Error::Invalid("NZB in bundle exceeds size limits"));
+                    }
+                    Some(Vec::new())
+                } else {
+                    None
+                };
+                current = Some((name.to_owned(), size, bytes));
+                let _ = reply.send(Ok(()));
+            }
+            Event::Write(chunk, reply) => {
+                let (_, remaining, output) = current
+                    .as_mut()
+                    .ok_or(Error::Invalid("missing bundle member"))?;
+                if chunk.len() as u64 > *remaining {
+                    return Err(Error::Invalid(
+                        "decoded bundle member exceeds its declared size",
+                    ));
+                }
+                *remaining -= chunk.len() as u64;
+                if let Some(output) = output {
+                    output.extend_from_slice(&chunk);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            Event::End(reply) => {
+                let (name, remaining, output) = current
+                    .take()
+                    .ok_or(Error::Invalid("missing bundle member"))?;
+                if remaining != 0 {
+                    return Err(Error::Invalid("decoded bundle member size mismatch"));
+                }
+                if let Some(output) = output {
+                    entries.push((name, output));
+                }
+                let _ = reply.send(Ok(()));
+            }
+            Event::Done(result) => {
+                result?;
+                if current.is_some() || entries.is_empty() {
+                    return Err(Error::Invalid("bundle contains no complete NZB"));
+                }
+                return Ok(Some(entries));
+            }
+            _ => return Err(Error::Invalid("unexpected bundle decoder event")),
+        }
+    }
+    Err(Error::Runtime)
+}
+
 async fn identify(
     volumes: &mut [&StagedArtifact],
     store: &impl RangeStore,
@@ -205,13 +305,13 @@ async fn identify(
         let signature = store
             .read_range(volume.key(), 0, volume.bytes().min(512) as usize)
             .await?;
-        let format = match signature.as_slice() {
-            [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Format::Rar,
-            [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Format::SevenZip,
-            [b'P', b'K', 3, 4, ..] | [b'P', b'K', 7, 8, ..] => Format::Zip,
-            [b'P', b'K', 5, 6, ..] if volumes.len() == 1 => Format::Zip,
-            bytes if volumes.len() == 1 && codecs::is_tar_header(bytes) => Format::Tar,
-            _ => continue,
+        if signature.starts_with(b"PK\x05\x06") && volumes.len() != 1 {
+            continue;
+        }
+        let Some(format) = signature_format(&signature)
+            .or_else(|| (volumes.len() == 1 && codecs::is_tar_header(&signature)).then_some(Format::Tar))
+        else {
+            continue;
         };
         volumes[..=index].rotate_right(1);
         return Ok(format);

@@ -147,6 +147,13 @@ impl NzbDocument {
         self.total_bytes
     }
 
+    /// Detect files with empty indexes or missing one-based segment numbers.
+    pub fn is_incomplete(&self) -> bool {
+        self.files.iter().any(|file| {
+            file.segments.last().map(|segment| segment.number as usize) != Some(file.segments.len())
+        })
+    }
+
     pub fn segment_count(&self) -> usize {
         self.total_segments
     }

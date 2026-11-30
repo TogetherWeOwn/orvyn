@@ -170,6 +170,7 @@ pub struct CategoryRule {
     pub priority: i32,
     pub directory: String,
     pub post_processing: Option<u8>,
+    pub aliases: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -371,6 +372,8 @@ pub struct Settings {
     pub password_count: usize,
     #[serde(default = "enabled")]
     pub reject_duplicates: bool,
+    #[serde(default = "enabled")]
+    pub allow_incomplete_nzb: bool,
     #[serde(default)]
     pub global_bytes_per_second: u32,
     #[serde(default)]
@@ -422,6 +425,7 @@ impl Default for Settings {
             passwords: None,
             password_count: 0,
             reject_duplicates: true,
+            allow_incomplete_nzb: true,
             global_bytes_per_second: 0,
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
@@ -443,6 +447,23 @@ pub fn valid_category(category: &str) -> bool {
 }
 
 impl Settings {
+    pub fn map_category<'a, 'b>(
+        &'a self,
+        tags: impl Iterator<Item = &'b str> + Clone,
+    ) -> Option<&'a str> {
+        self.categories.iter().find_map(|category| {
+            let matches = tags.clone().any(|tag| {
+                tag.eq_ignore_ascii_case(category)
+                    || self.category_rules.get(category).is_some_and(|rule| {
+                        rule.aliases
+                            .iter()
+                            .any(|alias| tag.eq_ignore_ascii_case(alias))
+                    })
+            });
+            matches.then_some(category.as_str())
+        })
+    }
+
     pub fn category_processing(&self, category: &str) -> u8 {
         self.category_rules
             .get(category)
@@ -583,12 +604,20 @@ impl Settings {
             if !self.categories.contains(category)
                 || !(-2..=3).contains(&rule.priority)
                 || rule.post_processing.is_some_and(|level| level > 3)
+                || rule.aliases.len() > 24
+                || rule.aliases.iter().any(|alias| {
+                    alias.trim() != alias
+                        || alias.is_empty()
+                        || alias.len() > 80
+                        || alias.contains(',')
+                        || alias.chars().any(char::is_control)
+                })
                 || (!rule.directory.is_empty()
                     && (rule.directory.len() > 240
                         || !rule.directory.split('/').all(valid_category)))
             {
                 return Err(
-                    "Use a configured category, a valid priority and processing level, and a relative directory path",
+                    "Use a configured category, a valid priority and processing level, a relative directory path, and valid aliases",
                 );
             }
         }
