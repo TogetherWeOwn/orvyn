@@ -940,7 +940,8 @@ try {
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
   const staging = await mf.getR2Bucket("STAGING", "control");
-  assert.deepEqual((await staging.list()).objects, []);
+  // Queue deletion schedules asynchronous staging cleanup.
+  await until(async () => (await staging.list()).objects.length === 0);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
   await api(`/api?mode=history&name=delete&value=${job}`);
   assert.deepEqual((await api("/api?mode=history")).history.slots, []);
