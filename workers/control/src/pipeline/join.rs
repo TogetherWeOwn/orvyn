@@ -40,6 +40,7 @@ impl Pipeline {
                 .map(|file| file.name.to_ascii_lowercase())
                 .collect();
             let mut joined = Vec::new();
+            let mut scan_bytes = 0u64;
             let journal = context.journal();
             let scope = format!("{}-joined", context.id);
             let mut stage = context.fresh(&journal, &scope).await?;
@@ -59,6 +60,10 @@ impl Pipeline {
                 let mut inputs = Vec::with_capacity(group.len());
                 for (_, index) in group {
                     let file = &files[index];
+                    scan_bytes = scan_bytes.saturating_add(file.bytes);
+                    if scan_bytes > super::checks::MAX_RANGE_SCAN_BYTES {
+                        return Err(error("Numbered parts exceed the range-read budget"));
+                    }
                     let staged = context.open(file).await?;
                     if is_ts(&name) {
                         let bytes = context

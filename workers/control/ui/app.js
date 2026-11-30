@@ -640,7 +640,7 @@ const outputOptions = [
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
   "direct_unpack", "unpack_rar", "unpack_7z", "fast_fail",
-  "join_numbered_parts", "join_transport_streams", "recursive_unpack",
+  "unpack_tar", "join_numbered_parts", "join_transport_streams", "recursive_unpack",
 ];
 const sorterOptions = ["enabled", "kind", "categories", "folder", "filename", "minimum_bytes", "part_label"];
 

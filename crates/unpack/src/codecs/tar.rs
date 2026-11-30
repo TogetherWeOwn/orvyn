@@ -6,9 +6,7 @@ const BLOCK: usize = 512;
 const MAX_METADATA: u64 = 8192;
 
 pub(crate) fn is_tar_header(header: &[u8]) -> bool {
-    header.len() == BLOCK
-        && (header.iter().all(|&byte| byte == 0)
-            || (matches!(&header[257..263], b"ustar\0" | b"ustar ") && valid_checksum(header)))
+    header.len() == BLOCK && valid_checksum(header)
 }
 
 fn valid_checksum(header: &[u8]) -> bool {
@@ -102,19 +100,22 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
         let size =
             number(&header[124..136]).map_err(|_| Error::Invalid("invalid TAR entry size"))?;
         match header[156] {
-            kind @ (b'L' | b'x') if size <= MAX_METADATA => {
+            kind @ (b'L' | b'x' | b'g') if size <= MAX_METADATA => {
                 let mut metadata = vec![0; size as usize];
                 reader.read_exact(&mut metadata)?;
                 if kind == b'L' {
                     next_path = Some(text(&metadata)?.to_owned());
                 } else if let Some(path) = pax_path(&metadata)? {
+                    if kind == b'g' {
+                        return Err(Error::Invalid("unsupported global TAR path override"));
+                    }
                     next_path = Some(path);
                 }
             }
             b'5' if size == 0 => {
                 next_path.take();
             }
-            0 | b'0' => {
+            0 | b'0' | b'7' => {
                 let path = match next_path.take() {
                     Some(path) => path,
                     None => {

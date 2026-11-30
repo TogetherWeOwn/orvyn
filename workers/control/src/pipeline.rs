@@ -768,6 +768,9 @@ impl Pipeline {
                         Ok(entries) => break entries,
                         Err(err) if err.is_password_error() => {
                             if candidates.peek().is_none() {
+                                if matches!(archive, Unpack::Verify(_)) {
+                                    return Ok(true);
+                                }
                                 if output_planning
                                     && !direct
                                     && !matches!(
@@ -936,7 +939,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
         direct::plan(&sizes)
             .into_iter()
-            .filter(|plan| !output_planning || archive_enabled(&policy, &plan.archive))
+            .filter(|plan| archive_enabled(&policy, &plan.archive))
             .collect()
     } else {
         Vec::new()
@@ -1102,7 +1105,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         (Vec::new(), files)
     };
-    if output_planning && !verify_only {
+    {
         let mut disabled = Vec::new();
         archives.retain(|archive| {
             let enabled = archive_enabled(&policy, archive);
@@ -1168,25 +1171,17 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     if pp >= 2 && policy.recursive_unpack {
+        let mut budget = nested::MAX_ARCHIVES;
         for (position, scope) in scopes.iter_mut().enumerate() {
             let target = format!("{}-nested{position}", pipeline.id);
-            let Some(expanded) = step_with_timeout(
+            let Some(expanded) = nested::expand(
+                &pipeline,
                 workflow,
-                &format!("extract nested archives {position}"),
-                "7 days",
-                {
-                    let (pipeline, source, target) =
-                        (pipeline.clone(), scope.clone(), target.clone());
-                    move || {
-                        let (pipeline, source, target) =
-                            (pipeline.clone(), source.clone(), target.clone());
-                        async move {
-                            pipeline
-                                .expand_archive(&source, &target, output_planning)
-                                .await
-                        }
-                    }
-                },
+                position,
+                scope,
+                &target,
+                output_planning,
+                &mut budget,
             )
             .await?
             else {
@@ -1195,6 +1190,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             match expanded {
                 nested::Expanded::Ready => *scope = target,
                 nested::Expanded::Unchanged => {}
+                nested::Expanded::Continue => unreachable!(),
                 nested::Expanded::Hold => {
                     return Ok(Outcome {
                         hold: Some(Hold::Password),
@@ -1520,17 +1516,18 @@ fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
 }
 
 fn archive_enabled(policy: &crate::output::Policy, archive: &Archive) -> bool {
-    match archive.format {
+    match archive.format.as_str() {
         "rar" => policy.unpack_rar,
         "7z" => policy.unpack_7z,
+        "tar" => policy.unpack_tar,
         _ => true,
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Archive {
     prefix: String,
-    format: &'static str,
+    format: String,
     volumes: Vec<Artifact>,
 }
 
@@ -1573,7 +1570,7 @@ fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
         }
         archives.push(Archive {
             prefix,
-            format,
+            format: format.into(),
             volumes: volumes.into_iter().map(|entry| entry.1).collect(),
         });
     }
