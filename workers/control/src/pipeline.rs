@@ -795,12 +795,7 @@ impl Pipeline {
                 .await?
                 .ok_or_else(|| error("missing job"))?;
             let settings = config::snapshot(&self.env, context.db, &self.id).await?;
-            let directory = settings
-                .category_rules
-                .get(&job.category)
-                .map(|rule| rule.directory.as_str())
-                .filter(|directory| !directory.is_empty())
-                .unwrap_or(&job.category);
+            let directory = settings.category_directory(&job.category);
             let root = job
                 .output_prefix
                 .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
@@ -951,7 +946,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             Batch {
                 order: &primary,
                 concurrent: !plans_empty,
-                early_recovery: early_recovery && deferred.is_empty(),
+                early_recovery: early_recovery && policy.fast_fail && deferred.is_empty(),
                 abort_download_only: early_recovery && pp == 0,
             },
         )

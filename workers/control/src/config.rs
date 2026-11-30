@@ -41,6 +41,10 @@ pub struct Server {
     pub host: String,
     pub port: u16,
     pub connections: u8,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub notes: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -53,6 +57,14 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn label(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.host
+        } else {
+            &self.display_name
+        }
+    }
+
     pub fn host_key(&self) -> String {
         self.host.trim_end_matches('.').to_ascii_lowercase()
     }
@@ -157,6 +169,7 @@ pub enum Destination {
 pub struct CategoryRule {
     pub priority: i32,
     pub directory: String,
+    pub post_processing: Option<u8>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -363,6 +376,8 @@ pub struct Settings {
     #[serde(default)]
     pub propagation_delay_seconds: u32,
     #[serde(default)]
+    pub max_job_bytes: u64,
+    #[serde(default)]
     pub output: crate::output::Policy,
     #[serde(default)]
     pub scheduled_actions: Vec<crate::scheduler::Rule>,
@@ -407,6 +422,7 @@ impl Default for Settings {
             global_bytes_per_second: 0,
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
+            max_job_bytes: 0,
             output: crate::output::Policy::default(),
             scheduled_actions: Vec::new(),
             monthly_quota_bytes: 0,
@@ -424,6 +440,25 @@ pub fn valid_category(category: &str) -> bool {
 }
 
 impl Settings {
+    pub fn category_processing(&self, category: &str) -> u8 {
+        self.category_rules
+            .get(category)
+            .and_then(|rule| rule.post_processing)
+            .unwrap_or_else(crate::coordinator::default_post_processing)
+    }
+
+    pub fn category_directory<'a>(&'a self, category: &'a str) -> &'a str {
+        self.category_rules
+            .get(category)
+            .map(|rule| rule.directory.as_str())
+            .filter(|directory| !directory.is_empty())
+            .unwrap_or(category)
+    }
+
+    pub fn exceeds_job_size(&self, bytes: u64) -> bool {
+        self.max_job_bytes != 0 && bytes > self.max_job_bytes
+    }
+
     pub fn server_enabled(&self, server: &Server) -> bool {
         let host = server.host_key();
         self.servers
@@ -506,6 +541,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if self.max_job_bytes > crate::api::MAX_SAFE_INTEGER {
+            return Err("Enter a maximum job size from 0 to 9007199254740991 bytes");
+        }
         if self.propagation_delay_seconds > 7 * 24 * 60 * 60 {
             return Err("Set a propagation delay of up to seven days");
         }
@@ -541,10 +579,13 @@ impl Settings {
         for (category, rule) in &self.category_rules {
             if !self.categories.contains(category)
                 || !(-2..=3).contains(&rule.priority)
-                || (!rule.directory.is_empty() && !valid_category(&rule.directory))
+                || rule.post_processing.is_some_and(|level| level > 3)
+                || (!rule.directory.is_empty()
+                    && (rule.directory.len() > 240
+                        || !rule.directory.split('/').all(valid_category)))
             {
                 return Err(
-                    "Use a configured category, a valid priority and a single directory name",
+                    "Use a configured category, a valid priority and processing level, and a relative directory path",
                 );
             }
         }
@@ -576,6 +617,16 @@ impl Settings {
         }
         let mut endpoints = std::collections::BTreeSet::new();
         for server in &self.servers {
+            if server.display_name.len() > 80
+                || server.notes.len() > 240
+                || server
+                    .display_name
+                    .chars()
+                    .chain(server.notes.chars())
+                    .any(char::is_control)
+            {
+                return Err("Enter a display name up to 80 bytes and notes up to 240 bytes");
+            }
             if !endpoints.insert((server.host_key(), server.port))
                 || !(1..=4).contains(&server.connections)
                 || server.tier > 7

@@ -13,7 +13,7 @@ use wasm_bindgen_futures::JsFuture;
 use worker::{Delay, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Result};
 
 use crate::{
-    api::{clean_name, fetch_index, new_job},
+    api::{clean_name, decode_index, fetch_index, new_job},
     bounded,
     config::{self, Feed, FeedAction, FeedFilter, Settings, Webhook, WebhookEvent},
     coordinator::QueueCoordinator,
@@ -306,7 +306,7 @@ async fn poll_feed(
         let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
             continue;
         };
-        let Ok(xml) = String::from_utf8(bytes) else {
+        let Ok((filename, xml)) = decode_index(filename, bytes) else {
             continue;
         };
         let Ok(index) = NzbDocument::parse(&xml) else {
@@ -320,6 +320,10 @@ async fn poll_feed(
             "UPDATE feed_items SET retry_after = 0 WHERE feed = ? AND item = ?",
             &item_key,
         )?;
+        if settings.exceeds_job_size(index.total_bytes()) {
+            finish_item.run().await?;
+            continue;
+        }
         let FeedSelection::Accept(filter) = selection else {
             finish_item.run().await?;
             continue;
@@ -353,7 +357,7 @@ async fn poll_feed(
         job.post_processing = filter
             .post_processing
             .or(feed.post_processing)
-            .unwrap_or_else(crate::coordinator::default_post_processing);
+            .unwrap_or_else(|| settings.category_processing(category));
         let mut identity = Sha256::new();
         identity.update(feed_id.as_bytes());
         identity.update(item.identity.as_bytes());

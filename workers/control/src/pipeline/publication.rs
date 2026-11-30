@@ -59,12 +59,7 @@ impl Pipeline {
                 .ok_or_else(|| error("missing job"))?;
             let settings = config::snapshot(context.env, context.db, context.id).await?;
             let policy = &settings.output;
-            let directory = settings
-                .category_rules
-                .get(&job.category)
-                .map(|rule| rule.directory.as_str())
-                .filter(|directory| !directory.is_empty())
-                .unwrap_or(&job.category);
+            let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
             let root = root_path(policy, sort.as_ref(), directory, &job.name, context.id);
             let mut batches = vec![singles];

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Read};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nzb_core::AppBranding;
@@ -24,7 +24,7 @@ use crate::{
 
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT_VERSION: &str = "4.5.0";
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 type Params = HashMap<String, String>;
 
 pub fn failure(message: &str, status: u16) -> Result<Response> {
@@ -271,7 +271,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
                 .iter()
                 .map(|server| {
                     json!({
-                        "name": server.host, "host": server.host, "port": server.port,
+                        "name": server.label(), "host": server.host, "port": server.port,
                         "connections": server.connections, "priority": server.tier, "ssl": true
                     })
                 })
@@ -299,14 +299,12 @@ fn client_categories(settings: &Settings) -> Vec<Value> {
     categories(settings)
         .iter()
         .map(|category| {
-            let rule = settings.category_rules.get(category);
-            let dir = rule
-                .map(|rule| rule.directory.as_str())
-                .filter(|dir| !dir.is_empty())
-                .unwrap_or(if category == "*" { "default" } else { category });
+            let key = normalized_category(category);
+            let rule = settings.category_rules.get(key);
             json!({
-                "name": category, "dir": dir, "priority": rule.map_or(0, |rule| rule.priority),
-                "pp": "3", "script": "None"
+                "name": category, "dir": settings.category_directory(key),
+                "priority": rule.map_or(0, |rule| rule.priority),
+                "pp": settings.category_processing(key).to_string(), "script": "None"
             })
         })
         .collect()
@@ -352,6 +350,20 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("propagation_delay_seconds").is_none() {
                 settings.propagation_delay_seconds = previous.propagation_delay_seconds;
             }
+            if fields.get("max_job_bytes").is_none() {
+                settings.max_job_bytes = previous.max_job_bytes;
+            }
+            for (category, rule) in &mut settings.category_rules {
+                if fields["category_rules"][category]
+                    .get("post_processing")
+                    .is_none()
+                {
+                    rule.post_processing = previous
+                        .category_rules
+                        .get(category)
+                        .and_then(|previous| previous.post_processing);
+                }
+            }
             if fields.get("global_bytes_per_second").is_none() {
                 settings.global_bytes_per_second = previous.global_bytes_per_second;
             }
@@ -362,6 +374,8 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             }
             if fields.get("output").is_none() {
                 settings.output.clone_from(&previous.output);
+            } else if fields["output"].get("fast_fail").is_none() {
+                settings.output.fast_fail = previous.output.fast_fail;
             }
             if fields.get("scheduled_actions").is_none() {
                 settings
@@ -381,6 +395,19 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 for (server, fields) in settings.servers.iter_mut().zip(servers) {
                     if fields.get("enabled").is_none() {
                         server.enabled = previous.server_enabled(server);
+                    }
+                    let host = server.host_key();
+                    if let Some(old) = previous
+                        .servers
+                        .iter()
+                        .find(|old| old.host_key() == host && old.port == server.port)
+                    {
+                        if fields.get("display_name").is_none() {
+                            server.display_name.clone_from(&old.display_name);
+                        }
+                        if fields.get("notes").is_none() {
+                            server.notes.clone_from(&old.notes);
+                        }
                     }
                 }
             }
@@ -674,12 +701,7 @@ fn sort_preview(
             400,
         );
     }
-    let directory = settings
-        .category_rules
-        .get(category)
-        .map(|rule| rule.directory.as_str())
-        .filter(|directory| !directory.is_empty())
-        .unwrap_or(category);
+    let directory = settings.category_directory(category);
     let sort = policy.sort(&title, category);
     let root = root_path(
         policy,
@@ -875,6 +897,8 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
             struct AddOptions {
                 #[serde(default)]
                 password: String,
+                #[serde(default)]
+                nzbname: String,
             }
             let Ok(bytes) = bounded(req.stream()?, 4096).await else {
                 return failure("Add request exceeds the size limit", 413);
@@ -883,6 +907,7 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
                 return failure("Invalid add request", 400);
             };
             params.entry("password".into()).or_insert(options.password);
+            params.entry("nzbname".into()).or_insert(options.nzbname);
         }
         fetch_index(arg(&params, "name")).await
     } else {
@@ -891,8 +916,9 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
     let Ok((filename, bytes)) = data else {
         return failure("Could not read the NZB upload or HTTPS URL", 400);
     };
-    let Ok(xml) = String::from_utf8(bytes) else {
-        return failure("NZB must be UTF-8 XML", 400);
+    let (filename, xml) = match decode_index(filename, bytes) {
+        Ok(index) => index,
+        Err(message) => return failure(&message.to_string(), 400),
     };
     let Ok(index) = NzbDocument::parse(&xml) else {
         return failure("Invalid NZB index", 400);
@@ -914,6 +940,9 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
     }
     let db = Db::new(env)?;
     let settings = config::current(env, &db).await?;
+    if settings.exceeds_job_size(bytes) {
+        return failure("Download exceeds the configured maximum job size", 413);
+    }
     let priority = match arg(&params, "priority") {
         "" | "-100" => settings
             .category_rules
@@ -925,7 +954,7 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
         },
     };
     let post_processing = match arg(&params, "pp") {
-        "" | "-1" => coordinator::default_post_processing(),
+        "" | "-1" => settings.category_processing(category),
         value => match value.parse::<u8>() {
             Ok(value @ 0..=3) => value,
             _ => return failure("Invalid post-processing level", 400),
@@ -1094,7 +1123,11 @@ async fn upload_index(mut req: Request, params: &mut Params) -> Result<(String, 
 pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
     let (url, mut response) = crate::outbound::get(value).await?;
     let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
-    let filename = if filename.to_ascii_lowercase().ends_with(".nzb") {
+    let lower = filename.to_ascii_lowercase();
+    let filename = if [".nzb", ".nzb.gz", ".nzb.bz2"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
         percent_decode_str(filename)
             .decode_utf8_lossy()
             .into_owned()
@@ -1112,4 +1145,35 @@ pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
             .unwrap_or_default()
     };
     Ok((filename, bounded(response.stream()?, MAX_INDEX).await?))
+}
+
+pub(crate) fn decode_index(mut name: String, bytes: Vec<u8>) -> Result<(String, String)> {
+    let (suffix, decoder): (&str, Box<dyn Read>) = if bytes.starts_with(&[0x1f, 0x8b]) {
+        (
+            ".gz",
+            Box::new(flate2::read::MultiGzDecoder::new(bytes.as_slice())),
+        )
+    } else if bytes.starts_with(b"BZh") {
+        (
+            ".bz2",
+            Box::new(bzip2::read::MultiBzDecoder::new(bytes.as_slice())),
+        )
+    } else {
+        return String::from_utf8(bytes)
+            .map(|xml| (name, xml))
+            .map_err(|_| error("NZB must be UTF-8 XML"));
+    };
+    let mut expanded = Vec::new();
+    decoder
+        .take(MAX_INDEX as u64 + 1)
+        .read_to_end(&mut expanded)
+        .map_err(|_| error("Invalid compressed NZB"))?;
+    if expanded.len() > MAX_INDEX {
+        return Err(error("Expanded NZB exceeds the size limit"));
+    }
+    let xml = String::from_utf8(expanded).map_err(|_| error("NZB must be UTF-8 XML"))?;
+    if name.to_ascii_lowercase().ends_with(suffix) {
+        name.truncate(name.len() - suffix.len());
+    }
+    Ok((name, xml))
 }
