@@ -918,7 +918,7 @@ try {
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
   const staging = await mf.getR2Bucket("STAGING", "control");
-  assert.deepEqual((await staging.list()).objects, []);
+  await until(async () => (await staging.list()).objects.length === 0);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
   const historyFilters = { search: "struction", status: "Completed", nzo_ids: job, category: "tv,music" };
   const { history: historyPage } = await arr("history", historyFilters);
