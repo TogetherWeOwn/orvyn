@@ -1,0 +1,133 @@
+use std::collections::BTreeMap;
+
+use worker::{Bucket, Env, Object, Result};
+
+use crate::{api::valid_id, db::Db, error, pipeline::MAX_INDEX};
+
+const INDEX_PREFIX: &str = "_indexes/";
+const ARTIFACT_PREFIX: &str = "_staging/";
+const BENCHMARK_PREFIX: &str = "_benchmarks/";
+const ORPHAN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+const PAGE_SIZE: u32 = 128;
+
+pub(crate) fn index_key(id: &str) -> String {
+    format!("{INDEX_PREFIX}{id}.nzb")
+}
+
+pub(crate) async fn read_index(env: &Env, staging: &Bucket, id: &str) -> Result<Option<Object>> {
+    let key = index_key(id);
+    match staging.get(&key).execute().await? {
+        Some(object) => Ok(Some(object)),
+        None => env.bucket("COMPLETED")?.get(key).execute().await,
+    }
+}
+
+pub(crate) async fn index_exists(env: &Env, id: &str) -> Result<bool> {
+    let key = index_key(id);
+    Ok(env.bucket("STAGING")?.head(&key).await?.is_some()
+        || env.bucket("COMPLETED")?.head(key).await?.is_some())
+}
+
+/// The coordinator calls this after the writer stops and all journaled uploads are gone.
+pub(crate) async fn finish(env: &Env, staging: &Bucket, id: &str, retryable: bool) -> Result<()> {
+    let archive = env.bucket("COMPLETED")?;
+    let key = index_key(id);
+    if retryable {
+        // Keep the NZB used for retry in a reserved namespace in the permanent bucket.
+        // Copy before deleting so an interrupted cleanup can be repeated safely.
+        if let Some(index) = staging.get(&key).execute().await? {
+            if index.size() > MAX_INDEX as u64 {
+                return Err(error("Oversized NZB in staging"));
+            }
+            let body = index.body().ok_or_else(|| error("Missing NZB body"))?;
+            archive.put(&key, body.bytes().await?).execute().await?;
+        }
+    } else {
+        archive.delete(&key).await?;
+    }
+    staging.delete(key).await?;
+
+    // Reclaim objects even if their journal entry was lost. The separator prevents
+    // one job's prefix from matching another job ID.
+    let prefix = format!("{ARTIFACT_PREFIX}{id}-");
+    loop {
+        let page = staging
+            .list()
+            .prefix(&prefix)
+            .limit(PAGE_SIZE)
+            .execute()
+            .await?;
+        let keys: Vec<_> = page.objects().iter().map(Object::key).collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        staging.delete_multiple(keys).await?;
+    }
+}
+
+pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
+    let cutoff = scheduled_at.saturating_sub(ORPHAN_AGE_MS);
+    let db = Db::new(env)?;
+    let staging = env.bucket("STAGING")?;
+    for prefix in [ARTIFACT_PREFIX, INDEX_PREFIX, BENCHMARK_PREFIX] {
+        let mut cursor = None;
+        loop {
+            let mut list = staging.list().prefix(prefix).limit(PAGE_SIZE);
+            if let Some(cursor) = cursor {
+                list = list.cursor(cursor);
+            }
+            let page = list.execute().await?;
+            let mut protected_jobs = BTreeMap::new();
+            let mut expired = Vec::new();
+            for object in page.objects() {
+                if object.uploaded().as_millis() >= cutoff {
+                    continue;
+                }
+                let key = object.key();
+                if let Some(id) = staging_owner(&key) {
+                    let owned = match protected_jobs.get(id) {
+                        Some(owned) => *owned,
+                        None => {
+                            // Failed jobs can be retried with the same ID. Their artifacts
+                            // are removed under the coordinator's terminal cleanup fence.
+                            let owned = db
+                                .sql(
+                                    "SELECT 1 AS owned FROM jobs WHERE id = ? AND
+                                 (cleanup = 1 OR state NOT IN ('completed', 'deleted'))",
+                                    &[id.into()],
+                                )?
+                                .first::<u8>(Some("owned"))
+                                .await?
+                                .is_some();
+                            protected_jobs.insert(id.to_owned(), owned);
+                            owned
+                        }
+                    };
+                    if owned {
+                        continue;
+                    }
+                }
+                expired.push(key);
+            }
+            if !expired.is_empty() {
+                staging.delete_multiple(expired).await?;
+            }
+            cursor = page.cursor();
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn staging_owner(key: &str) -> Option<&str> {
+    let id = if let Some(index) = key.strip_prefix(INDEX_PREFIX) {
+        index.strip_suffix(".nzb")?
+    } else {
+        // Existing artifact scopes append a hyphen and a stage name to the job ID.
+        let scope = key.strip_prefix(ARTIFACT_PREFIX)?.split_once('/')?.0;
+        scope.rsplit_once('-')?.0
+    };
+    valid_id(id).then_some(id)
+}

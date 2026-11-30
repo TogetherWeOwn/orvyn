@@ -25,6 +25,7 @@ use crate::{
     db::{Db, Journal},
     download, error,
     runtime::{step, step_with_timeout, WorkflowStep},
+    staging,
 };
 
 mod direct;
@@ -44,10 +45,6 @@ struct PartReceipt {
     cursor: download::Cursor,
     etag: Option<String>,
     done: bool,
-}
-
-pub fn index_key(id: &str) -> String {
-    format!("_indexes/{id}.nzb")
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +85,7 @@ pub struct Phase<'a> {
     pub id: &'a str,
     pub cancel: CancellationToken,
     store: R2Store,
+    env: &'a Env,
 }
 
 impl Phase<'_> {
@@ -121,11 +119,7 @@ impl Phase<'_> {
     }
 
     async fn index(&self) -> Result<NzbDocument> {
-        let object = self
-            .store
-            .0
-            .get(index_key(self.id))
-            .execute()
+        let object = staging::read_index(self.env, &self.store.0, self.id)
             .await?
             .ok_or_else(|| error("missing NZB index"))?;
         if object.size() > MAX_INDEX as u64 {
@@ -163,6 +157,7 @@ impl Pipeline {
             id: &self.id,
             cancel: CancellationToken::new(),
             store: R2Store(self.env.bucket("STAGING")?),
+            env: &self.env,
         };
         let watch = async {
             loop {

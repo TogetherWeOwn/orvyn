@@ -679,6 +679,8 @@ try {
   const failed = await finished(retry);
   assert.equal(failed.status, "Failed");
   assert.match(failed.fail_message, /missing or damaged/);
+  assert.deepEqual((await staging.list()).objects, []);
+  assert.ok(await bucket.head(`_indexes/${retry}.nzb`));
   const failureDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-failed`));
   assert.equal(signed(failureDelivery).failure, failed.fail_message);
   await api(`/api?mode=retry&value=${retry}`);
@@ -692,12 +694,14 @@ try {
   assert.equal(signed(retryDelivery).event, "download.completed");
   assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
   assert.equal(await staging.head(`_indexes/${retry}.nzb`), null);
+  assert.equal(await bucket.head(`_indexes/${retry}.nzb`), null);
 
   const expired = await add("Expired workflow", ["expired-article"], 0, "", {
     pp: "0", password: "expiry-fixture",
   });
   assert.equal((await finished(expired)).status, "Failed");
-  assert.ok(await staging.head(`_indexes/${expired}.nzb`));
+  assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
+  assert.ok(await bucket.head(`_indexes/${expired}.nzb`));
   const retained = await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(expired).first();
   assert.ok(retained.sealed_password);
   // A finished job may outlive its instance. Point at an instance ID that does not exist.
@@ -709,6 +713,22 @@ try {
   });
   assert.equal(removed.sealed_password, null);
   assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
+  assert.equal(await bucket.head(`_indexes/${expired}.nzb`), null);
+
+  const held = await add("Held for orphan sweep", ["orphan-sweep"], -2);
+  const heldIndex = `_indexes/${held}.nzb`;
+  const heldArtifact = `_staging/${held}-d0/file`;
+  const orphanId = `job-${randomBytes(16).toString("base64url")}`;
+  const orphans = [`_indexes/${orphanId}.nzb`, `_staging/${orphanId}-d0/file`, "_benchmarks/interrupted"];
+  await Promise.all([...orphans, heldArtifact].map((key) => staging.put(key, "fixture")));
+  const control = await mf.getWorker("control");
+  const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
+  assert.equal((await runSweep(Date.now())).outcome, "ok");
+  assert.ok(await staging.head(orphans[0]));
+  assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).outcome, "ok");
+  assert.deepEqual((await staging.list()).objects.map(({ key }) => key), [heldIndex, heldArtifact]);
+  await api(`/api?mode=queue&name=delete&value=${held}`);
+  await until(async () => (await staging.list()).objects.length === 0);
 
   if (process.env.NZB_SMOKE_ACTIVE === "1") {
     const paused = await add("Active pause", ["paused"], 0);
