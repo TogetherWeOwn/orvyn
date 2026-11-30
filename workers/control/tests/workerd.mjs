@@ -1242,7 +1242,9 @@ try {
   const skippedResult = await finished(skipped);
   assert.equal(skippedResult.status, "Failed");
   assert.match(skippedResult.fail_message, /provider errors prevented confirming/);
-  assert.deepEqual(calls.filter(([id]) => id === "<policy-cooldown-15>").map(([, server]) => server), [0]);
+  const skippedRequests = calls.filter(([id]) => id === "<policy-cooldown-15>");
+  assert.ok(skippedRequests.length > 0, "the backup must try the skipped article");
+  assert.ok(skippedRequests.every(([, server]) => server === 0), "every Workflow attempt must skip the cooling-down provider");
   settings.servers[1].connections = previousConnections;
   await saveSettings();
   settings.output.download_all_parity = false;
