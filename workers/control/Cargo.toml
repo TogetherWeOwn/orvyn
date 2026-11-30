@@ -29,6 +29,7 @@ nzb-storage = { path = "../../crates/storage" }
 roxmltree = "0.21"
 regex = "1"
 percent-encoding = "2"
+pbkdf2 = "0.13"
 md-5 = "0.11"
 futures-channel = "0.3"
 nzb-window = { path = "../../crates/window" }

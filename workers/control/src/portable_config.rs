@@ -1,10 +1,7 @@
 use aes_gcm::{Aes256Gcm, KeyInit};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{CryptoKey, WorkerGlobalScope};
+use sha2::Sha256;
 use worker::{Env, Request, Response, Result};
 
 use crate::{
@@ -16,12 +13,16 @@ use crate::{
 };
 
 const ARCHIVE_CONTEXT: &[u8] = b"portable-configuration/v1";
+const KDF: &str = "pbkdf2-sha256";
+const ITERATIONS: u32 = 600_000;
 const MAX_REQUEST: usize = 96 * 1024;
 const MAX_PLAINTEXT: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct Archive {
     version: u8,
+    kdf: String,
+    iterations: u32,
     salt: String,
     ciphertext: String,
 }
@@ -32,30 +33,10 @@ struct Transfer {
     archive: Option<Archive>,
 }
 
-async fn cipher(passphrase: &str, salt: &[u8; 16]) -> Result<Aes256Gcm> {
-    let global: WorkerGlobalScope = js_sys::global().unchecked_into();
-    let subtle = global.crypto()?.subtle();
-    let key = JsFuture::from(subtle.import_key_with_str(
-        "raw",
-        &Uint8Array::from(passphrase.as_bytes()),
-        "PBKDF2",
-        false,
-        &Array::of1(&"deriveBits".into()),
-    )?)
-    .await?
-    .dyn_into::<CryptoKey>()?;
-    let parameters = Object::new();
-    Reflect::set(&parameters, &"name".into(), &"PBKDF2".into())?;
-    Reflect::set(&parameters, &"hash".into(), &"SHA-256".into())?;
-    Reflect::set(
-        &parameters,
-        &"salt".into(),
-        &Uint8Array::from(salt.as_slice()),
-    )?;
-    Reflect::set(&parameters, &"iterations".into(), &600_000.into())?;
-    let bits = JsFuture::from(subtle.derive_bits_with_object(&parameters, &key, 256)?).await?;
-    Aes256Gcm::new_from_slice(&Uint8Array::new(&bits).to_vec())
-        .map_err(|_| error("Could not derive configuration archive key"))
+fn cipher(passphrase: &str, salt: &[u8; 16]) -> Aes256Gcm {
+    // Deployed Workers cap WebCrypto PBKDF2 below the archive work factor.
+    let key = pbkdf2::pbkdf2_hmac_array::<Sha256, 32>(passphrase.as_bytes(), salt, ITERATIONS);
+    Aes256Gcm::new(&key.into())
 }
 
 pub async fn transfer(mut req: Request, env: &Env, db: &Db, importing: bool) -> Result<Response> {
@@ -71,7 +52,9 @@ pub async fn transfer(mut req: Request, env: &Env, db: &Db, importing: bool) -> 
 
     let previous = config::sealed_current(db).await?;
     if importing {
-        let Some(archive) = input.archive.filter(|archive| archive.version == 1) else {
+        let Some(archive) = input.archive.filter(|archive| {
+            archive.version == 1 && archive.kdf == KDF && archive.iterations == ITERATIONS
+        }) else {
             return failure("Use a version 1 configuration archive", 400);
         };
         let Some(salt) = STANDARD
@@ -81,7 +64,7 @@ pub async fn transfer(mut req: Request, env: &Env, db: &Db, importing: bool) -> 
         else {
             return failure("Invalid configuration archive", 400);
         };
-        let cipher = cipher(&input.passphrase, &salt).await?;
+        let cipher = cipher(&input.passphrase, &salt);
         let Ok(clear) = config::unseal_with(&cipher, &archive.ciphertext, ARCHIVE_CONTEXT) else {
             return failure("Archive or passphrase is invalid", 400);
         };
@@ -104,9 +87,11 @@ pub async fn transfer(mut req: Request, env: &Env, db: &Db, importing: bool) -> 
     if bytes.len() > MAX_PLAINTEXT {
         return failure("Configuration exceeds the size limit", 413);
     }
-    let cipher = cipher(&input.passphrase, &salt).await?;
+    let cipher = cipher(&input.passphrase, &salt);
     let archive = Archive {
         version: 1,
+        kdf: KDF.into(),
+        iterations: ITERATIONS,
         salt: STANDARD.encode(salt),
         ciphertext: config::seal_with(&cipher, &bytes, ARCHIVE_CONTEXT)?,
     };

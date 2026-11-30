@@ -1081,6 +1081,7 @@ dependencies = [
  "nzb-transport",
  "nzb-unpack",
  "nzb-window",
+ "pbkdf2",
  "percent-encoding",
  "regex",
  "roxmltree",

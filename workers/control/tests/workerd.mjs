@@ -948,12 +948,15 @@ try {
 
   const passphrase = randomBytes(24).toString("base64url");
   const archive = await api("/api/admin/configuration/export", { method: "POST", body: JSON.stringify({ passphrase }) });
-  assert.deepEqual(Object.keys(archive).sort(), ["ciphertext", "salt", "version"]);
+  assert.deepEqual(Object.keys(archive).sort(), ["ciphertext", "iterations", "kdf", "salt", "version"]);
+  assert.equal(archive.kdf, "pbkdf2-sha256");
+  assert.equal(archive.iterations, 600000);
   assert.ok(!JSON.stringify(archive).includes("fixture-user"));
   const importConfiguration = (passphrase, archive) => ({
     method: "POST", body: JSON.stringify({ passphrase, archive }), headers: { "X-API-Key": key },
   });
   assert.equal((await request("/api/admin/configuration/import", importConfiguration("a different fixture phrase", archive))).status, 400);
+  assert.equal((await request("/api/admin/configuration/import", importConfiguration(passphrase, { ...archive, iterations: 1 }))).status, 400);
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   assert.equal((await request("/api/admin/configuration/import", importConfiguration(passphrase, archive))).status, 423);
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: false }) });

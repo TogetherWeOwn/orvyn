@@ -675,7 +675,7 @@ assertions with no subject. With a map set, unlisted identities are denied.
 Without it, the existing Access and full-key administration behavior applies.
 Admins manage settings. Operators can read and operate the queue. Readers can
 read queue, history and compatibility metadata. Submitters can only add NZBs.
-The interactive Settings dashboard is for admins.
+The interactive dashboard requires the admin role and the current full key.
 
 The current full key is required to rotate credentials. The first full key is
 the deployment's `API_KEY` secret. The admin can rotate it in Settings or by
@@ -704,13 +704,14 @@ record that recovery alongside the audit before changing the credential row.
 
 Settings export uses AES-256-GCM and PBKDF2-SHA-256 (600,000 iterations) with a
 fresh salt and nonce. Keep the passphrase separate from the archive and use
-it to import into either the same deployment or another deployment. Import
+it to import into either the same deployment or another deployment. The
+archive declares the derivation algorithm and work factor. Import
 checks settings validity and uses the existing settings lock and compare-and-
 swap. The archive covers Worker-managed settings and saved integration
 credentials. It excludes Access policy, Worker secrets, API keys and jobs.
 
-Authenticated administrative changes record signed intent before dispatch
-and a signed HTTP outcome after return. A missing outcome means the result
+Settings changes, configuration transfers, provider controls and credential
+changes record signed intent before dispatch and a signed HTTP outcome after return. A missing outcome means the result
 could not be recorded. Settings shows the most recent 200 records. Signatures
 use HMAC-SHA-256 with a domain-separated key from `CONFIG_KEY`. The signed
 data contains an opaque Access actor ID, action label, timestamp and outcome.
