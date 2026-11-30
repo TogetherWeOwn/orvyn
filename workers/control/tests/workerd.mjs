@@ -220,7 +220,7 @@ function segment(id) {
 
 async function articles(request) {
   if (new URL(request.url).pathname === "/provider") {
-    return (await mf.getFetcher("provider-controls")).fetch(request);
+    return (await mf.getWorker("provider-controls")).fetch(request);
   }
   const { ids, server } = await request.json();
   for (const id of ids) calls.push([id, server]);
