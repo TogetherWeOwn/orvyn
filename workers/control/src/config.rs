@@ -12,6 +12,8 @@ use worker::{Env, Result};
 
 use crate::{db::Db, error};
 
+pub const MAX_SERVERS: usize = 8;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Login {
@@ -39,6 +41,8 @@ pub struct Server {
     pub host: String,
     pub port: u16,
     pub connections: u8,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
     #[serde(default)]
     pub tier: u8,
     #[serde(default)]
@@ -248,20 +252,46 @@ pub enum ScheduleAction {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct BandwidthSchedule {
     pub days: Vec<u8>,
-    pub start_hour: u8,
-    pub end_hour: u8,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_hour: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_hour: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_minute: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_minute: Option<u16>,
     pub action: ScheduleAction,
     #[serde(default)]
     pub bytes_per_second: u32,
 }
 
 impl BandwidthSchedule {
-    fn matches(&self, day: u8, hour: u8) -> bool {
-        if self.start_hour < self.end_hour {
-            self.days.contains(&day) && (self.start_hour..self.end_hour).contains(&hour)
+    fn window(&self) -> Option<(u16, u16)> {
+        match (
+            self.start_minute,
+            self.end_minute,
+            self.start_hour,
+            self.end_hour,
+        ) {
+            (Some(start), Some(end), None, None) => Some((start, end)),
+            (None, None, Some(start), Some(end)) => {
+                Some((u16::from(start) * 60, u16::from(end) * 60))
+            }
+            _ => None,
+        }
+    }
+
+    fn matches(&self, day: u8, minute: u16) -> bool {
+        let Some((start, end)) = self.window().filter(|_| self.enabled) else {
+            return false;
+        };
+        if start < end {
+            self.days.contains(&day) && (start..end).contains(&minute)
         } else {
-            (hour >= self.start_hour && self.days.contains(&day))
-                || (hour < self.end_hour && self.days.contains(&((day + 6) % 7)))
+            (minute >= start && self.days.contains(&day))
+                || (minute < end && self.days.contains(&((day + 6) % 7)))
         }
     }
 }
@@ -305,6 +335,30 @@ pub struct Settings {
     pub propagation_delay_seconds: u32,
     #[serde(default)]
     pub output: crate::output::Policy,
+    #[serde(default)]
+    pub scheduled_actions: Vec<crate::scheduler::Rule>,
+    #[serde(default)]
+    pub monthly_quota_bytes: u64,
+    #[serde(default)]
+    pub alerts: DashboardAlerts,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DashboardAlerts {
+    pub failures: bool,
+    pub completions: bool,
+    pub categories: Vec<String>,
+}
+
+impl Default for DashboardAlerts {
+    fn default() -> Self {
+        Self {
+            failures: true,
+            completions: false,
+            categories: Vec::new(),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -324,6 +378,9 @@ impl Default for Settings {
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
             output: crate::output::Policy::default(),
+            scheduled_actions: Vec::new(),
+            monthly_quota_bytes: 0,
+            alerts: DashboardAlerts::default(),
         }
     }
 }
@@ -337,6 +394,14 @@ pub fn valid_category(category: &str) -> bool {
 }
 
 impl Settings {
+    pub fn server_enabled(&self, server: &Server) -> bool {
+        let host = server.host_key();
+        self.servers
+            .iter()
+            .find(|candidate| candidate.port == server.port && candidate.host_key() == host)
+            .map_or(server.enabled, |candidate| candidate.enabled)
+    }
+
     pub fn bandwidth(&self, limit: Option<i64>, now_ms: u64) -> Bandwidth {
         let percent = limit
             .filter(|rate| *rate < 0)
@@ -349,12 +414,12 @@ impl Settings {
             _ => self.global_bytes_per_second,
         };
         let day = ((now_ms / 86_400_000 + 4) % 7) as u8;
-        let hour = ((now_ms / 3_600_000) % 24) as u8;
+        let minute = ((now_ms / 60_000) % 1_440) as u16;
         let schedule = self
             .bandwidth_schedules
             .iter()
             .rev()
-            .find(|rule| rule.matches(day, hour));
+            .find(|rule| rule.matches(day, minute));
         let bytes_per_second = match schedule {
             Some(rule) if matches!(rule.action, ScheduleAction::Throttle) => {
                 if base == 0 {
@@ -386,6 +451,30 @@ impl Settings {
         }
     }
 
+    pub fn next_bandwidth_edge(&self, now_ms: u64) -> Option<u64> {
+        use crate::scheduler::{week_minute, DAY_MINUTES, MINUTE_MS, WEEK_MINUTES};
+
+        let current = now_ms / MINUTE_MS;
+        let week_position = week_minute(current);
+        self.bandwidth_schedules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .filter_map(|rule| Some((rule, rule.window()?)))
+            .flat_map(|(rule, (start, end))| {
+                let start = u64::from(start);
+                let end = u64::from(end);
+                let end = if end < start { end + DAY_MINUTES } else { end };
+                rule.days.iter().flat_map(move |day| {
+                    let base = u64::from(*day) * DAY_MINUTES;
+                    [base + start, base + end]
+                })
+            })
+            .map(|edge| (edge + WEEK_MINUTES - week_position) % WEEK_MINUTES)
+            .filter(|offset| *offset != 0)
+            .min()
+            .map(|offset| (current + offset) * MINUTE_MS)
+    }
+
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
         if self.propagation_delay_seconds > 7 * 24 * 60 * 60 {
             return Err("Set a propagation delay of up to seven days");
@@ -395,20 +484,30 @@ impl Settings {
                 rule.days.is_empty()
                     || rule.days.len() > 7
                     || rule.days.iter().any(|day| *day > 6)
-                    || rule.start_hour > 23
-                    || rule.end_hour > 24
-                    || rule.start_hour == rule.end_hour
+                    || !rule
+                        .window()
+                        .is_some_and(|(start, end)| start < 1_440 && end <= 1_440 && start != end)
                     || (matches!(rule.action, ScheduleAction::Throttle)
                         && rule.bytes_per_second == 0)
             })
         {
             return Err(
-                "Use up to 32 bandwidth schedules with valid UTC hours, weekdays and limits",
+                "Use up to 32 bandwidth schedules with valid UTC times, weekdays and limits",
             );
         }
         if self.categories.len() > 40 || self.categories.iter().any(|name| !valid_category(name)) {
             return Err("Enter up to 40 categories using letters, numbers, underscores or hyphens");
         }
+        if self.alerts.categories.len() > 40
+            || self
+                .alerts
+                .categories
+                .iter()
+                .any(|category| category != "default" && !self.categories.contains(category))
+        {
+            return Err("Choose configured categories for dashboard alerts");
+        }
+        crate::scheduler::validate(self)?;
         for (category, rule) in &self.category_rules {
             if !self.categories.contains(category)
                 || !(-2..=3).contains(&rule.priority)
@@ -442,7 +541,7 @@ impl Settings {
         {
             return Err("Enter an absolute completed download path");
         }
-        if self.servers.len() > 8 {
+        if self.servers.len() > MAX_SERVERS {
             return Err("Configure up to eight Usenet servers");
         }
         let mut endpoints = std::collections::BTreeSet::new();
@@ -656,13 +755,14 @@ pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
     serde_json::from_slice(&bytes).map_err(|_| error("invalid stored configuration"))
 }
 
+pub async fn sealed_current(db: &Db) -> Result<Option<String>> {
+    db.0.prepare("SELECT sealed FROM configuration WHERE id = 1")
+        .first(Some("sealed"))
+        .await
+}
+
 pub async fn current(env: &Env, db: &Db) -> Result<Settings> {
-    decode(
-        env,
-        db.0.prepare("SELECT sealed FROM configuration WHERE id = 1")
-            .first(Some("sealed"))
-            .await?,
-    )
+    decode(env, sealed_current(db).await?)
 }
 
 pub async fn sealed_snapshot(db: &Db, id: &str) -> Result<Option<String>> {
@@ -682,12 +782,9 @@ pub async fn snapshot(env: &Env, db: &Db, id: &str) -> Result<Settings> {
     decode(env, sealed_snapshot(db, id).await?)
 }
 
-pub async fn save(env: &Env, db: &Db, settings: &Settings) -> Result<()> {
+pub fn encode(env: &Env, settings: &Settings) -> Result<String> {
     let data = serde_json::to_vec(settings).map_err(|_| error("invalid configuration"))?;
-    let sealed = seal(env, &data, &[])?;
-    db.sql("INSERT INTO configuration VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed",
-        &[sealed.into()])?.run().await?;
-    Ok(())
+    seal(env, &data, &[])
 }
 
 pub async fn live_bandwidth(env: &Env, db: &Db) -> Result<Bandwidth> {

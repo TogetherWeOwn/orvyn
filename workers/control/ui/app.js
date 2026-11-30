@@ -1,5 +1,5 @@
 const byId = (id) => document.getElementById(id);
-const tabs = ["queue", "history", "benchmarks", "settings"];
+const tabs = ["queue", "history", "warnings", "benchmarks", "settings"];
 const unlock = byId("unlock");
 const add = byId("add");
 const settings = byId("settings-form");
@@ -15,6 +15,10 @@ let serverCount = 0;
 let editing;
 let benchmarksRefreshing = false;
 let benchmarksUpdated = 0;
+let revision;
+let admin;
+let panelRequest = 0;
+let panelUpdated = 0;
 
 function notice(text, error = false) {
   const element = byId("notice");
@@ -22,15 +26,26 @@ function notice(text, error = false) {
   element.toggleAttribute("data-error", error);
 }
 
-async function api(path, { method = "GET", body } = {}) {
-  const headers = new Headers({ "X-API-Key": key });
+async function api(path, { method = "GET", body, headers: supplied, readHeaders } = {}) {
+  const headers = new Headers(supplied);
+  headers.set("X-API-Key", key);
   if (typeof body === "string") headers.set("Content-Type", "application/json");
   const response = await fetch(path, { method, body, headers, cache: "no-store" });
   const result = await response.json();
   if (!response.ok || result.status === false) {
     throw new Error(result.error || "The request failed.");
   }
+  readHeaders?.(response.headers);
   return result;
+}
+
+async function getSettings() {
+  const current = generation;
+  return api("/api/settings", {
+    readHeaders: (headers) => {
+      if (current === generation) revision = headers.get("x-settings-revision");
+    },
+  });
 }
 
 function mode(params, options = {}) {
@@ -47,6 +62,7 @@ function showPage(focus = false) {
     else link.removeAttribute("aria-current");
   }
   if (key && page === "benchmarks") loadBenchmarks();
+  if (key && (page === "settings" || page === "warnings")) loadPanel(page);
   if (focus && key && hash !== "main") byId(`${page}-heading`).focus();
 }
 
@@ -54,14 +70,27 @@ function lock() {
   generation += 1;
   key = "";
   data = undefined;
+  admin = undefined;
+  revision = undefined;
+  panelRequest += 1;
+  panelUpdated = 0;
   settings.reset();
   add.reset();
   speed.reset();
   benchmarksUpdated = 0;
   byId("benchmark-result").textContent = "";
+  byId("history-search").value = "";
+  byId("history-state").value = "";
+  byId("settings-fields").disabled = false;
+  for (const id of ["server-stats", "warning-items", "warnings-status", "server-stats-status", "admin-access",
+    "settings-lock-status", "backup-status", "quota-status"]) byId(id).replaceChildren();
+  for (const id of ["settings-lock", "backup-settings", "restore-settings", "post-processing-pause", "quota-toggle"]) {
+    byId(id).disabled = true;
+  }
+  byId("access-logout").hidden = true;
   if (editor.open) editor.close();
   toggleSource();
-  for (const id of ["servers", "category-rules", "feeds", "passwords", "webhooks", "schedules"]) {
+  for (const id of ["servers", "category-rules", "feeds", "passwords", "webhooks", "schedules", "scheduled-actions"]) {
     byId(id).replaceChildren();
   }
   byId("queue-rows").replaceChildren();
@@ -94,7 +123,7 @@ function submit(form, action) {
 submit(unlock, async () => {
   key = byId("api-key").value;
   try {
-    const [jobs, config] = await Promise.all([api("/api/jobs"), api("/api/settings")]);
+    const [jobs, config] = await Promise.all([api("/api/jobs"), getSettings()]);
     fillSettings(config);
     render(jobs);
   } catch (error) {
@@ -260,6 +289,16 @@ function jobRow(job, history, paused) {
       actions.append(jobAction("Cancel", "delete", job, false));
     }
   }
+  for (const [element, label] of [[status, history ? "Result" : "State"],
+    [detail, history ? "Finished" : "Progress"], [actions, "Actions"]]) {
+    element.setAttribute("role", "cell");
+    const caption = cell("span", label);
+    caption.className = "phone-label";
+    caption.setAttribute("aria-hidden", "true");
+    element.prepend(caption);
+  }
+  row.setAttribute("role", "row");
+  title.setAttribute("role", "rowheader");
   row.append(title, status, detail, actions);
   return row;
 }
@@ -272,7 +311,7 @@ function renderRows(id, jobs, history, paused) {
   const rows = jobs.map((job) => jobRow(job, history, paused));
   if (rows.length === 0) {
     const row = document.createElement("tr");
-    const empty = cell("td", history ? "No finished downloads yet." : "The queue is empty.");
+    const empty = cell("td", history ? "No matching finished downloads." : "The queue is empty.");
     empty.colSpan = 4;
     empty.className = "empty";
     row.append(empty);
@@ -286,12 +325,23 @@ function renderRows(id, jobs, history, paused) {
   }
 }
 
+function renderHistory(history) {
+  const query = byId("history-search").value.trim().toLocaleLowerCase();
+  const state = byId("history-state").value;
+  const matching = history.filter((job) => (!state || job.state === state)
+    && [job.name, job.category].some((text) => text.toLocaleLowerCase().includes(query)));
+  renderRows("history-rows", matching, true, false);
+}
+
+byId("history-search").addEventListener("input", () => renderHistory(data.history));
+byId("history-state").addEventListener("change", () => renderHistory(data.history));
+
 function render(jobs) {
   if (!data || data.paused !== jobs.paused || JSON.stringify(data.queue) !== JSON.stringify(jobs.queue)) {
     renderRows("queue-rows", jobs.queue, false, jobs.paused);
   }
   if (!data || JSON.stringify(data.history) !== JSON.stringify(jobs.history)) {
-    renderRows("history-rows", jobs.history, true, false);
+    renderHistory(jobs.history);
   }
   data = jobs;
   byId("active-count").textContent = jobs.queue.filter((job) => job.state === "active" && !jobs.paused).length;
@@ -315,6 +365,11 @@ async function refresh() {
     if (current === generation) {
       render(jobs);
       if (!byId("benchmarks").hidden && Date.now() - benchmarksUpdated > 30_000) loadBenchmarks();
+      if (Date.now() - panelUpdated > 15_000) {
+        for (const page of ["settings", "warnings"]) {
+          if (!byId(page).hidden) loadPanel(page);
+        }
+      }
     }
   } catch (error) {
     if (current === generation) notice(error.message, true);
@@ -390,11 +445,12 @@ function addServer(server) {
     radio.checked = radio.value === (server?.transport.mode ?? "direct_tls");
   }
   if (server) {
+    get("enabled").checked = server.enabled;
     get("host").value = server.host;
     get("port").value = server.port;
     get("connections").value = server.connections;
     get("tier").value = server.tier;
-    get("rate").value = Math.floor(server.bytes_per_second / 1024);
+    get("rate").value = server.bytes_per_second / 1024;
     get("username").value = server.login.username;
     if (server.transport.mode === "socks5") {
       get("proxy_host").value = server.transport.proxy.host;
@@ -411,11 +467,13 @@ function addServer(server) {
     const next = item.nextElementSibling || item.previousElementSibling;
     item.remove();
     showServerEmpty();
+    updateActionTargets();
     (next?.querySelector('input[name="host"]') || byId("add-server")).focus();
   });
   toggleProxy();
   byId("servers").append(item);
   showServerEmpty();
+  updateActionTargets();
   return get("host");
 }
 
@@ -433,9 +491,17 @@ function fillSettings(config) {
   for (const server of config.servers) addServer(server);
   showServerEmpty();
   settings.elements.global_bandwidth.value = config.global_bytes_per_second / 1024;
+  settings.elements.propagation_delay_seconds.value = config.propagation_delay_seconds;
+  settings.elements.monthly_quota.value = config.monthly_quota_bytes / 1024 ** 3;
+  settings.elements.alert_failures.checked = config.alerts.failures;
+  settings.elements.alert_completions.checked = config.alerts.completions;
+  settings.elements.alert_categories.value = config.alerts.categories.join(", ");
   byId("schedules").replaceChildren();
   byId("add-schedule").disabled = false;
   for (const schedule of config.bandwidth_schedules) addSchedule(schedule);
+  byId("scheduled-actions").replaceChildren();
+  byId("add-action").disabled = false;
+  for (const rule of config.scheduled_actions) addScheduledAction(rule);
   fillIntegrations(config);
   fillOutput(config.output);
   const category = byId("category");
@@ -444,7 +510,10 @@ function fillSettings(config) {
   if ([...category.options].some((option) => option.value === selected)) category.value = selected;
 }
 
-settings.addEventListener("change", toggleDestination);
+settings.addEventListener("change", (event) => {
+  toggleDestination();
+  if (["host", "port", "categories"].includes(event.target.name)) updateActionTargets();
+});
 byId("add-server").addEventListener("click", () => addServer().focus());
 submit(settings, async () => {
   const fields = new FormData(settings);
@@ -466,7 +535,8 @@ submit(settings, async () => {
     return {
       host: val("host").trim(), port: +val("port"), connections: +val("connections"),
       tier: +val("tier"),
-      bytes_per_second: +val("rate") * 1024, transport,
+      enabled: input(item, "enabled").checked,
+      bytes_per_second: Math.round(+val("rate") * 1024), transport,
       login: { username: val("username"), password: val("password") },
     };
   });
@@ -475,7 +545,15 @@ submit(settings, async () => {
     categories: categoryNames(),
     category_rules: readCategoryRules(),
     global_bytes_per_second: Math.round(+fields.get("global_bandwidth") * 1024),
+    propagation_delay_seconds: +fields.get("propagation_delay_seconds"),
+    monthly_quota_bytes: Math.round(+fields.get("monthly_quota") * 1024 ** 3),
     bandwidth_schedules: [...byId("schedules").children].map(readSchedule),
+    scheduled_actions: [...byId("scheduled-actions").children].map(readScheduledAction),
+    alerts: {
+      failures: fields.has("alert_failures"),
+      completions: fields.has("alert_completions"),
+      categories: commaList(fields.get("alert_categories")),
+    },
     reject_duplicates: fields.has("reject_duplicates"),
     output: readOutput(),
     feeds: [...byId("feeds").children].map(readFeed),
@@ -486,9 +564,11 @@ submit(settings, async () => {
     throw new Error("Clear saved passwords or enter a replacement list.");
   }
   if (fields.has("clear_passwords") || passwords.length) config.passwords = passwords;
-  await api("/api/settings", { method: "PUT", body: JSON.stringify(config) });
-  fillSettings(await api("/api/settings"));
-  notice("Settings saved.");
+  const current = generation;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(config), headers: { "X-Settings-Revision": revision } });
+  if (current !== generation) return;
+  await reloadSettings();
+  if (current === generation) notice("Settings saved.");
 });
 
 function input(row, name) {
@@ -581,7 +661,11 @@ byId("preview-sort").addEventListener("click", async (event) => {
 });
 
 function categoryNames() {
-  return [...new Set(settings.elements.categories.value.split(",").map((value) => value.trim()).filter(Boolean))];
+  return commaList(settings.elements.categories.value);
+}
+
+function commaList(text) {
+  return [...new Set(text.split(",").map((value) => value.trim()).filter(Boolean))];
 }
 
 function readCategoryRules() {
@@ -633,15 +717,38 @@ function listRow(list, name, addButton, limit, minimum = 0) {
   return row;
 }
 
+function setDays(row, selected) {
+  row.querySelector(".weekdays").replaceWith(template("weekdays"));
+  const days = [...row.querySelectorAll('[name="schedule_day"]')];
+  for (const day of days) day.checked = selected?.includes(+day.value) ?? true;
+}
+
+function getDays(row) {
+  const days = [...row.querySelectorAll('[name="schedule_day"]:checked')].map((day) => +day.value);
+  if (!days.length) throw new Error("Select at least one weekday for each schedule.");
+  return days;
+}
+
+function timeValue(minutes) {
+  const hour = Math.floor(minutes / 60) % 24;
+  const minute = minutes % 60;
+  return [hour, minute].map((value) => String(value).padStart(2, "0")).join(":");
+}
+
+function minutesOf(time) {
+  const [hour, minute] = time.split(":").map(Number);
+  return hour * 60 + minute;
+}
+
 function addSchedule(schedule = {}) {
   const row = listRow(byId("schedules"), "schedule", byId("add-schedule"), 32);
   const action = input(row, "schedule_action");
   const rate = input(row, "schedule_rate");
-  const days = [...row.querySelectorAll('[name="schedule_day"]')];
-  for (const day of days) day.checked = schedule.days?.includes(+day.value) ?? true;
+  setDays(row, schedule.days);
+  input(row, "enabled").checked = schedule.enabled ?? true;
   action.value = schedule.action ?? "throttle";
-  input(row, "start_hour").value = schedule.start_hour ?? 0;
-  input(row, "end_hour").value = schedule.end_hour ?? 24;
+  input(row, "start_time").value = timeValue(schedule.start_minute ?? (schedule.start_hour ?? 0) * 60);
+  input(row, "end_time").value = timeValue(schedule.end_minute ?? (schedule.end_hour ?? 24) * 60);
   rate.value = schedule.bytes_per_second ? schedule.bytes_per_second / 1024 : "";
   const toggleRate = () => {
     rate.disabled = action.value !== "throttle";
@@ -649,17 +756,231 @@ function addSchedule(schedule = {}) {
   };
   action.addEventListener("change", toggleRate);
   toggleRate();
-  return days[0];
+  return input(row, "start_time");
 }
 
 function readSchedule(row) {
   return {
-    days: [...row.querySelectorAll('[name="schedule_day"]:checked')].map((day) => +day.value),
-    start_hour: +input(row, "start_hour").value,
-    end_hour: +input(row, "end_hour").value,
+    days: getDays(row),
+    enabled: input(row, "enabled").checked,
+    start_minute: minutesOf(input(row, "start_time").value),
+    end_minute: minutesOf(input(row, "end_time").value) || 1440,
     action: input(row, "schedule_action").value,
     bytes_per_second: input(row, "schedule_rate").disabled ? 0 : Math.round(+input(row, "schedule_rate").value * 1024),
   };
+}
+
+function serverTarget(host, port) {
+  return JSON.stringify([host.trim().toLowerCase().replace(/\.+$/, ""), Number(port)]);
+}
+
+function actionOptions(select, choices, selected, prompt) {
+  const options = [new Option(prompt, ""), ...choices.map(([value, label]) => new Option(label, value))];
+  if (selected && !choices.some(([value]) => value === selected)) {
+    options.push(new Option("Unavailable. Choose a new target.", selected));
+  }
+  select.replaceChildren(...options);
+  select.value = selected;
+  if (select.selectedIndex === -1) select.value = "";
+}
+
+function updateActionTargets() {
+  const rows = byId("scheduled-actions").children;
+  if (!rows.length) return;
+  const servers = [...byId("servers").children].flatMap((row) => {
+    const host = input(row, "host").value.trim();
+    const port = input(row, "port").value;
+    return host && port ? [[serverTarget(host, port), `${host}:${port}`]] : [];
+  });
+  const categories = [...new Set(["default", ...categoryNames()])]
+    .map((name) => [name, name === "default" ? "Default" : name]);
+  for (const row of rows) {
+    const server = input(row, "action_server");
+    const category = input(row, "action_category");
+    actionOptions(server, servers, server.value, "Choose a server");
+    actionOptions(category, categories, category.value, "Choose a category");
+  }
+}
+
+function addScheduledAction(rule = {}) {
+  const row = listRow(byId("scheduled-actions"), "action", byId("add-action"), 32);
+  const type = input(row, "action");
+  const time = input(row, "action_time");
+  setDays(row, rule.days);
+  input(row, "enabled").checked = rule.enabled ?? true;
+  time.value = timeValue(rule.minute ?? 0);
+  type.value = rule.action ?? "pause_downloads";
+  input(row, "priority").value = rule.priority ?? 0;
+  input(row, "age_days").value = rule.age_days ?? 30;
+  const server = input(row, "action_server");
+  const category = input(row, "action_category");
+  if (rule.host) server.append(new Option("", serverTarget(rule.host, rule.port), true, true));
+  if (rule.category) category.append(new Option("", rule.category, true, true));
+  updateActionTargets();
+  const toggleTarget = () => {
+    const target = type.value.split("_").at(-1);
+    for (const [kind, name] of Object.entries({
+      server: "action_server", category: "action_category", priority: "priority",
+      age: "age_days",
+    })) {
+      const control = input(row, name);
+      control.disabled = kind !== target && !(kind === "age" && ["completed", "failed"].includes(target));
+      control.closest("label").hidden = control.disabled;
+    }
+  };
+  type.addEventListener("change", toggleTarget);
+  toggleTarget();
+  return time;
+}
+
+function readScheduledAction(row) {
+  const action = input(row, "action").value;
+  const rule = {
+    days: getDays(row),
+    enabled: input(row, "enabled").checked,
+    minute: minutesOf(input(row, "action_time").value),
+    action,
+  };
+  const server = input(row, "action_server");
+  const category = input(row, "action_category");
+  const priority = input(row, "priority");
+  const age = input(row, "age_days");
+  if (!server.disabled) [rule.host, rule.port] = JSON.parse(server.value);
+  if (!category.disabled) rule.category = category.value;
+  if (!priority.disabled) rule.priority = Number(priority.value);
+  if (!age.disabled) rule.age_days = Number(age.value);
+  return rule;
+}
+
+function renderAdmin(status) {
+  admin = status;
+  const verified = status.access === "verified";
+  byId("admin-access").textContent = verified ? "Cloudflare Access verified" : "Local development access";
+  byId("access-logout").hidden = !verified;
+  byId("settings-fields").disabled = status.settings_locked;
+  byId("settings-lock-status").textContent = status.settings_locked
+    ? "Settings edits and restores are locked. Scheduled actions continue to run."
+    : "Settings edits are enabled.";
+  byId("backup-status").textContent = status.backup_at
+    ? `Latest backup: ${date.format(status.backup_at * 1000)}. Backing up replaces this copy.`
+    : "No backup yet. Backups keep an encrypted copy of your saved settings.";
+  byId("quota-status").textContent = status.quota_limit_bytes
+    ? `${formatSize(status.quota_used_bytes)} of ${formatSize(status.quota_limit_bytes)} used this UTC month${status.quota_enabled ? "" : " · quota disabled"}${status.quota_reached ? " · new downloads held" : ""}.`
+    : "No monthly quota configured.";
+  for (const [id, text] of [
+    ["settings-lock", status.settings_locked ? "Unlock settings" : "Lock settings"],
+    ["post-processing-pause", status.post_processing_paused ? "Resume post-processing" : "Pause post-processing"],
+    ["quota-toggle", status.quota_enabled ? "Disable quota" : "Enable quota"],
+  ]) {
+    byId(id).textContent = text;
+    byId(id).disabled = false;
+  }
+  byId("backup-settings").disabled = false;
+  byId("restore-settings").disabled = !status.backup_at || status.settings_locked;
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return `${number(bytes)} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+  const order = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length);
+  return `${number(bytes / 1024 ** order)} ${units[order - 1]}`;
+}
+
+function renderServerStats(servers) {
+  byId("server-stats-status").textContent = servers.length ? "" : "No server activity recorded yet.";
+  byId("server-stats").replaceChildren(...servers.map((server) => {
+    const item = cell("li");
+    item.append(cell("strong", `${server.host}:${server.port}`),
+      cell("p", `${formatSize(server.bytes)} transferred · ${number(server.articles_ok)} received · ${number(server.articles_missing)} missing · ${number(server.errors)} errors`));
+    return item;
+  }));
+}
+
+function renderWarnings(alerts) {
+  byId("warnings-status").textContent = alerts.length ? "" : "No recent alerts match your settings.";
+  byId("warning-items").replaceChildren(...alerts.map((alert) => {
+    const item = cell("li");
+    const summary = alert.state === "failed" ? alert.failure || "Download failed" : "Download completed";
+    item.className = "card";
+    item.append(cell("strong", alert.name), cell("p", summary),
+      cell("small", `${alert.category} · ${date.format(alert.finished * 1000)}`));
+    return item;
+  }));
+}
+
+async function loadPanel(page) {
+  const request = ++panelRequest;
+  panelUpdated = Date.now();
+  const open = () => request === panelRequest && !byId(page).hidden;
+  if (page === "warnings") {
+    try {
+      const { alerts } = await api("/api/warnings");
+      if (open()) renderWarnings(alerts);
+    } catch (error) {
+      if (open()) byId("warnings-status").textContent = error.message;
+    }
+    return;
+  }
+  const [status, stats] = await Promise.allSettled([api("/api/admin"), api("/api/server-stats")]);
+  if (!open()) return;
+  if (status.status === "fulfilled") renderAdmin(status.value);
+  else byId("admin-access").textContent = status.reason.message;
+  if (stats.status === "fulfilled") renderServerStats(stats.value.servers);
+  else byId("server-stats-status").textContent = stats.reason.message;
+}
+
+async function reloadSettings() {
+  const current = generation;
+  const config = await getSettings();
+  if (current !== generation) return;
+  fillSettings(config);
+  await loadPanel("settings");
+}
+
+function adminAction(id, action) {
+  const button = byId(id);
+  button.addEventListener("click", async () => {
+    const current = generation;
+    button.disabled = true;
+    try {
+      const message = await action();
+      if (message && current === generation) notice(message);
+    } catch (error) {
+      if (current === generation) notice(error.message, true);
+    } finally {
+      if (current === generation) {
+        button.disabled = id === "restore-settings" && (!admin?.backup_at || admin?.settings_locked);
+      }
+    }
+  });
+}
+
+adminAction("settings-reload", async () => {
+  await reloadSettings();
+  return "Settings reloaded.";
+});
+adminAction("backup-settings", async () => {
+  if (admin.backup_at && !window.confirm("Replace the existing settings backup?")) return;
+  await api("/api/admin/backup", { method: "POST" });
+  if (key) await loadPanel("settings");
+  return "Settings backed up.";
+});
+adminAction("restore-settings", async () => {
+  if (!window.confirm("Replace the saved settings with the latest backup?")) return;
+  await api("/api/admin/restore", { method: "POST" });
+  if (key) await reloadSettings();
+  return "Settings restored.";
+});
+for (const [id, endpoint, field] of [
+  ["settings-lock", "settings-lock", "settings_locked"],
+  ["post-processing-pause", "post-processing-pause", "post_processing_paused"],
+  ["quota-toggle", "quota", "quota_enabled"],
+]) {
+  adminAction(id, async () => {
+    await api(`/api/admin/${endpoint}`, { method: "PUT", body: JSON.stringify({ enabled: !admin[field] }) });
+    if (key) await loadPanel("settings");
+    return "Download controls updated.";
+  });
 }
 
 function addFilter(list, addButton, filter = {}) {
@@ -768,6 +1089,7 @@ function fillIntegrations(config) {
 
 settings.elements.categories.addEventListener("change", () => renderCategoryRules(readCategoryRules()));
 byId("add-schedule").addEventListener("click", () => addSchedule().focus());
+byId("add-action").addEventListener("click", () => addScheduledAction().focus());
 byId("add-feed").addEventListener("click", () => addIntegration("feed").focus());
 byId("add-webhook").addEventListener("click", () => addIntegration("webhook").focus());
 byId("add-password").addEventListener("click", (event) => {

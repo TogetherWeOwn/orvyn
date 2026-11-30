@@ -36,6 +36,7 @@ main { margin-inline: auto; max-inline-size: 71rem; padding: 2.1rem 1.5rem 4rem;
 h1, h2, p { margin-block: 0; }
 h1 { font-size: clamp(1.65rem, 4vw, 2.3rem); line-height: 1.2; letter-spacing: -.035em; }
 h2 { font-size: 1.2rem; letter-spacing: -.02em; }
+h3 { margin-block: 1.25rem .4rem; font-size: 1rem; }
 p, small { color: var(--muted); }
 h1 + p, h2 + p { margin-block-start: .35rem; }
 .section-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1rem; margin-block-end: 1.25rem; }
@@ -86,12 +87,44 @@ button.neutral { background: var(--surface-bright); border-color: var(--border);
 button.compact { min-block-size: 2.4rem; padding: .35rem .58rem; font-size: .86rem; }
 .notice:not(:empty) { margin-block-end: 1rem; padding: .65rem .85rem; border-inline-start: 3px solid currentColor; color: var(--accent); background: var(--surface); }
 .help { font-size: .9rem; }
+.settings-fields { border: 0; padding: 0; }
+.settings-fields > .help { margin-block-end: .65rem; }
+.history-filters, .admin-actions { margin-block: .6rem 1rem; }
+.server-stats, .warning-items { display: grid; gap: .6rem; list-style: none; margin: 0; padding: 0; }
+.server-stats li { padding-block: .45rem; border-block-start: 1px solid var(--border); overflow-wrap: anywhere; }
+.warning-items li { padding: .85rem 1rem; overflow-wrap: anywhere; }
+.warning-items p { margin-block: .2rem; }
+.jobs-table { container-type: inline-size; }
+.phone-label { display: none; }
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+@container (width < 37rem) {
+  .jobs-table table, .jobs-table tbody { display: block; min-inline-size: 0; }
+  .jobs-table thead { position: absolute; clip-path: inset(50%); inline-size: 1px; block-size: 1px; overflow: hidden; }
+  .jobs-table tbody tr { display: grid; gap: .5rem; padding: .8rem; }
+  .jobs-table tbody tr + tr { border-block-start: 1px solid var(--border); }
+  .jobs-table tbody th, .jobs-table tbody td { padding: 0; border: 0; max-inline-size: 100%; }
+  .jobs-table td.status { white-space: normal; }
+  .jobs-table .progress { inline-size: 100%; }
+  .phone-label { display: block; margin-block-end: .15rem; color: var(--muted); font-size: .8rem; }
+  .actions .phone-label { flex-basis: 100%; }
+}
 @media (max-width: 42rem) {
   .topbar { gap: .55rem; flex-wrap: wrap; padding: .55rem 1rem; }
   nav { order: 1; inline-size: 100%; }
+  nav a { display: flex; align-items: center; padding-inline: .65rem; }
   main { padding: 1.35rem 1rem 3rem; }
   .metrics div { padding: .65rem .6rem; }
   dt { font-size: .78rem; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (pointer: coarse) {
   button.compact, nav a { min-block-size: 3rem; }
