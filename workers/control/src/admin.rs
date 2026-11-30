@@ -60,6 +60,10 @@ pub async fn serve(
     access: Access,
 ) -> Result<Response> {
     match (req.method(), path) {
+        (Method::Get, "/api/admin/audit") => crate::audit::recent(env, db).await,
+        (Method::Post, "/api/admin/configuration/export" | "/api/admin/configuration/import") => {
+            crate::portable_config::transfer(req, env, db, path.ends_with("/import")).await
+        }
         (Method::Get, "/api/admin") => {
             let (state, settings, backup_at) =
                 futures_util::try_join!(scheduler::state(db), config::current(env, db), async {
@@ -74,6 +78,7 @@ pub async fn serve(
             };
             Response::from_json(&json!({
                 "access": access.status(),
+                "role": access.role(),
                 "settings_locked": state.settings_locked != 0,
                 "backup_at": backup_at,
                 "post_processing_paused": state.post_processing_paused != 0,

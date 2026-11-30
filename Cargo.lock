@@ -1071,6 +1071,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "getrandom 0.4.3",
+ "hmac",
  "js-sys",
  "md-5",
  "nzb-core",

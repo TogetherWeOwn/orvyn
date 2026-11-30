@@ -284,6 +284,15 @@
       <div class="section-heading">
         <h1 id="settings-heading" tabindex="-1">Settings</h1>
       </div>
+      <div id="initial-setup" class="card settings-card" hidden>
+        <h2>Set up downloads</h2>
+        <ol>
+          <li>Review the Cloudflare Access status below. Give clients that only submit NZBs a submit key.</li>
+          <li>Add a Usenet provider and save its settings. Use Test saved connection on that provider to verify TLS and login.</li>
+          <li>Choose Cloudflare R2 or enter your S3 connection under Completed downloads. Save the settings before submitting a job.</li>
+        </ol>
+        <button id="setup-provider" class="neutral" type="button">Configure a provider</button>
+      </div>
       <div class="card settings-card">
         <h2 id="dashboard-preferences-heading">Dashboard preferences</h2>
         <form id="dashboard-preferences" aria-labelledby="dashboard-preferences-heading" action="/api/settings/dashboard" method="post">
@@ -333,7 +342,7 @@
       <div class="card settings-card">
         <h2>Access and administration</h2>
         <p id="admin-access"></p>
-        <p class="help">Manage identities, sessions and service tokens in Cloudflare Zero Trust. The API key is a Worker secret.</p>
+        <p class="help">Manage identities and service tokens in Cloudflare Zero Trust. The deployment key unlocks the dashboard until you rotate the full API key.</p>
         <a id="access-logout" href="/cdn-cgi/access/logout" hidden>Sign out of Cloudflare Access</a>
         <p id="settings-lock-status" class="help"></p>
         <div class="actions admin-actions">
@@ -353,6 +362,40 @@
           <button id="post-processing-pause" class="neutral" type="button" disabled>Pause post-processing</button>
           <button id="quota-toggle" class="neutral" type="button" disabled>Disable quota</button>
         </div>
+      </div>
+      <div class="card settings-card">
+        <h2>API credentials</h2>
+        <p>Cloudflare Access is required with either key. The previous full key can operate the queue for ten minutes after rotation. A new submit key replaces the preceding submit key immediately.</p>
+        <div class="actions">
+          <button id="rotate-full-key" class="neutral" type="button">Rotate full API key</button>
+          <button id="rotate-submit-key" class="neutral" type="button">Create submit key</button>
+          <button id="revoke-submit-key" class="neutral" type="button">Revoke submit key</button>
+        </div>
+        <label id="issued-key-field" hidden>Copy the new key now
+          <input id="issued-key" type="text" readonly autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="card settings-card">
+        <h2>Portable configuration</h2>
+        <p>Use a separate passphrase of at least 16 characters, and keep it for import. The encrypted file includes saved provider and integration credentials.</p>
+        <form id="export-configuration" aria-labelledby="export-configuration-heading" action="/api/admin/configuration/export" method="post">
+          <h3 id="export-configuration-heading">Export settings</h3>
+          <label>Archive passphrase <input name="passphrase" type="password" minlength="16" maxlength="128" autocomplete="new-password" required></label>
+          <button class="neutral" type="submit">Download encrypted settings</button>
+        </form>
+        <form id="import-configuration" aria-labelledby="import-configuration-heading" action="/api/admin/configuration/import" method="post">
+          <h3 id="import-configuration-heading">Import settings</h3>
+          <div class="form-grid">
+            <label>Configuration archive <input name="archive" type="file" accept=".json,application/json" required></label>
+            <label>Archive passphrase <input name="passphrase" type="password" minlength="16" maxlength="128" autocomplete="off" required></label>
+          </div>
+          <button class="neutral" type="submit">Replace saved settings</button>
+        </form>
+      </div>
+      <div class="card settings-card">
+        <h2>Administrative audit</h2>
+        <button id="load-admin-audit" class="neutral" type="button">View recent actions</button>
+        <ol id="admin-audit"></ol>
       </div>
       <div class="card settings-card">
         <h2 id="rename-category-heading">Rename a category</h2>

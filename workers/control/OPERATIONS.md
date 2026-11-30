@@ -660,3 +660,58 @@ or a sorter by selecting its section and passing its name as the keyword.
 The compatibility projection preserves the legacy global sorting indicators.
 Inspect the individual `sorters` entries for the configured category scope.
 Sorter names are zero-based positions in the current settings. Refresh after a deletion.
+
+## Application ingress and credentials
+
+Every dashboard and API request still requires its Cloudflare Access assertion.
+The optional `ACCESS_ALLOWED_HOSTS` Worker variable narrows ingress to a
+comma-separated list of exact hostnames that are already routed and covered by
+Access. Include the current hostname and omit schemes, ports and wildcards.
+
+An optional `ACCESS_ROLE_MAP` Worker variable is a JSON object mapping
+`subject:<verified sub claim>` or `service:<verified common_name claim>` to
+`admin`, `operator`, `reader` or `submitter`. The service claim is used for
+assertions with no subject. With a map set, unlisted identities are denied.
+Without it, the existing Access and full-key administration behavior applies.
+Admins manage settings. Operators can read and operate the queue. Readers can
+read queue, history and compatibility metadata. Submitters can only add NZBs.
+The interactive Settings dashboard is for admins.
+
+The current full key is required to rotate credentials. The first full key is
+the deployment's `API_KEY` secret. The admin can rotate it in Settings or by
+posting to `/api/admin/credentials/full`. A separate generated submit key can
+be issued at `/api/admin/credentials/submit`. Copy the returned key before
+leaving the response. The application stores digests. The previous full key
+can operate the queue for ten minutes while clients migrate. It cannot reach
+administrative routes during overlap. Rotating the submit credential replaces
+it immediately. `DELETE /api/admin/credentials/submit` revokes it.
+
+Submit keys can use `POST /api/submit` with a multipart NZB in the `name`
+field, or compatibility `addfile` and `addurl`. Use the `X-API-Key` header
+or the compatibility `apikey` or `nzbkey` query parameter. A submit key still
+requires Access and respects the identity's role. `mode=auth` can report the
+required scope behind Access even before supplying an API key.
+`POST /api?mode=config&name=set_apikey` and the corresponding `set_nzbkey`
+mode generate new keys in the response. They do not accept caller-chosen keys.
+
+An admin with the current full key can restore the deployment's secret with
+`DELETE /api/admin/credentials/full`. If a rotation response is lost, an
+authorized Cloudflare operator can recover by deleting the `full` scope row
+from D1 to restore the deployment secret. Check the serving environment and
+record that recovery alongside the audit before changing the credential row.
+
+## Portable configuration and audit
+
+Settings export uses AES-256-GCM and PBKDF2-SHA-256 (600,000 iterations) with a
+fresh salt and nonce. Keep the passphrase separate from the archive and use
+it to import into either the same deployment or another deployment. Import
+checks settings validity and uses the existing settings lock and compare-and-
+swap. The archive covers Worker-managed settings and saved integration
+credentials. It excludes Access policy, Worker secrets, API keys and jobs.
+
+Authenticated administrative changes record signed intent before dispatch
+and a signed HTTP outcome after return. A missing outcome means the result
+could not be recorded. Settings shows the most recent 200 records. Signatures
+use HMAC-SHA-256 with a domain-separated key from `CONFIG_KEY`. The signed
+data contains an opaque Access actor ID, action label, timestamp and outcome.
+Database row deletion is outside per-record signature verification.
