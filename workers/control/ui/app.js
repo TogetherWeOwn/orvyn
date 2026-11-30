@@ -6,6 +6,7 @@ const settings = byId("settings-form");
 const speed = byId("speed-form");
 const editor = byId("job-editor");
 const editForm = byId("job-edit-form");
+const renameCategory = byId("rename-category");
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 let key = "";
 let generation = 0;
@@ -82,8 +83,10 @@ function lock() {
   panelRequest += 1;
   panelUpdated = 0;
   settings.reset();
+  renameCategory.reset();
   add.reset();
   speed.reset();
+  byId("timed-pause-form").reset();
   byId("indexer-search").reset();
   byId("indexer-results").hidden = true;
   benchmarksUpdated = 0;
@@ -218,7 +221,7 @@ function editJob(field, job) {
     }
     const control = byId(`job-${field}`);
     if (field === "category") {
-      const categories = [...byId("category").options].map((option) => option.value).filter((name) => name !== "*");
+      const categories = [...byId("category").options].map((option) => option.value).filter((name) => name && name !== "*" && name !== "default");
       if (job.category && !categories.includes(job.category)) categories.push(job.category);
       control.replaceChildren(new Option("Default", ""), ...categories.map((name) => new Option(name, name)));
     }
@@ -314,8 +317,11 @@ function jobRow(job, history, paused) {
     progress.className = "progress";
     progress.prepend(meter);
     detail.append(progress);
+    if (["queued", "paused", "active"].includes(job.state) && !job.output_prefix && job.phase !== "Publishing") {
+      actions.append(editJob("category", job));
+    }
     if (["queued", "paused"].includes(job.state)) {
-      actions.append(editJob("name", job), editJob("category", job));
+      actions.append(editJob("name", job));
       if (!job.running && !job.started) actions.append(editJob("processing", job));
       if (!job.running && byId("queue-sort").value === "manual" && job.queue_index != null) {
         for (const [label, step] of [["Move up", -1], ["Move down", 1]]) {
@@ -328,6 +334,7 @@ function jobRow(job, history, paused) {
         }
       }
     }
+    if (job.state === "ingesting") actions.append(jobAction("Cancel grab", "delete", job, false));
     if (["queued", "active", "paused"].includes(job.state)) {
       if (job.phase === "Waiting for archive password") {
         if (!job.running) actions.append(editJob("password", job));
@@ -426,6 +433,8 @@ function updateJobTools() {
     byId(`queue-${action}-selected`).disabled = !loaded || selectedJobs.size === 0 || selectedJobs.size > 40;
   }
   byId("queue-cancel-matching").disabled = !loaded || !data.queue_total;
+  byId("history-retry-matching").disabled = !loaded || !!history.archive
+    || history.status === "completed" || !data.history_total;
   for (const target of ["page", "matching"]) {
     byId(`history-archive-${target}`).disabled = !loaded || !!history.archive || !data.history.length;
   }
@@ -503,6 +512,9 @@ byId("queue-apply-sort").addEventListener("click", async ({ currentTarget }) => 
   const { sort, direction } = jobParams("queue");
   await runJobs(currentTarget, { mode: "queue", name: "sort", sort, direction });
 });
+byId("history-retry-matching").addEventListener("click", ({ currentTarget }) => {
+  runJobs(currentTarget, { ...jobParams("history"), mode: "retry_all" });
+});
 for (const target of ["page", "matching"]) {
   byId(`history-archive-${target}`).addEventListener("click", ({ currentTarget }) => purgeJobs(currentTarget, "history", target === "page"));
 }
@@ -529,7 +541,8 @@ function render(jobs, query = jobsPath()) {
   const measured = jobs.queue_rate ? `${formatSize(jobs.queue_rate)}/s · ${jobs.queue_eta} remaining` : "No active transfer";
   const schedule = { pause: "Schedule paused", throttle: "Schedule limiting speed", resume: "Schedule restored baseline" };
   byId("live-bandwidth").textContent = [bandwidth.paused ? "Downloads paused by schedule" : cap,
-    bandwidth.paused ? "" : schedule[bandwidth.schedule], measured].filter(Boolean).join(" · ");
+    bandwidth.paused ? "" : schedule[bandwidth.schedule],
+    jobs.pause_until ? `Manual pause until ${date.format(jobs.pause_until * 1000)}` : "", measured].filter(Boolean).join(" · ");
   byId("access-status").textContent = jobs.access === "verified" ? "Verified" : "Local development bypass";
 }
 
@@ -583,6 +596,13 @@ byId("queue-pause").addEventListener("click", async (event) => {
   }
 });
 
+const timedPause = byId("timed-pause-form");
+submit(timedPause, async () => {
+  await mode({ mode: "config", name: "set_pause", value: timedPause.elements.minutes.value }, { method: "POST" });
+  timedPause.reset();
+  await refresh();
+});
+
 submit(speed, async () => {
   await mode({ mode: "speedlimit", value: speed.elements.value.value.trim() }, { method: "POST" });
   speed.reset();
@@ -629,7 +649,8 @@ submit(add, async () => {
       body.set("password", form.get("password"));
       if (files.length === 1) body.set("nzbname", form.get("nzbname"));
       try {
-        await mode({ ...params, mode: "addfile" }, { method: "POST", body });
+        const result = await mode({ ...params, mode: "addfile" }, { method: "POST", body });
+        for (const failure of result.errors || []) errors.push(`${failure.name} (${failure.error})`);
       } catch (error) {
         failed.items.add(file);
         errors.push(`${file.name} (${error.message})`);
@@ -643,12 +664,12 @@ submit(add, async () => {
       if (failed.files.length < files.length) await refresh();
       throw new Error(`${files.length - failed.files.length} added. Could not add ${errors.join(", ")}.`);
     }
-    notice(`${files.length} ${files.length === 1 ? "NZB" : "NZBs"} added to the queue.`);
+    notice("Submission added to the queue.");
   }
   if (current !== generation) return;
   add.reset();
   toggleSource();
-  if (form.get("source") === "url") notice("NZB added to the queue.");
+  if (form.get("source") === "url") notice("URL grab queued.");
   await refresh();
 });
 
@@ -713,6 +734,14 @@ function addServer(server) {
 }
 
 function fillSettings(config) {
+  settings.elements.reject_duplicate_names.checked = config.reject_duplicate_names;
+  settings.elements.backup_duplicate_indexes.checked = config.backup_duplicate_indexes;
+  settings.elements.allow_incomplete_nzb.checked = config.allow_incomplete_nzb;
+  settings.elements.queue_arrival_sort.value = config.queue_arrival_sort;
+  settings.elements.queue_arrival_direction.value = config.queue_arrival_descending ? "desc" : "asc";
+  settings.elements.queue_top_only.checked = config.queue_top_only;
+  settings.elements.history_max_entries.value = config.history_max_entries;
+
   settings.elements.completed_path.value = config.completed_path;
   settings.elements.categories.value = config.categories.join(", ");
   settings.elements.destination.value = config.destination.kind;
@@ -740,9 +769,13 @@ function fillSettings(config) {
   for (const rule of config.scheduled_actions) addScheduledAction(rule);
   fillIntegrations(config);
   fillOutput(config.output);
+  renameCategory.elements.from.replaceChildren(
+    new Option("Select a category", ""),
+    ...config.categories.filter((name) => name !== "default").map((name) => new Option(name, name)),
+  );
   const category = byId("category");
   const selected = category.value;
-  category.replaceChildren(new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
+  category.replaceChildren(new Option("From index tags", ""), new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
   for (const section of ["queue", "history"]) {
     const filter = byId(`${section}-category`);
     const selected = new Set([...filter.selectedOptions].map(({ value }) => value));
@@ -755,6 +788,19 @@ function fillSettings(config) {
   jobCategory.replaceChildren(new Option("Default", ""), ...config.categories.map((name) => new Option(name, name)));
   if ([...jobCategory.options].some((option) => option.value === selectedJobCategory)) jobCategory.value = selectedJobCategory;
 }
+
+submit(renameCategory, async () => {
+  const current = generation;
+  const fields = new FormData(renameCategory);
+  await api("/api/categories/rename", {
+    method: "POST", body: JSON.stringify(Object.fromEntries(fields)), headers: { "X-Settings-Revision": revision },
+  });
+  if (current !== generation) return;
+  renameCategory.reset();
+  await reloadSettings();
+  await refresh();
+  if (current === generation) notice("Category and existing jobs renamed.");
+});
 
 settings.addEventListener("change", (event) => {
   toggleDestination();
@@ -803,6 +849,13 @@ submit(settings, async () => {
       categories: commaList(fields.get("alert_categories")),
     },
     reject_duplicates: fields.has("reject_duplicates"),
+    reject_duplicate_names: fields.has("reject_duplicate_names"),
+    backup_duplicate_indexes: fields.has("backup_duplicate_indexes"),
+    allow_incomplete_nzb: fields.has("allow_incomplete_nzb"),
+    queue_arrival_sort: fields.get("queue_arrival_sort"),
+    queue_arrival_descending: fields.get("queue_arrival_direction") === "desc",
+    queue_top_only: fields.has("queue_top_only"),
+    history_max_entries: +fields.get("history_max_entries"),
     output: readOutput(),
     feed_poll_minutes: Number(fields.get("feed_poll_minutes")),
     feeds: [...byId("feeds").children].map(readFeed),
@@ -929,6 +982,7 @@ function readCategoryRules() {
     {
       priority: +input(row, "rule_priority").value,
       directory: input(row, "rule_directory").value.trim(),
+      aliases: commaList(input(row, "rule_aliases").value),
       post_processing: input(row, "rule_processing").value === "" ? null : +input(row, "rule_processing").value,
     },
   ]));
@@ -953,6 +1007,7 @@ function renderCategoryRules(rules) {
     input(row, "rule_priority").value = rule?.priority ?? 0;
     input(row, "rule_processing").value = rule?.post_processing ?? "";
     input(row, "rule_directory").value = rule?.directory ?? "";
+    input(row, "rule_aliases").value = (rule?.aliases || []).join(", ");
     input(row, "rule_directory").placeholder = name;
     return row;
   });

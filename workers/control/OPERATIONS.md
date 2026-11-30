@@ -73,6 +73,34 @@ Enable virtual-hosted addressing when the bucket is part of the hostname.
 For Cloudflare R2's S3 endpoint, use path-style addressing and region `auto`.
 Jobs capture the destination when they start.
 
+For a media client that can copy from a read-only source, configure a bucket
+mount on its host with a bucket-scoped read credential. For example, configure
+an S3-compatible rclone remote using the selected destination's endpoint and
+region, then mount its bucket at the client's download mount point.
+
+```sh
+rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cache-mode off
+```
+
+If the Worker reports `/downloads/complete`, map that remote path to
+`/mnt/worker-downloads` in the media client for the same download client host.
+Make the mount visible inside the media client's runtime and enable completed
+download handling. With a read-only mount, use copy import and disable
+client-side source deletion. Test the client's Access-authenticated API
+connection, then submit a known release and verify the client imported the
+file from the exact `storage` directory reported in history.
+
+ZIP, RAR and 7z intake accepts up to 24 members in a single-volume archive.
+NZBs have a 2 MiB per-index limit and the bundle has an 8 MiB decoded limit.
+Public HTTPS grabs return a job ID before fetching. A transient fetch failure
+gets up to three attempts. Failed grabs show the error in history and can be
+retried with the same ID. The Worker encrypts the URL while it needs it for
+retry and clears it after a successful grab or deletion. If duplicate index
+backups are enabled, rejected indexes are written to the reserved
+`_duplicates/` prefix in completed R2, even for an external final destination.
+A bucket lifecycle rule can expire that prefix on your preferred schedule.
+
+
 RAR and 7z LZ dictionaries up to 1 GiB can use the internal dictionary
 binding. Decoders keep up to four 2 MiB pages resident per paged dictionary.
 Dictionary shards cache their last page and use private Durable Object storage

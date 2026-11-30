@@ -14,6 +14,14 @@ pub(crate) fn index_key(id: &str) -> String {
     format!("{INDEX_PREFIX}{id}.nzb")
 }
 
+pub(crate) async fn backup_duplicate(env: &Env, id: &str, xml: String) -> Result<()> {
+    env.bucket("COMPLETED")?
+        .put(format!("_duplicates/{id}.nzb"), xml.into_bytes())
+        .execute()
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn read_index(env: &Env, staging: &Bucket, id: &str) -> Result<Option<Object>> {
     let key = index_key(id);
     match staging.get(&key).execute().await? {

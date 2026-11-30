@@ -19,11 +19,25 @@ pub async fn save(
     settings: &Settings,
     reset_cursor: bool,
 ) -> Result<Response> {
+    save_with_rename(env, db, previous, settings, reset_cursor, None).await
+}
+
+pub async fn save_with_rename(
+    env: &Env,
+    db: &Db,
+    previous: Option<&str>,
+    settings: &Settings,
+    reset_cursor: bool,
+    rename: Option<(&str, &str)>,
+) -> Result<Response> {
     let sealed = config::encode(env, settings)?;
     let minute = worker::Date::now().as_millis() / scheduler::MINUTE_MS;
-    if !scheduler::save(db, previous, &sealed, reset_cursor, minute).await? {
+    if !scheduler::save(db, previous, &sealed, reset_cursor, minute, rename).await? {
         if scheduler::state(db).await?.settings_locked != 0 {
             return failure("Settings are locked by an administrator", 423);
+        }
+        if rename.is_some() {
+            return failure("Settings changed or a job in this category is still processing. Reload and try again.", 409);
         }
         return failure("Settings changed. Reload them before saving.", 409);
     }

@@ -372,8 +372,20 @@ pub struct Settings {
     pub password_count: usize,
     #[serde(default = "enabled")]
     pub reject_duplicates: bool,
+    #[serde(default)]
+    pub reject_duplicate_names: bool,
+    #[serde(default)]
+    pub backup_duplicate_indexes: bool,
     #[serde(default = "enabled")]
     pub allow_incomplete_nzb: bool,
+    #[serde(default)]
+    pub queue_arrival_sort: crate::db::QueueSort,
+    #[serde(default)]
+    pub queue_arrival_descending: bool,
+    #[serde(default)]
+    pub queue_top_only: bool,
+    #[serde(default)]
+    pub history_max_entries: u32,
     #[serde(default)]
     pub global_bytes_per_second: u32,
     #[serde(default)]
@@ -425,7 +437,13 @@ impl Default for Settings {
             passwords: None,
             password_count: 0,
             reject_duplicates: true,
+            reject_duplicate_names: false,
+            backup_duplicate_indexes: false,
             allow_incomplete_nzb: true,
+            queue_arrival_sort: Default::default(),
+            queue_arrival_descending: false,
+            queue_top_only: false,
+            history_max_entries: 0,
             global_bytes_per_second: 0,
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
@@ -462,6 +480,56 @@ impl Settings {
             });
             matches.then_some(category.as_str())
         })
+    }
+
+    pub fn rename_category(&mut self, from: &str, to: &str) -> bool {
+        if from == "default"
+            || to == "default"
+            || !valid_category(to)
+            || self
+                .categories
+                .iter()
+                .any(|category| category.eq_ignore_ascii_case(to))
+        {
+            return false;
+        }
+        let Some(category) = self
+            .categories
+            .iter_mut()
+            .find(|category| category.as_str() == from)
+        else {
+            return false;
+        };
+        *category = to.to_owned();
+        if let Some(rule) = self.category_rules.remove(from) {
+            self.category_rules.insert(to.to_owned(), rule);
+        }
+        let rename = |category: &mut String| {
+            if category == from {
+                *category = to.to_owned();
+            }
+        };
+        for feed in &mut self.feeds {
+            rename(&mut feed.category);
+            for filter in &mut feed.filters {
+                rename(&mut filter.category);
+            }
+        }
+        for hook in &mut self.webhooks {
+            hook.categories.iter_mut().for_each(rename);
+        }
+        for sorter in &mut self.output.sorters {
+            sorter.categories.iter_mut().for_each(rename);
+        }
+        self.alerts.categories.iter_mut().for_each(rename);
+        for rule in &mut self.scheduled_actions {
+            if let crate::scheduler::Action::PauseCategory { category }
+            | crate::scheduler::Action::ResumeCategory { category } = &mut rule.action
+            {
+                rename(category);
+            }
+        }
+        true
     }
 
     pub fn category_processing(&self, category: &str) -> u8 {
@@ -586,6 +654,9 @@ impl Settings {
             return Err(
                 "Use up to 32 bandwidth schedules with valid UTC times, weekdays and limits",
             );
+        }
+        if self.history_max_entries > 100_000 {
+            return Err("Use a history limit between 0 and 100,000 entries");
         }
         if self.categories.len() > 40 || self.categories.iter().any(|name| !valid_category(name)) {
             return Err("Enter up to 40 categories using letters, numbers, underscores or hyphens");

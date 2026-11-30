@@ -277,10 +277,15 @@ pub async fn serve(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<R
             let Ok((filename, bytes)) = fetched else {
                 return failure("Could not download the selected NZB", 502);
             };
-            let params = Params::from([
-                ("cat".into(), grab.job_category),
-                ("nzbname".into(), item.title),
-            ]);
+            let category = if grab.job_category.is_empty() {
+                settings
+                    .map_category(item.categories.iter().map(String::as_str))
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                grab.job_category
+            };
+            let params = Params::from([("cat".into(), category), ("nzbname".into(), item.title)]);
             register_index(env, &params, filename, bytes).await
         }
         _ => failure("Unknown indexer operation", 404),

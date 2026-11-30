@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nzb_core::AppBranding;
 use nzb_index::NzbDocument;
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -234,6 +234,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             })
             .await
         }
+        ("retry_all", _) => retry_all(env, &db, &params).await,
         ("retry" | "restart", _) => {
             let id = first_arg(&params, &["value", "nzo_id", "name"]);
             retry(env, id, arg(&params, "password")).await
@@ -255,6 +256,9 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             set_speedlimit(env, &db, &params, command == "speedlimit").await
         }
         ("speedlimit", _) => set_speedlimit(env, &db, &params, false).await,
+        ("config", "set_pause") => {
+            timed_pause(env, first_arg(&params, &["value", "minutes"])).await
+        }
         ("queue", "purge") | ("history", "purge") => purge(env, &params, mode == "history").await,
         ("queue", "delete") | ("history", "delete") => {
             let value = arg(&params, "value");
@@ -305,6 +309,9 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
                 })
                 .await;
             }
+            if mode == "pause" && !arg(&params, "minutes").is_empty() {
+                return timed_pause(env, arg(&params, "minutes")).await;
+            }
             coordinator::command(
                 env,
                 Command::Pause {
@@ -351,7 +358,8 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             Response::from_json(&json!({"config": {
                 "misc": {"complete_dir": settings.completed_path, "pre_check": false,
                     "enable_tv_sorting": false, "enable_date_sorting": false, "enable_movie_sorting": false,
-                    "history_retention": "", "history_retention_option": "all", "history_retention_number": 0},
+                    "history_retention": "", "history_retention_option": "all",
+                    "history_retention_number": settings.history_max_entries},
                 "categories": categories, "servers": servers, "sorters": []
             }}))
         }
@@ -428,8 +436,26 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("max_job_bytes").is_none() {
                 settings.max_job_bytes = previous.max_job_bytes;
             }
+            if fields.get("reject_duplicate_names").is_none() {
+                settings.reject_duplicate_names = previous.reject_duplicate_names;
+            }
+            if fields.get("backup_duplicate_indexes").is_none() {
+                settings.backup_duplicate_indexes = previous.backup_duplicate_indexes;
+            }
             if fields.get("allow_incomplete_nzb").is_none() {
                 settings.allow_incomplete_nzb = previous.allow_incomplete_nzb;
+            }
+            if fields.get("queue_arrival_sort").is_none() {
+                settings.queue_arrival_sort = previous.queue_arrival_sort;
+            }
+            if fields.get("queue_arrival_descending").is_none() {
+                settings.queue_arrival_descending = previous.queue_arrival_descending;
+            }
+            if fields.get("queue_top_only").is_none() {
+                settings.queue_top_only = previous.queue_top_only;
+            }
+            if fields.get("history_max_entries").is_none() {
+                settings.history_max_entries = previous.history_max_entries;
             }
             for (category, rule) in &mut settings.category_rules {
                 if fields["category_rules"][category].get("aliases").is_none() {
@@ -540,6 +566,43 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 sealed.as_deref(),
                 &settings,
                 settings.scheduled_actions != previous.scheduled_actions,
+            )
+            .await
+        }
+        (Method::Post, "/api/categories/rename") => {
+            #[derive(Deserialize)]
+            struct Rename {
+                from: String,
+                to: String,
+            }
+            let Ok(body) = bounded(request.stream()?, 4096).await else {
+                return failure("Category rename request exceeds the size limit", 413);
+            };
+            let Ok(rename) = serde_json::from_slice::<Rename>(&body) else {
+                return failure("Provide an existing category and a new name", 400);
+            };
+            let sealed = config::sealed_current(&db).await?;
+            if request
+                .headers()
+                .get("x-settings-revision")?
+                .is_some_and(|revision| revision != settings_revision(sealed.as_deref()))
+            {
+                return failure("Settings changed. Reload them before renaming.", 412);
+            }
+            let mut settings = config::decode(env, sealed.clone())?;
+            if !settings.rename_category(&rename.from, &rename.to) {
+                return failure("Choose an existing category and a unique new name", 400);
+            }
+            if let Err(message) = settings.validate() {
+                return failure(message, 400);
+            }
+            crate::admin::save_with_rename(
+                env,
+                &db,
+                sealed.as_deref(),
+                &settings,
+                true,
+                Some((&rename.from, &rename.to)),
             )
             .await
         }
@@ -824,6 +887,41 @@ async fn retry(env: &Env, id: &str, password: &str) -> Result<Response> {
     }
 }
 
+async fn retry_all(env: &Env, db: &Db, params: &Params) -> Result<Response> {
+    use futures_util::{stream, StreamExt, TryStreamExt};
+    let Ok(query) = JobQuery::parse(params, 500) else {
+        return failure("Invalid history filters", 400);
+    };
+    if query.filters.archive {
+        return failure("Restore archived jobs before retrying them", 400);
+    }
+    let filters = JobFilters {
+        statuses: vec!["failed".into()],
+        ..query.filters
+    };
+    let ids = db.selection(true, &filters, 501).await?;
+    if ids.len() > 500 {
+        return failure("Narrow the filters to retry up to 500 jobs at once", 413);
+    }
+    let retried: Vec<_> = stream::iter(ids)
+        .map(|id| async move {
+            let retried = coordinator::command(
+                env,
+                Command::Retry {
+                    id: id.clone(),
+                    sealed_password: None,
+                },
+            )
+            .await?;
+            Ok::<_, worker::Error>(retried.then_some(id))
+        })
+        .buffer_unordered(8)
+        .try_filter_map(|id| async { Ok(id) })
+        .try_collect()
+        .await?;
+    Response::from_json(&json!({"status": true, "nzo_ids": retried}))
+}
+
 fn sort_preview(
     settings: &Settings,
     policy: &output::Policy,
@@ -875,6 +973,22 @@ pub(crate) fn valid_id(id: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     })
+}
+
+async fn timed_pause(env: &Env, value: &str) -> Result<Response> {
+    let Ok(minutes @ 0..=10_080) = value.parse::<u32>() else {
+        return failure("Use a pause duration of 0 to 10,080 minutes", 400);
+    };
+    let command = if minutes == 0 {
+        Command::Pause {
+            id: None,
+            paused: false,
+        }
+    } else {
+        Command::TimedPause { minutes }
+    };
+    coordinator::command(env, command).await?;
+    success()
 }
 
 async fn handle_jobs(
@@ -958,7 +1072,8 @@ impl JobQuery {
                 match status.to_ascii_lowercase().as_str() {
                     "downloading" | "running" | "active" | "verifying" | "repairing"
                     | "extracting" | "moving" => "active",
-                    "grabbing" | "fetching" | "propagating" | "queued" => "queued",
+                    "grabbing" | "fetching" => "ingesting",
+                    "propagating" | "queued" => "queued",
                     "paused" => "paused",
                     "completed" => "completed",
                     "failed" => "failed",
@@ -1057,6 +1172,7 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
         manual_pause,
         bandwidth,
         recent_completed,
+        pause_until,
     ) = futures_util::try_join!(
         queue.page(db, false),
         history.page(db, true),
@@ -1064,6 +1180,7 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
         db.paused(),
         config::live_bandwidth(env, db),
         db.recent_completed(),
+        db.pause_until(),
     )?;
     Response::from_json(&json!({
         "app_name": brand(env), "version": API_VERSION, "access": access.status(),
@@ -1071,7 +1188,7 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
         "queue": queue, "history": history, "queue_total": queue_total, "history_total": history_total,
         "queue_rate": if paused { 0 } else { stats.rate }, "queue_eta": metrics["timeleft"],
         "queue_active": if paused { 0 } else { stats.active }, "queue_size": stats.jobs,
-        "queue_running": stats.running, "recent_completed": recent_completed,
+        "queue_running": stats.running, "recent_completed": recent_completed, "pause_until": pause_until,
     }))
 }
 
@@ -1195,6 +1312,7 @@ fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
     let status = match (job.state.as_str(), paused) {
         ("paused", _) | ("active", true) => "Paused",
         ("queued", _) => "Queued",
+        ("ingesting", _) => "Fetching",
         ("active", _) => "Downloading",
         _ => "Running",
     };
@@ -1248,10 +1366,7 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
             params.entry("password".into()).or_insert(options.password);
             params.entry("nzbname".into()).or_insert(options.nzbname);
         }
-        let Ok((filename, bytes)) = fetch_index(arg(&params, "name")).await else {
-            return failure("Could not read the HTTPS URL", 400);
-        };
-        return register_index(env, &params, filename, bytes).await;
+        return enqueue_grab(env, &params).await;
     }
     let Ok(files) = upload_indexes(req, &mut params).await else {
         return failure(
@@ -1260,6 +1375,61 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
         );
     };
     register_indexes(env, &params, files).await
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Grab {
+    pub url: String,
+    pub options: Params,
+}
+
+async fn enqueue_grab(env: &Env, params: &Params) -> Result<Response> {
+    let url = arg(params, "name");
+    if !crate::outbound::valid_url(url) {
+        return failure("Enter a public HTTPS URL", 400);
+    }
+    if let Err(error) = validate_add_options(params) {
+        return error.response();
+    }
+    let filename = url::Url::parse(url)
+        .ok()
+        .and_then(|url| {
+            let filename = url.path_segments()?.next_back()?;
+            Some(
+                percent_decode_str(filename)
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            )
+        })
+        .unwrap_or_default();
+    let name = [arg(params, "nzbname"), &filename, "URL grab"]
+        .into_iter()
+        .map(|name| clean_name(title_password(name).0))
+        .find(|name| !name.is_empty())
+        .expect("default grab name");
+    let id = job_id()?;
+    let name_option = arg(params, "nzbname");
+    if name_option.len() > 512 {
+        return failure("Job name is too long", 400);
+    }
+    let grab = Grab {
+        url: url.into(),
+        options: ["cat", "priority", "pp", "nzbname", "password"]
+            .into_iter()
+            .filter_map(|key| params.get(key).map(|value| (key.into(), value.clone())))
+            .collect(),
+    };
+    let sealed = config::seal(env, &serde_json::to_vec(&grab)?, id.as_bytes())?;
+    coordinator::command(
+        env,
+        Command::Grab {
+            id: id.clone(),
+            name,
+            sealed,
+        },
+    )
+    .await?;
+    Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
 }
 
 pub(crate) async fn register_index(
@@ -1344,19 +1514,85 @@ async fn register_single_index(
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<Response> {
-    let (filename, xml) = match decode_index(filename, bytes) {
-        Ok(index) => index,
-        Err(message) => return failure(&message.to_string(), 400),
+    let id = job_id()?;
+    let job = match prepare_index(env, settings, params, filename, bytes, id.clone()) {
+        Ok(job) => job,
+        Err(error) => return error.response(),
     };
-    let Ok(index) = NzbDocument::parse(&xml) else {
-        return failure("Invalid NZB index", 400);
-    };
+    if !coordinator::command(env, Command::Add(job)).await? {
+        return failure("This download is already queued or completed", 409);
+    }
+    Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
+}
+
+pub(crate) struct SubmissionError {
+    pub message: String,
+    status: u16,
+}
+
+impl SubmissionError {
+    fn new(message: impl Into<String>, status: u16) -> Self {
+        Self {
+            message: message.into(),
+            status,
+        }
+    }
+
+    fn response(&self) -> Result<Response> {
+        failure(&self.message, self.status)
+    }
+}
+
+fn validate_add_options(params: &Params) -> std::result::Result<(), SubmissionError> {
+    if !matches!(arg(params, "priority"), "" | "-100")
+        && !arg(params, "priority")
+            .parse::<i32>()
+            .is_ok_and(|priority| (-2..=3).contains(&priority))
+    {
+        return Err(SubmissionError::new("Invalid priority", 400));
+    }
+    if !matches!(arg(params, "pp"), "" | "-1")
+        && !arg(params, "pp")
+            .parse::<u8>()
+            .is_ok_and(|level| level <= 3)
+    {
+        return Err(SubmissionError::new("Invalid post-processing level", 400));
+    }
+    let category = arg(params, "cat");
+    if category.len() > 80 || category.chars().any(char::is_control) {
+        return Err(SubmissionError::new("Invalid category", 400));
+    }
+    if !valid_password(arg(params, "password")) {
+        return Err(SubmissionError::new("Invalid archive password", 400));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_index(
+    env: &Env,
+    settings: &Settings,
+    params: &Params,
+    filename: String,
+    bytes: Vec<u8>,
+    id: String,
+) -> std::result::Result<NewJob, SubmissionError> {
+    validate_add_options(params)?;
+    let (filename, xml) = decode_index(filename, bytes)
+        .map_err(|error| SubmissionError::new(error.to_string(), 400))?;
+    let index =
+        NzbDocument::parse(&xml).map_err(|_| SubmissionError::new("Invalid NZB index", 400))?;
     if !settings.allow_incomplete_nzb && index.is_incomplete() {
-        return failure("NZB contains missing segment numbers or empty files", 422);
+        return Err(SubmissionError::new(
+            "NZB contains missing segment numbers or empty files",
+            422,
+        ));
     }
     let bytes = index.total_bytes();
     if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
-        return failure("NZB exceeds the supported file count or size", 413);
+        return Err(SubmissionError::new(
+            "NZB exceeds the supported file count or size",
+            413,
+        ));
     }
     let submitted = title_password(arg(params, "nzbname"));
     let filename = title_password(&filename);
@@ -1364,7 +1600,7 @@ async fn register_single_index(
         .into_iter()
         .map(clean_name)
         .find(|name| !name.is_empty())
-        .expect("default name is valid");
+        .expect("default name");
     let submitted_category = arg(params, "cat");
     let category = if submitted_category.is_empty() {
         settings
@@ -1381,33 +1617,37 @@ async fn register_single_index(
             )
             .unwrap_or("default")
     } else {
+        let category = normalized_category(submitted_category);
         settings
-            .map_category(std::iter::once(submitted_category))
-            .unwrap_or_else(|| normalized_category(submitted_category))
+            .categories
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(category))
+            .map(String::as_str)
+            .or_else(|| settings.map_category(std::iter::once(category)))
+            .unwrap_or(category)
     };
     if !config::valid_category(category) {
-        return failure("Invalid category", 400);
+        return Err(SubmissionError::new("Invalid category", 400));
     }
     if settings.exceeds_job_size(bytes) {
-        return failure("Download exceeds the configured maximum job size", 413);
+        return Err(SubmissionError::new(
+            "Download exceeds the configured maximum job size",
+            413,
+        ));
     }
-    let priority = match arg(params, "priority") {
-        "" | "-100" => settings
-            .category_rules
-            .get(category)
-            .map_or(0, |rule| rule.priority),
-        value => match value.parse::<i32>() {
-            Ok(priority @ -2..=3) => priority,
-            _ => return failure("Invalid priority", 400),
-        },
-    };
-    let post_processing = match arg(params, "pp") {
-        "" | "-1" => settings.category_processing(category),
-        value => match value.parse::<u8>() {
-            Ok(value @ 0..=3) => value,
-            _ => return failure("Invalid post-processing level", 400),
-        },
-    };
+    let priority = arg(params, "priority")
+        .parse::<i32>()
+        .ok()
+        .filter(|priority| *priority != -100)
+        .unwrap_or_else(|| {
+            settings
+                .category_rules
+                .get(category)
+                .map_or(0, |rule| rule.priority)
+        });
+    let post_processing = arg(params, "pp")
+        .parse::<u8>()
+        .unwrap_or_else(|_| settings.category_processing(category));
     let explicit_password = arg(params, "password");
     let password = if explicit_password.is_empty() {
         submitted.1.or(filename.1).unwrap_or("")
@@ -1415,25 +1655,25 @@ async fn register_single_index(
         explicit_password
     };
     if !valid_password(password) {
-        return failure("Invalid archive password", 400);
+        return Err(SubmissionError::new("Invalid archive password", 400));
     }
-    let mut job = new_job(
+    let mut job = index_job(
         xml,
         &index,
         name,
         category,
         priority,
         settings.reject_duplicates,
-    )?;
+        id,
+    );
     job.post_processing = post_processing;
     if !password.is_empty() {
-        job.sealed_password = Some(config::seal(env, password.as_bytes(), job.id.as_bytes())?);
+        job.sealed_password = Some(
+            config::seal(env, password.as_bytes(), job.id.as_bytes())
+                .map_err(|_| SubmissionError::new("Could not save the archive password", 503))?,
+        );
     }
-    let id = job.id.clone();
-    if !coordinator::command(env, Command::Add(job)).await? {
-        return failure("This download is already queued or completed", 409);
-    }
-    Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
+    Ok(job)
 }
 
 pub(crate) fn new_job(
@@ -1448,14 +1688,38 @@ pub(crate) fn new_job(
     if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
         return Err(error("NZB exceeds the supported file count or size"));
     }
+    Ok(index_job(
+        xml,
+        index,
+        name,
+        category,
+        priority,
+        reject_duplicates,
+        job_id()?,
+    ))
+}
+
+fn job_id() -> Result<String> {
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| error("could not allocate job ID"))?;
-    Ok(NewJob {
-        id: format!("{ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(random)),
+    Ok(format!("{ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(random)))
+}
+
+fn index_job(
+    xml: String,
+    index: &NzbDocument,
+    name: String,
+    category: &str,
+    priority: i32,
+    reject_duplicates: bool,
+    id: String,
+) -> NewJob {
+    NewJob {
+        id,
         name,
         category: category.into(),
         priority,
-        bytes,
+        bytes: index.total_bytes(),
         posted_at: index
             .files()
             .iter()
@@ -1467,7 +1731,7 @@ pub(crate) fn new_job(
         post_processing: coordinator::default_post_processing(),
         sealed_password: None,
         xml,
-    })
+    }
 }
 
 fn fingerprint(index: &NzbDocument) -> String {
