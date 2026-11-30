@@ -236,14 +236,16 @@ Atom ID, with its link as a fallback. Unavailable NZBs back off for an hour.
    completes.
 4. Add **Big Buck Bunny** (TMDb 10378) to the test library with the **Any**
    quality profile and monitoring enabled. To obtain a small test NZB, search
-   Easynews for the standalone `BigBuckBunny.mp4` posted under the subject
-   `Big Buck Bunny; Creative Commons` on October 3, 2011 (64,657,027 bytes and
-   185 segments). Serve the NZB at a URL reachable by Radarr. The film was
-   released under Creative Commons Attribution.
+   Easynews for the standalone `Big_Buck_Bunny.mp4` posted in
+   `alt.binaries.test` on May 29, 2023 (196,796,887 bytes and 282 segments).
+   Confirm each segment is available with NNTP `STAT` before submitting.
+   Use a different posting if this download is already recorded and duplicate
+   rejection is enabled. Serve the NZB at a URL reachable by Radarr. The film
+   was released under Creative Commons Attribution.
 5. Grab the release by sending Radarr an authenticated
    `POST /api/v3/release/push` with `title` set to
-   `Big.Buck.Bunny.2008.480p.WEB-DL.H264-Fixture`, `downloadUrl` set to the NZB
-   URL, `protocol` set to `usenet`, `size` set to `64657027`, `publishDate`
+   `Big.Buck.Bunny.2008.720p.WEB-DL.H264-M6F`, `downloadUrl` set to the NZB
+   URL, `protocol` set to `usenet`, `size` set to `196796887`, `publishDate`
    set to the current UTC timestamp and `downloadClientId` set to the client
    created in step 2. Check that Radarr sends a multipart `addfile` request
    with `cat=movies` and that the successful response returns a job ID.
