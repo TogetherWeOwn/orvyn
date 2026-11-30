@@ -167,7 +167,7 @@ Extension matching is case-insensitive and checks staged filenames before
 publication. An allow list treats any extension outside the list as unwanted.
 The policy can allow or skip those files, fail the job, pause the job, or
 abort and discard it. Cleanup extensions and sample filtering remove files
-from publication. Flattening, folder collapse, character substitutions and
+before the unwanted-extension policy runs. Flattening, folder collapse, character substitutions and
 collision handling operate inside the job's output prefix. Opaque media
 detected from its bytes can inherit the release name. Companion files with
 the same source stem follow that rename.

@@ -83,6 +83,9 @@ impl Pipeline {
                 batches.push(batch);
             }
 
+            for batch in &mut batches {
+                batch.retain(|artifact| !policy.cleanup(&artifact.name));
+            }
             if let Some(outcome) = filter(policy, &mut batches)? {
                 return Ok(outcome);
             }
@@ -90,7 +93,6 @@ impl Pipeline {
                 if context.cancel.is_cancelled() {
                     return Err(error("output preparation cancelled"));
                 }
-                batch.retain(|artifact| !policy.cleanup(&artifact.name));
                 if position > 0 && policy.collapse_folders {
                     collapse(batch, scopes.len() == 1);
                 }

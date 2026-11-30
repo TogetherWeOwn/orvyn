@@ -463,6 +463,7 @@ impl Pipeline {
         &self,
         downloads: Vec<Artifact>,
         deferred_groups: BTreeSet<String>,
+        parity_hints: &BTreeMap<String, String>,
         keep_parity: bool,
     ) -> Result<Option<Verified>> {
         self.phase("Verifying and repairing", async |context| {
@@ -488,6 +489,9 @@ impl Pipeline {
                         group.volumes.push(staged);
                         if let Some(base) = parity_name(&artifact.name) {
                             group.names.insert(base);
+                        }
+                        if let Some(base) = parity_hints.get(&artifact.scope) {
+                            group.names.insert(base.clone());
                         }
                         if keep_parity && artifact.complete && safe_name(&artifact.name) {
                             retained.push(artifact);
@@ -956,6 +960,17 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
         std::mem::take(&mut state.artifacts)
     } else {
+        let parity_hints = Rc::new(if deferred.is_empty() {
+            BTreeMap::new()
+        } else {
+            sizes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, file)| {
+                    parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
+                })
+                .collect()
+        });
         let mut round = 0;
         loop {
             let groups = deferred
@@ -968,11 +983,23 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 format!("PAR2 verification after recovery {round}")
             };
             let Some(verified) = step(workflow, &name, {
-                let (pipeline, downloads) = (pipeline.clone(), state.artifacts.clone());
+                let (pipeline, downloads, parity_hints) = (
+                    pipeline.clone(),
+                    state.artifacts.clone(),
+                    parity_hints.clone(),
+                );
                 move || {
-                    let (pipeline, downloads, groups) =
-                        (pipeline.clone(), downloads.clone(), groups.clone());
-                    async move { pipeline.verify(downloads, groups, keep_parity).await }
+                    let (pipeline, downloads, groups, parity_hints) = (
+                        pipeline.clone(),
+                        downloads.clone(),
+                        groups.clone(),
+                        parity_hints.clone(),
+                    );
+                    async move {
+                        pipeline
+                            .verify(downloads, groups, &parity_hints, keep_parity)
+                            .await
+                    }
                 }
             })
             .await?

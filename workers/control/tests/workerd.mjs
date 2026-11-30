@@ -113,6 +113,8 @@ parts.set("<sorted-output>", ["package.zip", storedZip([
 parts.set("<filter-zipped>", ["filter.zip", storedZip([["inner/test.EXE", empty]])]);
 parts.set("<filter-plain>", ["keep.mkv", mkv]);
 parts.set("<filter-paused>", ["pause.EXE", empty]);
+parts.set("<filter-kept>", ["keep.mkv", mkv]);
+parts.set("<healthy-obfuscated-index>", ["masked.par2", parts.get("<par2>")[1]]);
 parts.set("<password-pause>", parts.get("<zip>"));
 parts.set("<password-title>", parts.get("<zip>"));
 parts.set("<password-continue>", parts.get("<zip>"));
@@ -124,6 +126,7 @@ const subjects = new Map([
   ["rar-repair-first", "large.part00001.rar"],
   ["rar-last", "large.part00002.rar"],
   ["rar-damaged", "large.part00002.rar"],
+  ["healthy-obfuscated-index", "set.par2"],
   ["unavailable-recovery", "set.vol10+3.par2"],
   ["recovery-cancel", "set.vol1+3.par2"],
   ["missing-alpha", "alpha.bin"],
@@ -921,17 +924,20 @@ try {
 
   settings.output.unwanted_action = "pause";
   await saveSettings();
-  const heldExtension = await add("Extension hold", ["filter-paused"], 0);
+  const heldExtension = await add("Extension hold", ["filter-paused", "filter-kept"], 0);
   const waitHeld = (id, phase) => until(async () => {
     const row = await db.prepare("SELECT state, phase, running, cleanup FROM jobs WHERE id = ?").bind(id).first();
     return row?.state === "paused" && row.phase === phase && row.running === 0 && row.cleanup === 0;
   });
   await waitHeld(heldExtension, "Waiting for extension policy");
-  settings.output.unwanted_action = "allow";
+  settings.output.unwanted_action = "fail";
+  settings.output.cleanup_extensions = ["exe"];
   await saveSettings();
   await api(`/api?mode=queue&name=resume&value=${heldExtension}`);
-  assert.equal((await finished(heldExtension)).status, "Completed");
-  assert.ok(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`));
+  const resumedExtension = await finished(heldExtension);
+  assert.equal(resumedExtension.status, "Completed", resumedExtension.fail_message);
+  assert.ok(await bucket.head(`tv/Extension hold-${heldExtension}/keep.mkv`));
+  assert.equal(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`), null);
 
   // Remove previously saved fixture passwords so exhaustion and user input are exercised.
   settings.passwords = [];
@@ -966,7 +972,7 @@ try {
   settings.reject_duplicates = false;
   await saveSettings();
   let callStart = calls.length;
-  const healthy = await add("Healthy parity", ["alpha-good", "beta-good", "par2", "recovery"], 0);
+  const healthy = await add("Healthy parity", ["alpha-good", "beta-good", "healthy-obfuscated-index", "recovery"], 0);
   assert.equal((await finished(healthy)).status, "Completed");
   assert.ok(!calls.slice(callStart).some(([id]) => id === "<recovery>"), "verified data skips recovery volumes");
   callStart = calls.length;
