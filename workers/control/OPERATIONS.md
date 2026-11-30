@@ -58,17 +58,23 @@ configurations. Both configurations need the same `CONFIG_KEY` Worker secret.
 Set `API_KEY` on the control Worker. Keep the article and repair Workers
 service-only and configure the public route on the control Worker.
 
-Enable incomplete multipart upload expiry on the staging and final buckets.
-Set object expiry on the staging bucket's `_benchmarks/` prefix to cover a
-benchmark invocation interrupted before cleanup.
-The queue aborts known staging uploads and deletes their temporary objects when
-a workflow ends. The lifecycle rule covers an invocation that stops before its
-upload ID reaches the journal.
+Set the staging bucket's incomplete multipart expiry to one day. Enable
+incomplete multipart expiry on each final bucket, including an external S3
+target. The queue aborts journaled staging uploads and removes temporary
+objects after the workflow stops on completion, failure, or cancellation.
+The staging lifecycle rule aborts interrupted uploads whose IDs never reached
+the journal. The scheduled handler sweeps orphaned job artifacts, NZBs, and
+benchmark objects older than 24 hours while protecting jobs that can still run.
 
 Set the completed path to the location where connected media managers can read
 the destination bucket. The history API returns that path plus the object
 prefix, which includes the category and the unique job ID. A media manager
 needs a bucket mount or equivalent filesystem mapping to import the files.
+Use **Settings → Completed downloads** to choose Cloudflare R2 or External S3.
+Enter the provider's HTTPS endpoint, signing region, bucket, and credentials.
+Enable virtual-hosted addressing when the bucket is part of the hostname.
+For Cloudflare R2's S3 endpoint, use path-style addressing and region `auto`.
+Jobs capture the destination when they start.
 
 RAR and 7z LZ dictionaries up to 1 GiB can use the internal dictionary
 binding. Decoders keep up to four 2 MiB pages resident per paged dictionary.
@@ -98,10 +104,10 @@ Compatibility queue mutations use `value` for the job ID and `value2` for the
 new category, priority, name, or switch destination. A switch destination is a
 queued job ID or a zero-based position in the full queue. Moving across priority
 groups gives the job the destination's priority, including its pause behavior.
-Failed jobs can be retried with
-the same job ID. The failed job's NZB stays in staging until a successful retry,
-cancellation, or removal from history. Failed jobs from before this release may
-need a fresh submission if their NZB was already removed.
+Failed jobs can be retried with the same job ID. The queue moves the NZB to
+the private `_indexes/` prefix in the completed R2 bucket until a successful
+retry, cancellation, or removal from history. Previously retained NZBs remain
+available for retry and move when the queue next cleans up the job.
 
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
 repair), `2` (verify, repair, and extract while retaining the archives), and

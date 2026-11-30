@@ -434,7 +434,7 @@ async fn edit(env: &Env, id: &str, command: impl FnOnce(String) -> Command) -> R
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.strip_prefix(ID_PREFIX).is_some_and(|suffix| {
         suffix.len() == 22
             && suffix

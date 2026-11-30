@@ -8,8 +8,8 @@ use crate::{
     config::{self, WebhookEvent},
     db::{Db, Job, Journal, Upload, QUEUE_ORDER},
     error, integrations,
-    pipeline::index_key,
     runtime::Workflow,
+    staging::{self, index_key},
 };
 use nzb_storage::CleanupJournal;
 
@@ -224,13 +224,7 @@ impl QueueCoordinator {
     }
 
     async fn retry(&self, db: &Db, id: &str) -> Result<bool> {
-        if self
-            .env
-            .bucket("STAGING")?
-            .head(index_key(id))
-            .await?
-            .is_none()
-        {
+        if !staging::index_exists(&self.env, id).await? {
             return Ok(false);
         }
         changed(db.sql(
@@ -416,12 +410,10 @@ impl QueueCoordinator {
             .await?
             .results()?;
         if uploads.is_empty() {
+            let keep_index = job.state == "failed" && job.finished.is_none();
+            staging::finish(&self.env, &store.0, id, keep_index).await?;
             if !self.clean_outputs(db, id).await? {
                 return Ok(());
-            }
-            let keep_index = job.state == "failed" && job.finished.is_none();
-            if !keep_index {
-                store.0.delete(index_key(id)).await?;
             }
             let mut statements = Vec::new();
             let finished = worker::Date::now().as_millis();

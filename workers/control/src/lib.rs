@@ -11,6 +11,7 @@ mod integrations;
 mod outbound;
 mod pipeline;
 mod runtime;
+mod staging;
 mod window;
 
 use futures_util::{Stream, StreamExt};
@@ -63,11 +64,14 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
 }
 
 #[event(scheduled)]
-async fn scheduled(_: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
+async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
     if coordinator::command(&env, coordinator::Command::Wake)
         .await
         .is_err()
     {
         worker::console_error!("Could not wake the download queue");
+    }
+    if staging::sweep(&env, event.schedule() as u64).await.is_err() {
+        worker::console_error!("Could not sweep orphaned staging objects");
     }
 }
