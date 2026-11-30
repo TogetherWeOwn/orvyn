@@ -738,11 +738,14 @@ function addServer(server) {
       providerStatus.textContent = action === "test" ? "Testing saved connection…" : "Updating server…";
       for (const control of providerButtons) control.disabled = true;
       try {
-        await api("/api/servers/control", {
+        const result = await api("/api/servers/control", {
           method: "POST", body: JSON.stringify({ host, port, action, ...(action === "block" ? { seconds: 300 } : {}) }),
         });
         providerStatus.textContent = {
-          test: "Secure NNTP connection established.", block: "Server blocked for five minutes.", unblock: "Server block cleared.",
+          test: "Secure NNTP connection established.", block: "Server blocked for five minutes.",
+          unblock: result.connection_limit_cooldown
+            ? "Local block cleared. The provider connection-limit cooldown is still active."
+            : "Server block cleared.",
         }[action];
       } catch (error) {
         providerStatus.textContent = error.message;

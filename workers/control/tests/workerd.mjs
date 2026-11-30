@@ -67,6 +67,10 @@ parts.set("<policy-expired>", ["policy-expired.txt", empty]);
 parts.set("<policy-outage-required>", ["policy-outage-required.txt", empty]);
 parts.set("<policy-outage-optional>", ["policy-outage-optional.txt", empty]);
 parts.set("<policy-retry-limit>", ["policy-retry-limit.txt", empty]);
+const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
+for (const [position, segment] of cooldownSegments.entries()) {
+  parts.set(`<${segment}>`, ["cooldown.bin", Buffer.from([position]), position, cooldownSegments.length]);
+}
 
 function storedZip(files) {
   const local = [];
@@ -238,7 +242,11 @@ async function articles(request) {
     return new Response("Cooling down", { status: 503 });
   }
   if (server === 1 && ids.includes("<policy-retry-limit>")) return new Response("Temporary provider failure", { status: 502 });
-  const segments = ids.map((id) => id === "<retry>" && !retryArticleAvailable ? null : segment(id));
+  if (server === 1 && ids.includes("<policy-cooldown-0>")) return new Response("Cooling down", { status: 503 });
+  const segments = ids.map((id) => {
+    if ((id === "<retry>" && !retryArticleAvailable) || (server === 0 && id === "<policy-cooldown-15>")) return null;
+    return segment(id);
+  });
   const errors = [];
   const retryPosition = ids.indexOf("<retry-second>");
   if (server === 1 && retryPosition >= 0) {
@@ -1220,6 +1228,20 @@ try {
   }
   settings.servers[1].policy = defaultProviderPolicy;
   settings.retain_completed_nzbs = false;
+  const previousConnections = settings.servers[1].connections;
+  settings.servers[1].connections = 3;
+  await saveSettings();
+  const skipped = (await api("/api?mode=addfile&name=Provider%20cooldown.nzb&pp=0", {
+    method: "POST", body: `<nzb><file poster="fixture" date="1" subject="cooldown.bin">
+      <groups><group>alt.test</group></groups><segments>
+      ${cooldownSegments.map((id, i) => `<segment bytes="1" number="${i + 1}">${id}</segment>`).join("")}
+      </segments></file></nzb>`,
+  })).nzo_ids[0];
+  const skippedResult = await finished(skipped);
+  assert.equal(skippedResult.status, "Failed");
+  assert.match(skippedResult.fail_message, /provider errors prevented confirming/);
+  assert.deepEqual(calls.filter(([id]) => id === "<policy-cooldown-15>").map(([, server]) => server), [0]);
+  settings.servers[1].connections = previousConnections;
   await saveSettings();
   settings.output.download_all_parity = false;
   settings.propagation_delay_seconds = 12;

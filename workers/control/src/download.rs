@@ -351,7 +351,13 @@ impl ProviderConnections {
                 storage
                     .delete_multiple(vec![keys.manual, keys.endpoint, keys.account])
                     .await?;
-                success()
+                let connection_limit_cooldown = storage
+                    .get::<u64>("retry_after")
+                    .await?
+                    .is_some_and(|until| now < until);
+                Response::from_json(
+                    &serde_json::json!({"status": true, "connection_limit_cooldown": connection_limit_cooldown}),
+                )
             }
             ProviderAction::Test => {
                 if keys.active(&storage, now).await? {
@@ -873,7 +879,8 @@ impl ArticleSource<'_> {
             let depth = usize::from(server.policy.pipeline_depth);
             let lanes = connections.min(pending.len().div_ceil(depth)).max(1);
             let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
-            for wave in pending.chunks(batch * lanes) {
+            let wave_size = batch * lanes;
+            for (group, wave) in pending.chunks(wave_size).enumerate() {
                 let (global_limit, available) = self.controls().await?;
                 if !available[index] {
                     break;
@@ -948,6 +955,13 @@ impl ArticleSource<'_> {
                     return Err(download_error("a required provider is unavailable"));
                 }
                 if blocked {
+                    if unavailable {
+                        // A cooldown leaves later waves untested. A backup may still fill them.
+                        let next = group * wave_size + wave.len();
+                        for &position in &pending[next..] {
+                            errors[position] = true;
+                        }
+                    }
                     break;
                 }
             }
