@@ -136,14 +136,18 @@ in the repository variable `PRODUCTION_RELEASE_SHA`. After applying the
 release gate, set the variable and rerun the **Check production release SHA**
 job and its dependents in the original push run. This reuses the staged
 artifact from the Rust job. Clear the variable after the release.
+To revoke an in-progress release, clear the variable and cancel the run.
+If the seven-day artifact has expired, clear authorization, rerun all jobs,
+and repeat staging and release verification using the rebuilt artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
 
-**Deploy production** waits for Rust checks and the matching release SHA. It
-checks that the event SHA is still the tip of `main`, records the current
+**Deploy production** waits for Rust checks and the matching release SHA.
+It rechecks authorization and the tip of `main` before applying changes.
+The job records the current
 versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
 articles, PAR2, and control in that order. The workflow summary records the
 revision, attempt, and verified serving version of each Worker. Each Worker

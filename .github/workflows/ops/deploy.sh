@@ -25,7 +25,11 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$GITHUB_STEP_SUMMARY"
 
-# GitHub may have queued an older release while waiting for approval.
+# A job rerun can reuse the release job's output after authorization was cleared.
+if [[ ${RELEASE_SHA:-} != "$GITHUB_SHA" ]]; then
+  echo "::error::The revision is no longer authorized for production"
+  exit 1
+fi
 if [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) != "$GITHUB_SHA" ]]; then
   echo "::error::The approved revision is no longer main"
   exit 1
