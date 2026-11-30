@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use js_sys::{Array, Date, Object};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{CryptoKey, WorkerGlobalScope};
@@ -25,15 +26,21 @@ struct Config {
 }
 
 pub enum Access {
-    Verified,
+    Verified { login_id: Option<String> },
     LocalDevelopment,
 }
 
 impl Access {
     pub fn status(&self) -> &'static str {
         match self {
-            Self::Verified => "verified",
+            Self::Verified { .. } => "verified",
             Self::LocalDevelopment => "local_development",
+        }
+    }
+    pub fn login_id(&self) -> Option<&str> {
+        match self {
+            Self::Verified { login_id } => login_id.as_deref(),
+            Self::LocalDevelopment => None,
         }
     }
 }
@@ -112,7 +119,12 @@ pub async fn authorize(request: &Request, env: &Env, url: &Url) -> Option<Access
                 return None;
             }
             let token = request.headers().get("cf-access-jwt-assertion").ok()??;
-            verify(&config, &token).await.then_some(Access::Verified)
+            if !verify(&config, &token).await {
+                return None;
+            }
+            Some(Access::Verified {
+                login_id: login_id(&token),
+            })
         }
         (None, None)
             if env
@@ -125,6 +137,27 @@ pub async fn authorize(request: &Request, env: &Env, url: &Url) -> Option<Access
         }
         _ => None,
     }
+}
+
+fn login_id(verified_token: &str) -> Option<String> {
+    let payload = verified_token.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    // Service-token assertions lack a user's email. The identity never enters
+    // notification payloads or logs.
+    claims["email"].as_str().filter(|email| !email.is_empty())?;
+    let subject = claims["sub"]
+        .as_str()
+        .filter(|subject| !subject.is_empty())?;
+    let issued = claims["iat"].as_u64()?;
+    let mut digest = Sha256::new();
+    digest.update(claims["iss"].as_str()?.as_bytes());
+    digest.update([0]);
+    digest.update(subject.as_bytes());
+    digest.update(issued.to_be_bytes());
+    Some(format!(
+        "login-{}",
+        URL_SAFE_NO_PAD.encode(digest.finalize())
+    ))
 }
 
 async fn find_key(issuer: &str, kid: &str) -> Result<Option<Value>> {

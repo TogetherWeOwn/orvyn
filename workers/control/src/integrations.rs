@@ -689,7 +689,12 @@ async fn poll_feed(
     Ok(())
 }
 
-pub async fn poll(queue: &QueueCoordinator, db: &Db, settings: &Settings) -> Result<bool> {
+pub async fn poll(
+    queue: &QueueCoordinator,
+    env: &Env,
+    db: &Db,
+    settings: &Settings,
+) -> Result<bool> {
     // Claim the latest interval boundary to catch up if its cron wake was missed.
     // An explicit poll sets next_poll to zero, which is due at any time.
     let interval = u32::from(settings.feed_poll_minutes.max(15)) * 60;
@@ -710,8 +715,17 @@ pub async fn poll(queue: &QueueCoordinator, db: &Db, settings: &Settings) -> Res
         .filter(|feed| feed.enabled)
         .map(|feed| poll_feed(queue, db, settings, feed));
     let results: Vec<_> = stream::iter(work).buffer_unordered(2).collect().await;
-    if results.iter().any(Result::is_err) {
+    let failed = results.iter().filter(|result| result.is_err()).count();
+    if failed > 0 {
         worker::console_error!("One or more RSS feeds could not be processed");
+    }
+    if !results.is_empty()
+        && !settings.notifications.is_empty()
+        && crate::notifications::events::poll_result(env, db, results.len(), failed)
+            .await
+            .is_err()
+    {
+        worker::console_error!("Could not record RSS notifications");
     }
     db.0.prepare("DELETE FROM feed_items WHERE seen < unixepoch() - 7776000")
         .run()
@@ -904,7 +918,7 @@ extern "C" {
     ) -> std::result::Result<js_sys::Promise, JsValue>;
 }
 
-async fn signature(secret: &str, payload: &str) -> Result<String> {
+pub(crate) async fn signature(secret: &str, payload: &str) -> Result<String> {
     let crypto = js_sys::global()
         .unchecked_into::<CryptoScope>()
         .crypto()

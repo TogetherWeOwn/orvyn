@@ -9,6 +9,7 @@ use crate::{
     config::{self, WebhookEvent},
     db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
     error, integrations,
+    notifications::{events, Kind, Message},
     pipeline::Hold,
     runtime::Workflow,
     staging::{self, index_key},
@@ -305,7 +306,7 @@ impl QueueCoordinator {
                     SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
                     AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 ))",
-            &[id.into(), job.name.into(), job.category.into(), job.priority.into(),
+            &[id.into(), job.name.as_str().into(), job.category.as_str().into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into()],
@@ -332,20 +333,34 @@ impl QueueCoordinator {
             .await?;
             return Err(error("could not store the NZB"));
         }
-        db.sql(
-            "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
-            &[
-                if job.priority == -2 {
-                    "paused"
-                } else {
-                    "queued"
-                }
-                .into(),
-                id.into(),
-            ],
-        )?
-        .run()
-        .await?;
+        let mut statements = Vec::new();
+        if let Some(sealed) = config::sealed_current(db).await? {
+            let settings = config::decode(&self.env, Some(sealed.clone()))?;
+            let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+            statements.extend(events::prepare(
+                db,
+                &settings,
+                &sealed,
+                &format!("{id}-added"),
+                &message,
+                "true",
+            )?);
+        }
+        statements.push(
+            db.sql(
+                "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
+                &[
+                    if job.priority == -2 {
+                        "paused"
+                    } else {
+                        "queued"
+                    }
+                    .into(),
+                    id.into(),
+                ],
+            )?,
+        );
+        db.0.batch(statements).await?;
         self.sort_on_arrival(db, &settings).await?;
         Ok(true)
     }
@@ -616,7 +631,7 @@ impl QueueCoordinator {
             .await?;
         }
         let pending_notifications = integrations::deliver(&self.env, db).await?;
-        let polled = integrations::poll(self, db, &settings).await?;
+        let polled = integrations::poll(self, &self.env, db, &settings).await?;
         let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
             Ok(pending) => pending,
             Err(_) => {
@@ -639,6 +654,22 @@ impl QueueCoordinator {
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
         let paused = manual_pause || bandwidth.paused;
+        if events::watches_queue(&settings) {
+            if let Some(sealed) = config::sealed_current(db).await? {
+                let busy = db.count(false, "").await? != 0;
+                let no_providers = !settings.servers.iter().any(|server| server.enabled);
+                let state = events::QueueState {
+                    paused,
+                    busy,
+                    quota: quota_reached,
+                    no_providers,
+                };
+                events::observe(db, &settings, &sealed, state).await?;
+            }
+        }
+        if let Some(delay) = events::deliver(&self.env, db).await? {
+            self.wake(Duration::from_secs(delay)).await?;
+        }
         let active = if let Some(active) = db.active().await? {
             Some(active)
         } else if paused {
@@ -825,8 +856,8 @@ impl QueueCoordinator {
             let settings =
                 if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
                     let sealed = config::sealed_snapshot(db, id).await?;
-                    match config::decode(&self.env, sealed) {
-                        Ok(settings) => Some(settings),
+                    match config::decode(&self.env, sealed.clone()) {
+                        Ok(settings) => Some((sealed, settings)),
                         Err(_) => {
                             worker::console_error!(
                             "Could not read terminal job settings for NZB backup or notifications"
@@ -840,7 +871,7 @@ impl QueueCoordinator {
             let backup_index = job.state == "completed"
                 && settings
                     .as_ref()
-                    .is_some_and(|settings| settings.retain_completed_nzbs);
+                    .is_some_and(|(_, settings)| settings.retain_completed_nzbs);
             staging::finish(
                 &self.env,
                 &store.0,
@@ -854,12 +885,30 @@ impl QueueCoordinator {
             }
             let mut statements = Vec::new();
             let finished = worker::Date::now().as_millis();
-            if let Some(settings) = settings {
+            if let Some((sealed, settings)) = settings {
                 let event = if job.state == "completed" {
                     WebhookEvent::Completed
                 } else {
                     WebhookEvent::Failed
                 };
+                if let Some(sealed) = &sealed {
+                    let mut kinds = Vec::new();
+                    if job.state == "completed" {
+                        kinds.push(Kind::Completed);
+                    } else {
+                        kinds.extend([Kind::Failed, Kind::Error]);
+                        if job.failure.as_deref().is_some_and(events::storage_limit) {
+                            kinds.push(Kind::StorageLimit);
+                        }
+                    }
+                    for kind in kinds {
+                        let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
+                        let message = Message::new(kind, &job.category, &job.name);
+                        statements.extend(events::prepare(
+                            db, &settings, sealed, &id, &message, "true",
+                        )?);
+                    }
+                }
                 let payload = integrations::job_payload(&job, &settings, finished).to_string();
                 for hook in settings
                     .webhooks

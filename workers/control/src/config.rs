@@ -440,6 +440,10 @@ pub struct Settings {
     #[serde(default)]
     pub indexers: Vec<crate::indexers::Indexer>,
     #[serde(default)]
+    pub notifications: Vec<crate::notifications::Target>,
+    #[serde(default = "enabled")]
+    pub helpful_warnings: bool,
+    #[serde(default)]
     pub webhooks: Vec<Webhook>,
     #[serde(default)]
     pub passwords: Option<Vec<String>>,
@@ -516,6 +520,8 @@ impl Default for Settings {
             enable_nzbsearch: true,
             inbox: None,
             indexers: Vec::new(),
+            notifications: Vec::new(),
+            helpful_warnings: true,
             webhooks: Vec::new(),
             passwords: None,
             password_count: 0,
@@ -794,6 +800,7 @@ impl Settings {
         }
         self.validate_integrations()?;
         crate::indexers::validate(&self.indexers)?;
+        crate::notifications::validate(&self.notifications, &self.categories)?;
         if let Some(inbox) = &self.inbox {
             inbox.validate(self)?;
         }
@@ -957,6 +964,9 @@ impl Settings {
             feed.url.clear();
             feed.alternate_urls.iter_mut().for_each(String::clear);
         }
+        for target in &mut self.notifications {
+            target.provider.redact();
+        }
         for indexer in &mut self.indexers {
             indexer.api_key.clear();
         }
@@ -993,6 +1003,15 @@ impl Settings {
                 {
                     feed.alternate_urls.clone_from(&previous.alternate_urls);
                 }
+            }
+        }
+        for target in &mut self.notifications {
+            if let Some(previous) = old
+                .notifications
+                .iter()
+                .find(|item| item.name == target.name)
+            {
+                target.provider.reuse(&previous.provider);
             }
         }
         for indexer in &mut self.indexers {

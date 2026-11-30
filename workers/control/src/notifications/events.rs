@@ -1,0 +1,398 @@
+use serde::Deserialize;
+use serde_json::json;
+use worker::{D1PreparedStatement, Env, Method, Request, Response, Result};
+
+use crate::{
+    api::{arg, failure, success, Params},
+    bounded,
+    config::{self, Settings},
+    coordinator::{self, Command},
+    db::Db,
+};
+
+use super::{nonce, send, Kind, Message};
+
+const MAX_ATTEMPTS: u8 = 5;
+
+pub fn prepare(
+    db: &Db,
+    settings: &Settings,
+    sealed: &str,
+    id: &str,
+    message: &Message,
+    guard: &str,
+) -> Result<Option<D1PreparedStatement>> {
+    let targets: Vec<_> = settings
+        .notifications
+        .iter()
+        .filter_map(|target| {
+            target
+                .priority(message.kind, &message.category)
+                .map(|priority| (&target.name, priority))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let parameters = [
+        id.into(),
+        serde_json::to_string(message)?.into(),
+        sealed.into(),
+        serde_json::to_string(&targets)?.into(),
+    ];
+    Ok(Some(db.sql(
+        &format!(
+            "INSERT OR IGNORE INTO service_notifications (id, message, sealed, target, priority)
+                  SELECT ?1, ?2, ?3, value ->> 0, value ->> 1 FROM json_each(?4) WHERE {guard}"
+        ),
+        &parameters,
+    )?))
+}
+
+pub async fn emit(env: &Env, db: &Db, id: &str, message: Message) -> Result<()> {
+    let Some(sealed) = config::sealed_current(db).await? else {
+        return Ok(());
+    };
+    let settings = config::decode(env, Some(sealed.clone()))?;
+    if let Some(insert) = prepare(db, &settings, &sealed, id, &message, "true")? {
+        insert.run().await?;
+        coordinator::command(env, Command::Wake).await?;
+    }
+    Ok(())
+}
+
+pub async fn from_job(env: &Env, db: &Db, job: &crate::db::Job, kind: Kind) -> Result<()> {
+    let Some(sealed) = config::sealed_snapshot(db, &job.id).await? else {
+        return Ok(());
+    };
+    let settings = config::decode(env, Some(sealed.clone()))?;
+    let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
+    let message = Message::new(kind, &job.category, &job.name);
+    if let Some(insert) = prepare(db, &settings, &sealed, &id, &message, "true")? {
+        insert.run().await?;
+        coordinator::command(env, Command::Wake).await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Delivery {
+    sequence: u64,
+    id: String,
+    target: String,
+    message: String,
+    sealed: String,
+    attempts: u8,
+    next_attempt: u64,
+}
+
+async fn deliver_one(env: &Env, row: &Delivery) -> Result<bool> {
+    let settings = config::decode(env, Some(row.sealed.clone()))?;
+    let message: Message = serde_json::from_str(&row.message)?;
+    let Some(target) = settings
+        .notifications
+        .iter()
+        .find(|target| target.name == row.target)
+    else {
+        // The delivery no longer has a corresponding target in its sealed snapshot.
+        return Ok(true);
+    };
+    let Some(priority) = target.priority(message.kind, &message.category) else {
+        return Ok(true);
+    };
+    send(
+        env,
+        target,
+        priority,
+        &format!("{}-{}", row.id, row.target),
+        &message,
+        false,
+    )
+    .await
+}
+
+/// Returns the time until pending work, in seconds.
+pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
+    let delivery: Option<Delivery> =
+        db.0.prepare(
+            "UPDATE service_notifications SET next_attempt = unixepoch() + 30
+         WHERE sequence = (SELECT sequence FROM service_notifications
+            WHERE finished = 0 AND next_attempt <= unixepoch()
+            ORDER BY priority DESC, next_attempt, sequence LIMIT 1)
+         RETURNING sequence, id, target, message, sealed, attempts, next_attempt",
+        )
+        .first(None)
+        .await?;
+    if let Some(next) = delivery {
+        let success = deliver_one(env, &next).await.unwrap_or(false);
+        let attempts = next.attempts + 1;
+        let finished = success || attempts >= MAX_ATTEMPTS;
+        if finished && !success {
+            worker::console_error!("Service notification delivery attempts exhausted");
+        }
+        db.sql(
+            "UPDATE service_notifications SET attempts = ?3, next_attempt = unixepoch() + ?4,
+             finished = CASE WHEN ?5 THEN unixepoch() ELSE 0 END,
+             sealed = CASE WHEN ?5 THEN '' ELSE sealed END,
+             message = CASE WHEN ?5 THEN '' ELSE message END
+             WHERE sequence = ?1 AND next_attempt = ?2 AND finished = 0",
+            &[
+                (next.sequence as f64).into(),
+                (next.next_attempt as f64).into(),
+                attempts.into(),
+                (10_u32 << attempts).into(),
+                u8::from(finished).into(),
+            ],
+        )?
+        .run()
+        .await?;
+    }
+    db.0.prepare(
+        "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
+         WHERE finished = 0 ORDER BY next_attempt, sequence LIMIT 1",
+    )
+    .first(Some("delay"))
+    .await
+}
+
+#[derive(Deserialize)]
+struct Observed {
+    revision: u64,
+    paused: u8,
+    busy: u8,
+    quota: u8,
+    no_providers: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct QueueState {
+    pub paused: bool,
+    pub busy: bool,
+    pub quota: bool,
+    pub no_providers: bool,
+}
+
+pub fn watches_queue(settings: &Settings) -> bool {
+    settings.notifications.iter().any(|target| {
+        [Kind::Paused, Kind::QueueDrained, Kind::Quota, Kind::Warning]
+            .iter()
+            .any(|kind| target.priority(*kind, "").is_some())
+    })
+}
+
+pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueState) -> Result<()> {
+    let previous: Option<Observed> = db.0.prepare(
+        "SELECT revision, paused, busy, quota, no_providers FROM notification_observation WHERE id = 1",
+    ).first(None).await?;
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    let changes = [
+        (
+            queue.paused != (previous.paused != 0),
+            if queue.paused {
+                Kind::Paused
+            } else {
+                Kind::Resumed
+            },
+        ),
+        ((previous.busy != 0) && !queue.busy, Kind::QueueDrained),
+        (queue.quota && previous.quota == 0, Kind::Quota),
+        (
+            queue.no_providers && previous.no_providers == 0,
+            Kind::Warning,
+        ),
+    ];
+    if !changes.iter().any(|(changed, _)| *changed)
+        && queue.busy == (previous.busy != 0)
+        && queue.quota == (previous.quota != 0)
+        && queue.no_providers == (previous.no_providers != 0)
+    {
+        return Ok(());
+    }
+    let guard = format!(
+        "(SELECT revision FROM notification_observation WHERE id = 1) = {}",
+        previous.revision
+    );
+    let mut statements = Vec::new();
+    for (changed, kind) in changes {
+        if changed {
+            let body = match kind {
+                Kind::Warning => "No enabled Usenet provider is configured.",
+                Kind::Quota => "The download quota has been reached.",
+                _ => kind.title(),
+            };
+            let message = Message::new(kind, "", body);
+            let id = format!("queue-{}-{}", previous.revision + 1, kind.key());
+            statements.extend(prepare(db, settings, sealed, &id, &message, &guard)?);
+        }
+    }
+    statements.push(db.sql(
+        "UPDATE notification_observation SET revision = revision + 1, paused = ?, busy = ?,
+           quota = ?, no_providers = ? WHERE id = 1 AND revision = ?",
+        &[
+            u8::from(queue.paused).into(),
+            u8::from(queue.busy).into(),
+            u8::from(queue.quota).into(),
+            u8::from(queue.no_providers).into(),
+            (previous.revision as f64).into(),
+        ],
+    )?);
+    db.0.batch(statements).await?;
+    Ok(())
+}
+
+pub async fn prune(db: &Db) -> Result<()> {
+    db.0.prepare(
+        "DELETE FROM service_notifications WHERE sequence IN (
+            SELECT sequence FROM service_notifications WHERE finished > 0 AND finished < unixepoch() - 7776000
+            ORDER BY finished LIMIT 250
+        )",
+    ).run().await?;
+    db.0.prepare("DELETE FROM dismissed_warnings WHERE created < unixepoch() - 7776000")
+        .run()
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Test {
+    #[serde(default)]
+    name: String,
+    event: Option<Kind>,
+}
+
+#[derive(Deserialize)]
+struct OperatorEvent {
+    kind: Kind,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    release: String,
+}
+
+async fn test(env: &Env, settings: &Settings, input: Test, provider: Option<&str>) -> Result<bool> {
+    let target = settings.notifications.iter().find(|target| {
+        (input.name.is_empty() || target.name == input.name)
+            && provider.is_none_or(|kind| target.provider.kind() == kind)
+    });
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    let message = Message::new(input.event.unwrap_or(Kind::Other), "", "Notification test");
+    let priority = target
+        .events
+        .get(&message.kind.preference())
+        .copied()
+        .unwrap_or(0)
+        .max(-2);
+    send(
+        env,
+        target,
+        priority,
+        &format!("test-{}", nonce()?),
+        &message,
+        true,
+    )
+    .await
+}
+
+pub async fn compatibility_test(
+    env: &Env,
+    db: &Db,
+    params: &Params,
+    provider: &str,
+) -> Result<Response> {
+    let settings = config::current(env, db).await?;
+    let input = Test {
+        name: arg(params, "notification").into(),
+        event: None,
+    };
+    let delivered = test(env, &settings, input, Some(provider))
+        .await
+        .unwrap_or(false);
+    let message = if delivered {
+        "Notification delivered"
+    } else {
+        "Notification could not be delivered"
+    };
+    Response::from_json(&json!({"result": delivered, "message": message}))
+}
+
+pub async fn serve(mut request: Request, env: &Env, db: &Db, path: &str) -> Result<Response> {
+    if request.method() != Method::Post {
+        return failure("Unsupported method", 405);
+    }
+    let Ok(bytes) = bounded(request.stream()?, 4096).await else {
+        return failure("Notification request exceeds the size limit", 413);
+    };
+    if path == "/api/notifications/test" {
+        let Ok(input) = serde_json::from_slice::<Test>(&bytes) else {
+            return failure("Provide a saved notification destination", 400);
+        };
+        if input.name.is_empty() {
+            return failure("Provide a saved notification destination", 400);
+        }
+        let settings = config::current(env, db).await?;
+        if test(env, &settings, input, None).await.unwrap_or(false) {
+            return success();
+        }
+        return failure("Notification destination did not accept the test", 502);
+    }
+    let Ok(input) = serde_json::from_slice::<OperatorEvent>(&bytes) else {
+        return failure("Provide a service event", 400);
+    };
+    let (event_id, body) = match input.kind {
+        Kind::ServiceReady
+            if input.release.len() == 40
+                && input.release.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            (
+                format!("ready-{}", input.release.to_ascii_lowercase()),
+                format!("Release {} is healthy.", input.release.to_ascii_lowercase()),
+            )
+        }
+        Kind::Other
+            if !input.message.trim().is_empty()
+                && input.message.len() <= 240
+                && !input.message.chars().any(char::is_control) =>
+        {
+            (format!("operator-{}", nonce()?), input.message)
+        }
+        _ => return failure("Provide an operator message or a ready release SHA", 400),
+    };
+    emit(env, db, &event_id, Message::new(input.kind, "", &body)).await?;
+    success()
+}
+
+pub async fn poll_result(env: &Env, db: &Db, attempted: usize, failures: usize) -> Result<()> {
+    let id = nonce()?;
+    emit(
+        env,
+        db,
+        &format!("rss-{id}"),
+        Message::new(
+            Kind::Rss,
+            "",
+            &format!(
+                "RSS sources polled for {attempted} feed(s). {failures} feed(s) could not be read."
+            ),
+        ),
+    )
+    .await?;
+    if failures > 0 {
+        emit(
+            env,
+            db,
+            &format!("rss-error-{id}"),
+            Message::new(Kind::Error, "", "One or more RSS feeds failed."),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub fn storage_limit(message: &str) -> bool {
+    message.contains("multipart upload exceeds ")
+        || (message.contains("S3 ") && message.contains(" returned HTTP 507"))
+}

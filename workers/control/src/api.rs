@@ -39,7 +39,7 @@ pub(crate) fn success() -> Result<Response> {
     Response::from_json(&json!({"status": true}))
 }
 
-fn brand(env: &Env) -> String {
+pub(crate) fn brand(env: &Env) -> String {
     AppBranding::from_lookup(|key| env.var(key).ok().map(|value| value.to_string())).app_name
 }
 
@@ -57,7 +57,29 @@ pub async fn serve(req: Request, env: &Env) -> Result<Response> {
     let path = url.path().trim_end_matches('/');
     if req.method() == Method::Get {
         match path {
-            "" => return dashboard(env),
+            "" => {
+                if let Some(login_id) = access.login_id() {
+                    if let Ok(db) = Db::new(env) {
+                        use crate::notifications::{events, Kind, Message};
+                        if events::emit(
+                            env,
+                            &db,
+                            login_id,
+                            Message::new(
+                                Kind::NewLogin,
+                                "",
+                                "A browser session opened the dashboard.",
+                            ),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            worker::console_error!("Could not record the new login event");
+                        }
+                    }
+                }
+                return dashboard(env);
+            }
             "/app.js" => {
                 return asset(
                     "text/javascript; charset=utf-8",
@@ -143,6 +165,14 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         }
         ("nzbsearch", "" | "caps" | "download") | ("config", "test_indexer") => {
             crate::indexers::compatible(env, &db, &params).await
+        }
+        (mode @ ("test_email" | "test_prowl" | "test_pushover" | "test_pushbullet"), _) => {
+            crate::notifications::events::compatibility_test(env, &db, &params, &mode[5..]).await
+        }
+        ("config", "create_backup") => crate::admin::backup(&db, true).await,
+        ("warnings", "" | "show" | "clear") => {
+            let settings = config::current(env, &db).await?;
+            crate::admin::compatible_warnings(&db, &settings, arg(&params, "name") == "clear").await
         }
         ("auth", _) => Response::from_json(&json!({"auth": "apikey"})),
         ("addfile", _) if req.method() == Method::Post => ingest(req, env, params, false).await,
@@ -568,6 +598,12 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("inbox").is_none() {
                 settings.inbox.clone_from(&previous.inbox);
             }
+            if fields.get("helpful_warnings").is_none() {
+                settings.helpful_warnings = previous.helpful_warnings;
+            }
+            if fields.get("notifications").is_none() {
+                settings.notifications.clone_from(&previous.notifications);
+            }
             if fields.get("indexers").is_none() {
                 settings.indexers.clone_from(&previous.indexers);
             }
@@ -688,7 +724,7 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         }
         (Method::Get, "/api/warnings") => {
             let settings = config::current(env, &db).await?;
-            crate::admin::warnings(&db, &settings.alerts).await
+            crate::admin::warnings(&db, &settings).await
         }
         (Method::Post, "/api/jobs/retry") => {
             #[derive(Deserialize)]
@@ -735,6 +771,10 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 preview.bytes,
             )
         }
+        (Method::Delete, "/api/warnings") => {
+            let settings = config::current(env, &db).await?;
+            crate::admin::dismiss_warning(request, &db, &settings).await
+        }
         (Method::Post, "/api/feeds/poll") => {
             coordinator::command(env, Command::PollFeeds).await?;
             success()
@@ -762,6 +802,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         }
         (Method::Get, "/api/speedlimit") => {
             Response::from_json(&config::live_bandwidth(env, &db).await?)
+        }
+        (Method::Post, "/api/notifications/test" | "/api/notifications/event") => {
+            crate::notifications::events::serve(request, env, &db, path).await
         }
         (Method::Post, "/api/webhooks/test") => {
             let Ok(bytes) = bounded(request.stream()?, 4096).await else {

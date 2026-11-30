@@ -1,12 +1,14 @@
-use serde::Deserialize;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use worker::{Env, Method, Request, Response, Result};
 
 use crate::{
     access::Access,
     api::{failure, success},
     bounded,
-    config::{self, DashboardAlerts, Settings},
+    config::{self, Settings},
     coordinator::{self, Command},
     db::Db,
     scheduler,
@@ -108,17 +110,7 @@ pub async fn serve(
             coordinator::command(env, Command::Wake).await?;
             success()
         }
-        (Method::Post, "/api/admin/backup") => {
-            let result = db.0.prepare(
-                "INSERT INTO configuration_backup (id, sealed, created)
-                 SELECT 1, sealed, unixepoch() FROM configuration WHERE id = 1
-                 ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed, created = excluded.created",
-            ).run().await?;
-            if result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) == 0 {
-                return failure("Save settings before backing them up", 409);
-            }
-            success()
-        }
+        (Method::Post, "/api/admin/backup") => backup(db, false).await,
         (Method::Post, "/api/admin/restore") => {
             let sealed: Option<String> =
                 db.0.prepare("SELECT sealed FROM configuration_backup WHERE id = 1")
@@ -149,33 +141,163 @@ pub(crate) async fn post_processing_pause(env: &Env, db: &Db, paused: bool) -> R
     success()
 }
 
-pub async fn warnings(db: &Db, alerts: &DashboardAlerts) -> Result<Response> {
-    #[derive(Deserialize, serde::Serialize)]
-    struct Alert {
-        id: String,
-        name: String,
-        category: String,
-        state: String,
-        failure: Option<String>,
-        finished: u64,
+pub async fn backup(db: &Db, compatibility: bool) -> Result<Response> {
+    let result =
+        db.0.prepare(
+            "INSERT INTO configuration_backup (id, sealed, created)
+         SELECT 1, sealed, unixepoch() FROM configuration WHERE id = 1
+         ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed, created = excluded.created",
+        )
+        .run()
+        .await?;
+    let created = result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0;
+    let message = if created {
+        "Settings backup created"
+    } else {
+        "Save settings before backing them up"
+    };
+    if compatibility {
+        Response::from_json(&json!({"result": created, "message": message}))
+    } else if created {
+        success()
+    } else {
+        failure(message, 409)
     }
+}
 
+#[derive(Deserialize, Serialize)]
+struct Alert {
+    id: String,
+    dismiss_id: String,
+    name: String,
+    category: String,
+    state: String,
+    failure: Option<String>,
+    finished: u64,
+}
+
+async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
+    let alerts = &settings.alerts;
     let categories = serde_json::to_string(&alerts.categories)?;
-    let items: Vec<Alert> = db
-        .sql(
-            "SELECT id, name, category, state, failure, finished FROM jobs
-         WHERE finished IS NOT NULL AND hidden = 0
+    let mut items: Vec<Alert> = db.sql(
+        "SELECT id, id || '-' || attempt || '-' || finished AS dismiss_id, name, category, state, failure, finished
+         FROM jobs AS j WHERE finished IS NOT NULL AND hidden = 0
            AND ((?1 = 1 AND state = 'failed') OR (?2 = 1 AND state = 'completed'))
            AND (?3 = '[]' OR category IN (SELECT value FROM json_each(?3)))
+           AND NOT EXISTS (SELECT 1 FROM dismissed_warnings WHERE id = j.id || '-' || j.attempt || '-' || j.finished)
          ORDER BY finished DESC, sequence DESC LIMIT 50",
-            &[
-                u8::from(alerts.failures).into(),
-                u8::from(alerts.completions).into(),
-                categories.into(),
-            ],
-        )?
-        .all()
+        &[u8::from(alerts.failures).into(), u8::from(alerts.completions).into(), categories.into()],
+    )?.all().await?.results()?;
+    if settings.helpful_warnings {
+        let now = worker::Date::now().as_millis();
+        let month = js_sys::Date::new(&(now as f64).into())
+            .to_iso_string()
+            .as_string()
+            .unwrap_or_default()
+            .chars()
+            .take(7)
+            .collect::<String>();
+        let revision = config::sealed_current(db).await?.unwrap_or_default();
+        let revision = URL_SAFE_NO_PAD.encode(&Sha256::digest(revision)[..12]);
+        let conditions = [
+            (
+                !settings.servers.iter().any(|server| server.enabled),
+                "providers",
+                "No enabled Usenet provider",
+                revision,
+            ),
+            (
+                settings.monthly_quota_bytes > 0
+                    && scheduler::state(db).await?.quota_enabled != 0
+                    && scheduler::monthly_bytes(db).await? >= settings.monthly_quota_bytes,
+                "quota",
+                "Download quota reached",
+                month,
+            ),
+        ];
+        for (present, id, name, period) in conditions {
+            if !present {
+                continue;
+            }
+            let dismiss_id = format!("system-{id}-{period}");
+            if db
+                .sql(
+                    "SELECT id FROM dismissed_warnings WHERE id = ?",
+                    &[dismiss_id.as_str().into()],
+                )?
+                .first::<String>(Some("id"))
+                .await?
+                .is_none()
+            {
+                items.push(Alert {
+                    id: id.into(),
+                    dismiss_id,
+                    name: name.into(),
+                    category: "System".into(),
+                    state: "warning".into(),
+                    failure: None,
+                    finished: now / 1000,
+                });
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub async fn warnings(db: &Db, settings: &Settings) -> Result<Response> {
+    Response::from_json(&json!({"alerts": alerts(db, settings).await?}))
+}
+
+async fn dismiss(db: &Db, id: &str) -> Result<()> {
+    db.sql(
+        "INSERT OR IGNORE INTO dismissed_warnings (id) VALUES (?)",
+        &[id.into()],
+    )?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn dismiss_warning(mut req: Request, db: &Db, settings: &Settings) -> Result<Response> {
+    #[derive(Deserialize)]
+    struct Dismiss {
+        id: String,
+    }
+    let Ok(bytes) = bounded(req.stream()?, 1024).await else {
+        return failure("Warning dismissal exceeds the size limit", 413);
+    };
+    let Ok(input) = serde_json::from_slice::<Dismiss>(&bytes) else {
+        return failure("Provide a warning ID", 400);
+    };
+    if !alerts(db, settings)
         .await?
-        .results()?;
-    Response::from_json(&json!({ "alerts": items }))
+        .iter()
+        .any(|item| item.dismiss_id == input.id)
+    {
+        return failure("Unknown or dismissed warning", 404);
+    }
+    dismiss(db, &input.id).await?;
+    success()
+}
+
+pub async fn compatible_warnings(db: &Db, settings: &Settings, clear: bool) -> Result<Response> {
+    let items = alerts(db, settings).await?;
+    if clear {
+        let ids: Vec<_> = items.iter().map(|item| &item.dismiss_id).collect();
+        db.sql(
+            "INSERT OR IGNORE INTO dismissed_warnings (id) SELECT value FROM json_each(?)",
+            &[serde_json::to_string(&ids)?.into()],
+        )?
+        .run()
+        .await?;
+        return Response::from_json(&json!({"warnings": []}));
+    }
+    let warnings: Vec<_> = items
+        .iter()
+        .map(|item| match &item.failure {
+            Some(message) => format!("{}: {message}", item.name),
+            None => item.name.clone(),
+        })
+        .collect();
+    Response::from_json(&json!({"warnings": warnings}))
 }

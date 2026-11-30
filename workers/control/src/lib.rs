@@ -11,6 +11,7 @@ mod download;
 mod inbox;
 mod indexers;
 mod integrations;
+mod notifications;
 mod outbound;
 mod output;
 mod pipeline;
@@ -76,6 +77,11 @@ async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleC
         .is_err()
     {
         worker::console_error!("Could not wake the download queue");
+    }
+    if let Ok(db) = db::Db::new(&env) {
+        if notifications::events::prune(&db).await.is_err() {
+            worker::console_error!("Could not prune finished notification deliveries");
+        }
     }
     if staging::sweep(&env, event.schedule() as u64).await.is_err() {
         worker::console_error!("Could not sweep orphaned staging objects");
