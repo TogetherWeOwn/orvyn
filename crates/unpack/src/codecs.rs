@@ -14,6 +14,9 @@ use crate::{
 };
 
 mod split_zip;
+mod tar;
+
+pub(super) use tar::is_tar_header;
 
 pub(crate) fn decode(
     format: Format,
@@ -33,6 +36,7 @@ pub(crate) fn decode(
         Format::Rar => rar(reader, password, &bridge, pool),
         Format::SevenZip => seven_zip(reader, password, &bridge, pool),
         Format::Zip => zip(reader, password, &bridge),
+        Format::Tar => tar::decode(reader, &bridge),
     }
 }
 

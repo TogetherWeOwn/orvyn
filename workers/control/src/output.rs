@@ -25,6 +25,10 @@ pub struct Policy {
     pub direct_unpack: bool,
     pub unpack_rar: bool,
     pub unpack_7z: bool,
+    pub unpack_tar: bool,
+    pub join_numbered_parts: bool,
+    pub join_transport_streams: bool,
+    pub recursive_unpack: bool,
     pub password_action: PasswordAction,
 }
 
@@ -53,6 +57,10 @@ impl Default for Policy {
             direct_unpack: true,
             unpack_rar: true,
             unpack_7z: true,
+            unpack_tar: false,
+            join_numbered_parts: false,
+            join_transport_streams: false,
+            recursive_unpack: false,
             password_action: PasswordAction::Fail,
         }
     }

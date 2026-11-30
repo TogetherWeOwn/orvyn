@@ -96,6 +96,40 @@ function storedZip(files) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
+function storedTar(name, data, type = 48, end = true) {
+  const header = Buffer.alloc(512);
+  header.write(name);
+  header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124);
+  header.fill(32, 148, 156);
+  header[156] = type;
+  header.write("ustar\0", 257);
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148);
+  return Buffer.concat([header, data, Buffer.alloc((512 - data.length % 512) % 512 + (end ? 1024 : 0))]);
+}
+
+const tar = Buffer.concat([
+  storedTar("pax", Buffer.from("16 comment=test\n"), 103, false),
+  storedTar("nested.zip", storedZip([["message.txt", empty]])),
+]);
+const unsafeTar = storedTar("../escape.txt", empty);
+const damagedZip = storedZip([["message.txt", empty]]);
+damagedZip[30 + "message.txt".length] ^= 1;
+const transportPacket = Buffer.alloc(188, 0xaa);
+transportPacket[0] = 0x47;
+parts.set("<bundle-tar>", ["bundle.tar", tar]);
+parts.set("<tar-passthrough>", ["passthrough.tar", unsafeTar]);
+parts.set("<verify-encrypted>", parts.get("<zip>"));
+parts.set("<unsafe-tar>", ["unsafe.tar", unsafeTar]);
+parts.set("<bad-checksum-zip>", ["damaged.zip", damagedZip]);
+parts.set("<numbered-first>", ["joined.bin.001", Buffer.from("begin ")]);
+parts.set("<numbered-second>", ["joined.bin.002", Buffer.from("end")]);
+parts.set("<stream-first>", ["clip.part01.ts", transportPacket]);
+parts.set("<stream-second>", ["clip.part02.ts", transportPacket]);
+parts.set("<sfv-target>", ["file with spaces.txt", empty]);
+parts.set("<sfv-ok>", ["files.sfv", Buffer.concat([Buffer.from([59, 233, 13, 10]), Buffer.from(`FILE WITH SPACES.TXT ${crc32(empty).toString(16).padStart(8, "0")}\r\nunknown.txt 00000000\r\n`)])]);
+parts.set("<sfv-bad>", ["files.sfv", Buffer.from("file with spaces.txt 00000000\n")]);
+
 const opaqueOne = "0123456789abcdef0123456789abcdef";
 const opaqueTwo = "fedcba9876543210fedcba9876543210";
 const mkv = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(28, 0xa1)]);
@@ -890,7 +924,8 @@ try {
   assert.deepEqual(clientQueue.slots.map(({ filename, cat, status }) => [filename, cat, status]),
     [["Reconstruction", "tv", "Queued"], ["Queued", "tv", "Queued"]]);
   assert.equal((await arr("queue", { start: 1, limit: 1, category: "tv" })).queue.slots[0].nzo_id, low);
-  await api(`/api?mode=queue&name=pause&value=${low}`);
+  assert.deepEqual(await arr("queue", { name: "pause", value: low }),
+    { status: true, nzo_ids: [low] });
   assert.equal((await api("/api?mode=queue")).queue.slots[1].status, "Paused");
   await api(`/api?mode=change_cat&value=${low}&value2=music`);
   await api(`/api?mode=queue&name=rename&value=${low}&value2=Retitled.nzb`);
@@ -905,6 +940,19 @@ try {
   assert.equal(queue[1].status, "Paused");
   assert.equal(queue[0].priority, "1");
   assert.equal((await api("/api?mode=queue&category=music")).queue.slots[0].index, 1);
+  const queueFilters = { category: "tv,music", priority: "1", status: "Paused",
+    search: "TITLED", nzo_ids: `${low},${moved}` };
+  const filteredQueue = (await arr("queue", queueFilters)).queue;
+  assert.equal(filteredQueue.noofslots, 1);
+  assert.equal(filteredQueue.slots[0].nzo_id, low);
+  assert.equal(filteredQueue.slots[0].index, 1);
+  const sortedQueue = (await arr("queue", { sort: "name", direction: "desc", limit: 1 })).queue;
+  assert.equal(sortedQueue.noofslots, 3);
+  assert.equal(sortedQueue.slots[0].nzo_id, low);
+  const dashboardPage = await api("/api/jobs?queue_search=Moving&queue_limit=1&history_limit=25");
+  assert.equal(dashboardPage.queue_total, 1);
+  assert.equal(dashboardPage.queue_size, 3);
+  assert.equal(dashboardPage.queue[0].id, moved);
   await api(`/api?mode=queue&name=priority&value=${low}&value2=-2`);
   await api(`/api?mode=queue&name=switch&value=${moved}&value2=999`);
   const pausedMove = (await api("/api?mode=queue")).queue.slots.at(-1);
@@ -916,7 +964,19 @@ try {
   assert.equal(resumedMove.nzo_id, moved);
   assert.equal(resumedMove.priority, "1");
   assert.equal(resumedMove.status, "Queued");
-  await api(`/api?mode=queue&name=delete&value=${moved},${low}`);
+  await arr("queue", { name: "sort", sort: "avg_age", dir: "desc" });
+  await arr("queue", { name: "sort", sort: "name", dir: "asc" });
+  const persistOrder = (await arr("queue")).queue.slots;
+  assert.equal(persistOrder[0].nzo_id, moved);
+  const selected = await api("/api/jobs/selection?section=queue&search=retitled");
+  assert.deepEqual(selected.nzo_ids, [low]);
+  const late = await add("Retitled after confirmation", ["late-match"], 0);
+  await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history: false, ...selected }) });
+  assert.deepEqual((await arr("queue")).queue.slots.map((slot) => slot.nzo_id), [moved, job, late]);
+  await arr("queue", { name: "purge", value: "filtered", search: "after confirmation" });
+  assert.deepEqual((await arr("queue")).queue.slots.map((slot) => slot.nzo_id), [moved, job]);
+  assert.deepEqual(await arr("queue", { name: "delete", value: moved }),
+    { status: true, nzo_ids: [moved] });
   await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   await api("/api?mode=resume");
   await until(async () => (await api("/api/jobs")).queue.some((entry) =>
@@ -940,11 +1000,23 @@ try {
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
   const staging = await mf.getR2Bucket("STAGING", "control");
-  // Queue deletion schedules asynchronous staging cleanup.
   await until(async () => (await staging.list()).objects.length === 0);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
-  await api(`/api?mode=history&name=delete&value=${job}`);
+  const historyFilters = { search: "struction", status: "Completed", nzo_ids: job, category: "tv,music" };
+  const { history: historyPage } = await arr("history", historyFilters);
+  assert.equal(historyPage.noofslots, 1);
+  assert.equal(historyPage.slots[0].nzo_id, job);
+  assert.ok(historyPage.last_history_update);
+  assert.ok(+historyPage.total_size >= +historyPage.day_size);
+  const unchanged = (await arr("history", { ...historyFilters, last_history_update: historyPage.last_history_update })).history;
+  assert.equal(unchanged.noofslots, 1);
+  assert.deepEqual(unchanged.slots, []);
+  await arr("history", { ...historyFilters, name: "purge", value: "page", start: 0, limit: 1 });
   assert.deepEqual((await api("/api?mode=history")).history.slots, []);
+  assert.equal((await arr("history", { ...historyFilters, archive: 1 })).history.slots[0].nzo_id, job);
+  assert.deepEqual(await arr("history", { name: "restore", value: job }), { status: true, nzo_ids: [job] });
+  assert.equal((await arr("history", historyFilters)).history.slots[0].nzo_id, job);
+  await api(`/api?mode=history&name=delete&value=${job}`);
 
   settings.destination = { kind: "s3", external: {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
@@ -984,6 +1056,10 @@ try {
   assert.equal(hopelessResult.status, "Failed");
   // The 11-byte and 17-byte missing files occupy two and three 8-byte blocks.
   assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 5 missing or damaged blocks, 3 recovery blocks available/);
+  assert.deepEqual(await arr("history", { name: "archive", value: hopeless }), { status: true, nzo_ids: [hopeless] });
+  assert.equal((await arr("history", { archive: 1, nzo_ids: hopeless })).history.slots[0].status, "Failed");
+  assert.ok(await bucket.head(`_indexes/${hopeless}.nzb`), "archiving preserves the failed job's retry index");
+  assert.deepEqual(await arr("history", { name: "restore", value: hopeless }), { status: true, nzo_ids: [hopeless] });
   assert.ok(calls.some(([id]) => id === "<tail-first>"), "probe must rule out obfuscated parity");
   assert.ok(!calls.some(([id]) => id === "<tail-second>"), "abort must skip the rest of the pending file");
   await api(`/api?mode=history&name=delete&value=${hopeless}`);
@@ -996,8 +1072,11 @@ try {
   })).nzo_ids[0];
   assert.equal((await finished(completeAttempt)).status, "Failed");
   assert.ok(calls.some(([id]) => id === "<tail-second>"), "disabled fast fail downloads the pending file");
+  assert.deepEqual(await arr("history", { name: "mark_as_completed", value: completeAttempt }),
+    { status: true, nzo_ids: [completeAttempt] });
+  assert.equal((await finished(completeAttempt)).action_line, "Marked completed");
   await api(`/api?mode=history&name=delete&value=${completeAttempt}`);
-  await until(async () => (await staging.head(`_indexes/${completeAttempt}.nzb`)) === null);
+  await until(async () => (await bucket.head(`_indexes/${completeAttempt}.nzb`)) === null);
   settings.output.fast_fail = true;
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
@@ -1344,6 +1423,49 @@ try {
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
+  const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
+  assert.equal((await finished(passthrough)).status, "Completed");
+  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}/passthrough.tar`)).arrayBuffer()), unsafeTar);
+  const previousPasswords = settings.passwords;
+  settings.passwords = [];
+  settings.output = {
+    ...defaults, unpack_tar: true, recursive_unpack: true, join_numbered_parts: true, join_transport_streams: true,
+  };
+  await saveSettings();
+  const archiveJob = await add("Archive processing fixtures", [
+    "bundle-tar", "numbered-second", "stream-second", "numbered-first", "stream-first",
+  ], 0);
+  const archiveHistory = await finished(archiveJob);
+  assert.equal(archiveHistory.status, "Completed", archiveHistory.fail_message);
+  const archiveRoot = `tv/Archive processing fixtures-${archiveJob}/`;
+  assert.equal(await (await bucket.get(`${archiveRoot}bundle/nested/message.txt`)).text(), empty.toString());
+  assert.equal(await (await bucket.get(`${archiveRoot}joined.bin`)).text(), "begin end");
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${archiveRoot}clip.ts`)).arrayBuffer()), Buffer.concat([transportPacket, transportPacket]));
+  assert.equal(await bucket.head(`${archiveRoot}bundle/nested.zip`), null);
+
+  const checkedArchive = await add("Verify archive fixture", ["bundle-tar"], 0, "", { pp: "1" });
+  const checkedHistory = await finished(checkedArchive);
+  assert.equal(checkedHistory.status, "Completed", checkedHistory.fail_message);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify archive fixture-${checkedArchive}/` })).objects.map(({ key }) => key.split("/").at(-1)), ["bundle.tar"]);
+  const encryptedCheck = await add("Verify encrypted fixture", ["verify-encrypted"], 0, "", { pp: "1" });
+  assert.equal((await finished(encryptedCheck)).status, "Completed");
+  assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}/encrypted.zip`));
+  const checkedSfv = await add("Verify SFV fixture", ["sfv-ok", "sfv-target"], 0, "", { pp: "1" });
+  assert.equal((await finished(checkedSfv)).status, "Completed");
+  for (const [name, ids, failure] of [
+    ["Reject corrupt archive", ["bad-checksum-zip"], /checksum/i],
+    ["Reject unsafe archive", ["unsafe-tar"], /invalid archive/],
+    ["Reject SFV mismatch", ["sfv-bad", "sfv-target"], /SFV checksum mismatch/],
+  ]) {
+    const id = await add(name, ids, 0, "", { pp: "1" });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed");
+    assert.match(result.fail_message, failure);
+    assert.equal((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects.length, 0);
+    assert.equal((await staging.list({ prefix: `_staging/${id}-` })).objects.length, 0);
+  }
+
+  settings.passwords = previousPasswords;
   settings.output = {
     ...defaults, direct_unpack: false, flat: true, collision: "suffix", replace_spaces: true,
     unwanted_extensions: [".exe"], unwanted_action: "skip", cleanup_extensions: ["url"], ignore_samples: true,

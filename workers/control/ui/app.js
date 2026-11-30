@@ -9,7 +9,14 @@ const editForm = byId("job-edit-form");
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 let key = "";
 let generation = 0;
-let refreshing = false;
+let refreshTask;
+let refreshPending = false;
+let viewRevision = 0;
+let searchTimer;
+const pages = { queue: 0, history: 0 };
+const selectedJobs = new Set();
+const historyDetail = byId("job-history-detail");
+let detailRequest = 0;
 let data;
 let serverCount = 0;
 let editing;
@@ -81,8 +88,18 @@ function lock() {
   byId("indexer-results").hidden = true;
   benchmarksUpdated = 0;
   byId("benchmark-result").textContent = "";
-  byId("history-search").value = "";
-  byId("history-state").value = "";
+  clearTimeout(searchTimer);
+  viewRevision += 1;
+  selectedJobs.clear();
+  for (const section of ["queue", "history"]) {
+    pages[section] = 0;
+    for (const control of byId(section).querySelectorAll(".history-filters input, .history-filters select, .job-tools select")) {
+      if (control.multiple) control.selectedIndex = -1;
+      else if (control instanceof HTMLSelectElement) control.selectedIndex = 0;
+      else control.value = "";
+    }
+  }
+  if (historyDetail.open) historyDetail.close();
   byId("settings-fields").disabled = false;
   for (const id of ["server-stats", "warning-items", "warnings-status", "server-stats-status", "admin-access",
     "settings-lock-status", "backup-status", "quota-status", "media-client",
@@ -126,7 +143,7 @@ function submit(form, action) {
 submit(unlock, async () => {
   key = byId("api-key").value;
   try {
-    const [jobs, config] = await Promise.all([api("/api/jobs"), getSettings()]);
+    const [jobs, config] = await Promise.all([api(jobsPath()), getSettings()]);
     fillSettings(config);
     render(jobs);
   } catch (error) {
@@ -253,6 +270,20 @@ function jobRow(job, history, paused) {
   const title = cell("th", job.name);
   const category = cell("small", job.category);
   title.append(category);
+  if (!history) {
+    const select = document.createElement("input");
+    select.type = "checkbox";
+    select.className = "job-select";
+    select.dataset.action = "select";
+    select.checked = selectedJobs.has(job.id);
+    select.setAttribute("aria-label", `Select ${job.name}`);
+    select.addEventListener("change", () => {
+      if (select.checked) selectedJobs.add(job.id);
+      else selectedJobs.delete(job.id);
+      updateJobTools();
+    });
+    title.prepend(select);
+  }
   const state = job.state === "active" && paused ? "paused" : job.state;
   const status = cell("td", `${state[0].toUpperCase()}${state.slice(1)}`);
   status.className = "status";
@@ -263,8 +294,16 @@ function jobRow(job, history, paused) {
   if (history) {
     if (job.output || job.failure) title.append(cell("small", job.failure || job.output));
     if (job.finished) detail.textContent = date.format(job.finished * 1000);
-    if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job));
-    actions.append(jobAction("Hide", "delete", job, true));
+    const audit = jobButton("Details", "details", job);
+    audit.addEventListener("click", () => openHistory(job));
+    actions.append(audit);
+    if (byId("history-archive").value) {
+      actions.append(jobAction("Restore", "restore", job, true));
+    } else {
+      if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job),
+        jobAction("Mark completed", "mark_as_completed", job, true));
+      actions.append(jobAction("Archive", "archive", job, true));
+    }
   } else {
     status.append(cell("small", job.phase));
     const meter = document.createElement("progress");
@@ -278,6 +317,16 @@ function jobRow(job, history, paused) {
     if (["queued", "paused"].includes(job.state)) {
       actions.append(editJob("name", job), editJob("category", job));
       if (!job.running && !job.started) actions.append(editJob("processing", job));
+      if (!job.running && byId("queue-sort").value === "manual" && job.queue_index != null) {
+        for (const [label, step] of [["Move up", -1], ["Move down", 1]]) {
+          const position = job.queue_index + step;
+          if (position < data.queue_running || position >= data.queue_size) continue;
+          const move = jobButton(label, label, job);
+          move.dataset.action = step < 0 ? "up" : "down";
+          move.addEventListener("click", () => runJobs(move, { mode: "queue", name: "switch", value: job.id, value2: position }));
+          actions.append(move);
+        }
+      }
     }
     if (["queued", "active", "paused"].includes(job.state)) {
       if (job.phase === "Waiting for archive password") {
@@ -328,56 +377,196 @@ function renderRows(id, jobs, history, paused) {
   }
 }
 
-function renderHistory(history) {
-  const query = byId("history-search").value.trim().toLocaleLowerCase();
-  const state = byId("history-state").value;
-  const matching = history.filter((job) => (!state || job.state === state)
-    && [job.name, job.category].some((text) => text.toLocaleLowerCase().includes(query)));
-  renderRows("history-rows", matching, true, false);
+async function openHistory(job) {
+  const current = ++detailRequest;
+  byId("job-history-title").textContent = job.name;
+  byId("job-history-summary").textContent = `${job.category} · ${formatSize(job.done_bytes)} transferred · Attempt ${job.attempt + 1}`;
+  byId("job-history-status").textContent = "Loading activity…";
+  byId("job-history-events").replaceChildren();
+  historyDetail.showModal();
+  try {
+    const events = await api(`/api/audit/${job.id}`);
+    if (current !== detailRequest || !historyDetail.open) return;
+    byId("job-history-status").textContent = events.length ? "" : "No activity recorded.";
+    byId("job-history-events").replaceChildren(...events.map(({ at, phase, state }) =>
+      cell("li", `${date.format(at * 1000)} · ${phase} (${state})`)));
+  } catch (error) {
+    if (current === detailRequest && historyDetail.open) byId("job-history-status").textContent = error.message;
+  }
 }
 
-byId("history-search").addEventListener("input", () => renderHistory(data.history));
-byId("history-state").addEventListener("change", () => renderHistory(data.history));
+function jobParams(section) {
+  const control = (name) => byId(`${section}-${name}`);
+  const limit = +control("limit").value;
+  return {
+    start: pages[section] * limit, limit,
+    search: control("search").value.trim(),
+    category: [...control("category").selectedOptions].map(({ value }) => value).join(","),
+    status: control("state").value,
+    ...(section === "queue"
+      ? { priority: control("priority").value, sort: control("sort").value, direction: control("direction").value }
+      : { archive: control("archive").value }),
+  };
+}
 
-function render(jobs) {
-  if (!data || data.paused !== jobs.paused || JSON.stringify(data.queue) !== JSON.stringify(jobs.queue)) {
-    renderRows("queue-rows", jobs.queue, false, jobs.paused);
+function jobsPath() {
+  const params = new URLSearchParams();
+  for (const section of ["queue", "history"]) {
+    for (const [key, value] of Object.entries(jobParams(section))) params.set(`${section}_${key}`, value);
   }
-  if (!data || JSON.stringify(data.history) !== JSON.stringify(jobs.history)) {
-    renderHistory(jobs.history);
+  return `/api/jobs?${params}`;
+}
+
+function updateJobTools() {
+  const queue = jobParams("queue");
+  const history = jobParams("history");
+  const loaded = data?.query === jobsPath();
+  byId("queue-apply-sort").disabled = !loaded || queue.sort === "manual";
+  for (const action of ["pause", "resume", "cancel"]) {
+    byId(`queue-${action}-selected`).disabled = !loaded || selectedJobs.size === 0 || selectedJobs.size > 40;
   }
-  data = jobs;
-  byId("active-count").textContent = jobs.queue.filter((job) => job.state === "active" && !jobs.paused).length;
-  byId("waiting-count").textContent = jobs.queue.filter((job) => job.state === "queued" || job.state === "paused").length;
-  byId("complete-count").textContent = jobs.history.filter((job) => job.state === "completed").length;
+  byId("queue-cancel-matching").disabled = !loaded || !data.queue_total;
+  for (const target of ["page", "matching"]) {
+    byId(`history-archive-${target}`).disabled = !loaded || !!history.archive || !data.history.length;
+  }
+  for (const section of ["queue", "history"]) {
+    const { start, limit } = jobParams(section);
+    const total = data?.[`${section}_total`] || 0;
+    const status = byId(`${section}-page`);
+    const text = !loaded ? "Loading…" : !total ? "0 results" : `${start + 1}–${Math.min(start + limit, total)} of ${total}`;
+    if (status.textContent !== text) status.textContent = text;
+    byId(`${section}-prev`).disabled = !loaded || !start;
+    byId(`${section}-next`).disabled = !loaded || start + limit >= total;
+  }
+}
+
+function changeView(section, page, delay = 0) {
+  pages[section] = page;
+  viewRevision += 1;
+  selectedJobs.clear();
+  for (const checkbox of byId("queue-rows").querySelectorAll(".job-select")) checkbox.checked = false;
+  updateJobTools();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(refresh, delay);
+}
+
+async function runJobs(button, params) {
+  button.disabled = true;
+  try {
+    await mode(params, { method: "POST" });
+    selectedJobs.clear();
+    for (const checkbox of byId("queue-rows").querySelectorAll(".job-select")) checkbox.checked = false;
+    await refresh();
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    updateJobTools();
+    if (button.dataset.action === "up" || button.dataset.action === "down") button.disabled = false;
+  }
+}
+
+for (const section of ["queue", "history"]) {
+  for (const field of ["search", "category", "state", "limit", ...(section === "queue" ? ["priority", "sort", "direction"] : ["archive"])]) {
+    byId(`${section}-${field}`).addEventListener(field === "search" ? "input" : "change",
+      () => changeView(section, 0, field === "search" ? 250 : 0));
+  }
+  for (const [page, step] of [["prev", -1], ["next", 1]]) {
+    byId(`${section}-${page}`).addEventListener("click", () => changeView(section, pages[section] + step));
+  }
+}
+for (const [label, action] of [["pause", "pause"], ["resume", "resume"], ["cancel", "delete"]]) {
+  byId(`queue-${label}-selected`).addEventListener("click", ({ currentTarget }) => {
+    if (label === "cancel" && !confirm(`Cancel ${selectedJobs.size} selected jobs?`)) return;
+    runJobs(currentTarget, { mode: "queue", name: action, value: [...selectedJobs].join(",") });
+  });
+}
+async function purgeJobs(button, section, page) {
+  const current = generation;
+  button.disabled = true;
+  try {
+    const history = section === "history";
+    const { nzo_ids } = page ? { nzo_ids: data[section].map(({ id }) => id) }
+      : await api(`/api/jobs/selection?${new URLSearchParams({ ...jobParams(section), section })}`);
+    if (!nzo_ids.length || current !== generation) return;
+    if (!confirm(`${history ? "Archive" : "Cancel"} ${nzo_ids.length} ${history ? "downloads" : "jobs"}?`)) return;
+    await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history, nzo_ids }) });
+    await refresh();
+  } catch (error) {
+    if (current === generation) notice(error.message, true);
+  } finally {
+    updateJobTools();
+  }
+}
+
+byId("queue-cancel-matching").addEventListener("click", ({ currentTarget }) => purgeJobs(currentTarget, "queue", false));
+byId("queue-apply-sort").addEventListener("click", async ({ currentTarget }) => {
+  const { sort, direction } = jobParams("queue");
+  await runJobs(currentTarget, { mode: "queue", name: "sort", sort, direction });
+});
+for (const target of ["page", "matching"]) {
+  byId(`history-archive-${target}`).addEventListener("click", ({ currentTarget }) => purgeJobs(currentTarget, "history", target === "page"));
+}
+
+function render(jobs, query = jobsPath()) {
+  const previous = data;
+  data = { ...jobs, query };
+  if (previous?.query !== query || previous?.effective_pause !== jobs.effective_pause
+    || JSON.stringify(previous?.queue) !== JSON.stringify(jobs.queue)) {
+    const eligible = new Set(jobs.queue.map(({ id }) => id));
+    for (const id of selectedJobs) if (!eligible.has(id)) selectedJobs.delete(id);
+    renderRows("queue-rows", jobs.queue, false, jobs.effective_pause);
+  }
+  if (previous?.query !== query || JSON.stringify(previous?.history) !== JSON.stringify(jobs.history)) {
+    renderRows("history-rows", jobs.history, true, false);
+  }
+  updateJobTools();
+  byId("active-count").textContent = jobs.queue_active;
+  byId("waiting-count").textContent = jobs.queue_size - jobs.queue_active;
+  byId("complete-count").textContent = jobs.recent_completed;
   byId("queue-pause").textContent = jobs.paused ? "Resume queue" : "Pause queue";
   const { bandwidth } = jobs;
-  const cap = bandwidth.bytes_per_second ? `${number(bandwidth.bytes_per_second / 1024)} KiB/s` : "Unlimited";
+  const cap = bandwidth.bytes_per_second ? `${number(bandwidth.bytes_per_second / 1024)} KiB/s limit` : "Unlimited";
+  const measured = jobs.queue_rate ? `${formatSize(jobs.queue_rate)}/s · ${jobs.queue_eta} remaining` : "No active transfer";
   const schedule = { pause: "Schedule paused", throttle: "Schedule limiting speed", resume: "Schedule restored baseline" };
   byId("live-bandwidth").textContent = [bandwidth.paused ? "Downloads paused by schedule" : cap,
-    bandwidth.paused ? "" : schedule[bandwidth.schedule]].filter(Boolean).join(" · ");
+    bandwidth.paused ? "" : schedule[bandwidth.schedule], measured].filter(Boolean).join(" · ");
   byId("access-status").textContent = jobs.access === "verified" ? "Verified" : "Local development bypass";
 }
 
-async function refresh() {
-  if (!key || refreshing) return;
-  const current = generation;
-  refreshing = true;
-  try {
-    const jobs = await api("/api/jobs");
-    if (current === generation) {
-      render(jobs);
+function refresh() {
+  if (!key) return;
+  refreshPending = true;
+  refreshTask ??= refreshJobs().finally(() => { refreshTask = undefined; });
+  return refreshTask;
+}
+
+async function refreshJobs() {
+  while (key && refreshPending) {
+    refreshPending = false;
+    const current = generation;
+    const view = viewRevision;
+    const query = jobsPath();
+    try {
+      const jobs = await api(query);
+      if (current !== generation || view !== viewRevision) continue;
+      for (const section of ["queue", "history"]) {
+        const { start, limit } = jobParams(section);
+        if (start && start >= jobs[`${section}_total`]) {
+          pages[section] = Math.max(0, Math.ceil(jobs[`${section}_total`] / limit) - 1);
+          refreshPending = true;
+        }
+      }
+      if (query !== jobsPath()) continue;
+      render(jobs, query);
       if (!byId("benchmarks").hidden && Date.now() - benchmarksUpdated > 30_000) loadBenchmarks();
       if (Date.now() - panelUpdated > 15_000) {
         for (const page of ["settings", "warnings"]) {
           if (!byId(page).hidden) loadPanel(page, false);
         }
       }
+    } catch (error) {
+      if (current === generation && view === viewRevision) notice(error.message, true);
     }
-  } catch (error) {
-    if (current === generation) notice(error.message, true);
-  } finally {
-    refreshing = false;
   }
 }
 
@@ -554,6 +743,12 @@ function fillSettings(config) {
   const category = byId("category");
   const selected = category.value;
   category.replaceChildren(new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
+  for (const section of ["queue", "history"]) {
+    const filter = byId(`${section}-category`);
+    const selected = new Set([...filter.selectedOptions].map(({ value }) => value));
+    const names = [...new Set(["default", ...config.categories])];
+    filter.replaceChildren(...names.map((name) => new Option(name === "default" ? "Default" : name, name, false, selected.has(name))));
+  }
   if ([...category.options].some((option) => option.value === selected)) category.value = selected;
   const jobCategory = byId("indexer-job-category");
   const selectedJobCategory = jobCategory.value;
@@ -640,6 +835,7 @@ const outputOptions = [
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
   "direct_unpack", "unpack_rar", "unpack_7z", "fast_fail",
+  "unpack_tar", "join_numbered_parts", "join_transport_streams", "recursive_unpack",
 ];
 const sorterOptions = ["enabled", "kind", "categories", "folder", "filename", "minimum_bytes", "part_label"];
 
