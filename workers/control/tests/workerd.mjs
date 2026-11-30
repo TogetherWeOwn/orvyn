@@ -1555,8 +1555,14 @@ try {
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs WHERE name = 'watched'").first("total"), 1);
   assert.ok(await staging.head(inboxKey));
   await staging.delete([...fillerKeys, inboxKey]);
-  await api(`/api?mode=queue&name=delete&value=${[manual, inboxJob.id, ...automatic.map(({ id }) => id)].join(",")}`);
+  const intakeJobs = [manual, inboxJob.id, ...automatic.map(({ id }) => id)];
+  await api(`/api?mode=queue&name=delete&value=${intakeJobs.join(",")}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, inbox: null }) });
+  // The coordinator cleans staged indexes asynchronously after queue deletion.
+  await until(async () => {
+    const indexes = await Promise.all(intakeJobs.map((id) => staging.head(`_indexes/${id}.nzb`)));
+    return indexes.every((index) => index === null);
+  });
 
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
   const failed = await finished(retry);
