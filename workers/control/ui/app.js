@@ -302,7 +302,7 @@ function jobRow(job, history, paused) {
     } else {
       if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job),
         jobAction("Mark completed", "mark_as_completed", job, true));
-      actions.append(jobAction("Archive", "delete", job, true));
+      actions.append(jobAction("Archive", "archive", job, true));
     }
   } else {
     status.append(cell("small", job.phase));
@@ -320,7 +320,7 @@ function jobRow(job, history, paused) {
       if (!job.running && byId("queue-sort").value === "manual" && job.queue_index != null) {
         for (const [label, step] of [["Move up", -1], ["Move down", 1]]) {
           const position = job.queue_index + step;
-          if (position < 0 || position >= data?.queue_size) continue;
+          if (position < data.queue_running || position >= data.queue_size) continue;
           const move = jobButton(label, label, job);
           move.dataset.action = step < 0 ? "up" : "down";
           move.addEventListener("click", () => runJobs(move, { mode: "queue", name: "switch", value: job.id, value2: position }));
@@ -480,22 +480,31 @@ for (const [label, action] of [["pause", "pause"], ["resume", "resume"], ["cance
     runJobs(currentTarget, { mode: "queue", name: action, value: [...selectedJobs].join(",") });
   });
 }
-byId("queue-cancel-matching").addEventListener("click", ({ currentTarget }) => {
-  if (data?.queue_total && confirm(`Cancel ${data.queue_total} matching jobs?`)) {
-    runJobs(currentTarget, { ...jobParams("queue"), mode: "queue", name: "purge", value: "filtered" });
+async function purgeJobs(button, section, page) {
+  const current = generation;
+  button.disabled = true;
+  try {
+    const history = section === "history";
+    const { nzo_ids } = page ? { nzo_ids: data[section].map(({ id }) => id) }
+      : await api(`/api/jobs/selection?${new URLSearchParams({ ...jobParams(section), section })}`);
+    if (!nzo_ids.length || current !== generation) return;
+    if (!confirm(`${history ? "Archive" : "Cancel"} ${nzo_ids.length} ${history ? "downloads" : "jobs"}?`)) return;
+    await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history, nzo_ids }) });
+    await refresh();
+  } catch (error) {
+    if (current === generation) notice(error.message, true);
+  } finally {
+    updateJobTools();
   }
-});
+}
+
+byId("queue-cancel-matching").addEventListener("click", ({ currentTarget }) => purgeJobs(currentTarget, "queue", false));
 byId("queue-apply-sort").addEventListener("click", async ({ currentTarget }) => {
   const { sort, direction } = jobParams("queue");
   await runJobs(currentTarget, { mode: "queue", name: "sort", sort, direction });
 });
-for (const [target, value] of [["page", "page"], ["matching", "filtered"]]) {
-  byId(`history-archive-${target}`).addEventListener("click", ({ currentTarget }) => {
-    const count = target === "page" ? data.history.length : data.history_total;
-    if (count && confirm(`Archive ${count} downloads?`)) {
-      runJobs(currentTarget, { ...jobParams("history"), mode: "history", name: "purge", value });
-    }
-  });
+for (const target of ["page", "matching"]) {
+  byId(`history-archive-${target}`).addEventListener("click", ({ currentTarget }) => purgeJobs(currentTarget, "history", target === "page"));
 }
 
 function render(jobs, query = jobsPath()) {
@@ -513,7 +522,7 @@ function render(jobs, query = jobsPath()) {
   updateJobTools();
   byId("active-count").textContent = jobs.queue_active;
   byId("waiting-count").textContent = jobs.queue_size - jobs.queue_active;
-  byId("complete-count").textContent = jobs.history_total;
+  byId("complete-count").textContent = jobs.recent_completed;
   byId("queue-pause").textContent = jobs.paused ? "Resume queue" : "Pause queue";
   const { bandwidth } = jobs;
   const cap = bandwidth.bytes_per_second ? `${number(bandwidth.bytes_per_second / 1024)} KiB/s limit` : "Unlimited";

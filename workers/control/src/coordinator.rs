@@ -54,7 +54,9 @@ pub enum Command {
     Purge {
         history: bool,
         filters: JobFilters,
-        page: Option<(u32, u32)>,
+    },
+    Archive {
+        id: String,
     },
     Restore {
         id: String,
@@ -170,15 +172,29 @@ impl DurableObject for QueueCoordinator {
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
-            Command::Purge { history, filters, page } => {
-                db.purge(history, &filters, page).await?;
+            Command::Purge { history, filters } => {
+                db.purge(history, &filters).await?;
                 true
             }
-            Command::Restore { id } => changed(db.sql(
-                "UPDATE jobs SET hidden = 0 WHERE id = ? AND finished IS NOT NULL
-                    AND state IN ('completed', 'failed') AND hidden = 1",
+            Command::Archive { id } => changed(db.sql(
+                "UPDATE jobs SET hidden = 1 WHERE id = ? AND finished IS NOT NULL AND hidden = 0
+                    AND state IN ('completed', 'failed')",
                 &[id.into()],
             )?.run().await?)?,
+            Command::Restore { id } => {
+                if db.job(&id).await?.is_some_and(|job| job.state == "failed")
+                    && !staging::index_exists(&self.env, &id).await?
+                {
+                    false
+                } else {
+                    changed(db.sql(
+                        "UPDATE jobs SET hidden = 0 WHERE id = ? AND finished IS NOT NULL
+                            AND state IN ('completed', 'failed') AND hidden = 1 AND cleanup = 0",
+                        &[id.into()],
+                    )?.run().await?)?
+                }
+            }
+
             Command::Sort { sort, descending } => {
                 db.sort_queue(sort, descending).await?;
                 true

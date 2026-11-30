@@ -50,6 +50,7 @@ pub struct QueueStats {
     pub rate: u64,
     pub active_id: Option<String>,
     pub active: u64,
+    pub running: u64,
     pub jobs: u64,
 }
 
@@ -213,6 +214,7 @@ impl Db {
                             THEN download_rate END), 0) AS rate,
                max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
                count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
+               count(*) FILTER (WHERE running = 1) AS running,
                count(*) AS jobs
              FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 = '' OR category = ?1)",
             &[
@@ -264,7 +266,7 @@ impl Db {
         self.sql(
             &format!(
                 "SELECT count(*) AS total FROM jobs WHERE (finished IS NOT NULL) = ?2
-                AND hidden = json_extract(?1, '$.archive')
+                AND hidden = iif(?2 = 0, 0, json_extract(?1, '$.archive'))
                 AND (?2 = 0 OR state IN ('completed', 'failed')) AND {FILTER_JOBS}"
             ),
             &[
@@ -336,43 +338,57 @@ impl Db {
             .transpose()
     }
 
-    pub async fn purge(
+    pub async fn recent_completed(&self) -> Result<u64> {
+        self.0
+            .prepare(
+                "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
+            AND hidden = 0 AND finished >= unixepoch() - 86400",
+            )
+            .first(Some("count"))
+            .await?
+            .ok_or_else(|| crate::error("missing completed count"))
+    }
+
+    pub async fn selection(
         &self,
         history: bool,
         filters: &JobFilters,
-        page: Option<(u32, u32)>,
-    ) -> Result<()> {
-        // Select and change the same rows in one statement, so a job that
-        // finished after the operator loaded the queue is never cancelled.
-        let (membership, update, order) = if history {
+        limit: u32,
+    ) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Selected {
+            id: String,
+        }
+        let membership = if history {
+            "finished IS NOT NULL AND state IN ('completed', 'failed')"
+        } else {
+            "finished IS NULL"
+        };
+        let rows: Vec<Selected> = self.sql(
+            &format!("SELECT id FROM jobs WHERE {membership} AND hidden = 0 AND {FILTER_JOBS} LIMIT ?2"),
+            &[serde_json::to_string(filters)?.into(), limit.into()],
+        )?.all().await?.results()?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
+    }
+
+    pub async fn purge(&self, history: bool, filters: &JobFilters) -> Result<()> {
+        let (membership, update) = if history {
             (
                 "finished IS NOT NULL AND state IN ('completed', 'failed')",
-                "hidden = 1, cleanup = CASE WHEN state = 'failed' THEN 1 ELSE cleanup END",
-                "finished DESC, sequence DESC".to_owned(),
+                "hidden = 1",
             )
         } else {
             (
                 "finished IS NULL",
                 "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'),
               cleanup = iif(running = 1, 0, 1), finished = iif(running = 1, NULL, unixepoch())",
-                QueueSort::Manual.order(false),
             )
         };
-        let (start, limit) = page.map_or((0, -1), |(start, limit)| {
-            (start, i32::try_from(limit).unwrap_or(500))
-        });
         self.sql(
             &format!(
-                "WITH selected AS MATERIALIZED (
-                SELECT id FROM jobs WHERE {membership} AND hidden = 0 AND {FILTER_JOBS}
-                ORDER BY {order} LIMIT ?2 OFFSET ?3
-             ) UPDATE jobs SET {update} WHERE id IN (SELECT id FROM selected)"
+                "UPDATE jobs SET {update} WHERE {membership} AND hidden = 0 AND {FILTER_JOBS}"
             ),
-            &[
-                serde_json::to_string(filters)?.into(),
-                limit.into(),
-                start.into(),
-            ],
+            &[serde_json::to_string(filters)?.into()],
         )?
         .run()
         .await?;

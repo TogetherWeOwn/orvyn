@@ -882,10 +882,16 @@ try {
   assert.equal(resumedMove.nzo_id, moved);
   assert.equal(resumedMove.priority, "1");
   assert.equal(resumedMove.status, "Queued");
-  await arr("queue", { name: "sort", sort: "name", direction: "asc" });
+  await arr("queue", { name: "sort", sort: "avg_age", dir: "desc" });
+  await arr("queue", { name: "sort", sort: "name", dir: "asc" });
   const persistOrder = (await arr("queue")).queue.slots;
   assert.equal(persistOrder[0].nzo_id, moved);
-  await arr("queue", { name: "purge", value: "filtered", search: "retitled", category: "music" });
+  const selected = await api("/api/jobs/selection?section=queue&search=retitled");
+  assert.deepEqual(selected.nzo_ids, [low]);
+  const late = await add("Retitled after confirmation", ["late-match"], 0);
+  await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history: false, ...selected }) });
+  assert.deepEqual((await arr("queue")).queue.slots.map((slot) => slot.nzo_id), [moved, job, late]);
+  await arr("queue", { name: "purge", value: "filtered", search: "after confirmation" });
   assert.deepEqual((await arr("queue")).queue.slots.map((slot) => slot.nzo_id), [moved, job]);
   assert.deepEqual(await arr("queue", { name: "delete", value: moved }),
     { status: true, nzo_ids: [moved] });
@@ -968,6 +974,10 @@ try {
   assert.equal(hopelessResult.status, "Failed");
   // The 11-byte and 17-byte missing files occupy two and three 8-byte blocks.
   assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 5 missing or damaged blocks, 3 recovery blocks available/);
+  assert.deepEqual(await arr("history", { name: "archive", value: hopeless }), { status: true, nzo_ids: [hopeless] });
+  assert.equal((await arr("history", { archive: 1, nzo_ids: hopeless })).history.slots[0].status, "Failed");
+  assert.ok(await bucket.head(`_indexes/${hopeless}.nzb`), "archiving preserves the failed job's retry index");
+  assert.deepEqual(await arr("history", { name: "restore", value: hopeless }), { status: true, nzo_ids: [hopeless] });
   assert.ok(calls.some(([id]) => id === "<tail-first>"), "probe must rule out obfuscated parity");
   assert.ok(!calls.some(([id]) => id === "<tail-second>"), "abort must skip the rest of the pending file");
   await api(`/api?mode=history&name=delete&value=${hopeless}`);
@@ -980,8 +990,11 @@ try {
   })).nzo_ids[0];
   assert.equal((await finished(completeAttempt)).status, "Failed");
   assert.ok(calls.some(([id]) => id === "<tail-second>"), "disabled fast fail downloads the pending file");
+  assert.deepEqual(await arr("history", { name: "mark_as_completed", value: completeAttempt }),
+    { status: true, nzo_ids: [completeAttempt] });
+  assert.equal((await finished(completeAttempt)).action_line, "Marked completed");
   await api(`/api?mode=history&name=delete&value=${completeAttempt}`);
-  await until(async () => (await staging.head(`_indexes/${completeAttempt}.nzb`)) === null);
+  await until(async () => (await bucket.head(`_indexes/${completeAttempt}.nzb`)) === null);
   settings.output.fast_fail = true;
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
