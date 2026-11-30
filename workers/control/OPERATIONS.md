@@ -163,14 +163,14 @@ rename media above a size floor and label multiple matches with `{part}`.
 Each output folder ends in the job ID. Preview uses the same evaluator with a
 sample ID and, optionally, a sample filename and size.
 
-Extension matching is case-insensitive and checks staged filenames before
-publication. An allow list treats any extension outside the list as unwanted.
-The policy can allow or skip those files, fail the job, pause the job, or
-abort and discard it. Cleanup extensions and sample filtering remove files
-before the unwanted-extension policy runs. Flattening, folder collapse, character substitutions and
-collision handling operate inside the job's output prefix. Opaque media
-detected from its bytes can inherit the release name. Companion files with
-the same source stem follow that rename.
+Cleanup extensions and sample filtering remove staged files before
+publication. Opaque media detected from its bytes can inherit the release
+name. Companion files with the same source stem follow that rename. The
+unwanted-extension policy checks the resulting filenames case-insensitively.
+An allow list treats any extension outside the list as unwanted. The policy
+can allow or skip those files, fail the job, pause the job, or abort and
+discard it. Flattening, folder collapse, character substitutions and collision
+handling operate inside the job's output prefix.
 
 Recovery volumes with conventional PAR2 names are deferred while the pipeline
 verifies the data. A verified set skips unused recovery volumes. Missing blocks

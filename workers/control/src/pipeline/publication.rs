@@ -83,23 +83,19 @@ impl Pipeline {
                 batches.push(batch);
             }
 
-            for batch in &mut batches {
-                batch.retain(|artifact| !policy.cleanup(&artifact.name));
-            }
-            if let Some(outcome) = filter(policy, &mut batches)? {
-                return Ok(outcome);
-            }
             for (position, batch) in batches.iter_mut().enumerate() {
                 if context.cancel.is_cancelled() {
                     return Err(error("output preparation cancelled"));
                 }
+                batch.retain(|artifact| !policy.cleanup(&artifact.name));
                 if position > 0 && policy.collapse_folders {
                     collapse(batch, scopes.len() == 1);
                 }
                 rename(context, policy, sort.as_ref(), &job.name, batch).await?;
+                batch.retain(|artifact| !policy.cleanup_extension(&artifact.name));
             }
 
-            // Deobfuscation can identify a new extension from the actual media bytes.
+            // Judge only deliverable filenames, after cleanup and signature-based renaming.
             if let Some(outcome) = filter(policy, &mut batches)? {
                 return Ok(outcome);
             }

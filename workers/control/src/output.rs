@@ -397,9 +397,13 @@ impl Policy {
         }
     }
 
+    pub(crate) fn cleanup_extension(&self, path: &str) -> bool {
+        listed(&self.cleanup_extensions, stem_ext(path).1)
+    }
+
     pub(crate) fn cleanup(&self, path: &str) -> bool {
         let (stem, ext) = stem_ext(path);
-        listed(&self.cleanup_extensions, ext)
+        self.cleanup_extension(path)
             || self.ignore_samples
                 && is_media(ext)
                 && (words(stem).any(|word| word.eq_ignore_ascii_case("sample"))

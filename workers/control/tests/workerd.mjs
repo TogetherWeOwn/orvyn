@@ -113,7 +113,7 @@ parts.set("<sorted-output>", ["package.zip", storedZip([
 parts.set("<filter-zipped>", ["filter.zip", storedZip([["inner/test.EXE", empty]])]);
 parts.set("<filter-plain>", ["keep.mkv", mkv]);
 parts.set("<filter-paused>", ["pause.EXE", empty]);
-parts.set("<filter-kept>", ["keep.mkv", mkv]);
+parts.set("<filter-kept>", [opaqueOne, mkv]);
 parts.set("<healthy-obfuscated-index>", ["masked.par2", parts.get("<par2>")[1]]);
 parts.set("<password-pause>", parts.get("<zip>"));
 parts.set("<password-title>", parts.get("<zip>"));
@@ -936,7 +936,8 @@ try {
   await api(`/api?mode=queue&name=resume&value=${heldExtension}`);
   const resumedExtension = await finished(heldExtension);
   assert.equal(resumedExtension.status, "Completed", resumedExtension.fail_message);
-  assert.ok(await bucket.head(`tv/Extension hold-${heldExtension}/keep.mkv`));
+  const restored = await bucket.get(`tv/Extension hold-${heldExtension}/Extension hold.mkv`);
+  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), mkv);
   assert.equal(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`), null);
 
   // Remove previously saved fixture passwords so exhaustion and user input are exercised.
