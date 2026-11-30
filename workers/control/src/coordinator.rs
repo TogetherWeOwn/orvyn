@@ -9,6 +9,10 @@ use crate::{
     config::{self, WebhookEvent},
     db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
     error, integrations,
+    notifications::{
+        events::{self, Guard},
+        Kind, Message,
+    },
     pipeline::Hold,
     runtime::Workflow,
     staging::{self, index_key},
@@ -305,7 +309,7 @@ impl QueueCoordinator {
                     SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
                     AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 ))",
-            &[id.into(), job.name.into(), job.category.into(), job.priority.into(),
+            &[id.into(), job.name.as_str().into(), job.category.as_str().into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into()],
@@ -332,22 +336,51 @@ impl QueueCoordinator {
             .await?;
             return Err(error("could not store the NZB"));
         }
-        db.sql(
-            "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
-            &[
-                if job.priority == -2 {
-                    "paused"
-                } else {
-                    "queued"
-                }
-                .into(),
-                id.into(),
-            ],
-        )?
-        .run()
-        .await?;
-        self.sort_on_arrival(db, &settings).await?;
-        Ok(true)
+        let notification = async {
+            let Some(sealed) = config::sealed_current(db).await? else {
+                return Ok(None);
+            };
+            let settings = config::decode(&self.env, Some(sealed.clone()))?;
+            let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+            events::prepare(
+                db,
+                &settings,
+                &sealed,
+                &format!("{id}-added"),
+                &message,
+                Guard::Intake(id),
+            )
+        }
+        .await;
+        let mut statements = Vec::new();
+        match notification {
+            Ok(notification) => statements.extend(notification),
+            Err(_) => worker::console_error!("Could not record the job intake notification"),
+        }
+        statements.push(
+            db.sql(
+                "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
+                &[
+                    if job.priority == -2 {
+                        "paused"
+                    } else {
+                        "queued"
+                    }
+                    .into(),
+                    id.into(),
+                ],
+            )?,
+        );
+        let mut results = db.0.batch(statements).await?;
+        let added = changed(
+            results
+                .pop()
+                .ok_or_else(|| error("missing queue intake result"))?,
+        )?;
+        if added {
+            self.sort_on_arrival(db, &settings).await?;
+        }
+        Ok(added)
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
@@ -472,7 +505,7 @@ impl QueueCoordinator {
                 AND other.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (other.state <> 'ingesting' OR other.grab_payload IS NULL)
               ))",
-            &[job.name.into(), job.category.into(), job.priority.into(), (job.bytes as f64).into(),
+            &[job.name.as_str().into(), job.category.as_str().into(), job.priority.into(), (job.bytes as f64).into(),
                 job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                 job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                 job.post_processing.into(), (job.posted_at as f64).into(), state.into(),
@@ -480,6 +513,28 @@ impl QueueCoordinator {
                 lease.0.into(), key.as_str().into()],
         )?.run().await?;
         if changed(result)? {
+            let notice = async {
+                if !settings.notifications.is_empty() {
+                    if let Some(sealed) = config::sealed_current(db).await? {
+                        let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+                        if let Some(insert) = events::prepare(
+                            db,
+                            settings,
+                            &sealed,
+                            &format!("{id}-added"),
+                            &message,
+                            Guard::Always,
+                        )? {
+                            insert.run().await?;
+                        }
+                    }
+                }
+                Ok::<(), worker::Error>(())
+            }
+            .await;
+            if notice.is_err() {
+                worker::console_error!("Could not record the remote intake notification");
+            }
             self.sort_on_arrival(db, settings).await?;
             return Ok(expired);
         }
@@ -548,16 +603,26 @@ impl QueueCoordinator {
     }
 
     async fn wake(&self, delay: Duration) -> Result<()> {
+        wake_storage(&self.state.storage(), delay).await
+    }
+
+    fn deliver_service_notifications(&self) {
+        let env = self.env.clone();
         let storage = self.state.storage();
-        let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
-        if !storage
-            .get_alarm()
-            .await?
-            .is_some_and(|current| current <= deadline)
-        {
-            storage.set_alarm(delay).await?;
-        }
-        Ok(())
+        self.state.wait_until(async move {
+            let result = async {
+                let db = Db::new(&env)?;
+                if let Some(delay) = events::deliver(&env, &db).await? {
+                    wake_storage(&storage, Duration::from_secs(delay)).await?;
+                }
+                Ok::<(), worker::Error>(())
+            }
+            .await;
+            if result.is_err() {
+                worker::console_error!("Could not dispatch service notifications");
+                let _ = wake_storage(&storage, Duration::from_secs(30)).await;
+            }
+        });
     }
 
     async fn tick(&self, db: &Db) -> Result<bool> {
@@ -616,7 +681,7 @@ impl QueueCoordinator {
             .await?;
         }
         let pending_notifications = integrations::deliver(&self.env, db).await?;
-        let polled = integrations::poll(self, db, &settings).await?;
+        let polled = integrations::poll(self, &self.env, db, &settings).await?;
         let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
             Ok(pending) => pending,
             Err(_) => {
@@ -639,6 +704,27 @@ impl QueueCoordinator {
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
         let paused = manual_pause || bandwidth.paused;
+        let observation = async {
+            if events::watches_queue(&settings) {
+                if let Some(sealed) = config::sealed_current(db).await? {
+                    let busy = db.count(false, &JobFilters::default()).await? != 0;
+                    let no_providers = !settings.servers.iter().any(|server| server.enabled);
+                    let state = events::QueueState {
+                        paused,
+                        busy,
+                        quota: quota_reached,
+                        no_providers,
+                    };
+                    events::observe(db, &settings, &sealed, state).await?;
+                }
+            }
+            Ok::<(), worker::Error>(())
+        }
+        .await;
+        if observation.is_err() {
+            worker::console_error!("Could not record the queue notification state");
+        }
+        self.deliver_service_notifications();
         let active = if let Some(active) = db.active().await? {
             Some(active)
         } else if paused {
@@ -825,8 +911,8 @@ impl QueueCoordinator {
             let settings =
                 if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
                     let sealed = config::sealed_snapshot(db, id).await?;
-                    match config::decode(&self.env, sealed) {
-                        Ok(settings) => Some(settings),
+                    match config::decode(&self.env, sealed.clone()) {
+                        Ok(settings) => Some((sealed, settings)),
                         Err(_) => {
                             worker::console_error!(
                             "Could not read terminal job settings for NZB backup or notifications"
@@ -840,7 +926,7 @@ impl QueueCoordinator {
             let backup_index = job.state == "completed"
                 && settings
                     .as_ref()
-                    .is_some_and(|settings| settings.retain_completed_nzbs);
+                    .is_some_and(|(_, settings)| settings.retain_completed_nzbs);
             staging::finish(
                 &self.env,
                 &store.0,
@@ -854,12 +940,35 @@ impl QueueCoordinator {
             }
             let mut statements = Vec::new();
             let finished = worker::Date::now().as_millis();
-            if let Some(settings) = settings {
+            if let Some((sealed, settings)) = settings {
                 let event = if job.state == "completed" {
                     WebhookEvent::Completed
                 } else {
                     WebhookEvent::Failed
                 };
+                if let Some(sealed) = &sealed {
+                    let mut kinds = Vec::new();
+                    if job.state == "completed" {
+                        kinds.push(Kind::Completed);
+                    } else {
+                        kinds.extend([Kind::Failed, Kind::Error]);
+                        if job.failure.as_deref().is_some_and(events::storage_limit) {
+                            kinds.push(Kind::StorageLimit);
+                        }
+                    }
+                    for kind in kinds {
+                        let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
+                        let message = Message::new(kind, &job.category, &job.name);
+                        statements.extend(events::prepare(
+                            db,
+                            &settings,
+                            sealed,
+                            &id,
+                            &message,
+                            Guard::Always,
+                        )?);
+                    }
+                }
                 let payload = integrations::job_payload(&job, &settings, finished).to_string();
                 for hook in settings
                     .webhooks
@@ -969,6 +1078,18 @@ impl QueueCoordinator {
 
 fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+}
+
+async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> {
+    let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
+    if !storage
+        .get_alarm()
+        .await?
+        .is_some_and(|current| current <= deadline)
+    {
+        storage.set_alarm(delay).await?;
+    }
+    Ok(())
 }
 
 pub async fn command(env: &Env, command: Command) -> Result<bool> {

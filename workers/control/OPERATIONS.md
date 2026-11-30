@@ -594,3 +594,40 @@ comma-separated `cat`, `mode=nzbsearch&name=caps`, or
 same-origin NZB download path. Send the existing Access and API
 credentials when resolving that path. Provider download links and keys
 stay on the server.
+
+## Service notifications
+
+Open **Settings → Notification destinations** to configure an HTTPS email
+sender, Prowl, Pushover, Pushbullet, or a JSON webhook. Each destination can
+subscribe to events and restrict job notifications to selected categories.
+Priorities run from lowest to urgent. Pushbullet uses the configured priority
+for dispatch order. Prowl and Pushover also receive it in their requests.
+Configure Pushover retry and expiry for urgent events.
+
+The HTTPS email endpoint accepts a JSON POST with `from`, `to`, `subject`,
+`text`, `account` and `event`. A configured token is sent in the
+`Authorization: Bearer` header. Email uses the same subscriptions as other
+destinations, including job completion, failure, storage limits and RSS polls.
+The generic event webhook accepts JSON with `event`, `category`, `title`,
+`message`, `priority` and `test`, and can sign it with HMAC SHA-256. Requests
+carry an idempotency key that stays stable across delivery retries. Editing a
+destination's provider settings or turning its subscription off cancels pending
+deliveries for the prior settings. The dashboard's **Test saved destination** button sends a test with saved settings.
+
+Compatibility modes `test_email`, `test_prowl`, `test_pushover` and
+`test_pushbullet` select a configured provider. Pass `notification` to
+choose a saved destination by name. Compatibility `config/create_backup`
+writes the same encrypted D1 snapshot as the dashboard.
+
+Use the **Warnings** tab to dismiss individual download alerts or service
+warnings. Toggle setup and service warnings under Settings. The compatibility
+`warnings` mode accepts `name=show` or `name=clear`.
+
+After an approved release passes its health check, post
+`{"kind":"service_ready","release":"<full SHA>"}` to
+`/api/notifications/event` to announce the release once per destination.
+The same route accepts `{"kind":"other","message":"..."}` for an operator
+message. Both use Cloudflare Access and the full API key. A browser login
+event represents the first dashboard visit for an Access user assertion.
+The event carries no personal identity. Enable each destination only for
+events it may receive.

@@ -796,6 +796,7 @@ function fillSettings(config) {
   settings.elements.quota_period.value = config.quota_period;
   settings.elements.quota_rollover_day.value = config.quota_rollover_day;
   settings.elements.retain_completed_nzbs.checked = config.retain_completed_nzbs;
+  settings.elements.helpful_warnings.checked = config.helpful_warnings;
   settings.elements.alert_failures.checked = config.alerts.failures;
   settings.elements.alert_completions.checked = config.alerts.completions;
   settings.elements.alert_categories.value = config.alerts.categories.join(", ");
@@ -906,6 +907,8 @@ submit(settings, async () => {
     output: readOutput(),
     feed_poll_minutes: Number(fields.get("feed_poll_minutes")),
     enable_nzbsearch: fields.has("enable_nzbsearch"),
+    helpful_warnings: fields.has("helpful_warnings"),
+    notifications: [...byId("notifications").children].map(readNotification),
     inbox: fields.get("inbox_prefix").trim() ? {
       prefix: fields.get("inbox_prefix").trim(),
       minutes: Number(fields.get("inbox_minutes")),
@@ -1274,10 +1277,24 @@ function renderWarnings(alerts) {
   byId("warnings-status").textContent = alerts.length ? "" : "No recent alerts match your settings.";
   byId("warning-items").replaceChildren(...alerts.map((alert) => {
     const item = cell("li");
-    const summary = alert.state === "failed" ? alert.failure || "Download failed" : "Download completed";
+    const summary = { failed: alert.failure || "Download failed", completed: "Download completed", warning: "Service warning" };
     item.className = "card";
-    item.append(cell("strong", alert.name), cell("p", summary),
-      cell("small", `${alert.category} · ${date.format(alert.finished * 1000)}`));
+    const dismiss = cell("button", "Dismiss");
+    dismiss.type = "button";
+    dismiss.className = "neutral compact";
+    dismiss.setAttribute("aria-label", `Dismiss ${alert.name}`);
+    dismiss.addEventListener("click", async () => {
+      dismiss.disabled = true;
+      try {
+        await api("/api/warnings", { method: "DELETE", body: JSON.stringify({ id: alert.dismiss_id }) });
+        await loadPanel("warnings");
+      } catch (error) {
+        byId("warnings-status").textContent = error.message;
+        dismiss.disabled = false;
+      }
+    });
+    item.append(cell("strong", alert.name), cell("p", summary[alert.state]),
+      cell("small", `${alert.category} · ${date.format(alert.finished * 1000)}`), dismiss);
     return item;
   }));
 }
@@ -1708,6 +1725,84 @@ submit(indexerSearch, async () => {
   }
 });
 
+const notificationEvents = {
+  service_ready: "Service ready", job_added: "Job added", paused: "Downloads paused or resumed",
+  processing: "Post-processing started", completed: "Download completed", failed: "Download failed",
+  storage_limit: "Storage limit", quota: "Download quota", new_login: "New browser login",
+  warning: "Service warning", error: "Service error", queue_drained: "Queue drained", rss: "RSS poll",
+  other: "Operator message",
+};
+
+function addNotification(config) {
+  const row = listRow(byId("notifications"), "notification", byId("add-notification"), 8);
+  const name = input(row, "notification_name");
+  const provider = input(row, "notification_kind");
+  name.value = config?.name ?? "";
+  provider.value = config?.kind ?? "email";
+  input(row, "notification_enabled").checked = config?.enabled ?? true;
+  input(row, "notification_categories").value = config?.categories.join(", ") ?? "";
+  for (const field of ["from", "to", "account", "device", "emergency_retry", "emergency_expire"]) {
+    if (config?.[field] !== undefined) {
+      input(row, `notification_${field}`).value = Array.isArray(config[field])
+        ? config[field].join(", ") : config[field];
+    }
+  }
+  const group = row.querySelector(".notification-events .form-grid");
+  for (const [event, labelText] of Object.entries(notificationEvents)) {
+    const label = cell("label", labelText);
+    const select = cell("select");
+    select.name = `notification_event_${event}`;
+    select.append(...Object.entries({
+      off: "Off", lowest: "Lowest", low: "Low", normal: "Normal", high: "High", urgent: "Urgent",
+    }).map(([, label], index) => new Option(label, index - 3)));
+    select.value = config?.events[event] ?? -3;
+    label.append(select);
+    group.append(label);
+  }
+  const syncProvider = () => {
+    for (const label of row.querySelectorAll("[data-providers]")) {
+      label.hidden = !label.dataset.providers.split(" ").includes(provider.value);
+      label.querySelector("input").disabled = label.hidden;
+    }
+  };
+  provider.addEventListener("change", syncProvider);
+  syncProvider();
+  const test = row.querySelector(".test-notification");
+  test.disabled = !config;
+  if (config) {
+    test.addEventListener("click", async () => {
+      const status = row.querySelector(".notification-status");
+      test.disabled = true;
+      try {
+        await api("/api/notifications/test", { method: "POST", body: JSON.stringify({ name: config.name }) });
+        status.textContent = "Test delivered.";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        test.disabled = false;
+      }
+    });
+  }
+  return name;
+}
+
+function readNotification(row) {
+  const value = (key) => input(row, `notification_${key}`).value.trim();
+  const target = {
+    name: value("name"), kind: value("kind"), enabled: input(row, "notification_enabled").checked,
+    categories: commaList(value("categories")),
+    events: Object.fromEntries(Object.keys(notificationEvents)
+      .map((event) => [event, Number(value(`event_${event}`))]).filter(([, priority]) => priority !== -3)),
+  };
+  for (const label of row.querySelectorAll("[data-providers]:not([hidden])")) {
+    const field = label.querySelector("input");
+    const key = field.name.slice("notification_".length);
+    target[key] = field.type === "number" ? Number(field.value) : field.value.trim();
+  }
+  if (target.kind === "email") target.to = commaList(target.to);
+  return target;
+}
+
 function fillIntegrations(config) {
   renderCategoryRules(config.category_rules);
   settings.elements.reject_duplicates.checked = config.reject_duplicates;
@@ -1729,6 +1824,9 @@ function fillIntegrations(config) {
     byId(`add-${type}`).disabled = false;
     for (const item of items) addIntegration(type, item);
   }
+  byId("notifications").replaceChildren();
+  byId("add-notification").disabled = false;
+  for (const target of config.notifications) addNotification(target);
   byId("indexers").replaceChildren();
   byId("add-indexer").disabled = false;
   for (const indexer of config.indexers) addIndexer(indexer);
@@ -1739,6 +1837,7 @@ settings.elements.categories.addEventListener("change", () => renderCategoryRule
 byId("add-schedule").addEventListener("click", () => addSchedule().focus());
 byId("add-action").addEventListener("click", () => addScheduledAction().focus());
 byId("add-feed").addEventListener("click", () => addIntegration("feed").focus());
+byId("add-notification").addEventListener("click", () => addNotification().focus());
 byId("add-indexer").addEventListener("click", () => addIndexer().focus());
 byId("add-webhook").addEventListener("click", () => addIntegration("webhook").focus());
 byId("add-password").addEventListener("click", (event) => {

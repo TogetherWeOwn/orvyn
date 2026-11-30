@@ -208,7 +208,7 @@
 
     <section id="warnings" hidden aria-labelledby="warnings-heading">
       <div class="section-heading">
-        <div><h1 id="warnings-heading" tabindex="-1">Warnings</h1><p>Recent download failures and configured dashboard alerts.</p></div>
+        <div><h1 id="warnings-heading" tabindex="-1">Warnings</h1><p>Download alerts and service warnings.</p></div>
       </div>
       <p id="warnings-status" role="status"></p>
       <ul id="warning-items" class="warning-items"></ul>
@@ -369,6 +369,7 @@
           <h2>Dashboard alerts</h2>
           <label class="check"><input type="checkbox" name="alert_failures" checked> Download failures</label>
           <label class="check"><input type="checkbox" name="alert_completions"> Completed downloads</label>
+          <label class="check"><input type="checkbox" name="helpful_warnings" checked> Setup and service warnings</label>
           <div class="field">
             <label for="alert-categories">Alert categories</label>
             <input id="alert-categories" name="alert_categories" aria-describedby="alert-help">
@@ -516,6 +517,14 @@
           </div>
           <p class="help">Re-enter the signing secret when changing a webhook URL. Test requests use the saved URL and secret.</p>
           <div id="webhooks"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <h2>Notification destinations</h2>
+            <button id="add-notification" type="button" class="neutral">Add destination</button>
+          </div>
+          <p>Name each destination, choose a provider and subscribe to events. Leave a saved endpoint or credential field blank to keep its value.</p>
+          <div id="notifications"></div>
         </div>
         <p class="help">Leave a saved password or secret key blank to keep it.</p>
         <button type="submit">Save settings</button>
@@ -741,6 +750,44 @@
       <button class="neutral compact remove-item" type="button">Remove indexer</button>
       <p class="indexer-capabilities" role="status"></p>
       <ul class="indexer-categories"></ul>
+    </fieldset>
+  </template>
+
+  <template id="notification-template">
+    <fieldset class="settings-item">
+      <legend>Notification destination</legend>
+      <div class="form-grid">
+        <label>Name <input name="notification_name" maxlength="40" required></label>
+        <label>Provider <select name="notification_kind">
+          <option value="email">HTTPS email sender</option>
+          <option value="prowl">Prowl</option>
+          <option value="pushover">Pushover</option>
+          <option value="pushbullet">Pushbullet</option>
+          <option value="webhook">Webhook</option>
+        </select></label>
+        <label>Categories (comma separated) <input name="notification_categories"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="notification_enabled" checked> Enable delivery</label>
+      <div class="form-grid">
+        <label data-providers="email webhook">HTTPS endpoint <input type="url" name="notification_url" autocapitalize="none" spellcheck="false"></label>
+        <label data-providers="email">From <input type="email" name="notification_from"></label>
+        <label data-providers="email">Recipients (comma separated) <input type="email" multiple name="notification_to"></label>
+        <label data-providers="email">Sender account <input name="notification_account" maxlength="128"></label>
+        <label data-providers="email pushover">API token <input type="password" name="notification_token" maxlength="256" autocomplete="new-password"></label>
+        <label data-providers="prowl pushbullet">API key <input type="password" name="notification_api_key" maxlength="256" autocomplete="new-password"></label>
+        <label data-providers="pushover">User key <input type="password" name="notification_user_key" maxlength="256" autocomplete="new-password"></label>
+        <label data-providers="pushover pushbullet">Device <input name="notification_device" maxlength="128"></label>
+        <label data-providers="pushover">Emergency retry (seconds) <input type="number" name="notification_emergency_retry" min="30" max="10800" value="60"></label>
+        <label data-providers="pushover">Emergency expiry (seconds) <input type="number" name="notification_emergency_expire" min="30" max="10800" value="3600"></label>
+        <label data-providers="webhook">Signing secret <input type="password" name="notification_secret" maxlength="256" autocomplete="new-password"></label>
+      </div>
+      <fieldset class="notification-events">
+        <legend>Event subscriptions</legend>
+        <div class="form-grid"></div>
+      </fieldset>
+      <button type="button" class="neutral compact test-notification" disabled>Test saved destination</button>
+      <button type="button" class="neutral compact remove-item">Remove destination</button>
+      <p class="notification-status" role="status"></p>
     </fieldset>
   </template>
 

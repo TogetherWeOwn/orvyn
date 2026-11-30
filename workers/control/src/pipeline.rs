@@ -211,6 +211,15 @@ impl Pipeline {
             }
             Delay::from(Duration::from_secs(10)).await;
         };
+        if post_processing {
+            use crate::notifications::{events, Kind};
+            if events::from_job(&self.env, &db, &active, Kind::Processing)
+                .await
+                .is_err()
+            {
+                worker::console_error!("Could not record the post-processing event");
+            }
+        }
         db.progress(&self.id, name, active.done_bytes).await?;
         let context = Phase {
             db: &db,

@@ -272,11 +272,33 @@ const uploads = new Map();
 const final = new Map();
 const feedRequests = [];
 const indexerKey = randomBytes(24).toString("base64");
+const providerRequests = [];
+let retryOperator = true;
+const providerHosts = [
+  "mail-notify.example.net", "api.prowlapp.com", "api.pushover.net", "api.pushbullet.com", "service-hooks.example.net",
+];
 let offsiteRequests = 0;
 let disabledIndexerRequests = 0;
 let grabRequests = 0;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (providerHosts.includes(url.hostname)) {
+    const body = await request.text();
+    const payload = request.headers.get("content-type").startsWith("application/json")
+      ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body));
+    providerRequests.push({
+      url, payload, body, auth: request.headers.get("authorization"),
+      access: request.headers.get("access-token"), signature: request.headers.get("x-webhook-signature"),
+      id: request.headers.get("idempotency-key"),
+    });
+    if (url.hostname === "service-hooks.example.net" && payload.event === "other" && !payload.test) {
+      if (retryOperator || payload.message === "Retired destination retry") {
+        retryOperator = false;
+        return new Response(null, { status: 503 });
+      }
+    }
+    return new Response(null, { status: 200 });
+  }
   if (url.hostname === "disabled-indexer.example.net") {
     disabledIndexerRequests += 1;
     return new Response(null, { status: 503 });
@@ -307,6 +329,9 @@ async function outbound(request) {
     </channel></rss>`);
   }
   if (url.hostname === "index.example.net") {
+    if (url.pathname === "/notify-grab.nzb") {
+      return new Response(index(["notification-grab"]));
+    }
     if (url.pathname === "/grab-retry.nzb") {
       grabRequests += 1;
       return new Response(grabRequests === 1 ? "invalid index"
@@ -633,7 +658,7 @@ try {
   for (const migration of [
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
-    "0008_automation_intake.sql",
+    "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
@@ -873,7 +898,10 @@ try {
     db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state) VALUES (?, ?, ?, ?, ?, ?)")
       .bind("schedule-held", "Schedule hold", "tv", 0, 1, "queued"),
   ]);
-  assert.deepEqual((await api("/api/warnings")).alerts.map((alert) => alert.failure), ["Fixture failure"]);
+  assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state, failure }) => [id, state, failure]), [
+    ["schedule-failed", "failed", "Fixture failure"],
+    ["providers", "warning", null],
+  ]);
   // Allow enough time within the UTC minute for the coordinator alarm to run.
   const millisIntoMinute = Date.now() % 60_000;
   if (millisIntoMinute > 57_000) {
@@ -903,7 +931,9 @@ try {
   assert.equal((await api("/api/jobs")).paused, false);
   assert.equal((await api("/api/settings")).servers[0].enabled, false);
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = 'schedule-held'").first()).state, "paused");
-  assert.deepEqual((await api("/api/warnings")).alerts, []);
+  assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state }) => [id, state]), [
+    ["providers", "warning"],
+  ]);
   await api("/api/admin/restore", { method: "POST" });
   assert.equal((await api("/api/settings")).servers[0].enabled, true, "backup captures state at its place in the action list");
   await until(async () => (await db.prepare("SELECT cleanup FROM jobs WHERE id = 'schedule-failed'").first()).cleanup === 0);
@@ -2062,6 +2092,129 @@ try {
     assert.deepEqual((await staging.list()).objects, []);
     assert.deepEqual((await bucket.list({ prefix: `tv/Active cancellation-${cancelled}` })).objects, []);
   }
+  {
+    const notificationSettings = structuredClone(inputConfig);
+    notificationSettings.retain_completed_nzbs = true;
+    const providerKey = randomBytes(23).toString("base64url");
+    const webhookKey = randomBytes(29).toString("base64url");
+    const allEvents = Object.fromEntries([
+      "service_ready", "job_added", "paused", "processing", "completed", "failed",
+      "storage_limit", "quota", "new_login", "warning", "error", "queue_drained", "rss", "other",
+    ].map((name) => [name, 0]));
+    notificationSettings.notifications = [
+      { name: "mail", kind: "email", enabled: true, categories: ["tv"], events: { completed: 0, rss: 0 },
+        url: "https://mail-notify.example.net/send?token=fixture-endpoint", from: "sender@example.net",
+        to: ["recipient@example.net"], account: "fixture", token: providerKey },
+      { name: "mobile", kind: "pushover", enabled: true, events: { other: 2 }, token: providerKey, user_key: providerKey,
+        device: "fixture-mobile", emergency_retry: 45, emergency_expire: 600 },
+      { name: "push", kind: "pushbullet", enabled: true, events: {}, api_key: providerKey, device: "fixture-device" },
+      { name: "prowl", kind: "prowl", enabled: true, events: { other: -1 }, api_key: providerKey },
+      { name: "service", kind: "webhook", enabled: true, events: allEvents,
+        url: "https://service-hooks.example.net/events", secret: webhookKey },
+    ];
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(notificationSettings) });
+    const redacted = await api("/api/settings");
+    assert.ok(!JSON.stringify(redacted).includes(providerKey) && !JSON.stringify(redacted).includes(webhookKey));
+    assert.equal(redacted.notifications[0].url, "");
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
+    for (const mode of ["test_email", "test_prowl", "test_pushover", "test_pushbullet"]) {
+      assert.equal((await arr(mode)).result, true);
+    }
+    const [{ auth, payload: mail }, { payload: prowl }, { payload: pushover }, push] = providerRequests.splice(0);
+    assert.equal(auth, `Bearer ${providerKey}`);
+    assert.deepEqual(mail.to, ["recipient@example.net"]);
+    assert.equal(mail.from, "sender@example.net");
+    assert.equal(mail.account, "fixture");
+    assert.equal(prowl.apikey, providerKey);
+    assert.equal(prowl.priority, "-1");
+    assert.equal(pushover.token, providerKey);
+    assert.equal(pushover.user, providerKey);
+    assert.equal(pushover.device, "fixture-mobile");
+    assert.equal(pushover.priority, "2");
+    assert.equal(pushover.retry, "45");
+    assert.equal(pushover.expire, "600");
+    assert.equal(push.access, providerKey);
+    assert.equal(push.payload.device_iden, "fixture-device");
+
+    const event = (body) => api("/api/notifications/event", { method: "POST", body: JSON.stringify(body) });
+    const emitted = (kind, message) => providerRequests.filter(({ url, payload }) => url.hostname === "service-hooks.example.net"
+      && payload.event === kind && (!message || payload.message === message));
+    await event({ kind: "service_ready", release: "a".repeat(40) });
+    await event({ kind: "service_ready", release: "a".repeat(40) });
+    await until(() => emitted("service_ready").length === 1);
+    const ready = emitted("service_ready")[0];
+    assert.equal(ready.signature, `sha256=${createHmac("sha256", webhookKey).update(ready.body).digest("hex")}`);
+    await event({ kind: "other", message: "Controlled delivery retry" });
+    await until(() => emitted("other", "Controlled delivery retry").length === 1);
+    await until(() => db.prepare("SELECT sequence FROM service_notifications WHERE target = 'service' AND finished = 0 AND attempts = 1").first());
+    await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE target = 'service' AND finished = 0").run();
+    await runSweep(Date.now());
+    await until(() => emitted("other", "Controlled delivery retry").length === 2);
+    assert.equal(emitted("other", "Controlled delivery retry")[0].id, emitted("other", "Controlled delivery retry")[1].id);
+    assert.equal(emitted("service_ready").length, 1);
+
+    await event({ kind: "other", message: "Retired destination retry" });
+    await until(() => emitted("other", "Retired destination retry").length === 1);
+    const retired = await until(() => db.prepare(
+      "SELECT sequence FROM service_notifications WHERE target = 'service' AND finished = 0 AND attempts = 1",
+    ).first("sequence"));
+    const turnedOff = structuredClone(redacted);
+    turnedOff.notifications.find(({ name }) => name === "service").events.other = -3;
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(turnedOff) });
+    await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE sequence = ?").bind(retired).run();
+    await runSweep(Date.now());
+    await until(async () => (await db.prepare("SELECT finished FROM service_notifications WHERE sequence = ?")
+      .bind(retired).first("finished")) > 0);
+    assert.equal(emitted("other", "Retired destination retry").length, 1);
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
+
+    const assertion = token({ email: "user@example.net", sub: "fixture-browser", iat: Math.floor(Date.now() / 1000) });
+    assert.equal((await request("/", { assertion })).status, 200);
+    assert.equal((await request("/", { assertion })).status, 200);
+    await until(() => emitted("new_login").length === 1);
+    assert.ok(!JSON.stringify(emitted("new_login")).includes("user@example.net"));
+    await arr("pause", {});
+    await until(() => emitted("paused").length === 1);
+    parts.set("<fixture-notification>", ["notification.txt", Buffer.from("notification fixture")]);
+    const notified = await add("Notification fixture", ["fixture-notification"], 0, "", { pp: "1", cat: "tv" });
+    await until(() => emitted("job_added", "Notification fixture").length === 1);
+    await arr("resume", {});
+    assert.equal((await finished(notified)).status, "Completed");
+    const notificationArchive = await mf.getR2Bucket("COMPLETED", "control");
+    assert.ok(await notificationArchive.head(`_indexes/${notified}.nzb`));
+    for (const kind of ["resumed", "processing", "completed", "queue_drained"]) {
+      await until(() => emitted(kind).length > 0);
+    }
+    assert.ok(providerRequests.some(({ url, payload }) => (
+      url.hostname === "mail-notify.example.net" && payload.event === "completed" && payload.text === "Notification fixture"
+    )));
+    assert.equal(emitted("new_login").length, 1);
+    const remoteNotified = (await arr("addurl", {
+      name: "https://index.example.net/notify-grab.nzb", nzbname: "Notification grab", priority: -2, cat: "tv",
+    })).nzo_ids[0];
+    await until(() => emitted("job_added", "Notification grab").length === 1);
+    const remoteRow = await db.prepare("SELECT state, category, grab_index_key FROM jobs WHERE id = ?")
+      .bind(remoteNotified).first();
+    assert.deepEqual([remoteRow.state, remoteRow.category], ["paused", "tv"]);
+    await arr("queue", { name: "delete", value: remoteNotified });
+    const notificationStaging = await mf.getR2Bucket("STAGING", "control");
+    await until(async () => (await notificationStaging.head(remoteRow.grab_index_key)) === null);
+
+    const quota = { ...notificationSettings, monthly_quota_bytes: 1, quota_period: "daily" };
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(quota) });
+    await until(() => emitted("quota").length === 1);
+    const quotaAlert = (await api("/api/warnings")).alerts.find(({ id }) => id === "quota");
+    assert.ok(quotaAlert);
+    const quotaStart = await db.prepare("SELECT unixepoch('now', 'start of day') AS start").first("start");
+    assert.equal(quotaAlert.dismiss_id, `system-quota-${quotaStart}`);
+    await api("/api/warnings", { method: "DELETE", body: JSON.stringify({ id: quotaAlert.dismiss_id }) });
+    assert.ok(!(await api("/api/warnings")).alerts.some(({ id }) => id === "quota"));
+    assert.ok(Array.isArray((await arr("warnings", { name: "show" })).warnings));
+    assert.deepEqual(await arr("warnings", { name: "clear" }), { warnings: [] });
+    assert.equal((await arr("config", { name: "create_backup" })).result, true);
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...inputConfig, notifications: [] }) });
+  }
+
   process.stdout.write("workerd smoke passed\n");
 } finally {
   await mf.dispose();
