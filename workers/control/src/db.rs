@@ -26,7 +26,7 @@ pub struct Job {
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
 }
 
@@ -49,6 +49,8 @@ pub struct QueueStats {
     pub left: u64,
     pub rate: u64,
     pub active_id: Option<String>,
+    pub active: u64,
+    pub jobs: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -72,6 +74,60 @@ pub struct ServerCounters {
 pub struct Db(pub D1Database);
 
 pub const QUEUE_ORDER: &str = "priority DESC, queue_position IS NULL, queue_position, sequence";
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct JobFilters {
+    pub search: String,
+    pub categories: Vec<String>,
+    pub statuses: Vec<String>,
+    pub priorities: Vec<i32>,
+    pub ids: Vec<String>,
+    pub archive: bool,
+}
+
+const FILTER_JOBS: &str = "
+    (json_extract(?1, '$.search') = '' OR instr(lower(name), lower(json_extract(?1, '$.search'))) > 0)
+    AND (json_array_length(?1, '$.categories') = 0 OR category IN (SELECT value FROM json_each(?1, '$.categories')))
+    AND (json_array_length(?1, '$.statuses') = 0 OR state IN (SELECT value FROM json_each(?1, '$.statuses')))
+    AND (json_array_length(?1, '$.priorities') = 0 OR priority IN (SELECT value FROM json_each(?1, '$.priorities')))
+    AND (json_array_length(?1, '$.ids') = 0 OR id IN (SELECT value FROM json_each(?1, '$.ids')))";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueSort {
+    #[default]
+    Manual,
+    Name,
+    Size,
+    Remaining,
+    Age,
+    Eta,
+}
+
+impl QueueSort {
+    pub fn order(self, descending: bool) -> String {
+        let column = match self {
+            Self::Manual => return format!("running DESC, {QUEUE_ORDER}"),
+            Self::Name => "name COLLATE NOCASE",
+            Self::Size => "bytes",
+            Self::Remaining => "max(0, bytes - done_bytes)",
+            Self::Age => "CASE WHEN posted_at = 0 THEN NULL ELSE -posted_at END",
+            // One job downloads at a time. At the observed rate, estimated
+            // durations have the same order as the jobs' remaining bytes.
+            Self::Eta => "max(0, bytes - done_bytes)",
+        };
+        let direction = if descending { "DESC" } else { "ASC" };
+        format!("{column} {direction} NULLS LAST, {QUEUE_ORDER}")
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HistoryTotals {
+    pub day: u64,
+    pub week: u64,
+    pub month: u64,
+    pub total: u64,
+}
 
 impl Db {
     pub fn new(env: &Env) -> Result<Self> {
@@ -155,7 +211,9 @@ impl Db {
                coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
                coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
                             THEN download_rate END), 0) AS rate,
-               max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id
+               max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
+               count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
+               count(*) AS jobs
              FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 = '' OR category = ?1)",
             &[
                 category.into(),
@@ -172,30 +230,62 @@ impl Db {
         history: bool,
         start: u32,
         limit: u32,
-        category: &str,
+        filters: &JobFilters,
+        sort: QueueSort,
+        descending: bool,
     ) -> Result<Vec<Job>> {
         let query = if history {
-            "SELECT jobs.*, (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
+            format!("SELECT jobs.*, (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
                 FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
-             FROM jobs WHERE finished IS NOT NULL AND hidden = 0 AND (?1 = '' OR category = ?1)
-             ORDER BY finished DESC, sequence DESC LIMIT ?2 OFFSET ?3".into()
+             FROM jobs WHERE finished IS NOT NULL AND state IN ('completed', 'failed')
+             AND hidden = json_extract(?1, '$.archive') AND {FILTER_JOBS}
+             ORDER BY finished DESC, sequence DESC LIMIT ?2 OFFSET ?3")
         } else {
+            let order = sort.order(descending);
             format!("SELECT * FROM (
                 SELECT jobs.*, row_number() OVER (ORDER BY running DESC, {QUEUE_ORDER}) - 1 AS queue_index
                 FROM jobs WHERE finished IS NULL AND hidden = 0
-             ) WHERE (?1 = '' OR category = ?1) ORDER BY queue_index LIMIT ?2 OFFSET ?3")
+             ) WHERE {FILTER_JOBS} ORDER BY {order} LIMIT ?2 OFFSET ?3")
         };
-        self.sql(&query, &[category.into(), limit.into(), start.into()])?
-            .all()
-            .await?
-            .results()
+        self.sql(
+            &query,
+            &[
+                serde_json::to_string(filters)?.into(),
+                limit.into(),
+                start.into(),
+            ],
+        )?
+        .all()
+        .await?
+        .results()
     }
 
-    pub async fn count(&self, history: bool, category: &str) -> Result<u64> {
+    pub async fn count(&self, history: bool, filters: &JobFilters) -> Result<u64> {
         self.sql(
-            "SELECT count(*) AS total FROM jobs WHERE (finished IS NOT NULL) = ? AND hidden = 0 AND (?2 = '' OR category = ?2)",
-            &[u8::from(history).into(), category.into()],
-        )?.first(Some("total")).await?.ok_or_else(|| crate::error("missing job count"))
+            &format!(
+                "SELECT count(*) AS total FROM jobs WHERE (finished IS NOT NULL) = ?2
+                AND hidden = json_extract(?1, '$.archive')
+                AND (?2 = 0 OR state IN ('completed', 'failed')) AND {FILTER_JOBS}"
+            ),
+            &[
+                serde_json::to_string(filters)?.into(),
+                u8::from(history).into(),
+            ],
+        )?
+        .first(Some("total"))
+        .await?
+        .ok_or_else(|| crate::error("missing job count"))
+    }
+
+    pub async fn history_totals(&self) -> Result<HistoryTotals> {
+        self.0.prepare(
+            "SELECT
+                coalesce(sum(iif(finished >= unixepoch() - 86400, CAST(done_bytes AS REAL), 0)), 0) AS day,
+                coalesce(sum(iif(finished >= unixepoch() - 604800, CAST(done_bytes AS REAL), 0)), 0) AS week,
+                coalesce(sum(iif(finished >= unixepoch() - 2592000, CAST(done_bytes AS REAL), 0)), 0) AS month,
+                coalesce(sum(CAST(done_bytes AS REAL)), 0) AS total
+             FROM jobs WHERE state = 'completed' AND finished IS NOT NULL",
+        ).first(None).await?.ok_or_else(|| crate::error("missing history totals"))
     }
 
     pub async fn audit(&self, id: &str) -> Result<Vec<Audit>> {
@@ -244,6 +334,77 @@ impl Db {
                     .map_err(|_| crate::error("invalid stored archive password"))
             })
             .transpose()
+    }
+
+    pub async fn purge(
+        &self,
+        history: bool,
+        filters: &JobFilters,
+        page: Option<(u32, u32)>,
+    ) -> Result<()> {
+        // Select and change the same rows in one statement, so a job that
+        // finished after the operator loaded the queue is never cancelled.
+        let (membership, update, order) = if history {
+            (
+                "finished IS NOT NULL AND state IN ('completed', 'failed')",
+                "hidden = 1, cleanup = CASE WHEN state = 'failed' THEN 1 ELSE cleanup END",
+                "finished DESC, sequence DESC".to_owned(),
+            )
+        } else {
+            (
+                "finished IS NULL",
+                "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'),
+              cleanup = iif(running = 1, 0, 1), finished = iif(running = 1, NULL, unixepoch())",
+                QueueSort::Manual.order(false),
+            )
+        };
+        let (start, limit) = page.map_or((0, -1), |(start, limit)| {
+            (start, i32::try_from(limit).unwrap_or(500))
+        });
+        self.sql(
+            &format!(
+                "WITH selected AS MATERIALIZED (
+                SELECT id FROM jobs WHERE {membership} AND hidden = 0 AND {FILTER_JOBS}
+                ORDER BY {order} LIMIT ?2 OFFSET ?3
+             ) UPDATE jobs SET {update} WHERE id IN (SELECT id FROM selected)"
+            ),
+            &[
+                serde_json::to_string(filters)?.into(),
+                limit.into(),
+                start.into(),
+            ],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    pub async fn sort_queue(&self, sort: QueueSort, descending: bool) -> Result<()> {
+        let order = sort.order(descending);
+        self.0
+            .prepare(format!(
+                "WITH ranked AS MATERIALIZED (
+            SELECT id, row_number() OVER (PARTITION BY priority ORDER BY {order}) AS position
+            FROM jobs WHERE hidden = 0 AND finished IS NULL AND running = 0
+        ) UPDATE jobs SET queue_position = ranked.position FROM ranked WHERE jobs.id = ranked.id"
+            ))
+            .run()
+            .await?;
+        Ok(())
+    }
+
+    pub async fn queue_position(&self, id: &str) -> Result<Option<u32>> {
+        self.sql(
+            &format!(
+                "SELECT position FROM (
+                SELECT id, row_number() OVER (ORDER BY running DESC, {QUEUE_ORDER}) - 1 AS position
+                FROM jobs WHERE hidden = 0 AND finished IS NULL
+            ) WHERE id = ?"
+            ),
+            &[id.into()],
+        )?
+        .first(Some("position"))
+        .await
     }
 
     pub async fn move_job(&self, id: &str, target: &str, position: Option<u32>) -> Result<bool> {

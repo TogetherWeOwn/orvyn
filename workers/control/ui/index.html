@@ -43,7 +43,7 @@
       <dl class="metrics">
         <div class="card"><dt>In progress</dt><dd id="active-count">0</dd></div>
         <div class="card"><dt>Waiting</dt><dd id="waiting-count">0</dd></div>
-        <div class="card"><dt>Completed recently</dt><dd id="complete-count">0</dd></div>
+        <div class="card"><dt>History matches</dt><dd id="complete-count">0</dd></div>
       </dl>
       <div class="card settings-card">
         <h2 id="speed-heading">Speed limit</h2>
@@ -59,6 +59,33 @@
           <button type="submit" class="neutral compact">Apply limit</button>
         </form>
       </div>
+      <div class="form-grid history-filters">
+        <label>Search names <input id="queue-search" type="search" maxlength="256"></label>
+        <label>Categories <select id="queue-category" multiple size="3"></select></label>
+        <label>Priority <select id="queue-priority">
+          <option value="">All priorities</option><option value="2">Force</option><option value="3">Repair</option>
+          <option value="1">High</option><option value="0">Normal</option><option value="-1">Low</option><option value="-2">Paused</option>
+        </select></label>
+        <label>State <select id="queue-state">
+          <option value="">All states</option><option value="queued">Queued</option>
+          <option value="active">Active</option><option value="paused">Paused</option>
+        </select></label>
+        <label>Order <select id="queue-sort">
+          <option value="manual">Queue position</option><option value="name">Name</option>
+          <option value="age">Posting age</option><option value="size">Total size</option>
+          <option value="remaining">Bytes remaining</option><option value="eta">Estimated time remaining</option>
+        </select></label>
+        <label>Direction <select id="queue-direction">
+          <option value="asc">Ascending</option><option value="desc">Descending</option>
+        </select></label>
+      </div>
+      <div class="actions job-tools">
+        <button id="queue-apply-sort" class="neutral compact" type="button" disabled>Apply order within each priority</button>
+        <button id="queue-pause-selected" class="neutral compact" type="button" disabled>Pause selected</button>
+        <button id="queue-resume-selected" class="neutral compact" type="button" disabled>Resume selected</button>
+        <button id="queue-cancel-selected" class="neutral compact" type="button" disabled>Cancel selected</button>
+        <button id="queue-cancel-matching" class="neutral compact" type="button" disabled>Cancel matches</button>
+      </div>
       <div class="card table-card">
         <div class="table-wrapper jobs-table" tabindex="0" role="region" aria-label="Download jobs">
           <table role="table">
@@ -66,6 +93,12 @@
             <tbody id="queue-rows"></tbody>
           </table>
         </div>
+      </div>
+      <div class="actions job-tools">
+        <button id="queue-prev" class="neutral compact" type="button" disabled>Previous</button>
+        <p id="queue-page" role="status"></p>
+        <button id="queue-next" class="neutral compact" type="button" disabled>Next</button>
+        <label>Rows per page <select id="queue-limit"><option>25</option><option>50</option><option>100</option></select></label>
       </div>
       <div class="card submission">
         <h2 id="add-heading">Add NZB</h2>
@@ -114,21 +147,33 @@
 
     <section id="history" hidden aria-labelledby="history-heading">
       <div class="section-heading">
-        <div><h1 id="history-heading" tabindex="-1">Download history</h1><p>Recent completed and failed downloads.</p></div>
+        <div><h1 id="history-heading" tabindex="-1">Download history</h1><p>Completed and failed downloads.</p></div>
       </div>
       <div class="form-grid history-filters">
-        <label>Find a download <input id="history-search" type="search" placeholder="Name or category"></label>
+        <label>Search names <input id="history-search" type="search" maxlength="256"></label>
+        <label>Categories <select id="history-category" multiple size="3"></select></label>
+        <label>View <select id="history-archive"><option value="">History</option><option value="1">Archive</option></select></label>
         <label>Result <select id="history-state">
           <option value="">All results</option><option value="completed">Completed</option><option value="failed">Failed</option>
         </select></label>
       </div>
+      <div class="actions job-tools">
+        <button id="history-archive-page" class="neutral compact" type="button" disabled>Archive page</button>
+        <button id="history-archive-matching" class="neutral compact" type="button" disabled>Archive matches</button>
+      </div>
       <div class="card table-card">
-        <div class="table-wrapper jobs-table" tabindex="0" role="region" aria-label="Recent downloads">
+        <div class="table-wrapper jobs-table" tabindex="0" role="region" aria-label="Download history">
           <table role="table">
             <thead><tr><th scope="col">Download</th><th scope="col">Result</th><th scope="col">Finished</th><th scope="col">Actions</th></tr></thead>
             <tbody id="history-rows"></tbody>
           </table>
         </div>
+      </div>
+      <div class="actions job-tools">
+        <button id="history-prev" class="neutral compact" type="button" disabled>Previous</button>
+        <p id="history-page" role="status"></p>
+        <button id="history-next" class="neutral compact" type="button" disabled>Next</button>
+        <label>Rows per page <select id="history-limit"><option>25</option><option>50</option><option>100</option></select></label>
       </div>
     </section>
 
@@ -424,6 +469,14 @@
       </form>
     </section>
   </main>
+
+  <dialog id="job-history-detail" class="card job-dialog" aria-labelledby="job-history-title">
+    <h1 id="job-history-title"></h1>
+    <p id="job-history-summary"></p>
+    <p id="job-history-status" role="status"></p>
+    <ol id="job-history-events"></ol>
+    <form method="dialog"><button class="neutral" autofocus>Close</button></form>
+  </dialog>
 
   <dialog id="job-editor" class="card" aria-labelledby="job-editor-heading">
     <h1 id="job-editor-heading">Edit download</h1>

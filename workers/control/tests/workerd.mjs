@@ -842,7 +842,8 @@ try {
   assert.deepEqual(clientQueue.slots.map(({ filename, cat, status }) => [filename, cat, status]),
     [["Reconstruction", "tv", "Queued"], ["Queued", "tv", "Queued"]]);
   assert.equal((await arr("queue", { start: 1, limit: 1, category: "tv" })).queue.slots[0].nzo_id, low);
-  await api(`/api?mode=queue&name=pause&value=${low}`);
+  assert.deepEqual(await arr("queue", { name: "pause", value: low }),
+    { status: true, nzo_ids: [low] });
   assert.equal((await api("/api?mode=queue")).queue.slots[1].status, "Paused");
   await api(`/api?mode=change_cat&value=${low}&value2=music`);
   await api(`/api?mode=queue&name=rename&value=${low}&value2=Retitled.nzb`);
@@ -857,6 +858,19 @@ try {
   assert.equal(queue[1].status, "Paused");
   assert.equal(queue[0].priority, "1");
   assert.equal((await api("/api?mode=queue&category=music")).queue.slots[0].index, 1);
+  const queueFilters = { category: "tv,music", priority: "1", status: "Paused",
+    search: "TITLED", nzo_ids: `${low},${moved}` };
+  const filteredQueue = (await arr("queue", queueFilters)).queue;
+  assert.equal(filteredQueue.noofslots, 1);
+  assert.equal(filteredQueue.slots[0].nzo_id, low);
+  assert.equal(filteredQueue.slots[0].index, 1);
+  const sortedQueue = (await arr("queue", { sort: "name", direction: "desc", limit: 1 })).queue;
+  assert.equal(sortedQueue.noofslots, 3);
+  assert.equal(sortedQueue.slots[0].nzo_id, low);
+  const dashboardPage = await api("/api/jobs?queue_search=Moving&queue_limit=1&history_limit=25");
+  assert.equal(dashboardPage.queue_total, 1);
+  assert.equal(dashboardPage.queue_size, 3);
+  assert.equal(dashboardPage.queue[0].id, moved);
   await api(`/api?mode=queue&name=priority&value=${low}&value2=-2`);
   await api(`/api?mode=queue&name=switch&value=${moved}&value2=999`);
   const pausedMove = (await api("/api?mode=queue")).queue.slots.at(-1);
@@ -868,7 +882,13 @@ try {
   assert.equal(resumedMove.nzo_id, moved);
   assert.equal(resumedMove.priority, "1");
   assert.equal(resumedMove.status, "Queued");
-  await api(`/api?mode=queue&name=delete&value=${moved},${low}`);
+  await arr("queue", { name: "sort", sort: "name", direction: "asc" });
+  const persistOrder = (await arr("queue")).queue.slots;
+  assert.equal(persistOrder[0].nzo_id, moved);
+  await arr("queue", { name: "purge", value: "filtered", search: "retitled", category: "music" });
+  assert.deepEqual((await arr("queue")).queue.slots.map((slot) => slot.nzo_id), [moved, job]);
+  assert.deepEqual(await arr("queue", { name: "delete", value: moved }),
+    { status: true, nzo_ids: [moved] });
   await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   await api("/api?mode=resume");
   await until(async () => (await api("/api/jobs")).queue.some((entry) =>
@@ -894,8 +914,21 @@ try {
   const staging = await mf.getR2Bucket("STAGING", "control");
   assert.deepEqual((await staging.list()).objects, []);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
-  await api(`/api?mode=history&name=delete&value=${job}`);
+  const historyFilters = { search: "struction", status: "Completed", nzo_ids: job, category: "tv,music" };
+  const { history: historyPage } = await arr("history", historyFilters);
+  assert.equal(historyPage.noofslots, 1);
+  assert.equal(historyPage.slots[0].nzo_id, job);
+  assert.ok(historyPage.last_history_update);
+  assert.ok(+historyPage.total_size >= +historyPage.day_size);
+  const unchanged = (await arr("history", { ...historyFilters, last_history_update: historyPage.last_history_update })).history;
+  assert.equal(unchanged.noofslots, 1);
+  assert.deepEqual(unchanged.slots, []);
+  await arr("history", { ...historyFilters, name: "purge", value: "page", start: 0, limit: 1 });
   assert.deepEqual((await api("/api?mode=history")).history.slots, []);
+  assert.equal((await arr("history", { ...historyFilters, archive: 1 })).history.slots[0].nzo_id, job);
+  assert.deepEqual(await arr("history", { name: "restore", value: job }), { status: true, nzo_ids: [job] });
+  assert.equal((await arr("history", historyFilters)).history.slots[0].nzo_id, job);
+  await api(`/api?mode=history&name=delete&value=${job}`);
 
   settings.destination = { kind: "s3", external: {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",

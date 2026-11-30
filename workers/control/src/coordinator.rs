@@ -6,7 +6,7 @@ use worker::{durable_object, DurableObject, Env, Method, Request, Response, Resu
 
 use crate::{
     config::{self, WebhookEvent},
-    db::{Db, Job, Journal, Upload, QUEUE_ORDER},
+    db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
     error, integrations,
     pipeline::Hold,
     runtime::Workflow,
@@ -50,6 +50,21 @@ pub enum Command {
     Delete {
         id: String,
         history: bool,
+    },
+    Purge {
+        history: bool,
+        filters: JobFilters,
+        page: Option<(u32, u32)>,
+    },
+    Restore {
+        id: String,
+    },
+    Sort {
+        sort: QueueSort,
+        descending: bool,
+    },
+    MarkCompleted {
+        id: String,
     },
     Category {
         id: String,
@@ -155,6 +170,24 @@ impl DurableObject for QueueCoordinator {
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
+            Command::Purge { history, filters, page } => {
+                db.purge(history, &filters, page).await?;
+                true
+            }
+            Command::Restore { id } => changed(db.sql(
+                "UPDATE jobs SET hidden = 0 WHERE id = ? AND finished IS NOT NULL
+                    AND state IN ('completed', 'failed') AND hidden = 1",
+                &[id.into()],
+            )?.run().await?)?,
+            Command::Sort { sort, descending } => {
+                db.sort_queue(sort, descending).await?;
+                true
+            }
+            Command::MarkCompleted { id } => changed(db.sql(
+                "UPDATE jobs SET state = 'completed', phase = 'Marked completed', failure = NULL,
+                    cleanup = 1 WHERE id = ? AND state = 'failed' AND finished IS NOT NULL AND running = 0 AND hidden = 0",
+                &[id.into()],
+            )?.run().await?)?,
             Command::Category { id, category } => changed(db.sql(
                 "UPDATE jobs SET category = ? WHERE id = ? AND state IN ('queued', 'paused') AND hidden = 0",
                 &[category.into(), id.into()],
@@ -358,7 +391,10 @@ impl QueueCoordinator {
                 db.0.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
                     .first::<String>(Some("id"))
                     .await?;
-            if bandwidth.paused && !manual_pause && db.count(false, "").await? != 0 {
+            if bandwidth.paused
+                && !manual_pause
+                && db.count(false, &JobFilters::default()).await? != 0
+            {
                 if let Some(edge) = settings.next_bandwidth_edge(now) {
                     let delay = edge
                         .saturating_sub(worker::Date::now().as_millis())
@@ -531,7 +567,7 @@ impl QueueCoordinator {
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL,
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
                  sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
-                 phase = CASE state WHEN 'completed' THEN 'Completed' WHEN 'failed' THEN 'Failed'
+                 phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
                    WHEN 'paused' THEN phase ELSE 'Deleted' END
                  WHERE id = ?1 AND cleanup = 1",
                 &[
