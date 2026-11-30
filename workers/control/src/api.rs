@@ -18,6 +18,7 @@ use crate::{
     config::{self, Bandwidth, DashboardPreferences, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
     db::{Db, Job, JobFilters, QueueSort, QueueStats},
+    diagnostics,
     download::{self, ProviderAction},
     error, integrations, output,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
@@ -82,6 +83,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let params: Params = url.query_pairs().into_owned().collect();
     let incoming = req.headers().get("x-api-key")?;
     // Compatibility clients authenticate on the query string. The browser uses a header.
+    let started = worker::Date::now().as_millis();
     let supplied = incoming.as_deref().or_else(|| {
         (path == "/api")
             .then(|| params.get("apikey").map(String::as_str))
@@ -89,13 +91,23 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     });
     let expected = env.secret("API_KEY").ok().map(|value| value.to_string());
     if !authorized(expected.as_deref(), supplied) {
+        context.wait_until(diagnostics::record(
+            env.clone(),
+            diagnostics::Activity::Auth,
+            401,
+            started,
+        ));
         return failure("API key required or invalid", 401);
     }
-    if path == "/api" {
+    let activity = diagnostics::Activity::classify(req.method(), path);
+    let result = if path == "/api" {
         compatible(req, env, params).await
     } else {
         native(req, env, path, access).await
-    }
+    };
+    let status = result.as_ref().map_or(503, Response::status_code);
+    context.wait_until(diagnostics::record(env.clone(), activity, status, started));
+    result
 }
 
 fn dashboard(env: &Env) -> Result<Response> {
@@ -281,7 +293,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         }
         ("config", "test_server") | ("status", "unblock_server") => {
             let action = if mode == "config" {
-                ProviderAction::Test
+                ProviderAction::Test { message_id: None }
             } else {
                 ProviderAction::Unblock
             };
@@ -385,29 +397,11 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             let categories = categories(&settings);
             Response::from_json(&json!({"categories": categories}))
         }
-        ("get_config", _) => {
-            let settings = config::current(env, &db).await?;
-            let categories = client_categories(&settings);
-            let servers = settings
-                .servers
-                .iter()
-                .map(|server| {
-                    json!({
-                        "name": server.label(), "host": server.host, "port": server.port,
-                        "connections": server.connections, "priority": server.tier, "ssl": true,
-                        "policy": server.policy,
-                    })
-                })
-                .collect::<Vec<_>>();
-            Response::from_json(&json!({"config": {
-                "misc": {"complete_dir": settings.completed_path, "pre_check": false,
-                    "quota_period": settings.quota_period, "quota_rollover_day": settings.quota_rollover_day,
-                    "enable_tv_sorting": false, "enable_date_sorting": false, "enable_movie_sorting": false,
-                    "history_retention": "", "history_retention_option": if settings.history_max_entries == 0 { "all" } else { "number" },
-                    "history_retention_number": settings.history_max_entries},
-                "categories": categories, "servers": servers, "sorters": []
-            }}))
+        ("get_config", _) => crate::client_config::get(env, &db, &params).await,
+        ("set_config" | "set_config_default" | "del_config", _) => {
+            crate::client_config::edit(env, &db, &params).await
         }
+        ("showlog", _) => diagnostics::export(&db, arg(&params, "name") == "download").await,
         _ => failure("Unsupported API mode", 400),
     }
 }
@@ -422,7 +416,7 @@ fn categories(settings: &Settings) -> Vec<String> {
     categories
 }
 
-fn client_categories(settings: &Settings) -> Vec<Value> {
+pub(crate) fn client_categories(settings: &Settings) -> Vec<Value> {
     categories(settings)
         .iter()
         .map(|category| {
@@ -441,6 +435,10 @@ fn client_categories(settings: &Settings) -> Vec<Value> {
 async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> Result<Response> {
     let db = Db::new(env)?;
     match (request.method(), path) {
+        (Method::Get, "/api/diagnostics" | "/api/diagnostics/export") => {
+            diagnostics::export(&db, path.ends_with("/export")).await
+        }
+        (Method::Get, "/api/release") => diagnostics::release(env),
         (Method::Get, "/api/benchmarks") => benchmarks::live(env, &db).await,
         (Method::Get, "/api/server-stats") => {
             Response::from_json(&json!({"servers": db.server_stats().await?}))
@@ -609,6 +607,15 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             }
             if fields.get("inbox").is_none() {
                 settings.inbox.clone_from(&previous.inbox);
+            }
+            if fields.get("log_level").is_none() {
+                settings.log_level = previous.log_level;
+            }
+            if fields.get("api_logging").is_none() {
+                settings.api_logging = previous.api_logging;
+            }
+            if fields.get("api_warnings").is_none() {
+                settings.api_warnings = previous.api_warnings;
             }
             if fields.get("helpful_warnings").is_none() {
                 settings.helpful_warnings = previous.helpful_warnings;

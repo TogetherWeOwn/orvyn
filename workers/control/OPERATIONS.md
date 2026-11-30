@@ -631,3 +631,28 @@ message. Both use Cloudflare Access and the full API key. A browser login
 event represents the first dashboard visit for an Access user assertion.
 The event carries no personal identity. Enable each destination only for
 events it may receive.
+
+## Service diagnostics
+
+Benchmarks shows recent redacted events and can export them as JSON. Events
+aggregate counts and maximum duration by minute, event class and HTTP status.
+The export excludes request targets, query parameters, bodies, provider
+identifiers and credentials. Events are retained for 24 hours. Diagnostic
+settings control the log threshold, API request logging and credential warnings
+after Cloudflare Access. Provider tests share the same connection cap as
+downloads. For a transfer measurement use the Message-ID of a known small
+article on a saved provider. A test reads at most 2 MiB and retains no article.
+
+An optional `RELEASE_AVAILABLE_VERSION` Worker variable advertises an approved
+stable version as three decimal components. The dashboard compares it with the
+running control package's version, ignoring absent and malformed announcements.
+
+Compatibility clients can query the public settings projection with
+`mode=get_config`, optional `section`, and optional `keyword`. The mutable
+`misc` keys are `complete_dir`, `quota_period`, `quota_rollover_day`,
+`history_retention_number`, `history_retention_option` (set to `all`),
+`log_level`, `api_logging` and `api_warnings`. Set a key with
+`mode=set_config&section=misc&keyword=KEY&value=VALUE` and restore its default
+with `mode=set_config_default` or `mode=del_config`. Delete an unused category
+or a sorter by selecting its section and passing its name as the keyword.
+`mode=showlog` returns the redacted report. Add `name=download` for an attachment.

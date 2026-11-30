@@ -244,6 +244,30 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
             }
         }
     }
+    if settings.api_warnings && settings.log_level >= crate::diagnostics::Level::Warn {
+        if let Some(event) = crate::diagnostics::recent(db, true).await?.pop() {
+            let dismiss_id = format!("system-api-credentials-{}", event.minute);
+            if db
+                .sql(
+                    "SELECT id FROM dismissed_warnings WHERE id = ?",
+                    &[dismiss_id.as_str().into()],
+                )?
+                .first::<String>(Some("id"))
+                .await?
+                .is_none()
+            {
+                items.push(Alert {
+                    id: "api-credentials".into(),
+                    dismiss_id,
+                    name: "API credential rejected".into(),
+                    category: "System".into(),
+                    state: "warning".into(),
+                    failure: None,
+                    finished: event.minute * 60,
+                });
+            }
+        }
+    }
     Ok(items)
 }
 

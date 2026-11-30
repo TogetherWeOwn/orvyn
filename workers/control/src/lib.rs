@@ -4,9 +4,11 @@ mod access;
 mod admin;
 mod api;
 mod benchmarks;
+mod client_config;
 mod config;
 mod coordinator;
 mod db;
+mod diagnostics;
 mod download;
 mod inbox;
 mod indexers;
@@ -79,6 +81,9 @@ async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleC
         worker::console_error!("Could not wake the download queue");
     }
     if let Ok(db) = db::Db::new(&env) {
+        if diagnostics::prune(&db).await.is_err() {
+            worker::console_warn!("Could not prune diagnostic events");
+        }
         if notifications::events::prune(&db).await.is_err() {
             worker::console_error!("Could not prune finished notification deliveries");
         }
