@@ -120,6 +120,7 @@ parts.set("<password-title>", parts.get("<zip>"));
 parts.set("<password-continue>", parts.get("<zip>"));
 parts.set("<alpha-good>", ["alpha.bin", Buffer.from("12345678abcdefghZ")]);
 parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
+parts.set("<recovery-cancel>", parts.get("<recovery>"));
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -181,7 +182,9 @@ async function articles(request) {
   }
   if (ids.includes("<paused>")) await new Promise((resolve) => { releasePaused = resolve; });
   if (ids.includes("<cancelled>")) await new Promise((resolve) => { releaseCancelled = resolve; });
-  if (ids.includes("<recovery-cancel>")) await new Promise((resolve) => { releaseRecovery = resolve; });
+  if (ids.includes("<recovery-cancel>") && !releaseRecovery) {
+    await new Promise((resolve) => { releaseRecovery = resolve; });
+  }
   if (ids.includes("<large-0>")) firstSegmentCalls += 1;
   if (ids.includes("<large-23>") && simulatedFailures < 2) {
     simulatedFailures += 1;
@@ -279,7 +282,9 @@ async function outbound(request) {
     return new Response(null, { status: 204 });
   }
   if (request.method === "PUT") {
-    if (url.pathname.includes("Cancel_publish")) await new Promise((resolve) => { releasePublish = resolve; });
+    if (url.pathname.includes("Cancel_publish") && !releasePublish) {
+      await new Promise((resolve) => { releasePublish = resolve; });
+    }
     uploads.get(url.pathname).push(Buffer.from(await request.arrayBuffer()));
     return new Response(null, { headers: { etag: '"fixture"' } });
   }
@@ -997,9 +1002,13 @@ try {
   settings.output = { ...defaults };
   await saveSettings();
   const cancelledRecovery = await add("Cancel recovery", ["alpha-good", "missing", "par2", "recovery-cancel"], 0);
-  await until(() => releaseRecovery);
-  await api(`/api?mode=queue&name=delete&value=${cancelledRecovery}`);
-  releaseRecovery();
+  try {
+    await until(() => releaseRecovery);
+    await api(`/api?mode=queue&name=delete&value=${cancelledRecovery}`);
+    assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(cancelledRecovery).first("state"), "cancelling");
+  } finally {
+    releaseRecovery?.();
+  }
   const waitDeleted = (id) => until(async () => {
     const row = await db.prepare("SELECT state, finished, cleanup FROM jobs WHERE id = ?").bind(id).first();
     return row?.state === "deleted" && row.finished && row.cleanup === 0;
@@ -1015,9 +1024,13 @@ try {
   settings.output.replace_spaces = true;
   await saveSettings();
   const cancelledPublish = await add("Cancel publish", ["filter-plain"], 0);
-  await until(() => releasePublish);
-  await api(`/api?mode=queue&name=delete&value=${cancelledPublish}`);
-  releasePublish();
+  try {
+    await until(() => releasePublish);
+    await api(`/api?mode=queue&name=delete&value=${cancelledPublish}`);
+    assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(cancelledPublish).first("state"), "cancelling");
+  } finally {
+    releasePublish?.();
+  }
   await waitDeleted(cancelledPublish);
   assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(cancelledPublish)));
   assert.equal((await staging.list({ prefix: `_staging/${cancelledPublish}-` })).objects.length, 0);
