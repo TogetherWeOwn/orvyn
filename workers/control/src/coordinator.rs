@@ -8,6 +8,7 @@ use crate::{
     config::{self, WebhookEvent},
     db::{Db, Job, Journal, Upload, QUEUE_ORDER},
     error, integrations,
+    pipeline::Hold,
     runtime::Workflow,
     staging::{self, index_key},
 };
@@ -69,6 +70,11 @@ pub enum Command {
     },
     Retry {
         id: String,
+        sealed_password: Option<String>,
+    },
+    Processing {
+        id: String,
+        level: u8,
     },
     SpeedLimit {
         limit: Option<i64>,
@@ -123,10 +129,17 @@ impl DurableObject for QueueCoordinator {
                 id: Some(id),
                 paused,
             } => {
+                if !paused
+                    && db.job(&id).await?.is_some_and(|job| job.phase == Hold::Extensions.phase())
+                {
+                    let resumed = self.retry(&db, &id, None, true).await?;
+                    self.wake(Duration::from_millis(100)).await?;
+                    return Response::from_json(&resumed);
+                }
                 let sql = if paused {
                     "UPDATE jobs SET state = 'paused' WHERE id = ? AND state IN ('queued', 'active')"
                 } else {
-                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END WHERE id = ? AND state = 'paused'"
+                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END WHERE id = ? AND state = 'paused' AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')"
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
@@ -150,7 +163,8 @@ impl DurableObject for QueueCoordinator {
                 "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
                  WHEN ?1 = -2 THEN 'paused'
                  WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
-                 ELSE state END WHERE id = ?2 AND state IN ('queued', 'paused', 'active') AND hidden = 0",
+                 ELSE state END WHERE id = ?2 AND state IN ('queued', 'paused', 'active') AND hidden = 0
+                 AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')",
                 &[priority.into(), id.into()],
             )?.run().await?)?,
             Command::Rename { id, name } => changed(db.sql(
@@ -158,7 +172,12 @@ impl DurableObject for QueueCoordinator {
                 &[name.into(), id.into()],
             )?.run().await?)?,
             Command::Move { id, target, position } => db.move_job(&id, &target, position).await?,
-            Command::Retry { id } => self.retry(&db, &id).await?,
+            Command::Retry { id, sealed_password } => self.retry(&db, &id, sealed_password.as_deref(), false).await?,
+            Command::Processing { id, level } => changed(db.sql(
+                "UPDATE jobs SET post_processing = ? WHERE id = ? AND running = 0 AND started = 0
+                 AND state IN ('queued', 'paused') AND hidden = 0",
+                &[level.into(), id.into()],
+            )?.run().await?)?,
             Command::SpeedLimit { limit } => changed(db.sql(
                 "UPDATE queue_control SET speed_limit = ? WHERE id = 1",
                 &[limit.map_or(worker::wasm_bindgen::JsValue::NULL, |rate| (rate as f64).into())],
@@ -225,16 +244,27 @@ impl QueueCoordinator {
         Ok(true)
     }
 
-    async fn retry(&self, db: &Db, id: &str) -> Result<bool> {
+    async fn retry(
+        &self,
+        db: &Db,
+        id: &str,
+        sealed_password: Option<&str>,
+        resume_extensions: bool,
+    ) -> Result<bool> {
         if !staging::index_exists(&self.env, id).await? {
             return Ok(false);
         }
         changed(db.sql(
             "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0, queue_position = NULL,
                 attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0,
-                download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL
-             WHERE id = ? AND state = 'failed' AND cleanup = 0 AND running = 0 AND hidden = 0",
-            &[id.into()],
+                download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL,
+                sealed_password = coalesce(?2, sealed_password)
+             WHERE id = ?1 AND cleanup = 0 AND running = 0 AND hidden = 0 AND
+               ((state = 'failed' AND ?3 = 0)
+                OR (state = 'paused' AND phase = 'Waiting for archive password' AND ?2 IS NOT NULL)
+                OR (state = 'paused' AND phase = 'Waiting for extension policy' AND ?3 = 1))",
+            &[id.into(), sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+              u8::from(resume_extensions).into()],
         )?.run().await?)
     }
 
@@ -342,6 +372,11 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .and_then(|outcome| outcome.download_bytes);
+                let hold = status.output.as_ref().and_then(|outcome| outcome.hold);
+                let discard = status
+                    .output
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.discard);
                 let output = status.output.and_then(|outcome| outcome.output);
                 let failure = status.error.and_then(|error| {
                     let message: String = error
@@ -353,11 +388,13 @@ impl QueueCoordinator {
                     (!message.is_empty()).then_some(message)
                 });
                 db.sql(
-                    "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN 'deleted'
-                     WHEN ?1 IS NOT NULL THEN 'completed' ELSE 'failed' END,
-                     failure = CASE WHEN state = 'cancelling' OR ?1 IS NOT NULL THEN NULL
+                    "UPDATE jobs SET state = CASE WHEN state = 'cancelling' OR ?6 = 1 THEN 'deleted'
+                     WHEN ?1 IS NOT NULL THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
+                     failure = CASE WHEN state = 'cancelling' OR ?1 IS NOT NULL OR ?5 IS NOT NULL THEN NULL
+                     WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
-                     phase = 'Cleaning staging', cleanup = 1, output = ?1, download_rate = 0,
+                     phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
+                     cleanup = 1, output = ?1, download_rate = 0,
                      output_prefix = CASE WHEN ?1 IS NOT NULL THEN output_prefix END,
                      done_bytes = CASE WHEN ?1 IS NOT NULL THEN bytes ELSE done_bytes END,
                      benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL
@@ -374,6 +411,8 @@ impl QueueCoordinator {
                         download_bytes.map_or(worker::wasm_bindgen::JsValue::NULL, |bytes| {
                             (bytes as f64).into()
                         }),
+                        hold.map_or(worker::wasm_bindgen::JsValue::NULL, |hold| hold.phase().into()),
+                        u8::from(discard).into(),
                     ],
                 )?
                 .run()
@@ -430,7 +469,9 @@ impl QueueCoordinator {
             .await?
             .results()?;
         if uploads.is_empty() {
-            let keep_index = job.state == "failed" && job.finished.is_none();
+            let held = job.state == "paused"
+                && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
+            let keep_index = held || job.state == "failed" && job.finished.is_none();
             staging::finish(&self.env, &store.0, id, keep_index).await?;
             if !self.clean_outputs(db, id).await? {
                 return Ok(());
@@ -463,11 +504,17 @@ impl QueueCoordinator {
             }
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL,
-                 finished = coalesce(finished, ?2),
+                 finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
                  sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
-                 phase = CASE state WHEN 'completed' THEN 'Completed' WHEN 'failed' THEN 'Failed' ELSE 'Deleted' END
+                 phase = CASE state WHEN 'completed' THEN 'Completed' WHEN 'failed' THEN 'Failed'
+                   WHEN 'paused' THEN phase ELSE 'Deleted' END
                  WHERE id = ?1 AND cleanup = 1",
-                &[id.into(), ((finished / 1_000) as f64).into(), u8::from(keep_index).into()],
+                &[
+                    id.into(),
+                    ((finished / 1_000) as f64).into(),
+                    u8::from(keep_index).into(),
+                    u8::from(held).into(),
+                ],
             )?);
             db.0.batch(statements).await?;
         } else {

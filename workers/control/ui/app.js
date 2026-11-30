@@ -149,6 +149,8 @@ const editActions = {
   name: { label: "Rename", mode: "queue", name: "rename" },
   priority: { label: "Set priority", mode: "queue", name: "priority" },
   category: { label: "Set category", mode: "change_cat" },
+  processing: { label: "Set post-processing", mode: "change_opts" },
+  password: { label: "Retry with password" },
 };
 
 function editJob(field, job) {
@@ -171,7 +173,7 @@ function editJob(field, job) {
       if (job.category && !categories.includes(job.category)) categories.push(job.category);
       control.replaceChildren(new Option("Default", ""), ...categories.map((name) => new Option(name, name)));
     }
-    control.value = job[field];
+    control.value = field === "processing" ? job.post_processing : field === "password" ? "" : job[field];
     editor.showModal();
   });
   return button;
@@ -181,9 +183,11 @@ byId("close-editor").addEventListener("click", () => editor.close());
 editor.addEventListener("close", () => {
   const edit = editing;
   editing = undefined;
+  byId("job-password").value = "";
   if (edit && key && document.activeElement === document.body) {
-    const row = [...byId("queue-rows").rows].find((row) => row.dataset.id === edit.job.id);
-    (row?.querySelector(`[data-action="${edit.field}"]`) || byId("queue-heading")).focus();
+    const section = edit.job.state === "failed" ? "history" : "queue";
+    const row = [...byId(`${section}-rows`).rows].find((row) => row.dataset.id === edit.job.id);
+    (row?.querySelector(`[data-action="${edit.field}"]`) || byId(`${section}-heading`)).focus();
   }
 });
 editForm.addEventListener("submit", async (event) => {
@@ -197,7 +201,11 @@ editForm.addEventListener("submit", async (event) => {
   button.disabled = true;
   byId("job-edit-notice").textContent = "";
   try {
-    await mode(params, { method: "POST" });
+    if (field === "password") {
+      await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({ id: job.id, password: value2 }) });
+    } else {
+      await mode(params, { method: "POST" });
+    }
     if (editing === edit && editor.open) editor.close();
     await refresh();
   } catch (error) {
@@ -223,7 +231,7 @@ function jobRow(job, history, paused) {
   if (history) {
     if (job.output || job.failure) title.append(cell("small", job.failure || job.output));
     if (job.finished) detail.textContent = date.format(job.finished * 1000);
-    if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true));
+    if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job));
     actions.append(jobAction("Hide", "delete", job, true));
   } else {
     status.append(cell("small", job.phase));
@@ -237,11 +245,18 @@ function jobRow(job, history, paused) {
     detail.append(progress);
     if (["queued", "paused"].includes(job.state)) {
       actions.append(editJob("name", job), editJob("category", job));
+      if (!job.running && !job.started) actions.append(editJob("processing", job));
     }
     if (["queued", "active", "paused"].includes(job.state)) {
-      actions.append(editJob("priority", job));
-      const action = job.state === "paused" ? "resume" : "pause";
-      actions.append(jobAction(action === "pause" ? "Pause" : "Resume", action, job, false));
+      if (job.phase === "Waiting for archive password") {
+        if (!job.running) actions.append(editJob("password", job));
+      } else {
+        if (job.phase !== "Waiting for extension policy") actions.append(editJob("priority", job));
+        const action = job.state === "paused" ? "resume" : "pause";
+        if (job.phase !== "Waiting for extension policy" || !job.running) {
+          actions.append(jobAction(action === "pause" ? "Pause" : "Resume", action, job, false));
+        }
+      }
       actions.append(jobAction("Cancel", "delete", job, false));
     }
   }
@@ -339,9 +354,11 @@ function toggleSource() {
 add.addEventListener("change", toggleSource);
 submit(add, async () => {
   const form = new FormData(add);
-  const params = { cat: form.get("cat"), priority: form.get("priority") };
+  const params = { cat: form.get("cat"), priority: form.get("priority"), pp: form.get("pp") };
   if (form.get("source") === "url") {
-    await mode({ ...params, mode: "addurl", name: form.get("url") }, { method: "POST" });
+    await mode({ ...params, mode: "addurl", name: form.get("url") }, {
+      method: "POST", body: JSON.stringify({ password: form.get("password") }),
+    });
   } else {
     await mode({ ...params, mode: "addfile" }, { method: "POST", body: form });
   }
@@ -420,6 +437,7 @@ function fillSettings(config) {
   byId("add-schedule").disabled = false;
   for (const schedule of config.bandwidth_schedules) addSchedule(schedule);
   fillIntegrations(config);
+  fillOutput(config.output);
   const category = byId("category");
   const selected = category.value;
   category.replaceChildren(new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
@@ -459,6 +477,7 @@ submit(settings, async () => {
     global_bytes_per_second: Math.round(+fields.get("global_bandwidth") * 1024),
     bandwidth_schedules: [...byId("schedules").children].map(readSchedule),
     reject_duplicates: fields.has("reject_duplicates"),
+    output: readOutput(),
     feeds: [...byId("feeds").children].map(readFeed),
     webhooks: [...byId("webhooks").children].map(readWebhook),
   };
@@ -479,6 +498,87 @@ function input(row, name) {
 function template(name) {
   return byId(`${name}-template`).content.cloneNode(true).firstElementChild;
 }
+
+const outputOptions = [
+  "extension_mode", "unwanted_action", "collision", "password_action", "max_folder_bytes",
+  "unwanted_extensions", "cleanup_extensions", "rename_ignore_extensions",
+  "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
+  "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
+  "direct_unpack", "unpack_rar", "unpack_7z",
+];
+const sorterOptions = ["enabled", "kind", "categories", "folder", "filename", "minimum_bytes", "part_label"];
+
+function csv(value) {
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+function readOutputField(control, key) {
+  if (control.type === "checkbox") return control.checked;
+  if (control.type === "number") return Number(control.value);
+  if (key.endsWith("_extensions") || key === "categories") return csv(control.value);
+  return control.value;
+}
+
+function fillOutputField(control, value) {
+  if (control.type === "checkbox") control.checked = value;
+  else control.value = Array.isArray(value) ? value.join(", ") : value;
+}
+
+function addSorter(sorter = {
+  enabled: true, kind: "release", categories: [], folder: "{release}", filename: "",
+  minimum_bytes: 0, part_label: " - Part {part}",
+}) {
+  const list = byId("sorters");
+  const row = listRow(list, "sorter", byId("add-sorter"), 12);
+  for (const key of sorterOptions) fillOutputField(input(row, `sorter_${key}`), sorter[key]);
+  for (const button of row.querySelectorAll("[data-direction]")) {
+    button.addEventListener("click", () => {
+      if (button.dataset.direction === "up" && row.previousElementSibling) {
+        list.insertBefore(row, row.previousElementSibling);
+      } else if (button.dataset.direction === "down" && row.nextElementSibling) {
+        list.insertBefore(row.nextElementSibling, row);
+      }
+      button.focus();
+    });
+  }
+  return input(row, "sorter_kind");
+}
+
+function fillOutput(policy) {
+  for (const key of outputOptions) fillOutputField(settings.elements[`output_${key}`], policy[key]);
+  byId("sorters").replaceChildren();
+  byId("add-sorter").disabled = false;
+  for (const sorter of policy.sorters) addSorter(sorter);
+}
+
+function readOutput() {
+  const policy = Object.fromEntries(outputOptions.map((key) => [
+    key, readOutputField(settings.elements[`output_${key}`], key),
+  ]));
+  policy.sorters = [...byId("sorters").children].map((row) => Object.fromEntries(sorterOptions.map((key) => [
+    key, readOutputField(input(row, `sorter_${key}`), key),
+  ])));
+  return policy;
+}
+
+byId("add-sorter").addEventListener("click", () => addSorter().focus());
+byId("preview-sort").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const report = byId("sort-preview-result");
+  button.disabled = true;
+  try {
+    const preview = await api("/api/output/preview", { method: "POST", body: JSON.stringify({
+      title: byId("sort-preview-title").value, category: byId("sort-preview-category").value,
+      filename: byId("sort-preview-file").value, bytes: Number(byId("sort-preview-bytes").value),
+      output: readOutput(),
+    }) });
+    report.textContent = preview.path;
+  } catch (error) {
+    report.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function categoryNames() {
   return [...new Set(settings.elements.categories.value.split(",").map((value) => value.trim()).filter(Boolean))];

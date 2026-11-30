@@ -6,6 +6,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
@@ -61,11 +62,70 @@ parts.set("<tail-second>", ["tail.bin", Buffer.from("def"), 3, 6]);
 parts.set("<fresh>", ["fresh.txt", empty]);
 parts.set("<aged>", ["aged.txt", empty]);
 
+function storedZip(files) {
+  const local = [];
+  const directory = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const filename = Buffer.from(name);
+    const data = Buffer.from(content);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt32LE(crc32(data), 14);
+    header.writeUInt32LE(data.length, 18);
+    header.writeUInt32LE(data.length, 22);
+    header.writeUInt16LE(filename.length, 26);
+    local.push(header, filename, data);
+    const record = Buffer.alloc(46);
+    record.writeUInt32LE(0x02014b50);
+    record.writeUInt16LE(20, 4);
+    header.copy(record, 6, 4, 30);
+    record.writeUInt32LE(offset, 42);
+    directory.push(record, filename);
+    offset += header.length + filename.length + data.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(directory.reduce((sum, record) => sum + record.length, 0), 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, ...directory, end]);
+}
+
+const opaqueOne = "0123456789abcdef0123456789abcdef";
+const opaqueTwo = "fedcba9876543210fedcba9876543210";
+const mkv = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(28, 0xa1)]);
+const flac = Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(28, 0xa2)]);
+parts.set("<sorted-output>", ["package.zip", storedZip([
+  [`wrapper/${opaqueOne}.bin`, mkv],
+  [`wrapper/${opaqueOne}.en.srt`, "one subtitle"],
+  [`wrapper/${opaqueTwo}.flac`, flac],
+  [`wrapper/${opaqueTwo}.nfo`, "two notes"],
+  ["wrapper/music/notes.txt", "first notes"],
+  ["wrapper/video/notes.txt", "second notes"],
+  ["wrapper/sample.mkv", mkv],
+  ["wrapper/ending.mp4", "small clip"],
+  ["wrapper/payload.EXE", "filtered payload"],
+  ["wrapper/bookmark.url", "filtered link"],
+])]);
+parts.set("<filter-zipped>", ["filter.zip", storedZip([["inner/test.EXE", empty]])]);
+parts.set("<filter-plain>", ["keep.mkv", mkv]);
+parts.set("<filter-paused>", ["pause.EXE", empty]);
+parts.set("<password-pause>", parts.get("<zip>"));
+parts.set("<password-title>", parts.get("<zip>"));
+parts.set("<password-continue>", parts.get("<zip>"));
+parts.set("<alpha-good>", ["alpha.bin", Buffer.from("12345678abcdefghZ")]);
+parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
+
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
   ["rar-repair-first", "large.part00001.rar"],
   ["rar-last", "large.part00002.rar"],
   ["rar-damaged", "large.part00002.rar"],
+  ["unavailable-recovery", "set.vol10+3.par2"],
+  ["recovery-cancel", "set.vol1+3.par2"],
   ["missing-alpha", "alpha.bin"],
 ]);
 
@@ -86,6 +146,8 @@ let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
 let releaseRarVolume;
+let releaseRecovery;
+let releasePublish;
 const calls = [];
 const notifications = [];
 const throttleTimes = [];
@@ -116,6 +178,7 @@ async function articles(request) {
   }
   if (ids.includes("<paused>")) await new Promise((resolve) => { releasePaused = resolve; });
   if (ids.includes("<cancelled>")) await new Promise((resolve) => { releaseCancelled = resolve; });
+  if (ids.includes("<recovery-cancel>")) await new Promise((resolve) => { releaseRecovery = resolve; });
   if (ids.includes("<large-0>")) firstSegmentCalls += 1;
   if (ids.includes("<large-23>") && simulatedFailures < 2) {
     simulatedFailures += 1;
@@ -207,7 +270,13 @@ async function outbound(request) {
     uploads.set(url.pathname, []);
     return new Response("<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>");
   }
+  if (request.method === "DELETE") {
+    if (url.searchParams.has("uploadId")) uploads.delete(url.pathname);
+    else final.delete(url.pathname);
+    return new Response(null, { status: 204 });
+  }
   if (request.method === "PUT") {
+    if (url.pathname.includes("Cancel_publish")) await new Promise((resolve) => { releasePublish = resolve; });
     uploads.get(url.pathname).push(Buffer.from(await request.arrayBuffer()));
     return new Response(null, { headers: { etag: '"fixture"' } });
   }
@@ -554,6 +623,8 @@ try {
   assert.deepEqual(calls.filter(([id]) => id === "<retry-second>").map(([, server]) => server), [1, 1, 0]);
   assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}/retry-parts.bin`)).text(), "abcdef");
 
+  settings.output.download_all_parity = true;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const hopeless = (await api("/api?mode=addfile&name=Hopeless.nzb&pp=1", {
     method: "POST", body: index(["missing", "missing-alpha", "par2", "recovery"])
       .replace("</nzb>", `${twoSegments("tail")}</nzb>`),
@@ -568,6 +639,7 @@ try {
   await until(async () => (await staging.head(`_indexes/${hopeless}.nzb`)) === null);
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  settings.output.download_all_parity = false;
   settings.propagation_delay_seconds = 12;
   await saveSettings();
   assert.equal((await api("/api/settings")).propagation_delay_seconds, 12);
@@ -780,6 +852,172 @@ try {
   assert.equal(removed.sealed_password, null);
   assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
   assert.equal(await bucket.head(`_indexes/${expired}.nzb`), null);
+
+  // Exercise post-processing against synthetic article bodies and both destinations.
+  const defaults = structuredClone(settings.output);
+  settings.output = {
+    ...defaults, direct_unpack: false, flat: true, collision: "suffix", replace_spaces: true,
+    unwanted_extensions: [".exe"], unwanted_action: "skip", cleanup_extensions: ["url"], ignore_samples: true,
+    sorters: [
+      { enabled: false, kind: "release", folder: "Disabled" },
+      { kind: "release", categories: ["movies"], folder: "Wrong category" },
+      {
+        kind: "episode", categories: ["tv"], folder: "Series/{title}/Season {season}",
+        filename: "{title} S{season}E{episode}", part_label: " Disc{part}", minimum_bytes: 20,
+      },
+      { kind: "release", folder: "Fallback/{release}" },
+    ],
+  };
+  await saveSettings();
+  const preview = await api("/api/output/preview", {
+    method: "POST", body: JSON.stringify({
+      title: "Mystery.Show.S02E03.1080p", category: "tv", filename: "video.mkv", bytes: 32, output: settings.output,
+    }),
+  });
+  assert.equal(preview.path, "/media/incoming/tv/Series/Mystery_Show/Season_02-job-0000000000000000000000/Mystery_Show_S02E03.mkv");
+  const compatiblePreview = await api("/api?mode=eval_sort&cat=tv&value=Mystery.Show.S02E03");
+  assert.equal(compatiblePreview.path, preview.path.slice(0, preview.path.lastIndexOf("/")));
+  for (const [kind, title, folder, expected] of [
+    ["season", "Mystery.Show.S02", "{title}/{season}", "Mystery_Show/02"],
+    ["movie", "Mystery.Movie.2024.1080p", "{title}/{year}", "Mystery_Movie/2024"],
+    ["date", "Daily.Show.2024.02.29", "{title}/{date}", "Daily_Show/2024-02-29"],
+    ["release", "Generic.Release", "{release}", "Generic.Release"],
+  ]) {
+    const output = { ...settings.output, sorters: [{ kind, folder }] };
+    const result = await api("/api/output/preview", { method: "POST", body: JSON.stringify({
+      title, category: "tv", filename: "", bytes: 0, output,
+    }) });
+    assert.equal(result.path, `/media/incoming/tv/${expected}-job-0000000000000000000000`);
+  }
+  const invalidPreview = await request("/api/output/preview", {
+    method: "POST", headers: { "X-API-Key": key },
+    body: JSON.stringify({ title: "Fixture", category: "tv", filename: "", bytes: 0,
+      output: { sorters: [{ folder: "../{release}" }] } }),
+  });
+  assert.equal(invalidPreview.status, 400);
+
+  const sorted = await add("Mystery.Show.S02E03.1080p", ["sorted-output"], -2, "", { pp: "0" });
+  await api(`/api?mode=change_opts&value=${sorted}&value2=3`);
+  await api(`/api?mode=queue&name=resume&value=${sorted}`);
+  const sortedJob = await finished(sorted);
+  assert.equal(sortedJob.status, "Completed", sortedJob.fail_message);
+  const sortedRoot = `tv/Series/Mystery_Show/Season_02-${sorted}/`;
+  const sortedPaths = (await bucket.list({ prefix: sortedRoot })).objects.map(({ key }) => key.slice(sortedRoot.length));
+  assert.deepEqual(sortedPaths.sort(), [
+    "Mystery_Show_S02E03_Disc1.en.srt", "Mystery_Show_S02E03_Disc1.mkv",
+    "Mystery_Show_S02E03_Disc2.flac", "Mystery_Show_S02E03_Disc2.nfo", "ending.mp4", "notes (2).txt", "notes.txt",
+  ]);
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${sortedRoot}Mystery_Show_S02E03_Disc1.mkv`)).arrayBuffer()), mkv);
+  assert.equal(await (await bucket.get(`${sortedRoot}Mystery_Show_S02E03_Disc1.en.srt`)).text(), "one subtitle");
+  assert.equal(await (await bucket.get(`${sortedRoot}notes (2).txt`)).text(), "second notes");
+
+  settings.output = { ...defaults, extension_mode: "allow_list", unwanted_extensions: ["mkv"], unwanted_action: "fail" };
+  await saveSettings();
+  const rejected = await add("Filtered archive", ["filter-zipped", "filter-plain"], 0);
+  const rejectedJob = await finished(rejected);
+  assert.equal(rejectedJob.status, "Failed");
+  assert.match(rejectedJob.fail_message, /unwanted file extension/);
+  assert.equal((await bucket.list({ prefix: `tv/Filtered archive-${rejected}/` })).objects.length, 0);
+
+  settings.output.unwanted_action = "pause";
+  await saveSettings();
+  const heldExtension = await add("Extension hold", ["filter-paused"], 0);
+  const waitHeld = (id, phase) => until(async () => {
+    const row = await db.prepare("SELECT state, phase, running, cleanup FROM jobs WHERE id = ?").bind(id).first();
+    return row?.state === "paused" && row.phase === phase && row.running === 0 && row.cleanup === 0;
+  });
+  await waitHeld(heldExtension, "Waiting for extension policy");
+  settings.output.unwanted_action = "allow";
+  await saveSettings();
+  await api(`/api?mode=queue&name=resume&value=${heldExtension}`);
+  assert.equal((await finished(heldExtension)).status, "Completed");
+  assert.ok(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`));
+
+  // Remove previously saved fixture passwords so exhaustion and user input are exercised.
+  settings.passwords = [];
+  settings.output = { ...defaults, password_action: "pause" };
+  await saveSettings();
+  const passwordPause = await add("Password required", ["password-pause"], 0, "", { password: "incorrect" });
+  await waitHeld(passwordPause, "Waiting for archive password");
+  const pausedPassword = await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(passwordPause).first();
+  assert.ok(pausedPassword.sealed_password);
+  assert.ok(!pausedPassword.sealed_password.includes("incorrect"));
+  const corrected = await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({
+    id: passwordPause, password: "fixture-pass",
+  }) });
+  assert.equal(corrected.nzo_id, passwordPause);
+  assert.equal((await finished(passwordPause)).status, "Completed");
+  assert.equal((await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(passwordPause).first()).sealed_password, null);
+
+  const titled = await add("Secured title{{fixture-pass}}", ["password-title"], 0);
+  const titledJob = await finished(titled);
+  assert.equal(titledJob.status, "Completed", titledJob.fail_message);
+  assert.equal(titledJob.name, "Secured title");
+  assert.ok(!titledJob.storage.includes("fixture-pass"));
+
+  settings.output.password_action = "keep_archive";
+  await saveSettings();
+  const encrypted = await add("Keep encryption", ["password-continue"], 0);
+  assert.equal((await finished(encrypted)).status, "Completed");
+  assert.ok(await bucket.head(`tv/Keep encryption-${encrypted}/encrypted.zip`));
+  assert.equal((await bucket.list({ prefix: `tv/Keep encryption-${encrypted}/encrypted/` })).objects.length, 0);
+
+  settings.output = { ...defaults };
+  settings.reject_duplicates = false;
+  await saveSettings();
+  let callStart = calls.length;
+  const healthy = await add("Healthy parity", ["alpha-good", "beta-good", "par2", "recovery"], 0);
+  assert.equal((await finished(healthy)).status, "Completed");
+  assert.ok(!calls.slice(callStart).some(([id]) => id === "<recovery>"), "verified data skips recovery volumes");
+  callStart = calls.length;
+  const degraded = await add("Degraded parity", ["alpha-good", "missing", "par2", "unavailable-recovery", "recovery"], 0);
+  const degradedJob = await finished(degraded);
+  assert.equal(degradedJob.status, "Completed", degradedJob.fail_message);
+  const degradedCalls = calls.slice(callStart).map(([id]) => id);
+  assert.ok(degradedCalls.indexOf("<unavailable-recovery>") > degradedCalls.indexOf("<missing>"));
+  assert.ok(degradedCalls.indexOf("<recovery>") > degradedCalls.indexOf("<unavailable-recovery>"));
+  assert.equal(await (await bucket.get(`tv/Degraded parity-${degraded}/beta.bin`)).text(), "ABCDEFGHijk");
+
+  settings.output.download_all_parity = true;
+  settings.output.keep_parity = true;
+  await saveSettings();
+  callStart = calls.length;
+  const allParity = await add("Retained parity", ["alpha-good", "beta-good", "par2", "recovery"], 0);
+  assert.equal((await finished(allParity)).status, "Completed");
+  assert.ok(calls.slice(callStart).some(([id]) => id === "<recovery>"));
+  assert.ok(await bucket.head(`tv/Retained parity-${allParity}/set.vol1+3.par2`));
+
+  settings.output = { ...defaults };
+  await saveSettings();
+  const cancelledRecovery = await add("Cancel recovery", ["alpha-good", "missing", "par2", "recovery-cancel"], 0);
+  await until(() => releaseRecovery);
+  await api(`/api?mode=queue&name=delete&value=${cancelledRecovery}`);
+  releaseRecovery();
+  const waitDeleted = (id) => until(async () => {
+    const row = await db.prepare("SELECT state, finished, cleanup FROM jobs WHERE id = ?").bind(id).first();
+    return row?.state === "deleted" && row.finished && row.cleanup === 0;
+  });
+  await waitDeleted(cancelledRecovery);
+  assert.equal((await staging.list({ prefix: `_staging/${cancelledRecovery}-` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Cancel recovery-${cancelledRecovery}/` })).objects.length, 0);
+
+  settings.destination = { kind: "s3", external: {
+    endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
+    access_key: "fixture-client", secret_key: randomBytes(16).toString("base64url"),
+  } };
+  settings.output.replace_spaces = true;
+  await saveSettings();
+  const cancelledPublish = await add("Cancel publish", ["filter-plain"], 0);
+  await until(() => releasePublish);
+  await api(`/api?mode=queue&name=delete&value=${cancelledPublish}`);
+  releasePublish();
+  await waitDeleted(cancelledPublish);
+  assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(cancelledPublish)));
+  assert.equal((await staging.list({ prefix: `_staging/${cancelledPublish}-` })).objects.length, 0);
+  settings.destination = { kind: "r2" };
+  settings.output = defaults;
+  await saveSettings();
+  console.log("Sorting, extension policy, password retry and deferred PAR2 fixtures passed");
 
   const held = await add("Held for orphan sweep", ["orphan-sweep"], -2);
   const heldIndex = `_indexes/${held}.nzb`;
