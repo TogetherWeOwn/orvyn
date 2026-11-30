@@ -617,7 +617,14 @@ impl QueueCoordinator {
         }
         let pending_notifications = integrations::deliver(&self.env, db).await?;
         let polled = integrations::poll(self, db, &settings).await?;
-        let inbox_pending = crate::inbox::scan(self, &self.env, db, &settings).await?;
+        let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
+            Ok(pending) => pending,
+            Err(_) => {
+                worker::console_error!("Could not scan the managed inbox");
+                self.wake(Duration::from_secs(120)).await?;
+                false
+            }
+        };
         let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0

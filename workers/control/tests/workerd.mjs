@@ -1486,7 +1486,10 @@ try {
   const inboxKey = "inbox/fixture/watched.nzb";
   const fillerKeys = Array.from({ length: 12 }, (_, i) => `inbox/fixture/ignored-${i}.txt`);
   await Promise.all(fillerKeys.map((name) => staging.put(name, "not a NZB")));
-  await staging.put(inboxKey, index(["plain"]));
+  const inboxObject = await staging.put(inboxKey, index(["plain"]));
+  const inboxVersion = createHash("sha256").update(inboxKey).update("\0").update(inboxObject.version).digest();
+  const inboxId = "job-" + createHash("sha256").update("r2-inbox").update(inboxVersion)
+    .digest().subarray(0, 16).toString("base64url");
   await db.prepare("UPDATE inbox_scan SET prefix = ?, next_scan = unixepoch() + 900").bind(automation.inbox.prefix).run();
   const utc = new Date();
   await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
@@ -1529,16 +1532,23 @@ try {
   assert.ok(activity.some(({ result }) => result === "no_accept_rule"));
   await feedAction("activity", {}, "DELETE");
   assert.deepEqual((await feedAction("activity")).entries, []);
+  const feedKey = createHash("sha256").update(automation.feeds.at(-1).url).digest("base64url");
+  assert.deepEqual((await db.prepare("SELECT retry_after, outcome FROM feed_items WHERE feed = ?").bind(feedKey).all()).results, [
+    { retry_after: 0, outcome: null }, { retry_after: 0, outcome: null }, { retry_after: 0, outcome: null },
+  ]);
 
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs WHERE name = 'watched'").first("total"), 0);
   // The same NZB was downloaded earlier. Drop global fingerprint enforcement for
   // the inbox check so a second scan exercises the independent R2 version fence.
   savedAutomation.reject_duplicates = false;
   savedAutomation.scheduled_actions = [];
+  // Reproduce the durable state left after a failed index write and cleanup.
+  await db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden) VALUES (?, 'Failed inbox intake', 'movies', -2, 1, 'deleted', 'Intake failed', 1)")
+    .bind(inboxId).run();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(savedAutomation) });
   await api("/api/inbox/scan", { method: "POST" });
   const inboxJob = await until(() => db.prepare("SELECT id, state, category FROM jobs WHERE name = 'watched'").first());
-  assert.deepEqual([inboxJob.state, inboxJob.category], ["paused", "movies"]);
+  assert.deepEqual([inboxJob.id, inboxJob.state, inboxJob.category], [inboxId, "paused", "movies"]);
   await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0").first("next_scan")) > Date.now() / 1000);
   await api("/api/inbox/scan", { method: "POST" });
   await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0").first("next_scan")) > Date.now() / 1000);

@@ -482,11 +482,17 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
             Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
         },
         "/api/feeds/activity" if req.method() == Method::Delete => {
-            db.sql(
-                "DELETE FROM feed_items WHERE feed = ? AND retry_after <= unixepoch()",
-                &[key.into()],
-            )?
-            .run()
+            let args = [key.into()];
+            db.0.batch(vec![
+                db.sql(
+                    "DELETE FROM feed_items WHERE feed = ? AND retry_after = -1",
+                    &args,
+                )?,
+                db.sql(
+                    "UPDATE feed_items SET outcome = NULL, title = NULL WHERE feed = ?",
+                    &args,
+                )?,
+            ])
             .await?;
             success()
         }
@@ -651,20 +657,21 @@ async fn poll_feed(
             }
         };
         db.sql(
-            "UPDATE feed_items SET retry_after = 0, outcome = ?3
+            "UPDATE feed_items SET retry_after = 0, outcome = ?3, title = ?5
              WHERE feed = ?1 AND item = ?2 AND retry_after = ?4",
             &[
                 item_key[0].clone(),
                 item_key[1].clone(),
                 outcome.into(),
                 (reserved as f64).into(),
+                item.title.as_str().into(),
             ],
         )?
         .run()
         .await?;
     }
 
-    for chunk in skipped.chunks(12) {
+    for chunk in skipped.chunks(32) {
         let records =
             serde_json::to_string(chunk).map_err(|_| error("could not encode feed activity"))?;
         db.sql(

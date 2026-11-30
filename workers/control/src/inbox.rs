@@ -100,7 +100,12 @@ pub async fn scan(
         digest.update(object.version().as_bytes());
         let id = source_job_id("r2-inbox", &digest.finalize());
         if db
-            .sql("SELECT id FROM jobs WHERE id = ?", &[id.as_str().into()])?
+            .sql(
+                "SELECT id FROM jobs WHERE id = ?1
+                  AND NOT (state = 'deleted' AND phase = 'Intake failed' AND cleanup = 0)
+                 UNION ALL SELECT id FROM inbox_ignored WHERE id = ?1 LIMIT 1",
+                &[id.as_str().into()],
+            )?
             .first::<String>(Some("id"))
             .await?
             .is_some()
@@ -119,9 +124,11 @@ pub async fn scan(
         let filename = key.rsplit('/').next().unwrap_or(&key);
         let bytes = bounded(body.stream()?, MAX_INDEX).await?;
         let Ok((filename, xml)) = decode_index(filename.into(), bytes) else {
+            ignore(db, &id).await?;
             continue;
         };
         let Ok(index) = nzb_index::NzbDocument::parse(&xml) else {
+            ignore(db, &id).await?;
             continue;
         };
         if settings.exceeds_job_size(index.total_bytes())
@@ -143,11 +150,14 @@ pub async fn scan(
             priority,
             settings.reject_duplicates,
         ) else {
+            ignore(db, &id).await?;
             continue;
         };
-        job.id = id;
+        job.id.clone_from(&id);
         job.post_processing = settings.category_processing(category);
-        queue.add(db, job).await?;
+        if !queue.add(db, job).await? {
+            ignore(db, &id).await?;
+        }
     }
     let more = listed.truncated();
     let cursor = listed.cursor().map_or(JsValue::NULL, Into::into);
@@ -166,4 +176,14 @@ pub async fn scan(
     .run()
     .await?;
     Ok(more)
+}
+
+async fn ignore(db: &Db, id: &str) -> Result<()> {
+    db.sql(
+        "INSERT OR IGNORE INTO inbox_ignored (id) VALUES (?)",
+        &[id.into()],
+    )?
+    .run()
+    .await?;
+    Ok(())
 }

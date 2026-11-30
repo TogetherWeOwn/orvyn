@@ -10,3 +10,5 @@ CREATE TABLE inbox_scan (
     lease INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO inbox_scan (id) VALUES (1);
+
+CREATE TABLE inbox_ignored (id TEXT PRIMARY KEY) WITHOUT ROWID;

@@ -455,7 +455,8 @@ Queue an item with `POST /api/feeds/grab` using its preview `id` and the
 saved feed `name`. Manual selection can override a rule rejection and
 continues to enforce intake size limits. Read up to 100 recent outcomes with
 `POST /api/feeds/activity` and clear history with `DELETE /api/feeds/activity`,
-sending the feed name for either request. Activity expires after 90 days.
+sending the feed name for either request. Clearing activity keeps the records
+that prevent refetching handled NZBs. Activity expires after 90 days.
 Use **Poll enabled RSS feeds** in a scheduled action for a specific UTC
 time, or call compatibility mode `rss_now` to request a poll immediately.
 
@@ -467,7 +468,10 @@ in multiples of 15 minutes and an optional download category. Drop `.nzb`,
 `.nzb.gz` or `.nzb.bz2` objects there or use **Scan saved inbox** to request an
 immediate pass. The API exposes the same action as `POST /api/inbox/scan`.
 The coordinator scans in bounded pages and keeps each source object. It
-deduplicates queued items by R2 object key and version. Apply an R2 lifecycle
+deduplicates queued items by R2 object key and version. A transient intake
+failure keeps the version eligible for retry. Replace an invalid source
+object or a version rejected by duplicate protection to submit it again.
+Apply an R2 lifecycle
 policy or remove sources after intake when they no longer need to be retained.
 
 ## Verify a Radarr grab and import
