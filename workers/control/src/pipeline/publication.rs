@@ -1,0 +1,359 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use nzb_storage::{CleanupJournal, RangeStore};
+use serde::{Deserialize, Serialize};
+use worker::Result;
+
+use super::{manifest_key, storage_error, Artifact, Hold, Phase, Pipeline, MAX_MANIFEST};
+use crate::{
+    config, error,
+    output::{self, Collision, Policy, Sort, UnwantedAction},
+};
+
+const MAX_OUTPUTS: usize = 16_384;
+const MAX_KEY_BYTES: usize = 1024;
+
+#[derive(Deserialize, Serialize)]
+pub(super) enum Publication {
+    Ready,
+    Hold(Hold),
+    Abort,
+}
+
+pub(super) fn scope(id: &str, position: usize) -> String {
+    format!("{id}-publish{position}")
+}
+
+impl Phase<'_> {
+    pub(super) async fn read_manifest(&self, scope: &str) -> Result<Vec<Artifact>> {
+        let object = self
+            .store
+            .0
+            .get(manifest_key(scope))
+            .execute()
+            .await?
+            .ok_or_else(|| error("missing archive manifest"))?;
+        if object.size() > MAX_MANIFEST as u64 {
+            return Err(error("oversized archive manifest"));
+        }
+        let bytes = object
+            .body()
+            .ok_or_else(|| error("missing archive manifest body"))?
+            .bytes()
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|_| error("invalid archive manifest"))
+    }
+}
+
+impl Pipeline {
+    pub(super) async fn prepare_output(
+        &self,
+        singles: Vec<Artifact>,
+        scopes: &[String],
+    ) -> Result<Option<Publication>> {
+        self.phase("Preparing output", async |context| {
+            let job = context
+                .db
+                .job(context.id)
+                .await?
+                .ok_or_else(|| error("missing job"))?;
+            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let policy = &settings.output;
+            let directory = settings
+                .category_rules
+                .get(&job.category)
+                .map(|rule| rule.directory.as_str())
+                .filter(|directory| !directory.is_empty())
+                .unwrap_or(&job.category);
+            let sort = policy.sort(&job.name, &job.category);
+            let root = root_path(policy, sort.as_ref(), directory, &job.name, context.id);
+            let mut batches = vec![singles];
+            let mut files = batches[0].len();
+            let mut bytes = 0;
+            for scope in scopes {
+                let batch = context.read_manifest(scope).await?;
+                files += batch.len();
+                bytes += batch
+                    .iter()
+                    .map(|artifact| artifact.key.len() + artifact.name.len())
+                    .sum::<usize>();
+                if files > MAX_OUTPUTS || bytes > MAX_MANIFEST {
+                    return Err(error("output exceeds the publication metadata limit"));
+                }
+                batches.push(batch);
+            }
+
+            for (position, batch) in batches.iter_mut().enumerate() {
+                if context.cancel.is_cancelled() {
+                    return Err(error("output preparation cancelled"));
+                }
+                batch.retain(|artifact| !policy.cleanup(&artifact.name));
+                if position > 0 && policy.collapse_folders {
+                    collapse(batch, scopes.len() == 1);
+                }
+                rename(context, policy, sort.as_ref(), &job.name, batch).await?;
+                batch.retain(|artifact| !policy.cleanup_extension(&artifact.name));
+            }
+
+            // Judge only deliverable filenames, after cleanup and signature-based renaming.
+            if let Some(outcome) = filter(policy, &mut batches)? {
+                return Ok(outcome);
+            }
+            let mut used = BTreeMap::new();
+            let mut suffixes = BTreeMap::new();
+            for (position, batch) in batches.iter_mut().enumerate() {
+                for (index, artifact) in batch.iter_mut().enumerate() {
+                    let base = artifact.name.clone();
+                    let canonical_base = base.to_lowercase();
+                    loop {
+                        if !output::safe_path(&artifact.name)
+                            || root.len() + artifact.name.len() + 1 > MAX_KEY_BYTES
+                        {
+                            return Err(error("invalid or oversized output path"));
+                        }
+                        let canonical = artifact.name.to_lowercase();
+                        if matches!(policy.collision, Collision::Replace)
+                            || !used.contains_key(&canonical)
+                        {
+                            used.insert(canonical, (position, index));
+                            break;
+                        }
+                        if matches!(policy.collision, Collision::Fail) {
+                            return Err(error("output filenames collide"));
+                        }
+                        let attempt = suffixes.entry(canonical_base.clone()).or_insert(1);
+                        *attempt += 1;
+                        let (folder, leaf) = base.rsplit_once('/').unwrap_or(("", &base));
+                        let (stem, ext) = output::stem_ext(leaf);
+                        // Reserve the end of the stem for the suffix when its original name is long.
+                        let suffix = format!(" ({attempt})");
+                        let limit = 239usize.saturating_sub(ext.len() + suffix.len());
+                        let stem = &stem[..stem.floor_char_boundary(limit)];
+                        let leaf = if ext.is_empty() {
+                            format!("{stem}{suffix}")
+                        } else {
+                            format!("{stem}{suffix}.{ext}")
+                        };
+                        artifact.name = if folder.is_empty() {
+                            leaf
+                        } else {
+                            format!("{folder}/{leaf}")
+                        };
+                    }
+                }
+            }
+            if used.is_empty() {
+                return Err(error("no files remain after output filtering"));
+            }
+
+            let journal = context.journal();
+            for (position, mut batch) in batches.into_iter().enumerate() {
+                if matches!(policy.collision, Collision::Replace) {
+                    let mut index = 0;
+                    batch.retain(|artifact| {
+                        let keep =
+                            used.get(&artifact.name.to_lowercase()) == Some(&(position, index));
+                        index += 1;
+                        keep
+                    });
+                }
+                let body = serde_json::to_vec(&batch)
+                    .map_err(|_| error("could not record output manifest"))?;
+                if body.len() > MAX_MANIFEST {
+                    return Err(error("oversized output manifest"));
+                }
+                let key = manifest_key(&scope(context.id, position));
+                journal.track(&key, None).await.map_err(storage_error)?;
+                context.store.0.put(key, body).execute().await?;
+            }
+            context
+                .db
+                .sql(
+                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
+                    &[root.as_str().into(), context.id.into()],
+                )?
+                .run()
+                .await?;
+            Ok(Publication::Ready)
+        })
+        .await
+    }
+}
+
+fn filter(policy: &Policy, batches: &mut [Vec<Artifact>]) -> Result<Option<Publication>> {
+    if matches!(policy.unwanted_action, UnwantedAction::Allow) {
+        return Ok(None);
+    }
+    for batch in batches {
+        if batch.iter().any(|artifact| policy.unwanted(&artifact.name)) {
+            match policy.unwanted_action {
+                UnwantedAction::Skip => batch.retain(|artifact| !policy.unwanted(&artifact.name)),
+                UnwantedAction::Fail => {
+                    return Err(error("output contains an unwanted file extension"))
+                }
+                UnwantedAction::Pause => return Ok(Some(Publication::Hold(Hold::Extensions))),
+                UnwantedAction::Abort => return Ok(Some(Publication::Abort)),
+                UnwantedAction::Allow => unreachable!(),
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn root_path(
+    policy: &Policy,
+    sort: Option<&Sort<'_>>,
+    category_directory: &str,
+    release: &str,
+    id: &str,
+) -> String {
+    let folder = sort.map_or_else(|| release.to_owned(), Sort::folder);
+    let folder = policy.folder_path(&folder);
+    let limit = policy.max_folder_bytes.saturating_sub(id.len() + 1).max(1);
+    let (parent, leaf) = folder.rsplit_once('/').unwrap_or(("", &folder));
+    let leaf = &leaf[..leaf.floor_char_boundary(limit)];
+    let parent = if parent.is_empty() {
+        String::new()
+    } else {
+        format!("{parent}/")
+    };
+    format!("{category_directory}/{parent}{leaf}-{id}")
+}
+
+fn collapse(batch: &mut [Artifact], archive_wrapper: bool) {
+    if archive_wrapper {
+        strip_wrapper(batch);
+    }
+    strip_wrapper(batch);
+}
+
+fn strip_wrapper(batch: &mut [Artifact]) {
+    let Some((first, _)) = batch.first().and_then(|file| file.name.split_once('/')) else {
+        return;
+    };
+    if batch.iter().all(|file| {
+        file.name
+            .split_once('/')
+            .is_some_and(|(folder, _)| folder == first)
+    }) {
+        let count = first.len() + 1;
+        for file in batch {
+            file.name.drain(..count);
+        }
+    }
+}
+
+async fn rename(
+    context: &Phase<'_>,
+    policy: &Policy,
+    sort: Option<&Sort<'_>>,
+    release: &str,
+    batch: &mut [Artifact],
+) -> Result<()> {
+    batch.sort_by(|left, right| {
+        (&left.name, &left.scope, &left.key).cmp(&(&right.name, &right.scope, &right.key))
+    });
+    let mut names = BTreeMap::new();
+    let mut changes = Vec::new();
+    for (index, artifact) in batch.iter().enumerate() {
+        if policy.rename_ignored(&artifact.name) {
+            continue;
+        }
+        let (stem, extension) = output::stem_ext(&artifact.name);
+        let detected = if policy.deobfuscate && opaque(stem) {
+            media_signature(context, artifact).await?
+        } else {
+            None
+        };
+        let ext = detected.unwrap_or(extension);
+        if let Some(name) = sort
+            .and_then(|sort| sort.filename(artifact.bytes, ext))
+            .or_else(|| detected.map(|_| release.to_owned()))
+        {
+            changes.push((index, name, ext.to_owned()));
+        }
+    }
+    let mut totals = BTreeMap::new();
+    for (_, name, _) in &changes {
+        *totals.entry(name.clone()).or_insert(0) += 1;
+    }
+    let mut counts = BTreeMap::new();
+    let mut renamed = BTreeSet::new();
+    for (index, mut name, extension) in changes {
+        if totals[&name] > 1 {
+            let part = counts.entry(name.clone()).or_insert(0);
+            *part += 1;
+            name.push_str(
+                &sort.map_or_else(|| format!(" - Part {part}"), |sort| sort.part_label(*part)),
+            );
+        }
+        renamed.insert(index);
+        let artifact = &mut batch[index];
+        let (folder, leaf) = artifact
+            .name
+            .rsplit_once('/')
+            .unwrap_or(("", &artifact.name));
+        let stem = output::stem_ext(leaf).0;
+        let old = (folder.to_owned(), stem.to_owned());
+        names
+            .entry(old)
+            .and_modify(|name| *name = None)
+            .or_insert_with(|| Some(name.clone()));
+        artifact.name = policy.file_path(folder, &name, &extension);
+    }
+    for (index, artifact) in batch.iter_mut().enumerate() {
+        if renamed.contains(&index) {
+            continue;
+        }
+        let (folder, leaf) = artifact
+            .name
+            .rsplit_once('/')
+            .unwrap_or(("", &artifact.name));
+        if policy.rename_ignored(leaf) {
+            artifact.name = policy.relative_path(folder, leaf);
+            continue;
+        }
+        let (stem, ext) = output::stem_ext(leaf);
+        let companion = if output::is_sidecar(ext) {
+            stem.match_indices('.')
+                .map(|(end, _)| end)
+                .chain(std::iter::once(stem.len()))
+                .rev()
+                .find_map(|end| {
+                    names
+                        .get(&(folder.to_owned(), stem[..end].to_owned()))
+                        .and_then(|name| name.as_ref())
+                        .map(|name| format!("{name}{}", &stem[end..]))
+                })
+        } else {
+            None
+        };
+        artifact.name = policy.file_path(folder, companion.as_deref().unwrap_or(stem), ext);
+    }
+    Ok(())
+}
+
+fn opaque(stem: &str) -> bool {
+    stem.len() >= 24 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn media_signature(context: &Phase<'_>, artifact: &Artifact) -> Result<Option<&'static str>> {
+    if artifact.bytes < 12 {
+        return Ok(None);
+    }
+    let input = context.open(artifact).await?;
+    let head = context
+        .store
+        .read_range(input.key(), 0, 12)
+        .await
+        .map_err(storage_error)?;
+    Ok(if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        Some("mkv")
+    } else if head.get(4..8) == Some(b"ftyp") {
+        Some("mp4")
+    } else if head.starts_with(b"fLaC") {
+        Some("flac")
+    } else {
+        None
+    })
+}

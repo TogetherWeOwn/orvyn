@@ -9,6 +9,7 @@ mod db;
 mod download;
 mod integrations;
 mod outbound;
+mod output;
 mod pipeline;
 mod runtime;
 mod staging;

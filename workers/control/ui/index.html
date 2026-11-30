@@ -90,6 +90,14 @@
               <label for="priority">Priority</label>
               <select id="priority" name="priority"><option value="">Category default</option><option value="0">Normal</option><option value="1">High</option><option value="-1">Low</option><option value="-2">Paused</option></select>
             </div>
+            <div class="field">
+              <label for="add-processing">Post-processing</label>
+              <select id="add-processing" name="pp"><option value="0">Download only</option><option value="1">Verify and repair</option><option value="2">Extract and keep archives</option><option value="3" selected>Extract and discard archives</option></select>
+            </div>
+            <div class="field">
+              <label for="add-password-field">Archive password (optional)</label>
+              <input id="add-password-field" name="password" type="password" autocomplete="new-password" maxlength="256">
+            </div>
           </div>
           <button type="submit">Add to queue</button>
         </form>
@@ -207,6 +215,65 @@
           <div id="feeds"></div>
         </div>
         <div class="card settings-card">
+          <h2>Post-processing</h2>
+          <fieldset>
+            <legend>Output filters</legend>
+            <div class="form-grid">
+              <label class="field">Extension list <input name="output_unwanted_extensions" aria-describedby="extension-help"></label>
+              <label class="field">Match <select name="output_extension_mode"><option value="deny_list">Listed extensions</option><option value="allow_list">Extensions outside the list</option></select></label>
+              <label class="field">Unwanted files <select name="output_unwanted_action"><option value="allow">Allow</option><option value="skip">Skip files</option><option value="fail">Fail download</option><option value="pause">Pause download</option><option value="abort">Abort and discard download</option></select></label>
+              <label class="field">Cleanup extensions <input name="output_cleanup_extensions" aria-describedby="extension-help"></label>
+              <label class="field">Exclude extensions from renaming <input name="output_rename_ignore_extensions" aria-describedby="extension-help"></label>
+            </div>
+            <p id="extension-help" class="help">Separate extensions with commas. A paused download restarts when you resume it with a different policy.</p>
+            <label class="check"><input type="checkbox" name="output_ignore_samples"> Skip sample media</label>
+          </fieldset>
+          <fieldset>
+            <legend>Output names</legend>
+            <div class="form-grid">
+              <label class="field">Maximum folder name bytes <input name="output_max_folder_bytes" type="number" required min="32" max="240"></label>
+              <label class="field">Filename collisions <select name="output_collision"><option value="fail">Fail download</option><option value="suffix">Add a number</option><option value="replace">Keep the last file</option></select></label>
+            </div>
+            <label class="check"><input type="checkbox" name="output_deobfuscate"> Restore opaque media and companion filenames</label>
+            <label class="check"><input type="checkbox" name="output_flat"> Flatten archive output</label>
+            <label class="check"><input type="checkbox" name="output_collapse_folders"> Collapse redundant archive folders</label>
+            <label class="check"><input type="checkbox" name="output_replace_spaces"> Replace spaces with underscores</label>
+            <label class="check"><input type="checkbox" name="output_replace_underscores"> Replace underscores with spaces</label>
+            <label class="check"><input type="checkbox" name="output_replace_dots"> Replace dots in names with spaces</label>
+            <label class="check"><input type="checkbox" name="output_ascii_names"> Use ASCII-safe names</label>
+          </fieldset>
+          <fieldset>
+            <legend>Archives and recovery</legend>
+            <label class="check"><input type="checkbox" name="output_download_all_parity"> Download all PAR2 volumes</label>
+            <label class="check"><input type="checkbox" name="output_keep_parity"> Publish downloaded PAR2 files</label>
+            <label class="check"><input type="checkbox" name="output_direct_unpack"> Extract during download when possible</label>
+            <label class="check"><input type="checkbox" name="output_unpack_rar"> Extract RAR</label>
+            <label class="check"><input type="checkbox" name="output_unpack_7z"> Extract 7z</label>
+            <label class="field">If no archive password works
+              <select name="output_password_action"><option value="fail">Fail download</option><option value="pause">Pause for a new password</option><option value="keep_archive">Keep the encrypted archive</option></select>
+            </label>
+          </fieldset>
+        </div>
+        <div class="card settings-card">
+          <div class="section-heading">
+            <h2>Output sorters</h2>
+            <button id="add-sorter" type="button" class="neutral">Add sorter</button>
+          </div>
+          <p class="help">The first matching sorter wins. Folder paths are relative to the category. Use {title} or {release}, and {season}, {episode}, {year} or {date} where the release type supports them.</p>
+          <div id="sorters"></div>
+          <fieldset>
+            <legend>Preview sort path</legend>
+            <div class="form-grid">
+              <label class="field">Release name <input id="sort-preview-title" maxlength="160"></label>
+              <label class="field">Category <input id="sort-preview-category" maxlength="40"></label>
+              <label class="field">Media filename (optional) <input id="sort-preview-file" maxlength="240"></label>
+              <label class="field">File size in bytes <input id="sort-preview-bytes" type="number" min="0" max="9007199254740991"></label>
+            </div>
+            <button id="preview-sort" type="button" class="neutral">Preview path</button>
+            <p id="sort-preview-result" class="help" role="status"></p>
+          </fieldset>
+        </div>
+        <div class="card settings-card">
           <div class="section-heading">
             <h2>Archive passwords</h2>
             <button id="add-password" type="button" class="neutral">Add password</button>
@@ -247,6 +314,14 @@
         <label for="job-category">Category</label>
         <select id="job-category"></select>
       </div>
+      <div class="field" id="job-processing-field">
+        <label for="job-processing">Post-processing</label>
+        <select id="job-processing"><option value="0">Download only</option><option value="1">Verify and repair</option><option value="2">Extract and keep archives</option><option value="3" selected>Extract and discard archives</option></select>
+      </div>
+      <div class="field" id="job-password-field">
+        <label for="job-password">New archive password</label>
+        <input id="job-password" type="password" autocomplete="new-password" maxlength="256" required>
+      </div>
       <p id="job-edit-notice" class="notice" role="status" data-error></p>
       <div class="actions">
         <button type="submit">Save change</button>
@@ -254,6 +329,26 @@
       </div>
     </form>
   </dialog>
+
+  <template id="sorter-template">
+    <fieldset class="server">
+      <legend>Sorter</legend>
+      <label class="check"><input type="checkbox" name="sorter_enabled"> Enabled</label>
+      <div class="form-grid">
+        <label class="field">Release type <select name="sorter_kind"><option value="episode">TV episode</option><option value="season">TV season</option><option value="movie">Movie</option><option value="date">Date-based</option><option value="release">Any release</option></select></label>
+        <label class="field">Categories (comma separated) <input name="sorter_categories"></label>
+        <label class="field">Folder template <input name="sorter_folder" maxlength="256" required></label>
+        <label class="field">Media name template (optional) <input name="sorter_filename" maxlength="160"></label>
+        <label class="field">Minimum media size in bytes <input name="sorter_minimum_bytes" type="number" min="0" max="9007199254740991" required></label>
+        <label class="field">Multipart label containing {part} <input name="sorter_part_label" maxlength="48" required></label>
+      </div>
+      <div class="actions">
+        <button type="button" class="neutral" data-direction="up">Move earlier</button>
+        <button type="button" class="neutral" data-direction="down">Move later</button>
+        <button type="button" class="neutral remove">Remove sorter</button>
+      </div>
+    </fieldset>
+  </template>
 
   <template id="schedule-template">
     <fieldset class="server">

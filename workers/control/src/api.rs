@@ -17,8 +17,8 @@ use crate::{
     config::{self, Bandwidth, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
     db::{Db, Job, QueueStats},
-    error, integrations,
-    pipeline::{MAX_FILES, MAX_INDEX},
+    error, integrations, output,
+    pipeline::{root_path, MAX_FILES, MAX_INDEX},
 };
 
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -182,9 +182,30 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             })
             .await
         }
+        ("change_opts", _) => {
+            let Ok(level @ 0..=3) = first_arg(&params, &["value2", "pp"]).parse() else {
+                return failure("Invalid post-processing level", 400);
+            };
+            edit(env, first_arg(&params, &["value", "nzo_id"]), |id| {
+                Command::Processing { id, level }
+            })
+            .await
+        }
         ("retry" | "restart", _) => {
-            let value = first_arg(&params, &["value", "nzo_id", "name"]);
-            edit(env, value, |id| Command::Retry { id }).await
+            let id = first_arg(&params, &["value", "nzo_id", "name"]);
+            retry(env, id, arg(&params, "password")).await
+        }
+        ("eval_sort", _) => {
+            let settings = config::current(env, &db).await?;
+            let sample = first_arg(&params, &["value", "nzbname", "name"]);
+            sort_preview(
+                &settings,
+                &settings.output,
+                sample,
+                arg(&params, "cat"),
+                arg(&params, "filename"),
+                0,
+            )
         }
         ("get_scripts", _) => Response::from_json(&json!({"scripts": []})),
         ("config", command @ ("set_speedlimit" | "speedlimit")) => {
@@ -318,6 +339,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                     .bandwidth_schedules
                     .clone_from(&previous.bandwidth_schedules);
             }
+            if fields.get("output").is_none() {
+                settings.output.clone_from(&previous.output);
+            }
             settings.reuse_secrets(&previous);
             if let Err(message) = settings.validate() {
                 return failure(message, 400);
@@ -325,6 +349,51 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             config::save(env, &db, &settings).await?;
             coordinator::command(env, Command::Wake).await?;
             success()
+        }
+        (Method::Post, "/api/jobs/retry") => {
+            #[derive(Deserialize)]
+            struct Retry {
+                id: String,
+                password: String,
+            }
+            let Ok(body) = bounded(request.stream()?, 4096).await else {
+                return failure("Retry request exceeds the size limit", 413);
+            };
+            let Ok(retry_job) = serde_json::from_slice::<Retry>(&body) else {
+                return failure("Enter a job ID and archive password", 400);
+            };
+            if retry_job.password.is_empty() {
+                return failure("Enter an archive password", 400);
+            }
+            retry(env, &retry_job.id, &retry_job.password).await
+        }
+        (Method::Post, "/api/output/preview") => {
+            #[derive(Deserialize)]
+            struct Preview {
+                title: String,
+                category: String,
+                filename: String,
+                bytes: u64,
+                output: output::Policy,
+            }
+            let Ok(body) = bounded(request.stream()?, 48 * 1024).await else {
+                return failure("Preview exceeds the size limit", 413);
+            };
+            let Ok(preview) = serde_json::from_slice::<Preview>(&body) else {
+                return failure("Invalid output preview", 400);
+            };
+            if let Err(message) = preview.output.validate() {
+                return failure(message, 400);
+            }
+            let settings = config::current(env, &db).await?;
+            sort_preview(
+                &settings,
+                &preview.output,
+                &preview.title,
+                &preview.category,
+                &preview.filename,
+                preview.bytes,
+            )
         }
         (Method::Post, "/api/feeds/poll") => {
             coordinator::command(env, Command::PollFeeds).await?;
@@ -438,6 +507,82 @@ async fn edit(env: &Env, id: &str, command: impl FnOnce(String) -> Command) -> R
     } else {
         failure("Job is unavailable for this operation", 409)
     }
+}
+
+async fn retry(env: &Env, id: &str, password: &str) -> Result<Response> {
+    if !valid_id(id) {
+        return failure("Invalid job ID", 400);
+    }
+    if !valid_password(password) {
+        return failure("Invalid archive password", 400);
+    }
+    let sealed_password = if password.is_empty() {
+        None
+    } else {
+        Some(config::seal(env, password.as_bytes(), id.as_bytes())?)
+    };
+    if coordinator::command(
+        env,
+        Command::Retry {
+            id: id.into(),
+            sealed_password,
+        },
+    )
+    .await?
+    {
+        Response::from_json(&json!({"status": true, "nzo_id": id}))
+    } else {
+        failure("Job is unavailable for this operation", 409)
+    }
+}
+
+fn sort_preview(
+    settings: &Settings,
+    policy: &output::Policy,
+    title: &str,
+    category: &str,
+    filename: &str,
+    bytes: u64,
+) -> Result<Response> {
+    let category = normalized_category(category);
+    let title = clean_name(title_password(title).0);
+    if title.is_empty()
+        || !config::valid_category(category)
+        || (!filename.is_empty()
+            && (filename.len() > 240 || filename.contains('/') || !output::safe_path(filename)))
+    {
+        return failure(
+            "Enter a release name, a valid category and a safe filename",
+            400,
+        );
+    }
+    let directory = settings
+        .category_rules
+        .get(category)
+        .map(|rule| rule.directory.as_str())
+        .filter(|directory| !directory.is_empty())
+        .unwrap_or(category);
+    let sort = policy.sort(&title, category);
+    let root = root_path(
+        policy,
+        sort.as_ref(),
+        directory,
+        &title,
+        "job-0000000000000000000000",
+    );
+    let mut path = format!("{}/{root}", settings.completed_path.trim_end_matches('/'));
+    if !filename.is_empty() {
+        let (stem, ext) = output::stem_ext(filename);
+        let name = if policy.rename_ignored(filename) {
+            filename.to_owned()
+        } else {
+            let sorted = sort.as_ref().and_then(|sort| sort.filename(bytes, ext));
+            policy.file_path("", sorted.as_deref().unwrap_or(stem), ext)
+        };
+        path.push('/');
+        path.push_str(&name);
+    }
+    Response::from_json(&json!({"status": true, "path": path}))
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -600,8 +745,27 @@ fn history_slot(job: &Job) -> Value {
     })
 }
 
-async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Result<Response> {
+async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -> Result<Response> {
     let data = if remote {
+        if req.method() == Method::Post
+            && req
+                .headers()
+                .get("content-type")?
+                .is_some_and(|value| value.starts_with("application/json"))
+        {
+            #[derive(Deserialize)]
+            struct AddOptions {
+                #[serde(default)]
+                password: String,
+            }
+            let Ok(bytes) = bounded(req.stream()?, 4096).await else {
+                return failure("Add request exceeds the size limit", 413);
+            };
+            let Ok(options) = serde_json::from_slice::<AddOptions>(&bytes) else {
+                return failure("Invalid add request", 400);
+            };
+            params.entry("password".into()).or_insert(options.password);
+        }
         fetch_index(arg(&params, "name")).await
     } else {
         upload_index(req, &mut params).await
@@ -619,7 +783,9 @@ async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Re
     if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
         return failure("NZB exceeds the supported file count or size", 413);
     }
-    let name = [arg(&params, "nzbname"), &filename, "Download"]
+    let submitted = title_password(arg(&params, "nzbname"));
+    let filename = title_password(&filename);
+    let name = [submitted.0, filename.0, "Download"]
         .into_iter()
         .map(clean_name)
         .find(|name| !name.is_empty())
@@ -647,8 +813,13 @@ async fn ingest(req: Request, env: &Env, mut params: Params, remote: bool) -> Re
             _ => return failure("Invalid post-processing level", 400),
         },
     };
-    let password = arg(&params, "password");
-    if password.len() > 256 || password.chars().any(char::is_control) {
+    let explicit_password = arg(&params, "password");
+    let password = if explicit_password.is_empty() {
+        submitted.1.or(filename.1).unwrap_or("")
+    } else {
+        explicit_password
+    };
+    if !valid_password(password) {
         return failure("Invalid archive password", 400);
     }
     let mut job = new_job(
@@ -723,6 +894,30 @@ fn fingerprint(index: &NzbDocument) -> String {
         digest.update(file);
     }
     URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+fn valid_password(password: &str) -> bool {
+    password.len() <= 256 && !password.chars().any(char::is_control)
+}
+
+fn title_password(title: &str) -> (&str, Option<&str>) {
+    let title = title.trim();
+    let stem = if title.to_ascii_lowercase().ends_with(".nzb") {
+        &title[..title.len() - 4]
+    } else {
+        title
+    };
+    for (open, close) in [("{{", "}}"), ("{", "}")] {
+        if let Some((release, password)) = stem
+            .strip_suffix(close)
+            .and_then(|stem| stem.rsplit_once(open))
+        {
+            if !release.trim().is_empty() && !password.contains(['{', '}']) {
+                return (release, Some(password));
+            }
+        }
+    }
+    (title, None)
 }
 
 pub(crate) fn clean_name(name: &str) -> String {

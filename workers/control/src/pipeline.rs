@@ -29,6 +29,9 @@ use crate::{
 };
 
 mod direct;
+mod publication;
+
+pub(crate) use publication::root_path;
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
@@ -62,6 +65,10 @@ struct FilePlan {
     hint: String,
     #[serde(default)]
     early_recovery: bool,
+    #[serde(default)]
+    output_planning: bool,
+    #[serde(default)]
+    defer_parity: bool,
 }
 
 enum Unpack<'a> {
@@ -74,6 +81,35 @@ pub struct Outcome {
     pub output: Option<String>,
     #[serde(default)]
     pub download_bytes: Option<u64>,
+    #[serde(default)]
+    pub hold: Option<Hold>,
+    #[serde(default)]
+    pub discard: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum Hold {
+    Password,
+    Extensions,
+}
+
+impl Hold {
+    pub fn phase(self) -> &'static str {
+        match self {
+            Self::Password => "Waiting for archive password",
+            Self::Extensions => "Waiting for extension policy",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Verified {
+    Files(Vec<Artifact>),
+    NeedRecovery {
+        blocks: usize,
+        group: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -189,6 +225,7 @@ impl Pipeline {
             if index.files().len() > MAX_FILES {
                 return Err(error("NZB contains too many files"));
             }
+            let settings = config::snapshot(context.env, context.db, context.id).await?;
             Ok(index
                 .files()
                 .iter()
@@ -196,6 +233,8 @@ impl Pipeline {
                     bytes: file.total_bytes(),
                     hint: subject_filename(&file.subject).unwrap_or_default().into(),
                     early_recovery: true,
+                    output_planning: true,
+                    defer_parity: !settings.output.download_all_parity,
                 })
                 .collect())
         })
@@ -420,12 +459,20 @@ impl Pipeline {
         }).await?.flatten())
     }
 
-    async fn verify(&self, downloads: Vec<Artifact>) -> Result<Option<Vec<Artifact>>> {
+    async fn verify(
+        &self,
+        downloads: Vec<Artifact>,
+        deferred_groups: BTreeSet<String>,
+        parity_hints: &BTreeMap<String, String>,
+        keep_parity: bool,
+    ) -> Result<Option<Verified>> {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
             let mut files = BTreeMap::new();
-            let mut parity = BTreeMap::<String, Vec<StagedArtifact>>::new();
+            let mut parity = BTreeMap::<String, ParityGroup>::new();
             let mut unknown = 0usize;
+            let mut retained = Vec::new();
+            let mut verified_groups = BTreeSet::new();
             for mut artifact in downloads {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
@@ -437,8 +484,18 @@ impl Pipeline {
                         .read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
                         .await
                         .map_err(storage_error)?;
-                    if let Some(base) = parity_key(&artifact.name, &prefix) {
-                        parity.entry(base).or_default().push(staged);
+                    if let Some(key) = parity_key(&artifact.name, &prefix) {
+                        let group = parity.entry(key).or_default();
+                        group.volumes.push(staged);
+                        if let Some(base) = parity_name(&artifact.name) {
+                            group.names.insert(base);
+                        }
+                        if let Some(base) = parity_hints.get(&artifact.scope) {
+                            group.names.insert(base.clone());
+                        }
+                        if keep_parity && artifact.complete && safe_name(&artifact.name) {
+                            retained.push(artifact);
+                        }
                         continue;
                     }
                     if !recognized_filename(&artifact.name) {
@@ -462,13 +519,14 @@ impl Pipeline {
             let journal = context.journal();
             let mut job = context.fresh(&journal, &scope).await?;
             let mut group = 0;
-            for volumes in parity.values() {
-                let volumes = volumes.iter().collect::<Vec<_>>();
+            for parity_group in parity.values() {
+                let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
                     Ok(set) => set,
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
                     Err(err) => return Err(error(err.to_string())),
                 };
+                verified_groups.extend(parity_group.names.iter().cloned());
                 match_parity_names(context, &set, &mut files, &mut unknown).await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
@@ -499,7 +557,22 @@ impl Pipeline {
                     }
                 }
                 if !missing.is_empty() {
-                    let plan = verified.repair_plan().map_err(|e| error(e.to_string()))?;
+                    let plan = match verified.repair_plan() {
+                        Ok(plan) => plan,
+                        Err(nzb_par2::Error::InsufficientRecovery { missing, available })
+                            if !deferred_groups.is_empty() =>
+                        {
+                            return Ok(Verified::NeedRecovery {
+                                blocks: missing.saturating_sub(available).max(1),
+                                group: parity_group
+                                    .names
+                                    .intersection(&deferred_groups)
+                                    .next()
+                                    .cloned(),
+                            });
+                        }
+                        Err(err) => return Err(error(err.to_string())),
+                    };
                     let repaired = plan
                         .stage_files(
                             &executor,
@@ -531,6 +604,21 @@ impl Pipeline {
                 group += 1;
             }
 
+            if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
+                // An unverified index could hide an entire missing file or set.
+                return Ok(Verified::NeedRecovery {
+                    blocks: 1,
+                    group: Some(unverified.clone()),
+                });
+            }
+            if !deferred_groups.is_empty()
+                && (unknown != 0 || files.values().any(|part| !part.complete))
+            {
+                return Ok(Verified::NeedRecovery {
+                    blocks: 1,
+                    group: None,
+                });
+            }
             if unknown != 0
                 || files.is_empty()
                 || files.len() > MAX_FILES
@@ -540,12 +628,20 @@ impl Pipeline {
                     "download has missing or damaged files without usable recovery data",
                 ));
             }
-            Ok(files.into_values().collect())
+            Ok(Verified::Files(
+                files.into_values().chain(retained).collect(),
+            ))
         })
         .await
     }
 
-    async fn unpack(&self, scope: &str, archive: Unpack<'_>, direct: bool) -> Result<Option<bool>> {
+    async fn unpack(
+        &self,
+        scope: &str,
+        archive: Unpack<'_>,
+        direct: bool,
+        output_planning: bool,
+    ) -> Result<Option<bool>> {
         self.phase(
             if direct {
                 "Direct Unpack"
@@ -628,7 +724,20 @@ impl Pipeline {
                     pool.close().await;
                     match entries {
                         Ok(entries) => break entries,
-                        Err(err) if err.is_password_error() && candidates.peek().is_some() => {}
+                        Err(err) if err.is_password_error() => {
+                            if candidates.peek().is_none() {
+                                if output_planning
+                                    && !direct
+                                    && !matches!(
+                                        settings.output.password_action,
+                                        crate::output::PasswordAction::Fail
+                                    )
+                                {
+                                    return Ok(false);
+                                }
+                                return Err(error("No supplied archive password worked"));
+                            }
+                        }
                         Err(err) => return Err(error(err.to_string())),
                     }
                 };
@@ -642,7 +751,9 @@ impl Pipeline {
                         complete: true,
                     })
                     .collect();
-                normalize_archive_outputs(context, &mut artifacts, prefix).await?;
+                if !output_planning {
+                    normalize_archive_outputs(context, &mut artifacts, prefix).await?;
+                }
                 let manifest = serde_json::to_vec(&artifacts)
                     .map_err(|_| error("could not record archive output"))?;
                 if manifest.len() > MAX_MANIFEST || artifacts.is_empty() {
@@ -695,23 +806,7 @@ impl Pipeline {
                 }
             };
             let artifacts = if let Some(scope) = scope {
-                let key = manifest_key(scope);
-                let manifest = context
-                    .store
-                    .0
-                    .get(key)
-                    .execute()
-                    .await?
-                    .ok_or_else(|| error("missing archive manifest"))?;
-                if manifest.size() > MAX_MANIFEST as u64 {
-                    return Err(error("oversized archive manifest"));
-                }
-                let body = manifest
-                    .body()
-                    .ok_or_else(|| error("missing archive manifest body"))?
-                    .bytes()
-                    .await?;
-                serde_json::from_slice(&body).map_err(|_| error("invalid archive manifest"))?
+                context.read_manifest(scope).await?
             } else {
                 singles
             };
@@ -786,6 +881,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let cancelled = Outcome {
         output: None,
         download_bytes: None,
+        hold: None,
+        discard: false,
     };
     let db = Db::new(&pipeline.env)?;
     let pp = db
@@ -804,55 +901,172 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     else {
         return Ok(cancelled);
     };
-    let plans = if pp >= 2 {
+    let output_planning = sizes.first().is_some_and(|file| file.output_planning);
+    let policy = config::snapshot(&pipeline.env, &db, &pipeline.id)
+        .await?
+        .output;
+    let plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
         direct::plan(&sizes)
+            .into_iter()
+            .filter(|plan| !output_planning || archive_enabled(&policy, &plan.archive))
+            .collect()
     } else {
         Vec::new()
     };
     let plans_empty = plans.is_empty();
     let ready = Rc::new(direct::Ready::new(sizes.len()));
+    let (mut primary, mut deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
+        pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
+    });
+    let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
+    if early_recovery && pp != 0 {
+        primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
+    }
+    let mut state = DownloadState::default();
     let downloads = async {
-        let result = download_all(&pipeline, workflow, &sizes, &ready, !plans_empty, pp == 0).await;
+        let result = download_batch(
+            &pipeline,
+            workflow,
+            &sizes,
+            &ready,
+            &mut state,
+            Batch {
+                order: &primary,
+                concurrent: !plans_empty,
+                early_recovery: early_recovery && deferred.is_empty(),
+                abort_download_only: early_recovery && pp == 0,
+            },
+        )
+        .await;
         ready.finish();
         db.download_sample(&pipeline.id, 0, 0).await?;
         result
     };
-    let direct_unpack = direct::run(&pipeline, workflow, ready.clone(), plans);
-    let (downloads, extracted) = futures_util::future::join(downloads, direct_unpack).await;
-    let Some((downloads, download_bytes)) = downloads? else {
+    let direct_unpack = direct::run(&pipeline, workflow, ready.clone(), plans, output_planning);
+    let (downloaded, extracted) = futures_util::future::join(downloads, direct_unpack).await;
+    if !downloaded? {
         return Ok(cancelled);
-    };
+    }
+    let keep_parity = output_planning && policy.keep_parity;
 
     let files = if pp == 0 {
         let mut names = BTreeSet::new();
-        if downloads.iter().any(|file| {
+        if state.artifacts.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
         }) {
             return Err(error(
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        downloads
+        std::mem::take(&mut state.artifacts)
     } else {
-        let Some(files) = step(workflow, "PAR2 verification and repair", {
-            let pipeline = pipeline.clone();
-            move || {
-                let (pipeline, downloads) = (pipeline.clone(), downloads.clone());
-                async move { pipeline.verify(downloads).await }
+        let parity_hints = Rc::new(if deferred.is_empty() {
+            BTreeMap::new()
+        } else {
+            sizes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, file)| {
+                    parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
+                })
+                .collect()
+        });
+        let mut round = 0;
+        loop {
+            let groups = deferred
+                .iter()
+                .filter_map(|&index| parity_name(&sizes[index].hint))
+                .collect::<BTreeSet<_>>();
+            let name = if round == 0 {
+                "PAR2 verification and repair".into()
+            } else {
+                format!("PAR2 verification after recovery {round}")
+            };
+            let Some(verified) = step(workflow, &name, {
+                let (pipeline, downloads, parity_hints) = (
+                    pipeline.clone(),
+                    state.artifacts.clone(),
+                    parity_hints.clone(),
+                );
+                move || {
+                    let (pipeline, downloads, groups, parity_hints) = (
+                        pipeline.clone(),
+                        downloads.clone(),
+                        groups.clone(),
+                        parity_hints.clone(),
+                    );
+                    async move {
+                        pipeline
+                            .verify(downloads, groups, &parity_hints, keep_parity)
+                            .await
+                    }
+                }
+            })
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            let (blocks, group) = match verified {
+                Verified::Files(files) => break files,
+                Verified::NeedRecovery { blocks, group } => (blocks, group),
+            };
+            if let Some(group) = group {
+                deferred.sort_by_cached_key(|&index| {
+                    parity_name(&sizes[index].hint).as_deref() != Some(&group)
+                });
             }
-        })
-        .await?
-        else {
-            return Ok(cancelled);
-        };
-        files
+            // Use hinted slice counts to avoid rechecking after each undersized
+            // volume. Increase the minimum batch size after bad or overlapping data.
+            let mut advertised = 0usize;
+            let minimum = 1usize << round.min(9);
+            let take = deferred
+                .iter()
+                .enumerate()
+                .find_map(|(position, &index)| {
+                    advertised =
+                        advertised.saturating_add(recovery_volume(&sizes[index].hint).unwrap_or(0));
+                    (position + 1 >= minimum && advertised >= blocks).then_some(position + 1)
+                })
+                .unwrap_or(deferred.len());
+            let batch = deferred.drain(..take).collect::<Vec<_>>();
+            if !download_batch(
+                &pipeline,
+                workflow,
+                &sizes,
+                &ready,
+                &mut state,
+                Batch {
+                    order: &batch,
+                    concurrent: false,
+                    early_recovery: false,
+                    abort_download_only: false,
+                },
+            )
+            .await?
+            {
+                return Ok(cancelled);
+            }
+            db.download_sample(&pipeline.id, 0, 0).await?;
+            round += 1;
+        }
     };
 
-    let (archives, mut singles) = if pp >= 2 {
+    let (mut archives, mut singles) = if pp >= 2 {
         group_archives(files)
     } else {
         (Vec::new(), files)
     };
+    if output_planning {
+        let mut disabled = Vec::new();
+        archives.retain(|archive| {
+            let enabled = archive_enabled(&policy, archive);
+            if !enabled {
+                disabled.extend(archive.volumes.iter().cloned());
+            }
+            enabled
+        });
+        singles.extend(disabled);
+    }
     if pp == 2 {
         singles.extend(
             archives
@@ -870,13 +1084,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             continue;
         }
         let scope = format!("{}-unpack{position}", pipeline.id);
-        let Some(true) = step(workflow, &format!("extract archive {position}"), {
-            let (pipeline, scope) = (pipeline.clone(), scope.clone());
+        let Some(unpacked) = step(workflow, &format!("extract archive {position}"), {
+            let (pipeline, scope, archive) = (pipeline.clone(), scope.clone(), archive.clone());
             move || {
                 let (pipeline, archive, scope) = (pipeline.clone(), archive.clone(), scope.clone());
                 async move {
                     pipeline
-                        .unpack(&scope, Unpack::Ready(&archive), false)
+                        .unpack(&scope, Unpack::Ready(&archive), false, output_planning)
                         .await
                 }
             }
@@ -885,13 +1099,58 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         else {
             return Ok(cancelled);
         };
-        scopes.push(scope);
+        if unpacked {
+            scopes.push(scope);
+        } else if matches!(policy.password_action, crate::output::PasswordAction::Pause) {
+            return Ok(Outcome {
+                hold: Some(Hold::Password),
+                ..cancelled
+            });
+        } else if pp != 2 {
+            singles.extend(archive.volumes);
+        }
+    }
+    if output_planning {
+        let Some(prepared) = step(workflow, "prepare publication", {
+            let (pipeline, singles, scopes) = (pipeline.clone(), singles.clone(), scopes.clone());
+            move || {
+                let (pipeline, singles, scopes) =
+                    (pipeline.clone(), singles.clone(), scopes.clone());
+                async move { pipeline.prepare_output(singles, &scopes).await }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        match prepared {
+            publication::Publication::Ready => {}
+            publication::Publication::Hold(hold) => {
+                return Ok(Outcome {
+                    hold: Some(hold),
+                    ..cancelled
+                })
+            }
+            publication::Publication::Abort => {
+                return Ok(Outcome {
+                    discard: true,
+                    ..cancelled
+                })
+            }
+        }
     }
     let Some(mut output) = step(workflow, "publish standalone files", {
         let pipeline = pipeline.clone();
         move || {
             let (pipeline, singles) = (pipeline.clone(), singles.clone());
-            async move { pipeline.output(None, singles).await }
+            async move {
+                if output_planning {
+                    let scope = publication::scope(&pipeline.id, 0);
+                    pipeline.output(Some(&scope), Vec::new()).await
+                } else {
+                    pipeline.output(None, singles).await
+                }
+            }
         }
     })
     .await?
@@ -903,7 +1162,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let pipeline = pipeline.clone();
             move || {
                 let (pipeline, scope) = (pipeline.clone(), scope.clone());
-                async move { pipeline.output(Some(&scope), Vec::new()).await }
+                async move {
+                    let scope = if output_planning {
+                        publication::scope(&pipeline.id, position + 1)
+                    } else {
+                        scope
+                    };
+                    pipeline.output(Some(&scope), Vec::new()).await
+                }
             }
         })
         .await?
@@ -914,33 +1180,46 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
     Ok(Outcome {
         output: Some(output),
-        download_bytes: Some(download_bytes),
+        download_bytes: Some(state.bytes),
+        hold: None,
+        discard: false,
     })
 }
 
-async fn download_all(
+#[derive(Default)]
+struct DownloadState {
+    artifacts: Vec<Artifact>,
+    bytes: u64,
+    offset: u64,
+    steps: usize,
+}
+
+struct Batch<'a> {
+    order: &'a [usize],
+    concurrent: bool,
+    early_recovery: bool,
+    abort_download_only: bool,
+}
+
+async fn download_batch(
     pipeline: &Pipeline,
     workflow: &WorkflowStep,
     files: &[FilePlan],
     ready: &direct::Ready,
-    concurrent: bool,
-    download_only: bool,
-) -> Result<Option<(Vec<Artifact>, u64)>> {
-    let mut download_bytes = 0u64;
-    let mut downloads = Vec::with_capacity(files.len());
-    let mut offset = 0;
-    let mut steps = 0;
+    state: &mut DownloadState,
+    batch: Batch<'_>,
+) -> Result<bool> {
     let mut damaged_bytes = 0u64;
     let mut check_after = 0u64;
-    // Keep the step sequence of workflows that checkpointed the old file plan.
-    let early_recovery = files.first().is_some_and(|file| file.early_recovery);
-    let abort_download_only = download_only && early_recovery;
-    let mut order: Vec<_> = (0..files.len()).collect();
-    if early_recovery && !download_only {
-        order.sort_by_key(|&index| parity_name(&files[index].hint).is_none());
-    }
+    let Batch {
+        order,
+        concurrent,
+        early_recovery,
+        abort_download_only,
+    } = batch;
     for (position, &index) in order.iter().enumerate() {
         let file = &files[index];
+        let offset = state.offset;
         let scope = format!("{}-d{index}", pipeline.id);
         let Some(upload) = step(workflow, &format!("open file {index}"), {
             let (pipeline, scope) = (pipeline.clone(), scope.clone());
@@ -951,13 +1230,13 @@ async fn download_all(
         })
         .await?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let mut cursor = download::Cursor::default();
         let mut parts = Vec::new();
         for part in 1..=10_000u16 {
-            steps += 1;
-            if steps > MAX_DOWNLOAD_STEPS {
+            state.steps += 1;
+            if state.steps > MAX_DOWNLOAD_STEPS {
                 return Err(error("NZB exceeds the workflow multipart step budget"));
             }
             // Low limits and scheduled pauses can extend the wall time of a multipart step.
@@ -996,7 +1275,7 @@ async fn download_all(
             )
             .await?
             else {
-                return Ok(None);
+                return Ok(false);
             };
             cursor = receipt.cursor;
             if abort_download_only && cursor.partial {
@@ -1014,8 +1293,9 @@ async fn download_all(
                 return Err(error("file exceeds the R2 multipart part limit"));
             }
         }
-        download_bytes = download_bytes.saturating_add(cursor.received);
-        offset += file.bytes;
+        state.bytes = state.bytes.saturating_add(cursor.received);
+        let offset = offset + file.bytes;
+        state.offset = offset;
         let Some(artifact) = step(workflow, &format!("commit file {index}"), {
             let pipeline = pipeline.clone();
             move || {
@@ -1035,22 +1315,22 @@ async fn download_all(
         })
         .await?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         ready.commit(index, &artifact);
         let incomplete = !artifact.complete && parity_name(&artifact.name).is_none();
         if incomplete {
             damaged_bytes = damaged_bytes.saturating_add(artifact.bytes.max(file.bytes).max(1));
         }
-        downloads.push(artifact);
-        if early_recovery && !download_only && incomplete && damaged_bytes >= check_after {
+        state.artifacts.push(artifact);
+        if early_recovery && !abort_download_only && incomplete && damaged_bytes >= check_after {
             // Check the first damaged file, then wait for the damaged byte count to
             // double so rereading previous files stays linear in downloaded bytes.
             check_after = damaged_bytes.saturating_mul(2);
             let failure = step(workflow, &format!("check recovery after file {index}"), {
                 let (pipeline, downloads, remaining) = (
                     pipeline.clone(),
-                    downloads.clone(),
+                    state.artifacts.clone(),
                     order[position + 1..].to_vec(),
                 );
                 move || {
@@ -1076,7 +1356,7 @@ async fn download_all(
         }
     }
 
-    Ok(Some((downloads, download_bytes)))
+    Ok(true)
 }
 
 fn storage_error(err: nzb_storage::StorageError) -> worker::Error {
@@ -1095,17 +1375,32 @@ fn safe_name(name: &str) -> bool {
         && !matches!(name, "." | "..")
 }
 
+fn recovery_volume(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".par2")?;
+    let (_, suffix) = stem.rsplit_once(".vol")?;
+    let (start, count) = suffix.split_once('+')?;
+    start.parse::<u32>().ok()?;
+    count
+        .parse::<u32>()
+        .ok()
+        .filter(|&count| count > 0)
+        .map(|count| count as usize)
+}
+
 fn parity_name(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".par2")?;
-    if let Some((base, suffix)) = stem.rsplit_once(".vol") {
-        if suffix.split_once('+').is_some_and(|(start, count)| {
-            start.parse::<u32>().is_ok() && count.parse::<u32>().is_ok()
-        }) {
-            return Some(base.to_owned());
-        }
+    if recovery_volume(name).is_some() {
+        return stem.rsplit_once(".vol").map(|(base, _)| base.to_owned());
     }
     Some(stem.to_owned())
+}
+
+#[derive(Default)]
+struct ParityGroup {
+    volumes: Vec<StagedArtifact>,
+    names: BTreeSet<String>,
 }
 
 fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
@@ -1122,6 +1417,14 @@ fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
             .unwrap_or(name)
     } else {
         name
+    }
+}
+
+fn archive_enabled(policy: &crate::output::Policy, archive: &Archive) -> bool {
+    match archive.format {
+        "rar" => policy.unpack_rar,
+        "7z" => policy.unpack_7z,
+        _ => true,
     }
 }
 

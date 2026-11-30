@@ -140,6 +140,7 @@ pub(super) async fn run(
     workflow: &WorkflowStep,
     files: Rc<Ready>,
     plans: Vec<PlannedArchive>,
+    output_planning: bool,
 ) -> Vec<(Archive, String)> {
     let mut staged = Vec::new();
     for (number, plan) in plans.into_iter().enumerate() {
@@ -154,11 +155,21 @@ pub(super) async fn run(
                 async move {
                     let result = if plan.archive.format == "rar" {
                         pipeline
-                            .unpack(&scope, super::Unpack::Rar(&plan, &files), true)
+                            .unpack(
+                                &scope,
+                                super::Unpack::Rar(&plan, &files),
+                                true,
+                                output_planning,
+                            )
                             .await
                     } else if let Some(archive) = plan.ready_archive(&files).await {
                         pipeline
-                            .unpack(&scope, super::Unpack::Ready(&archive), true)
+                            .unpack(
+                                &scope,
+                                super::Unpack::Ready(&archive),
+                                true,
+                                output_planning,
+                            )
                             .await
                     } else {
                         Ok(None)

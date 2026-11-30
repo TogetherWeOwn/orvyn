@@ -271,6 +271,8 @@ pub struct Settings {
     pub bandwidth_schedules: Vec<BandwidthSchedule>,
     #[serde(default)]
     pub propagation_delay_seconds: u32,
+    #[serde(default)]
+    pub output: crate::output::Policy,
 }
 
 impl Default for Settings {
@@ -289,6 +291,7 @@ impl Default for Settings {
             global_bytes_per_second: 0,
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
+            output: crate::output::Policy::default(),
         }
     }
 }
@@ -395,6 +398,7 @@ impl Settings {
             return Err("Enter up to 16 archive passwords of at most 256 bytes each");
         }
         self.validate_integrations()?;
+        self.output.validate()?;
         if self.completed_path.len() > 512
             || !self.completed_path.starts_with('/')
             || self.completed_path.contains('\\')

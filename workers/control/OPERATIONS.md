@@ -147,6 +147,43 @@ baseline caps. `pause` stops new article waves and `resume` restores the
 baseline. A manual pause remains in effect. Each article wave may briefly burst
 before the downloader paces the next wave.
 
+## Post-processing
+
+Jobs use the output policy saved when they start. Choose a processing level and
+an optional archive password when adding a download. The processing level can
+also be changed before the first start. A title suffix such as
+`Release{{password}}` is stripped from the display name and used as a password
+candidate when the submission does not supply one explicitly.
+
+The dashboard's first enabled sorter matching the job category and release
+type supplies the relative output folder. Episode, season, movie and date
+sorters recognize names such as `Show.S02E03`, `Show.S02`, `Movie.2024`
+and `Show.2024.02.29`. A release sorter can match any title. Sorters can
+rename media above a size floor and label multiple matches with `{part}`.
+Each output folder ends in the job ID. Preview uses the same evaluator with a
+sample ID and, optionally, a sample filename and size.
+
+Cleanup extensions and sample filtering remove staged files before
+publication. Opaque media detected from its bytes can inherit the release
+name. Companion files with the same source stem follow that rename. The
+unwanted-extension policy checks the resulting filenames case-insensitively.
+An allow list treats any extension outside the list as unwanted. The policy
+can allow or skip those files, fail the job, pause the job, or abort and
+discard it. Flattening, folder collapse, character substitutions and collision
+handling operate inside the job's output prefix.
+
+Recovery volumes with conventional PAR2 names are deferred while the pipeline
+verifies the data. A verified set skips unused recovery volumes. Missing blocks
+or an incomplete PAR2 index cause additional volumes to be fetched as needed.
+Enable **Download all PAR2 volumes** to receive every indexed volume. **Publish
+downloaded PAR2 files** retains complete volumes in the final destination.
+
+When no password works, the job can fail, wait for a replacement password, or
+publish the encrypted archive. **Retry with password** submits a replacement
+through the request body. Password and extension holds release the queue slot
+after staging cleanup. Retrying a password hold or resuming an extension hold
+starts a fresh attempt from the retained NZB.
+
 ## Webhooks
 
 Set `events` to `completed`, `failed`, or both. Omitting it defaults to both
