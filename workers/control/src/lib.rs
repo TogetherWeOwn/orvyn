@@ -18,6 +18,7 @@ use futures_util::{Stream, StreamExt};
 use worker::{event, Context, Env, Error, Request, Response, Result};
 
 pub use coordinator::QueueCoordinator;
+pub use download::ProviderConnections;
 pub use window::DictionaryShard;
 
 fn error(message: impl Into<String>) -> Error {

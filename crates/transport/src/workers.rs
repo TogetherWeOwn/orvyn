@@ -75,15 +75,36 @@ pub enum Route {
 
 /// Share one limiter across clients of the same server within the isolate.
 /// A permit covers dialing, the active session, and runtime socket close.
-pub struct ConnectionLimit(Arc<Semaphore>);
+pub struct ConnectionLimit {
+    slots: Arc<Semaphore>,
+    capacity: usize,
+    cap: usize,
+}
 
 impl ConnectionLimit {
     pub fn new(max: NonZeroU16) -> Self {
-        Self(Arc::new(Semaphore::new(usize::from(max.get()))))
+        let capacity = usize::from(max.get());
+        Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            capacity,
+            cap: capacity,
+        }
+    }
+
+    /// Restrict this caller while sharing the same pool with other callers.
+    pub fn capped(&self, max: NonZeroU16) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            capacity: self.capacity,
+            cap: self.cap.min(usize::from(max.get())),
+        }
     }
 
     fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
-        self.0
+        if self.capacity - self.slots.available_permits() >= self.cap {
+            return Err(nntp::Error::LocalConnectionLimit);
+        }
+        self.slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| nntp::Error::LocalConnectionLimit)
@@ -134,6 +155,14 @@ impl Client {
         requests: &[Request<'_>],
     ) -> Result<Vec<Result<Response, nntp::Error>>, nntp::Error> {
         within(self.timeout, self.client.pipeline(requests)).await
+    }
+
+    pub async fn pipeline_into(
+        &mut self,
+        requests: &[Request<'_>],
+        replies: &mut Vec<Result<Response, nntp::Error>>,
+    ) -> Result<(), nntp::Error> {
+        within(self.timeout, self.client.pipeline_into(requests, replies)).await
     }
 
     pub async fn quit(self) -> Result<(), nntp::Error> {
@@ -188,7 +217,9 @@ impl Drop for OwnedSocket {
     fn drop(&mut self) {
         if let Some((mut socket, permit)) = self.0.take() {
             worker::wasm_bindgen_futures::spawn_local(async move {
-                let _ = socket.close().await;
+                if socket.close().await.is_err() {
+                    let _ = socket.closed().await;
+                }
                 drop(permit);
             });
         }
@@ -247,5 +278,18 @@ mod tests {
         ));
         drop(first);
         assert!(limit.acquire().is_ok());
+    }
+
+    #[wasm_bindgen_test]
+    fn capped_callers_share_open_connections() {
+        let limit = ConnectionLimit::new(NonZeroU16::new(4).unwrap());
+        let one = limit.capped(NonZeroU16::MIN);
+        let first = limit.acquire().unwrap();
+        assert!(one.acquire().is_err());
+        let second = limit.acquire().unwrap();
+        drop(first);
+        assert!(one.acquire().is_err());
+        drop(second);
+        assert!(one.acquire().is_ok());
     }
 }

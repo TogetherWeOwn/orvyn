@@ -289,6 +289,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
     let db = Db::new(env)?;
     match (request.method(), path) {
         (Method::Get, "/api/benchmarks") => benchmarks::live(env, &db).await,
+        (Method::Get, "/api/server-stats") => {
+            Response::from_json(&json!({"servers": db.server_stats().await?}))
+        }
         (Method::Post, "/api/benchmarks/run") => benchmarks::run(env).await,
         (Method::Get, "/api/settings") => {
             Response::from_json(&config::current(env, &db).await?.without_secrets())
@@ -304,6 +307,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 return failure("Invalid settings", 400);
             };
             let previous = config::current(env, &db).await?;
+            if fields.get("propagation_delay_seconds").is_none() {
+                settings.propagation_delay_seconds = previous.propagation_delay_seconds;
+            }
             if fields.get("global_bytes_per_second").is_none() {
                 settings.global_bytes_per_second = previous.global_bytes_per_second;
             }
@@ -684,6 +690,13 @@ pub(crate) fn new_job(
         category: category.into(),
         priority,
         bytes,
+        posted_at: index
+            .files()
+            .iter()
+            .map(|file| file.date)
+            .max()
+            .unwrap_or(0)
+            .min(worker::Date::now().as_millis() / 1_000),
         fingerprint: reject_duplicates.then(|| fingerprint(index)),
         post_processing: coordinator::default_post_processing(),
         sealed_password: None,

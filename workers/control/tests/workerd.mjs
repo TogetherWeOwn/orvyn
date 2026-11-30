@@ -54,12 +54,19 @@ parts.set("<queue-move>", ["move.txt", empty]);
 parts.set("<throttle>", ["throttle.bin", Buffer.alloc(384 * 1024)]);
 parts.set("<throttle-next>", ["next.txt", empty]);
 parts.set("<retry>", ["retry.txt", empty]);
+parts.set("<retry-first>", ["retry-parts.bin", Buffer.from("abc"), 0, 6]);
+parts.set("<retry-second>", ["retry-parts.bin", Buffer.from("def"), 3, 6]);
+parts.set("<tail-first>", ["tail.bin", Buffer.from("abc"), 0, 6]);
+parts.set("<tail-second>", ["tail.bin", Buffer.from("def"), 3, 6]);
+parts.set("<fresh>", ["fresh.txt", empty]);
+parts.set("<aged>", ["aged.txt", empty]);
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
   ["rar-repair-first", "large.part00001.rar"],
   ["rar-last", "large.part00002.rar"],
   ["rar-damaged", "large.part00002.rar"],
+  ["missing-alpha", "alpha.bin"],
 ]);
 
 function index(ids, password = "") {
@@ -84,6 +91,7 @@ const notifications = [];
 const throttleTimes = [];
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
+let articleFailures = 0;
 
 function largeIndex() {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -113,14 +121,22 @@ async function articles(request) {
     simulatedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
   }
-  const segments = ids.map((id) => (id === "<feed>" && server === 1)
-    || (id === "<retry>" && !retryArticleAvailable) ? null : segment(id));
+  if (server === 1 && ids.includes("<feed>")) return new Response("Cooling down", { status: 503 });
+  const segments = ids.map((id) => id === "<retry>" && !retryArticleAvailable ? null : segment(id));
+  const errors = [];
+  const retryPosition = ids.indexOf("<retry-second>");
+  if (server === 1 && retryPosition >= 0) {
+    errors.push(retryPosition);
+    segments[retryPosition] = null;
+    articleFailures += 1;
+  }
   const payloads = segments.flatMap((part) => part ? [part[1]] : []);
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
       name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
     } : null),
     wire_bytes: payloads.reduce((sum, part) => sum + part.length, 0),
+    errors,
   }));
   const length = Buffer.alloc(4);
   length.writeUInt32LE(header.length);
@@ -342,7 +358,10 @@ try {
   for (const statement of lines.filter((line) => line.trim())) {
     await db.exec(statement.replace(/\s+/g, " ").trim());
   }
-  for (const migration of ["0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql"]) {
+  for (const migration of [
+    "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
+    "0005_download_robustness.sql",
+  ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   }
@@ -522,6 +541,53 @@ try {
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Repair only-${repairOnly}/beta.bin`)).text(), "ABCDEFGHijk");
+  const twoSegments = (prefix) => `<file poster="fixture" date="1" subject='"${prefix}.bin" yEnc'><groups><group>alt.test</group></groups><segments>
+    <segment bytes="3" number="1">${prefix}-first</segment>
+    <segment bytes="3" number="2">${prefix}-second</segment>
+    </segments></file>`;
+  const retriedPart = (await api("/api?mode=addfile&name=Retry%20articles.nzb&pp=0", {
+    method: "POST", body: `<nzb>${twoSegments("retry")}</nzb>`,
+  })).nzo_ids[0];
+  assert.equal((await finished(retriedPart)).status, "Completed");
+  assert.equal(articleFailures, 2);
+  assert.deepEqual(calls.filter(([id]) => id === "<retry-first>").map(([, server]) => server), [1]);
+  assert.deepEqual(calls.filter(([id]) => id === "<retry-second>").map(([, server]) => server), [1, 1, 0]);
+  assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}/retry-parts.bin`)).text(), "abcdef");
+
+  const hopeless = (await api("/api?mode=addfile&name=Hopeless.nzb&pp=1", {
+    method: "POST", body: index(["missing", "missing-alpha", "par2", "recovery"])
+      .replace("</nzb>", `${twoSegments("tail")}</nzb>`),
+  })).nzo_ids[0];
+  const hopelessResult = await finished(hopeless);
+  assert.equal(hopelessResult.status, "Failed");
+  // The 11-byte and 17-byte missing files occupy two and three 8-byte blocks.
+  assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 5 missing or damaged blocks, 3 recovery blocks available/);
+  assert.ok(calls.some(([id]) => id === "<tail-first>"), "probe must rule out obfuscated parity");
+  assert.ok(!calls.some(([id]) => id === "<tail-second>"), "abort must skip the rest of the pending file");
+  await api(`/api?mode=history&name=delete&value=${hopeless}`);
+  await until(async () => (await staging.head(`_indexes/${hopeless}.nzb`)) === null);
+
+  const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  settings.propagation_delay_seconds = 12;
+  await saveSettings();
+  assert.equal((await api("/api/settings")).propagation_delay_seconds, 12);
+  const postedAt = Math.floor(Date.now() / 1000);
+  const fresh = (await api("/api?mode=addfile&name=Fresh.nzb&priority=2&pp=0", {
+    method: "POST", body: index(["fresh"]).replace('date="1"', `date="${postedAt}"`),
+  })).nzo_ids[0];
+  await add("Aged", ["aged"], 0, "", { pp: "0" });
+  assert.equal((await finished(fresh)).status, "Completed");
+  assert.ok(calls.findIndex(([id]) => id === "<aged>") < calls.findIndex(([id]) => id === "<fresh>"));
+  const freshJob = await db.prepare("SELECT started_at_ms FROM jobs WHERE id = ?").bind(fresh).first();
+  assert.ok(freshJob.started_at_ms >= (postedAt + 12) * 1_000);
+  settings.propagation_delay_seconds = 0;
+  await saveSettings();
+
+  await db.prepare("INSERT INTO server_stats VALUES (?, ?, ?, ?, ?, ?)")
+    .bind("news.example.net", 563, 4_500_000_000, 42, 7, 3).run();
+  assert.deepEqual((await api("/api/server-stats")).servers, [{
+    host: "news.example.net", port: 563, bytes: 4_500_000_000, articles_ok: 42, articles_missing: 7, errors: 3,
+  }]);
   const zip = new URLSearchParams({ mode: "addurl", name: "https://index.example.net/signed-upload.nzb",
     nzbname: "Remote secured archive", password: "fixture-pass", cat: "tv", priority: "1", pp: "2" });
   const secured = (await api(`/api?${zip}`)).nzo_ids[0];

@@ -49,6 +49,32 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn host_key(&self) -> String {
+        self.host.trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    pub fn connection_group(&self) -> String {
+        let host = self.host_key();
+        ["easynews.com", "newsgroupdirect.com", "supernews.com"]
+            .into_iter()
+            .find(|domain| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+            .map_or(host.clone(), str::to_owned)
+    }
+
+    pub fn connection_cap<'a>(&self, servers: impl IntoIterator<Item = &'a Self>) -> u8 {
+        let group = self.connection_group();
+        servers
+            .into_iter()
+            .filter(|server| server.connection_group() == group)
+            .map(|server| server.connections)
+            .fold(self.connections, u8::min)
+    }
+
     pub fn origin(&self) -> std::result::Result<Endpoint, nzb_transport::workers::Error> {
         Endpoint::new(&self.host, self.port)
     }
@@ -243,6 +269,8 @@ pub struct Settings {
     pub global_bytes_per_second: u32,
     #[serde(default)]
     pub bandwidth_schedules: Vec<BandwidthSchedule>,
+    #[serde(default)]
+    pub propagation_delay_seconds: u32,
 }
 
 impl Default for Settings {
@@ -260,6 +288,7 @@ impl Default for Settings {
             reject_duplicates: true,
             global_bytes_per_second: 0,
             bandwidth_schedules: Vec::new(),
+            propagation_delay_seconds: 0,
         }
     }
 }
@@ -323,6 +352,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if self.propagation_delay_seconds > 7 * 24 * 60 * 60 {
+            return Err("Set a propagation delay of up to seven days");
+        }
         if self.bandwidth_schedules.len() > 32
             || self.bandwidth_schedules.iter().any(|rule| {
                 rule.days.is_empty()
@@ -379,10 +411,8 @@ impl Settings {
         }
         let mut endpoints = std::collections::BTreeSet::new();
         for server in &self.servers {
-            if !endpoints.insert((
-                server.host.trim_end_matches('.').to_ascii_lowercase(),
-                server.port,
-            )) || !(1..=4).contains(&server.connections)
+            if !endpoints.insert((server.host_key(), server.port))
+                || !(1..=4).contains(&server.connections)
                 || server.tier > 7
                 || (server.bytes_per_second != 0 && server.bytes_per_second < 64 * 1024)
                 || server.origin().is_err()
