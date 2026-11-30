@@ -76,8 +76,9 @@
           </fieldset>
           <div class="form-grid">
             <div class="field" id="file-field">
-              <label for="nzb-file">NZB file</label>
-              <input id="nzb-file" type="file" name="name" accept=".nzb,application/x-nzb,text/xml" required>
+              <label for="nzb-file">NZB files</label>
+              <input id="nzb-file" type="file" name="name" accept=".nzb,.gz,.bz2,application/x-nzb,text/xml,application/gzip,application/x-bzip2" aria-describedby="nzb-file-help" multiple required>
+              <small id="nzb-file-help">Choose files or drop them here.</small>
             </div>
             <div class="field" id="url-field" hidden>
               <label for="nzb-url">NZB URL</label>
@@ -93,7 +94,12 @@
             </div>
             <div class="field">
               <label for="add-processing">Post-processing</label>
-              <select id="add-processing" name="pp"><option value="0">Download only</option><option value="1">Verify and repair</option><option value="2">Extract and keep archives</option><option value="3" selected>Extract and discard archives</option></select>
+              <select id="add-processing" name="pp"><option value="">Category default</option><option value="0">Download only</option><option value="1">Verify and repair</option><option value="2">Extract and keep archives</option><option value="3">Extract and discard archives</option></select>
+            </div>
+            <div class="field">
+              <label for="nzb-name">Job name (optional)</label>
+              <input id="nzb-name" name="nzbname" maxlength="160" aria-describedby="nzb-name-help">
+              <small id="nzb-name-help">Available for a URL or a single file.</small>
             </div>
             <div class="field">
               <label for="add-password-field">Archive password (optional)</label>
@@ -247,6 +253,10 @@
               <input name="propagation_delay_seconds" type="number" min="0" max="604800" required>
               <small>Wait at least this long after the Usenet posting date.</small>
             </label>
+            <label>Maximum job size (GiB)
+              <input name="max_job_size" type="number" min="0" max="8388607.999999999" step="any" required>
+              <small>Applies to uploads, URLs and RSS. Enter 0 for unlimited.</small>
+            </label>
             <label>Monthly quota (GiB)
               <input name="monthly_quota" type="number" min="0" max="8388607.999999999" step="any" required>
               <small>Hold new jobs after completed downloads reach this quota. Resets at the start of each UTC month. Enter 0 for unlimited.</small>
@@ -329,6 +339,7 @@
           <fieldset>
             <legend>Archives and recovery</legend>
             <label class="check"><input type="checkbox" name="output_download_all_parity"> Download all PAR2 volumes</label>
+            <label class="check"><input type="checkbox" name="output_fast_fail"> Stop early when PAR2 cannot repair the download</label>
             <label class="check"><input type="checkbox" name="output_keep_parity"> Publish downloaded PAR2 files</label>
             <label class="check"><input type="checkbox" name="output_direct_unpack"> Extract during download when possible</label>
             <label class="check"><input type="checkbox" name="output_unpack_rar"> Extract RAR</label>
@@ -507,6 +518,8 @@
       <div class="form-grid">
         <label>Host <input name="host" required spellcheck="false"></label>
         <label>TLS port <input name="port" type="number" min="1" max="65535" value="563" required></label>
+        <label>Display name <input name="display_name" maxlength="80"></label>
+        <label>Notes <input name="notes" maxlength="240"></label>
         <label>Username <input name="username" autocomplete="username" spellcheck="false"></label>
         <label>Password <input name="password" type="password" autocomplete="new-password"></label>
         <label>Priority tier (0 first, 7 last) <input name="tier" type="number" min="0" max="7" value="0" required></label>
@@ -540,7 +553,17 @@
             <option value="3">Force</option><option value="-1">Low</option><option value="-2">Paused</option>
           </select>
         </label>
-        <label>Output directory <input name="rule_directory" pattern="[A-Za-z0-9_\-]{1,40}" spellcheck="false"></label>
+        <label>Default post-processing
+          <select name="rule_processing">
+            <option value="">Use application default</option><option value="0">Download only</option>
+            <option value="1">Verify and repair</option><option value="2">Extract and keep archives</option>
+            <option value="3">Extract and discard archives</option>
+          </select>
+        </label>
+        <label>Output directory
+          <input name="rule_directory" pattern="[A-Za-z0-9_\-]{1,40}(\/[A-Za-z0-9_\-]{1,40})*" maxlength="240" spellcheck="false">
+          <small>Use a relative path such as media/tv.</small>
+        </label>
       </div>
     </fieldset>
   </template>

@@ -6,7 +6,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { crc32 } from "node:zlib";
+import { crc32, gzipSync } from "node:zlib";
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
@@ -710,6 +710,45 @@ try {
   assert.deepEqual(await api("/api?mode=get_scripts"), { scripts: [] });
 
   await api("/api?mode=pause");
+  const intakeSettings = structuredClone(settings);
+  intakeSettings.max_job_bytes = 100;
+  intakeSettings.servers[0].display_name = "Primary fixture";
+  intakeSettings.servers[0].notes = "Synthetic server";
+  intakeSettings.category_rules.tv = { directory: "media/tv", priority: 1, post_processing: 0 };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(intakeSettings) });
+  const savedIntake = await api("/api/settings");
+  assert.equal(savedIntake.servers[0].display_name, "Primary fixture");
+  assert.equal(savedIntake.servers[0].notes, "Synthetic server");
+  assert.equal(savedIntake.max_job_bytes, 100);
+  const { config: intakeConfig } = await arr("get_config");
+  assert.equal(intakeConfig.servers[0].name, "Primary fixture");
+  assert.deepEqual(intakeConfig.categories.find(({ name }) => name === "tv"),
+    { name: "tv", dir: "media/tv", priority: 1, pp: "0", script: "None" });
+  const gzip = await arr("addfile", { name: "Compressed.nzb.gz", cat: "tv", nzbname: "Renamed upload" }, {
+    method: "POST", body: gzipSync(index(["gzip"])),
+  });
+  // Bzip2-compressed fixture with one 1-byte segment named bzip.
+  const bzip = await arr("addfile", { name: "Bzip.nzb.bz2", cat: "tv", pp: 2 }, {
+    method: "POST", body: Buffer.from(
+      "QlpoOTFBWSZTWangiQkAABSdgFCBoAcCAD/33nAgAJSEqp+lDzJJieRGjaekDQmU000aMgDQKoMTBvDoEliCS8xIrSvUyUwBW6oZzUZUWNAgi11JryWvVYuux5elIWHoGIVj21/54hDuIiWKiSc96ODzDTDD9qExiKEhGCGckRmE8XX7zt87Wbq/KHoroASE46MDH4u5IpwoSFTwRISA",
+      "base64",
+    ),
+  });
+  for (const [id, name, post_processing] of [[gzip.nzo_ids[0], "Renamed upload", 0], [bzip.nzo_ids[0], "Bzip", 2]]) {
+    assert.deepEqual(await db.prepare("SELECT name, priority, post_processing FROM jobs WHERE id = ?").bind(id).first(),
+      { name, priority: 1, post_processing });
+  }
+  const oversized = await request("/api?mode=addfile&name=Oversize.nzb", {
+    method: "POST", headers: { "X-API-Key": key }, body: index(["gzip"]).replace('bytes="11"', 'bytes="101"'),
+  });
+  assert.equal(oversized.status, 413);
+  const expanded = await request("/api?mode=addfile&name=Oversize.nzb.gz", {
+    method: "POST", headers: { "X-API-Key": key }, body: gzipSync(" ".repeat(2 * 1024 ** 2 + 1)),
+  });
+  assert.equal(expanded.status, 400);
+  assert.match((await expanded.json()).error, /Expanded NZB exceeds/);
+  await api(`/api?mode=queue&name=delete&value=${gzip.nzo_ids[0]},${bzip.nzo_ids[0]}`);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const low = await add("Queued", ["plain"], -1);
   const duplicate = await request("/api?mode=addfile&name=Duplicate.nzb", {
     method: "POST", body: index(["plain"], '<meta type="note">different metadata</meta>'),
@@ -820,6 +859,17 @@ try {
   assert.ok(!calls.some(([id]) => id === "<tail-second>"), "abort must skip the rest of the pending file");
   await api(`/api?mode=history&name=delete&value=${hopeless}`);
   await until(async () => (await staging.head(`_indexes/${hopeless}.nzb`)) === null);
+  settings.output.fast_fail = false;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const completeAttempt = (await api("/api?mode=addfile&name=Complete%20attempt.nzb&pp=1", {
+    method: "POST", body: index(["missing", "missing-alpha", "par2", "recovery"])
+      .replace("</nzb>", `${twoSegments("tail")}</nzb>`),
+  })).nzo_ids[0];
+  assert.equal((await finished(completeAttempt)).status, "Failed");
+  assert.ok(calls.some(([id]) => id === "<tail-second>"), "disabled fast fail downloads the pending file");
+  await api(`/api?mode=history&name=delete&value=${completeAttempt}`);
+  await until(async () => (await staging.head(`_indexes/${completeAttempt}.nzb`)) === null);
+  settings.output.fast_fail = true;
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   settings.output.download_all_parity = false;
@@ -945,11 +995,11 @@ try {
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 0);
 
   settings.categories.push("movies");
-  settings.category_rules = { movies: { directory: "films", priority: 1 } };
+  settings.category_rules = { movies: { directory: "media/films", priority: 1, post_processing: 0 } };
   settings.passwords = ["wrong-password", "fixture-pass"];
   settings.feeds = [{
     name: "movies", url: "https://index.example.net/rss.xml?token=fixture-feed-token",
-    category: "movies", priority: 1, post_processing: 0, prefer_filename: true,
+    category: "movies", priority: 1, prefer_filename: true,
     filters: [
       { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
       { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
@@ -1015,12 +1065,13 @@ try {
     delete hook.categories;
   }
   delete legacySettings.feed_poll_minutes;
+  delete legacySettings.category_rules.movies.post_processing;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(legacySettings) });
   assert.deepEqual(await api("/api/settings"), saved, "older settings clients preserve saved integration controls");
   const sealed = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
   assert.ok(!sealed.includes(signingSecret) && !sealed.includes("fixture-feed-token"));
   const { categories: mappings } = await api("/api/media-client");
-  assert.equal(mappings.find(({ name }) => name === "movies").dir, "films");
+  assert.equal(mappings.find(({ name }) => name === "movies").dir, "media/films");
   function signed([idempotencyKey, payload, signature, body]) {
     assert.ok(idempotencyKey);
     assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
@@ -1070,7 +1121,7 @@ try {
     .find((job) => job.name === "sized"));
   assert.equal(sized.status, "Completed", sized.fail_message);
   assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
-  assert.equal(feed.storage, `/media/incoming/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.storage, `/media/incoming/media/films/feed-${feed.nzo_id}`);
   for (const [job, priority, post_processing] of [[feed, 2, 1], [sized, 1, 0]]) {
     assert.deepEqual(await db.prepare("SELECT priority, post_processing FROM jobs WHERE id = ?").bind(job.nzo_id).first(),
       { priority, post_processing });
@@ -1084,7 +1135,7 @@ try {
   assert.equal(feedEvent.event, "download.completed");
   assert.equal(feedEvent.name, "feed");
   assert.equal(feedEvent.category, "movies");
-  assert.equal(feedEvent.output_prefix, `films/feed-${feed.nzo_id}`);
+  assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}`);
   assert.equal(feedEvent.output, feed.storage);
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);

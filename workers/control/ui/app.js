@@ -404,22 +404,59 @@ function toggleSource() {
   byId("nzb-file").disabled = remote;
   byId("url-field").hidden = !remote;
   byId("nzb-url").disabled = !remote;
+  add.elements.nzbname.disabled = !remote && byId("nzb-file").files.length > 1;
 }
 
 add.addEventListener("change", toggleSource);
+const fileField = byId("file-field");
+fileField.addEventListener("dragover", (event) => {
+  if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+});
+fileField.addEventListener("drop", (event) => {
+  if (!event.dataTransfer.files.length) return;
+  event.preventDefault();
+  byId("nzb-file").files = event.dataTransfer.files;
+  toggleSource();
+});
+
 submit(add, async () => {
+  const current = generation;
   const form = new FormData(add);
   const params = { cat: form.get("cat"), priority: form.get("priority"), pp: form.get("pp") };
   if (form.get("source") === "url") {
     await mode({ ...params, mode: "addurl", name: form.get("url") }, {
-      method: "POST", body: JSON.stringify({ password: form.get("password") }),
+      method: "POST", body: JSON.stringify({ password: form.get("password"), nzbname: form.get("nzbname") }),
     });
   } else {
-    await mode({ ...params, mode: "addfile" }, { method: "POST", body: form });
+    const files = form.getAll("name");
+    const failed = new DataTransfer();
+    const errors = [];
+    for (const file of files) {
+      const body = new FormData();
+      body.set("name", file);
+      body.set("password", form.get("password"));
+      if (files.length === 1) body.set("nzbname", form.get("nzbname"));
+      try {
+        await mode({ ...params, mode: "addfile" }, { method: "POST", body });
+      } catch (error) {
+        failed.items.add(file);
+        errors.push(`${file.name} (${error.message})`);
+      }
+      if (current !== generation) return;
+    }
+    if (errors.length) {
+      byId("nzb-file").files = failed.files;
+      if (files.length > 1) add.elements.nzbname.value = "";
+      toggleSource();
+      if (failed.files.length < files.length) await refresh();
+      throw new Error(`${files.length - failed.files.length} added. Could not add ${errors.join(", ")}.`);
+    }
+    notice(`${files.length} ${files.length === 1 ? "NZB" : "NZBs"} added to the queue.`);
   }
+  if (current !== generation) return;
   add.reset();
   toggleSource();
-  notice("NZB added to the queue.");
+  if (form.get("source") === "url") notice("NZB added to the queue.");
   await refresh();
 });
 
@@ -448,6 +485,8 @@ function addServer(server) {
     get("enabled").checked = server.enabled;
     get("host").value = server.host;
     get("port").value = server.port;
+    get("display_name").value = server.display_name;
+    get("notes").value = server.notes;
     get("connections").value = server.connections;
     get("tier").value = server.tier;
     get("rate").value = server.bytes_per_second / 1024;
@@ -458,6 +497,10 @@ function addServer(server) {
       get("proxy_username").value = server.transport.proxy.login.username;
     }
   }
+  const legend = item.querySelector("legend");
+  const updateLabel = () => { legend.textContent = get("display_name").value.trim() || "Usenet server"; };
+  get("display_name").addEventListener("input", updateLabel);
+  updateLabel();
   function toggleProxy() {
     proxy.hidden = radios.find((radio) => radio.checked).value !== "socks5";
     proxy.disabled = proxy.hidden;
@@ -492,6 +535,7 @@ function fillSettings(config) {
   showServerEmpty();
   settings.elements.global_bandwidth.value = config.global_bytes_per_second / 1024;
   settings.elements.propagation_delay_seconds.value = config.propagation_delay_seconds;
+  settings.elements.max_job_size.value = config.max_job_bytes / 1024 ** 3;
   settings.elements.monthly_quota.value = config.monthly_quota_bytes / 1024 ** 3;
   settings.elements.alert_failures.checked = config.alerts.failures;
   settings.elements.alert_completions.checked = config.alerts.completions;
@@ -534,6 +578,7 @@ submit(settings, async () => {
     }
     return {
       host: val("host").trim(), port: +val("port"), connections: +val("connections"),
+      display_name: val("display_name").trim(), notes: val("notes").trim(),
       tier: +val("tier"),
       enabled: input(item, "enabled").checked,
       bytes_per_second: Math.round(+val("rate") * 1024), transport,
@@ -546,6 +591,7 @@ submit(settings, async () => {
     category_rules: readCategoryRules(),
     global_bytes_per_second: Math.round(+fields.get("global_bandwidth") * 1024),
     propagation_delay_seconds: +fields.get("propagation_delay_seconds"),
+    max_job_bytes: Math.round(+fields.get("max_job_size") * 1024 ** 3),
     monthly_quota_bytes: Math.round(+fields.get("monthly_quota") * 1024 ** 3),
     bandwidth_schedules: [...byId("schedules").children].map(readSchedule),
     scheduled_actions: [...byId("scheduled-actions").children].map(readScheduledAction),
@@ -585,7 +631,7 @@ const outputOptions = [
   "unwanted_extensions", "cleanup_extensions", "rename_ignore_extensions",
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
-  "direct_unpack", "unpack_rar", "unpack_7z",
+  "direct_unpack", "unpack_rar", "unpack_7z", "fast_fail",
 ];
 const sorterOptions = ["enabled", "kind", "categories", "folder", "filename", "minimum_bytes", "part_label"];
 
@@ -676,7 +722,11 @@ function commaList(text) {
 function readCategoryRules() {
   return Object.fromEntries([...byId("category-rules").children].map((row) => [
     row.dataset.category,
-    { priority: +input(row, "rule_priority").value, directory: input(row, "rule_directory").value.trim() },
+    {
+      priority: +input(row, "rule_priority").value,
+      directory: input(row, "rule_directory").value.trim(),
+      post_processing: input(row, "rule_processing").value === "" ? null : +input(row, "rule_processing").value,
+    },
   ]));
 }
 
@@ -697,6 +747,7 @@ function renderCategoryRules(rules) {
     row.dataset.category = name;
     row.querySelector("legend").textContent = name;
     input(row, "rule_priority").value = rule?.priority ?? 0;
+    input(row, "rule_processing").value = rule?.post_processing ?? "";
     input(row, "rule_directory").value = rule?.directory ?? "";
     input(row, "rule_directory").placeholder = name;
     return row;
@@ -1034,7 +1085,8 @@ function fillFeedDefaults(row, config, inheritedPriority, inheritedProcessing) {
   ]) {
     const select = input(controls, name);
     select.replaceChildren(new Option(inherited, ""),
-      ...[...byId(source).options].map((option) => new Option(option.text, option.value)));
+      ...[...byId(source).options].filter((option) => option.value !== "")
+        .map((option) => new Option(option.text, option.value)));
     select.value = value ?? "";
   }
 }
@@ -1048,7 +1100,7 @@ function addIntegration(type, existing) {
   name.value = existing?.name || "";
   url.required = !existing;
   if (isFeed) {
-    fillFeedDefaults(row, existing, "Category priority", "Extract and discard archives (default)");
+    fillFeedDefaults(row, existing, "Category priority", "Category post-processing");
     input(row, "feed_enabled").checked = existing?.enabled ?? true;
     input(row, "feed_prefer_filename").checked = existing?.prefer_filename ?? false;
     const rules = row.querySelector(".feed-filters");
