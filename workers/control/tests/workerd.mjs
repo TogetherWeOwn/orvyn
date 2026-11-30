@@ -721,10 +721,11 @@ try {
   const orphanId = `job-${randomBytes(16).toString("base64url")}`;
   const orphans = [`_indexes/${orphanId}.nzb`, `_staging/${orphanId}-d0/file`, "_benchmarks/interrupted"];
   await Promise.all([...orphans, heldArtifact].map((key) => staging.put(key, "fixture")));
-  const runSweep = (time) => mf.dispatchFetch(`http://localhost/cdn-cgi/local/scheduled?time=${time}`);
-  assert.equal((await runSweep(Date.now())).status, 200);
+  const control = await mf.getWorker("control");
+  const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
+  assert.equal((await runSweep(Date.now())).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
-  assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).status, 200);
+  assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).outcome, "ok");
   assert.deepEqual((await staging.list()).objects.map(({ key }) => key), [heldIndex, heldArtifact]);
   await api(`/api?mode=queue&name=delete&value=${held}`);
   await until(async () => (await staging.list()).objects.length === 0);
