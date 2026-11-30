@@ -798,7 +798,8 @@ impl LzDecoder {
         // Precompute the bitstream position at which this block ends.
         // This replaces per-symbol block_bits_remaining decrement with a
         // single comparison per iteration.
-        let block_end_pos = reader.position() as i64 + self.block_bits_remaining;
+        let block_start = reader.position();
+        let block_end_pos = block_start.saturating_add(self.block_bits_remaining.max(0) as u64);
 
         // Hoist the per-block tables out of the symbol loop. Cloning the Arcs
         // (a refcount bump per block) keeps `self` free for mutable window and
@@ -824,24 +825,45 @@ impl LzDecoder {
                 .ok_or_else(|| missing_table_error("repeat-length"))?,
         );
 
-        while *output_size < decode_limit && (reader.position() as i64) < block_end_pos {
+        let mut literals = [0; 256];
+        let mut literal_count = 0;
+        while *output_size < decode_limit && reader.position() < block_end_pos {
             if !reader.has_bits() {
                 break;
             }
 
             // One comparison per symbol against the precomputed border, as in
             // RAR's Unpack5 loop. The flush routines re-derive the border.
-            if self.window.total_written() >= self.flush_at {
+            if self.window.total_written() + literal_count as u64 >= self.flush_at {
+                self.window.put_bytes(&literals[..literal_count]);
+                literal_count = 0;
                 self.flush_stream_output(writer)?;
             }
 
-            let sym = nc_table.decode(reader)? as u32;
+            let sym = match nc_table.decode(reader) {
+                Ok(symbol) => u32::from(symbol),
+                Err(error) => {
+                    // A staged input retry can resume from this bit position.
+                    self.window.put_bytes(&literals[..literal_count]);
+                    return Err(error);
+                }
+            };
 
             if sym < 256 {
-                // Literal byte (most common case — first).
-                self.window.put_byte(sym as u8);
+                // Batch consecutive literals before touching paged history.
+                literals[literal_count] = sym as u8;
+                literal_count += 1;
                 *output_size += 1;
-            } else if sym >= 262 {
+                if literal_count == literals.len() {
+                    self.window.put_bytes(&literals);
+                    literal_count = 0;
+                }
+                continue;
+            }
+
+            self.window.put_bytes(&literals[..literal_count]);
+            literal_count = 0;
+            if sym >= 262 {
                 // Inline length-distance pair (second most common).
                 let length_idx = (sym - 262) as usize;
                 let mut length = Self::slot_to_length(reader, length_idx)?;
@@ -882,9 +904,10 @@ impl LzDecoder {
                 *output_size += length as u64;
             }
         }
+        self.window.put_bytes(&literals[..literal_count]);
 
         // Update block_bits_remaining from final position.
-        self.block_bits_remaining = block_end_pos - reader.position() as i64;
+        self.block_bits_remaining -= (reader.position() - block_start) as i64;
 
         Ok(())
     }
@@ -1117,10 +1140,14 @@ impl LzDecoder {
             return Ok(0);
         }
 
-        if !parallel::parallel_enabled() {
+        if !cfg!(target_family = "wasm") && !parallel::parallel_enabled() {
             return self.decompress_reader_to_writer_single_thread(input, unpacked_size, writer, 0);
         }
 
+        // Decode whole buffered blocks inline on Wasm, where the per-symbol
+        // streaming reader exhausts a Worker invocation on large members.
+        // Selecting serial mode keeps the native worker pool unreachable.
+        let _wasm_serial = cfg!(target_family = "wasm").then(|| crate::DecodeMode::Serial.enter());
         let mut staged = self.take_staged_input();
         let result =
             self.decompress_reader_to_writer_staged(&mut input, unpacked_size, writer, &mut staged);
@@ -1778,7 +1805,7 @@ impl LzDecoder {
             )?;
             let decoded_this_round = output_size - prev_output;
 
-            let byte_pos = reader.byte_position() as u64;
+            let byte_pos = reader.byte_position();
             let boundary = {
                 let guard = transitions.lock().map_err(|_| RarError::CorruptArchive {
                     detail: "RAR5 chunked transition state poisoned".into(),

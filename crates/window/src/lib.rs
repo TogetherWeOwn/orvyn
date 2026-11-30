@@ -229,6 +229,12 @@ impl PagedWindow {
 
     fn copy_now(&mut self, source: usize, dest: usize, len: usize) {
         let period = dest.checked_sub(source).unwrap_or(usize::MAX);
+        if len <= 32 && len <= period {
+            let mut buffer = [0; 32];
+            self.read_now(source, &mut buffer[..len]);
+            self.write_now(dest, &buffer[..len]);
+            return;
+        }
         if period == 1 {
             let mut byte = [0];
             self.read_now(source, &mut byte);
@@ -303,30 +309,36 @@ impl PagedWindow {
 
         self.deferring(len);
         let history = self.history.as_ref().expect("batched history");
-        let added = fragments
-            .clone()
-            .filter(|&index| self.needs_fragment(index, history) && !history.reads.contains(&index))
-            .count();
-        if history.reads.len() + added > MAX_FRAGMENTS {
+        if history.reads.len() + fragments.len() > MAX_FRAGMENTS
+            && history.reads.len()
+                + fragments
+                    .clone()
+                    .filter(|&index| {
+                        Self::needs_fragment(&self.cache, &self.written, index, history)
+                            && !history.reads.contains(&index)
+                    })
+                    .count()
+                > MAX_FRAGMENTS
+        {
             self.flush_history();
         }
-        let history = self.history.as_ref().expect("batched history");
-        let reads: Vec<_> = fragments
-            .filter(|&index| self.needs_fragment(index, history))
-            .collect();
         let history = self.history.as_mut().expect("batched history");
-        history.reads.extend(reads);
+        for index in fragments {
+            if Self::needs_fragment(&self.cache, &self.written, index, history) {
+                history.reads.insert(index);
+            }
+        }
         history.pending_bytes += len;
         history
             .operations
             .push(Operation::Copy { source, dest, len });
     }
 
-    fn needs_fragment(&self, index: usize, history: &History) -> bool {
+    fn needs_fragment(cache: &[Page], written: &[bool], index: usize, history: &History) -> bool {
         let page = index * FRAGMENT_BYTES / PAGE_BYTES;
-        self.written[page]
+        written[page]
+            && !cache.iter().any(|resident| resident.index == page)
             && history.fragment(index).is_none()
-            && !self.cache.iter().any(|resident| resident.index == page)
     }
 
     fn flush_history(&mut self) {
@@ -401,12 +413,18 @@ impl PagedWindow {
             let index = position / FRAGMENT_BYTES;
             let within = position % FRAGMENT_BYTES;
             let count = count.min(FRAGMENT_BYTES - within);
-            let history = self.history.as_ref().expect("batched history");
-            if history.fragment(index).is_none() {
-                if let Err(error) = self.fetch_fragments(&[index]) {
-                    self.failure = Some(error);
-                    return;
-                }
+            if let Some(fragment) = self
+                .history
+                .as_ref()
+                .and_then(|history| history.fragment(index))
+            {
+                out[done..done + count].copy_from_slice(&fragment[within..within + count]);
+                done += count;
+                continue;
+            }
+            if let Err(error) = self.fetch_fragments(&[index]) {
+                self.failure = Some(error);
+                return;
             }
             let fragment = self
                 .history

@@ -47,6 +47,7 @@ parts.set("<rar-repair-first>", parts.get("<rar-first>"));
 parts.set("<rar-parity>", ["049112b805304a6ea293b04f", await read(root, "tests/fixtures/volume.par2")]);
 parts.set("<rar-recovery>", ["2d52092be0024b789f4bd12f", await read(root, "tests/fixtures/volume.vol0+6.par2")]);
 parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures/history-1024.7z")]);
+parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed.rar")]);
 parts.set("<feed>", ["feed.txt", empty]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
@@ -557,6 +558,53 @@ async function finished(id) {
 }
 
 try {
+  // Check the production shard route with a mix of cached and spilled reads.
+  const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
+  const shard = dictionary.get(dictionary.idFromName("fragment-order"));
+  const dictionaryUrl = "https://dictionary.internal";
+  const fragmentBytes = 8 * 1024;
+  const fragmentsPerPage = 256;
+  function fragmentValue(index) {
+    return (index + Math.floor(index / fragmentsPerPage) * 17) % 251;
+  }
+  try {
+    for (let page = 0; page < 3; page += 1) {
+      const bytes = Buffer.alloc(fragmentBytes * fragmentsPerPage);
+      for (let fragment = 0; fragment < fragmentsPerPage; fragment += 1) {
+        bytes.fill(
+          fragmentValue(page * fragmentsPerPage + fragment),
+          fragment * fragmentBytes,
+          (fragment + 1) * fragmentBytes,
+        );
+      }
+      const layout = page === 0 ? "pages" : "chunked-pages";
+      assert.equal((await shard.fetch(`${dictionaryUrl}/${layout}/${page}`, { method: "PUT", body: bytes })).status, 200);
+    }
+    const fragments = [512, 128, 255, 383, 127, 128, 640];
+    const response = await shard.fetch(`${dictionaryUrl}/fragments`, {
+      method: "POST", body: JSON.stringify(fragments),
+    });
+    assert.equal(response.status, 200);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(bytes.length, fragments.length * fragmentBytes);
+    for (const [position, index] of fragments.entries()) {
+      assert.deepEqual(
+        bytes.subarray(position * fragmentBytes, (position + 1) * fragmentBytes),
+        Buffer.alloc(fragmentBytes, fragmentValue(index)),
+      );
+    }
+    const reloaded = await shard.fetch(`${dictionaryUrl}/pages/1`);
+    assert.equal(reloaded.status, 200);
+    const page = Buffer.from(await reloaded.arrayBuffer());
+    assert.equal(page.length, fragmentBytes * fragmentsPerPage);
+    assert.equal(page[(383 % fragmentsPerPage) * fragmentBytes], fragmentValue(383));
+    assert.equal((await shard.fetch(`${dictionaryUrl}/fragments`, {
+      method: "POST", body: JSON.stringify([128, 768]),
+    })).status, 410);
+  } finally {
+    assert.equal((await shard.fetch(`${dictionaryUrl}/window`, { method: "DELETE" })).status, 200);
+  }
+
   const db = await mf.getD1Database("DB", "control");
   const migration = await read(root, "migrations/0001_control.sql");
   const lines = migration.toString().split(/^\s*(?=CREATE |INSERT INTO queue_control)/m);
@@ -1313,6 +1361,21 @@ try {
   const repairedAudit = await api(`/api/audit/${repaired}`);
   assert.ok(repairedAudit.some((event) => event.phase === "Direct Unpack"));
   assert.ok(repairedAudit.some((event) => event.phase === "Extracting archives"));
+  assert.deepEqual((await staging.list()).objects, []);
+
+  // The 32 MiB dictionary wraps twice. The member mixes literal runs,
+  // short repeated matches and a match 24 MiB behind the output cursor.
+  const mixed = await add("Paged RAR literals", ["rar-literals"], 0);
+  const mixedResult = await finished(mixed);
+  assert.equal(mixedResult.status, "Completed", mixedResult.fail_message);
+  const mixedObject = await bucket.get(`tv/Paged RAR literals-${mixed}/mixed/mixed.bin`);
+  assert.equal(mixedObject.size, 75_497_472);
+  const mixedDigest = createHash("sha256");
+  for await (const chunk of mixedObject.body) mixedDigest.update(chunk);
+  assert.equal(mixedDigest.digest("hex"), "5e673d3a7fc8687b06fecfb69903dcf99aa0e317681f6b84dc7a30b4cd7bc551");
+  const mixedAudit = await api(`/api/audit/${mixed}`);
+  assert.ok(mixedAudit.some(({ phase }) => phase === "Direct Unpack"));
+  assert.ok(mixedAudit.every(({ phase }) => phase !== "Extracting archives"));
   assert.deepEqual((await staging.list()).objects, []);
 
   const seven = await add("Large dictionary", ["dictionary-7z"], 0);

@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -17,10 +18,36 @@ use worker::{
 use crate::{bounded, error};
 
 const PAGES_PER_SHARD: usize = 32;
-const SQL_CHUNK_BYTES: usize = PAGE_BYTES / 2;
+const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
+const SQL_CHUNK_BYTES: usize = 64 * 1024;
 const SHARDS: usize = MAX_WINDOW_BYTES / PAGE_BYTES / PAGES_PER_SHARD;
 const FRAGMENTS_PER_SHARD: usize = PAGES_PER_SHARD * PAGE_BYTES / FRAGMENT_BYTES;
 const LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
+static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
+    let fragments_per_page = PAGE_BYTES / FRAGMENT_BYTES;
+    let fragments_per_chunk = SQL_CHUNK_BYTES / FRAGMENT_BYTES;
+    let chunks_per_page = PAGE_BYTES / SQL_CHUNK_BYTES;
+    let legacy_fragments = LEGACY_CHUNK_BYTES / FRAGMENT_BYTES;
+    format!(
+        "SELECT substr(pages.data, requested.value % (length(pages.data) / {FRAGMENT_BYTES}) * {FRAGMENT_BYTES} + 1, {FRAGMENT_BYTES})
+         FROM json_each(?1) AS requested
+         JOIN pages ON pages.page = requested.value / {fragments_per_page}
+                   AND pages.chunk IN (requested.value / {fragments_per_chunk} % {chunks_per_page},
+                                       requested.value / {legacy_fragments} % 2)
+                   AND ((length(pages.data) = {SQL_CHUNK_BYTES} AND
+                         pages.chunk = requested.value / {fragments_per_chunk} % {chunks_per_page})
+                     OR (length(pages.data) = {LEGACY_CHUNK_BYTES} AND
+                         pages.chunk = requested.value / {legacy_fragments} % 2))
+         ORDER BY CAST(requested.key AS INTEGER)"
+    )
+});
+static WRITE_CHUNKS: LazyLock<String> = LazyLock::new(|| {
+    let values = (0..PAGE_BYTES / SQL_CHUNK_BYTES)
+        .map(|index| format!("(?1, {index}, ?{})", index + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT OR REPLACE INTO pages VALUES {values}")
+});
 
 /// Each object retains its most-recent page in RAM. Its private SQLite spill
 /// survives idle eviction, which can occur while later volumes download.
@@ -58,9 +85,16 @@ impl DurableObject for DictionaryShard {
             }
             return self.fragments(&fragments);
         }
-        let Some(page) = request
-            .path()
-            .strip_prefix("/pages/")
+        let path = request.path();
+        // The pool chooses one write format for its fresh, per-attempt shards.
+        // Existing callers still write and read the original layout.
+        let chunked = path.starts_with("/chunked-pages/");
+        let Some(page) = path
+            .strip_prefix(if chunked {
+                "/chunked-pages/"
+            } else {
+                "/pages/"
+            })
             .and_then(|p| p.parse::<usize>().ok())
             .filter(|&p| p < PAGES_PER_SHARD)
         else {
@@ -112,14 +146,22 @@ impl DurableObject for DictionaryShard {
                         None,
                     )?;
                 }
-                sql.exec(
-                    "INSERT OR REPLACE INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
-                    vec![
-                        (page as i32).into(),
-                        bytes[..SQL_CHUNK_BYTES].to_vec().into(),
-                        bytes[SQL_CHUNK_BYTES..].to_vec().into(),
-                    ],
-                )?;
+                let (statement, chunk_bytes) = if chunked {
+                    (WRITE_CHUNKS.as_str(), SQL_CHUNK_BYTES)
+                } else {
+                    (
+                        "INSERT OR REPLACE INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
+                        LEGACY_CHUNK_BYTES,
+                    )
+                };
+                let parameters = std::iter::once((page as i32).into())
+                    .chain(
+                        bytes
+                            .chunks_exact(chunk_bytes)
+                            .map(|chunk| chunk.to_vec().into()),
+                    )
+                    .collect::<Vec<worker::SqlStorageValue>>();
+                sql.exec(statement, parameters)?;
                 self.hot.replace(Some((page, bytes)));
                 Response::empty()
             }
@@ -136,39 +178,49 @@ impl DurableObject for DictionaryShard {
 
 impl DictionaryShard {
     fn fragments(&self, indices: &[usize]) -> Result<Response> {
-        let mut bytes = Vec::with_capacity(indices.len() * FRAGMENT_BYTES);
-        let storage = self.state.storage();
-        let sql = storage.sql();
+        let mut bytes = vec![0; indices.len() * FRAGMENT_BYTES];
+        let mut cold = Vec::new();
         let hot = self.hot.borrow();
-        for &index in indices {
+        for (index, destination) in indices
+            .iter()
+            .copied()
+            .zip(bytes.as_chunks_mut::<FRAGMENT_BYTES>().0)
+        {
             let offset = index * FRAGMENT_BYTES;
             let page = offset / PAGE_BYTES;
             let within = offset % PAGE_BYTES;
             if let Some((_, data)) = hot.as_ref().filter(|(cached, _)| *cached == page) {
-                bytes.extend_from_slice(&data[within..within + FRAGMENT_BYTES]);
-                continue;
+                destination.copy_from_slice(&data[within..within + FRAGMENT_BYTES]);
+            } else {
+                cold.push((index, destination));
             }
-            let mut rows = sql
-                .exec(
-                    "SELECT substr(data, ?, ?) FROM pages WHERE page = ? AND chunk = ?",
-                    vec![
-                        ((within % SQL_CHUNK_BYTES + 1) as i32).into(),
-                        (FRAGMENT_BYTES as i32).into(),
-                        (page as i32).into(),
-                        ((within / SQL_CHUNK_BYTES) as i32).into(),
-                    ],
-                )?
-                .raw();
-            let Some(row) = rows.next().transpose()? else {
-                return Response::error("Dictionary fragment lost", 410);
-            };
-            let Some(worker::SqlStorageValue::Blob(data)) = row.into_iter().next() else {
-                return Err(error("invalid dictionary spill row"));
-            };
-            if data.len() != FRAGMENT_BYTES {
-                return Response::error("Dictionary fragment lost", 410);
+        }
+        if !cold.is_empty() {
+            // One SQLite query handles all cold fragments in request order.
+            // Older shards store two large chunks, and new writers use
+            // smaller rows so SQLite only reads a bounded blob per fragment.
+            let requested: Vec<_> = cold.iter().map(|(index, _)| *index).collect();
+            let requested = serde_json::to_string(&requested)
+                .map_err(|_| error("invalid dictionary fragments"))?;
+            let storage = self.state.storage();
+            let sql = storage.sql();
+            let cursor = sql.exec(&FRAGMENT_QUERY, vec![requested.into()])?;
+            let mut rows = cursor.raw();
+            for (_, destination) in cold {
+                let Some(row) = rows.next().transpose()? else {
+                    return Response::error("Dictionary fragment lost", 410);
+                };
+                let Some(worker::SqlStorageValue::Blob(data)) = row.into_iter().next() else {
+                    return Err(error("invalid dictionary spill row"));
+                };
+                if data.len() != FRAGMENT_BYTES {
+                    return Response::error("Dictionary fragment lost", 410);
+                }
+                destination.copy_from_slice(&data);
             }
-            bytes.extend(data);
+            if rows.next().transpose()?.is_some() {
+                return Response::error("Unexpected dictionary fragments", 410);
+            }
         }
         Response::from_bytes(bytes)
     }
@@ -212,12 +264,15 @@ impl DictionaryPool {
         }
         let mut init = RequestInit::new();
         init.with_method(method.clone());
-        if let Some(body) = body {
+        let path = if let Some(body) = body {
             self.live.borrow_mut().insert((window, shard));
             init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
-        }
+            "chunked-pages"
+        } else {
+            "pages"
+        };
         let url = format!(
-            "https://dictionary.internal/pages/{}",
+            "https://dictionary.internal/{path}/{}",
             page % PAGES_PER_SHARD
         );
         self.stub(window, shard)?

@@ -785,7 +785,7 @@ impl Rar20Decoder {
 
             if pending_boundary_volume.is_none()
                 && let Some(boundary) = boundary_at(boundary_idx)?
-                && reader.byte_position() as u64 >= boundary.compressed_offset
+                && reader.byte_position() >= boundary.compressed_offset
             {
                 pending_boundary_volume = Some(boundary.volume_index);
                 boundary_idx += 1;
@@ -1467,7 +1467,7 @@ impl Rar15Decoder {
 
             if pending_boundary_volume.is_none()
                 && let Some(boundary) = boundary_at(boundary_idx)?
-                && reader.byte_position() as u64 >= boundary.compressed_offset
+                && reader.byte_position() >= boundary.compressed_offset
             {
                 pending_boundary_volume = Some(boundary.volume_index);
                 boundary_idx += 1;

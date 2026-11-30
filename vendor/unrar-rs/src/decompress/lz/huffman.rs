@@ -10,8 +10,8 @@
 //!
 //! Decoding uses RAR canonical ordering with two
 //! precomputed lookup layers:
-//! - Quick table (9-bit lookup) for the most common short codes
-//! - Full 15-bit direct lookup for longer codes
+//! - Quick table for short codes
+//! - Canonical threshold lookup for longer codes
 //! - No tree pointers — just flat arrays (cache-friendly)
 
 use crate::error::{RarError, RarResult};
@@ -38,7 +38,9 @@ pub const HUFF_RC: usize = 44;
 const MAX_CODE_LENGTH: usize = 15;
 
 /// Maximum quick decode bits.
-const MAX_QUICK_BITS: u8 = 9;
+const MAX_QUICK_BITS: u8 = 11;
+const QUICK_SYMBOL_BITS: u8 = 9;
+const QUICK_SYMBOL_MASK: u16 = (1 << QUICK_SYMBOL_BITS) - 1;
 
 /// Maximum number of symbols across supported Huffman tables.
 const MAX_NUM_SYMBOLS: usize = HUFF_NC;
@@ -65,13 +67,11 @@ pub struct HuffmanTable {
     /// Maps position in code list to alphabet symbol.
     decode_num: [u16; MAX_NUM_SYMBOLS],
 
-    /// Quick lookup: bit length for each quick-decodable prefix.
-    quick_len: [u8; MAX_QUICK_ENTRIES],
+    /// A quick entry packs its length above the symbol's low nine bits.
+    /// Zero marks a prefix that needs the full canonical decoder.
+    quick: [u16; MAX_QUICK_ENTRIES],
 
-    /// Quick lookup: alphabet symbol for each quick-decodable prefix.
-    quick_num: [u16; MAX_QUICK_ENTRIES],
-
-    /// Number of bits used for quick decode (6 for small tables, 9 for NC).
+    /// Number of quick lookup bits (6 for small tables, 11 for NC).
     quick_bits: u8,
 
     /// Maximum code length in the table.
@@ -118,8 +118,7 @@ impl HuffmanTable {
                 decode_len: [0; 16],
                 decode_pos: [0; 16],
                 decode_num: [0; MAX_NUM_SYMBOLS],
-                quick_len: [0; MAX_QUICK_ENTRIES],
-                quick_num: [0; MAX_QUICK_ENTRIES],
+                quick: [0; MAX_QUICK_ENTRIES],
                 quick_bits,
                 max_length: 0,
                 num_symbols,
@@ -150,33 +149,27 @@ impl HuffmanTable {
             }
         }
 
-        let mut quick_len_table = [0u8; MAX_QUICK_ENTRIES];
-        let mut quick_num_table = [0u16; MAX_QUICK_ENTRIES];
-        let quick_data_size = 1usize << quick_bits;
-        let mut cur_bit_length: usize = 1;
-        for code in 0..quick_data_size {
+        let mut quick = [0u16; MAX_QUICK_ENTRIES];
+        let mut bits = 1;
+        for (code, entry) in quick[..1 << quick_bits].iter_mut().enumerate() {
             let bit_field = (code as u32) << (16 - quick_bits);
-            while cur_bit_length < decode_len.len() && bit_field >= decode_len[cur_bit_length] {
-                cur_bit_length += 1;
+            while bits <= usize::from(quick_bits) && bit_field >= decode_len[bits] {
+                bits += 1;
             }
-            quick_len_table[code] = cur_bit_length as u8;
-
-            let dist = bit_field.wrapping_sub(decode_len[cur_bit_length - 1]);
-            let dist = dist >> (16 - cur_bit_length);
-            if cur_bit_length < decode_pos.len() {
-                let pos = (decode_pos[cur_bit_length] + dist) as usize;
-                if pos < num_symbols {
-                    quick_num_table[code] = decode_num[pos];
-                }
+            if bits > usize::from(quick_bits) {
+                break;
             }
+            let dist = bit_field.wrapping_sub(decode_len[bits - 1]) >> (16 - bits);
+            let pos = (decode_pos[bits] + dist) as usize;
+            let symbol = if pos < num_symbols { decode_num[pos] } else { 0 };
+            *entry = (bits as u16) << QUICK_SYMBOL_BITS | symbol;
         }
 
         Ok(Self {
             decode_len,
             decode_pos,
             decode_num,
-            quick_len: quick_len_table,
-            quick_num: quick_num_table,
+            quick,
             quick_bits,
             max_length,
             num_symbols,
@@ -218,13 +211,9 @@ impl HuffmanTable {
         ((bit_field >> (16 - self.quick_bits)) as usize) & (MAX_QUICK_ENTRIES - 1)
     }
 
-    /// `DecodeLen[QuickBits]` — the quick-path threshold.
-    ///
-    /// `quick_bits` is only ever 6 or 9, but the mask makes that bound
-    /// provable so this indexed load carries no check either.
     #[inline(always)]
-    fn quick_threshold(&self) -> u32 {
-        self.decode_len[(self.quick_bits as usize) & 0xF]
+    fn quick_code(&self, bit_field: u32) -> u16 {
+        self.quick[self.quick_index(bit_field)]
     }
 
     /// Decode the next symbol from the bitstream.
@@ -232,20 +221,15 @@ impl HuffmanTable {
     /// DecodeNumber-style path: peek 16 left-aligned bits, try quick
     /// table, fall back to linear threshold scan.
     ///
-    /// `build` seeds `cur_bit_length` at 1, so every quick entry reachable
-    /// through the `decode_len[quick_bits]` test has a non-zero length; the
-    /// all-zero table leaves `decode_len[quick_bits]` at 0 and can never pass
-    /// that test. The quick path therefore needs no length re-check.
     #[inline(always)]
     pub fn decode<R: BitRead>(&self, reader: &mut R) -> RarResult<u16> {
         // Peek 16 left-aligned bits, or fewer if near end of stream.
         let bit_field = reader.peek_16_left_aligned()?;
 
-        // Quick path: if bit_field is below the threshold for quick_bits length.
-        if bit_field < self.quick_threshold() {
-            let code = self.quick_index(bit_field);
-            reader.consume_bits(self.quick_len[code])?;
-            return Ok(self.quick_num[code]);
+        let code = self.quick_code(bit_field);
+        if code != 0 {
+            reader.consume_bits((code >> QUICK_SYMBOL_BITS) as u8)?;
+            return Ok(code & QUICK_SYMBOL_MASK);
         }
 
         let bits = self.slow_path_bits(bit_field);
@@ -261,10 +245,10 @@ impl HuffmanTable {
         reader.ensure_bits(16);
         let bit_field = reader.getbits()?;
 
-        if bit_field < self.quick_threshold() {
-            let code = self.quick_index(bit_field);
-            reader.addbits(self.quick_len[code])?;
-            return Ok(self.quick_num[code]);
+        let code = self.quick_code(bit_field);
+        if code != 0 {
+            reader.addbits((code >> QUICK_SYMBOL_BITS) as u8)?;
+            return Ok(code & QUICK_SYMBOL_MASK);
         }
 
         let bits = self.slow_path_bits(bit_field);
@@ -274,21 +258,19 @@ impl HuffmanTable {
 
     /// Whether `bit_field` would take the quick path (diagnostics only).
     ///
-    /// Equivalent to the quick-path test in the decoders: a reachable quick
-    /// entry always has a non-zero length, so the threshold test alone decides.
     #[inline(always)]
     pub(super) fn is_quick_code(&self, bit_field: u32) -> bool {
-        bit_field < self.quick_threshold()
+        self.quick_code(bit_field) != 0
     }
 
     #[inline(always)]
     pub(super) fn decode_block_reader(&self, reader: &mut BlockReader<'_>) -> (u16, bool) {
         let bit_field = u32::from(reader.peek_u16()) & 0xfffe;
 
-        if bit_field < self.quick_threshold() {
-            let code = self.quick_index(bit_field);
-            reader.advance(self.quick_len[code] as usize);
-            return (self.quick_num[code], true);
+        let code = self.quick_code(bit_field);
+        if code != 0 {
+            reader.advance((code >> QUICK_SYMBOL_BITS) as usize);
+            return (code & QUICK_SYMBOL_MASK, true);
         }
 
         let bits = self.slow_path_bits(bit_field);
@@ -299,7 +281,7 @@ impl HuffmanTable {
     /// Register-cursor specialization of [`Self::decode_block_reader`].
     ///
     /// Keep in lockstep with `decode_block_reader`: identical peek mask,
-    /// identical quick-path threshold test, identical slow-path scan and
+    /// identical quick lookup, identical slow-path scan and
     /// identical advance widths. The only difference is where the bit cursor
     /// lives — a caller-owned [`BitCursor`](super::block_reader::BitCursor)
     /// copy plus its slice and logical end, instead of the reader's in-memory
@@ -314,15 +296,15 @@ impl HuffmanTable {
     ) -> (u16, bool) {
         let bit_field = u32::from(super::block_reader::cursor_peek_u16(cursor, data)) & 0xfffe;
 
-        if bit_field < self.quick_threshold() {
-            let code = self.quick_index(bit_field);
+        let code = self.quick_code(bit_field);
+        if code != 0 {
             super::block_reader::cursor_advance(
                 cursor,
                 data,
                 end_bit,
-                self.quick_len[code] as usize,
+                (code >> QUICK_SYMBOL_BITS) as usize,
             );
-            return (self.quick_num[code], true);
+            return (code & QUICK_SYMBOL_MASK, true);
         }
 
         let bits = self.slow_path_bits(bit_field);
@@ -345,8 +327,7 @@ impl HuffmanTable {
 fn quick_bits_for_size(num_symbols: usize) -> u8 {
     match num_symbols {
         306 | 299 | 298 => MAX_QUICK_BITS,
-        _ if MAX_QUICK_BITS > 3 => MAX_QUICK_BITS - 3,
-        _ => 0,
+        _ => 6,
     }
 }
 

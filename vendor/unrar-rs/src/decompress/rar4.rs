@@ -260,7 +260,7 @@ const PPM_MAX_ZERO_OUTPUT_VM_ESCAPES: usize = MAX3_UNPACK_FILTERS;
 /// `decode_ppm_symbols`.
 struct Rar4RoundProgress {
     output_size: u64,
-    input_bit: usize,
+    input_bit: u64,
     stalled: u32,
 }
 
@@ -2638,7 +2638,7 @@ impl Rar4LzDecoder {
                 }
                 progress.round(reader, output_size)?;
 
-                let byte_pos = reader.byte_position() as u64;
+                let byte_pos = reader.byte_position();
                 if pending_boundary_volume.is_none()
                     && boundary_idx < boundaries.len()
                     && byte_pos >= boundaries[boundary_idx].compressed_offset
@@ -2759,7 +2759,7 @@ impl Rar4LzDecoder {
                 }
                 progress.round(reader, output_size)?;
 
-                let byte_pos = reader.byte_position() as u64;
+                let byte_pos = reader.byte_position();
                 let next_boundary = {
                     let guard =
                         shared_transitions
@@ -6842,7 +6842,7 @@ mod ppm_source_tests {
             let n = take.min(span.len());
             reader.consume_byte_span(n);
             at += n;
-            assert_eq!(reader.position(), at * 8, "{context}");
+            assert_eq!(reader.position(), (at * 8) as u64, "{context}");
             if step % 2 == 1 && at < data.len() {
                 assert_eq!(reader.read_bits(8).unwrap() as u8, data[at], "{context}");
                 at += 1;
