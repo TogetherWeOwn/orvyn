@@ -2,6 +2,12 @@
 
 use std::{io, sync::Arc};
 
+mod history;
+
+use history::{History, Operation};
+
+pub use history::{FRAGMENT_BYTES, MAX_FRAGMENTS};
+
 pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WINDOW_BYTES: usize = 1024 * 1024 * 1024;
 const CACHE_PAGES: usize = 4;
@@ -12,6 +18,14 @@ pub trait PageStore: Send {
     /// Replace all bytes in a previously written page.
     fn read(&mut self, page: usize, destination: &mut [u8]) -> io::Result<()>;
     fn write(&mut self, page: usize, bytes: &[u8]) -> io::Result<()>;
+
+    /// Return the requested, aligned history fragments in the supplied order.
+    fn read_fragments(&mut self, _: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "batched history",
+        ))
+    }
 }
 
 pub type WindowFactory = Arc<dyn Fn(usize) -> io::Result<PagedWindow> + Send + Sync>;
@@ -29,6 +43,7 @@ pub struct PagedWindow {
     cache: Vec<Page>,
     written: Vec<bool>,
     failure: Option<io::Error>,
+    history: Option<History>,
 }
 
 impl PagedWindow {
@@ -45,7 +60,13 @@ impl PagedWindow {
             cache: Vec::with_capacity(CACHE_PAGES),
             written: vec![false; len.div_ceil(PAGE_BYTES)],
             failure: None,
+            history: None,
         })
+    }
+
+    pub fn with_batched_history(mut self) -> Self {
+        self.history = Some(History::default());
+        self
     }
 
     pub fn status(&self) -> io::Result<()> {
@@ -65,6 +86,9 @@ impl PagedWindow {
             if page.dirty {
                 self.store.write(page.index, &page.bytes)?;
                 self.written[page.index] = true;
+                if let Some(history) = &mut self.history {
+                    history.invalidate_page(page.index);
+                }
             }
             page.bytes
         } else {
@@ -112,6 +136,7 @@ impl PagedWindow {
 
     pub fn byte(&mut self, offset: usize) -> u8 {
         assert!(offset < self.len);
+        self.flush_history();
         let page = offset / PAGE_BYTES;
         if self
             .cache
@@ -127,6 +152,9 @@ impl PagedWindow {
 
     pub fn put(&mut self, offset: usize, byte: u8) {
         assert!(offset < self.len);
+        if self.defer_literals(offset, &[byte]) {
+            return;
+        }
         let page = offset / PAGE_BYTES;
         if self
             .cache
@@ -141,12 +169,27 @@ impl PagedWindow {
     }
 
     pub fn read(&mut self, offset: usize, out: &mut [u8]) {
+        self.flush_history();
+        self.read_now(offset, out);
+    }
+
+    fn read_now(&mut self, offset: usize, out: &mut [u8]) {
+        if self.history.is_some() {
+            self.read_history(offset, out);
+            return;
+        }
         self.chunks(offset, out.len(), |page, start, done, count| {
             out[done..done + count].copy_from_slice(&page.bytes[start..start + count]);
         });
     }
 
     pub fn write(&mut self, offset: usize, bytes: &[u8]) {
+        if !self.defer_literals(offset, bytes) {
+            self.write_now(offset, bytes);
+        }
+    }
+
+    fn write_now(&mut self, offset: usize, bytes: &[u8]) {
         self.chunks(offset, bytes.len(), |page, start, done, count| {
             page.bytes[start..start + count].copy_from_slice(&bytes[done..done + count]);
             page.dirty = true;
@@ -154,6 +197,18 @@ impl PagedWindow {
     }
 
     pub fn fill(&mut self, offset: usize, len: usize, value: u8) {
+        assert!(offset <= self.len && len <= self.len - offset);
+        if self.deferring(len) {
+            self.history
+                .as_mut()
+                .expect("batched history")
+                .fill(offset, len, value);
+        } else {
+            self.fill_now(offset, len, value);
+        }
+    }
+
+    fn fill_now(&mut self, offset: usize, len: usize, value: u8) {
         self.chunks(offset, len, |page, start, _, count| {
             page.bytes[start..start + count].fill(value);
             page.dirty = true;
@@ -165,15 +220,24 @@ impl PagedWindow {
         if source == dest || len == 0 {
             return;
         }
+        if self.history.is_some() {
+            self.defer_copy(source, dest, len);
+        } else {
+            self.copy_now(source, dest, len);
+        }
+    }
+
+    fn copy_now(&mut self, source: usize, dest: usize, len: usize) {
         let period = dest.checked_sub(source).unwrap_or(usize::MAX);
         if period == 1 {
-            let byte = self.byte(source);
-            self.fill(dest, len, byte);
+            let mut byte = [0];
+            self.read_now(source, &mut byte);
+            self.fill_now(dest, len, byte[0]);
             return;
         }
         let mut buffer = [0; 4096];
         let chunk = len.min(period).min(buffer.len());
-        self.read(source, &mut buffer[..chunk]);
+        self.read_now(source, &mut buffer[..chunk]);
         if period <= chunk {
             let mut filled = chunk;
             let target = (buffer.len() / period * period).min(len);
@@ -183,21 +247,183 @@ impl PagedWindow {
                 filled += n;
             }
             for offset in (0..len).step_by(target) {
-                self.write(dest + offset, &buffer[..target.min(len - offset)]);
+                self.write_now(dest + offset, &buffer[..target.min(len - offset)]);
             }
         } else {
-            self.write(dest, &buffer[..chunk]);
+            self.write_now(dest, &buffer[..chunk]);
             for offset in (chunk..len).step_by(chunk) {
                 let count = chunk.min(len - offset);
-                self.read(source + offset, &mut buffer[..count]);
-                self.write(dest + offset, &buffer[..count]);
+                self.read_now(source + offset, &mut buffer[..count]);
+                self.write_now(dest + offset, &buffer[..count]);
             }
+        }
+    }
+
+    fn deferring(&mut self, bytes: usize) -> bool {
+        let Some(history) = &self.history else {
+            return false;
+        };
+        if history.operations.is_empty() {
+            return false;
+        }
+        if history.pending_bytes + bytes > PAGE_BYTES || history.operations.len() >= 32_768 {
+            self.flush_history();
+            return false;
+        }
+        true
+    }
+
+    fn defer_literals(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        assert!(offset <= self.len && bytes.len() <= self.len - offset);
+        if self.deferring(bytes.len()) {
+            self.history
+                .as_mut()
+                .expect("batched history")
+                .write(offset, bytes);
+            return true;
+        }
+        false
+    }
+
+    fn defer_copy(&mut self, source: usize, dest: usize, len: usize) {
+        assert!(source <= self.len && dest <= self.len && len <= self.len - dest);
+        if self.failure.is_some() {
+            return;
+        }
+        let source_len = dest
+            .checked_sub(source)
+            .map_or(len, |period| len.min(period));
+        assert!(source_len <= self.len - source);
+        let fragments = source / FRAGMENT_BYTES..(source + source_len).div_ceil(FRAGMENT_BYTES);
+        if len > PAGE_BYTES || fragments.len() > MAX_FRAGMENTS {
+            self.flush_history();
+            self.copy_now(source, dest, len);
+            return;
+        }
+
+        self.deferring(len);
+        let history = self.history.as_ref().expect("batched history");
+        let added = fragments
+            .clone()
+            .filter(|&index| self.needs_fragment(index, history) && !history.reads.contains(&index))
+            .count();
+        if history.reads.len() + added > MAX_FRAGMENTS {
+            self.flush_history();
+        }
+        let history = self.history.as_ref().expect("batched history");
+        let reads: Vec<_> = fragments
+            .filter(|&index| self.needs_fragment(index, history))
+            .collect();
+        let history = self.history.as_mut().expect("batched history");
+        history.reads.extend(reads);
+        history.pending_bytes += len;
+        history
+            .operations
+            .push(Operation::Copy { source, dest, len });
+    }
+
+    fn needs_fragment(&self, index: usize, history: &History) -> bool {
+        let page = index * FRAGMENT_BYTES / PAGE_BYTES;
+        self.written[page]
+            && history.fragment(index).is_none()
+            && !self.cache.iter().any(|resident| resident.index == page)
+    }
+
+    fn flush_history(&mut self) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        if history.operations.is_empty() || self.failure.is_some() {
+            return;
+        }
+        let reads: Vec<_> = std::mem::take(&mut history.reads).into_iter().collect();
+        let mut operations = std::mem::take(&mut history.operations);
+        let mut literals = std::mem::take(&mut history.literals);
+        history.pending_bytes = 0;
+        if let Err(error) = self.fetch_fragments(&reads) {
+            self.failure = Some(error);
+            return;
+        }
+
+        for operation in operations.drain(..) {
+            match operation {
+                Operation::Literals { offset, start, len } => {
+                    self.write_now(offset, &literals[start..start + len])
+                }
+                Operation::Fill { offset, len, value } => self.fill_now(offset, len, value),
+                Operation::Copy { source, dest, len } => self.copy_now(source, dest, len),
+            }
+        }
+        literals.clear();
+        let history = self.history.as_mut().expect("batched history");
+        history.operations = operations;
+        history.literals = literals;
+    }
+
+    fn fetch_fragments(&mut self, indices: &[usize]) -> io::Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let bytes = self.store.read_fragments(indices)?;
+        if bytes.len() != indices.len() || bytes.iter().any(|piece| piece.len() != FRAGMENT_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short dictionary fragment",
+            ));
+        }
+        let history = self.history.as_mut().expect("batched history");
+        for (&index, bytes) in indices.iter().zip(bytes) {
+            history.remember(index, bytes);
+        }
+        Ok(())
+    }
+
+    fn read_history(&mut self, offset: usize, out: &mut [u8]) {
+        assert!(offset <= self.len && out.len() <= self.len - offset);
+        let mut done = 0;
+        while done < out.len() && self.failure.is_none() {
+            let position = offset + done;
+            let page = position / PAGE_BYTES;
+            let within = position % PAGE_BYTES;
+            let count = (out.len() - done).min(PAGE_BYTES - within);
+            if let Some(hit) = self.cache.iter().position(|entry| entry.index == page) {
+                self.cache[..=hit].rotate_right(1);
+                out[done..done + count]
+                    .copy_from_slice(&self.cache[0].bytes[within..within + count]);
+                done += count;
+                continue;
+            }
+            if !self.written[page] {
+                out[done..done + count].fill(0);
+                done += count;
+                continue;
+            }
+            let index = position / FRAGMENT_BYTES;
+            let within = position % FRAGMENT_BYTES;
+            let count = count.min(FRAGMENT_BYTES - within);
+            let history = self.history.as_ref().expect("batched history");
+            if history.fragment(index).is_none() {
+                if let Err(error) = self.fetch_fragments(&[index]) {
+                    self.failure = Some(error);
+                    return;
+                }
+            }
+            let fragment = self
+                .history
+                .as_ref()
+                .and_then(|history| history.fragment(index))
+                .expect("fragment fetched");
+            out[done..done + count].copy_from_slice(&fragment[within..within + count]);
+            done += count;
         }
     }
 
     pub fn reset(&mut self) {
         self.cache.clear();
         self.written.fill(false);
+        if let Some(history) = &mut self.history {
+            history.clear();
+        }
     }
 }
 
@@ -279,5 +505,76 @@ mod tests {
         assert!(window.status().is_err());
         window.reset();
         assert!(window.status().is_err());
+    }
+
+    #[test]
+    fn batches_cold_matches_and_reads_overwritten_history() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FragmentPages {
+            pages: BTreeMap<usize, u8>,
+            batches: Arc<AtomicUsize>,
+        }
+
+        impl PageStore for FragmentPages {
+            fn read(&mut self, page: usize, out: &mut [u8]) -> io::Result<()> {
+                out.fill(0);
+                out[0] = self.pages[&page];
+                Ok(())
+            }
+
+            fn write(&mut self, page: usize, data: &[u8]) -> io::Result<()> {
+                self.pages.insert(page, data[0]);
+                Ok(())
+            }
+
+            fn read_fragments(&mut self, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                Ok(indices
+                    .iter()
+                    .map(|index| {
+                        let offset = index * FRAGMENT_BYTES;
+                        let mut fragment = vec![0; FRAGMENT_BYTES];
+                        if offset.is_multiple_of(PAGE_BYTES) {
+                            fragment[0] = self.pages[&(offset / PAGE_BYTES)];
+                        }
+                        fragment
+                    })
+                    .collect())
+            }
+        }
+
+        let batches = Arc::new(AtomicUsize::new(0));
+        let mut window = PagedWindow::new(
+            PAGE_BYTES * 8,
+            Box::new(FragmentPages {
+                pages: BTreeMap::new(),
+                batches: batches.clone(),
+            }),
+        )
+        .unwrap()
+        .with_batched_history();
+        for page in 0..6 {
+            window.put(page * PAGE_BYTES, page as u8 + 1);
+        }
+
+        let dest = 6 * PAGE_BYTES;
+        window.copy_forward(0, dest, 1);
+        window.copy_forward(PAGE_BYTES, dest + 1, 1);
+        window.put(dest + 2, 42);
+        window.copy_forward(dest, dest + 3, 6);
+        let mut out = [0; 9];
+        window.read(dest, &mut out);
+        assert_eq!(out, [1, 2, 42, 1, 2, 42, 1, 2, 42]);
+        assert_eq!(batches.load(Ordering::Relaxed), 1);
+
+        window.put(0, 9);
+        for page in 2..6 {
+            window.put(page * PAGE_BYTES, 0);
+        }
+        window.copy_forward(0, dest, 1);
+        assert_eq!(window.byte(dest), 9);
+        assert_eq!(batches.load(Ordering::Relaxed), 2);
+        assert!(window.status().is_ok());
     }
 }
