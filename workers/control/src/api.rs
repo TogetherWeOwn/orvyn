@@ -25,7 +25,7 @@ use crate::{
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT_VERSION: &str = "4.5.0";
 pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-type Params = HashMap<String, String>;
+pub(crate) type Params = HashMap<String, String>;
 
 pub fn failure(message: &str, status: u16) -> Result<Response> {
     Ok(Response::from_json(&json!({"status": false, "error": message}))?.with_status(status))
@@ -391,6 +391,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("feed_poll_minutes").is_none() {
                 settings.feed_poll_minutes = previous.feed_poll_minutes;
             }
+            if fields.get("indexers").is_none() {
+                settings.indexers.clone_from(&previous.indexers);
+            }
             if let Some(servers) = fields.get("servers").and_then(Value::as_array) {
                 for (server, fields) in settings.servers.iter_mut().zip(servers) {
                     if fields.get("enabled").is_none() {
@@ -536,6 +539,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 "api_path": "/api", "completed_path": settings.completed_path,
                 "categories": client_categories(&settings),
             }))
+        }
+        (Method::Post, "/api/indexers/caps" | "/api/indexers/search" | "/api/indexers/grab") => {
+            crate::indexers::serve(request, env, &db, path).await
         }
         (Method::Get, "/api/speedlimit") => {
             Response::from_json(&config::live_bandwidth(env, &db).await?)
@@ -916,6 +922,15 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
     let Ok((filename, bytes)) = data else {
         return failure("Could not read the NZB upload or HTTPS URL", 400);
     };
+    register_index(env, &params, filename, bytes).await
+}
+
+pub(crate) async fn register_index(
+    env: &Env,
+    params: &Params,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<Response> {
     let (filename, xml) = match decode_index(filename, bytes) {
         Ok(index) => index,
         Err(message) => return failure(&message.to_string(), 400),
@@ -927,14 +942,14 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
     if index.files().len() > MAX_FILES || bytes > MAX_SAFE_INTEGER {
         return failure("NZB exceeds the supported file count or size", 413);
     }
-    let submitted = title_password(arg(&params, "nzbname"));
+    let submitted = title_password(arg(params, "nzbname"));
     let filename = title_password(&filename);
     let name = [submitted.0, filename.0, "Download"]
         .into_iter()
         .map(clean_name)
         .find(|name| !name.is_empty())
         .expect("default name is valid");
-    let category = normalized_category(arg(&params, "cat"));
+    let category = normalized_category(arg(params, "cat"));
     if !config::valid_category(category) {
         return failure("Invalid category", 400);
     }
@@ -943,7 +958,7 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
     if settings.exceeds_job_size(bytes) {
         return failure("Download exceeds the configured maximum job size", 413);
     }
-    let priority = match arg(&params, "priority") {
+    let priority = match arg(params, "priority") {
         "" | "-100" => settings
             .category_rules
             .get(category)
@@ -953,14 +968,14 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
             _ => return failure("Invalid priority", 400),
         },
     };
-    let post_processing = match arg(&params, "pp") {
+    let post_processing = match arg(params, "pp") {
         "" | "-1" => settings.category_processing(category),
         value => match value.parse::<u8>() {
             Ok(value @ 0..=3) => value,
             _ => return failure("Invalid post-processing level", 400),
         },
     };
-    let explicit_password = arg(&params, "password");
+    let explicit_password = arg(params, "password");
     let password = if explicit_password.is_empty() {
         submitted.1.or(filename.1).unwrap_or("")
     } else {
@@ -1121,7 +1136,12 @@ async fn upload_index(mut req: Request, params: &mut Params) -> Result<(String, 
 }
 
 pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
-    let (url, mut response) = crate::outbound::get(value).await?;
+    index_body(crate::outbound::get(value).await?).await
+}
+
+pub(crate) async fn index_body(
+    (url, mut response): (url::Url, Response),
+) -> Result<(String, Vec<u8>)> {
     let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
     let lower = filename.to_ascii_lowercase();
     let filename = if [".nzb", ".nzb.gz", ".nzb.bz2"]

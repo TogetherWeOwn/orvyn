@@ -1,5 +1,5 @@
 const byId = (id) => document.getElementById(id);
-const tabs = ["queue", "history", "warnings", "benchmarks", "settings"];
+const tabs = ["queue", "history", "search", "warnings", "benchmarks", "settings"];
 const unlock = byId("unlock");
 const add = byId("add");
 const settings = byId("settings-form");
@@ -77,20 +77,23 @@ function lock() {
   settings.reset();
   add.reset();
   speed.reset();
+  byId("indexer-search").reset();
+  byId("indexer-results").hidden = true;
   benchmarksUpdated = 0;
   byId("benchmark-result").textContent = "";
   byId("history-search").value = "";
   byId("history-state").value = "";
   byId("settings-fields").disabled = false;
   for (const id of ["server-stats", "warning-items", "warnings-status", "server-stats-status", "admin-access",
-    "settings-lock-status", "backup-status", "quota-status", "media-client"]) byId(id).replaceChildren();
+    "settings-lock-status", "backup-status", "quota-status", "media-client",
+    "indexer-releases", "indexer-search-status", "indexer-job-category"]) byId(id).replaceChildren();
   for (const id of ["settings-lock", "backup-settings", "restore-settings", "post-processing-pause", "quota-toggle"]) {
     byId(id).disabled = true;
   }
   byId("access-logout").hidden = true;
   if (editor.open) editor.close();
   toggleSource();
-  for (const id of ["servers", "category-rules", "feeds", "passwords", "webhooks", "schedules", "scheduled-actions"]) {
+  for (const id of ["servers", "category-rules", "feeds", "indexers", "passwords", "webhooks", "schedules", "scheduled-actions"]) {
     byId(id).replaceChildren();
   }
   byId("queue-rows").replaceChildren();
@@ -552,6 +555,10 @@ function fillSettings(config) {
   const selected = category.value;
   category.replaceChildren(new Option("Default", "*"), ...config.categories.map((name) => new Option(name, name)));
   if ([...category.options].some((option) => option.value === selected)) category.value = selected;
+  const jobCategory = byId("indexer-job-category");
+  const selectedJobCategory = jobCategory.value;
+  jobCategory.replaceChildren(new Option("Default", ""), ...config.categories.map((name) => new Option(name, name)));
+  if ([...jobCategory.options].some((option) => option.value === selectedJobCategory)) jobCategory.value = selectedJobCategory;
 }
 
 settings.addEventListener("change", (event) => {
@@ -604,6 +611,7 @@ submit(settings, async () => {
     output: readOutput(),
     feed_poll_minutes: Number(fields.get("feed_poll_minutes")),
     feeds: [...byId("feeds").children].map(readFeed),
+    indexers: [...byId("indexers").children].map(readIndexer),
     webhooks: [...byId("webhooks").children].map(readWebhook),
   };
   const passwords = fields.getAll("archive_password").filter(Boolean);
@@ -1221,6 +1229,108 @@ async function testWebhook(button, name, event) {
   }
 }
 
+function indexerApi(action, body) {
+  return api(`/api/indexers/${action}`, { method: "POST", body: JSON.stringify(body) });
+}
+
+function addIndexer(indexer) {
+  const row = listRow(byId("indexers"), "indexer", byId("add-indexer"), 8);
+  const name = input(row, "indexer_name");
+  if (!indexer) {
+    input(row, "indexer_key").required = true;
+    return name;
+  }
+  name.value = indexer.name;
+  input(row, "indexer_endpoint").value = indexer.endpoint;
+  input(row, "indexer_path").value = indexer.api_path;
+  input(row, "indexer_notes").value = indexer.notes;
+  input(row, "indexer_enabled").checked = indexer.enabled;
+  const button = row.querySelector(".test-indexer");
+  const status = row.querySelector(".indexer-capabilities");
+  const list = row.querySelector(".indexer-categories");
+  button.disabled = false;
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    list.replaceChildren();
+    status.textContent = "Testing saved indexer…";
+    try {
+      const { operations, categories } = await indexerApi("caps", { name: indexer.name });
+      for (const { id, name, children } of categories) {
+        const item = cell("li", `${id} · ${name}`);
+        if (children.length) {
+          const subcategories = cell("ul");
+          subcategories.append(...children.map(({ id, name }) => cell("li", `${id} · ${name}`)));
+          item.append(subcategories);
+        }
+        list.append(item);
+      }
+      status.textContent = operations.length ? `Available operations: ${operations.join(", ")}` : "Indexer responded.";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return name;
+}
+
+function readIndexer(row) {
+  return {
+    name: input(row, "indexer_name").value.trim(),
+    endpoint: input(row, "indexer_endpoint").value.trim(),
+    api_path: input(row, "indexer_path").value.trim(),
+    api_key: input(row, "indexer_key").value,
+    notes: input(row, "indexer_notes").value.trim(),
+    enabled: input(row, "indexer_enabled").checked,
+  };
+}
+
+const indexerSearch = byId("indexer-search");
+submit(indexerSearch, async () => {
+  const current = generation;
+  const query = indexerSearch.elements.query.value.trim();
+  const selected = indexerSearch.elements.category.value;
+  const search = { query, category: selected ? Number(selected) : null };
+  const status = byId("indexer-search-status");
+  const list = byId("indexer-releases");
+  list.replaceChildren();
+  byId("indexer-results").hidden = false;
+  status.textContent = "Searching…";
+  try {
+    const { releases, unavailable } = await indexerApi("search", search);
+    if (current !== generation) return;
+    const summary = releases.length === 1 ? "1 release found." : `${releases.length} releases found.`;
+    status.textContent = [summary, unavailable.length ? `Unavailable: ${unavailable.join(", ")}.` : ""].join(" ").trim();
+    list.append(...releases.map(({ id, indexer, title, bytes }) => {
+      const row = cell("li");
+      const button = cell("button", "Add to queue");
+      button.type = "button";
+      button.className = "neutral compact";
+      button.setAttribute("aria-label", `Add ${title} to queue`);
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          const job_category = byId("indexer-job-category").value;
+          await indexerApi("grab", { ...search, id, indexer, job_category });
+          if (current !== generation) return;
+          button.textContent = "Queued";
+          button.removeAttribute("aria-label");
+          notice(`Added ${title} to the queue.`);
+          await refresh();
+        } catch (error) {
+          button.disabled = false;
+          if (current === generation) notice(error.message, true);
+        }
+      });
+      const details = bytes === null ? indexer : `${indexer} · ${formatSize(bytes)}`;
+      row.append(cell("strong", title), cell("small", details), button);
+      return row;
+    }));
+  } catch (error) {
+    if (current === generation) status.textContent = error.message;
+  }
+});
+
 function fillIntegrations(config) {
   renderCategoryRules(config.category_rules);
   settings.elements.reject_duplicates.checked = config.reject_duplicates;
@@ -1236,6 +1346,9 @@ function fillIntegrations(config) {
     byId(`add-${type}`).disabled = false;
     for (const item of items) addIntegration(type, item);
   }
+  byId("indexers").replaceChildren();
+  byId("add-indexer").disabled = false;
+  for (const indexer of config.indexers) addIndexer(indexer);
   byId("poll-feeds").disabled = !config.feeds.some((feed) => feed.enabled);
 }
 
@@ -1243,6 +1356,7 @@ settings.elements.categories.addEventListener("change", () => renderCategoryRule
 byId("add-schedule").addEventListener("click", () => addSchedule().focus());
 byId("add-action").addEventListener("click", () => addScheduledAction().focus());
 byId("add-feed").addEventListener("click", () => addIntegration("feed").focus());
+byId("add-indexer").addEventListener("click", () => addIndexer().focus());
 byId("add-webhook").addEventListener("click", () => addIntegration("webhook").focus());
 byId("add-password").addEventListener("click", (event) => {
   const row = listRow(byId("passwords"), "password", event.currentTarget, 16);

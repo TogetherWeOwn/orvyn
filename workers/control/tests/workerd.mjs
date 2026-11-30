@@ -217,8 +217,39 @@ async function articles(request) {
 const uploads = new Map();
 const final = new Map();
 const feedRequests = [];
+const indexerKey = randomBytes(24).toString("base64");
+let offsiteRequests = 0;
+let disabledIndexerRequests = 0;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "disabled-indexer.example.net") {
+    disabledIndexerRequests += 1;
+    return new Response(null, { status: 503 });
+  }
+  if (url.hostname === "offsite.example.net") {
+    offsiteRequests += 1;
+    return new Response(null, { status: 503 });
+  }
+  if (url.hostname === "search.example.net") {
+    if (url.pathname === "/release.nzb") return new Response(index(["search-result"]));
+    if (url.pathname === "/redirect.nzb") {
+      return Response.redirect("https://offsite.example.net/redirected.nzb", 302);
+    }
+    assert.equal(url.pathname, "/v1/api");
+    assert.equal(url.searchParams.get("apikey"), indexerKey);
+    if (url.searchParams.get("t") === "caps") {
+      return new Response('<caps><searching><search available="yes"/><tv-search available="no"/></searching><categories><category id="2000" name="Movies"><subcat id="2040" name="HD"/></category></categories></caps>');
+    }
+    assert.equal(url.searchParams.get("t"), "search");
+    assert.equal(url.searchParams.get("q"), "Fixture & Movies");
+    assert.equal(url.searchParams.get("cat"), "2040");
+    assert.equal(url.searchParams.get("limit"), "25");
+    return new Response(`<rss><channel>
+      <item><title>Fixture Search Release</title><guid>guid-containing-${indexerKey}</guid><enclosure url="/release.nzb?credential=fixture" length="1234"/></item>
+      <item><title>Redirected release</title><guid>redirected</guid><enclosure url="/redirect.nzb"/></item>
+      <item><title>Invalid download origin</title><guid>invalid</guid><enclosure url="https://offsite.example.net/release.nzb"/></item>
+    </channel></rss>`);
+  }
   if (url.hostname === "index.example.net") {
     if (url.pathname.startsWith("/unavailable-")) {
       rejectedFeedItems.push(url.pathname);
@@ -507,6 +538,8 @@ try {
   assert.match(html, /Fixture &lt;Worker&gt;/);
   assert.match(html, /Sonarr and Radarr/);
   assert.match(html, /Preview saved feed/);
+  assert.match(html, /Test saved indexer/);
+  assert.match(html, /Search enabled indexers/);
   assert.match(policy, /frame-ancestors 'none'/);
   assert.match(policy, /style-src 'self'/);
   assert.equal(shell.headers.get("x-frame-options"), "DENY");
@@ -752,6 +785,49 @@ try {
   assert.equal(expanded.status, 400);
   assert.match((await expanded.json()).error, /Expanded NZB exceeds/);
   await api(`/api?mode=queue&name=delete&value=${gzip.nzo_ids[0]},${bzip.nzo_ids[0]}`);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const indexer = {
+    name: "fixture", endpoint: "https://search.example.net", api_path: "/v1/api",
+    enabled: true, api_key: indexerKey, notes: "Newznab smoke fixture",
+  };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    ...settings,
+    indexers: [
+      indexer,
+      { ...indexer, name: "disabled", endpoint: "https://disabled-indexer.example.net", enabled: false },
+    ],
+  }) });
+  const indexerSettings = await api("/api/settings");
+  assert.deepEqual(indexerSettings.indexers[0], { ...indexer, api_key: "" });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(indexerSettings) });
+  const changedIndexer = structuredClone(indexerSettings);
+  changedIndexer.indexers[0].endpoint = "https://offsite.example.net";
+  assert.equal((await request("/api/settings", {
+    method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(changedIndexer),
+  })).status, 400, "saved key cannot move to a different origin");
+  const indexerRequest = (path, body) => api(`/api/indexers/${path}`, {
+    method: "POST", body: JSON.stringify(body),
+  });
+  assert.equal((await request("/api/indexers/caps", { method: "POST", body: '{"name":"fixture"}' })).status, 401);
+  assert.deepEqual(await indexerRequest("caps", { name: "fixture" }), {
+    operations: ["search"], categories: [{ id: 2000, name: "Movies", children: [{ id: 2040, name: "HD", children: [] }] }],
+  });
+  const criteria = { query: "Fixture & Movies", category: 2040 };
+  const results = await indexerRequest("search", criteria);
+  assert.deepEqual(results.unavailable, []);
+  assert.equal(results.releases.length, 2);
+  assert.equal(disabledIndexerRequests, 0);
+  assert.ok(!JSON.stringify(results).includes(indexerKey) && !JSON.stringify(results).includes("credential=fixture"));
+  const redirect = results.releases.find(({ title }) => title === "Redirected release");
+  assert.equal((await request("/api/indexers/grab", {
+    method: "POST", headers: { "X-API-Key": key }, body: JSON.stringify({ ...criteria, ...redirect }),
+  })).status, 502);
+  assert.equal(offsiteRequests, 0);
+  const [release] = results.releases;
+  const searchJob = (await indexerRequest("grab", { ...criteria, ...release, job_category: "tv" })).nzo_ids[0];
+  assert.deepEqual(await db.prepare("SELECT name, category FROM jobs WHERE id = ?").bind(searchJob).first(),
+    { name: "Fixture Search Release", category: "tv" });
+  await api(`/api?mode=queue&name=delete&value=${searchJob}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const low = await add("Queued", ["plain"], -1);
   const duplicate = await request("/api?mode=addfile&name=Duplicate.nzb", {

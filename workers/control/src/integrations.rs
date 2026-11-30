@@ -25,7 +25,7 @@ const MAX_FEED_BYTES: usize = 512 * 1024;
 const MAX_FEED_ITEMS: usize = 200;
 const RETRIES: u8 = 5;
 
-async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     match select(
         std::pin::pin!(work),
         std::pin::pin!(Delay::from(Duration::from_secs(12))),
@@ -37,15 +37,15 @@ async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     }
 }
 
-struct FeedItem {
-    identity: String,
-    title: String,
-    link: String,
-    categories: Vec<String>,
-    size: Option<u64>,
+pub(crate) struct FeedItem {
+    pub identity: String,
+    pub title: String,
+    pub link: String,
+    pub categories: Vec<String>,
+    pub size: Option<u64>,
 }
 
-fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
+pub(crate) fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
     let document = roxmltree::Document::parse(xml).map_err(|_| error("invalid feed XML"))?;
     let root = document.root_element();
     let (parent, kind) = match root.tag_name().name() {

@@ -19,9 +19,13 @@ pub fn valid_url(value: &str) -> bool {
 }
 
 pub async fn get(value: &str) -> Result<(Url, Response)> {
+    get_with_origin(value, None).await
+}
+
+pub async fn get_with_origin(value: &str, origin: Option<&Url>) -> Result<(Url, Response)> {
     let mut url = Url::parse(value).map_err(|_| error("invalid HTTPS URL"))?;
     for _ in 0..=4 {
-        if !public_https(&url) {
+        if !public_https(&url) || origin.is_some_and(|origin| url.origin() != origin.origin()) {
             return Err(error("URL must use public HTTPS"));
         }
         let mut init = RequestInit::new();
