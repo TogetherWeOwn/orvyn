@@ -28,7 +28,10 @@ use crate::{
     staging,
 };
 
+mod checks;
 mod direct;
+mod join;
+mod nested;
 mod publication;
 
 pub(crate) use publication::root_path;
@@ -74,6 +77,7 @@ struct FilePlan {
 enum Unpack<'a> {
     Ready(&'a Archive),
     Rar(&'a direct::PlannedArchive, &'a direct::Ready),
+    Verify(&'a Archive),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +110,9 @@ impl Hold {
 #[serde(untagged)]
 enum Verified {
     Files(Vec<Artifact>),
+    Fallback {
+        unchecked_archives: Vec<Artifact>,
+    },
     NeedRecovery {
         blocks: usize,
         group: Option<String>,
@@ -642,9 +649,16 @@ impl Pipeline {
                     "download has missing or damaged files without usable recovery data",
                 ));
             }
-            Ok(Verified::Files(
-                files.into_values().chain(retained).collect(),
-            ))
+            if group == 0 {
+                checks::verify_sfv(context, &files).await?;
+                Ok(Verified::Fallback {
+                    unchecked_archives: files.into_values().chain(retained).collect(),
+                })
+            } else {
+                Ok(Verified::Files(
+                    files.into_values().chain(retained).collect(),
+                ))
+            }
         })
         .await
     }
@@ -670,7 +684,7 @@ impl Pipeline {
                 let journal = context.journal();
                 let mut volumes = Vec::new();
                 let prefix = match &archive {
-                    Unpack::Ready(archive) => {
+                    Unpack::Ready(archive) | Unpack::Verify(archive) => {
                         for volume in &archive.volumes {
                             volumes.push(context.open(volume).await?);
                         }
@@ -708,9 +722,18 @@ impl Pipeline {
                 let entries = loop {
                     let pool = crate::window::DictionaryPool::new(&self.env, direct)?;
                     let password = candidates.next().expect("at least one attempt");
-                    let mut job = context.fresh(&journal, scope).await?;
                     let entries = match archive {
+                        Unpack::Verify(_) => nzb_unpack::verify_archive(
+                            &context.store,
+                            &volumes,
+                            |_| password.map(str::to_owned),
+                            &context.cancel,
+                            Some(&pool),
+                        )
+                        .await
+                        .map(|()| Vec::new()),
                         Unpack::Ready(_) => {
+                            let mut job = context.fresh(&journal, scope).await?;
                             nzb_unpack::stage_archive_with_pool(
                                 &context.store,
                                 &mut job,
@@ -723,6 +746,7 @@ impl Pipeline {
                             .await
                         }
                         Unpack::Rar(plan, files) => {
+                            let mut job = context.fresh(&journal, scope).await?;
                             nzb_unpack::stage_streaming_rar(
                                 &context.store,
                                 &mut job,
@@ -759,6 +783,9 @@ impl Pipeline {
                         Err(err) => return Err(error(err.to_string())),
                     }
                 };
+                if matches!(archive, Unpack::Verify(_)) {
+                    return Ok(true);
+                }
                 let mut artifacts: Vec<_> = entries
                     .into_iter()
                     .map(|(name, artifact)| Artifact {
@@ -772,15 +799,7 @@ impl Pipeline {
                 if !output_planning {
                     normalize_archive_outputs(context, &mut artifacts, prefix).await?;
                 }
-                let manifest = serde_json::to_vec(&artifacts)
-                    .map_err(|_| error("could not record archive output"))?;
-                if manifest.len() > MAX_MANIFEST || artifacts.is_empty() {
-                    return Err(error("empty or oversized archive output manifest"));
-                }
-                // A manifest is bounded metadata. File payloads always use staging multipart writes.
-                let key = manifest_key(scope);
-                journal.track(&key, None).await.map_err(storage_error)?;
-                context.store.0.put(key, manifest).execute().await?;
+                context.write_manifest(scope, &artifacts).await?;
                 Ok(true)
             },
         )
@@ -958,7 +977,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
     let keep_parity = output_planning && policy.keep_parity;
 
-    let files = if pp == 0 {
+    let (files, verify_only) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
@@ -967,7 +986,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        std::mem::take(&mut state.artifacts)
+        (std::mem::take(&mut state.artifacts), false)
     } else {
         let parity_hints = Rc::new(if deferred.is_empty() {
             BTreeMap::new()
@@ -1016,7 +1035,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 return Ok(cancelled);
             };
             let (blocks, group) = match verified {
-                Verified::Files(files) => break files,
+                Verified::Files(files) => break (files, false),
+                Verified::Fallback { unchecked_archives } => break (unchecked_archives, pp == 1),
                 Verified::NeedRecovery { blocks, group } => (blocks, group),
             };
             if let Some(group) = group {
@@ -1060,12 +1080,29 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     };
 
-    let (mut archives, mut singles) = if pp >= 2 {
+    let files = if pp >= 2 && (policy.join_numbered_parts || policy.join_transport_streams) {
+        let Some(joined) = step_with_timeout(workflow, "join numbered files", "7 days", {
+            let pipeline = pipeline.clone();
+            move || {
+                let pipeline = pipeline.clone();
+                let files = files.clone();
+                async move { pipeline.join_parts(files).await }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        joined
+    } else {
+        files
+    };
+    let (mut archives, mut singles) = if pp >= 2 || verify_only {
         group_archives(files)
     } else {
         (Vec::new(), files)
     };
-    if output_planning {
+    if output_planning && !verify_only {
         let mut disabled = Vec::new();
         archives.retain(|archive| {
             let enabled = archive_enabled(&policy, archive);
@@ -1076,7 +1113,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         });
         singles.extend(disabled);
     }
-    if pp == 2 {
+    if pp == 2 || verify_only {
         singles.extend(
             archives
                 .iter()
@@ -1103,9 +1140,12 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     let (pipeline, archive, scope) =
                         (pipeline.clone(), archive.clone(), scope.clone());
                     async move {
-                        pipeline
-                            .unpack(&scope, Unpack::Ready(&archive), false, output_planning)
-                            .await
+                        let mode = if verify_only {
+                            Unpack::Verify(&archive)
+                        } else {
+                            Unpack::Ready(&archive)
+                        };
+                        pipeline.unpack(&scope, mode, false, output_planning).await
                     }
                 }
             },
@@ -1114,15 +1154,54 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         else {
             return Ok(cancelled);
         };
-        if unpacked {
+        if unpacked && !verify_only {
             scopes.push(scope);
-        } else if matches!(policy.password_action, crate::output::PasswordAction::Pause) {
+        } else if !unpacked
+            && matches!(policy.password_action, crate::output::PasswordAction::Pause)
+        {
             return Ok(Outcome {
                 hold: Some(Hold::Password),
                 ..cancelled
             });
-        } else if pp != 2 {
+        } else if !unpacked && pp != 2 && !verify_only {
             singles.extend(archive.volumes);
+        }
+    }
+    if pp >= 2 && policy.recursive_unpack {
+        for (position, scope) in scopes.iter_mut().enumerate() {
+            let target = format!("{}-nested{position}", pipeline.id);
+            let Some(expanded) = step_with_timeout(
+                workflow,
+                &format!("extract nested archives {position}"),
+                "7 days",
+                {
+                    let (pipeline, source, target) =
+                        (pipeline.clone(), scope.clone(), target.clone());
+                    move || {
+                        let (pipeline, source, target) =
+                            (pipeline.clone(), source.clone(), target.clone());
+                        async move {
+                            pipeline
+                                .expand_archive(&source, &target, output_planning)
+                                .await
+                        }
+                    }
+                },
+            )
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            match expanded {
+                nested::Expanded::Ready => *scope = target,
+                nested::Expanded::Unchanged => {}
+                nested::Expanded::Hold => {
+                    return Ok(Outcome {
+                        hold: Some(Hold::Password),
+                        ..cancelled
+                    })
+                }
+            }
         }
     }
     if output_planning {
@@ -1514,6 +1593,7 @@ fn archive_volume(name: &str) -> Option<(&str, &'static str, u32)> {
         }
         "7z" => Some((base, "7z", 0)),
         "zip" => Some((base, "zip", u32::MAX)),
+        "tar" => Some((base, "tar", 0)),
         other if other.len() == 3 => {
             let (prefix, tail) = other.split_at_checked(1)?;
             match prefix {

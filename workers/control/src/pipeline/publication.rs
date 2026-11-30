@@ -25,6 +25,21 @@ pub(super) fn scope(id: &str, position: usize) -> String {
 }
 
 impl Phase<'_> {
+    pub(super) async fn write_manifest(&self, scope: &str, files: &[Artifact]) -> Result<()> {
+        let manifest =
+            serde_json::to_vec(files).map_err(|_| error("could not record archive output"))?;
+        if manifest.len() > MAX_MANIFEST || files.is_empty() {
+            return Err(error("empty or oversized archive output manifest"));
+        }
+        let key = manifest_key(scope);
+        self.journal()
+            .track(&key, None)
+            .await
+            .map_err(storage_error)?;
+        self.store.0.put(key, manifest).execute().await?;
+        Ok(())
+    }
+
     pub(super) async fn read_manifest(&self, scope: &str) -> Result<Vec<Artifact>> {
         let object = self
             .store
