@@ -836,7 +836,11 @@ try {
   const multi = new FormData();
   multi.append("name", new File([index(["multi-first"])], "First.nzb"));
   multi.append("name", new File([index(["multi-second"])], "Second.nzb"));
-  const uploaded = await arr("addfile", { cat: "2040" }, { method: "POST", body: multi });
+  const multiRequest = new Request("https://fixture/", { method: "POST", body: multi });
+  const uploaded = await arr("addfile", { cat: "2040" }, {
+    method: "POST", body: await multiRequest.arrayBuffer(),
+    headers: { "Content-Type": multiRequest.headers.get("Content-Type") },
+  });
   assert.equal(uploaded.nzo_ids.length, 2);
   assert.ok((await arr("queue", { nzo_ids: uploaded.nzo_ids.join(",") })).queue.slots.every(({ cat }) => cat === "tv"));
   await arr("queue", { name: "delete", value: uploaded.nzo_ids.join(",") });
