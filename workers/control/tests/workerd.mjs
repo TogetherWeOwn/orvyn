@@ -685,6 +685,8 @@ try {
   await api("/api/servers/control", serverAction("block", { seconds: 300 }));
   const blocked = await request("/api?mode=config&name=test_server&value=1", { headers: { "X-API-Key": key } });
   assert.equal(blocked.status, 409);
+  assert.equal(blocked.headers.get("cache-control"), "no-store");
+  assert.equal(blocked.headers.get("x-content-type-options"), "nosniff");
   assert.match((await blocked.json()).error, /cooling down/);
   await api("/api?mode=status&name=unblock_server&value=1");
   await api("/api/servers/control", serverAction("unblock"));

@@ -236,9 +236,14 @@ pub async fn provider_command(
     let body = serde_json::to_string(&command).map_err(|_| error("invalid provider control"))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_body(Some(body.into()));
-    env.service("ARTICLES")?
+    let response = env
+        .service("ARTICLES")?
         .fetch("https://articles.internal/provider", Some(init))
-        .await
+        .await?;
+    // Service binding responses have immutable headers. The public Worker adds
+    // its security headers before returning this response.
+    let headers = response.headers().entries().collect();
+    Ok(response.with_headers(headers))
 }
 
 fn parse_batch(bytes: &[u8]) -> Result<Batch> {
