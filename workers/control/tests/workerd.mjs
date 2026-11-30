@@ -1144,12 +1144,15 @@ try {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
     access_key: "fixture-client", secret_key: randomBytes(16).toString("base64url"),
   } };
+  settings.retain_completed_nzbs = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const external = await api("/api?mode=addurl&name=https%3A%2F%2Findex.example.net%2Fplain.nzb");
   assert.equal((await finished(external.nzo_ids[0])).status, "Completed");
   assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}/plain.txt`), empty);
+  assert.equal(await (await bucket.get(`_indexes/${external.nzo_ids[0]}.nzb`)).text(), index(["plain"]));
   assert.deepEqual((await staging.list()).objects, []);
 
+  settings.retain_completed_nzbs = false;
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
