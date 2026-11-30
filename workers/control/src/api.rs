@@ -15,7 +15,7 @@ use worker::{
 use crate::{
     access::{self, Access},
     benchmarks, bounded,
-    config::{self, Bandwidth, Settings},
+    config::{self, Bandwidth, DashboardPreferences, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
     db::{Db, Job, JobFilters, QueueSort, QueueStats},
     download::{self, ProviderAction},
@@ -480,6 +480,29 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 .set("x-settings-revision", &revision)?;
             Ok(response)
         }
+        (Method::Put, "/api/settings/dashboard") => {
+            let Ok(bytes) = bounded(request.stream()?, 4096).await else {
+                return failure("Dashboard preferences exceed the size limit", 413);
+            };
+            let Ok(preferences) = serde_json::from_slice::<DashboardPreferences>(&bytes) else {
+                return failure("Invalid dashboard preferences", 400);
+            };
+            if !(2..=120).contains(&preferences.refresh_seconds) {
+                return failure("Dashboard refresh must be between 2 and 120 seconds", 400);
+            }
+            let sealed = config::sealed_current(&db).await?;
+            if request.headers().get("x-settings-revision")?.as_deref()
+                != Some(settings_revision(sealed.as_deref()).as_str())
+            {
+                return failure(
+                    "Settings changed. Reload them before saving preferences.",
+                    412,
+                );
+            }
+            let mut settings = config::decode(env, sealed.clone())?;
+            settings.dashboard = preferences;
+            crate::admin::save(env, &db, sealed.as_deref(), &settings, false).await
+        }
         (Method::Put, "/api/settings") => {
             let Ok(bytes) = bounded(request.stream()?, 48 * 1024).await else {
                 return failure("Settings exceed the size limit", 413);
@@ -499,6 +522,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 return failure("Settings changed. Reload them before saving.", 412);
             }
             let previous = config::decode(env, sealed.clone())?;
+            if fields.get("dashboard").is_none() {
+                settings.dashboard.clone_from(&previous.dashboard);
+            }
             if fields.get("propagation_delay_seconds").is_none() {
                 settings.propagation_delay_seconds = previous.propagation_delay_seconds;
             }
@@ -922,7 +948,7 @@ async fn provider_action(
     download::provider_command(env, server, action).await
 }
 
-fn settings_revision(sealed: Option<&str>) -> String {
+pub(crate) fn settings_revision(sealed: Option<&str>) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(sealed.unwrap_or("").as_bytes()))
 }
 

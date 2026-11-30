@@ -3,6 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script nonce="{{csp_nonce}}">
+    try {
+      const theme = localStorage.getItem("dashboard-theme");
+      if (["light", "dark", "plum"].includes(theme)) {
+        document.querySelector('meta[name="color-scheme"]').content = theme === "light" ? "light" : "dark";
+        document.documentElement.dataset.theme = theme;
+      }
+    } catch {}
+  </script>
   <title>{{app_name}}</title>
   <link rel="stylesheet" href="/app.css">
   <script type="module" nonce="{{csp_nonce}}" src="/app.js"></script>
@@ -45,6 +55,10 @@
         <div class="card"><dt>Waiting</dt><dd id="waiting-count">0</dd></div>
         <div class="card"><dt>Completed in 24 hours</dt><dd id="complete-count">0</dd></div>
       </dl>
+      <details class="context-help">
+        <summary>Queue controls help</summary>
+        <p>Filters change the visible jobs. Cancel selected uses the checked jobs. Cancel matches also includes matching jobs on other pages. Apply order saves the sort within each priority.</p>
+      </details>
       <div class="card settings-card">
         <h2 id="speed-heading">Speed limit</h2>
         <p id="live-bandwidth"></p>
@@ -153,6 +167,10 @@
       <div class="section-heading">
         <div><h1 id="history-heading" tabindex="-1">Download history</h1><p>Completed and failed downloads.</p></div>
       </div>
+      <details class="context-help">
+        <summary>History controls help</summary>
+        <p>Open Details to see job activity. Archive removes a download from the main history view and keeps its output. Switch to Archive to restore it.</p>
+      </details>
       <div class="form-grid history-filters">
         <label>Search names <input id="history-search" type="search" maxlength="256"></label>
         <label>Categories <select id="history-category" multiple size="3"></select></label>
@@ -243,6 +261,52 @@
     <section id="settings" hidden aria-labelledby="settings-heading">
       <div class="section-heading">
         <h1 id="settings-heading" tabindex="-1">Settings</h1>
+      </div>
+      <div class="card settings-card">
+        <h2 id="dashboard-preferences-heading">Dashboard preferences</h2>
+        <form id="dashboard-preferences" aria-labelledby="dashboard-preferences-heading" action="/api/settings/dashboard" method="post">
+          <div class="form-grid">
+            <label>Apply to
+              <select name="scope"><option value="shared">All browsers by default</option><option value="browser">This browser only</option></select>
+            </label>
+            <label>Refresh interval (seconds)
+              <input name="refresh_seconds" type="number" min="2" max="120" required>
+            </label>
+            <label>Date format
+              <select name="date_style"><option value="short">Short</option><option value="medium">Medium</option><option value="long">Long</option></select>
+            </label>
+            <label>Clock
+              <select name="clock"><option value="locale">Browser default</option><option value="h12">12-hour</option><option value="h24">24-hour</option></select>
+            </label>
+            <label>Theme
+              <select name="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option><option value="plum">Plum</option></select>
+            </label>
+          </div>
+          <fieldset class="choices">
+            <legend>Layout</legend>
+            <label><input name="compact" type="checkbox"> Compact rows</label>
+            <label><input name="wide" type="checkbox"> Full width</label>
+            <label><input name="combined" type="checkbox"> Show queue and history together</label>
+          </fieldset>
+          <fieldset class="choices">
+            <legend>Extra columns</legend>
+            <label><input name="queue_size" type="checkbox"> Queue size</label>
+            <label><input name="queue_priority" type="checkbox"> Queue priority</label>
+            <label><input name="history_size" type="checkbox"> History size</label>
+            <label><input name="history_category" type="checkbox"> History category</label>
+          </fieldset>
+          <fieldset class="choices">
+            <legend>Actions</legend>
+            <label><input name="shortcuts" type="checkbox" aria-describedby="keyboard-help"> Enable shortcuts</label>
+            <label><input name="confirm_queue" type="checkbox"> Confirm cancellation</label>
+            <label><input name="confirm_history" type="checkbox"> Confirm history removal</label>
+          </fieldset>
+          <p id="keyboard-help" class="help">Alt+Shift+Q opens Queue. Alt+Shift+H opens History. Alt+Shift+R refreshes jobs.</p>
+          <div class="actions">
+            <button type="submit">Save dashboard preferences</button>
+            <button id="dashboard-use-shared" class="neutral" type="button" hidden>Use shared defaults</button>
+          </div>
+        </form>
       </div>
       <div class="card settings-card">
         <h2>Access and administration</h2>

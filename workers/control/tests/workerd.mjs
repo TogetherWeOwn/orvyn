@@ -851,7 +851,7 @@ try {
     alerts: { failures: true, completions: true, categories: ["tv"] },
   };
   await api("/api/settings", { method: "PUT", headers: { "X-Settings-Revision": revision }, body: JSON.stringify(scheduled) });
-  const redacted = await api("/api/settings");
+  let redacted = await api("/api/settings");
   assert.deepEqual(redacted.destination, {
     ...scheduled.destination, external: { ...scheduled.destination.external, secret_key: "" },
   });
@@ -868,14 +868,32 @@ try {
   assert.equal(redacted.propagation_delay_seconds, 25);
   assert.equal(redacted.monthly_quota_bytes, scheduled.monthly_quota_bytes);
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 123_456);
+  assert.equal(redacted.dashboard.refresh_seconds, 3);
+  const dashboardSettings = { ...redacted.dashboard, refresh_seconds: 12, compact: true, theme: "plum" };
+  const putDashboard = (revision, dashboard = dashboardSettings) => request("/api/settings/dashboard", {
+    method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(dashboard),
+  });
+  assert.equal((await putDashboard(revision)).status, 412);
+  const latest = (await request("/api/settings", { headers: { "X-API-Key": key } })).headers.get("x-settings-revision");
+  assert.equal((await putDashboard(latest, { ...dashboardSettings, refresh_seconds: 0 })).status, 400);
+  const updatedDashboard = await putDashboard(latest);
+  assert.equal(updatedDashboard.status, 200);
+  assert.notEqual(updatedDashboard.headers.get("x-settings-revision"), latest);
+  assert.deepEqual(await api("/api/settings"), { ...redacted, dashboard: dashboardSettings });
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(settings),
   })).status, 412);
+  // An older settings client omits the preferences property.
+  delete redacted.dashboard;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
+  redacted = await api("/api/settings");
+  assert.deepEqual(redacted.dashboard, dashboardSettings);
   assert.equal((await request("/api/admin/backup", { method: "POST" })).status, 401);
   await api("/api/admin/backup", { method: "POST" });
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   assert.equal((await api("/api/admin")).settings_locked, true);
+  const lockedRevision = (await request("/api/settings", { headers: { "X-API-Key": key } })).headers.get("x-settings-revision");
+  assert.equal((await putDashboard(lockedRevision)).status, 423);
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(settings),
   })).status, 423);
