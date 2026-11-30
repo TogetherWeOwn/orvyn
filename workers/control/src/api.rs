@@ -298,6 +298,12 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         (mode @ ("pause_pp" | "resume_pp"), _) => {
             crate::admin::post_processing_pause(env, &db, mode == "pause_pp").await
         }
+        ("cancel_pp", _) => {
+            edit(env, first_arg(&params, &["value", "nzo_id"]), |id| {
+                Command::CancelProcessing { id }
+            })
+            .await
+        }
         ("speedlimit", _) => set_speedlimit(env, &db, &params, false).await,
         ("config", "set_pause") => {
             timed_pause(env, first_arg(&params, &["value", "minutes"])).await
@@ -555,8 +561,24 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             }
             if fields.get("output").is_none() {
                 settings.output.clone_from(&previous.output);
-            } else if fields["output"].get("fast_fail").is_none() {
-                settings.output.fast_fail = previous.output.fast_fail;
+            } else {
+                let output = &fields["output"];
+                if output.get("fast_fail").is_none() {
+                    settings.output.fast_fail = previous.output.fast_fail;
+                }
+                if output.get("quick_verify").is_none() {
+                    settings.output.quick_verify = previous.output.quick_verify;
+                }
+                if output.get("quick_verify_ignored_extensions").is_none() {
+                    settings
+                        .output
+                        .quick_verify_ignored_extensions
+                        .clone_from(&previous.output.quick_verify_ignored_extensions);
+                }
+                if output.get("verify_extracted_parity").is_none() {
+                    settings.output.verify_extracted_parity =
+                        previous.output.verify_extracted_parity;
+                }
             }
             if fields.get("scheduled_actions").is_none() {
                 settings

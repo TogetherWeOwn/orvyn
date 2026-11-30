@@ -11,7 +11,9 @@ pub mod workers;
 pub use packets::{probe_set_id, File, RecoverySet, SliceChecksum};
 pub use repair::{InlineExecutor, RepairPlan, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
-pub use verify_stripes::{VerificationExecutor, VerificationJob, VerificationReply};
+pub use verify_stripes::{
+    DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
+};
 
 use nzb_storage::{RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
 

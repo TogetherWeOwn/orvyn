@@ -166,6 +166,12 @@ parts.set("<password-continue>", parts.get("<zip>"));
 parts.set("<alpha-good>", ["alpha.bin", Buffer.from("12345678abcdefghZ")]);
 parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
 parts.set("<recovery-cancel>", parts.get("<recovery>"));
+parts.set("<processing-cancel>", ["processing.txt", empty]);
+parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
+  ["content/alpha.bin", parts.get("<alpha>")[1]],
+  ["content/set.par2", parts.get("<par2>")[1]],
+  ["content/set.vol1+3.par2", parts.get("<recovery>")[1]],
+])]);
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -199,6 +205,7 @@ let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
 const calls = [];
+const par2Requests = [];
 const notifications = [];
 const throttleTimes = [];
 const rejectedFeedItems = [];
@@ -506,7 +513,13 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         DICTIONARIES: { className: "DictionaryShard", useSQLite: true },
       },
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
-      serviceBindings: { ARTICLES: articles, PAR2: "repair" },
+      serviceBindings: {
+        ARTICLES: articles,
+        PAR2: async (request) => {
+          par2Requests.push(new URL(request.url).pathname);
+          return (await mf.getWorker("repair")).fetch(request);
+        },
+      },
       outboundService: outbound,
     },
     {
@@ -1245,6 +1258,21 @@ try {
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
   const staging = await mf.getR2Bucket("STAGING", "control");
+  await arr("pause_pp");
+  const processingCancel = await add("Cancel post-processing", ["processing-cancel"], -2);
+  const tooEarly = await request(`/api?mode=cancel_pp&value=${processingCancel}`, { headers: { "X-API-Key": key } });
+  assert.equal(tooEarly.status, 409);
+  await arr("queue", { name: "resume", value: processingCancel });
+  await until(async () => (await api("/api/jobs")).queue.some((entry) =>
+    entry.id === processingCancel && entry.phase === "Waiting for post-processing"));
+  await arr("cancel_pp", { value: processingCancel }, { method: "POST" });
+  await arr("resume_pp");
+  const processingResult = await finished(processingCancel);
+  assert.equal(processingResult.status, "Failed");
+  assert.equal(processingResult.fail_message, "Post-processing cancelled");
+  assert.equal(processingResult.storage, "");
+  assert.ok(await bucket.head(`_indexes/${processingCancel}.nzb`));
+  assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}/` })).objects.length, 0);
   await until(async () => (await staging.list()).objects.length === 0);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
   const historyFilters = { search: "struction", status: "Completed", nzo_ids: job, category: "tv,music" };
@@ -1971,11 +1999,32 @@ try {
 
   settings.output = { ...defaults };
   settings.reject_duplicates = false;
+  settings.output.quick_verify = true;
   await saveSettings();
   let callStart = calls.length;
+  let verifyStart = par2Requests.length;
   const healthy = await add("Healthy parity", ["alpha-good", "beta-good", "healthy-obfuscated-index", "recovery"], 0);
   assert.equal((await finished(healthy)).status, "Completed");
   assert.ok(!calls.slice(callStart).some(([id]) => id === "<recovery>"), "verified data skips recovery volumes");
+  assert.deepEqual(par2Requests.slice(verifyStart), [], "matching download digests avoid verification reads");
+  settings.output.quick_verify_ignored_extensions = ["BIN"];
+  settings.output.verify_extracted_parity = true;
+  await saveSettings();
+  verifyStart = par2Requests.length;
+  const fullCheck = await add("Excluded from quick check", ["alpha-good", "beta-good", "par2"], 0);
+  assert.equal((await finished(fullCheck)).status, "Completed");
+  assert.ok(par2Requests.slice(verifyStart).includes("/verify"), "ignored extensions use full verification");
+  const extractedParity = await add("Repair extracted parity", ["post-extract-parity"], 0);
+  const extractedResult = await finished(extractedParity);
+  assert.equal(extractedResult.status, "Completed", extractedResult.fail_message);
+  const extractedRoot = `tv/Repair extracted parity-${extractedParity}/`;
+  const extractedKeys = (await bucket.list({ prefix: extractedRoot })).objects.map(({ key }) => key);
+  assert.equal(extractedKeys.length, 2);
+  assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/alpha.bin")))).text(), "12345678abcdefghZ");
+  assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/beta.bin")))).text(), "ABCDEFGHijk");
+  settings.output.quick_verify_ignored_extensions = [];
+  settings.output.verify_extracted_parity = false;
+  await saveSettings();
   callStart = calls.length;
   const degraded = await add("Degraded parity", ["alpha-good", "missing", "par2", "unavailable-recovery", "recovery"], 0);
   const degradedJob = await finished(degraded);

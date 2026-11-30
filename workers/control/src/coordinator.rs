@@ -65,6 +65,9 @@ pub enum Command {
         id: String,
         history: bool,
     },
+    CancelProcessing {
+        id: String,
+    },
     Purge {
         history: bool,
         filters: JobFilters,
@@ -207,6 +210,14 @@ impl DurableObject for QueueCoordinator {
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
+            Command::CancelProcessing { id } => changed(db.sql(
+                "UPDATE jobs SET state = 'cancelling', failure = 'Post-processing cancelled'
+                 WHERE id = ? AND running = 1 AND finished IS NULL AND cleanup = 0 AND hidden = 0
+                 AND state IN ('active', 'paused') AND post_processing > 0
+                 AND phase IN ('Waiting for post-processing', 'Verifying and repairing',
+                     'Extracting archives', 'Preparing output', 'Publishing')",
+                &[id.into()],
+            )?.run().await?)?,
             Command::Purge { history, filters } => {
                 db.purge(history, &filters).await?;
                 true
@@ -824,15 +835,17 @@ impl QueueCoordinator {
                     (!message.is_empty()).then_some(message)
                 });
                 db.sql(
-                    "UPDATE jobs SET state = CASE WHEN state = 'cancelling' OR ?6 = 1 THEN 'deleted'
+                    "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
+                     CASE hidden WHEN 0 THEN 'failed' ELSE 'deleted' END WHEN ?6 = 1 THEN 'deleted'
                      WHEN ?1 IS NOT NULL THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
-                     failure = CASE WHEN state = 'cancelling' OR ?1 IS NOT NULL OR ?5 IS NOT NULL THEN NULL
+                     failure = CASE WHEN state = 'cancelling' THEN CASE hidden WHEN 0 THEN failure END
+                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL THEN NULL
                      WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
-                     cleanup = 1, output = ?1, download_rate = 0,
-                     output_prefix = CASE WHEN ?1 IS NOT NULL THEN output_prefix END,
-                     done_bytes = CASE WHEN ?1 IS NOT NULL THEN bytes ELSE done_bytes END,
+                     cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
+                     output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
+                     done_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN bytes ELSE done_bytes END,
                      benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL
                        THEN ?4 END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",

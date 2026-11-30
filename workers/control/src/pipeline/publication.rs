@@ -10,7 +10,7 @@ use crate::{
     output::{self, Collision, Policy, Sort, UnwantedAction},
 };
 
-const MAX_OUTPUTS: usize = 16_384;
+pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]

@@ -118,6 +118,7 @@ impl Pipeline {
                     name,
                     bytes: artifact.bytes(),
                     complete: true,
+                    digest: None,
                 });
             }
             joined.extend(

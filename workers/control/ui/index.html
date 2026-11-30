@@ -470,6 +470,9 @@
             <label class="check"><input type="checkbox" name="output_download_all_parity"> Download all PAR2 volumes</label>
             <label class="check"><input type="checkbox" name="output_fast_fail"> Stop early when PAR2 cannot repair the download</label>
             <label class="check"><input type="checkbox" name="output_keep_parity"> Publish downloaded PAR2 files</label>
+            <label class="check" for="quick-verify"><input id="quick-verify" type="checkbox" name="output_quick_verify"> Use download checksums for quick PAR2 verification</label>
+            <label class="field" for="quick-verify-exclusions">Always run full PAR2 verification for extensions <input id="quick-verify-exclusions" name="output_quick_verify_ignored_extensions" aria-describedby="extension-help"></label>
+            <label class="check" for="verify-extracted-parity"><input id="verify-extracted-parity" type="checkbox" name="output_verify_extracted_parity"> Apply PAR2 verification and repair to extracted files</label>
             <label class="check"><input type="checkbox" name="output_direct_unpack"> Extract during download when possible</label>
             <label class="check"><input type="checkbox" name="output_join_numbered_parts"> Join numbered file parts</label>
             <label class="check"><input type="checkbox" name="output_join_transport_streams"> Join numbered MPEG transport streams</label>
