@@ -492,6 +492,53 @@ async function finished(id) {
 }
 
 try {
+  // Check the production shard route with a mix of cached and spilled reads.
+  const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
+  const shard = dictionary.get(dictionary.idFromName("fragment-order"));
+  const dictionaryUrl = "https://dictionary.internal";
+  const fragmentBytes = 8 * 1024;
+  const fragmentsPerPage = 256;
+  function fragmentValue(index) {
+    return (index + Math.floor(index / fragmentsPerPage) * 17) % 251;
+  }
+  try {
+    for (let page = 0; page < 3; page += 1) {
+      const bytes = Buffer.alloc(fragmentBytes * fragmentsPerPage);
+      for (let fragment = 0; fragment < fragmentsPerPage; fragment += 1) {
+        bytes.fill(
+          fragmentValue(page * fragmentsPerPage + fragment),
+          fragment * fragmentBytes,
+          (fragment + 1) * fragmentBytes,
+        );
+      }
+      const layout = page === 0 ? "pages" : "chunked-pages";
+      assert.equal((await shard.fetch(`${dictionaryUrl}/${layout}/${page}`, { method: "PUT", body: bytes })).status, 200);
+    }
+    const fragments = [512, 128, 255, 383, 127, 128, 640];
+    const response = await shard.fetch(`${dictionaryUrl}/fragments`, {
+      method: "POST", body: JSON.stringify(fragments),
+    });
+    assert.equal(response.status, 200);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(bytes.length, fragments.length * fragmentBytes);
+    for (const [position, index] of fragments.entries()) {
+      assert.deepEqual(
+        bytes.subarray(position * fragmentBytes, (position + 1) * fragmentBytes),
+        Buffer.alloc(fragmentBytes, fragmentValue(index)),
+      );
+    }
+    const reloaded = await shard.fetch(`${dictionaryUrl}/pages/1`);
+    assert.equal(reloaded.status, 200);
+    const page = Buffer.from(await reloaded.arrayBuffer());
+    assert.equal(page.length, fragmentBytes * fragmentsPerPage);
+    assert.equal(page[(383 % fragmentsPerPage) * fragmentBytes], fragmentValue(383));
+    assert.equal((await shard.fetch(`${dictionaryUrl}/fragments`, {
+      method: "POST", body: JSON.stringify([128, 768]),
+    })).status, 410);
+  } finally {
+    assert.equal((await shard.fetch(`${dictionaryUrl}/window`, { method: "DELETE" })).status, 200);
+  }
+
   const db = await mf.getD1Database("DB", "control");
   const migration = await read(root, "migrations/0001_control.sql");
   const lines = migration.toString().split(/^\s*(?=CREATE |INSERT INTO queue_control)/m);
