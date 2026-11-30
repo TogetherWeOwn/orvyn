@@ -48,6 +48,10 @@
       <div class="card settings-card">
         <h2 id="speed-heading">Speed limit</h2>
         <p id="live-bandwidth"></p>
+        <form id="timed-pause-form" action="/api" method="post">
+          <label>Pause for minutes <input name="minutes" type="number" min="1" max="10080" required></label>
+          <button type="submit" class="neutral compact">Start timed pause</button>
+        </form>
         <form id="speed-form" aria-labelledby="speed-heading" action="/api" method="post">
           <div class="form-grid">
             <div class="field">
@@ -111,8 +115,8 @@
           <div class="form-grid">
             <div class="field" id="file-field">
               <label for="nzb-file">NZB files</label>
-              <input id="nzb-file" type="file" name="name" accept=".nzb,.gz,.bz2,application/x-nzb,text/xml,application/gzip,application/x-bzip2" aria-describedby="nzb-file-help" multiple required>
-              <small id="nzb-file-help">Choose files or drop them here.</small>
+              <input id="nzb-file" type="file" name="name" accept=".nzb,.gz,.bz2,.zip,.rar,.7z,application/x-nzb,text/xml,application/gzip,application/x-bzip2" aria-describedby="nzb-file-help" multiple required>
+              <small id="nzb-file-help">Choose NZBs or a ZIP, RAR or 7z bundle. You can also drop files here.</small>
             </div>
             <div class="field" id="url-field" hidden>
               <label for="nzb-url">NZB URL</label>
@@ -120,7 +124,7 @@
             </div>
             <div class="field">
               <label for="category">Category</label>
-              <select id="category" name="cat"><option value="*">Default</option></select>
+              <select id="category" name="cat"><option value="">From index tags</option><option value="*">Default</option></select>
             </div>
             <div class="field">
               <label for="priority">Priority</label>
@@ -158,6 +162,7 @@
         </select></label>
       </div>
       <div class="actions job-tools">
+        <button id="history-retry-matching" class="neutral compact" type="button" disabled>Retry matching failures</button>
         <button id="history-archive-page" class="neutral compact" type="button" disabled>Archive page</button>
         <button id="history-archive-matching" class="neutral compact" type="button" disabled>Archive matches</button>
       </div>
@@ -263,6 +268,16 @@
           <button id="quota-toggle" class="neutral" type="button" disabled>Disable quota</button>
         </div>
       </div>
+      <div class="card settings-card">
+        <h2 id="rename-category-heading">Rename a category</h2>
+        <form id="rename-category" aria-labelledby="rename-category-heading" action="/api/categories/rename" method="post">
+          <div class="form-grid">
+            <label>Category <select name="from" required></select></label>
+            <label>New name <input name="to" pattern="[A-Za-z0-9_\-]{1,40}" maxlength="40" required></label>
+          </div>
+          <button type="submit" class="neutral compact">Rename category and jobs</button>
+        </form>
+      </div>
       <form id="settings-form" aria-labelledby="settings-heading" action="/api/settings" method="post">
         <fieldset id="settings-fields" class="settings-fields">
           <legend class="visually-hidden">Editable settings</legend>
@@ -291,7 +306,7 @@
             </div>
             <div class="field"><label for="categories">Categories</label>
               <input id="categories" name="categories" spellcheck="false" aria-describedby="category-help">
-              <small id="category-help">Separate categories with commas.</small>
+              <small id="category-help">Separate categories with commas in mapping order.</small>
             </div>
           </div>
         </div>
@@ -358,7 +373,23 @@
         <div class="card settings-card">
           <h2>Category defaults</h2>
           <div id="category-rules"></div>
-          <label class="check"><input type="checkbox" name="reject_duplicates" checked> Reject downloads already queued or completed</label>
+          <label class="check"><input type="checkbox" name="allow_incomplete_nzb" checked> Accept NZBs with missing segment numbers</label>
+          <label class="check"><input type="checkbox" name="queue_top_only"> Wait if the first job is blocked</label>
+          <div class="form-grid">
+            <label>Sort new arrivals <select name="queue_arrival_sort">
+              <option value="manual">Keep queue order</option><option value="name">Name</option>
+              <option value="size">Size</option><option value="remaining">Bytes remaining</option>
+              <option value="age">Posting age</option><option value="eta">Estimated time remaining</option>
+            </select></label>
+            <label>Arrival sort direction <select name="queue_arrival_direction">
+              <option value="asc">Ascending</option><option value="desc">Descending</option>
+            </select></label>
+            <label>Visible history limit <input type="number" name="history_max_entries" min="0" max="100000" required value="0">
+              <small>Older entries move to the archive. Explicitly restored entries stay visible. Use 0 for unlimited.</small></label>
+          </div>
+          <label class="check"><input type="checkbox" name="reject_duplicates" checked> Reject matching article indexes</label>
+          <label class="check"><input type="checkbox" name="reject_duplicate_names"> Reject matching job names</label>
+          <label class="check"><input type="checkbox" name="backup_duplicate_indexes"> Back up rejected duplicate NZBs in R2</label>
         </div>
         <div class="card settings-card">
           <div class="section-heading">
@@ -649,6 +680,10 @@
             <option value="1">Verify and repair</option><option value="2">Extract and keep archives</option>
             <option value="3">Extract and discard archives</option>
           </select>
+        </label>
+        <label>Indexer category aliases
+          <input name="rule_aliases" spellcheck="false">
+          <small>Separate aliases with commas. The first matching category in the list wins.</small>
         </label>
         <label>Output directory
           <input name="rule_directory" pattern="[A-Za-z0-9_\-]{1,40}(\/[A-Za-z0-9_\-]{1,40})*" maxlength="240" spellcheck="false">

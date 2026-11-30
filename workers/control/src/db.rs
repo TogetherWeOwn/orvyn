@@ -25,6 +25,8 @@ pub struct Job {
     pub attempt: u32,
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
+    pub grab_index_key: Option<String>,
+    #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
@@ -93,7 +95,7 @@ const FILTER_JOBS: &str = "
     AND (json_array_length(?1, '$.priorities') = 0 OR priority IN (SELECT value FROM json_each(?1, '$.priorities')))
     AND (json_array_length(?1, '$.ids') = 0 OR id IN (SELECT value FROM json_each(?1, '$.ids')))";
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueSort {
     #[default]
@@ -155,10 +157,29 @@ impl Db {
     pub async fn paused(&self) -> Result<bool> {
         let paused: Option<u8> = self
             .0
-            .prepare("SELECT paused FROM queue_control WHERE id = 1")
+            .prepare(
+                "SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch()) AS paused
+                FROM queue_control WHERE id = 1",
+            )
             .first(Some("paused"))
             .await?;
         Ok(paused == Some(1))
+    }
+
+    pub async fn pause_until(&self) -> Result<Option<u64>> {
+        self.0.prepare("SELECT pause_until FROM queue_control WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()")
+            .first(Some("pause_until")).await
+    }
+
+    pub async fn retryable_grab(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .sql(
+                "SELECT 1 AS retryable FROM jobs WHERE id = ? AND grab_payload IS NOT NULL",
+                &[id.into()],
+            )?
+            .first::<u8>(Some("retryable"))
+            .await?
+            .is_some())
     }
 
     pub async fn speed_limit(&self) -> Result<Option<i64>> {
@@ -375,12 +396,12 @@ impl Db {
         let (membership, update) = if history {
             (
                 "finished IS NOT NULL AND state IN ('completed', 'failed')",
-                "hidden = 1",
+                "hidden = 1, history_pinned = 0",
             )
         } else {
             (
                 "finished IS NULL",
-                "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'),
+                "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'), grab_payload = NULL,
               cleanup = iif(running = 1, 0, 1), finished = iif(running = 1, NULL, unixepoch())",
             )
         };
@@ -389,6 +410,20 @@ impl Db {
                 "UPDATE jobs SET {update} WHERE {membership} AND hidden = 0 AND {FILTER_JOBS}"
             ),
             &[serde_json::to_string(filters)?.into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    pub async fn retain_history(&self, limit: u32) -> Result<()> {
+        self.sql(
+            "UPDATE jobs SET hidden = 1 WHERE id IN (
+                SELECT id FROM jobs WHERE finished IS NOT NULL AND hidden = 0
+                   AND history_pinned = 0 AND state IN ('completed', 'failed')
+                ORDER BY finished DESC, sequence DESC LIMIT -1 OFFSET ?
+             )",
+            &[limit.into()],
         )?
         .run()
         .await?;

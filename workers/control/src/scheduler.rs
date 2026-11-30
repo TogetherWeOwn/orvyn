@@ -147,16 +147,30 @@ pub async fn save(
     next: &str,
     reset_cursor: bool,
     minute: u64,
+    rename: Option<(&str, &str)>,
 ) -> Result<bool> {
     let query = format!(
         "INSERT INTO configuration (id, sealed) SELECT 1, ?1 WHERE {CURRENT} IS ?2
          AND (SELECT settings_locked FROM queue_control WHERE id = 1) = 0
+         AND (?3 IS NULL OR NOT EXISTS (
+             SELECT 1 FROM jobs WHERE category = ?3 AND finished IS NULL AND (running = 1 OR started = 1)
+         ))
          ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed"
     );
     let mut statements = vec![db.sql(
         &query,
-        &[next.into(), previous.map_or(JsValue::NULL, Into::into)],
+        &[
+            next.into(),
+            previous.map_or(JsValue::NULL, Into::into),
+            rename.map_or(JsValue::NULL, |(from, _)| from.into()),
+        ],
     )?];
+    if let Some((from, to)) = rename {
+        statements.push(db.sql(
+            &format!("UPDATE jobs SET category = ?2 WHERE category = ?3 AND {CURRENT} = ?1"),
+            &[next.into(), to.into(), from.into()],
+        )?);
+    }
     if reset_cursor {
         statements.push(db.sql(
             &format!("UPDATE queue_control SET schedule_revision_minute = ?2 WHERE id = 1 AND {CURRENT} = ?1"),
@@ -237,11 +251,11 @@ async fn apply(
     for action in actions {
         let statement = match action {
             PauseDownloads | ResumeDownloads => guarded(
-                "UPDATE queue_control SET paused = ?3 WHERE id = 1 AND @guard",
+                "UPDATE queue_control SET paused = ?3, pause_until = NULL WHERE id = 1 AND @guard",
                 &[u8::from(matches!(action, PauseDownloads)).into()],
             )?,
             PauseAll => guarded(
-                "UPDATE queue_control SET paused = 1, post_processing_paused = 1 WHERE id = 1 AND @guard",
+                "UPDATE queue_control SET paused = 1, pause_until = NULL, post_processing_paused = 1 WHERE id = 1 AND @guard",
                 &[],
             )?,
             PausePostProcessing | ResumePostProcessing => guarded(
@@ -278,7 +292,8 @@ async fn apply(
                 let state = if matches!(action, HideCompleted { .. }) { "completed" } else { "failed" };
                 let cutoff = (due * 60).saturating_sub(u64::from(*age_days) * 86_400);
                 guarded(
-                    "UPDATE jobs SET hidden = 1, cleanup = CASE state WHEN 'failed' THEN 1 ELSE cleanup END
+                    "UPDATE jobs SET hidden = 1, history_pinned = 0, grab_payload = NULL,
+                        cleanup = CASE state WHEN 'failed' THEN 1 ELSE cleanup END
                      WHERE state = ?3 AND finished <= ?4 AND running = 0 AND hidden = 0 AND @guard",
                     &[state.into(), (cutoff as f64).into()],
                 )?

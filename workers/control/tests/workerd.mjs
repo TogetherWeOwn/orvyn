@@ -254,6 +254,7 @@ const feedRequests = [];
 const indexerKey = randomBytes(24).toString("base64");
 let offsiteRequests = 0;
 let disabledIndexerRequests = 0;
+let grabRequests = 0;
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "disabled-indexer.example.net") {
@@ -285,6 +286,11 @@ async function outbound(request) {
     </channel></rss>`);
   }
   if (url.hostname === "index.example.net") {
+    if (url.pathname === "/grab-retry.nzb") {
+      grabRequests += 1;
+      return new Response(grabRequests === 1 ? "invalid index"
+        : storedZip([["Grab retry.nzb", index(["grab-retry"])]]));
+    }
     if (url.pathname.startsWith("/unavailable-")) {
       rejectedFeedItems.push(url.pathname);
       return new Response(null, { status: 503 });
@@ -534,6 +540,7 @@ try {
   for (const migration of [
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
+    "0010_queue_grabs.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -780,12 +787,21 @@ try {
   assert.equal((await api("/api?mode=fullstatus")).status.complete_dir, "/media/incoming");
   assert.deepEqual(await api("/api?mode=get_scripts"), { scripts: [] });
 
+  await arr("config", { name: "set_pause", value: 10 });
+  assert.ok((await api("/api/jobs")).pause_until > Math.floor(Date.now() / 1000));
+  await db.prepare("UPDATE queue_control SET pause_until = unixepoch() - 1 WHERE id = 1").run();
+  assert.equal((await arr("queue")).queue.paused, false, "timed pause expires without operator action");
   await api("/api?mode=pause");
   const intakeSettings = structuredClone(settings);
   intakeSettings.max_job_bytes = 100;
   intakeSettings.servers[0].display_name = "Primary fixture";
   intakeSettings.servers[0].notes = "Synthetic server";
-  intakeSettings.category_rules.tv = { directory: "media/tv", priority: 1, post_processing: 0 };
+  intakeSettings.categories = ["tv", "music"];
+  intakeSettings.allow_incomplete_nzb = false;
+  intakeSettings.reject_duplicate_names = true;
+  intakeSettings.backup_duplicate_indexes = true;
+  intakeSettings.category_rules.tv = { directory: "media/tv", priority: 1, post_processing: 0, aliases: ["2040", "Shows"] };
+  intakeSettings.category_rules.music = { aliases: ["Shows"] };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(intakeSettings) });
   const savedIntake = await api("/api/settings");
   assert.equal(savedIntake.servers[0].display_name, "Primary fixture");
@@ -794,7 +810,41 @@ try {
   const { config: intakeConfig } = await arr("get_config");
   assert.equal(intakeConfig.servers[0].name, "Primary fixture");
   assert.deepEqual(intakeConfig.categories.find(({ name }) => name === "tv"),
-    { name: "tv", dir: "media/tv", priority: 1, pp: "0", script: "None" });
+    { name: "tv", dir: "media/tv", priority: 1, pp: "0", script: "None", newzbin: "2040,Shows" });
+  assert.deepEqual(await arr("get_cats"), { categories: ["*", "tv", "music"] });
+  const incomplete = await request("/api?mode=addfile&name=Incomplete.nzb", {
+    method: "POST", headers: { "X-API-Key": key }, body: index(["gap"]).replace('number="1"', 'number="2"'),
+  });
+  assert.equal(incomplete.status, 422);
+  const bundleOptions = [
+    ["zip", storedZip([
+      ["First.nzb", index(["bundle-first"], '<meta type="category">Shows</meta>')],
+      ["nested/Second.nzb", index(["bundle-second"], '<meta type="tag">2040</meta>')],
+      ["info.txt", "extra metadata"],
+    ])],
+    ["rar", await read(root, "tests/fixtures/indexes.rar")],
+    ["7z", await read(root, "tests/fixtures/indexes.7z")],
+  ];
+  for (const [format, body] of bundleOptions) {
+    const bundle = await arr("addfile", { name: `Fixture.${format}` }, { method: "POST", body });
+    assert.equal(bundle.nzo_ids.length, 2, format);
+    if (format === "zip") {
+      const { queue: mapped } = await arr("queue", { nzo_ids: bundle.nzo_ids.join(",") });
+      assert.deepEqual(mapped.slots.map(({ cat }) => cat), ["tv", "tv"], "first configured alias wins");
+    }
+    await arr("queue", { name: "delete", value: bundle.nzo_ids.join(",") });
+  }
+  const multi = new FormData();
+  multi.append("name", new File([index(["multi-first"])], "First.nzb"));
+  multi.append("name", new File([index(["multi-second"])], "Second.nzb"));
+  const multiRequest = new Request("https://fixture/", { method: "POST", body: multi });
+  const uploaded = await arr("addfile", { cat: "2040" }, {
+    method: "POST", body: await multiRequest.arrayBuffer(),
+    headers: { "Content-Type": multiRequest.headers.get("Content-Type") },
+  });
+  assert.equal(uploaded.nzo_ids.length, 2);
+  assert.ok((await arr("queue", { nzo_ids: uploaded.nzo_ids.join(",") })).queue.slots.every(({ cat }) => cat === "tv"));
+  await arr("queue", { name: "delete", value: uploaded.nzo_ids.join(",") });
   const gzip = await arr("addfile", { name: "Compressed.nzb.gz", cat: "tv", nzbname: "Renamed upload" }, {
     method: "POST", body: gzipSync(index(["gzip"])),
   });
@@ -809,6 +859,40 @@ try {
     assert.deepEqual(await db.prepare("SELECT name, priority, post_processing FROM jobs WHERE id = ?").bind(id).first(),
       { name, priority: 1, post_processing });
   }
+  const grab = (await arr("addurl", { name: "https://index.example.net/grab-retry.nzb?token=fixture-grab-query",
+    cat: "2040", priority: -2 })).nzo_ids[0];
+  const failedGrab = await finished(grab);
+  assert.equal(failedGrab.status, "Failed");
+  assert.match(failedGrab.fail_message, /Invalid NZB index/);
+  const { grab_payload: sealedGrab } = await db.prepare("SELECT grab_payload FROM jobs WHERE id = ?").bind(grab).first();
+  assert.ok(sealedGrab && !sealedGrab.includes("fixture-grab-query"));
+  assert.deepEqual(await arr("retry_all", { nzo_ids: grab }), { status: true, nzo_ids: [grab] });
+  await until(async () => (await arr("queue", { nzo_ids: grab })).queue.slots.some(
+    ({ status, cat }) => status === "Paused" && cat === "tv"));
+  assert.equal(grabRequests, 2);
+  const grabRow = await db.prepare("SELECT grab_payload, grab_index_key FROM jobs WHERE id = ?").bind(grab).first();
+  assert.equal(grabRow.grab_payload, null);
+  assert.equal(grabRow.grab_index_key, `_indexes/grab/${grab}/1-1.nzb`);
+  const stageBucket = await mf.getR2Bucket("STAGING", "control");
+  assert.ok(await stageBucket.head(grabRow.grab_index_key));
+  await arr("queue", { name: "delete", value: grab });
+  await until(async () => (await stageBucket.head(grabRow.grab_index_key)) === null);
+  const named = (await arr("addfile", { name: "Existing title.nzb", cat: "music" }, {
+    method: "POST", body: index(["existing-name"]),
+  })).nzo_ids[0];
+  const nameDuplicate = await request("/api?mode=addfile&name=EXISTING%20TITLE.nzb", {
+    method: "POST", headers: { "X-API-Key": key }, body: index(["different-articles"]),
+  });
+  assert.equal(nameDuplicate.status, 409);
+  const backupBucket = await mf.getR2Bucket("COMPLETED", "control");
+  const backups = (await backupBucket.list({ prefix: "_duplicates/" })).objects;
+  assert.equal(backups.length, 1);
+  assert.match(await (await backupBucket.get(backups[0].key)).text(), /different-articles/);
+  await backupBucket.delete(backups[0].key);
+  await api("/api/categories/rename", { method: "POST", body: JSON.stringify({ from: "music", to: "audio" }) });
+  assert.equal((await arr("queue", { nzo_ids: named })).queue.slots[0].cat, "audio");
+  assert.deepEqual((await api("/api/settings")).category_rules.audio.aliases, ["Shows"]);
+  await arr("queue", { name: "delete", value: named });
   const oversized = await request("/api?mode=addfile&name=Oversize.nzb", {
     method: "POST", headers: { "X-API-Key": key }, body: index(["gzip"]).replace('bytes="11"', 'bytes="101"'),
   });
@@ -820,6 +904,29 @@ try {
   assert.match((await expanded.json()).error, /Expanded NZB exceeds/);
   await api(`/api?mode=queue&name=delete&value=${gzip.nzo_ids[0]},${bzip.nzo_ids[0]}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const historyIds = Array.from({ length: 3 }, () => `job-${randomBytes(16).toString("base64url")}`);
+  const finishedFixture = (id, age) => db.prepare(
+    "INSERT INTO jobs(id,name,category,priority,bytes,state,finished) VALUES (?, 'Retention fixture', 'tv', 0, 1, 'completed', unixepoch() - ?)"
+  ).bind(id, age).run();
+  await finishedFixture(historyIds[0], 300);
+  await finishedFixture(historyIds[1], 200);
+  const retentionSettings = { ...settings, history_max_entries: 1 };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(retentionSettings) });
+  await until(async () => (await arr("history", { archive: 1, nzo_ids: historyIds[0] })).history.noofslots === 1);
+  await arr("history", { name: "restore", value: historyIds[0] });
+  await finishedFixture(historyIds[2], 100);
+  await db.prepare("UPDATE jobs SET cleanup = 1 WHERE id = ?").bind(historyIds[2]).run();
+  await arr("pause");
+  await until(async () => (await arr("history", { archive: 1, nzo_ids: historyIds[1] })).history.noofslots === 1);
+  assert.equal((await arr("history", { nzo_ids: historyIds[0] })).history.noofslots, 1,
+    "a user-restored history entry stays visible on subsequent retention passes");
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  for (const id of historyIds) {
+    await db.batch([
+      db.prepare("DELETE FROM job_audit WHERE job_id = ?").bind(id),
+      db.prepare("DELETE FROM jobs WHERE id = ?").bind(id),
+    ]);
+  }
   const indexer = {
     name: "fixture", endpoint: "https://search.example.net", api_path: "/v1/api",
     enabled: true, api_key: indexerKey, notes: "Newznab smoke fixture",
