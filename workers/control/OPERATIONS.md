@@ -126,19 +126,23 @@ wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/c
 
 From a staging Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
-Record the SHA, staging smoke, and release review before approving the
-production job. Review any pending schema migration and rehearse its undo in
-isolation before approval. Keep the production gate closed for feature SHAs
-until the final cut.
+Record the SHA, staging smoke, and release review before authorizing the SHA.
+Review any pending schema migration and rehearse its undo in isolation first.
+Keep the production gate closed for feature SHAs until the final cut.
 
-Create the GitHub `production` environment with an exact `main` branch
-rule, required reviewers, self-review prevention, and administrator bypass
-disabled. Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
+The GitHub `production` environment restricts deployments to `main` and
+disables administrator bypass. The CI release gate uses the full reviewed SHA
+in the repository variable `PRODUCTION_RELEASE_SHA`. After applying the
+release gate, set the variable and rerun the **Check production release SHA**
+job and its dependents in the original push run. This reuses the staged
+artifact from the Rust job. Clear the variable after the release.
+
+Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
 
-**Deploy production** waits for Rust checks and environment approval. It
+**Deploy production** waits for Rust checks and the matching release SHA. It
 checks that the event SHA is still the tip of `main`, records the current
 versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
 articles, PAR2, and control in that order. The workflow summary records the
@@ -164,12 +168,12 @@ run link to `OPS_ALERT_WEBHOOK` when a step fails. Configure an HTTPS
 receiver that accepts this payload. A failed delivery also fails the alert
 step and appears in the Actions run.
 
-For each production Worker, configure a Cloudflare **Issues** automation
-with an occurrence threshold of one and the operations destination. Use a
-restricted receiver because Cloudflare can include diagnostics with the
-event. Confirm the receiver handles Cloudflare's Notifications payload and
-test it from the Issues page. Use the named Worker and the deployment run to
-triage; keep request contents and credentials out of notifications.
+The Cloudflare Workers real-time issue alert policy routes errors to the
+operations channel. Use a restricted receiver because Cloudflare can include
+diagnostics with the event. If the policy covers the full account, filter
+the alert by the production Worker name during triage. Use the deployment
+run to correlate errors and keep request contents and credentials out of
+notifications.
 
 ## D1 backup and restore
 

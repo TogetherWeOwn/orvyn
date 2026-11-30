@@ -75,10 +75,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  deploy:
-    name: Deploy production
+  release:
+    name: Check production release SHA
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: rust
+    runs-on: ubuntu-latest
+    outputs:
+      approved: ${{ steps.release.outputs.approved }}
+    steps:
+      - id: release
+        env:
+          RELEASE_SHA: ${{ vars.PRODUCTION_RELEASE_SHA }}
+        run: |
+          if [[ "$RELEASE_SHA" == "$GITHUB_SHA" ]]; then
+            echo 'approved=true' >> "$GITHUB_OUTPUT"
+          else
+            printf 'Production release held for %s\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  deploy:
+    name: Deploy production
+    if: needs.release.outputs.approved == 'true'
+    needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
