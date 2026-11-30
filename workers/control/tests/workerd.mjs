@@ -743,7 +743,7 @@ try {
   });
   assert.equal(oversized.status, 413);
   const expanded = await request("/api?mode=addfile&name=Oversize.nzb.gz", {
-    method: "POST", headers: { "X-API-Key": key }, body: gzipSync(" ".repeat(2 * 1024 ** 2 + 1)),
+    method: "POST", headers: { "X-API-Key": key }, body: gzipSync(" ".repeat(2 * 1024 ** 2) + "é"),
   });
   assert.equal(expanded.status, 400);
   assert.match((await expanded.json()).error, /Expanded NZB exceeds/);

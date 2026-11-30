@@ -396,10 +396,11 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                     if fields.get("enabled").is_none() {
                         server.enabled = previous.server_enabled(server);
                     }
+                    let host = server.host_key();
                     if let Some(old) = previous
                         .servers
                         .iter()
-                        .find(|old| old.host == server.host && old.port == server.port)
+                        .find(|old| old.host_key() == host && old.port == server.port)
                     {
                         if fields.get("display_name").is_none() {
                             server.display_name.clone_from(&old.display_name);
@@ -1162,14 +1163,15 @@ pub(crate) fn decode_index(mut name: String, bytes: Vec<u8>) -> Result<(String, 
             .map(|xml| (name, xml))
             .map_err(|_| error("NZB must be UTF-8 XML"));
     };
-    let mut xml = String::new();
+    let mut expanded = Vec::new();
     decoder
         .take(MAX_INDEX as u64 + 1)
-        .read_to_string(&mut xml)
+        .read_to_end(&mut expanded)
         .map_err(|_| error("Invalid compressed NZB"))?;
-    if xml.len() > MAX_INDEX {
+    if expanded.len() > MAX_INDEX {
         return Err(error("Expanded NZB exceeds the size limit"));
     }
+    let xml = String::from_utf8(expanded).map_err(|_| error("NZB must be UTF-8 XML"))?;
     if name.to_ascii_lowercase().ends_with(suffix) {
         name.truncate(name.len() - suffix.len());
     }
