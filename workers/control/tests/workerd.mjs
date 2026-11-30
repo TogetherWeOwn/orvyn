@@ -47,6 +47,7 @@ parts.set("<rar-parity>", ["049112b805304a6ea293b04f", await read(root, "tests/f
 parts.set("<rar-recovery>", ["2d52092be0024b789f4bd12f", await read(root, "tests/fixtures/volume.vol0+6.par2")]);
 parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures/history-1024.7z")]);
 parts.set("<feed>", ["feed.txt", empty]);
+parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
 parts.set("<zip-list>", parts.get("<zip>"));
 parts.set("<zip-remote>", parts.get("<zip>"));
@@ -145,6 +146,7 @@ async function articles(request) {
 
 const uploads = new Map();
 const final = new Map();
+const feedRequests = [];
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "index.example.net") {
@@ -152,13 +154,28 @@ async function outbound(request) {
       rejectedFeedItems.push(url.pathname);
       return new Response(null, { status: 503 });
     }
-    if (url.pathname === "/rss.xml") return new Response(`<rss><channel>
-      ${Array.from({ length: 6 }, (_, i) => `<item><title>Unavailable Movie ${i}</title><guid>unavailable-${i}</guid><enclosure url="/unavailable-${i}.nzb"/></item>`).join("")}
-      <item><title>Fixture Movie</title><guid>movie-01</guid><enclosure url="/feed.nzb"/></item>
-      <item><title>Fixture Movie sample</title><guid>sample</guid><enclosure url="/excluded.nzb"/></item>
-    </channel></rss>`);
-    assert.notEqual(url.pathname, "/excluded.nzb");
-    if (url.pathname === "/signed-upload.nzb") return new Response(index(["zip-remote"]));
+    if (url.pathname === "/rss.xml") {
+      feedRequests.push(url.pathname);
+      return new Response(`<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
+        ${Array.from({ length: 6 }, (_, i) => `<item><title>Unavailable Movie ${i}</title><guid>unavailable-${i}</guid><category>Movies</category><enclosure url="/unavailable-${i}.nzb" length="1000000"/></item>`).join("")}
+        <item><title>Fixture Movie</title><guid>movie-01</guid><newznab:attr name="category" value="2040"/><newznab:attr name="size" value="2000000"/><enclosure url="/feed.nzb" length="1"/></item>
+        <item><title>Fixture Movie duplicate</title><guid>movie-01</guid><category>Movies</category><enclosure url="/excluded-duplicate.nzb" length="1000000"/></item>
+        <item><title>Fixture Movie sample</title><guid>sample</guid><category>Movies</category><enclosure url="/excluded-sample.nzb" length="1000000"/></item>
+        <item><title>Fixture Movie category</title><guid>wrong-category</guid><category>TV</category><enclosure url="/excluded-category.nzb" length="1000000"/></item>
+        <item><title>Fixture Movie small</title><guid>small</guid><category>Movies</category><enclosure url="/excluded-small.nzb" length="999999"/></item>
+        <item><title>Fixture Movie large</title><guid>large</guid><category>Movies</category><enclosure url="/excluded-large.nzb" length="2000001"/></item>
+        <item><title>Documentary</title><guid>wrong-title</guid><category>Movies</category><enclosure url="/excluded-title.nzb" length="1000000"/></item>
+        <item><title>Size from Index</title><guid>size-from-index</guid><category>Movies</category><enclosure url="/sized.nzb"/></item>
+      </channel></rss>`);
+    }
+    if (url.pathname === "/feed.nzb" || url.pathname === "/sized.nzb" || url.pathname.startsWith("/excluded-")) {
+      feedRequests.push(url.pathname);
+    }
+    if (url.pathname === "/sized.nzb") return new Response(index(["feed-sized"]));
+    if (url.pathname === "/Remote%20secured%20archive.nzb") {
+      assert.equal(url.searchParams.get("token"), "signed+a&b");
+      return new Response(index(["zip-remote"]));
+    }
     return new Response(index([url.pathname === "/feed.nzb" ? "feed" : "plain"]));
   }
   if (url.hostname === "hooks.example.net") {
@@ -309,12 +326,21 @@ async function api(path, options = {}) {
   assert.notEqual(data.status, false);
   return data;
 }
+async function arr(mode, params, options) {
+  const query = new URLSearchParams({ mode, ...params, apikey: key, output: "json" });
+  const response = await request(`/api?${query}`, options);
+  const data = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(data));
+  assert.notEqual(data.status, false);
+  return data;
+}
+
 async function add(name, ids, priority, password, fields = {}) {
   const payload = new FormData();
   payload.set("name", new File([index(ids, password)], `${name}.nzb`, { type: "application/x-nzb" }));
   for (const [key, value] of Object.entries(fields)) payload.set(key, value);
   const upload = new Request("https://fixture/", { method: "POST", body: payload });
-  const result = await api(`/api?mode=addfile&cat=tv&priority=${priority}`, {
+  const result = await arr("addfile", { cat: "tv", priority }, {
     method: "POST", body: await upload.arrayBuffer(),
     headers: { "Content-Type": upload.headers.get("content-type") },
   });
@@ -465,6 +491,15 @@ try {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
   const settings = await api("/api/settings");
   assert.equal(settings.servers[1].login.password, "");
+  assert.match((await arr("version")).version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(await arr("get_cats"), { categories: ["*", "tv"] });
+  const { config: arrConfig } = await arr("get_config");
+  assert.equal(arrConfig.misc.complete_dir, "/media/incoming");
+  assert.equal(arrConfig.categories.find((category) => category.name === "tv").dir, "tv");
+  assert.deepEqual(arrConfig.sorters, []);
+  const wrongKey = await request("/api?mode=get_config&apikey=wrong&output=json");
+  assert.equal(wrongKey.status, 401);
+  assert.equal((await wrongKey.json()).status, false);
   assert.equal((await api("/api?mode=fullstatus")).status.complete_dir, "/media/incoming");
   assert.deepEqual(await api("/api?mode=get_scripts"), { scripts: [] });
 
@@ -477,7 +512,11 @@ try {
   assert.equal(duplicate.status, 409);
   const job = await add("Reconstruction", ["alpha", "missing", "par2", "recovery", "zip"], 1,
     '<meta type="password">fixture-pass</meta>');
-  assert.deepEqual((await api("/api?mode=queue")).queue.slots.map((slot) => slot.nzo_id), [job, low]);
+  const clientQueue = (await arr("queue", { start: 0, limit: 0, category: "tv" })).queue;
+  assert.deepEqual(clientQueue.slots.map((slot) => slot.nzo_id), [job, low]);
+  assert.deepEqual(clientQueue.slots.map(({ filename, cat, status }) => [filename, cat, status]),
+    [["Reconstruction", "tv", "Queued"], ["Queued", "tv", "Queued"]]);
+  assert.equal((await arr("queue", { start: 1, limit: 1, category: "tv" })).queue.slots[0].nzo_id, low);
   await api(`/api?mode=queue&name=pause&value=${low}`);
   assert.equal((await api("/api?mode=queue")).queue.slots[1].status, "Paused");
   await api(`/api?mode=change_cat&value=${low}&value2=music`);
@@ -508,9 +547,12 @@ try {
   await api("/api?mode=resume");
 
   const result = await finished(job);
+  const history = (await arr("history", { start: 0, limit: 20, category: "tv" })).history.slots;
+  assert.deepEqual(history.find((slot) => slot.nzo_id === job), result);
   assert.equal(result.status, "Completed", result.fail_message);
   assert.equal(result.storage, `/media/incoming/tv/Reconstruction-${job}`);
   assert.equal(result.category, "tv");
+  assert.equal(result.nzb_name, "Reconstruction.nzb");
   assert.equal(result.fail_message, "");
   assert.equal(result.script_line, "");
   assert.equal(result.action_line, "Completed");
@@ -588,9 +630,10 @@ try {
   assert.deepEqual((await api("/api/server-stats")).servers, [{
     host: "news.example.net", port: 563, bytes: 4_500_000_000, articles_ok: 42, articles_missing: 7, errors: 3,
   }]);
-  const zip = new URLSearchParams({ mode: "addurl", name: "https://index.example.net/signed-upload.nzb",
-    nzbname: "Remote secured archive", password: "fixture-pass", cat: "tv", priority: "1", pp: "2" });
-  const secured = (await api(`/api?${zip}`)).nzo_ids[0];
+  const secured = (await arr("addurl", {
+    name: "https://index.example.net/Remote%20secured%20archive.nzb?token=signed%2Ba%26b",
+    password: "fixture-pass", cat: "tv", priority: "-100", pp: "2",
+  })).nzo_ids[0];
   assert.equal((await finished(secured)).status, "Completed");
   assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}/encrypted/` })).objects.length, 1);
   assert.ok(await bucket.head(`tv/Remote secured archive-${secured}/encrypted.zip`));
@@ -691,13 +734,31 @@ try {
   settings.categories.push("movies");
   settings.category_rules = { movies: { directory: "films", priority: 1 } };
   settings.passwords = ["wrong-password", "fixture-pass"];
-  settings.feeds = [{ name: "movies", url: "https://index.example.net/rss.xml",
-    filters: [{ include: "movie", exclude: "sample", category: "movies" }] }];
+  settings.feeds = [{
+    name: "movies", url: "https://index.example.net/rss.xml",
+    filters: [
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "movies" },
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
+      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100, category: "movies" },
+      { action: "require", category_pattern: "^(movies|2040)$" },
+      { action: "reject", title_pattern: "\\bsample\\b" },
+    ],
+  }];
   const signingSecret = randomBytes(32).toString("base64url");
   settings.webhooks = [
     { name: "finished", url: "https://hooks.example.net/events", events: ["completed"], secret: signingSecret },
     { name: "failed", url: "https://hooks.example.net/events", events: ["failed"], secret: signingSecret },
   ];
+  const invalidFeed = structuredClone(settings);
+  invalidFeed.feeds[0].filters[0].title_pattern = "[";
+  const invalidResponse = await request("/api/settings", {
+    method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(invalidFeed),
+  });
+  assert.equal(invalidResponse.status, 400);
+  assert.match((await invalidResponse.json()).error, /regular expression/);
+  const control = await mf.getWorker("control");
+  const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
+  await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const saved = await api("/api/settings");
   assert.equal(saved.password_count, 2);
@@ -716,11 +777,22 @@ try {
   const test = signed(notifications.find(([, payload]) => payload.test));
   assert.equal(test.event, "download.failed");
   assert.equal(test.failure, "Webhook test event");
-  await api("/api/feeds/poll", { method: "POST" });
+  assert.deepEqual(feedRequests, []);
+  async function pollScheduledFeed() {
+    await db.prepare("UPDATE feed_poll SET next_poll = 0").run();
+    await runSweep(Date.now());
+  }
+  await pollScheduledFeed();
   await until(() => rejectedFeedItems.length === 6);
-  await api("/api/feeds/poll", { method: "POST" });
+  const nextPoll = await db.prepare("SELECT next_poll FROM feed_poll").first("next_poll");
+  assert.equal(nextPoll % 900, 0, "automatic polls remain aligned with the cron");
+  await pollScheduledFeed();
   const feed = await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.name === "Fixture Movie"));
   assert.equal(feed.status, "Completed", feed.fail_message);
+  const sized = await until(async () => (await arr("history", { category: "movies" })).history.slots
+    .find((job) => job.name === "Size from Index"));
+  assert.equal(sized.status, "Completed", sized.fail_message);
+  assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
   assert.equal(feed.storage, `/media/incoming/films/Fixture Movie-${feed.nzo_id}`);
   assert.equal(rejectedFeedItems.length, 6);
   assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
@@ -736,10 +808,12 @@ try {
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
   assert.equal(feedEvent.failure, undefined);
-  await api("/api/feeds/poll", { method: "POST" });
+  await pollScheduledFeed();
+  await until(() => feedRequests.filter((path) => path === "/rss.xml").length === 3);
   const passwordJob = await add("Password list", ["zip-list"], 0);
   assert.equal((await finished(passwordJob)).status, "Completed");
   assert.equal((await api("/api?mode=history")).history.slots.filter((job) => job.name === "Fixture Movie").length, 1);
+  assert.deepEqual(feedRequests, ["/rss.xml", "/rss.xml", "/feed.nzb", "/sized.nzb", "/rss.xml"]);
 
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
   const failed = await finished(retry);
@@ -748,7 +822,9 @@ try {
   assert.deepEqual((await staging.list()).objects, []);
   assert.ok(await bucket.head(`_indexes/${retry}.nzb`));
   const failureDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-failed`));
-  assert.equal(signed(failureDelivery).failure, failed.fail_message);
+  const failedEvent = signed(failureDelivery);
+  assert.equal(failedEvent.event, "download.failed");
+  assert.equal(failedEvent.failure, failed.fail_message);
   await api(`/api?mode=retry&value=${retry}`);
   assert.equal((await finished(retry)).status, "Failed");
   retryArticleAvailable = true;
@@ -787,8 +863,6 @@ try {
   const orphanId = `job-${randomBytes(16).toString("base64url")}`;
   const orphans = [`_indexes/${orphanId}.nzb`, `_staging/${orphanId}-d0/file`, "_benchmarks/interrupted"];
   await Promise.all([...orphans, heldArtifact].map((key) => staging.put(key, "fixture")));
-  const control = await mf.getWorker("control");
-  const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
   assert.equal((await runSweep(Date.now())).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
   assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).outcome, "ok");

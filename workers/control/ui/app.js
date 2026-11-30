@@ -564,10 +564,14 @@ function readSchedule(row) {
 
 function addFilter(list, addButton, filter = {}) {
   const row = listRow(list, "filter", addButton, 16, 1);
+  input(row, "filter_action").value = filter.action || "accept";
   input(row, "include").value = filter.include || "";
   input(row, "exclude").value = filter.exclude || "";
+  for (const name of ["title_pattern", "category_pattern", "min_bytes", "max_bytes"]) {
+    input(row, name).value = filter[name] ?? "";
+  }
   categoryOptions(input(row, "feed_category"), filter.category);
-  return input(row, "include");
+  return input(row, "filter_action");
 }
 
 function addIntegration(type, existing) {
@@ -608,8 +612,13 @@ function readFeed(row) {
   return {
     ...integrationFields(row),
     filters: [...row.querySelector(".feed-filters").children].map((filter) => ({
+      action: input(filter, "filter_action").value,
       include: input(filter, "include").value.trim(),
       exclude: input(filter, "exclude").value.trim(),
+      title_pattern: input(filter, "title_pattern").value,
+      category_pattern: input(filter, "category_pattern").value,
+      min_bytes: input(filter, "min_bytes").value === "" ? null : input(filter, "min_bytes").valueAsNumber,
+      max_bytes: input(filter, "max_bytes").value === "" ? null : input(filter, "max_bytes").valueAsNumber,
       category: input(filter, "feed_category").value,
     })),
   };

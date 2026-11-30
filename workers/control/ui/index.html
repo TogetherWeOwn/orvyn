@@ -332,6 +332,7 @@
         <label>Name <input name="integration_name" pattern="[A-Za-z0-9_\-]{1,40}" required></label>
         <label>HTTPS feed URL <input name="integration_url" type="url" spellcheck="false"></label>
       </div>
+      <p>Every Require rule must match. Any Reject match skips the release. The first matching Accept rule assigns its download category.</p>
       <div class="feed-filters"></div>
       <button type="button" class="neutral compact add-filter">Add filter</button>
       <button type="button" class="neutral compact remove-item">Remove feed</button>
@@ -342,9 +343,18 @@
     <fieldset class="server">
       <legend>Filter</legend>
       <div class="form-grid">
+        <label>Action <select name="filter_action">
+          <option value="accept">Accept</option>
+          <option value="reject">Reject</option>
+          <option value="require">Require</option>
+        </select></label>
         <label>Title contains <input name="include" maxlength="128"></label>
         <label>Title excludes <input name="exclude" maxlength="128"></label>
-        <label>Category <select name="feed_category"></select></label>
+        <label>Title regular expression <input name="title_pattern" maxlength="128" spellcheck="false"></label>
+        <label>Feed category regular expression <input name="category_pattern" maxlength="128" spellcheck="false"></label>
+        <label>Minimum release size (bytes) <input name="min_bytes" type="number" min="0" max="9007199254740991" step="1"></label>
+        <label>Maximum release size (bytes) <input name="max_bytes" type="number" min="0" max="9007199254740991" step="1"></label>
+        <label>Download category <select name="feed_category"></select></label>
       </div>
       <button type="button" class="neutral compact remove-item">Remove filter</button>
     </fieldset>

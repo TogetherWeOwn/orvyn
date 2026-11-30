@@ -3,7 +3,7 @@ use std::{future::Future, time::Duration};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::future::{select, Either};
 use nzb_index::NzbDocument;
-use roxmltree::Node;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ use worker::{Delay, Env, Fetch, Method, Request, RequestInit, RequestRedirect, R
 use crate::{
     api::{clean_name, fetch_index, new_job},
     bounded,
-    config::{self, Feed, Settings, Webhook, WebhookEvent},
+    config::{self, Feed, FeedAction, FeedFilter, Settings, Webhook, WebhookEvent},
     coordinator::QueueCoordinator,
     db::{Db, Job},
     error, outbound,
@@ -41,6 +41,8 @@ struct FeedItem {
     identity: String,
     title: String,
     link: String,
+    categories: Vec<String>,
+    size: Option<u64>,
 }
 
 fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
@@ -69,36 +71,158 @@ fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
                 .and_then(|child| child.text())
                 .unwrap_or("")
                 .trim();
-            let link = child("enclosure")
-                .and_then(|child| child.attribute("url"))
-                .or_else(|| {
-                    node.children()
-                        .find(|child| {
-                            child.is_element()
-                                && child.tag_name().name() == "link"
-                                && child.attribute("rel") == Some("enclosure")
-                        })
-                        .and_then(|child| child.attribute("href"))
+            let enclosure = child("enclosure").or_else(|| {
+                node.children().find(|child| {
+                    child.is_element()
+                        && child.tag_name().name() == "link"
+                        && child.attribute("rel") == Some("enclosure")
                 })
+            });
+            let link = enclosure
+                .and_then(|child| child.attribute("url"))
+                .or_else(|| enclosure.and_then(|child| child.attribute("href")))
                 .or_else(|| {
                     child("link").and_then(|child| child.attribute("href").or_else(|| child.text()))
                 })?;
-            let link = base.join(link.trim()).ok()?.to_string();
+            let link = link.trim();
+            if link.is_empty() {
+                return None;
+            }
+            let link = base.join(link).ok()?.to_string();
             if title.is_empty() || title.len() > 1024 || !outbound::valid_url(&link) {
                 return None;
             }
             let identity = child("guid")
                 .or_else(|| child("id"))
-                .and_then(|child: Node<'_, '_>| child.text())
+                .and_then(|child| child.text())
                 .filter(|item| !item.trim().is_empty())
                 .unwrap_or(&link);
+            let attributes = |name| {
+                node.children()
+                    .filter(move |child| {
+                        child.is_element()
+                            && child.tag_name().name() == "attr"
+                            && child.attribute("name") == Some(name)
+                    })
+                    .filter_map(|child| child.attribute("value"))
+            };
+            let categories = node
+                .children()
+                .filter(|child| child.is_element() && child.tag_name().name() == "category")
+                .filter_map(|child| child.attribute("term").or_else(|| child.text()))
+                .chain(attributes("category"))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let size = attributes("size")
+                .chain(enclosure.and_then(|child| child.attribute("length")))
+                .find_map(|size| size.trim().parse::<u64>().ok().filter(|size| *size > 0));
             Some(FeedItem {
                 identity: URL_SAFE_NO_PAD.encode(Sha256::digest(identity.trim())),
                 title: title.into(),
                 link,
+                categories,
+                size,
             })
         })
         .collect())
+}
+
+struct FeedRule<'a> {
+    filter: &'a FeedFilter,
+    include: String,
+    exclude: String,
+    title: Option<Regex>,
+    category: Option<Regex>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RuleMatch {
+    No,
+    Yes,
+    NeedsSize,
+}
+
+impl<'a> FeedRule<'a> {
+    fn new(filter: &'a FeedFilter) -> Result<Self> {
+        Ok(Self {
+            filter,
+            include: filter.include.to_lowercase(),
+            exclude: filter.exclude.to_lowercase(),
+            title: config::feed_pattern(&filter.title_pattern).map_err(error)?,
+            category: config::feed_pattern(&filter.category_pattern).map_err(error)?,
+        })
+    }
+
+    fn matches(&self, item: &FeedItem, title: &str, size: Option<u64>) -> RuleMatch {
+        if !title.contains(&self.include)
+            || (!self.exclude.is_empty() && title.contains(&self.exclude))
+            || self
+                .title
+                .as_ref()
+                .is_some_and(|re| !re.is_match(&item.title))
+            || self
+                .category
+                .as_ref()
+                .is_some_and(|re| !item.categories.iter().any(|category| re.is_match(category)))
+        {
+            return RuleMatch::No;
+        }
+        match size {
+            Some(size)
+                if self.filter.min_bytes.is_some_and(|min| size < min)
+                    || self.filter.max_bytes.is_some_and(|max| size > max) =>
+            {
+                RuleMatch::No
+            }
+            None if self.filter.min_bytes.is_some() || self.filter.max_bytes.is_some() => {
+                RuleMatch::NeedsSize
+            }
+            _ => RuleMatch::Yes,
+        }
+    }
+}
+
+enum FeedSelection<'a> {
+    Skip,
+    FetchForSize,
+    Accept(&'a str),
+}
+
+fn select_item<'a>(
+    item: &FeedItem,
+    rules: &[FeedRule<'a>],
+    size: Option<u64>,
+) -> FeedSelection<'a> {
+    let title = item.title.to_lowercase();
+    let mut accept = None;
+    let mut needs_size = false;
+    let mut size_dependent_accept = false;
+    for rule in rules {
+        let matched = rule.matches(item, &title, size);
+        match (rule.filter.action, matched) {
+            (FeedAction::Reject, RuleMatch::Yes) | (FeedAction::Require, RuleMatch::No) => {
+                return FeedSelection::Skip;
+            }
+            (FeedAction::Accept, RuleMatch::Yes) => {
+                accept.get_or_insert(rule.filter.category.as_str());
+            }
+            (FeedAction::Accept, RuleMatch::NeedsSize) if accept.is_none() => {
+                // An earlier accept may assign a different category.
+                size_dependent_accept = true;
+            }
+            (FeedAction::Require | FeedAction::Reject, RuleMatch::NeedsSize) => needs_size = true,
+            _ => {}
+        }
+    }
+    if accept.is_none() && !size_dependent_accept {
+        FeedSelection::Skip
+    } else if needs_size || size_dependent_accept {
+        FeedSelection::FetchForSize
+    } else {
+        accept.map_or(FeedSelection::Skip, FeedSelection::Accept)
+    }
 }
 
 async fn poll_feed(
@@ -119,45 +243,31 @@ async fn poll_feed(
     let rules = feed
         .filters
         .iter()
-        .map(|rule| {
-            (
-                rule.include.to_lowercase(),
-                rule.exclude.to_lowercase(),
-                rule.category.as_str(),
-            )
-        })
-        .collect::<Vec<_>>();
+        .map(FeedRule::new)
+        .collect::<Result<Vec<_>>>()?;
     let mut fetched = 0;
     for item in items {
-        let text = item.title.to_lowercase();
-        let Some((_, _, category)) = rules.iter().find(|(include, exclude, _)| {
-            text.contains(include) && (exclude.is_empty() || !text.contains(exclude))
-        }) else {
-            continue;
-        };
-        let seen: Option<u64> = db
-            .sql(
-                "SELECT seen FROM feed_items WHERE feed = ? AND item = ?
-                 AND (retry_after = 0 OR retry_after > unixepoch())",
-                &[feed_id.as_str().into(), item.identity.as_str().into()],
-            )?
-            .first(Some("seen"))
-            .await?;
-        if seen.is_some() {
+        let selection = select_item(&item, &rules, item.size);
+        if matches!(selection, FeedSelection::Skip) {
             continue;
         }
         if fetched == 6 {
             break;
         }
-        fetched += 1;
         let item_key = [feed_id.as_str().into(), item.identity.as_str().into()];
         // Reserve this attempt before fetching. Unavailable entries should
         // yield the next poll's fetch budget to other entries.
-        db.sql(
+        let reserved: Option<u64> = db.sql(
             "INSERT INTO feed_items (feed, item, retry_after) VALUES (?, ?, unixepoch() + 3600)
-             ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), retry_after = excluded.retry_after",
+             ON CONFLICT(feed, item) DO UPDATE SET seen = unixepoch(), retry_after = excluded.retry_after
+             WHERE feed_items.retry_after != 0 AND feed_items.retry_after <= unixepoch()
+             RETURNING retry_after",
             &item_key,
-        )?.run().await?;
+        )?.first(Some("retry_after")).await?;
+        if reserved.is_none() {
+            continue;
+        }
+        fetched += 1;
         let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
             continue;
         };
@@ -165,6 +275,13 @@ async fn poll_feed(
             continue;
         };
         let Ok(index) = NzbDocument::parse(&xml) else {
+            continue;
+        };
+        let selection = match selection {
+            FeedSelection::FetchForSize => select_item(&item, &rules, Some(index.total_bytes())),
+            selection => selection,
+        };
+        let FeedSelection::Accept(category) = selection else {
             continue;
         };
         let name = [item.title.as_str(), filename.as_str(), "Download"]
@@ -213,7 +330,7 @@ async fn poll_feed(
 pub async fn poll(queue: &QueueCoordinator, env: &Env, db: &Db) -> Result<bool> {
     let due: Option<u64> =
         db.0.prepare(
-            "UPDATE feed_poll SET next_poll = unixepoch() + 900
+            "UPDATE feed_poll SET next_poll = (unixepoch() / 900 + 1) * 900
         WHERE id = 1 AND next_poll <= unixepoch() RETURNING next_poll",
         )
         .first(Some("next_poll"))

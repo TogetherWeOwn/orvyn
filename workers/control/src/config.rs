@@ -166,9 +166,41 @@ pub struct Feed {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct FeedFilter {
+    pub action: FeedAction,
     pub include: String,
     pub exclude: String,
+    pub title_pattern: String,
+    pub category_pattern: String,
+    pub min_bytes: Option<u64>,
+    pub max_bytes: Option<u64>,
     pub category: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedAction {
+    #[default]
+    Accept,
+    Reject,
+    Require,
+}
+
+pub(crate) fn feed_pattern(
+    pattern: &str,
+) -> std::result::Result<Option<regex::Regex>, &'static str> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    if pattern.len() > 128 {
+        return Err("Use RSS patterns of at most 128 bytes");
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(128 * 1024)
+        .build()
+        .map(Some)
+        .map_err(|_| "Use a valid, bounded regular expression for RSS titles and categories")
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -457,6 +489,22 @@ impl Settings {
                 })
             {
                 return Err("Use up to 16 filters per feed with configured categories");
+            }
+            for rule in &feed.filters {
+                feed_pattern(&rule.title_pattern)?;
+                feed_pattern(&rule.category_pattern)?;
+                if rule
+                    .min_bytes
+                    .zip(rule.max_bytes)
+                    .is_some_and(|(min, max)| min > max)
+                    || rule
+                        .min_bytes
+                        .into_iter()
+                        .chain(rule.max_bytes)
+                        .any(|size| size > 9_007_199_254_740_991)
+                {
+                    return Err("Use ordered RSS size limits between 0 and 9007199254740991 bytes");
+                }
             }
         }
         if self.webhooks.iter().any(|hook| {
