@@ -27,6 +27,7 @@ const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
+const MAX_FRAME: usize = 4 + MAX_METADATA;
 
 #[derive(Serialize, Deserialize)]
 struct Batch {
@@ -121,9 +122,10 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     }
     let bytes = bounded(
         response.stream()?,
-        batch.ids.len() * ARTICLE_BYTES + MAX_METADATA,
+        batch.ids.len() * ARTICLE_BYTES + MAX_FRAME,
     )
     .await?;
+    drop(response);
     let (raw, mut payload) = unpack_batch::<RawEnvelope>(&bytes)?;
     if raw.batch.articles.len() != batch.ids.len() {
         return Err(error("invalid raw article count"));
@@ -154,6 +156,8 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     if !payload.is_empty() {
         return Err(error("unexpected raw article data"));
     }
+    // Release the wire buffer before assembling a second response of similar size.
+    drop(bytes);
     if db.record_server_stats(server, &counters).await.is_err() {
         worker::console_warn!("Could not update per-server download counters");
     }
@@ -449,7 +453,7 @@ async fn fetch_batch(
     if result.status_code() != 200 {
         return Err(error("article service unavailable"));
     }
-    let bytes = bounded(result.stream()?, ids.len() * ARTICLE_BYTES + MAX_METADATA).await?;
+    let bytes = bounded(result.stream()?, ids.len() * ARTICLE_BYTES + MAX_FRAME).await?;
     let (envelope, mut payload) = unpack_batch::<Envelope<ArticleMeta>>(&bytes)?;
     if envelope.articles.len() != ids.len() {
         return Err(error("invalid article count"));
@@ -595,6 +599,9 @@ impl ArticleSource<'_> {
                     retry_batch(source, index, &ids).await
                 }))
                 .await;
+                if self.cancel.is_cancelled() {
+                    return Err(StorageError::Cancelled);
+                }
                 let mut wire_bytes = 0u64;
                 for (positions, response) in wave.chunks(batch).zip(responses) {
                     wire_bytes += response.bytes;
