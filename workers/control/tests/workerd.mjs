@@ -223,7 +223,7 @@ async function outbound(request) {
       rejectedFeedItems.push(url.pathname);
       return new Response(null, { status: 503 });
     }
-    if (url.pathname === "/rss.xml") {
+    if (["/rss.xml", "/disabled.xml"].includes(url.pathname)) {
       feedRequests.push(url.pathname);
       return new Response(`<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
         ${Array.from({ length: 6 }, (_, i) => `<item><title>Unavailable Movie ${i}</title><guid>unavailable-${i}</guid><category>Movies</category><enclosure url="/unavailable-${i}.nzb" length="1000000"/></item>`).join("")}
@@ -500,6 +500,8 @@ try {
   const html = await shell.text();
   assert.ok(html.includes(`nonce="${nonce}" src="/app.js"`));
   assert.match(html, /Fixture &lt;Worker&gt;/);
+  assert.match(html, /Sonarr and Radarr/);
+  assert.match(html, /Preview saved feed/);
   assert.match(policy, /frame-ancestors 'none'/);
   assert.match(policy, /style-src 'self'/);
   assert.equal(shell.headers.get("x-frame-options"), "DENY");
@@ -568,12 +570,17 @@ try {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
   const settings = await api("/api/settings");
   assert.equal(settings.servers[1].login.password, "");
+  assert.equal(settings.feed_poll_minutes, 15);
   assert.match((await arr("version")).version, /^\d+\.\d+\.\d+$/);
   assert.deepEqual(await arr("get_cats"), { categories: ["*", "tv"] });
   const { config: arrConfig } = await arr("get_config");
   assert.equal(arrConfig.misc.complete_dir, "/media/incoming");
   assert.equal(arrConfig.categories.find((category) => category.name === "tv").dir, "tv");
   assert.deepEqual(arrConfig.sorters, []);
+  assert.deepEqual(await api("/api/media-client"), {
+    api_path: "/api", completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
+  });
+  assert.equal((await request("/api/media-client")).status, 401);
   const wrongKey = await request("/api?mode=get_config&apikey=wrong&output=json");
   assert.equal(wrongKey.status, 401);
   assert.equal((await wrongKey.json()).status, false);
@@ -940,27 +947,43 @@ try {
   settings.category_rules = { movies: { directory: "films", priority: 1 } };
   settings.passwords = ["wrong-password", "fixture-pass"];
   settings.feeds = [{
-    name: "movies", url: "https://index.example.net/rss.xml",
+    name: "movies", url: "https://index.example.net/rss.xml?token=fixture-feed-token",
+    category: "movies", priority: 1, post_processing: 0, prefer_filename: true,
     filters: [
-      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "movies" },
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
       { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
-      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100, category: "movies" },
+      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100 },
       { action: "require", category_pattern: "^(movies|2040)$" },
       { action: "reject", title_pattern: "\\bsample\\b" },
+      { action: "reject", disabled: true },
     ],
+  }, {
+    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, filters: [{}],
   }];
+  // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
+  const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
+  settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
   const signingSecret = randomBytes(32).toString("base64url");
   settings.webhooks = [
-    { name: "finished", url: "https://hooks.example.net/events", events: ["completed"], secret: signingSecret },
+    { name: "finished", url: "https://hooks.example.net/events", events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
     { name: "failed", url: "https://hooks.example.net/events", events: ["failed"], secret: signingSecret },
+    { name: "tv-only", url: "https://hooks.example.net/events", events: ["completed"], categories: ["tv"], secret: signingSecret },
+    { name: "muted", url: "https://hooks.example.net/events", events: ["completed"], enabled: false, secret: signingSecret },
   ];
-  const invalidFeed = structuredClone(settings);
-  invalidFeed.feeds[0].filters[0].title_pattern = "[";
-  const invalidResponse = await request("/api/settings", {
-    method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(invalidFeed),
-  });
-  assert.equal(invalidResponse.status, 400);
-  assert.match((await invalidResponse.json()).error, /regular expression/);
+  for (const [change, message] of [
+    [(config) => { config.feeds[0].filters[0].title_pattern = "["; }, /regular expression/],
+    [(config) => { config.feed_poll_minutes = 16; }, /poll interval/],
+    [(config) => { config.feeds[0].post_processing = 4; }, /processing level/],
+    [(config) => { config.webhooks[0].categories = ["unknown"]; }, /categories for webhooks/],
+  ]) {
+    const invalid = structuredClone(settings);
+    change(invalid);
+    const response = await request("/api/settings", {
+      method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(invalid),
+    });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, message);
+  }
   const control = await mf.getWorker("control");
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
   await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
@@ -969,9 +992,22 @@ try {
   assert.equal(saved.password_count, 2);
   assert.equal(saved.passwords, null);
   assert.equal(saved.feeds[0].url, "");
+  assert.ok(saved.feeds[0].enabled, "legacy feeds default to enabled");
+  assert.equal(saved.feeds[1].enabled, false);
+  assert.equal(saved.feeds[0].category, "movies");
+  assert.equal(saved.feeds[0].prefer_filename, true);
+  assert.equal(saved.feeds[0].filters[0].post_processing, 1);
+  assert.equal(saved.feeds[0].filters.at(-1).disabled, true);
+  assert.equal(saved.feed_poll_minutes, settings.feed_poll_minutes);
   assert.equal(saved.webhooks[0].url, "");
   assert.equal(saved.webhooks[0].secret, undefined);
+  assert.deepEqual(saved.webhooks[0].categories, ["movies", "tv"]);
+  assert.equal(saved.webhooks[3].enabled, false);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(saved) });
+  const sealed = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
+  assert.ok(!sealed.includes(signingSecret) && !sealed.includes("fixture-feed-token"));
+  const { categories: mappings } = await api("/api/media-client");
+  assert.equal(mappings.find(({ name }) => name === "movies").dir, "films");
   function signed([idempotencyKey, payload, signature, body]) {
     assert.ok(idempotencyKey);
     assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
@@ -982,23 +1018,49 @@ try {
   const test = signed(notifications.find(([, payload]) => payload.test));
   assert.equal(test.event, "download.failed");
   assert.equal(test.failure, "Webhook test event");
+  await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name: "muted", event: "completed" }) });
+  assert.equal(signed(notifications.at(-1)).event, "download.completed");
+  assert.equal(notifications.at(-1)[1].test, true);
+  const quietPreview = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name: "quiet" }) });
+  assert.deepEqual(quietPreview.entries.find(({ title }) => title === "Fixture Movie"), {
+    title: "Fixture Movie", result: "accepted", category: "default",
+  });
+  const { entries } = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name: "movies" }) });
+  const decisions = Object.fromEntries(entries.map((entry) => [entry.title, entry]));
+  assert.equal(decisions["Fixture Movie"].category, "movies");
+  assert.equal(decisions["Fixture Movie sample"].result, "rejected");
+  assert.equal(decisions["Fixture Movie category"].result, "required_rule_failed");
+  assert.equal(decisions["Size from Index"].result, "needs_size");
+  assert.ok(!JSON.stringify(entries).includes(".nzb"));
+  assert.equal(await db.prepare("SELECT count(*) AS count FROM feed_items").first("count"), 0);
+  assert.deepEqual(feedRequests.splice(0), ["/disabled.xml", "/rss.xml"]);
+  const unknownFeed = await request("/api/feeds/preview", {
+    method: "POST", headers: { "X-API-Key": key }, body: JSON.stringify({ name: "missing" }),
+  });
+  assert.equal(unknownFeed.status, 404);
+  await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() - 1").run();
+  await runSweep(Date.now());
   assert.deepEqual(feedRequests, []);
   async function pollScheduledFeed() {
     await db.prepare("UPDATE feed_poll SET next_poll = 0").run();
     await runSweep(Date.now());
   }
-  await pollScheduledFeed();
+  await api("/api/feeds/poll", { method: "POST" });
   await until(() => rejectedFeedItems.length === 6);
   const nextPoll = await db.prepare("SELECT next_poll FROM feed_poll").first("next_poll");
   assert.equal(nextPoll % 900, 0, "automatic polls remain aligned with the cron");
   await pollScheduledFeed();
-  const feed = await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.name === "Fixture Movie"));
+  const feed = await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.name === "feed"));
   assert.equal(feed.status, "Completed", feed.fail_message);
   const sized = await until(async () => (await arr("history", { category: "movies" })).history.slots
-    .find((job) => job.name === "Size from Index"));
+    .find((job) => job.name === "sized"));
   assert.equal(sized.status, "Completed", sized.fail_message);
   assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
-  assert.equal(feed.storage, `/media/incoming/films/Fixture Movie-${feed.nzo_id}`);
+  assert.equal(feed.storage, `/media/incoming/films/feed-${feed.nzo_id}`);
+  for (const [job, priority, post_processing] of [[feed, 2, 1], [sized, 1, 0]]) {
+    assert.deepEqual(await db.prepare("SELECT priority, post_processing FROM jobs WHERE id = ?").bind(job.nzo_id).first(),
+      { priority, post_processing });
+  }
   assert.equal(rejectedFeedItems.length, 6);
   assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
   await until(() => notifications.find(([, payload]) => payload.id === feed.nzo_id));
@@ -1006,9 +1068,9 @@ try {
   const feedEvent = signed(feedDelivery);
   assert.equal(feedDelivery[0], `${feed.nzo_id}-finished`);
   assert.equal(feedEvent.event, "download.completed");
-  assert.equal(feedEvent.name, "Fixture Movie");
+  assert.equal(feedEvent.name, "feed");
   assert.equal(feedEvent.category, "movies");
-  assert.equal(feedEvent.output_prefix, `films/Fixture Movie-${feed.nzo_id}`);
+  assert.equal(feedEvent.output_prefix, `films/feed-${feed.nzo_id}`);
   assert.equal(feedEvent.output, feed.storage);
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
@@ -1017,7 +1079,9 @@ try {
   await until(() => feedRequests.filter((path) => path === "/rss.xml").length === 3);
   const passwordJob = await add("Password list", ["zip-list"], 0);
   assert.equal((await finished(passwordJob)).status, "Completed");
-  assert.equal((await api("/api?mode=history")).history.slots.filter((job) => job.name === "Fixture Movie").length, 1);
+  await until(() => notifications.find(([delivery]) => delivery === `${passwordJob}-tv-only`));
+  assert.ok(notifications.every(([delivery]) => delivery !== `${feed.nzo_id}-tv-only` && !delivery.endsWith("-muted")));
+  assert.equal((await api("/api?mode=history")).history.slots.filter((job) => job.name === "feed").length, 1);
   assert.deepEqual(feedRequests, ["/rss.xml", "/rss.xml", "/feed.nzb", "/sized.nzb", "/rss.xml"]);
 
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });

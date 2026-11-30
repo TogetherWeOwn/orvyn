@@ -185,9 +185,9 @@ impl<'a> FeedRule<'a> {
 }
 
 enum FeedSelection<'a> {
-    Skip,
+    Skip(&'static str),
     FetchForSize,
-    Accept(&'a str),
+    Accept(&'a FeedFilter),
 }
 
 fn select_item<'a>(
@@ -202,11 +202,14 @@ fn select_item<'a>(
     for rule in rules {
         let matched = rule.matches(item, &title, size);
         match (rule.filter.action, matched) {
-            (FeedAction::Reject, RuleMatch::Yes) | (FeedAction::Require, RuleMatch::No) => {
-                return FeedSelection::Skip;
+            (FeedAction::Reject, RuleMatch::Yes) => {
+                return FeedSelection::Skip("rejected");
+            }
+            (FeedAction::Require, RuleMatch::No) => {
+                return FeedSelection::Skip("required_rule_failed");
             }
             (FeedAction::Accept, RuleMatch::Yes) => {
-                accept.get_or_insert(rule.filter.category.as_str());
+                accept.get_or_insert(rule.filter);
             }
             (FeedAction::Accept, RuleMatch::NeedsSize) if accept.is_none() => {
                 // An earlier accept may assign a different category.
@@ -217,12 +220,55 @@ fn select_item<'a>(
         }
     }
     if accept.is_none() && !size_dependent_accept {
-        FeedSelection::Skip
+        FeedSelection::Skip("no_accept_rule")
     } else if needs_size || size_dependent_accept {
         FeedSelection::FetchForSize
     } else {
-        accept.map_or(FeedSelection::Skip, FeedSelection::Accept)
+        accept.map_or(FeedSelection::Skip("no_accept_rule"), FeedSelection::Accept)
     }
+}
+
+fn feed_category<'a>(feed: &'a Feed, filter: &'a FeedFilter) -> &'a str {
+    [filter.category.as_str(), feed.category.as_str()]
+        .into_iter()
+        .find(|category| !category.is_empty())
+        .unwrap_or("default")
+}
+
+async fn fetch_feed(feed: &Feed) -> Result<Vec<FeedItem>> {
+    timed(async {
+        let (base, mut response) = outbound::get(&feed.url).await?;
+        let bytes = bounded(response.stream()?, MAX_FEED_BYTES).await?;
+        let xml = std::str::from_utf8(&bytes).map_err(|_| error("feed must be UTF-8"))?;
+        items(xml, &base)
+    })
+    .await
+}
+
+fn feed_rules(feed: &Feed) -> Result<Vec<FeedRule<'_>>> {
+    feed.filters
+        .iter()
+        .filter(|filter| !filter.disabled)
+        .map(FeedRule::new)
+        .collect()
+}
+
+pub async fn preview_feed(feed: &Feed) -> Result<Value> {
+    let items = fetch_feed(feed).await?;
+    let rules = feed_rules(feed)?;
+    let entries: Vec<_> = items
+        .iter()
+        .take(25)
+        .map(|item| {
+            let (result, category) = match select_item(item, &rules, item.size) {
+                FeedSelection::Skip(reason) => (reason, None),
+                FeedSelection::FetchForSize => ("needs_size", None),
+                FeedSelection::Accept(filter) => ("accepted", Some(feed_category(feed, filter))),
+            };
+            json!({"title": item.title, "result": result, "category": category})
+        })
+        .collect();
+    Ok(json!({"entries": entries, "truncated": items.len() > entries.len()}))
 }
 
 async fn poll_feed(
@@ -232,23 +278,12 @@ async fn poll_feed(
     feed: &Feed,
 ) -> Result<()> {
     let feed_id = URL_SAFE_NO_PAD.encode(Sha256::digest(feed.url.as_bytes()));
-    let items = timed(async {
-        let (base, mut response) = outbound::get(&feed.url).await?;
-        let bytes = bounded(response.stream()?, MAX_FEED_BYTES).await?;
-        let xml = std::str::from_utf8(&bytes).map_err(|_| error("feed must be UTF-8"))?;
-        items(xml, &base)
-    })
-    .await?;
-
-    let rules = feed
-        .filters
-        .iter()
-        .map(FeedRule::new)
-        .collect::<Result<Vec<_>>>()?;
+    let items = fetch_feed(feed).await?;
+    let rules = feed_rules(feed)?;
     let mut fetched = 0;
     for item in items {
         let selection = select_item(&item, &rules, item.size);
-        if matches!(selection, FeedSelection::Skip) {
+        if matches!(selection, FeedSelection::Skip(_)) {
             continue;
         }
         if fetched == 6 {
@@ -281,23 +316,25 @@ async fn poll_feed(
             FeedSelection::FetchForSize => select_item(&item, &rules, Some(index.total_bytes())),
             selection => selection,
         };
-        let FeedSelection::Accept(category) = selection else {
+        let FeedSelection::Accept(filter) = selection else {
             continue;
         };
-        let name = [item.title.as_str(), filename.as_str(), "Download"]
+        let mut names = [item.title.as_str(), filename.as_str(), "Download"];
+        if feed.prefer_filename {
+            names.swap(0, 1);
+        }
+        let name = names
             .into_iter()
             .map(clean_name)
             .find(|name| !name.is_empty())
             .expect("default title is valid");
-        let category = if category.is_empty() {
-            "default"
-        } else {
-            category
-        };
-        let priority = settings
-            .category_rules
-            .get(category)
-            .map_or(0, |rule| rule.priority);
+        let category = feed_category(feed, filter);
+        let priority = filter.priority.or(feed.priority).unwrap_or_else(|| {
+            settings
+                .category_rules
+                .get(category)
+                .map_or(0, |rule| rule.priority)
+        });
         let Ok(mut job) = new_job(
             xml,
             &index,
@@ -308,6 +345,10 @@ async fn poll_feed(
         ) else {
             continue;
         };
+        job.post_processing = filter
+            .post_processing
+            .or(feed.post_processing)
+            .unwrap_or_else(crate::coordinator::default_post_processing);
         let mut identity = Sha256::new();
         identity.update(feed_id.as_bytes());
         identity.update(item.identity.as_bytes());
@@ -327,22 +368,25 @@ async fn poll_feed(
     Ok(())
 }
 
-pub async fn poll(queue: &QueueCoordinator, env: &Env, db: &Db) -> Result<bool> {
-    let due: Option<u64> =
-        db.0.prepare(
+pub async fn poll(queue: &QueueCoordinator, db: &Db, settings: &Settings) -> Result<bool> {
+    // Reserve the current UTC quarter-hour. Zero also admits an explicit poll outside the interval.
+    let due: Option<u64> = db
+        .sql(
             "UPDATE feed_poll SET next_poll = (unixepoch() / 900 + 1) * 900
-        WHERE id = 1 AND next_poll <= unixepoch() RETURNING next_poll",
-        )
+         WHERE id = 1 AND next_poll <= unixepoch()
+           AND (next_poll = 0 OR (unixepoch() / 900) % ? = 0) RETURNING next_poll",
+            &[u16::max(settings.feed_poll_minutes / 15, 1).into()],
+        )?
         .first(Some("next_poll"))
         .await?;
     if due.is_none() {
         return Ok(false);
     }
-    let settings = config::current(env, db).await?;
     let work = settings
         .feeds
         .iter()
-        .map(|feed| poll_feed(queue, db, &settings, feed));
+        .filter(|feed| feed.enabled)
+        .map(|feed| poll_feed(queue, db, settings, feed));
     let results = futures_util::future::join_all(work).await;
     if results.iter().any(Result::is_err) {
         worker::console_error!("One or more RSS feeds could not be processed");
@@ -350,7 +394,7 @@ pub async fn poll(queue: &QueueCoordinator, env: &Env, db: &Db) -> Result<bool> 
     db.0.prepare("DELETE FROM feed_items WHERE seen < unixepoch() - 7776000")
         .run()
         .await?;
-    Ok(!settings.feeds.is_empty())
+    Ok(!results.is_empty())
 }
 
 #[derive(Deserialize)]

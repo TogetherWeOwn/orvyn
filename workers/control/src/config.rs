@@ -164,6 +164,16 @@ pub struct Feed {
     pub name: String,
     #[serde(default)]
     pub url: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub post_processing: Option<u8>,
+    #[serde(default)]
+    pub prefer_filename: bool,
     pub filters: Vec<FeedFilter>,
 }
 
@@ -171,6 +181,7 @@ pub struct Feed {
 #[serde(default)]
 pub struct FeedFilter {
     pub action: FeedAction,
+    pub disabled: bool,
     pub include: String,
     pub exclude: String,
     pub title_pattern: String,
@@ -178,6 +189,8 @@ pub struct FeedFilter {
     pub min_bytes: Option<u64>,
     pub max_bytes: Option<u64>,
     pub category: String,
+    pub priority: Option<i32>,
+    pub post_processing: Option<u8>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -213,6 +226,10 @@ pub struct Webhook {
     #[serde(default)]
     pub url: String,
     #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default = "enabled")]
     pub completed: bool,
     #[serde(default = "enabled")]
     pub failed: bool,
@@ -230,6 +247,12 @@ pub enum WebhookEvent {
 }
 
 impl Webhook {
+    pub fn subscribes(&self, event: WebhookEvent, category: &str) -> bool {
+        self.enabled
+            && self.sends(event)
+            && (self.categories.is_empty() || self.categories.iter().any(|name| name == category))
+    }
+
     pub fn sends(&self, event: WebhookEvent) -> bool {
         self.events.as_ref().map_or_else(
             || match event {
@@ -309,6 +332,10 @@ fn enabled() -> bool {
     true
 }
 
+const fn default_feed_poll_minutes() -> u16 {
+    15
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Settings {
     pub servers: Vec<Server>,
@@ -319,6 +346,8 @@ pub struct Settings {
     pub category_rules: BTreeMap<String, CategoryRule>,
     #[serde(default)]
     pub feeds: Vec<Feed>,
+    #[serde(default = "default_feed_poll_minutes")]
+    pub feed_poll_minutes: u16,
     #[serde(default)]
     pub webhooks: Vec<Webhook>,
     #[serde(default)]
@@ -370,6 +399,7 @@ impl Default for Settings {
             categories: ["tv", "movies", "music"].map(str::to_owned).into(),
             category_rules: BTreeMap::new(),
             feeds: Vec::new(),
+            feed_poll_minutes: default_feed_poll_minutes(),
             webhooks: Vec::new(),
             passwords: None,
             password_count: 0,
@@ -571,6 +601,11 @@ impl Settings {
         if self.feeds.len() > 8 || self.webhooks.len() > 4 {
             return Err("Configure up to eight feeds and four webhooks");
         }
+        if !(15..=1440).contains(&self.feed_poll_minutes)
+            || !self.feed_poll_minutes.is_multiple_of(15)
+        {
+            return Err("Set the RSS poll interval to a multiple of 15 minutes, up to one day");
+        }
         let mut names = BTreeSet::new();
         for (name, url) in self
             .feeds
@@ -583,15 +618,23 @@ impl Settings {
             }
         }
         for feed in &self.feeds {
+            let valid_defaults = |category: &str, priority: Option<i32>, processing: Option<u8>| {
+                (category.is_empty() || self.categories.iter().any(|name| name == category))
+                    && priority.is_none_or(|priority| (-2..=3).contains(&priority))
+                    && processing.is_none_or(|level| level <= 3)
+            };
+            if !valid_defaults(&feed.category, feed.priority, feed.post_processing) {
+                return Err("Use a configured RSS category, valid priority and processing level");
+            }
             if feed.filters.is_empty()
                 || feed.filters.len() > 16
                 || feed.filters.iter().any(|rule| {
                     rule.include.len() > 128
                         || rule.exclude.len() > 128
-                        || !(rule.category.is_empty() || self.categories.contains(&rule.category))
+                        || !valid_defaults(&rule.category, rule.priority, rule.post_processing)
                 })
             {
-                return Err("Use up to 16 filters per feed with configured categories");
+                return Err("Use 1 to 16 RSS filters with valid categories, priorities and processing levels");
             }
             for rule in &feed.filters {
                 feed_pattern(&rule.title_pattern)?;
@@ -619,6 +662,15 @@ impl Settings {
                     .is_some_and(|secret| secret.len() > 256)
         }) {
             return Err("Select webhook events and use a secret of at most 256 bytes");
+        }
+        if self.webhooks.iter().any(|hook| {
+            hook.categories.len() > 40
+                || hook
+                    .categories
+                    .iter()
+                    .any(|category| category != "default" && !self.categories.contains(category))
+        }) {
+            return Err("Choose configured categories for webhooks");
         }
         Ok(())
     }
