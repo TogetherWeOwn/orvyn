@@ -51,6 +51,24 @@ pub struct QueueStats {
     pub active_id: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct ServerStats {
+    host: String,
+    port: u16,
+    bytes: u64,
+    articles_ok: u64,
+    articles_missing: u64,
+    errors: u64,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct ServerCounters {
+    pub bytes: u32,
+    pub articles_ok: u32,
+    pub articles_missing: u32,
+    pub errors: u32,
+}
+
 pub struct Db(pub D1Database);
 
 pub const QUEUE_ORDER: &str = "priority DESC, queue_position IS NULL, queue_position, sequence";
@@ -97,6 +115,38 @@ impl Db {
             .first::<Limit>(None)
             .await?
             .and_then(|row| row.speed_limit))
+    }
+
+    pub async fn record_server_stats(
+        &self,
+        server: &crate::config::Server,
+        counters: &ServerCounters,
+    ) -> Result<()> {
+        self.sql(
+            "INSERT INTO server_stats (host, port, bytes, articles_ok, articles_missing, errors)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (host, port) DO UPDATE SET
+             bytes = bytes + excluded.bytes, articles_ok = articles_ok + excluded.articles_ok,
+             articles_missing = articles_missing + excluded.articles_missing, errors = errors + excluded.errors",
+            &[
+                server.host_key().into(),
+                server.port.into(),
+                counters.bytes.into(),
+                counters.articles_ok.into(),
+                counters.articles_missing.into(),
+                counters.errors.into(),
+            ],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    pub async fn server_stats(&self) -> Result<Vec<ServerStats>> {
+        self.0
+            .prepare("SELECT * FROM server_stats ORDER BY host, port")
+            .all()
+            .await?
+            .results()
     }
 
     pub async fn queue_stats(&self, category: &str) -> Result<QueueStats> {

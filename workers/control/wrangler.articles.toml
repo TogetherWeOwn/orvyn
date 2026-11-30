@@ -21,3 +21,11 @@ command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release --no-op
 binding = "DB"
 database_name = "nzb-control"
 database_id = "9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5"
+
+[[durable_objects.bindings]]
+name = "PROVIDERS"
+class_name = "ProviderConnections"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProviderConnections"]

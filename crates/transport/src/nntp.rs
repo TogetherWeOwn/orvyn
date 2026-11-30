@@ -185,6 +185,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         &mut self,
         requests: &[Request<'_>],
     ) -> Result<Vec<Result<Response, Error>>, Error> {
+        let mut results = Vec::with_capacity(requests.len().min(self.limits.pipeline_depth));
+        self.pipeline_into(requests, &mut results).await?;
+        Ok(results)
+    }
+
+    /// Appends complete replies in order, including any received before a fatal error.
+    pub async fn pipeline_into(
+        &mut self,
+        requests: &[Request<'_>],
+        results: &mut Vec<Result<Response, Error>>,
+    ) -> Result<(), Error> {
         if requests.len() > self.limits.pipeline_depth {
             return Err(Error::BatchTooLarge);
         }
@@ -208,7 +219,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             batch.extend_from_slice(b"\r\n");
         }
         let mut wire = self.wire.take().ok_or(Error::Closed)?;
-        let mut results = Vec::with_capacity(requests.len());
         if !batch.is_empty() {
             wire.write(&batch).await?;
             for request in requests {
@@ -233,7 +243,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             }
         }
         self.wire = Some(wire);
-        Ok(results)
+        Ok(())
     }
 
     /// Sends QUIT, reads its response, and shuts down the stream.
@@ -517,6 +527,47 @@ mod tests {
             assert_eq!(client.pipeline(&[request]).await, Err(Error::Closed));
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn keeps_complete_replies_before_a_fatal_pipeline_error() {
+        let (stream, mut peer) = duplex(128);
+        let task = tokio::spawn(async move {
+            open(&mut peer).await;
+            expect(&mut peer, b"BODY <a>\r\nBODY <b>\r\nBODY <c>\r\n").await;
+            peer.write_all(b"222 body\r\ndata\r\n.\r\n430 missing\r\n222 body\r\n")
+                .await
+                .unwrap();
+        });
+        let mut client = Client::connect(stream, None, Limits::default())
+            .await
+            .unwrap();
+        let mut replies = Vec::new();
+        assert_eq!(
+            client
+                .pipeline_into(
+                    &[
+                        Request::Body("<a>"),
+                        Request::Body("<b>"),
+                        Request::Body("<c>")
+                    ],
+                    &mut replies,
+                )
+                .await,
+            Err(Error::Io(io::ErrorKind::UnexpectedEof)),
+        );
+        assert_eq!(
+            replies,
+            [
+                Ok(Response::Body(b"data\r\n".to_vec())),
+                Err(Error::Unavailable(430))
+            ],
+        );
+        assert_eq!(
+            client.pipeline(&[Request::Body("<c>")]).await,
+            Err(Error::Closed)
+        );
+        task.await.unwrap();
     }
 
     #[tokio::test]

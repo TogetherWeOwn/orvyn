@@ -22,6 +22,8 @@ pub struct NewJob {
     pub category: String,
     pub priority: i32,
     pub bytes: u64,
+    #[serde(default)]
+    pub posted_at: u64,
     pub xml: String,
     #[serde(default)]
     pub fingerprint: Option<String>,
@@ -184,11 +186,11 @@ impl QueueCoordinator {
     pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
         let id = job.id.as_str();
         let inserted = db.sql(
-            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing)
-             VALUES (?, ?, ?, ?, ?, 'ingesting', 1, ?, ?, ?)",
+            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at)
+             VALUES (?, ?, ?, ?, ?, 'ingesting', 1, ?, ?, ?, ?)",
             &[id.into(), job.name.into(), job.category.into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-              job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into), job.post_processing.into()],
+              job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into), job.post_processing.into(), (job.posted_at as f64).into()],
         )?.run().await?;
         if !changed(inserted)? {
             return Ok(false);
@@ -270,8 +272,15 @@ impl QueueCoordinator {
 
         let pending_notifications = integrations::deliver(&self.env, db).await?;
         let polled = integrations::poll(self, &self.env, db).await?;
-        let (manual_pause, bandwidth) =
-            futures_util::try_join!(db.paused(), config::live_bandwidth(&self.env, db))?;
+        let (manual_pause, settings, limit) = futures_util::try_join!(
+            db.paused(),
+            config::current(&self.env, db),
+            db.speed_limit()
+        )?;
+        let now = worker::Date::now().as_millis();
+        let bandwidth = settings.bandwidth(limit, now);
+        let delay = u64::from(settings.propagation_delay_seconds);
+        let eligible = (now / 1_000).saturating_sub(delay);
         let paused = manual_pause || bandwidth.paused;
         let active = if let Some(active) = db.active().await? {
             Some(active)
@@ -282,16 +291,27 @@ impl QueueCoordinator {
                 &format!("UPDATE jobs SET state = 'active', phase = 'Starting', running = 1,
                  started_at_ms = coalesce(started_at_ms, ?), download_rate = 0, rate_updated_ms = 0,
                  snapshot = CASE started WHEN 1 THEN snapshot ELSE (SELECT sealed FROM configuration WHERE id = 1) END
-                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' ORDER BY {QUEUE_ORDER} LIMIT 1)
+                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' AND (started = 1 OR posted_at <= ?) ORDER BY {QUEUE_ORDER} LIMIT 1)
                  AND (SELECT paused FROM queue_control WHERE id = 1) = 0
                  RETURNING *"),
-                &[(worker::Date::now().as_millis() as f64).into()],
+                &[(now as f64).into(), (eligible as f64).into()],
             )?.first(None).await?
         };
         if let Some(job) = active {
             self.sync(db, job, paused).await?;
             Ok(true)
         } else {
+            if !paused && delay != 0 {
+                let next: Option<u64> = db.sql(
+                    "SELECT posted_at FROM jobs WHERE state = 'queued' AND started = 0 AND posted_at > ?
+                     ORDER BY posted_at LIMIT 1",
+                    &[(eligible as f64).into()],
+                )?.first(Some("posted_at")).await?;
+                if let Some(next) = next {
+                    let wait = ((next + delay) * 1_000).saturating_sub(now).max(100);
+                    self.wake(Duration::from_millis(wait)).await?;
+                }
+            }
             let ingesting =
                 db.0.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
                     .first::<String>(Some("id"))

@@ -63,6 +63,8 @@ struct Artifact {
 struct FilePlan {
     bytes: u64,
     hint: String,
+    #[serde(default)]
+    early_recovery: bool,
 }
 
 enum Unpack<'a> {
@@ -198,6 +200,7 @@ impl Pipeline {
                 .map(|file| FilePlan {
                     bytes: file.total_bytes(),
                     hint: subject_filename(&file.subject).unwrap_or_default().into(),
+                    early_recovery: true,
                 })
                 .collect())
         })
@@ -231,9 +234,9 @@ impl Pipeline {
         number: usize,
         part: u16,
         multipart: (&str, &str),
-        prior: u64,
-        cursor: download::Cursor,
+        (cursor, prior): (download::Cursor, u64),
         concurrent: bool,
+        download_only: bool,
     ) -> Result<Option<PartReceipt>> {
         let (scope, upload) = multipart;
         self.phase("Downloading", async |context| {
@@ -252,6 +255,13 @@ impl Pipeline {
                 concurrent,
             )
             .await?;
+            if download_only && data.cursor.partial {
+                return Ok(PartReceipt {
+                    cursor: data.cursor,
+                    etag: None,
+                    done: true,
+                });
+            }
             let etag = if data.body.is_empty() {
                 None
             } else if context.cancel.is_cancelled() {
@@ -319,13 +329,11 @@ impl Pipeline {
             let name = cursor.meta.map(|meta| meta.name).unwrap_or_default();
             let name = if name.is_empty() || !name.contains('.') {
                 let index = context.index().await?;
-                index
-                    .files()
-                    .get(number)
-                    .and_then(|file| subject_filename(&file.subject))
-                    .filter(|hint| name.is_empty() || recognized_filename(hint))
-                    .unwrap_or(&name)
-                    .to_owned()
+                output_name(
+                    &name,
+                    index.files().get(number).map(|file| file.subject.as_str()),
+                )
+                .to_owned()
             } else {
                 name
             };
@@ -338,6 +346,83 @@ impl Pipeline {
             })
         })
         .await
+    }
+
+    async fn unrecoverable(
+        &self,
+        downloads: &[Artifact],
+        remaining: &[usize],
+        progress: u64,
+    ) -> Result<Option<String>> {
+        Ok(self.phase("Checking PAR2 recovery capacity", async |context| {
+            use nzb_storage::RangeStore;
+            let mut parity = Vec::new();
+            let mut group = None;
+            let mut damaged = BTreeMap::new();
+            for artifact in downloads {
+                if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
+                    continue;
+                }
+                let staged = context.open(artifact).await?;
+                let prefix = if artifact.bytes == 0 {
+                    Vec::new()
+                } else {
+                    context.store.read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
+                        .await.map_err(storage_error)?
+                };
+                if let Some(key) = parity_key(&artifact.name, &prefix) {
+                    if group.as_ref().is_some_and(|previous| *previous != key) {
+                        return Ok(None);
+                    }
+                    group = Some(key);
+                    parity.push(staged);
+                } else if !artifact.complete {
+                    damaged.insert(artifact.name.as_bytes(), staged);
+                }
+            }
+            if damaged.is_empty() {
+                return Ok(None);
+            }
+            let volumes = parity.iter().collect::<Vec<_>>();
+            let message = if volumes.is_empty() {
+                "Download has missing or damaged files and no PAR2 recovery data".into()
+            } else {
+                let Ok(set) = RecoverySet::read(&context.store, &volumes, &context.cancel).await else {
+                    return Ok(None);
+                };
+                let available = set.recovery_slices();
+                let executor = ServiceExecutor(self.env.service("PAR2")?);
+                let verified = set.verify_parallel(&executor, |name| damaged.get(name), &context.cancel)
+                    .await.map_err(|err| error(err.to_string()))?;
+                let missing = set.files().iter().zip(verified.files())
+                    .filter(|(file, _)| damaged.contains_key(file.name.as_slice()))
+                    .flat_map(|(_, status)| &status.blocks)
+                    .filter(|&&block| block != nzb_par2::BlockStatus::Verified)
+                    .count();
+                if missing <= available {
+                    return Ok(None);
+                }
+                format!("Insufficient PAR2 recovery: {missing} missing or damaged blocks, {available} recovery blocks available")
+            };
+
+            // A filename hint alone cannot rule out an obfuscated parity volume.
+            // Read only the first article of each pending file when an abort is possible.
+            if !remaining.is_empty() {
+                let index = context.index().await?;
+                let settings = config::snapshot(&self.env, context.db, self.id.as_str()).await?;
+                for &number in remaining {
+                    let file = &index.files()[number];
+                    let Some(probe) = download::probe_file(&self.env, context, file, &settings.servers, progress).await else {
+                        return Ok(None);
+                    };
+                    let name = output_name(&probe.meta.name, Some(&file.subject));
+                    if probe.parity_header || parity_name(name).is_some() || damaged.contains_key(name.as_bytes()) {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(message))
+        }).await?.flatten())
     }
 
     async fn verify(&self, downloads: Vec<Artifact>) -> Result<Option<Vec<Artifact>>> {
@@ -357,12 +442,7 @@ impl Pipeline {
                         .read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
                         .await
                         .map_err(storage_error)?;
-                    if let Some(id) = nzb_par2::probe_set_id(&prefix) {
-                        let id = hex_bytes(&id);
-                        parity.entry(id).or_default().push(staged);
-                        continue;
-                    }
-                    if let Some(base) = parity_name(&artifact.name) {
+                    if let Some(base) = parity_key(&artifact.name, &prefix) {
                         parity.entry(base).or_default().push(staged);
                         continue;
                     }
@@ -737,7 +817,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let plans_empty = plans.is_empty();
     let ready = Rc::new(direct::Ready::new(sizes.len()));
     let downloads = async {
-        let result = download_all(&pipeline, workflow, &sizes, &ready, !plans_empty).await;
+        let result = download_all(&pipeline, workflow, &sizes, &ready, !plans_empty, pp == 0).await;
         ready.finish();
         db.download_sample(&pipeline.id, 0, 0).await?;
         result
@@ -849,12 +929,21 @@ async fn download_all(
     files: &[FilePlan],
     ready: &direct::Ready,
     concurrent: bool,
+    download_only: bool,
 ) -> Result<Option<(Vec<Artifact>, u64)>> {
     let mut download_bytes = 0u64;
     let mut downloads = Vec::with_capacity(files.len());
     let mut offset = 0;
     let mut steps = 0;
-    for (index, file) in files.iter().enumerate() {
+    // Keep the step sequence of workflows that checkpointed the old file plan.
+    let early_recovery = files.first().is_some_and(|file| file.early_recovery);
+    let abort_download_only = download_only && early_recovery;
+    let mut order: Vec<_> = (0..files.len()).collect();
+    if early_recovery && !download_only {
+        order.sort_by_key(|&index| parity_name(&files[index].hint).is_none());
+    }
+    for (position, &index) in order.iter().enumerate() {
+        let file = &files[index];
         let scope = format!("{}-d{index}", pipeline.id);
         let Some(upload) = step(workflow, &format!("open file {index}"), {
             let (pipeline, scope) = (pipeline.clone(), scope.clone());
@@ -899,9 +988,9 @@ async fn download_all(
                                     index,
                                     part,
                                     (&scope, &upload),
-                                    offset,
-                                    cursor,
+                                    (cursor, offset),
                                     concurrent,
+                                    abort_download_only,
                                 )
                                 .await
                         }
@@ -913,6 +1002,11 @@ async fn download_all(
                 return Ok(None);
             };
             cursor = receipt.cursor;
+            if abort_download_only && cursor.partial {
+                return Err(error(
+                    "Download has missing or damaged articles and recovery is disabled",
+                ));
+            }
             if let Some(etag) = receipt.etag {
                 parts.push(Part { number: part, etag });
             }
@@ -947,7 +1041,26 @@ async fn download_all(
             return Ok(None);
         };
         ready.commit(index, &artifact);
+        let incomplete = !artifact.complete && parity_name(&artifact.name).is_none();
         downloads.push(artifact);
+        if early_recovery && !download_only && incomplete {
+            let failure = step(workflow, &format!("check recovery after file {index}"), {
+                let (pipeline, downloads, remaining) = (
+                    pipeline.clone(),
+                    downloads.clone(),
+                    order[position + 1..].to_vec(),
+                );
+                move || {
+                    let (pipeline, downloads, remaining) =
+                        (pipeline.clone(), downloads.clone(), remaining.clone());
+                    async move { pipeline.unrecoverable(&downloads, &remaining, offset).await }
+                }
+            })
+            .await?;
+            if let Some(failure) = failure {
+                return Err(error(failure));
+            }
+        }
     }
 
     Ok(Some((downloads, download_bytes)))
@@ -980,6 +1093,23 @@ fn parity_name(name: &str) -> Option<String> {
         }
     }
     Some(stem.to_owned())
+}
+
+fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
+    nzb_par2::probe_set_id(prefix)
+        .map(|id| hex_bytes(&id))
+        .or_else(|| parity_name(name))
+}
+
+fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
+    if name.is_empty() || !name.contains('.') {
+        subject
+            .and_then(subject_filename)
+            .filter(|hint| name.is_empty() || recognized_filename(hint))
+            .unwrap_or(name)
+    } else {
+        name
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

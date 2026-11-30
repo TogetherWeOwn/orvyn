@@ -86,13 +86,27 @@ archive again.
 
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
 ties. Each server only receives requests for articles that earlier servers did
-not provide. Category defaults control priority and the output directory.
+not provide. The article Worker routes each provider to a shared Durable Object
+that owns its NNTP connections. Known aliases for the same provider share the
+lowest configured connection cap. A provider that reports a connection limit
+or authentication failure cools down while the downloader tries backups.
+Category defaults control priority and the output directory.
 RSS and Atom feeds are checked every 15 minutes or on demand. Each entry uses
 the first matching title filter. Feed URLs, webhook URLs and the archive
 password list are stored in the encrypted configuration. Webhook receivers may
 receive a retry with the same `Idempotency-Key` header.
 
 ## Queue and bandwidth controls
+
+Set `propagation_delay_seconds` in `/api/settings` to hold new jobs until the
+latest posting timestamp in the NZB is old enough. It defaults to zero. Older
+eligible jobs can download while newer jobs wait.
+
+`GET /api/server-stats` returns cumulative totals by server host and port.
+`bytes` counts received NNTP article body bytes before yEnc decoding.
+`articles_ok` counts decoded articles, `articles_missing` counts NNTP
+unavailable replies, and `errors` counts failed connections, pipelines, or
+decodes. Attempts across providers and retries contribute to these totals.
 
 Compatibility queue mutations use `value` for the job ID and `value2` for the
 new category, priority, name, or switch destination. A switch destination is a

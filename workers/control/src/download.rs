@@ -1,18 +1,25 @@
-use std::{collections::VecDeque, num::NonZeroU16, time::Duration};
+use std::{cell::Cell, collections::VecDeque, num::NonZeroU16, time::Duration};
 
 use futures_util::future::{join_all, select, Either};
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
     nntp::{Error as NntpError, Limits, Request as NntpRequest, Response as NntpResponse},
-    workers::{Client, ConnectionLimit},
+    workers::{Client, ConnectionLimit, Error as ConnectError},
     yenc,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
-use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result};
+use worker::{
+    durable_object, Delay, DurableObject, Env, Fetcher, Method, Request, RequestInit, Response,
+    Result, State,
+};
 
-use crate::{bounded, config, db::Db, error};
+use crate::{
+    bounded, config,
+    db::{Db, ServerCounters},
+    error,
+};
 
 const DEPTH: usize = 4;
 const MAX_BATCH: usize = 16;
@@ -44,6 +51,10 @@ struct Article {
 struct Envelope {
     articles: Vec<Option<ArticleMeta>>,
     wire_bytes: u32,
+    #[serde(default)]
+    errors: Vec<usize>,
+    #[serde(default)]
+    blocked: bool,
 }
 
 // This handler is exported by a service-only Worker with no public route.
@@ -64,7 +75,7 @@ impl ArticleService {
         env: Env,
     ) -> std::result::Result<worker::web_sys::Response, JsValue> {
         let mut request = Request::from(request);
-        let response = match read_batch(&mut request, &env).await {
+        let response = match route_batch(&mut request, &env).await {
             Ok(response) => response,
             Err(_) => Response::error("Article batch unavailable", 502)?,
         };
@@ -72,66 +83,223 @@ impl ArticleService {
     }
 }
 
-async fn read_batch(request: &mut Request, env: &Env) -> Result<Response> {
+async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     if request.method() != Method::Post || request.path() != "/articles" {
         return Response::error("Unknown article route", 404);
     }
-    let batch: Batch = serde_json::from_slice(&bounded(request.stream()?, MAX_METADATA).await?)
-        .map_err(|_| error("invalid article batch"))?;
+    let bytes = bounded(request.stream()?, MAX_METADATA).await?;
+    let batch = parse_batch(&bytes)?;
+    let db = Db::new(env)?;
+    let settings = config::snapshot(env, &db, &batch.job).await?;
+    let group = provider(&settings, batch.server)?.connection_group();
+    let stub = env
+        .durable_object("PROVIDERS")?
+        .id_from_name(&group)?
+        .get_stub()?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(
+        String::from_utf8(bytes)
+            .map_err(|_| error("invalid article batch"))?
+            .into(),
+    ));
+    stub.fetch_with_request(Request::new_with_init(
+        "https://provider.internal/articles",
+        &init,
+    )?)
+    .await
+}
+
+fn parse_batch(bytes: &[u8]) -> Result<Batch> {
+    let batch: Batch = serde_json::from_slice(bytes).map_err(|_| error("invalid article batch"))?;
     if batch.ids.is_empty() || batch.ids.len() > MAX_BATCH {
         return Err(error("invalid article batch size"));
     }
-    let db = Db::new(env)?;
-    let settings = config::snapshot(env, &db, &batch.job).await?;
-    let server = settings
+    Ok(batch)
+}
+
+fn provider(settings: &config::Settings, index: usize) -> Result<&config::Server> {
+    settings
         .servers
-        .get(batch.server)
-        .ok_or_else(|| error("no such provider"))?;
+        .get(index)
+        .ok_or_else(|| error("no such provider"))
+}
+
+#[durable_object]
+pub struct ProviderConnections {
+    state: State,
+    env: Env,
+    connections: ConnectionLimit,
+    in_flight: Cell<usize>,
+}
+
+impl DurableObject for ProviderConnections {
+    fn new(state: State, env: Env) -> Self {
+        Self {
+            state,
+            env,
+            connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap()),
+            in_flight: Cell::new(0),
+        }
+    }
+
+    async fn fetch(&self, mut request: Request) -> Result<Response> {
+        if request.method() != Method::Post || request.path() != "/articles" {
+            return Response::error("Unknown provider route", 404);
+        }
+        let batch = parse_batch(&bounded(request.stream()?, MAX_METADATA).await?)?;
+        let db = Db::new(&self.env)?;
+        let (snapshot, current) = futures_util::try_join!(
+            config::snapshot(&self.env, &db, &batch.job),
+            config::current(&self.env, &db),
+        )?;
+        let server = provider(&snapshot, batch.server)?;
+        let group = server.connection_group();
+        let cap = snapshot
+            .servers
+            .iter()
+            .chain(&current.servers)
+            .filter(|candidate| candidate.connection_group() == group)
+            .map(|candidate| candidate.connections)
+            .min()
+            .and_then(|min| NonZeroU16::new(u16::from(min)))
+            .ok_or_else(|| error("invalid provider cap"))?;
+        if self
+            .state
+            .storage()
+            .get::<u64>("retry_after")
+            .await?
+            .is_some_and(|until| until > worker::Date::now().as_millis())
+        {
+            return Response::error("Provider is cooling down", 503);
+        }
+        // Bound aggregate response memory across unrelated callers of this object.
+        let count = batch.ids.len();
+        if self.in_flight.get() + count > MAX_WAVE {
+            return Response::error("Provider is busy", 429);
+        }
+        let _batch = InFlight::new(&self.in_flight, count);
+        let (envelope, output, counters, failure) =
+            read_articles(server, &batch.ids, &self.connections.capped(cap)).await?;
+        if matches!(failure, Some(NntpError::LocalConnectionLimit)) {
+            return Response::error("Provider is busy", 429);
+        }
+        if let Some(failure) = failure {
+            let cooldown = match failure {
+                NntpError::ServerConnectionLimit(_) => 60_000,
+                NntpError::Authentication(_) => 300_000,
+                _ => 0,
+            };
+            if cooldown != 0 {
+                self.state
+                    .storage()
+                    .put("retry_after", worker::Date::now().as_millis() + cooldown)
+                    .await?;
+            }
+        }
+        db.record_server_stats(server, &counters).await?;
+        encode_batch(&envelope, output)
+    }
+}
+
+struct InFlight<'a>(&'a Cell<usize>, usize);
+
+impl<'a> InFlight<'a> {
+    fn new(counts: &'a Cell<usize>, count: usize) -> Self {
+        counts.set(counts.get() + count);
+        Self(counts, count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - self.1);
+    }
+}
+
+async fn read_articles(
+    server: &config::Server,
+    ids: &[String],
+    connections: &ConnectionLimit,
+) -> Result<(Envelope, Vec<Vec<u8>>, ServerCounters, Option<NntpError>)> {
     let origin = server.origin().map_err(|e| error(e.to_string()))?;
     let route = server.route().map_err(|e| error(e.to_string()))?;
     let credentials = server.credentials().map_err(|e| error(e.to_string()))?;
     let limits = Limits::new(DEPTH, ARTICLE_BYTES).map_err(|e| error(e.to_string()))?;
-    let mut client = Client::connect(
+    let mut envelope = Envelope {
+        articles: vec![None; ids.len()],
+        wire_bytes: 0,
+        errors: Vec::new(),
+        blocked: false,
+    };
+    let mut output = Vec::new();
+    let mut counters = ServerCounters::default();
+    let mut failure = None;
+    match Client::connect(
         &origin,
         &route,
         credentials.as_ref(),
-        &ConnectionLimit::new(NonZeroU16::MIN),
+        connections,
         limits,
         Duration::from_secs(30),
     )
     .await
-    .map_err(|e| error(e.to_string()))?;
-    let mut envelope = Envelope {
-        articles: Vec::with_capacity(batch.ids.len()),
-        wire_bytes: 0,
-    };
-    let mut output = Vec::new();
-    // Pipeline several batches under one signed-in session. Limit each
-    // NNTP pipeline separately from the bytes returned by the service call.
-    for ids in batch.ids.chunks(DEPTH) {
-        let requests: Vec<_> = ids.iter().map(|id| NntpRequest::Body(id)).collect();
-        let replies = client
-            .pipeline(&requests)
-            .await
-            .map_err(|e| error(e.to_string()))?;
-        for reply in replies {
-            match reply {
-                Ok(NntpResponse::Body(body)) => {
-                    envelope.wire_bytes += body.len() as u32;
-                    let article = decode(&body);
-                    envelope.articles.push(article.map(|article| {
-                        output.push(article.body);
-                        article.meta
-                    }));
+    {
+        Ok(mut client) => {
+            for (chunk, ids) in ids.chunks(DEPTH).enumerate() {
+                let start = chunk * DEPTH;
+                let requests: Vec<_> = ids.iter().map(|id| NntpRequest::Body(id)).collect();
+                let mut replies = Vec::with_capacity(ids.len());
+                let result = client.pipeline_into(&requests, &mut replies).await;
+                let next = start + replies.len();
+                for (position, reply) in (start..).zip(replies) {
+                    match reply {
+                        Ok(NntpResponse::Body(body)) => {
+                            envelope.wire_bytes += body.len() as u32;
+                            if let Some(article) = decode(&body) {
+                                envelope.articles[position] = Some(article.meta);
+                                output.push(article.body);
+                                counters.articles_ok += 1;
+                            } else {
+                                counters.errors += 1;
+                            }
+                        }
+                        Err(NntpError::Unavailable(_)) => counters.articles_missing += 1,
+                        _ => {
+                            counters.errors += 1;
+                            envelope.errors.push(position);
+                        }
+                    }
                 }
-                Err(NntpError::Unavailable(_)) => envelope.articles.push(None),
-                _ => return Err(error("server rejected article batch")),
+                if let Err(err) = result {
+                    failure = Some(err);
+                    envelope.errors.extend(next..envelope.articles.len());
+                    counters.errors += 1;
+                    break;
+                }
+            }
+            if failure.is_none() && client.quit().await.is_err() {
+                counters.errors += 1;
             }
         }
+        Err(err) => {
+            failure = Some(match err {
+                ConnectError::Nntp(err) => err,
+                _ => NntpError::Closed,
+            });
+            envelope.errors.extend(0..ids.len());
+            counters.errors += 1;
+        }
     }
-    let _ = client.quit().await;
+    counters.bytes = envelope.wire_bytes;
+    envelope.blocked = matches!(
+        failure,
+        Some(NntpError::ServerConnectionLimit(_) | NntpError::Authentication(_))
+    );
+    Ok((envelope, output, counters, failure))
+}
 
-    let header = serde_json::to_vec(&envelope).map_err(|_| error("invalid article metadata"))?;
+fn encode_batch(envelope: &Envelope, output: Vec<Vec<u8>>) -> Result<Response> {
+    let header = serde_json::to_vec(envelope).map_err(|_| error("invalid article metadata"))?;
     let mut bytes =
         Vec::with_capacity(4 + header.len() + output.iter().map(Vec::len).sum::<usize>());
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
@@ -168,23 +336,53 @@ fn decode(body: &[u8]) -> Option<Article> {
     })
 }
 
+enum Reply {
+    Received(Article),
+    Missing,
+    Error,
+}
+
+struct BatchResult {
+    replies: Vec<Reply>,
+    bytes: u64,
+    blocked: bool,
+}
+
 async fn fetch_batch(
     service: &Fetcher,
     id: &str,
     server: usize,
     ids: &[&str],
-) -> Result<(Vec<Option<Article>>, u32)> {
+) -> Result<BatchResult> {
     let batch = Batch {
         job: id.to_owned(),
         server,
         ids: ids.iter().map(|id| (*id).to_owned()).collect(),
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post).with_body(Some(body.into()));
-    let mut result = service
-        .fetch("https://articles.internal/articles", Some(init))
-        .await?;
+    let capacity_deadline = worker::Date::now().as_millis() + 180_000;
+    let mut result = loop {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_body(Some(body.as_str().into()));
+        let result = service
+            .fetch("https://articles.internal/articles", Some(init))
+            .await?;
+        if result.status_code() != 429 {
+            break result;
+        }
+        if worker::Date::now().as_millis() >= capacity_deadline {
+            return Err(error("provider connection capacity is busy"));
+        }
+        Delay::from(Duration::from_secs(1)).await;
+    };
+    if result.status_code() == 503 {
+        return Ok(BatchResult {
+            replies: (0..ids.len()).map(|_| Reply::Error).collect(),
+            bytes: 0,
+            blocked: true,
+        });
+    }
     if result.status_code() != 200 {
         return Err(error("article service unavailable"));
     }
@@ -201,25 +399,64 @@ async fn fetch_batch(
         return Err(error("invalid article count"));
     }
     let mut articles = Vec::new();
-    for meta in envelope.articles {
+    for (position, meta) in envelope.articles.into_iter().enumerate() {
         let article = if let Some(meta) = meta {
             let (body, remaining) = payload
                 .split_at_checked(meta.bytes)
                 .ok_or_else(|| error("truncated article data"))?;
             payload = remaining;
-            Some(Article {
+            Reply::Received(Article {
                 meta,
                 body: body.to_vec(),
             })
+        } else if envelope.errors.contains(&position) {
+            Reply::Error
         } else {
-            None
+            Reply::Missing
         };
         articles.push(article);
     }
     if !payload.is_empty() {
         return Err(error("unexpected article data"));
     }
-    Ok((articles, envelope.wire_bytes))
+    Ok(BatchResult {
+        replies: articles,
+        bytes: u64::from(envelope.wire_bytes),
+        blocked: envelope.blocked,
+    })
+}
+
+async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) -> BatchResult {
+    let fetch = |ids| async move {
+        fetch_batch(&source.service, source.id, server, ids)
+            .await
+            .unwrap_or_else(|_| BatchResult {
+                replies: (0..ids.len()).map(|_| Reply::Error).collect(),
+                bytes: (ids.len() * ARTICLE_BYTES) as u64,
+                blocked: false,
+            })
+    };
+    let mut batch = fetch(ids).await;
+    if batch.blocked || source.cancel.is_cancelled() {
+        return batch;
+    }
+    let (positions, pending): (Vec<_>, Vec<_>) = batch
+        .replies
+        .iter()
+        .zip(ids)
+        .enumerate()
+        .filter_map(|(position, (reply, id))| {
+            matches!(reply, Reply::Error).then_some((position, *id))
+        })
+        .unzip();
+    if !pending.is_empty() && source.wait(250).await.is_ok() {
+        let retry = fetch(&pending).await;
+        batch.bytes += retry.bytes;
+        for (position, reply) in positions.into_iter().zip(retry.replies) {
+            batch.replies[position] = reply;
+        }
+    }
+    batch
 }
 
 struct ArticleSource<'a> {
@@ -299,29 +536,17 @@ impl ArticleSource<'_> {
                         .iter()
                         .map(|&position| segments[position].message_id.as_str())
                         .collect();
-                    match fetch_batch(&source.service, source.id, index, &ids).await {
-                        Err(_) if !source.cancel.is_cancelled() => {
-                            Delay::from(Duration::from_millis(250)).await;
-                            fetch_batch(&source.service, source.id, index, &ids).await
-                        }
-                        result => result,
-                    }
+                    retry_batch(source, index, &ids).await
                 }))
                 .await;
                 let mut wire_bytes = 0u64;
                 for (positions, response) in wave.chunks(batch).zip(responses) {
-                    match response {
-                        Ok((replies, bytes)) => {
-                            wire_bytes += u64::from(bytes);
-                            for (&position, reply) in positions.iter().zip(replies) {
-                                articles[position] = reply;
-                            }
-                        }
-                        Err(_) => {
-                            wire_bytes += (positions.len() * ARTICLE_BYTES) as u64;
-                            for &position in positions {
-                                errors[position] = true;
-                            }
+                    wire_bytes += response.bytes;
+                    for (&position, reply) in positions.iter().zip(response.replies) {
+                        match reply {
+                            Reply::Received(article) => articles[position] = Some(article),
+                            Reply::Missing => {}
+                            Reply::Error => errors[position] = true,
                         }
                     }
                 }
@@ -370,7 +595,9 @@ impl ArticleSource<'_> {
             .zip(errors)
             .any(|(article, failed)| article.is_none() && failed)
         {
-            return Err(download_error("a provider could not finish the batch"));
+            return Err(download_error(
+                "provider errors prevented confirming whether some articles are missing",
+            ));
         }
         Ok(articles.into())
     }
@@ -528,15 +755,7 @@ pub async fn next_part(
         return Err(error("Configure a Usenet server before downloading"));
     }
     let mut download = FileStream {
-        source: ArticleSource {
-            service: env.service("ARTICLES")?,
-            env,
-            db: context.db,
-            id: context.id,
-            servers,
-            cancel: &context.cancel,
-            bandwidth: None,
-        },
+        source: ArticleSource::new(env, context, servers)?,
         file,
         cursor,
         buffered: VecDeque::new(),
@@ -557,5 +776,51 @@ pub async fn next_part(
         cursor: download.cursor,
         body,
         done,
+    })
+}
+
+impl<'a> ArticleSource<'a> {
+    fn new(
+        env: &'a Env,
+        context: &'a crate::pipeline::Phase<'_>,
+        servers: &'a [config::Server],
+    ) -> Result<Self> {
+        Ok(Self {
+            service: env.service("ARTICLES")?,
+            env,
+            db: context.db,
+            id: context.id,
+            servers,
+            cancel: &context.cancel,
+            bandwidth: None,
+        })
+    }
+}
+
+pub struct FileProbe {
+    pub meta: ArticleMeta,
+    pub parity_header: bool,
+}
+
+pub async fn probe_file(
+    env: &Env,
+    context: &crate::pipeline::Phase<'_>,
+    file: &nzb_index::NzbFile,
+    servers: &[config::Server],
+    progress: u64,
+) -> Option<FileProbe> {
+    let first = file.segments().first()?;
+    let mut source = ArticleSource::new(env, context, servers).ok()?;
+    let article = source
+        .fetch(std::slice::from_ref(first), progress)
+        .await
+        .ok()?
+        .pop_front()??;
+    if article.meta.offset != 0 || (article.body.len() < 64 && article.meta.size >= 64) {
+        return None;
+    }
+    Some(FileProbe {
+        meta: article.meta,
+        parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
     })
 }
