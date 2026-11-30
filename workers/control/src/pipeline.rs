@@ -1030,7 +1030,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
     let articles = primary.iter().map(|&index| sizes[index].articles).sum();
     let minimum = settings.download.minimum_completion_percent;
+    let mut state = DownloadState::default();
     if settings.download.preflight {
+        state.steps = primary
+            .iter()
+            .map(|&index| sizes[index].articles.div_ceil(PREFLIGHT_WINDOW))
+            .sum();
+        if state.steps > MAX_DOWNLOAD_STEPS {
+            return Err(error("NZB exceeds the workflow step budget"));
+        }
         let mut completion = Completion::new(articles, minimum.max(1));
         for &index in &primary {
             for start in (0..sizes[index].articles).step_by(PREFLIGHT_WINDOW) {
@@ -1054,7 +1062,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
     }
-    let mut state = DownloadState::default();
     let mut completion = Completion::new(articles, minimum);
     let downloads = async {
         let result = download_batch(
@@ -1498,7 +1505,7 @@ async fn download_batch(
         for part in 1..=10_000u16 {
             state.steps += 1;
             if state.steps > MAX_DOWNLOAD_STEPS {
-                return Err(error("NZB exceeds the workflow multipart step budget"));
+                return Err(error("NZB exceeds the workflow step budget"));
             }
             // Low limits and scheduled pauses can extend the wall time of a multipart step.
             let Some(receipt) = step_with_timeout(

@@ -835,6 +835,9 @@ async fn fetch_batch(
         return Err(error("article service unavailable"));
     }
     let raw = result.headers().get(RAW_ARTICLES)?.is_some();
+    if batch.stat && !raw {
+        return Err(error("article availability response is missing"));
+    }
     let bytes = bounded(result.stream()?, ids.len() * ARTICLE_BYTES + MAX_FRAME).await?;
     let (envelope, mut payload, mut bodies) = if raw {
         let (envelope, bodies, counters) = decode_batch(&bytes, ids.len())?;
@@ -1296,7 +1299,13 @@ pub async fn next_part(
         prior,
         wave_limit: (usize::from(settings.download.article_cache_mib) * 1024 * 1024
             / ARTICLE_BYTES)
-            .min(if concurrent { 4 } else { MAX_WAVE }),
+            .min(if concurrent {
+                4
+            } else if settings.download.direct_decode {
+                MAX_WAVE
+            } else {
+                MAX_WAVE / 2
+            }),
     };
     let mut body = Vec::with_capacity(PART_SIZE);
     let done = download
