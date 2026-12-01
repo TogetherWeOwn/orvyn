@@ -96,7 +96,7 @@ jobs:
           test -x "$tool_root/bin/worker-build" ||
             cargo +stable install --locked worker-build --version 0.9.0 --root "$tool_root"
           export PATH="$tool_root/bin:$PATH"
-          worker-build workers/control --release --no-opt
+          worker-build workers/control --release
           worker-build workers/par2-repair --release --no-opt
       - name: Run queue, archive, and integration smoke tests
         run: |
