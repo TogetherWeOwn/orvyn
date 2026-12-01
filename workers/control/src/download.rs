@@ -144,10 +144,6 @@ struct Batch {
     /// and the provider object reuse a configuration they already decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<String>,
-    /// Digest of the live configuration the caller last read. A provider reuses its
-    /// decoded copy only while its own read of that value is recent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    live: Option<String>,
     /// The caller aggregates per-server counters itself and wants them returned.
     #[serde(default)]
     return_counters: bool,
@@ -419,7 +415,7 @@ impl DurableObject for ProviderConnections {
         let db = Db::new(&self.env)?;
         let (snapshot, current) = futures_util::try_join!(
             config::cached_snapshot(&self.env, &db, &batch.job, batch.snapshot.as_deref()),
-            config::cached_current(&self.env, &db, batch.live.as_deref()),
+            config::verified_current(&self.env, &db),
         )?;
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
@@ -1101,7 +1097,6 @@ async fn fetch_batch(
         posted_at: source.posted_at,
         stat: source.stat,
         snapshot: source.snapshot.clone(),
-        live: source.live.clone(),
         return_counters: !source.stat,
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
@@ -1274,8 +1269,6 @@ struct ArticleSource<'a> {
     next_peer: usize,
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
-    /// Digest of the live configuration last read, sent with each article batch.
-    live: Option<String>,
     /// Controls read with the phase, used for the first check.
     seed: Option<crate::db::LiveControls>,
 }
@@ -1291,7 +1284,6 @@ impl ArticleSource<'_> {
                 .await
                 .map_err(|_| download_error("could not read the bandwidth limit"))?,
         };
-        self.live = live.sealed.as_deref().map(config::digest);
         let settings = config::decode_cached(self.env, "live", live.sealed)
             .map_err(|_| download_error("could not read the bandwidth limit"))?;
         let bandwidth = settings.bandwidth(live.speed_limit, now);
@@ -1890,7 +1882,6 @@ impl<'a> ArticleSource<'a> {
             controls: None,
             next_peer: 0,
             snapshot: context.snapshot_digest(),
-            live: None,
             seed: context.take_live(),
         })
     }

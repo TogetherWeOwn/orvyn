@@ -1414,11 +1414,10 @@ pub fn digest(sealed: &str) -> String {
         .collect()
 }
 
-/// A decoded configuration and when this isolate last read its sealed value.
+/// A configuration this isolate decoded, keyed by scope and sealed-value digest.
 struct Decoded {
     scope: String,
     digest: String,
-    read_at: u64,
     settings: std::rc::Rc<Settings>,
 }
 
@@ -1427,42 +1426,17 @@ thread_local! {
 }
 const DECODED_ENTRIES: usize = 8;
 
-/// How long a provider trusts its own last read of the live configuration.
-pub const LIVE_REUSE_MS: u64 = 5_000;
-
-fn now_ms() -> u64 {
-    worker::Date::now().as_millis()
-}
-
-fn decoded(scope: &str, digest: &str, max_age: Option<u64>) -> Option<std::rc::Rc<Settings>> {
-    let now = now_ms();
+fn decoded(scope: &str, digest: &str) -> Option<std::rc::Rc<Settings>> {
     DECODED.with_borrow(|entries| {
         entries
             .iter()
-            .find(|entry| {
-                entry.scope == scope
-                    && entry.digest == digest
-                    && max_age.is_none_or(|max| entry.read_at <= now && now - entry.read_at < max)
-            })
+            .find(|entry| entry.scope == scope && entry.digest == digest)
             .map(|entry| entry.settings.clone())
     })
 }
 
-async fn cached(
-    env: &Env,
-    scope: &str,
-    expected: Option<&str>,
-    max_age: Option<u64>,
-    read: impl std::future::Future<Output = Result<Option<String>>>,
-) -> Result<std::rc::Rc<Settings>> {
-    if let Some(settings) = expected.and_then(|expected| decoded(scope, expected, max_age)) {
-        return Ok(settings);
-    }
-    decode_cached(env, scope, read.await?)
-}
-
-/// Decodes a sealed configuration that was just read, reusing this isolate's copy
-/// of the same value and recording the read time.
+/// Decodes a sealed configuration that was just read, reusing this isolate's
+/// decoded copy when the sealed value is unchanged.
 pub fn decode_cached(
     env: &Env,
     scope: &str,
@@ -1473,15 +1447,7 @@ pub fn decode_cached(
         return Ok(std::rc::Rc::new(Settings::default()));
     };
     let known = digest(&sealed);
-    let now = now_ms();
-    let reused = DECODED.with_borrow_mut(|entries| {
-        let entry = entries
-            .iter_mut()
-            .find(|entry| entry.scope == scope && entry.digest == known)?;
-        entry.read_at = now;
-        Some(entry.settings.clone())
-    });
-    if let Some(settings) = reused {
+    if let Some(settings) = decoded(scope, &known) {
         return Ok(settings);
     }
     let settings = std::rc::Rc::new(decode(env, Some(sealed))?);
@@ -1493,45 +1459,31 @@ pub fn decode_cached(
         entries.push(Decoded {
             scope: scope.to_owned(),
             digest: known,
-            read_at: now,
             settings: settings.clone(),
         });
     });
     Ok(settings)
 }
 
-/// The job's configuration snapshot. When the caller names the digest of the
-/// snapshot it holds, a copy this isolate already decoded is reused without a
-/// database read. A changed or unknown digest always reads the stored value.
+/// The job's configuration snapshot. A job's snapshot does not change while it
+/// runs, so when the caller names the digest of the snapshot it holds, a copy this
+/// isolate already decoded from that same value is reused without a database
+/// read. A changed or unknown digest always reads the stored value.
 pub async fn cached_snapshot(
     env: &Env,
     db: &Db,
     id: &str,
     expected: Option<&str>,
 ) -> Result<std::rc::Rc<Settings>> {
-    cached(
-        env,
-        &format!("job:{id}"),
-        expected,
-        None,
-        sealed_snapshot(db, id),
-    )
-    .await
+    let scope = format!("job:{id}");
+    if let Some(settings) = expected.and_then(|expected| decoded(&scope, expected)) {
+        return Ok(settings);
+    }
+    decode_cached(env, &scope, sealed_snapshot(db, id).await?)
 }
 
-/// The live configuration, reused only when it matches the caller's digest and
-/// this isolate read that same value less than `LIVE_REUSE_MS` ago by its own clock.
-pub async fn cached_current(
-    env: &Env,
-    db: &Db,
-    expected: Option<&str>,
-) -> Result<std::rc::Rc<Settings>> {
-    cached(
-        env,
-        "live",
-        expected,
-        Some(LIVE_REUSE_MS),
-        sealed_current(db),
-    )
-    .await
+/// The live configuration, read from D1 on every call so quota and server changes
+/// apply to the next batch. Only decoding is skipped when the value is unchanged.
+pub async fn verified_current(env: &Env, db: &Db) -> Result<std::rc::Rc<Settings>> {
+    decode_cached(env, "live", sealed_current(db).await?)
 }
