@@ -1,5 +1,5 @@
 //! JavaScript ABI for the platform Workflow binding and durable step callback.
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
@@ -10,6 +10,16 @@ use worker::{
 };
 
 use crate::error;
+
+/// Divides background poll intervals by the optional `POLL_DIVISOR` var.
+/// Deployments leave it unset; the workerd smoke sets it to shorten its waits.
+pub fn poll_interval(env: &Env, base: Duration) -> Duration {
+    env.var("POLL_DIVISOR")
+        .ok()
+        .and_then(|value| value.to_string().parse::<u32>().ok())
+        .filter(|divisor| *divisor > 1)
+        .map_or(base, |divisor| base / divisor)
+}
 
 #[wasm_bindgen]
 extern "C" {

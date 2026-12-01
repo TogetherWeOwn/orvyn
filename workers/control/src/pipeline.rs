@@ -250,7 +250,11 @@ impl Pipeline {
                 db.progress(&self.id, "Waiting for post-processing", active.done_bytes)
                     .await?;
             }
-            Delay::from(Duration::from_secs(10)).await;
+            Delay::from(crate::runtime::poll_interval(
+                &self.env,
+                Duration::from_secs(10),
+            ))
+            .await;
         };
         crate::meter::started(active.attempt);
         if post_processing {
@@ -280,7 +284,11 @@ impl Pipeline {
         };
         let watch = async {
             loop {
-                Delay::from(Duration::from_secs(5)).await;
+                Delay::from(crate::runtime::poll_interval(
+                    &self.env,
+                    Duration::from_secs(5),
+                ))
+                .await;
                 if let Ok(Some(job)) = db.job(&self.id).await {
                     if job.state == "cancelling" {
                         context.cancel.cancel();
