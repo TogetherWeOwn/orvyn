@@ -206,7 +206,8 @@ no run reuses another run's results or builds. The deploy job takes the
 artifact ID and digest that this run's Rust checks job recorded, confirms the
 artifact belongs to this run and commit, and downloads it by that ID, failing
 on any digest mismatch. In a checkout of that SHA,
-download the artifact into `workers/` from that run. With Wrangler 4.169.0,
+download the artifact into `workers/` from that run by its artifact ID, and
+record its SHA-256 digest from the artifact listing. With Wrangler 4.169.0,
 use the same builds for staging:
 
 ```sh
@@ -224,14 +225,17 @@ Review any pending schema migration and rehearse its undo in isolation first.
 Keep the production gate closed for feature SHAs until the final cut.
 
 The GitHub `production` environment restricts deployments to `main` and
-disables administrator bypass. The CI release gate uses the full reviewed SHA
-in the repository variable `PRODUCTION_RELEASE_SHA`. After applying the
-release gate, set the variable and rerun the **Check production release SHA**
-job and its dependents in the original push run. This reuses the staged
-artifact from the Rust job. Clear the variable after the release.
-To revoke an in-progress release, clear the variable and cancel the run.
-If the seven-day artifact has expired, clear authorization, rerun all jobs,
-and repeat staging and release verification using the rebuilt artifact.
+disables administrator bypass. The CI release gate requires two repository
+variables: `PRODUCTION_RELEASE_SHA`, the full reviewed SHA, and
+`PRODUCTION_RELEASE_DIGEST`, the SHA-256 digest of the staged Worker bundle.
+After applying the release gate, set both and rerun the **Check production
+release SHA** job and its dependents in the original push run. That rerun keeps
+the Rust job's outputs, so it deploys the staged bundle. The deploy job
+rechecks both variables before migrations. A rerun of the Rust job uploads a
+new bundle whose digest no longer matches, so it is held. Clear both variables
+after the release. To revoke an in-progress release, clear them and cancel the
+run. If the seven-day artifact has expired, clear authorization, rerun all
+jobs, and repeat staging and release verification using the rebuilt artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
