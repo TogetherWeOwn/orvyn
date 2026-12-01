@@ -81,6 +81,8 @@ struct FilePlan {
     defer_parity: bool,
     #[serde(default)]
     manual_order: bool,
+    #[serde(default)]
+    opaque_rar_grouping: bool,
 }
 
 enum Unpack<'a> {
@@ -291,6 +293,7 @@ impl Pipeline {
                     output_planning: true,
                     defer_parity: !settings.output.download_all_parity,
                     manual_order: context.file_order.is_some(),
+                    opaque_rar_grouping: true,
                 })
                 .collect())
         })
@@ -1287,7 +1290,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         (Vec::new(), files)
     };
-    if policy.unpack_rar
+    if sizes.first().is_some_and(|file| file.opaque_rar_grouping)
+        && policy.unpack_rar
         && archives
             .iter()
             .filter(|archive| archive.format == "rar" && archive.volumes.len() == 1)
@@ -1298,7 +1302,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let pipeline = pipeline.clone();
             move || {
                 let (pipeline, archives) = (pipeline.clone(), archives.clone());
-                async move { pipeline.group_opaque_rar(archives).await }
+                async move {
+                    match pipeline.group_opaque_rar(archives.clone()).await {
+                        Ok(result) => Ok(result),
+                        Err(_) => {
+                            worker::console_warn!("Could not identify opaque RAR volumes");
+                            Ok(Some(archives))
+                        }
+                    }
+                }
             }
         })
         .await?
@@ -1448,6 +1460,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         match prepared {
             publication::Publication::Ready => {}
             publication::Publication::Cancelled => return Ok(cancelled),
+            publication::Publication::NestedRejected => {
+                return Err(error(
+                    "A nested NZB could not be queued because it duplicates another job",
+                ))
+            }
             publication::Publication::Resubmitted => {
                 return Ok(Outcome {
                     resubmitted: true,

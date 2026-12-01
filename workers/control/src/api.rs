@@ -2221,7 +2221,6 @@ fn index_job(
         fingerprint: reject_duplicates.then(|| fingerprint(index)),
         post_processing: coordinator::default_post_processing(),
         sealed_password: None,
-        nested_index: false,
         xml,
     }
 }

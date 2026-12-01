@@ -36,8 +36,6 @@ pub struct NewJob {
     pub sealed_password: Option<String>,
     #[serde(default = "default_post_processing")]
     pub post_processing: u8,
-    #[serde(default)]
-    pub nested_index: bool,
 }
 
 pub(crate) const fn default_post_processing() -> u8 {
@@ -48,7 +46,7 @@ pub(crate) const fn default_post_processing() -> u8 {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Add(NewJob),
-    AddNested {
+    StageNested {
         parent: String,
         job: NewJob,
     },
@@ -158,7 +156,7 @@ impl DurableObject for QueueCoordinator {
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
             Command::Add(job) => self.add(&db, job).await?,
-            Command::AddNested { parent, job } => self.add_index(&db, job, Some(&parent)).await?,
+            Command::StageNested { parent, job } => self.add_index(&db, job, Some(&parent)).await?,
             Command::Grab { id, name, sealed } => changed(db.sql(
                 "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
                  VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
@@ -321,36 +319,36 @@ impl QueueCoordinator {
     async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
         let settings = config::current(&self.env, db).await?;
         let id = job.id.as_str();
-        if parent.is_some() && self.nested_added(db, id).await? {
-            return Ok(true);
-        }
         let inserted = db.sql(
-            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at, nested_index)
+            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at, nested_parent)
              SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11
-             WHERE (?12 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?12 AND running = 1
-                 AND phase = 'Publishing' AND state <> 'cancelling' AND nested_index = 0))
+             WHERE (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
+                 AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
              AND (NOT ?10 OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?12 IS NULL OR id <> ?1)
+                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
                 AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (state <> 'ingesting' OR grab_payload IS NULL)
+             )) AND (?11 IS NULL OR ?6 IS NULL OR NOT EXISTS (
+                SELECT 1 FROM jobs WHERE fingerprint = ?6 AND id NOT IN (?1, ?11)
+                AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
              ))
              ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
                 finished = NULL, name = excluded.name, category = excluded.category,
                 priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
                 sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
-                posted_at = excluded.posted_at, nested_index = excluded.nested_index
+                posted_at = excluded.posted_at, nested_parent = excluded.nested_parent
              WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
-                OR (?12 IS NOT NULL AND jobs.nested_index = 1 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
+                OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
                 AND (excluded.fingerprint IS NULL OR NOT EXISTS (
                     SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
-                    AND duplicate.id <> ?1
+                    AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
                     AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 ))",
             &[id.into(), job.name.as_str().into(), job.category.as_str().into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into(),
-              u8::from(job.nested_index).into(), parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
+              parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
         )?.run().await?;
         if !changed(inserted)? {
             if parent.is_none() && settings.backup_duplicate_indexes {
@@ -365,6 +363,9 @@ impl QueueCoordinator {
             .execute()
             .await;
         if write.is_err() {
+            if parent.is_some() {
+                return Err(error("could not stage the nested NZB"));
+            }
             db.sql(
                 "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
                  WHERE id = ? AND state = 'ingesting'",
@@ -373,6 +374,16 @@ impl QueueCoordinator {
             .run()
             .await?;
             return Err(error("could not store the NZB"));
+        }
+        if let Some(parent) = parent {
+            let ready = changed(db.sql(
+                "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
+                &[id.into(), parent.into()],
+            )?.run().await?)?;
+            if !ready {
+                self.env.bucket("STAGING")?.delete(index_key(id)).await?;
+            }
+            return Ok(ready);
         }
         let notification = async {
             let Some(sealed) = config::sealed_current(db).await? else {
@@ -418,13 +429,7 @@ impl QueueCoordinator {
         if added {
             self.sort_on_arrival(db, &settings).await?;
         }
-        Ok(added || (parent.is_some() && self.nested_added(db, id).await?))
-    }
-
-    async fn nested_added(&self, db: &Db, id: &str) -> Result<bool> {
-        Ok(db.job(id).await?.is_some_and(|job| {
-            job.nested_index != 0 && !matches!(job.state.as_str(), "ingesting" | "deleted")
-        }))
+        Ok(added)
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
@@ -689,7 +694,11 @@ impl QueueCoordinator {
         }
         db.0.prepare(
             "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
-            AND grab_payload IS NULL AND created < unixepoch() - 600",
+            AND grab_payload IS NULL AND created < unixepoch() - 600
+            AND (nested_parent IS NULL OR NOT EXISTS (
+                SELECT 1 FROM jobs AS parent WHERE parent.id = jobs.nested_parent
+                    AND parent.running = 1 AND parent.state <> 'cancelling'
+            ))",
         )
         .run()
         .await?;
@@ -883,7 +892,19 @@ impl QueueCoordinator {
                         .collect();
                     (!message.is_empty()).then_some(message)
                 });
-                db.sql(
+                let nested = db.sql(
+                    "WITH intake AS MATERIALIZED (
+                       SELECT id, ?2 AND phase = 'Nested NZB ready' AND EXISTS (
+                         SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state <> 'cancelling'
+                           AND parent.running = 1 AND parent.cleanup = 0
+                       ) AS release FROM jobs WHERE nested_parent = ?1 AND state = 'ingesting'
+                     ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2, 'paused', 'queued'), 'deleted'),
+                       hidden = NOT intake.release, cleanup = NOT intake.release,
+                       phase = iif(intake.release, 'Waiting', 'Intake failed')
+                     FROM intake WHERE jobs.id = intake.id",
+                    &[job.id.as_str().into(), u8::from(resubmitted).into()],
+                )?;
+                let parent = db.sql(
                     "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
                      CASE hidden WHEN 0 THEN 'failed' ELSE 'deleted' END WHEN ?6 = 1 THEN 'deleted'
                      WHEN ?1 IS NOT NULL OR ?7 THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
@@ -913,9 +934,12 @@ impl QueueCoordinator {
                         u8::from(discard).into(),
                         u8::from(resubmitted).into(),
                     ],
-                )?
-                .run()
-                .await?;
+                )?;
+                db.0.batch(vec![nested, parent]).await?;
+                if resubmitted {
+                    self.sort_on_arrival(db, &config::current(&self.env, db).await?)
+                        .await?;
+                }
             }
             "paused" if job.state == "paused" => {
                 db.sql(

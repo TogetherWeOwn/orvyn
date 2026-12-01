@@ -27,6 +27,7 @@ pub(super) enum Publication {
     Hold(Hold),
     Abort,
     Resubmitted,
+    NestedRejected,
     Cancelled,
 }
 
@@ -134,7 +135,7 @@ impl Pipeline {
             if let Some(outcome) = filter(policy, &mut batches)? {
                 return Ok(outcome);
             }
-            if policy.resubmit_nzb_only && job.post_processing > 0 && job.nested_index == 0 {
+            if policy.resubmit_nzb_only && job.post_processing > 0 && job.nested_parent.is_none() {
                 if let Some(outcome) = resubmit_indexes(context, &settings, &job, &batches).await? {
                     return Ok(outcome);
                 }
@@ -241,7 +242,9 @@ async fn resubmit_indexes(
     let mut params = Params::new();
     params.insert("cat".into(), parent.category.clone());
     params.insert("priority".into(), parent.priority.to_string());
+    params.insert("pp".into(), parent.post_processing.to_string());
     let mut children = Vec::with_capacity(files.len());
+    let mut expanded = 0;
     for (position, file) in files.into_iter().enumerate() {
         let staged = context.open(file).await?;
         let length = file.bytes as usize;
@@ -261,6 +264,7 @@ async fn resubmit_indexes(
         let mut digest = Sha256::new();
         digest.update(b"nested-nzb\0");
         digest.update(parent.id.as_bytes());
+        digest.update(parent.attempt.to_le_bytes());
         digest.update((position as u32).to_le_bytes());
         digest.update(&bytes);
         let id = format!(
@@ -273,28 +277,33 @@ async fn resubmit_indexes(
             .next()
             .unwrap_or(&file.name)
             .to_owned();
-        let Ok(mut child) = api::prepare_index(context.env, settings, &params, filename, bytes, id)
+        let Ok(child) = api::prepare_index(context.env, settings, &params, filename, bytes, id)
         else {
             return Ok(None);
         };
-        child.nested_index = true;
+        expanded += child.xml.len();
+        if expanded > api::MAX_EXPANDED_BUNDLE {
+            return Ok(None);
+        }
         children.push(child);
     }
     if !context.db.begin_publication(context.id).await? {
         return Ok(Some(Publication::Cancelled));
     }
-    let mut accepted = true;
     for job in children {
-        accepted &= coordinator::command(
+        if !coordinator::command(
             context.env,
-            Command::AddNested {
+            Command::StageNested {
                 parent: parent.id.clone(),
                 job,
             },
         )
-        .await?;
+        .await?
+        {
+            return Ok(Some(Publication::NestedRejected));
+        }
     }
-    Ok(accepted.then_some(Publication::Resubmitted))
+    Ok(Some(Publication::Resubmitted))
 }
 
 fn filter(policy: &Policy, batches: &mut [Vec<Artifact>]) -> Result<Option<Publication>> {

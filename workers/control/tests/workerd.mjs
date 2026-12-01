@@ -199,6 +199,9 @@ function index(ids, password = "") {
 
 parts.set("<nested-child>", ["child.nzb", Buffer.from(index(["nested-leaf"]))]);
 parts.set("<nested-parent>", ["wrapper.zip", storedZip([["container.nzb", index(["nested-child"])]])]);
+parts.set("<nested-duplicate>", ["duplicate-wrapper.zip", storedZip([
+  ["new.nzb", index(["nested-leaf"])], ["existing.nzb", index(["nested-child"])],
+])]);
 
 const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
 const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
@@ -2004,12 +2007,19 @@ try {
   const parentResult = await finished(nestedParent);
   assert.equal(parentResult.status, "Completed");
   assert.equal(await db.prepare("SELECT output FROM jobs WHERE id = ?").bind(nestedParent).first("output"), null);
-  const nestedChild = await db.prepare("SELECT id, category FROM jobs WHERE nested_index = 1").first();
+  const nestedChild = await db.prepare("SELECT id, category FROM jobs WHERE nested_parent = ?").bind(nestedParent).first();
   assert.equal(nestedChild.category, "tv");
   assert.equal((await finished(nestedChild.id)).status, "Completed");
-  assert.equal((await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_index = 1").first()).count, 1);
+  assert.equal((await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_parent IS NOT NULL").first()).count, 1);
   const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}/` })).objects;
   assert.ok(childOutput.some(({ key }) => key.endsWith("/child.nzb")));
+  const duplicateNested = await add("Duplicate child wrapper", ["nested-duplicate"], 0);
+  assert.match((await finished(duplicateNested)).fail_message, /nested NZB.*duplicates/);
+  const rejectedChild = await until(async () => db.prepare(
+    "SELECT id FROM jobs WHERE nested_parent = ? AND state = 'deleted' AND hidden = 1 AND cleanup = 0"
+  ).bind(duplicateNested).first());
+  assert.equal(await staging.head(`_indexes/${rejectedChild.id}.nzb`), null);
+  assert.equal((await bucket.list({ prefix: `tv/Duplicate child wrapper-${duplicateNested}/` })).objects.length, 0);
   settings.output = structuredClone(defaults);
   const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
   assert.equal((await finished(passthrough)).status, "Completed");
