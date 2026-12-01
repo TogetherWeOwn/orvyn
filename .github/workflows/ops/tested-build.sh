@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Finds Worker builds that already passed the full Rust checks for the same
-# code. The key hashes every tracked path except Markdown, so a
-# documentation-only change reuses one build.
+# code, so a pull request run can skip them. The key hashes every tracked path
+# except Markdown, so a documentation-only pull request reuses one build.
 #
-# A build is reused only from a successful main push run of this workflow
-# whose head commit has the same key, recomputed here from that commit's tree,
-# and whose Rust checks job ran the tests and the workerd smoke itself. Every
-# other case, including any failed lookup, runs the full checks.
+# Pushes to main never reuse anything: every main push runs the full checks
+# and builds the Worker bytes that the production deploy job ships. A pull
+# request reuses a build only from a successful main push run whose head
+# commit has the same key, recomputed here from that commit's tree, and whose
+# own Rust checks job in that attempt passed the tests and the workerd smoke.
+# Any other case, including a failed lookup, runs the full checks.
 set -euo pipefail
 
 code_key() {
@@ -19,8 +21,7 @@ echo "key=$key" >> "$GITHUB_OUTPUT"
 # A failed lookup falls back to a full run.
 trap 'exit 0' ERR
 
-# Scheduled and manual runs always rebuild so they refresh the caches.
-[[ $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == pull_request ]] || exit 0
+[[ $GITHUB_EVENT_NAME == pull_request ]] || exit 0
 
 runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=workers-tree-$key&per_page=30" \
   --jq '[.artifacts[] | select(.expired | not) | .workflow_run.id] | unique | reverse | .[]')
@@ -30,6 +31,7 @@ for run in $runs; do
     and .event == "push" and .head_branch == "main"' <<< "$source" > /dev/null || continue
   head=$(jq -r '.head_sha' <<< "$source")
   attempt=$(jq -r '.run_attempt' <<< "$source")
+  started=$(jq -r '.run_started_at' <<< "$source")
 
   # The source commit's code must hash to this run's key.
   tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq '.tree.sha')
@@ -39,13 +41,17 @@ for run in $runs; do
       | "\(.mode) \(.type) \(.sha)\t\(.path)"' | code_key)
   [[ $source_key == "$key" ]] || continue
 
-  # The source attempt must have run the full checks, not reused a result.
-  gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" | jq -e '
-      [.jobs[] | select(.name == "Rust checks" and .conclusion == "success") | .steps[]
-        | select(.conclusion == "success") | .name] as $passed
-      | ["Test", "Build and lint Workers", "Run WebAssembly tests",
-         "Run queue, archive, and integration smoke tests"]
-      | all(. as $step | $passed | index($step))' > /dev/null || continue
+  # Exactly one Rust checks job must have started in that attempt (not been
+  # carried forward from an earlier one) and passed every required step itself.
+  gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" |
+    jq -e --arg started "$started" '
+      [.jobs[] | select(.name == "Rust checks")] as $jobs
+      | ($jobs | length) == 1
+      and ($jobs[0] | .conclusion == "success" and .started_at >= $started
+        and ([.steps[] | select(.conclusion == "success") | .name] as $passed
+          | ["Test", "Build and lint Workers", "Run WebAssembly tests",
+             "Run queue, archive, and integration smoke tests"]
+          | all(. as $step | $passed | index($step))))' > /dev/null || continue
 
   echo "run=$run" >> "$GITHUB_OUTPUT"
   printf 'Reused Worker builds from main run %s attempt %s (commit %s, code %s); that attempt passed Test, Build and lint Workers, WebAssembly tests and the workerd smoke\n' \

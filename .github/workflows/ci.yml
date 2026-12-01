@@ -4,8 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
-  # Rebuilds main weekly or on demand to refresh the dependency caches that
-  # reused push runs never save.
+  # Rebuilds main weekly or on demand to refresh the dependency caches.
+  # Main pushes also save them; pull request runs only read them.
   schedule:
     - cron: '17 5 * * 1'
   workflow_dispatch:
@@ -128,8 +128,8 @@ jobs:
           # shellcheck disable=SC2016
           npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
       - name: Record the tested Worker builds
-        # Only builds that passed the full checks in this attempt are recorded for reuse.
-        if: ${{ steps.reuse.outcome != 'success' }}
+        # Only main pushes, which always run the full checks, record builds for reuse.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outcome != 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: workers-tree-${{ steps.tested.outputs.key }}
