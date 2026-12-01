@@ -277,6 +277,7 @@ async function articles(request) {
       batch: {
         articles: ids.map(() => stat ? null : body.length),
         wire_bytes: stat ? 0 : body.length,
+        wire_ms: 1,
         present,
       },
       counters: { bytes: stat ? 0 : body.length, articles_ok: 0, articles_missing: 0, errors: 0 },
@@ -326,6 +327,7 @@ async function articles(request) {
       name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
     } : null),
     wire_bytes: payloads.reduce((sum, part) => sum + part.length, 0),
+    wire_ms: 1,
     errors,
   }));
   const length = Buffer.alloc(4);

@@ -123,6 +123,22 @@ async fn await_call(result: std::result::Result<Promise, JsValue>) -> Result<JsV
     Ok(JsFuture::from(result?).await?)
 }
 
+/// Parses Workflow durations such as "2 hours" or "7 days" into milliseconds.
+fn duration_ms(text: &str) -> u64 {
+    let (count, unit) = text.split_once(' ').unwrap_or((text, "seconds"));
+    let count: u64 = count.parse().unwrap_or(0);
+    let unit_ms = match unit.trim_end_matches('s') {
+        "millisecond" => 1,
+        "second" => 1_000,
+        "minute" => 60_000,
+        "hour" => 3_600_000,
+        "day" => 86_400_000,
+        "week" => 604_800_000,
+        _ => 0,
+    };
+    count.saturating_mul(unit_ms)
+}
+
 pub async fn step<T, F, Fut>(workflow: &WorkflowStep, name: &str, action: F) -> Result<T>
 where
     T: Serialize + DeserializeOwned + 'static,
@@ -143,8 +159,10 @@ where
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
+    let timeout_ms = duration_ms(timeout);
     let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
-        let future = action();
+        let future =
+            crate::meter::deadline_scope(crate::meter::now().saturating_add(timeout_ms), action());
         future_to_promise(async move {
             match future.await {
                 Ok(result) => serde_wasm_bindgen::to_value(&result).map_err(|_| {

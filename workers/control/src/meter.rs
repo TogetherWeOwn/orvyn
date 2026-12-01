@@ -26,6 +26,36 @@ pub struct Meter {
 
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Meter>>> = const { RefCell::new(None) };
+    static DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Exposes a Workflow step's deadline (epoch ms) to the code it runs, per poll like `scope`.
+pub struct Deadline<F> {
+    at: u64,
+    inner: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for Deadline<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        let outer = DEADLINE.replace(Some(this.at));
+        let result = this.inner.as_mut().poll(cx);
+        DEADLINE.set(outer);
+        result
+    }
+}
+
+pub fn deadline_scope<F: Future>(at: u64, inner: F) -> Deadline<F> {
+    Deadline {
+        at,
+        inner: Box::pin(inner),
+    }
+}
+
+pub fn deadline() -> Option<u64> {
+    DEADLINE.get()
 }
 
 pub struct Scoped<F> {

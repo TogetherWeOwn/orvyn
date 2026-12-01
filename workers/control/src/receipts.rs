@@ -17,8 +17,7 @@ use report::{group, joined_query, receipt, stage, JobRow, JoinedRow, StageRow, S
 const METRICS: &str = "METRICS";
 // A receipt write must never hold a finished step open or push it past its timeout.
 const WRITE_LIMIT_MS: u64 = 2_000;
-// The shortest Workflow step timeout (`runtime::step`) and the margin kept for its checkpoint.
-const STEP_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1_000;
+// Time kept before the step deadline for the Workflow checkpoint.
 const CHECKPOINT_MARGIN_MS: u64 = 60_000;
 
 pub async fn record_step(
@@ -26,16 +25,18 @@ pub async fn record_step(
     id: &str,
     phase: &str,
     meter: &Meter,
-    entered: u64,
+    deadline: Option<u64>,
     failed: bool,
 ) {
     let Some(started) = meter.started_ms.get() else {
         return;
     };
     let ended = crate::meter::now().max(started);
-    let limit = STEP_TIMEOUT_MS
+    // Without a known step deadline the write is skipped rather than risk a timeout.
+    let limit = deadline
+        .unwrap_or(0)
         .saturating_sub(CHECKPOINT_MARGIN_MS)
-        .saturating_sub(ended.saturating_sub(entered))
+        .saturating_sub(ended)
         .min(WRITE_LIMIT_MS);
     if limit == 0 {
         worker::console_warn!("Skipped the stage receipt near the step timeout");

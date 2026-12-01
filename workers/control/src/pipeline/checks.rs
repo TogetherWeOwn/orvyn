@@ -140,11 +140,11 @@ impl Pipeline {
                         None => path,
                     };
                     checked_bytes = checked_bytes.saturating_add(file.length);
-                    crate::meter::processed(file.length);
                     if checked_bytes > MAX_RANGE_SCAN_BYTES {
                         return Err(error("extracted PAR2 exceeds the range-read budget"));
                     }
                     if let Some(artifact) = files.get(&path) {
+                        crate::meter::processed(artifact.bytes);
                         inputs.insert(file.name.as_slice(), context.open(artifact).await?);
                     }
                     names.push(path);
