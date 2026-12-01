@@ -210,6 +210,19 @@ impl Pipeline {
         name: &str,
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        let deadline = crate::meter::deadline();
+        let meter = Rc::new(crate::meter::Meter::default());
+        let result = crate::meter::scope(meter.clone(), self.metered_phase(name, action)).await;
+        crate::receipts::record_step(&self.env, &self.id, name, &meter, deadline, result.is_err())
+            .await;
+        result
+    }
+
+    async fn metered_phase<T>(
+        &self,
+        name: &str,
+        action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let db = Db::new(&self.env)?;
         let post_processing = matches!(
             name,
@@ -239,6 +252,7 @@ impl Pipeline {
             }
             Delay::from(Duration::from_secs(10)).await;
         };
+        crate::meter::started(active.attempt);
         if post_processing {
             use crate::notifications::{events, Kind};
             if events::from_job(&self.env, &db, &active, Kind::Processing)
@@ -425,6 +439,7 @@ impl Pipeline {
                         .map_err(storage_error)?,
                 )
             };
+            crate::meter::processed(data.body.len() as u64);
             context
                 .db
                 .file_progress(&self.id, &progress, prior + data.cursor.received)
@@ -544,7 +559,7 @@ impl Pipeline {
                     return Ok(None);
                 };
                 let available = set.recovery_slices();
-                let executor = ServiceExecutor(self.env.service("PAR2")?);
+                let executor = ServiceExecutor(self.env.service("PAR2")?, crate::meter::service_call);
                 let verified = set.verify_parallel(&executor, |name| damaged.get(name), &context.cancel)
                     .await.map_err(|err| error(err.to_string()))?;
                 let missing = set.files().iter().zip(verified.files())
@@ -594,6 +609,7 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
+            crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             for mut artifact in downloads {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
@@ -663,7 +679,8 @@ impl Pipeline {
                         }
                     }
                 }
-                let executor = ServiceExecutor(self.env.service("PAR2")?);
+                let executor =
+                    ServiceExecutor(self.env.service("PAR2")?, crate::meter::service_call);
                 let verified = set
                     .verify_parallel_with_digests(
                         &executor,
@@ -960,6 +977,7 @@ impl Pipeline {
                         digest: None,
                     })
                     .collect();
+                crate::meter::processed(artifacts.iter().map(|artifact| artifact.bytes).sum());
                 if !output_planning {
                     normalize_archive_outputs(context, &mut artifacts, prefix).await?;
                 }
@@ -1051,6 +1069,7 @@ impl Pipeline {
                     .publish_journaled(&staged, &key, &destination, &final_journal)
                     .await
                     .map_err(storage_error)?;
+                crate::meter::output(artifact.bytes);
             }
             Ok(format!(
                 "{}/{root}",

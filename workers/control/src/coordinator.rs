@@ -170,13 +170,13 @@ impl DurableObject for QueueCoordinator {
             )?.run().await?)?,
             Command::Wake => true,
             Command::PollFeeds => {
-                db.0.prepare("UPDATE feed_poll SET next_poll = 0")
+                db.prepare("UPDATE feed_poll SET next_poll = 0")
                     .run()
                     .await?;
                 true
             }
             Command::ScanInbox => {
-                db.0.prepare("UPDATE inbox_scan SET next_scan = 0 WHERE id = 1")
+                db.prepare("UPDATE inbox_scan SET next_scan = 0 WHERE id = 1")
                     .run()
                     .await?;
                 true
@@ -469,7 +469,7 @@ impl QueueCoordinator {
         }
         // An expired lease can be reclaimed after a Worker stops mid-request.
         let expired = changed(
-            db.0.prepare(
+            db.prepare(
                 "UPDATE jobs SET state = 'failed', phase = 'Grab failed',
               failure = 'Could not fetch the NZB after three attempts', finished = unixepoch()
               WHERE state = 'ingesting' AND hidden = 0 AND grab_payload IS NOT NULL
@@ -480,7 +480,7 @@ impl QueueCoordinator {
             .await?,
         )?;
         let claim: Option<Claimed> =
-            db.0.prepare(
+            db.prepare(
                 "UPDATE jobs SET grab_attempts = grab_attempts + 1, grab_after = unixepoch() + 60
              WHERE id = (SELECT id FROM jobs WHERE state = 'ingesting' AND hidden = 0
                 AND cleanup = 0 AND grab_payload IS NOT NULL AND grab_after <= unixepoch() AND grab_attempts < 3
@@ -732,7 +732,7 @@ impl QueueCoordinator {
             ))
             .await?;
         }
-        db.0.prepare(
+        db.prepare(
             "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
             AND grab_payload IS NULL AND created < unixepoch() - 600
             AND (nested_parent IS NULL OR NOT EXISTS (
@@ -747,8 +747,8 @@ impl QueueCoordinator {
         struct Cleaning {
             id: String,
         }
-        let cleaning: Vec<Cleaning> =
-            db.0.prepare(
+        let cleaning: Vec<Cleaning> = db
+            .prepare(
                 "SELECT id FROM jobs WHERE cleanup = 1 ORDER BY running DESC, sequence LIMIT 8",
             )
             .all()
@@ -875,10 +875,10 @@ impl QueueCoordinator {
                     self.wake(Duration::from_millis(wait)).await?;
                 }
             }
-            let ingesting =
-                db.0.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
-                    .first::<String>(Some("id"))
-                    .await?;
+            let ingesting = db
+                .prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
+                .first::<String>(Some("id"))
+                .await?;
             if bandwidth.paused
                 && !manual_pause
                 && db.count(false, &JobFilters::default()).await? != 0
@@ -1191,7 +1191,15 @@ impl QueueCoordinator {
                     u8::from(held).into(),
                 ],
             )?);
-            db.0.batch(statements).await?;
+            let results = db.0.batch(statements).await?;
+            let first_finish = results
+                .last()
+                .and_then(|result| result.meta().ok().flatten())
+                .and_then(|meta| meta.changes)
+                .is_some_and(|changes| changes > 0);
+            if first_finish && !held && job.started == 1 && job.finished.is_none() {
+                crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
+            }
         } else {
             for entry in uploads {
                 if let Some(upload) = entry.upload_id {

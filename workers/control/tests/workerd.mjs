@@ -277,6 +277,7 @@ async function articles(request) {
       batch: {
         articles: ids.map(() => stat ? null : body.length),
         wire_bytes: stat ? 0 : body.length,
+        wire_ms: 1,
         present,
       },
       counters: { bytes: stat ? 0 : body.length, articles_ok: 0, articles_missing: 0, errors: 0 },
@@ -326,6 +327,7 @@ async function articles(request) {
       name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
     } : null),
     wire_bytes: payloads.reduce((sum, part) => sum + part.length, 0),
+    wire_ms: 1,
     errors,
   }));
   const length = Buffer.alloc(4);
@@ -764,6 +766,7 @@ try {
     "0016_media_duplicates.sql",
     "0017_failed_outputs.sql",
     "0018_history_deletion.sql",
+    "0019_stage_receipts.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1597,6 +1600,17 @@ try {
   assert.equal(await (await bucket.get(`${prefix}alpha.bin`)).text(), "12345678abcdefghZ");
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
+  const receipt = await api(`/api/receipts/${job}`);
+  assert.equal(receipt.schema, "job-receipt/v1");
+  assert.equal(receipt.job_id, job);
+  assert.equal(receipt.state, "completed");
+  const { fetch: fetched, publish } = receipt.stages;
+  assert.ok(fetched.steps > 0 && fetched.bytes > 0 && fetched.service_calls > 0, JSON.stringify(receipt));
+  assert.ok(fetched.wire_bytes >= fetched.bytes && fetched.d1_queries >= fetched.steps, JSON.stringify(receipt));
+  assert.ok(publish.bytes > 0 && publish.first_output_ms >= publish.first_ms, JSON.stringify(receipt));
+  assert.equal(receipt.time_to_first_file_ms, publish.first_output_ms - receipt.started_ms);
+  assert.ok(receipt.wall_ms >= 0 && receipt.totals.steps >= fetched.steps + publish.steps);
+  assert.ok((await api("/api/receipts?limit=200")).receipts.some((entry) => entry.job_id === job));
   const staging = await mf.getR2Bucket("STAGING", "control");
   await arr("pause_pp");
   const processingCancel = await add("Cancel post-processing", ["processing-cancel"], -2);

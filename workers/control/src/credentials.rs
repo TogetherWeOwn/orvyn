@@ -70,11 +70,11 @@ fn bootstrap(env: &Env) -> Option<String> {
 
 impl Keys {
     pub async fn load(env: &Env, db: &Db) -> Result<Self> {
-        let records =
-            db.0.prepare("SELECT scope,digest,previous_digest,previous_until FROM api_credentials")
-                .all()
-                .await?
-                .results()?;
+        let records = db
+            .prepare("SELECT scope,digest,previous_digest,previous_until FROM api_credentials")
+            .all()
+            .await?
+            .results()?;
         Ok(Self {
             bootstrap: bootstrap(env),
             records,

@@ -36,8 +36,8 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
         publication_destination: String,
     }
     let completed = env.bucket("COMPLETED")?;
-    let jobs: Vec<Pending> =
-        db.0.prepare(
+    let jobs: Vec<Pending> = db
+        .prepare(
             "SELECT id, publication_destination FROM jobs
              WHERE remove_output_after <= unixepoch()
              ORDER BY remove_output_after, sequence LIMIT 4",

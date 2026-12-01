@@ -23,7 +23,8 @@ crons = ["*/15 * * * *"]
 
 [limits]
 cpu_ms = 300000
-subrequests = 100000
+# Workflow instances share this budget across steps; receipts add one D1 write per step.
+subrequests = 1000000
 
 [build]
 cwd = "workers/control"
@@ -75,6 +76,10 @@ service = "nzb-articles"
 binding = "PAR2"
 service = "nzb-par2"
 
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics"
+
 [env.staging]
 name = "nzb-control-staging"
 workers_dev = false
@@ -123,3 +128,7 @@ service = "nzb-articles-staging"
 [[env.staging.services]]
 binding = "PAR2"
 service = "nzb-par2-staging"
+
+[[env.staging.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics_staging"

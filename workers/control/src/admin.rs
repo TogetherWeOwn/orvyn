@@ -67,7 +67,7 @@ pub async fn serve(
         (Method::Get, "/api/admin") => {
             let (state, settings, backup_at) =
                 futures_util::try_join!(scheduler::state(db), config::current(env, db), async {
-                    db.0.prepare("SELECT created FROM configuration_backup WHERE id = 1")
+                    db.prepare("SELECT created FROM configuration_backup WHERE id = 1")
                         .first::<u64>(Some("created"))
                         .await
                 },)?;
@@ -122,10 +122,10 @@ pub async fn serve(
         }
         (Method::Post, "/api/admin/backup") => backup(db, false).await,
         (Method::Post, "/api/admin/restore") => {
-            let sealed: Option<String> =
-                db.0.prepare("SELECT sealed FROM configuration_backup WHERE id = 1")
-                    .first(Some("sealed"))
-                    .await?;
+            let sealed: Option<String> = db
+                .prepare("SELECT sealed FROM configuration_backup WHERE id = 1")
+                .first(Some("sealed"))
+                .await?;
             let Some(sealed) = sealed else {
                 return failure("No settings backup is available", 404);
             };
@@ -152,8 +152,8 @@ pub(crate) async fn post_processing_pause(env: &Env, db: &Db, paused: bool) -> R
 }
 
 pub async fn backup(db: &Db, compatibility: bool) -> Result<Response> {
-    let result =
-        db.0.prepare(
+    let result = db
+        .prepare(
             "INSERT INTO configuration_backup (id, sealed, created)
          SELECT 1, sealed, unixepoch() FROM configuration WHERE id = 1
          ON CONFLICT(id) DO UPDATE SET sealed = excluded.sealed, created = excluded.created",

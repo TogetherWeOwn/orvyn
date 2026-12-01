@@ -110,7 +110,8 @@ impl Pipeline {
             }
             let journal = context.journal();
             let mut output = context.fresh(&journal, target).await?;
-            let executor = ServiceExecutor(context.env.service("PAR2")?);
+            let executor =
+                ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
             let mut covered = BTreeSet::new();
             let mut checked_bytes = 0u64;
             for (group, ((directory, _), volumes)) in parity.into_iter().enumerate() {
@@ -143,6 +144,7 @@ impl Pipeline {
                         return Err(error("extracted PAR2 exceeds the range-read budget"));
                     }
                     if let Some(artifact) = files.get(&path) {
+                        crate::meter::processed(artifact.bytes);
                         inputs.insert(file.name.as_slice(), context.open(artifact).await?);
                     }
                     names.push(path);

@@ -112,6 +112,7 @@ impl Pipeline {
                 });
                 let key = format!("part-group-{}", joined.len());
                 let artifact = stage.stage(&key, data).await.map_err(storage_error)?;
+                crate::meter::processed(artifact.bytes());
                 joined.push(Artifact {
                     scope: scope.clone(),
                     key,

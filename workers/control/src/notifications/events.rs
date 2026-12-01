@@ -171,8 +171,8 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
 
 /// Returns the time until pending work, in seconds.
 pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
-    let delivery: Option<Delivery> =
-        db.0.prepare(
+    let delivery: Option<Delivery> = db
+        .prepare(
             "UPDATE service_notifications SET next_attempt = unixepoch() + 30
          WHERE sequence = (SELECT sequence FROM service_notifications
             WHERE finished = 0 AND next_attempt <= unixepoch()
@@ -205,7 +205,7 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
         .run()
         .await?;
     }
-    db.0.prepare(
+    db.prepare(
         "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
          WHERE finished = 0 ORDER BY next_attempt, sequence LIMIT 1",
     )
@@ -239,7 +239,7 @@ pub fn watches_queue(settings: &Settings) -> bool {
 }
 
 pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueState) -> Result<()> {
-    let previous: Option<Observed> = db.0.prepare(
+    let previous: Option<Observed> = db.prepare(
         "SELECT revision, paused, busy, quota, no_providers FROM notification_observation WHERE id = 1",
     ).first(None).await?;
     let Some(previous) = previous else {
@@ -305,13 +305,13 @@ pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueSta
 }
 
 pub async fn prune(db: &Db) -> Result<()> {
-    db.0.prepare(
+    db.prepare(
         "DELETE FROM service_notifications WHERE sequence IN (
             SELECT sequence FROM service_notifications WHERE finished > 0 AND finished < unixepoch() - 7776000
             ORDER BY finished LIMIT 250
         )",
     ).run().await?;
-    db.0.prepare("DELETE FROM dismissed_warnings WHERE created < unixepoch() - 7776000")
+    db.prepare("DELETE FROM dismissed_warnings WHERE created < unixepoch() - 7776000")
         .run()
         .await?;
     Ok(())
