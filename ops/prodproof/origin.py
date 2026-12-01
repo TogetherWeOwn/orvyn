@@ -215,10 +215,13 @@ class Origin(socketserver.ThreadingTCPServer):
             self.slots.release()
 
 
-def _die_with_parent():
-    """Run in the child before exec: the kernel kills it if the harness dies (PR_SET_PDEATHSIG)."""
-    import ctypes
-    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
+def _die_with(parent):
+    """Child setup before exec: the kernel kills it if the harness dies (PR_SET_PDEATHSIG)."""
+    def setup():
+        import ctypes
+        if ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL) != 0 or os.getppid() != parent:
+            os._exit(1)  # the harness already died between fork and prctl
+    return setup
 
 
 def _alive(pid, marker):
@@ -314,7 +317,7 @@ class Lease:
                 child = subprocess.Popen([self.config["lego"], "run", "--accept-tos", "--path", str(self.acme),
                                           "--domains", self.state["host"], "--dns", "cloudflare"],
                                          env=env, stdout=log, stderr=subprocess.STDOUT,
-                                         preexec_fn=_die_with_parent)
+                                         preexec_fn=_die_with(os.getpid()))
                 self._save(lego_pid=child.pid)
                 try:
                     if child.wait(timeout=300):

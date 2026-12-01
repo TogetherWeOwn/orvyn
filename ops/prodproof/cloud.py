@@ -107,6 +107,16 @@ class Cloudflare:
                         (detail.get("annotations") or {}).get("workers/tag")))
         return out
 
+    def bindings(self, script):
+        """The live D1 and R2 bindings of a deployed Worker: binding name -> database id or bucket."""
+        out = {}
+        for item in self.call(f"/workers/scripts/{script}/settings")["bindings"]:
+            if item["type"] == "d1":
+                out[item["name"]] = item["id"]
+            elif item["type"] == "r2_bucket":
+                out[item["name"]] = item["bucket_name"]
+        return out
+
     def domains(self, service):
         """Hostnames attached to a Worker as custom domains."""
         return {item["hostname"] for item in self.call("/workers/domains?" + urllib.parse.urlencode(

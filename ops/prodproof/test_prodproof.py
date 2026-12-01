@@ -231,6 +231,7 @@ class FakeWorld:
         self.extra_file, self.crash_after_submit = extra_file, crash_after_submit
         self.s3, self.jobs, self.calls, self.paused = FakeS3(), {}, [], 0
         self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
+        self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -244,6 +245,10 @@ class FakeWorld:
 
     def database_id(self, name):
         return "db"
+
+    def bindings(self, script):
+        return self.bound or {"DB": "db", "STAGING": self.plan.staging_bucket,
+                              "COMPLETED": self.plan.completed_bucket}
 
     def domains(self, service):
         return {"control.example"}
@@ -259,6 +264,8 @@ class FakeWorld:
         return nullcontext(self.s3)
 
     def sql(self, database, query, *params):
+        if "SELECT output_prefix" in query:
+            return [{"output_prefix": self.output_prefixes.get(params[0])}]
         if "FROM jobs WHERE id" in query:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
         if "staging_uploads" in query and self.leave_staging:
@@ -292,7 +299,17 @@ class FakeWorld:
         config, _ = self.settings()
         if self.restore_conflict and any(srv["host"].startswith("fixture") for srv in config["servers"]):
             raise RuntimeError("PUT /api/settings: HTTP 409")  # the restoring write conflicts
+        if self.before_configure and not any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.before_configure(config)
         edit(config)
+        if self.configure_fault == "rejected" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.configure_fault = None
+            self.config["servers"][0]["enabled"] = False  # an operator edit wins the revision race
+            raise cloud.HttpError("PUT", "https://control.example/api/settings", 412)
+        if self.configure_fault == "lost" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.configure_fault = None
+            self.config = config
+            raise ConnectionError("PUT /api/settings: response lost")
         self.calls.append(("settings", [s["host"] for s in config["servers"] if s["enabled"]]))
         self.config = config
 
@@ -610,3 +627,66 @@ class RoundTwoTest(RunTest):
         world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}/x.bin")] = b"x"
         found = run.leftovers(world.s3, "zip", job, None)
         self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}/"])
+
+
+class RoundThreeTest(RunTest):
+    def test_rejected_configure_write_leaves_operator_edit_alone(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.configure_fault = "rejected"
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertFalse(world.config["servers"][0]["enabled"])
+        self.assertFalse(receipt["state"].get("settings_applied"))
+        self.assertEqual(world.paused, 0)
+
+    def test_lost_configure_response_is_confirmed_and_restored(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.configure_fault = "lost"
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertEqual([(s["host"], s["enabled"]) for s in world.config["servers"]], [("real", True)])
+        self.assertEqual(world.paused, 0)
+
+    def test_safety_is_rechecked_on_the_revision_being_edited(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.before_configure = lambda config: config.update(history_max_entries=10)
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertIn("history retention", receipt["failure"]["reason"])
+        self.assertFalse(any(s["host"].startswith("fixture") for s in world.config["servers"]))
+
+    def test_rebound_database_is_refused(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.bound = {"DB": "restored-db", "STAGING": world.plan.staging_bucket,
+                       "COMPLETED": world.plan.completed_bucket}
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "preflight")
+        self.assertIn("different database", receipt["failure"]["reason"])
+
+    def test_audit_scans_recorded_output_prefix_and_observed_keys(self):
+        world = FakeWorld(deployment.load("staging"))
+        run = proof.Run(world, world, world.plan, {"targets": {}, "origin": {}}, "a" * 40, [], "/nonexistent")
+        job = "job-" + "2" * 22
+        world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "completed", "finished": 1, "running": 0,
+                           "cleanup": 0, "hidden": 1, "history_removed": 1, "output": None,
+                           "remove_output_after": None, "snapshot_cleared": 1}
+        world.output_prefixes[job] = f"tv/show/{run.tag}-zip-{job}"
+        world.s3.objects[(world.plan.completed_bucket, f"tv/show/{run.tag}-zip-{job}/x.bin")] = b"x"
+        world.s3.objects[(world.plan.completed_bucket, "default/stray.bin")] = b"y"
+        run.state["observed_keys"] = {job: ["default/stray.bin"]}
+        found = run.leftovers(world.s3, "zip", job, None)
+        bucket = world.plan.completed_bucket
+        self.assertEqual(set(found), {f"{bucket}/tv/show/{run.tag}-zip-{job}/", f"{bucket}/default/stray.bin"})
+
+    def test_busy_lock_writes_no_journal(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "lock"
+            operator = {"targets": {"staging": {"lock": str(lock)}}, "origin": {}}
+            import fcntl
+            with open(lock, "a") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"],
+                                    Path(tmp) / "run").execute()
+            self.assertEqual(receipt["failure"]["step"], "lock")
+            self.assertFalse((Path(tmp) / "run" / "state.json").exists())

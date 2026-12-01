@@ -18,6 +18,7 @@ import signal
 import time
 import urllib.parse
 
+from cloud import HttpError
 from deployment import redact, register_secret
 import fixtures
 import origin
@@ -203,6 +204,11 @@ class Run:
               and self.state["host"] == host, step, "the configured target no longer matches the run journal")
         check(host in self.cloud.domains(self.deployment.control), step,
               f"{host} is not a custom domain of {self.deployment.control}")
+        bindings = self.cloud.bindings(self.deployment.control)
+        expected = {"DB": self.database, "STAGING": self.deployment.staging_bucket,
+                    "COMPLETED": self.deployment.completed_bucket}
+        check(all(bindings.get(name) == value for name, value in expected.items()), step,
+              "the serving control Worker is bound to a different database or bucket than this run uses")
 
     def serving(self):
         out = {}
@@ -213,23 +219,35 @@ class Run:
                   f"{script} serves {[(p, t) for _, p, t in versions]} instead of 100% {self.sha[:12]}")
         return out
 
+    def unsafe(self, settings):
+        """Settings under which fixture jobs could touch real data; checked on every revision used."""
+        problems = []
+        if settings["destination"]["kind"] != "r2":
+            problems.append(f"destination is {settings['destination']['kind']}, readback needs r2")
+        if active := [key for key in INTEGRATIONS if settings.get(key)]:
+            problems.append(f"fixture jobs would trigger configured {', '.join(active)}")
+        # Fixture rows would evict real history or count against a transfer quota.
+        if settings.get("history_max_entries"):
+            problems.append("history retention limit is set")
+        if settings.get("monthly_quota_bytes"):
+            problems.append("transfer quota is set")
+        return problems
+
+    def idle(self, step):
+        check(not self.target.mode("queue")["queue"]["slots"], step, "queue is not empty")
+        busy = self.cloud.sql(self.database, "SELECT id FROM jobs WHERE running OR cleanup LIMIT 3")
+        check(not busy, step, f"jobs still running or cleaning: {[r['id'] for r in busy]}")
+
     def preflight(self):
         self.identity("preflight")
         self.serving_before = self.serving()
         baseline, _ = self.target.settings()
-        check(baseline["destination"]["kind"] == "r2", "preflight",
-              f"destination is {baseline['destination']['kind']}, readback needs r2")
-        check(not self.target.mode("queue")["queue"]["slots"], "preflight", "queue is not empty")
-        busy = self.cloud.sql(self.database, "SELECT id FROM jobs WHERE running OR cleanup LIMIT 3")
-        check(not busy, "preflight", f"jobs still running or cleaning: {[r['id'] for r in busy]}")
+        problems = self.unsafe(baseline)
+        check(not problems, "preflight", "; ".join(problems))
+        self.idle("preflight")
         check(not self.target.json("/api/admin")["post_processing_paused"], "preflight",
               "post-processing is paused")
         check(self.queue_control()["pause_until"] is None, "preflight", "a timed queue pause is active")
-        active = [key for key in INTEGRATIONS if baseline.get(key)]
-        check(not active, "preflight", f"fixture jobs would trigger configured {', '.join(active)}")
-        # Fixture rows would evict real history or count against a transfer quota.
-        check(not baseline.get("history_max_entries"), "preflight", "history retention limit is set")
-        check(not baseline.get("monthly_quota_bytes"), "preflight", "transfer quota is set")
         self.journal(completed_path=baseline["completed_path"])
         self.step("preflight", serving=self.serving_before, destination="r2")
 
@@ -262,15 +280,18 @@ class Run:
             self.target.mode("pause", "POST")
             check(self.held(), "configure", "queue did not pause")
         self.journal(window_start_ms=int(time.time() * 1000))
+        self.idle("configure")
 
     def configure(self, endpoint):
         cfg = self.operator["origin"]
         fixture = f"{endpoint['host']}:{endpoint['port']}"
 
         def edit(config):
+            problems = self.unsafe(config)
+            check(not problems, "configure", "; ".join(problems))
             # Journal the exact revision being changed, so restore covers anything added before it.
             self.baseline = copy.deepcopy(config)
-            self.journal(baseline=owned(config), settings_applied=True, fixture_provider=fixture)
+            self.journal(baseline=owned(config), settings_intent=True, fixture_provider=fixture)
             for provider in config["servers"]:
                 provider["enabled"] = False
             config["servers"].append({
@@ -282,7 +303,14 @@ class Run:
             config["reject_duplicates"] = False
             config["reject_duplicate_names"] = False
             config["download"].update(preflight=False, minimum_completion_percent=0)
-        self.target.save_settings(edit)
+        try:
+            self.target.save_settings(edit)
+        except HttpError as error:
+            if 400 <= error.status < 500:
+                # A definite rejection (for example a revision conflict) changed nothing.
+                self.journal(settings_intent=False)
+            raise
+        self.journal(settings_applied=True, settings_intent=False)
         self.step("configure", provider=endpoint["host"], queue_paused_by_run=self.state["paused_by_run"])
 
     def submit(self):
@@ -349,6 +377,8 @@ class Run:
     def delete_history(self, job, row, root):
         """Remove the history entry; delete files only when every journaled key is job-owned."""
         keys = self.published_keys(job)
+        observed = self.state.setdefault("observed_keys", {})
+        self.journal(observed_keys={**observed, job: sorted(set(observed.get(job, [])) | set(keys))})
         files = bool(root) and all(key.startswith(root) for key in keys)
         self.target.mode("history", "POST", name="delete", value=job, archive=row["hidden"], del_files=int(files))
         removed = wait(lambda: (r := self.row(job)) and r["history_removed"] and not r["cleanup"]
@@ -378,6 +408,10 @@ class Run:
         scopes += [(completed, f"{folder}{self.tag}-{label}-{job}/") for folder in s3.folders(completed)]
         if prefix:
             scopes.append((completed, prefix))
+        recorded = self.cloud.sql(self.database, "SELECT output_prefix FROM jobs WHERE id = ?", job)
+        if recorded and recorded[0]["output_prefix"]:
+            scopes.append((completed, recorded[0]["output_prefix"].rstrip("/") + "/"))
+        scopes += [(completed, key) for key in self.state.get("observed_keys", {}).get(job, [])]
         for bucket, scope in dict.fromkeys(scopes):
             if keys := s3.list(bucket, scope):
                 found[f"{bucket}/{scope}"] = len(keys)
@@ -416,6 +450,13 @@ class Run:
                 errors.append(redact(f"{label}: {type(error).__name__}: {error}"))
                 return False
 
+        if self.state.get("settings_intent") and not self.state.get("settings_applied"):
+            def confirm():
+                # The write's response was lost: restore only if the fixture provider actually landed.
+                current, _ = self.target.settings()
+                landed = any(f"{s['host']}:{s['port']}" == self.state["fixture_provider"] for s in current["servers"])
+                self.journal(settings_applied=landed, settings_intent=False)
+            attempt("settings write outcome", confirm)
         if self.state.get("settings_applied"):
             def settings():
                 baseline, fixture = self.state["baseline"], self.state["fixture_provider"]
@@ -527,47 +568,53 @@ class Run:
             raise Interrupted(signal.Signals(signum).name)
         previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
         try:
-            with ExitStack() as stack:
-                current = "lock"
-                self.lock(stack)
-                self.journal()
-                s3 = None
+            with ExitStack() as held:
                 try:
-                    current = "preflight"
-                    self.preflight()
-                    current = "fixtures"
-                    self.prepare()
-                    current = "publish"
-                    s3 = stack.enter_context(self.cloud.r2_grant(
-                        (self.deployment.staging_bucket, self.deployment.completed_bucket), f"proof {self.tag}"))
-                    self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4))
-                    register_secret(self.endpoint["credentials"]["password"])
-                    self.step("publish", host=self.endpoint["host"], port=self.endpoint["port"])
-                    steps = (("configure", self.hold_queue), ("configure", lambda: self.configure(self.endpoint)),
-                             ("submit", self.submit), ("terminal", self.settle),
-                             ("readback", lambda: self.readback(s3)), ("remove", self.remove),
-                             ("cleanup_audit", lambda: self.audit(s3)))
-                    for current, action in steps:  # noqa: B007 - the except clause reads current
-                        action()
+                    self.lock(held)
                 except ProofFailure as error:
-                    failure = error
-                except (Exception, KeyboardInterrupt, Interrupted) as error:
-                    failure = ProofFailure(current, f"{type(error).__name__}: {error}")
-                finally:
-                    # Restoration must not be cut short by a second signal.
-                    for sig in previous:
-                        signal.signal(sig, signal.SIG_IGN)
-                    self.receipt["origin"] = lease.stats()
-                    self.restore(s3)
-                    self.receipt["cleanup_errors"] += [redact(e) for e in lease.retire()]
-        except ProofFailure as error:
-            failure = failure or error
-        except Exception as error:  # noqa: BLE001 - grant revocation or lock release failed
-            self.receipt["cleanup_errors"].append(redact(f"teardown: {type(error).__name__}: {error}"))
+                    return self.finish(error, journal=False)
+                # The lock stays held until the final journal write, so a recovery can never
+                # interleave with this run's last state.
+                try:
+                    with ExitStack() as stack:
+                        self.journal()
+                        s3 = None
+                        try:
+                            current = "preflight"
+                            self.preflight()
+                            current = "fixtures"
+                            self.prepare()
+                            current = "publish"
+                            s3 = stack.enter_context(self.cloud.r2_grant(
+                                (self.deployment.staging_bucket, self.deployment.completed_bucket),
+                                f"proof {self.tag}"))
+                            self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4))
+                            register_secret(self.endpoint["credentials"]["password"])
+                            self.step("publish", host=self.endpoint["host"], port=self.endpoint["port"])
+                            steps = (("configure", self.hold_queue),
+                                     ("configure", lambda: self.configure(self.endpoint)),
+                                     ("submit", self.submit), ("terminal", self.settle),
+                                     ("readback", lambda: self.readback(s3)), ("remove", self.remove),
+                                     ("cleanup_audit", lambda: self.audit(s3)))
+                            for current, action in steps:  # noqa: B007 - the except clause reads current
+                                action()
+                        except ProofFailure as error:
+                            failure = error
+                        except (Exception, KeyboardInterrupt, Interrupted) as error:
+                            failure = ProofFailure(current, f"{type(error).__name__}: {error}")
+                        finally:
+                            # Restoration must not be cut short by a second signal.
+                            for sig in previous:
+                                signal.signal(sig, signal.SIG_IGN)
+                            self.receipt["origin"] = lease.stats()
+                            self.restore(s3)
+                            self.receipt["cleanup_errors"] += [redact(e) for e in lease.retire()]
+                except Exception as error:  # noqa: BLE001 - grant revocation failed
+                    self.receipt["cleanup_errors"].append(redact(f"teardown: {type(error).__name__}: {error}"))
+                return self.finish(failure)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
-        return self.finish(failure)
 
     def finish(self, failure, journal=True):
         if failure is None and self.receipt["cleanup_errors"]:

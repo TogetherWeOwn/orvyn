@@ -265,7 +265,8 @@ python3 ops/prodproof/prodproof.py recover "$RUN_DIR"   # after a crash or kill 
 `run` holds the target's acceptance lock and checks several things before it
 changes anything:
 
-- the target URL is a custom domain of that environment's control Worker;
+- the target URL is a custom domain of that environment's control Worker, and
+  that Worker's live D1 and R2 bindings are the ones the run reads and audits;
 - all three Workers serve 100% of `$SHA`;
 - the queue is idle;
 - no integrations, history limit or transfer quota are configured.
@@ -286,7 +287,10 @@ rows and the job row's terminal flags, and checks that serving versions did
 not change.
 
 Every change is first written to `state.json` in the run directory, and
-settings are journaled from the same revision the run edits. Restoration puts
+settings are journaled from the same revision the run edits. The safety
+conditions above are checked again on that revision, and the queue must still
+be idle after dispatch is paused. A rejected settings write clears its intent,
+and a write whose response was lost is confirmed before anything is restored. Restoration puts
 back only the provider flags and download fields the run changed, so
 concurrent settings edits survive. Files are deleted with history only when
 every journaled key sits under the job's own output folder. Restoration
