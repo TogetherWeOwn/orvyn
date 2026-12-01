@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use nzb_storage::MAX_RANGE_BYTES;
+use nzb_storage::part_range;
 
 use crate::{
     bridge::{Bridge, Event, ReadRange},
@@ -62,14 +62,22 @@ struct Cache {
 }
 
 impl Cache {
-    fn refill(&mut self, bridge: &Bridge, range: ReadRange) -> io::Result<()> {
+    fn refill(
+        &mut self,
+        bridge: &Bridge,
+        volume: usize,
+        position: u64,
+        volume_size: u64,
+    ) -> io::Result<usize> {
         self.ahead = None;
-        let part = self.stored.iter().position(|part| {
-            part.volume == range.volume && (part.start..part.end).contains(&range.offset)
-        });
+        self.current.bytes = Vec::new();
+        let part = self
+            .stored
+            .iter()
+            .position(|part| part.volume == volume && (part.start..part.end).contains(&position));
         if let Some(index) = part {
             let part = &self.stored[index];
-            let first = part.range(range.offset);
+            let first = part.range(position);
             let next_offset = first.offset + first.length as u64;
             let second = if next_offset < part.end {
                 Some(part.range(next_offset))
@@ -87,16 +95,23 @@ impl Cache {
                 self.ahead = ahead
                     .filter(|bytes| bytes.len() == second.length)
                     .map(|bytes| CachedRange::new(second, bytes));
-                return Ok(());
+                return Ok(0);
             }
         }
-        let bytes =
-            bridge.call(|reply| Event::Read(range.volume, range.offset, range.length, reply))?;
-        if bytes.len() != range.length {
+        let (offset, length) = part_range(position, volume_size);
+        let bytes = bridge.call(|reply| Event::Read(volume, offset, length, reply))?;
+        if bytes.len() != length {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        self.current = CachedRange::new(range, bytes);
-        Ok(())
+        self.current = CachedRange::new(
+            ReadRange {
+                volume,
+                offset,
+                length,
+            },
+            bytes,
+        );
+        Ok((position - offset) as usize)
     }
 }
 
@@ -261,18 +276,13 @@ impl Read for Reader {
             cache.current = cache.ahead.take().expect("prefetched range");
             start
         } else {
-            let length =
-                (self.input.offsets[volume + 1] - absolute).min(MAX_RANGE_BYTES as u64) as usize;
             // Only the decoder uses this cache. Storage replies never acquire the lock.
             cache.refill(
                 &self.input.bridge,
-                ReadRange {
-                    volume: volume_id,
-                    offset: relative,
-                    length,
-                },
-            )?;
-            0
+                volume_id,
+                relative,
+                self.input.offsets[volume + 1] - self.input.offsets[volume],
+            )?
         };
         let count = (self.size - self.position)
             .min(out.len() as u64)

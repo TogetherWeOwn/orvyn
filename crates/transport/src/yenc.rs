@@ -79,6 +79,8 @@ pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
     let output = output.get_mut(..length).ok_or(Error::Output)?;
 
     let mut bytes_written = 0;
+    let mut crc = crc32fast::Hasher::new();
+    let mut checksummed = 0;
     let trailer = loop {
         let line = lines.next().ok_or(Error::Framing("missing =yend"))?;
         if let Some(trailer) = line.strip_prefix(b"=yend ") {
@@ -88,6 +90,10 @@ pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
             return Err(Error::Framing("unexpected =ypart"));
         }
         bytes_written += decode_line(line, &mut output[bytes_written..])?;
+        if bytes_written - checksummed >= 16 * 1024 {
+            crc.update(&output[checksummed..bytes_written]);
+            checksummed = bytes_written;
+        }
     };
     if bytes_written != length || number(field(trailer, b"size="))? != bytes_written as u64 {
         return Err(Error::Size);
@@ -109,7 +115,8 @@ pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
             .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .ok_or(Error::Framing("invalid CRC32"))?;
-        let actual = crc32fast::hash(output);
+        crc.update(&output[checksummed..]);
+        let actual = crc.finalize();
         if expected != actual {
             return Err(Error::Checksum { expected, actual });
         }

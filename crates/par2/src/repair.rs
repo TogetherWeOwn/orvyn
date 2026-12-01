@@ -2,7 +2,7 @@ use futures_util::{stream, Stream, StreamExt};
 use md5::{Digest, Md5};
 use nzb_storage::{
     CancellationToken, CleanupJournal, RangeStore, StagedArtifact, StagingJob, StagingStore,
-    StorageError, MAX_RANGE_BYTES,
+    StorageError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,7 @@ const STRIPES_IN_FLIGHT: usize = 2;
 const RPCS_PER_STRIPE: usize = 2;
 const OUTPUTS_PER_JOB: usize = 32;
 const STRIPE_BYTES: usize = 256 * 1024;
+const MAX_STRIPE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = STRIPE_BYTES * OUTPUTS_PER_JOB;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,7 +45,7 @@ impl StripeJob {
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
         if self.length == 0
-            || self.length > MAX_RANGE_BYTES
+            || self.length > MAX_STRIPE_BYTES
             || !self.length.is_multiple_of(2)
             || !(1..=OUTPUTS_PER_JOB).contains(&self.outputs)
             || self.length * self.outputs > MAX_RESPONSE_BYTES
@@ -385,7 +386,7 @@ impl<'a> RepairPlan<'a> {
                     let block = &self.blocks[start + index];
                     let (width, source) = if let Some(source) = block.source {
                         (
-                            MAX_RANGE_BYTES,
+                            MAX_STRIPE_BYTES,
                             (source.artifact.key(), source.offset, None),
                         )
                     } else {
@@ -476,7 +477,7 @@ async fn stripe(
     length: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    if length == 0 || length > MAX_RANGE_BYTES || length * outputs > MAX_RESPONSE_BYTES {
+    if length == 0 || length > MAX_STRIPE_BYTES || length * outputs > MAX_RESPONSE_BYTES {
         return Err(Error::Invalid("stripe size"));
     }
     if cancel.is_cancelled() {

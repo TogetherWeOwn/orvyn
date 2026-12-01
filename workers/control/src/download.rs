@@ -27,6 +27,7 @@ use crate::{
     bounded, config,
     db::{Db, ServerCounters},
     error,
+    pipeline::{DigestCheckpoint, DownloadHash},
 };
 
 const MAX_BATCH: usize = 16;
@@ -1719,6 +1720,7 @@ pub struct Data {
     pub cursor: Cursor,
     pub body: Vec<u8>,
     pub done: bool,
+    pub digest: Option<DigestCheckpoint>,
 }
 
 struct FileStream<'a> {
@@ -1731,6 +1733,8 @@ struct FileStream<'a> {
     fetched: usize,
     wave_limit: usize,
     prior: u64,
+    hash: Option<DownloadHash>,
+    output: &'a crate::output::Policy,
 }
 
 impl FileStream<'_> {
@@ -1795,6 +1799,11 @@ impl FileStream<'_> {
                     ));
                 }
                 self.cursor.meta = Some(meta.clone());
+                if self.output.quick_verify_ignored(&meta.name)
+                    || crate::pipeline::parity_name(&meta.name).is_some()
+                {
+                    self.hash = None;
+                }
             }
             let accounted = meta.offset + self.cursor.consumed as u64;
             if accounted < self.cursor.offset || self.cursor.consumed > article.body.len() {
@@ -1806,7 +1815,11 @@ impl FileStream<'_> {
             }
             let start = self.cursor.consumed;
             let end = (start + remaining).min(article.body.len());
-            body.extend_from_slice(&article.body[start..end]);
+            let decoded = &article.body[start..end];
+            if let Some(hash) = self.hash.as_mut().filter(|_| !self.cursor.partial) {
+                hash.append(self.cursor.offset, decoded);
+            }
+            body.extend_from_slice(decoded);
             let added = (end - start) as u64;
             self.cursor.offset += added;
             self.cursor.received += added;
@@ -1842,12 +1855,17 @@ pub async fn next_part(
     context: &crate::pipeline::Phase<'_>,
     file: &nzb_index::NzbFile,
     settings: &config::Settings,
-    (cursor, prior): (Cursor, u64),
+    (cursor, prior, digest): (Cursor, u64, Option<DigestCheckpoint>),
     concurrent: bool,
 ) -> Result<Data> {
     if settings.servers.is_empty() {
         return Err(error("Configure a Usenet server before downloading"));
     }
+    let hash = if settings.output.quick_verify && !cursor.partial {
+        DownloadHash::resume(digest, cursor.offset)
+    } else {
+        None
+    };
     let mut download = FileStream {
         source: ArticleSource::new(env, context, settings, file.date, false)?,
         file,
@@ -1859,6 +1877,8 @@ pub async fn next_part(
             .saturating_add(32 * 1024 * 1024),
         fetched: 0,
         prior,
+        hash,
+        output: &settings.output,
         wave_limit: (usize::from(settings.download.article_cache_mib) * 1024 * 1024
             / ARTICLE_BYTES)
             .min(if concurrent {
@@ -1876,6 +1896,10 @@ pub async fn next_part(
     flush_stats(context.db, !matches!(appended, Ok(false))).await;
     let done = appended.map_err(|err| error(err.to_string()))?;
     Ok(Data {
+        digest: download
+            .hash
+            .filter(|_| !download.cursor.partial && download.cursor.meta.is_some())
+            .map(DownloadHash::checkpoint),
         cursor: download.cursor,
         body,
         done,

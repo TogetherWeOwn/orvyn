@@ -35,6 +35,7 @@ mod join;
 mod nested;
 mod publication;
 
+pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};
 pub(crate) use publication::root_path;
 
@@ -423,13 +424,12 @@ impl Pipeline {
                 .get(number)
                 .ok_or_else(|| error("missing indexed file"))?;
             let settings = context.settings()?;
-            let offset = cursor.offset;
             let data = download::next_part(
                 &self.env,
                 context,
                 file,
                 &settings,
-                (cursor, prior),
+                (cursor, prior, digest),
                 concurrent,
             )
             .await?;
@@ -458,16 +458,6 @@ impl Pipeline {
                     digest: None,
                 });
             }
-            let digest = if !data.cursor.partial
-                && settings.output.quick_verify
-                && data.cursor.meta.as_ref().is_some_and(|meta| {
-                    !settings.output.quick_verify_ignored(&meta.name)
-                        && parity_name(&meta.name).is_none()
-                }) {
-                checks::DigestCheckpoint::extend(digest.as_ref(), offset, &data.body)
-            } else {
-                None
-            };
             let etag = if data.body.is_empty() {
                 None
             } else if context.cancel.is_cancelled() {
@@ -490,7 +480,7 @@ impl Pipeline {
                 cursor: data.cursor,
                 etag,
                 done: data.done,
-                digest,
+                digest: data.digest,
             })
         })
         .await
@@ -1906,7 +1896,7 @@ fn recovery_volume(name: &str) -> Option<usize> {
         .map(|count| count as usize)
 }
 
-fn parity_name(name: &str) -> Option<String> {
+pub(crate) fn parity_name(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".par2")?;
     if recovery_volume(name).is_some() {
