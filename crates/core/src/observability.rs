@@ -1,0 +1,186 @@
+//! Correlation IDs and an allowlisted Workers Logs event schema.
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+
+pub const HEADER: &str = "x-request-id";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Reference(String);
+
+impl Reference {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn ray(value: &str) -> Option<Self> {
+        let (id, location) = value.split_once('-').unwrap_or((value, ""));
+        let valid_location =
+            location.len() == 3 && location.bytes().all(|b| b.is_ascii_uppercase());
+        (hex(id, 16) && (value.len() == 16 || valid_location)).then(|| Self(value.into()))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn internal(value: &str) -> Option<Self> {
+        Self::ray(value).or_else(|| {
+            let (prefix, id) = value.split_once('-')?;
+            (matches!(prefix, "r" | "j") && hex(id, 20)).then(|| Self(value.into()))
+        })
+    }
+
+    pub fn job(id: &str) -> Self {
+        Self::digest(id, "job")
+    }
+
+    pub fn from_failure(message: &str) -> Option<Self> {
+        split_failure(message)
+            .0
+            .map(|reference| Self(reference.into()))
+    }
+
+    pub fn step(&self, name: &str) -> Self {
+        Self::digest(self.as_str(), name)
+    }
+
+    fn digest(id: &str, name: &str) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(id);
+        hash.update([0]);
+        hash.update(name);
+        Self::encode("j-", &hash.finalize()[..10])
+    }
+
+    fn encode(prefix: &str, bytes: &[u8]) -> Self {
+        let mut value = String::from(prefix);
+        for byte in bytes {
+            let _ = write!(value, "{byte:02x}");
+        }
+        Self(value)
+    }
+
+    /// Encodes the reference alongside a failure in the existing job history field.
+    pub fn failure(&self, message: &str) -> String {
+        format!("[{}] {message}", self.as_str())
+    }
+}
+
+pub fn split_failure(message: &str) -> (Option<&str>, &str) {
+    if let Some((id, message)) = message
+        .strip_prefix('[')
+        .and_then(|value| value.split_once("] "))
+    {
+        if id.strip_prefix("j-").is_some_and(|id| hex(id, 20)) {
+            return (Some(id), message);
+        }
+    }
+    (None, message)
+}
+
+fn hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Serialize)]
+struct Event<'a> {
+    #[serde(rename = "ref")]
+    reference: &'a Reference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_ref: Option<&'a Reference>,
+    service: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<&'a str>,
+    version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<&'static str>,
+    duration_ms: u64,
+    error_class: Option<&'static str>,
+    status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_peak: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_slot: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_limit: Option<u16>,
+}
+
+pub fn error_class(status: u16) -> Option<&'static str> {
+    Some(match status {
+        0..=399 => return None,
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        409 | 423 => "conflict",
+        429 => "rate_limited",
+        400..=499 => "invalid_request",
+        502..=504 => "unavailable",
+        _ => "internal",
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+mod workers;
+#[cfg(target_arch = "wasm32")]
+pub use workers::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_ray_ids_and_bounded_internal_references() {
+        let ray = Reference::ray("8a123456789abcde-SEA").unwrap();
+        assert_eq!(ray.as_str(), "8a123456789abcde-SEA");
+        assert!(Reference::ray("8a123456789abcde").is_some());
+        assert!(Reference::ray("8a123456789abcde-").is_none());
+        assert!(Reference::ray("8a123456789abcde-SEA,8a123456789abcdf-LAX").is_none());
+        assert!(Reference::internal("invite-key=private").is_none());
+        let job = Reference::job("job-123");
+        let step = job.step("download part 0");
+        assert_eq!(Reference::internal(step.as_str()), Some(step.clone()));
+        assert_ne!(job, step);
+        assert_ne!(step, job.step("download part 1"));
+        assert_eq!(
+            split_failure(&step.failure("Failed")),
+            (Some(step.as_str()), "Failed")
+        );
+        assert_eq!(
+            split_failure("[archive] Failed"),
+            (None, "[archive] Failed")
+        );
+    }
+
+    #[test]
+    fn event_shape_excludes_request_and_error_details() {
+        let ray = Reference::ray("8a123456789abcde-SEA").unwrap();
+        let event = Event {
+            reference: &ray,
+            job_ref: None,
+            service: "control",
+            route: Some("/api/jobs/:id"),
+            step: None,
+            version: "0.1.0",
+            commit: None,
+            duration_ms: 87,
+            error_class: error_class(403),
+            status: 403,
+            connection_peak: None,
+            server_slot: None,
+            connection_limit: None,
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({
+                "ref": "8a123456789abcde-SEA", "service": "control",
+                "route": "/api/jobs/:id", "version": "0.1.0", "duration_ms": 87,
+                "error_class": "forbidden", "status": 403,
+            }),
+        );
+    }
+}

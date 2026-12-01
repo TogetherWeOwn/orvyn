@@ -1,5 +1,6 @@
 use std::{cell::Cell, time::Duration};
 
+use nzb_core::observability::{self, Observation, Reference};
 use nzb_storage::{workers::R2Store, MultipartStore};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "articles-worker"))]
@@ -38,6 +39,14 @@ pub struct NewJob {
     pub sealed_password: Option<String>,
     #[serde(default = "default_post_processing")]
     pub post_processing: u8,
+}
+
+#[derive(Deserialize)]
+struct GrabClaim {
+    id: String,
+    grab_payload: String,
+    attempt: u32,
+    grab_attempts: u32,
 }
 
 pub(crate) const fn default_post_processing() -> u8 {
@@ -153,6 +162,24 @@ impl worker::DurableObject for QueueCoordinator {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let route = if req.path() == "/commands" {
+            "/commands"
+        } else {
+            "unknown"
+        };
+        let context = Observation::request("queue", route, &req, true);
+        observability::http(context, self.serve(&mut req)).await
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let context = Observation::background("queue", "queue tick");
+        observability::background(context, self.run_alarm()).await
+    }
+}
+
+impl QueueCoordinator {
+    #[cfg(not(feature = "articles-worker"))]
+    async fn serve(&self, req: &mut Request) -> Result<Response> {
         if req.method() != Method::Post || req.path() != "/commands" {
             return Response::error("Unknown coordinator command", 404);
         }
@@ -161,12 +188,21 @@ impl worker::DurableObject for QueueCoordinator {
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
             Command::Add(job) => self.add(&db, job).await?,
-            Command::StageNested { parent, job } => self.add_index(&db, job, Some(&parent)).await?,
-            Command::Grab { id, name, sealed } => changed(db.sql(
-                "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
+            Command::StageNested { parent, job } => {
+                let id = job.id.clone();
+                let accepted = self.add_index(&db, job, Some(&parent)).await?;
+                link_job(&id, accepted);
+                accepted
+            }
+            Command::Grab { id, name, sealed } => {
+                let accepted = changed(db.sql(
+                    "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
                  VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
-                &[id.into(), name.into(), sealed.into()],
-            )?.run().await?)?,
+                &[id.as_str().into(), name.into(), sealed.into()],
+                )?.run().await?)?;
+                link_job(&id, accepted);
+                accepted
+            }
             Command::TimedPause { minutes } => changed(db.sql(
                 "UPDATE queue_control SET paused = 1, pause_until = unixepoch() + ? WHERE id = 1",
                 &[(minutes * 60).into()],
@@ -299,7 +335,8 @@ impl worker::DurableObject for QueueCoordinator {
         Response::from_json(&changed)
     }
 
-    async fn alarm(&self) -> Result<Response> {
+    #[cfg(not(feature = "articles-worker"))]
+    async fn run_alarm(&self) -> Result<Response> {
         let db = Db::new(&self.env)?;
         let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
         match self.tick(&db).await {
@@ -312,11 +349,11 @@ impl worker::DurableObject for QueueCoordinator {
         }
         Response::ok("ok")
     }
-}
-
-impl QueueCoordinator {
     pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
-        self.add_index(db, job, None).await
+        let id = job.id.clone();
+        let accepted = self.add_index(db, job, None).await?;
+        link_job(&id, accepted);
+        Ok(accepted)
     }
 
     async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
@@ -432,7 +469,7 @@ impl QueueCoordinator {
         let mut statements = Vec::new();
         match notification {
             Ok(notification) => statements.extend(notification),
-            Err(_) => worker::console_error!("Could not record the job intake notification"),
+            Err(_) => observability::note("intake_notification_failed"),
         }
         statements.push(db.sql(
             "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
@@ -464,26 +501,27 @@ impl QueueCoordinator {
     }
 
     async fn grab(&self, db: &Db, settings: &config::Settings) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct Claimed {
-            id: String,
-            grab_payload: String,
-            attempt: u32,
-            grab_attempts: u32,
-        }
         // An expired lease can be reclaimed after a Worker stops mid-request.
-        let expired = changed(
-            db.prepare(
+        #[derive(Deserialize)]
+        struct Expired {
+            id: String,
+        }
+        let expired: Vec<Expired> = db
+            .prepare(
                 "UPDATE jobs SET state = 'failed', phase = 'Grab failed',
               failure = 'Could not fetch the NZB after three attempts', finished = unixepoch()
               WHERE state = 'ingesting' AND hidden = 0 AND grab_payload IS NOT NULL
                   AND cleanup = 0
-                  AND grab_after <= unixepoch() AND grab_attempts >= 3",
+                  AND grab_after <= unixepoch() AND grab_attempts >= 3 RETURNING id",
             )
-            .run()
-            .await?,
-        )?;
-        let claim: Option<Claimed> =
+            .all()
+            .await?
+            .results()?;
+        for job in &expired {
+            Observation::job("queue", &job.id, "grab NZB").failure("grab_lease_expired");
+        }
+        let expired = !expired.is_empty();
+        let claim: Option<GrabClaim> =
             db.prepare(
                 "UPDATE jobs SET grab_attempts = grab_attempts + 1, grab_after = unixepoch() + 60
              WHERE id = (SELECT id FROM jobs WHERE state = 'ingesting' AND hidden = 0
@@ -496,6 +534,25 @@ impl QueueCoordinator {
         let Some(claim) = claim else {
             return Ok(expired);
         };
+        let context = Observation::job("queue", &claim.id, "grab NZB");
+        let result = observability::scope(
+            Some(context.clone()),
+            self.grab_claim(db, settings, claim, expired),
+        )
+        .await;
+        if result.is_err() {
+            context.failure("grab_failed");
+        }
+        result
+    }
+
+    async fn grab_claim(
+        &self,
+        db: &Db,
+        settings: &config::Settings,
+        claim: GrabClaim,
+        expired: bool,
+    ) -> Result<bool> {
         let id = claim.id;
         let lease = (claim.attempt, claim.grab_attempts);
         let options: Grab = match config::unseal(&self.env, &claim.grab_payload, id.as_bytes())
@@ -532,6 +589,7 @@ impl QueueCoordinator {
                     .await;
             }
             Err(_) => {
+                observability::note("grab_retry");
                 db.sql("UPDATE jobs SET phase = 'Waiting to retry NZB fetch', grab_after = unixepoch() + ?1
                     WHERE id = ?2 AND state = 'ingesting' AND attempt = ?3 AND grab_attempts = ?4",
                     &[(10 * lease.1).into(), id.as_str().into(), lease.0.into(), lease.1.into()],
@@ -627,9 +685,12 @@ impl QueueCoordinator {
             }
             .await;
             if notice.is_err() {
-                worker::console_error!("Could not record the remote intake notification");
+                observability::note("remote_intake_notification_failed");
             }
             self.sort_on_arrival(db, settings).await?;
+            if let Some(context) = observability::current() {
+                context.finish(200);
+            }
             return Ok(expired);
         }
         // A cancelled, expired or duplicate lease owns only its own object.
@@ -649,17 +710,21 @@ impl QueueCoordinator {
     }
 
     async fn fail_grab(&self, db: &Db, id: &str, lease: (u32, u32), message: &str) -> Result<bool> {
-        changed(db.sql(
+        let failed = changed(db.sql(
             "UPDATE jobs SET state = 'failed', phase = 'Grab failed', failure = ?,
              finished = unixepoch(), grab_after = 0
              WHERE id = ? AND state = 'ingesting' AND hidden = 0 AND attempt = ? AND grab_attempts = ?",
             &[message.into(), id.into(), lease.0.into(), lease.1.into()],
-        )?.run().await?)
+        )?.run().await?)?;
+        if failed {
+            observability::note("grab_failed");
+        }
+        Ok(failed)
     }
 
     async fn backup_duplicate(&self, id: &str, xml: String) {
         if staging::backup_duplicate(&self.env, id, xml).await.is_err() {
-            worker::console_error!("Could not retain a rejected duplicate index");
+            observability::note("duplicate_index_backup_failed");
         }
     }
 
@@ -703,7 +768,7 @@ impl QueueCoordinator {
     fn deliver_service_notifications(&self) {
         let env = self.env.clone();
         let storage = self.state.storage();
-        self.state.wait_until(async move {
+        self.state.wait_until(observability::capture(async move {
             let result = async {
                 let db = Db::new(&env)?;
                 if let Some(delay) = events::deliver(&env, &db).await? {
@@ -713,10 +778,10 @@ impl QueueCoordinator {
             }
             .await;
             if result.is_err() {
-                worker::console_error!("Could not dispatch service notifications");
+                observability::note("notification_dispatch_failed");
                 let _ = wake_storage(&storage, Duration::from_secs(30)).await;
             }
-        });
+        }));
     }
 
     async fn tick(&self, db: &Db) -> Result<bool> {
@@ -826,7 +891,7 @@ impl QueueCoordinator {
                     scanned.unwrap_or(false)
                 }
                 Err(_) => {
-                    worker::console_error!("Could not scan the managed inbox");
+                    observability::note("inbox_scan_failed");
                     self.wake(Duration::from_secs(120)).await?;
                     // A failed scan may have added jobs before it stopped.
                     touched = true;
@@ -875,7 +940,7 @@ impl QueueCoordinator {
         }
         .await;
         if observation.is_err() {
-            worker::console_error!("Could not record the queue notification state");
+            observability::note("queue_notification_state_failed");
         }
         if probe.service_notifications != 0 || touched || observed {
             self.deliver_service_notifications();
@@ -911,8 +976,19 @@ impl QueueCoordinator {
             let ordinary_pause = manual_pause && job.priority != 2;
             let yield_slot = (ordinary_pause && !bandwidth.paused)
                 .then_some((eligible, quota_reached || servers_disabled));
-            self.sync(db, job, ordinary_pause || bandwidth.paused, yield_slot)
-                .await?;
+            let context = Observation::job("queue", &job.id, "sync Workflow");
+            let started = job.started == 0;
+            let result = observability::scope(
+                Some(context.clone()),
+                self.sync(db, job, ordinary_pause || bandwidth.paused, yield_slot),
+            )
+            .await;
+            if result.is_err() {
+                context.failure("workflow_sync_failed");
+            } else if started {
+                context.finish(200);
+            }
+            result?;
             Ok(true)
         } else {
             if !bandwidth.paused && delay != 0 && (probe.queued != 0 || touched) {
@@ -1159,9 +1235,7 @@ impl QueueCoordinator {
                     match config::decode(&self.env, sealed.clone()) {
                         Ok(settings) => Some((sealed, settings)),
                         Err(_) => {
-                            worker::console_error!(
-                            "Could not read terminal job settings for NZB backup or notifications"
-                        );
+                            observability::note("terminal_job_settings_failed");
                             None
                         }
                     }
@@ -1197,7 +1271,7 @@ impl QueueCoordinator {
                         kinds.push(Kind::Completed);
                     } else {
                         kinds.extend([Kind::Failed, Kind::Error]);
-                        if job.failure.as_deref().is_some_and(events::storage_limit) {
+                        if job.failure_message().is_some_and(events::storage_limit) {
                             kinds.push(Kind::StorageLimit);
                         }
                     }
@@ -1255,6 +1329,11 @@ impl QueueCoordinator {
                 .is_some_and(|changes| changes > 0);
             if first_finish && !held && job.started == 1 && job.finished.is_none() {
                 crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
+            }
+            if first_finish && job.state == "failed" && job.finished.is_none() {
+                let reference = job.failure.as_deref().and_then(Reference::from_failure);
+                Observation::job_outcome("queue", id, "finish job", reference)
+                    .failure("job_failed");
             }
         } else {
             for entry in uploads {
@@ -1452,6 +1531,12 @@ fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
 }
 
+fn link_job(id: &str, accepted: bool) {
+    if let Some(context) = observability::current() {
+        context.finish_job(id, if accepted { 200 } else { 409 });
+    }
+}
+
 async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> {
     let deadline = worker::Date::now().as_millis() as i64 + delay.as_millis() as i64;
     if !storage
@@ -1476,6 +1561,7 @@ pub async fn command_result<T: serde::de::DeserializeOwned>(
     let body = serde_json::to_string(&command).map_err(|_| error("invalid queue command"))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
+        .with_headers(observability::headers()?)
         .with_body(Some(JsValue::from(body)));
     let request = Request::new_with_init("https://queue.internal/commands", &init)?;
     let mut response = env

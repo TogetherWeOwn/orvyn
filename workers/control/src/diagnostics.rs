@@ -93,7 +93,7 @@ impl Activity {
 
 pub async fn record(env: Env, activity: Activity, status: u16, started: u64) {
     if record_event(&env, activity, status, started).await.is_err() {
-        worker::console_warn!("Could not record diagnostic activity");
+        nzb_core::observability::note("diagnostics_write_failed");
     }
 }
 

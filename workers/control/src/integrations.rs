@@ -724,7 +724,7 @@ pub async fn poll(
     let results: Vec<_> = stream::iter(work).buffer_unordered(2).collect().await;
     let failed = results.iter().filter(|result| result.is_err()).count();
     if failed > 0 {
-        worker::console_error!("One or more RSS feeds could not be processed");
+        nzb_core::observability::note("rss_feed_processing_failed");
     }
     if !results.is_empty()
         && !settings.notifications.is_empty()
@@ -732,7 +732,7 @@ pub async fn poll(
             .await
             .is_err()
     {
-        worker::console_error!("Could not record RSS notifications");
+        nzb_core::observability::note("rss_notification_write_failed");
     }
     db.prepare("DELETE FROM feed_items WHERE seen < unixepoch() - 7776000")
         .run()
@@ -792,7 +792,7 @@ pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
     ];
     if delivered || attempts >= RETRIES {
         if !delivered {
-            worker::console_error!("Notification attempts exhausted");
+            nzb_core::observability::note("notification_delivery_exhausted");
         }
         db.sql(&format!("DELETE FROM {table} WHERE {key}"), &args)?
             .run()
@@ -859,7 +859,7 @@ pub fn job_payload(job: &Job, settings: &Settings, finished: u64) -> Value {
         "duration_ms": job.duration_ms(finished),
         "timestamp": timestamp(finished),
     });
-    if let Some(failure) = &job.failure {
+    if let Some(failure) = job.failure_message() {
         payload["failure"] = json!(failure);
     }
     payload

@@ -48,8 +48,7 @@ async function setLanguage(language) {
   try {
     if (language === "es") {
       spanishCatalog ??= fetch(appUrl(spanishCatalogPath)).then((response) => {
-        if (!response.ok) throw new Error("Could not load the interface language.");
-        return response.json();
+        return readJson(response, "Could not load the interface language.");
       }).catch((error) => {
         spanishCatalog = undefined;
         throw error;
@@ -70,7 +69,7 @@ async function setLanguage(language) {
   } catch (error) {
     if (current === localeGeneration) {
       requestedLanguage = document.documentElement.lang;
-      notice(error.message, true);
+      notice(error, true);
     }
   }
 }
@@ -116,10 +115,81 @@ let panelUpdated = 0;
 let orphanCursor;
 let orphanRequest = 0;
 
+const referencePattern = /^(?:[\da-fA-F]{16}(?:-[A-Z]{3})?|[jr]-[\da-fA-F]{20})$/;
+let referenceId = 0;
+const copyTimers = new WeakMap();
+
+function referenceControl(reference) {
+  const control = cell("span");
+  control.className = "error-reference";
+  const code = cell("code", reference);
+  code.id = `error-reference-${++referenceId}`;
+  const button = cell("button", t("Copy reference"));
+  button.type = "button";
+  button.className = "neutral compact";
+  button.dataset.action = "copy-reference";
+  button.setAttribute("command", "--copy-reference");
+  button.setAttribute("commandfor", code.id);
+  const feedback = cell("span");
+  feedback.setAttribute("role", "status");
+  control.append(cell("span", t("Reference")), code, button, feedback);
+  return control;
+}
+
+async function copyReference(button, code) {
+  const feedback = button.nextElementSibling;
+  const previous = feedback.textContent;
+  let message;
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    message = t("Copied");
+  } catch {
+    message = t("Copy failed");
+  }
+  feedback.textContent = message === previous ? `${message}\u00a0` : message;
+  clearTimeout(copyTimers.get(button));
+  copyTimers.set(button, setTimeout(() => { feedback.textContent = ""; }, 2000));
+}
+
+if ("CommandEvent" in window) {
+  document.addEventListener("command", (event) => {
+    if (event.command === "--copy-reference") copyReference(event.source, event.target);
+  }, true);
+} else {
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button[command='--copy-reference']");
+    const code = button && byId(button.getAttribute("commandfor"));
+    if (code && !event.defaultPrevented) copyReference(button, code);
+  });
+}
+
+function renderMessage(element, message, references = message?.references || []) {
+  element.textContent = t(message instanceof Error ? message.message : message);
+  for (const reference of new Set(references)) {
+    if (referencePattern.test(reference || "")) element.append(referenceControl(reference));
+  }
+}
+
 function notice(text, error = false) {
   const element = byId("notice");
-  element.textContent = t(text);
+  renderMessage(element, text);
   element.toggleAttribute("data-error", error);
+}
+
+async function readJson(response, fallback = "The request failed.") {
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    // An edge error can return an HTML page instead of the API response.
+  }
+  if (!response.ok || !result || result.status === false || result.result === false) {
+    const error = new Error(result?.error || result?.message || fallback);
+    error.references = [result?.ref, response.headers.get("x-request-id"), response.headers.get("cf-ray")]
+      .filter((reference) => referencePattern.test(reference || "")).slice(0, 1);
+    throw error;
+  }
+  return result;
 }
 
 async function api(path, { method = "GET", body, headers: supplied, readHeaders } = {}) {
@@ -127,10 +197,7 @@ async function api(path, { method = "GET", body, headers: supplied, readHeaders 
   headers.set("X-API-Key", key);
   if (typeof body === "string") headers.set("Content-Type", "application/json");
   const response = await fetch(appUrl(path), { method, body, headers, cache: "no-store" });
-  const result = await response.json();
-  if (!response.ok || result.status === false) {
-    throw new Error(result.error || "The request failed.");
-  }
+  const result = await readJson(response);
   readHeaders?.(response.headers);
   return result;
 }
@@ -238,7 +305,7 @@ function submit(form, action) {
     try {
       await action();
     } catch (error) {
-      if (current === generation) notice(error.message, true);
+      if (current === generation) notice(error, true);
     } finally {
       button.disabled = false;
     }
@@ -404,7 +471,7 @@ async function loadOrphans(cursor = "", result = "") {
     orphanStatus.textContent = result || (response.orphans.length ? "" : t("This page has no unowned objects."));
     updateOrphanActions();
   } catch (error) {
-    if (current === orphanRequest) orphanStatus.textContent = t(error.message);
+    if (current === orphanRequest) renderMessage(orphanStatus, error);
   }
 }
 
@@ -428,7 +495,7 @@ async function reconcileOrphans(recover) {
     await loadOrphans("", result);
   } catch (error) {
     if (current === orphanRequest) {
-      orphanStatus.textContent = t(error.message);
+      renderMessage(orphanStatus, error);
       updateOrphanActions();
     }
   }
@@ -509,7 +576,7 @@ function retryIndexButton(job) {
       const response = await fetch(appUrl(`/api/jobs/retry-index/${encodeURIComponent(job.id)}`), {
         headers: { "X-API-Key": key }, cache: "no-store",
       });
-      if (!response.ok) throw new Error((await response.json()).error || "Could not export the retry NZB.");
+      if (!response.ok) await readJson(response, "Could not export the retry NZB.");
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
       link.href = url;
@@ -517,7 +584,7 @@ function retryIndexButton(job) {
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      notice(error.message, true);
+      notice(error, true);
     } finally {
       button.disabled = false;
     }
@@ -539,7 +606,7 @@ function jobAction(text, action, job, history) {
         byId(history ? "history-heading" : "queue-heading").focus();
       }
     } catch (error) {
-      notice(error.message, true);
+      notice(error, true);
     } finally {
       button.disabled = false;
     }
@@ -561,7 +628,7 @@ function deleteHistoryButton(job, archived, files) {
       await refresh();
       if (!button.isConnected && document.activeElement === document.body) byId("history-heading").focus();
     } catch (error) {
-      notice(error.message, true);
+      notice(error, true);
     } finally {
       button.disabled = false;
     }
@@ -650,7 +717,7 @@ editForm.addEventListener("submit", async (event) => {
     if (editing === edit && editor.open) editor.close();
     await refresh();
   } catch (error) {
-    if (editing === edit && editor.open) byId("job-edit-notice").textContent = error.message;
+    if (editing === edit && editor.open) renderMessage(byId("job-edit-notice"), error);
   } finally {
     button.disabled = false;
   }
@@ -697,6 +764,7 @@ function jobRow(job, history, paused, columns) {
   actions.className = "actions";
   if (history) {
     if (job.output || job.failure) title.append(cell("small", job.failure || job.output));
+    if (job.failure_ref) title.append(referenceControl(job.failure_ref));
     if (job.finished) detail.textContent = date.format(job.finished * 1000);
     const audit = jobButton("Details", "details", job);
     audit.addEventListener("click", () => openHistory(job));
@@ -832,22 +900,25 @@ async function openHistory(job) {
     ...(job.failure ? [["Failure", job.failure]] : []),
   ];
   byId("job-history-metrics").replaceChildren(...metrics.flatMap(([label, value]) => [cell("dt", label), cell("dd", value)]));
+  if (job.failure_ref) byId("job-history-status").append(referenceControl(job.failure_ref));
   historyDetail.showModal();
   mode({ mode: "get_files", nzo_id: job.id }).then(({ files }) => {
     if (current !== detailRequest || !historyDetail.open) return;
     byId("job-history-files-status").textContent = files.length ? "" : t("No recorded file activity.");
     byId("job-history-files").replaceChildren(...files.map((file) => fileLine(file, false, false)));
   }).catch((error) => {
-    if (current === detailRequest && historyDetail.open) byId("job-history-files-status").textContent = error.message;
+    if (current === detailRequest && historyDetail.open) renderMessage(byId("job-history-files-status"), error);
   });
   try {
     const events = await api(`/api/audit/${job.id}`);
     if (current !== detailRequest || !historyDetail.open) return;
-    byId("job-history-status").textContent = events.length ? "" : t("No activity recorded.");
+    renderMessage(byId("job-history-status"), events.length ? "" : "No activity recorded.", [job.failure_ref]);
     byId("job-history-events").replaceChildren(...events.map(({ at, phase, state }) =>
       cell("li", `${date.format(at * 1000)} · ${phase} (${state})`)));
   } catch (error) {
-    if (current === detailRequest && historyDetail.open) byId("job-history-status").textContent = error.message;
+    if (current === detailRequest && historyDetail.open) {
+      renderMessage(byId("job-history-status"), error, [job.failure_ref, ...(error.references || [])]);
+    }
   }
 }
 
@@ -895,7 +966,7 @@ async function loadFiles() {
     byId("job-files-actions").hidden = !editable || files.length < 2;
     byId("job-files-status").textContent = files.length ? "" : t("No file list available yet.");
   } catch (error) {
-    if (current === fileRequest && fileDialog.open) byId("job-files-status").textContent = error.message;
+    if (current === fileRequest && fileDialog.open) renderMessage(byId("job-files-status"), error);
   }
 }
 
@@ -923,7 +994,7 @@ for (const [action, deleteFiles] of [["move", false], ["delete", true]]) {
       if (fileDialog.open && fileJob === job) await loadFiles();
       await refresh();
     } catch (error) {
-      if (fileDialog.open && fileJob === job) byId("job-files-status").textContent = error.message;
+      if (fileDialog.open && fileJob === job) renderMessage(byId("job-files-status"), error);
     } finally {
       fileWorking = false;
     }
@@ -997,7 +1068,7 @@ async function runJobs(button, params) {
     for (const checkbox of byId("queue-rows").querySelectorAll(".job-select")) checkbox.checked = false;
     await refresh();
   } catch (error) {
-    notice(error.message, true);
+    notice(error, true);
   } finally {
     updateJobTools();
     if (button.dataset.action === "up" || button.dataset.action === "down") button.disabled = false;
@@ -1039,7 +1110,7 @@ async function purgeJobs(button, section, page) {
     await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history, nzo_ids }) });
     await refresh();
   } catch (error) {
-    if (current === generation) notice(error.message, true);
+    if (current === generation) notice(error, true);
   } finally {
     updateJobTools();
   }
@@ -1120,7 +1191,7 @@ async function refreshJobs() {
         }
       }
     } catch (error) {
-      if (current === generation && view === viewRevision) notice(error.message, true);
+      if (current === generation && view === viewRevision) notice(error, true);
     }
   }
 }
@@ -1132,7 +1203,7 @@ byId("queue-pause").addEventListener("click", async (event) => {
     await mode({ mode: data.paused ? "resume" : "pause" }, { method: "POST" });
     await refresh();
   } catch (error) {
-    notice(error.message, true);
+    notice(error, true);
   } finally {
     button.disabled = false;
   }
@@ -1178,13 +1249,14 @@ submit(add, async () => {
   const form = new FormData(add);
   const params = { cat: form.get("cat"), priority: form.get("priority"), pp: form.get("pp") };
   if (form.get("source") === "url") {
-    await mode({ ...params, mode: "addurl", name: form.get("url") }, {
-      method: "POST", body: JSON.stringify({ password: form.get("password"), nzbname: form.get("nzbname") }),
+    await mode({ ...params, mode: "addurl" }, {
+      method: "POST", body: JSON.stringify({ name: form.get("url"), password: form.get("password"), nzbname: form.get("nzbname") }),
     });
   } else {
     const files = form.getAll("name");
     const failed = new DataTransfer();
     const errors = [];
+    const references = [];
     for (const file of files) {
       const body = new FormData();
       body.set("name", file);
@@ -1192,10 +1264,14 @@ submit(add, async () => {
       if (files.length === 1) body.set("nzbname", form.get("nzbname"));
       try {
         const result = await mode({ ...params, mode: "addfile" }, { method: "POST", body });
-        for (const failure of result.errors || []) errors.push(`${failure.name} (${failure.error})`);
+        for (const failure of result.errors || []) {
+          errors.push(`${failure.name} (${failure.error})`);
+          references.push(failure.ref);
+        }
       } catch (error) {
         failed.items.add(file);
         errors.push(`${file.name} (${error.message})`);
+        references.push(...(error.references || []));
       }
       if (current !== generation) return;
     }
@@ -1204,7 +1280,9 @@ submit(add, async () => {
       if (files.length > 1) add.elements.nzbname.value = "";
       toggleSource();
       if (failed.files.length < files.length) await refresh();
-      throw new Error(`${files.length - failed.files.length} added. Could not add ${errors.join(", ")}.`);
+      const error = new Error(`${files.length - failed.files.length} added. Could not add ${errors.join(", ")}.`);
+      error.references = references;
+      throw error;
     }
     notice("Submission added to the queue.");
   }
@@ -1305,7 +1383,7 @@ function addServer(server) {
             : "Server block cleared.",
         }[action];
       } catch (error) {
-        providerStatus.textContent = error.message;
+        renderMessage(providerStatus, error);
       } finally {
         for (const control of providerButtons) control.disabled = false;
       }
@@ -1638,7 +1716,7 @@ byId("preview-sort").addEventListener("click", async (event) => {
     }) });
     report.textContent = preview.path;
   } catch (error) {
-    report.textContent = error.message;
+    renderMessage(report, error);
   } finally {
     button.disabled = false;
   }
@@ -1911,12 +1989,13 @@ function renderWarnings(alerts) {
         await api("/api/warnings", { method: "DELETE", body: JSON.stringify({ id: alert.dismiss_id }) });
         await loadPanel("warnings");
       } catch (error) {
-        byId("warnings-status").textContent = error.message;
+        renderMessage(byId("warnings-status"), error);
         dismiss.disabled = false;
       }
     });
     item.append(cell("strong", alert.name), cell("p", summary[alert.state]),
       cell("small", `${alert.category} · ${date.format(alert.finished * 1000)}`), dismiss);
+    if (alert.failure_ref) item.append(referenceControl(alert.failure_ref));
     return item;
   }));
 }
@@ -1942,7 +2021,7 @@ async function loadPanel(page, includeMedia = true) {
       const { alerts } = await api("/api/warnings");
       if (open()) renderWarnings(alerts);
     } catch (error) {
-      if (open()) byId("warnings-status").textContent = error.message;
+      if (open()) renderMessage(byId("warnings-status"), error);
     }
     return;
   }
@@ -1977,7 +2056,7 @@ function adminAction(id, action) {
       const message = await action();
       if (message && current === generation) notice(message);
     } catch (error) {
-      if (current === generation) notice(error.message, true);
+      if (current === generation) notice(error, true);
     } finally {
       if (current === generation) {
         button.disabled = id === "restore-settings" && (!admin?.backup_at || admin?.settings_locked);
@@ -2310,7 +2389,7 @@ async function feedActivity(row, name, action) {
             await api("/api/feeds/grab", { method: "POST", body: JSON.stringify({ name, id }) });
             status.textContent = `Queued ${title}.`;
           } catch (error) {
-            status.textContent = error.message;
+            renderMessage(status, error);
             grab.disabled = false;
           }
         });
@@ -2319,7 +2398,7 @@ async function feedActivity(row, name, action) {
       list.append(entry);
     }
   } catch (error) {
-    status.textContent = error.message;
+    renderMessage(status, error);
   } finally {
     for (const control of row.querySelectorAll(".preview-feed, .feed-activity, .clear-feed-activity")) {
       control.disabled = false;
@@ -2334,7 +2413,7 @@ async function testWebhook(button, name, event) {
     await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name, event: event || undefined }) });
     if (current === generation) notice(`Test delivered to ${name}.`);
   } catch (error) {
-    if (current === generation) notice(error.message, true);
+    if (current === generation) notice(error, true);
   } finally {
     button.disabled = false;
   }
@@ -2377,7 +2456,7 @@ function addIndexer(indexer) {
       }
       status.textContent = operations.length ? `Available operations: ${operations.join(", ")}` : "Indexer responded.";
     } catch (error) {
-      status.textContent = error.message;
+      renderMessage(status, error);
     } finally {
       button.disabled = false;
     }
@@ -2430,7 +2509,7 @@ submit(indexerSearch, async () => {
           await refresh();
         } catch (error) {
           button.disabled = false;
-          if (current === generation) notice(error.message, true);
+          if (current === generation) notice(error, true);
         }
       });
       const details = bytes === null ? indexer : `${indexer} · ${formatSize(bytes)}`;
@@ -2438,7 +2517,7 @@ submit(indexerSearch, async () => {
       return row;
     }));
   } catch (error) {
-    if (current === generation) status.textContent = error.message;
+    if (current === generation) renderMessage(status, error);
   }
 });
 
@@ -2494,7 +2573,7 @@ function addNotification(config) {
         await api("/api/notifications/test", { method: "POST", body: JSON.stringify({ name: config.name }) });
         status.textContent = t("Test delivered.");
       } catch (error) {
-        status.textContent = error.message;
+        renderMessage(status, error);
       } finally {
         test.disabled = false;
       }
@@ -2568,7 +2647,7 @@ byId("scan-inbox").addEventListener("click", async ({ currentTarget: button }) =
     await api("/api/inbox/scan", { method: "POST" });
     status.textContent = t("Inbox scan scheduled.");
   } catch (error) {
-    status.textContent = error.message;
+    renderMessage(status, error);
   } finally {
     button.disabled = false;
   }
@@ -2582,7 +2661,7 @@ byId("poll-feeds").addEventListener("click", async (event) => {
     await api("/api/feeds/poll", { method: "POST" });
     if (current === generation) notice("RSS poll scheduled.");
   } catch (error) {
-    if (current === generation) notice(error.message, true);
+    if (current === generation) notice(error, true);
   } finally {
     if (current === generation) button.disabled = false;
   }
@@ -2624,7 +2703,7 @@ async function loadBenchmarks(force = false) {
     if (report.estimated_usd_per_gb != null) details.push("Compute and operation estimate at standard rates.");
     byId("benchmark-status").textContent = details.join(" ");
   } catch (error) {
-    if (current === generation) byId("benchmark-status").textContent = error.message;
+    if (current === generation) renderMessage(byId("benchmark-status"), error);
   } finally {
     benchmarksRefreshing = false;
     refreshButton.disabled = false;
@@ -2646,7 +2725,7 @@ byId("run-benchmark").addEventListener("click", async (event) => {
     const network = egress ? (egress.status ? ` · Worker public IP ${egress.address}` : " · Network self-test failed") : "";
     output.textContent = `Verified ${result.decoded_bytes / 1024 ** 2} MiB in ${number(result.elapsed_ms)} ms${throughput} · R2 operations ${dollars.format(result.r2_usd_per_gb)}/GB${network}`;
   } catch (error) {
-    if (current === generation) output.textContent = error.message;
+    if (current === generation) renderMessage(output, error);
   } finally {
     button.disabled = false;
   }
@@ -2683,7 +2762,7 @@ for (const id of ["load-diagnostics", "export-diagnostics"]) {
         notice(result.events.length ? `${result.events.length} recent diagnostic entries.` : "No recent diagnostic events.");
       }
     } catch (error) {
-      if (current === generation) notice(error.message, true);
+      if (current === generation) notice(error, true);
     } finally {
       button.disabled = false;
     }

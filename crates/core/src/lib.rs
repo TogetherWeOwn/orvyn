@@ -1,5 +1,7 @@
 //! Core domain types and runtime branding configuration.
 
+pub mod observability;
+
 /// Runtime branding loaded from configuration or environment bindings so
 /// changing the deployment display name never requires source edits.
 #[derive(Debug, Clone, PartialEq, Eq)]

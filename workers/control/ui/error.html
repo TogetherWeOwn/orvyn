@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Request failed</title>
+</head>
+<body>
+  <main>
+    <h1>Request failed</h1>
+    <p>{{message}}</p>
+    <p>Reference <code id="reference">{{reference}}</code>
+      <button type="button" id="copy" command="--copy" commandfor="reference">Copy reference</button>
+      <span role="status" id="copy-status"></span>
+    </p>
+  </main>
+  <script>
+    const button = document.getElementById("copy");
+    const reference = document.getElementById("reference");
+    const status = document.getElementById("copy-status");
+    let timer;
+    async function copy() {
+      try {
+        await navigator.clipboard.writeText(reference.textContent);
+        status.textContent = "Copied";
+      } catch {
+        status.textContent = "Copy failed";
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => { status.textContent = ""; }, 2000);
+    }
+    if ("CommandEvent" in window) reference.addEventListener("command", copy);
+    else button.addEventListener("click", copy);
+  </script>
+</body>
+</html>

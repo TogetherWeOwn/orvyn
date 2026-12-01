@@ -42,6 +42,7 @@ mod ui_assets;
 mod window;
 
 use futures_util::{Stream, StreamExt};
+use nzb_core::observability::{self, Observation, HEADER};
 use worker::{Context, Env, Error, Request, Response, Result};
 
 pub use download::ProviderConnections;
@@ -67,23 +68,38 @@ async fn bounded(
 
 #[cfg_attr(not(feature = "articles-worker"), worker::event(fetch))]
 async fn fetch(request: Request, env: Env, context: Context) -> Result<Response> {
-    let started = meter::now();
     let method = request.method().to_string();
     let route = api::route_label(&env, &request);
+    let observation = Observation::request("control", route.clone(), &request, false);
+    let page = api::accepts_error_page(&env, &request);
     let usage = std::rc::Rc::new(meter::Meter::default());
-    let mut response = match meter::scope(usage.clone(), api::serve(request, &env, &context)).await
-    {
-        Ok(response) => response,
-        Err(_) => api::failure("Request could not be processed", 503)?,
-    };
-    receipts::route(
-        &env,
-        &method,
-        &route,
-        response.status_code(),
-        &usage,
-        started,
-    );
+    let mut response = observability::scope(Some(observation.clone()), async {
+        let response = match meter::scope(usage.clone(), api::serve(request, &env, &context)).await
+        {
+            Ok(response) => response,
+            Err(_) => api::failure("Request could not be processed", 503)?,
+        };
+        receipts::route(
+            &env,
+            &method,
+            &route,
+            response.status_code(),
+            &usage,
+            observation.started_ms(),
+        );
+        Ok::<_, Error>(response)
+    })
+    .await?;
+    let status = response.status_code();
+    observation.finish(status);
+    if status >= 400 {
+        if page {
+            response = api::error_page(response, observation.reference()).await?;
+        }
+        response
+            .headers_mut()
+            .set(HEADER, observation.reference().as_str())?;
+    }
     let headers = response.headers_mut();
     if !headers.has("cache-control")? {
         headers.set("cache-control", "no-store")?;
@@ -106,25 +122,31 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 
 #[cfg_attr(not(feature = "articles-worker"), worker::event(scheduled))]
 async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
+    let observation = Observation::background("control", "scheduled maintenance");
+    observability::scope(Some(observation.clone()), maintenance(event, env)).await;
+    observation.finish(200);
+}
+
+async fn maintenance(event: worker::ScheduledEvent, env: Env) {
     if coordinator::command(&env, coordinator::Command::Wake)
         .await
         .is_err()
     {
         analytics::record_failure(&env, "queue_wake", 500);
-        worker::console_error!("Could not wake the download queue");
+        observability::note("queue_wake_failed");
     }
     if let Ok(db) = db::Db::new(&env) {
         if diagnostics::prune(&db).await.is_err() {
             analytics::record_failure(&env, "diagnostics_prune", 500);
-            worker::console_warn!("Could not prune diagnostic events");
+            observability::note("diagnostics_prune_failed");
         }
         if notifications::events::prune(&db).await.is_err() {
             analytics::record_failure(&env, "notifications_prune", 500);
-            worker::console_error!("Could not prune finished notification deliveries");
+            observability::note("notifications_prune_failed");
         }
     }
     if staging::sweep(&env, event.schedule() as u64).await.is_err() {
         analytics::record_failure(&env, "staging_sweep", 500);
-        worker::console_error!("Could not sweep orphaned staging objects");
+        observability::note("staging_sweep_failed");
     }
 }

@@ -167,7 +167,7 @@ pub async fn backup(db: &Db, compatibility: bool) -> Result<Response> {
         "Save settings before backing them up"
     };
     if compatibility {
-        Response::from_json(&json!({"result": created, "message": message}))
+        crate::api::application_outcome(created, message, "backup_unavailable")
     } else if created {
         success()
     } else {
@@ -183,6 +183,10 @@ struct Alert {
     category: String,
     state: String,
     failure: Option<String>,
+    #[serde(skip_serializing)]
+    phase: String,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    failure_ref: Option<nzb_core::observability::Reference>,
     finished: u64,
 }
 
@@ -190,7 +194,7 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
     let alerts = &settings.alerts;
     let categories = serde_json::to_string(&alerts.categories)?;
     let mut items: Vec<Alert> = db.sql(
-        "SELECT id, id || '-' || attempt || '-' || finished AS dismiss_id, name, category, state, failure, finished
+        "SELECT id, id || '-' || attempt || '-' || finished AS dismiss_id, name, category, state, phase, failure, finished
          FROM jobs AS j WHERE finished IS NOT NULL AND hidden = 0
            AND ((?1 = 1 AND state = 'failed') OR (?2 = 1 AND state = 'completed'))
            AND (?3 = '[]' OR category IN (SELECT value FROM json_each(?3)))
@@ -198,6 +202,16 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
          ORDER BY finished DESC, sequence DESC LIMIT 50",
         &[u8::from(alerts.failures).into(), u8::from(alerts.completions).into(), categories.into()],
     )?.all().await?.results()?;
+    for item in &mut items {
+        item.failure_ref =
+            crate::db::failure_ref(&item.id, &item.state, &item.phase, item.failure.as_deref());
+        if let Some(failure) = &mut item.failure {
+            let (reference, message) = nzb_core::observability::split_failure(failure);
+            if reference.is_some() {
+                *failure = message.into();
+            }
+        }
+    }
     if settings.helpful_warnings {
         let now = worker::Date::now().as_millis();
         let quota =
@@ -245,6 +259,8 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
                     category: "System".into(),
                     state: "warning".into(),
                     failure: None,
+                    phase: String::new(),
+                    failure_ref: None,
                     finished: now / 1000,
                 });
             }
@@ -269,6 +285,8 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
                     category: "System".into(),
                     state: "warning".into(),
                     failure: None,
+                    phase: String::new(),
+                    failure_ref: None,
                     finished: event.minute * 60,
                 });
             }

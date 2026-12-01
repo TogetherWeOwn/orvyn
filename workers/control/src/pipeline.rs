@@ -308,7 +308,7 @@ impl Pipeline {
                 .await
                 .is_err()
             {
-                worker::console_error!("Could not record the post-processing event");
+                nzb_core::observability::note("post_processing_event_write_failed");
             }
         }
         if name == "Publishing" {
@@ -1171,8 +1171,30 @@ impl PipelineRunner {
         env: Env,
         workflow: WorkflowStep,
     ) -> std::result::Result<JsValue, JsValue> {
-        let outcome = run(Pipeline { env, id }, &workflow).await?;
-        Ok(serde_wasm_bindgen::to_value(&outcome)?)
+        use nzb_core::observability::{self, split_failure, Observation};
+        let context = Observation::job("control", &id, "download pipeline");
+        let outcome =
+            observability::scope(Some(context.clone()), run(Pipeline { env, id }, &workflow))
+                .await
+                .and_then(|outcome| Ok(serde_wasm_bindgen::to_value(&outcome)?));
+        match outcome {
+            Ok(value) => {
+                context.finish(200);
+                Ok(value)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let (reference, _) = split_failure(&message);
+                let safe = crate::runtime::safe_failure(&message);
+                let message = if let Some(reference) = reference {
+                    format!("[{reference}] {safe}")
+                } else {
+                    context.failure("pipeline_failed");
+                    context.reference().failure(&safe)
+                };
+                Err(worker::js_sys::Error::new(&message).into())
+            }
+        }
     }
 }
 
@@ -1246,23 +1268,21 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         let mut completion = Completion::new(articles, minimum.max(1));
         for &index in &primary {
             for start in (0..sizes[index].articles).step_by(PREFLIGHT_WINDOW) {
-                let Some(missing) = step_with_timeout(
-                    workflow,
-                    &format!("check articles {index} from {start}"),
-                    "7 days",
-                    {
+                let name = format!("check articles {index} from {start}");
+                let Some(missing) = step_with_timeout(workflow, &name, "7 days", {
+                    let pipeline = pipeline.clone();
+                    move || {
                         let pipeline = pipeline.clone();
-                        move || {
-                            let pipeline = pipeline.clone();
-                            async move { pipeline.preflight(index, start).await }
-                        }
-                    },
-                )
+                        async move { pipeline.preflight(index, start).await }
+                    }
+                })
                 .await?
                 else {
                     return Ok(cancelled);
                 };
-                completion.record(missing)?;
+                completion
+                    .record(missing)
+                    .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
             }
         }
     }
@@ -1368,7 +1388,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 Verified::NeedRecovery { blocks, group } => (blocks, group),
                 Verified::Unrepairable { repair_failure } => {
                     return pipeline
-                        .retain_failed(workflow, state.artifacts, repair_failure, cancelled)
+                        .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
                         .await;
                 }
             };
@@ -1453,7 +1473,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     match pipeline.group_opaque_rar(archives.clone()).await {
                         Ok(result) => Ok(result),
                         Err(_) => {
-                            worker::console_warn!("Could not identify opaque RAR volumes");
+                            nzb_core::observability::note("rar_volume_detection_failed");
                             Ok(Some(archives))
                         }
                     }
@@ -1623,29 +1643,24 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     if pp >= 2 && policy.verify_extracted_parity {
         for (position, scope) in scopes.iter_mut().enumerate() {
             let target = format!("{}-postrepair{position}", pipeline.id);
-            let Some(processed) = step_with_timeout(
-                workflow,
-                &format!("verify extracted archive {position}"),
-                "7 days",
-                {
+            let name = format!("verify extracted archive {position}");
+            let Some(processed) = step_with_timeout(workflow, &name, "7 days", {
+                let (pipeline, source, target) = (pipeline.clone(), scope.clone(), target.clone());
+                move || {
                     let (pipeline, source, target) =
-                        (pipeline.clone(), scope.clone(), target.clone());
-                    move || {
-                        let (pipeline, source, target) =
-                            (pipeline.clone(), source.clone(), target.clone());
-                        async move {
-                            pipeline
-                                .verify_extracted(
-                                    &source,
-                                    &target,
-                                    keep_parity,
-                                    policy.retain_failed_output,
-                                )
-                                .await
-                        }
+                        (pipeline.clone(), source.clone(), target.clone());
+                    async move {
+                        pipeline
+                            .verify_extracted(
+                                &source,
+                                &target,
+                                keep_parity,
+                                policy.retain_failed_output,
+                            )
+                            .await
                     }
-                },
-            )
+                }
+            })
             .await?
             else {
                 return Ok(cancelled);
@@ -1655,7 +1670,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 checks::ExtractedVerification::Changed(false) => {}
                 checks::ExtractedVerification::Unrepairable { repair_failure } => {
                     return pipeline
-                        .retain_failed(workflow, state.artifacts, repair_failure, cancelled)
+                        .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
                         .await;
                 }
             }
@@ -1678,8 +1693,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             publication::Publication::Ready => {}
             publication::Publication::Cancelled => return Ok(cancelled),
             publication::Publication::NestedRejected => {
-                return Err(error(
-                    "A nested NZB could not be queued because it duplicates another job",
+                return Err(crate::runtime::checkpoint_failure(
+                    "prepare publication",
+                    error("A nested NZB could not be queued because it duplicates another job"),
                 ))
             }
             publication::Publication::Resubmitted(nested_jobs) => {
@@ -1891,12 +1907,15 @@ async fn download_batch(
             else {
                 return Ok(false);
             };
-            completion.record(receipt.cursor.missing_articles - cursor.missing_articles)?;
+            completion
+                .record(receipt.cursor.missing_articles - cursor.missing_articles)
+                .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
             cursor = receipt.cursor;
             digest = receipt.digest;
             if abort_download_only && cursor.partial {
-                return Err(error(
-                    "Download has missing or damaged articles and recovery is disabled",
+                return Err(crate::runtime::checkpoint_failure(
+                    &name,
+                    error("Download has missing or damaged articles and recovery is disabled"),
                 ));
             }
             for etag in std::iter::once(receipt.etag).chain(receipt.next_etags) {
@@ -1948,7 +1967,8 @@ async fn download_batch(
             // Check the first damaged file, then wait for the damaged byte count to
             // double so rereading previous files stays linear in downloaded bytes.
             check_after = damaged_bytes.saturating_mul(2);
-            let failure = step(workflow, &format!("check recovery after file {index}"), {
+            let name = format!("check recovery after file {index}");
+            let failure = step(workflow, &name, {
                 let (pipeline, downloads, remaining) = (
                     pipeline.clone(),
                     state.artifacts.clone(),
@@ -1962,9 +1982,7 @@ async fn download_batch(
                             .unrecoverable(&downloads, &remaining, offset)
                             .await
                             .unwrap_or_else(|_| {
-                                worker::console_warn!(
-                                    "Could not check recovery capacity during download"
-                                );
+                                nzb_core::observability::note("recovery_capacity_check_failed");
                                 None
                             }))
                     }
@@ -1972,7 +1990,7 @@ async fn download_batch(
             })
             .await?;
             if let Some(failure) = failure {
-                return Err(error(failure));
+                return Err(crate::runtime::checkpoint_failure(&name, error(failure)));
             }
         }
         if let Some(resume) = pause_after.remove(&index) {

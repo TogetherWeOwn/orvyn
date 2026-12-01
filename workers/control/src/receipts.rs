@@ -38,7 +38,7 @@ pub async fn record_step(
         .saturating_sub(ended)
         .min(WRITE_LIMIT_MS);
     if limit == 0 {
-        worker::console_warn!("Skipped the stage receipt near the step timeout");
+        nzb_core::observability::note("stage_receipt_deadline");
         return;
     }
     let write = async move {
@@ -87,7 +87,7 @@ pub async fn record_step(
     .await
     {
         Either::Left((Ok(_), _)) => {}
-        _ => worker::console_warn!("Could not record the stage receipt"),
+        _ => nzb_core::observability::note("stage_receipt_write_failed"),
     }
 }
 
@@ -182,7 +182,7 @@ pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64
             .write_to(&metrics)
     };
     if emit.await.is_err() {
-        worker::console_warn!("Could not emit the job receipt");
+        nzb_core::observability::note("job_receipt_write_failed");
     }
 }
 
@@ -195,11 +195,12 @@ pub fn route(env: &Env, method: &str, label: &str, status: u16, meter: &Meter, s
         .add_blob("route")
         .add_blob(method)
         .add_blob(label)
+        .add_blob(nzb_core::observability::error_class(status).unwrap_or(""))
         .add_double(crate::meter::now().saturating_sub(started) as f64)
         .add_double(meter.d1_queries.get())
         .add_double(status)
         .write_to(&metrics);
     if written.is_err() {
-        worker::console_warn!("Could not record route usage");
+        nzb_core::observability::note("route_usage_write_failed");
     }
 }

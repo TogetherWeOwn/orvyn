@@ -5,21 +5,32 @@
 mod analytics;
 
 #[cfg(target_arch = "wasm32")]
+use nzb_core::observability::{self, Observation};
+#[cfg(target_arch = "wasm32")]
 use worker::{event, Context, Env, Request, Response, Result};
 
 #[cfg(target_arch = "wasm32")]
 #[event(fetch)]
 async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let response = match env.bucket("STAGING") {
-        Ok(bucket) => {
-            nzb_par2::workers::serve(request, &nzb_storage::workers::R2Store(bucket)).await
-        }
-        Err(error) => Err(error),
+    let route = match request.path().as_str() {
+        "/stripe" => "/stripe",
+        "/verify" => "/verify",
+        _ => "unknown",
     };
-    analytics::record_failure(
-        &env,
-        "par2",
-        response.as_ref().map_or(500, Response::status_code),
-    );
-    response
+    observability::http(Observation::request("par2", route, &request, true), async {
+        let response = match env.bucket("STAGING") {
+            Ok(bucket) => {
+                nzb_par2::workers::serve(request, &nzb_storage::workers::R2Store(bucket)).await
+            }
+            Err(error) => Err(error),
+        };
+        // The correlated HTTP handler reports backend errors as 503.
+        analytics::record_failure(
+            &env,
+            "par2",
+            response.as_ref().map_or(503, Response::status_code),
+        );
+        response
+    })
+    .await
 }

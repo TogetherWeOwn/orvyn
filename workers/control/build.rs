@@ -26,6 +26,9 @@ fn main() {
 
     let inline = inline_script(&page);
     let inline_hash = STANDARD.encode(Sha256::digest(inline.as_bytes()));
+    let error_hash = STANDARD.encode(Sha256::digest(
+        inline_script(&read("error.html")).as_bytes(),
+    ));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("output directory"));
     fs::write(out.join("index.html"), &page).expect("write dashboard page");
 
@@ -35,6 +38,7 @@ fn main() {
         ("DASHBOARD_CATALOG_HASH", &catalog),
         ("DASHBOARD_PAGE_HASH", &fingerprint(&page)),
         ("DASHBOARD_INLINE_SCRIPT_SHA256", &inline_hash),
+        ("ERROR_INLINE_SCRIPT_SHA256", &error_hash),
     ] {
         println!("cargo:rustc-env={key}={value}");
     }

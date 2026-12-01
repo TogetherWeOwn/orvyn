@@ -1,6 +1,7 @@
 //! Private service-binding transport for independent repair stripes.
 
 use futures_util::StreamExt;
+use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CancellationToken, StorageError};
 use worker::{Method, Request, RequestInit, Response};
 
@@ -22,9 +23,11 @@ impl StripeExecutor for ServiceExecutor {
             return Err(StorageError::Cancelled.into());
         }
         let mut init = RequestInit::new();
-        init.with_method(Method::Post).with_body(Some(
-            serde_json::to_string(&job).map_err(worker_error)?.into(),
-        ));
+        init.with_method(Method::Post)
+            .with_headers(observability::headers().map_err(worker_error)?)
+            .with_body(Some(
+                serde_json::to_string(&job).map_err(worker_error)?.into(),
+            ));
         (self.1)();
         let response = self
             .0
@@ -61,9 +64,11 @@ impl VerificationExecutor for ServiceExecutor {
             return Err(StorageError::Cancelled.into());
         }
         let mut init = RequestInit::new();
-        init.with_method(Method::Post).with_body(Some(
-            serde_json::to_string(&job).map_err(worker_error)?.into(),
-        ));
+        init.with_method(Method::Post)
+            .with_headers(observability::headers().map_err(worker_error)?)
+            .with_body(Some(
+                serde_json::to_string(&job).map_err(worker_error)?.into(),
+            ));
         (self.1)();
         let mut response = self
             .0

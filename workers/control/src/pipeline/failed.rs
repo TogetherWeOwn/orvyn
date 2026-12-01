@@ -44,6 +44,7 @@ impl Pipeline {
         workflow: &WorkflowStep,
         files: Vec<Artifact>,
         message: String,
+        step: &str,
         mut outcome: Outcome,
     ) -> Result<Outcome> {
         let retained = step_with_timeout(workflow, "retain failed repair files", "7 days", {
@@ -55,6 +56,13 @@ impl Pipeline {
         })
         .await?;
         if let Some(retained) = retained {
+            let context = nzb_core::observability::current()
+                .expect("Workflow observation")
+                .step(step);
+            context.failure("repair_unrecoverable");
+            let message = context
+                .reference()
+                .failure(&crate::runtime::safe_failure(&message));
             outcome.repair_failure = Some(RepairFailure { message, retained });
         }
         Ok(outcome)
