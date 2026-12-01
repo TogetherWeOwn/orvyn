@@ -13,6 +13,7 @@ mod credentials;
 mod db;
 mod diagnostics;
 mod download;
+mod history;
 mod inbox;
 mod indexers;
 mod integrations;

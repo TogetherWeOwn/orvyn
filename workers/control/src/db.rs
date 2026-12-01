@@ -20,6 +20,8 @@ pub struct Job {
     pub output: Option<String>,
     #[serde(default)]
     pub failed_output: u8,
+    #[serde(default)]
+    pub can_remove_output: u8,
     pub created: u64,
     pub finished: Option<u64>,
     pub started_at_ms: Option<u64>,
@@ -84,6 +86,12 @@ pub struct ServerCounters {
 }
 
 pub struct Db(pub D1Database);
+
+pub enum HistoryDeletion {
+    Removed(Vec<String>),
+    TooMany,
+    UnknownDestination,
+}
 
 pub const QUEUE_ORDER: &str = "priority DESC, queue_position IS NULL, queue_position, sequence";
 const CANCEL_QUEUE: &str = "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'),
@@ -288,9 +296,10 @@ impl Db {
         descending: bool,
     ) -> Result<Vec<Job>> {
         let query = if history {
-            format!("SELECT jobs.*, (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
+            format!("SELECT jobs.*, (publication_destination IS NOT NULL AND output IS NOT NULL) AS can_remove_output,
+                (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
                 FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
-             FROM jobs WHERE finished IS NOT NULL AND state IN ('completed', 'failed')
+             FROM jobs WHERE finished IS NOT NULL AND state IN ('completed', 'failed') AND history_removed = 0
              AND hidden = json_extract(?1, '$.archive') AND {FILTER_JOBS}
              ORDER BY finished DESC, sequence DESC LIMIT ?2 OFFSET ?3")
         } else {
@@ -318,7 +327,7 @@ impl Db {
             &format!(
                 "SELECT count(*) AS total FROM jobs WHERE (finished IS NOT NULL) = ?2
                 AND hidden = iif(?2 = 0, 0, json_extract(?1, '$.archive'))
-                AND (?2 = 0 OR state IN ('completed', 'failed')) AND {FILTER_JOBS}"
+                AND (?2 = 0 OR (state IN ('completed', 'failed') AND history_removed = 0)) AND {FILTER_JOBS}"
             ),
             &[
                 serde_json::to_string(filters)?.into(),
@@ -500,6 +509,58 @@ impl Db {
         .run()
         .await?;
         Ok(())
+    }
+
+    pub async fn delete_history(
+        &self,
+        filters: &JobFilters,
+        files: bool,
+    ) -> Result<HistoryDeletion> {
+        #[derive(Deserialize)]
+        struct Selected {
+            id: String,
+            unsupported: u8,
+        }
+        let filters = serde_json::to_string(filters)?;
+        let selected: Vec<Selected> = self.sql(
+            &format!("SELECT id, (?2 AND output IS NOT NULL AND publication_destination IS NULL) AS unsupported
+               FROM jobs WHERE finished IS NOT NULL AND running = 0 AND history_removed = 0
+               AND state IN ('completed', 'failed') AND hidden = json_extract(?1, '$.archive')
+               AND {FILTER_JOBS} ORDER BY finished DESC, sequence DESC LIMIT 2001"),
+            &[filters.as_str().into(), u8::from(files).into()],
+        )?.all().await?.results()?;
+        if selected.len() > 2000 {
+            return Ok(HistoryDeletion::TooMany);
+        }
+        if selected.iter().any(|job| job.unsupported != 0) {
+            return Ok(HistoryDeletion::UnknownDestination);
+        }
+        let ids =
+            serde_json::to_string(&selected.into_iter().map(|job| job.id).collect::<Vec<_>>())?;
+        let update = self.sql(
+            &format!("UPDATE jobs SET hidden = 1, history_removed = 1, history_pinned = 0,
+               grab_payload = NULL, cleanup = max(cleanup, state = 'failed'),
+               remove_output_after = CASE WHEN ?2 AND output IS NOT NULL THEN unixepoch() END,
+               publication_destination = CASE WHEN ?2 AND output IS NOT NULL THEN publication_destination END
+               WHERE id IN (SELECT value FROM json_each(?3))
+               AND finished IS NOT NULL AND running = 0 AND history_removed = 0
+               AND state IN ('completed', 'failed') AND hidden = json_extract(?1, '$.archive')
+               AND (NOT ?2 OR output IS NULL OR publication_destination IS NOT NULL) AND {FILTER_JOBS}
+               RETURNING id, 0 AS unsupported"),
+            &[filters.into(), u8::from(files).into(), ids.as_str().into()],
+        )?;
+        let discard = self.sql(
+            "DELETE FROM completed_objects WHERE job_id IN (
+               SELECT id FROM jobs WHERE id IN (SELECT value FROM json_each(?1))
+               AND history_removed = 1 AND remove_output_after IS NULL
+             )",
+            &[ids.into()],
+        )?;
+        let results = self.0.batch(vec![update, discard]).await?;
+        let removed = results[0].results::<Selected>()?;
+        Ok(HistoryDeletion::Removed(
+            removed.into_iter().map(|job| job.id).collect(),
+        ))
     }
 
     pub async fn cancel_queue(&self, ids: Option<&[String]>) -> Result<Vec<String>> {

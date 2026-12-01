@@ -380,6 +380,28 @@ function jobAction(text, action, job, history) {
   return button;
 }
 
+function deleteHistoryButton(job, archived, files) {
+  const button = jobButton(files ? "Delete history and files" : "Delete history", files ? "delete-output" : "delete-history", job);
+  button.addEventListener("click", async () => {
+    const message = files
+      ? `Permanently delete the history and published files for ${job.name}?`
+      : `Permanently remove ${job.name} from history?`;
+    if (!confirm(message)) return;
+    button.disabled = true;
+    try {
+      await mode({ mode: "history", name: "delete", value: job.id, archive: Number(archived), del_files: Number(files) },
+        { method: "POST" });
+      await refresh();
+      if (!button.isConnected && document.activeElement === document.body) byId("history-heading").focus();
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 const editActions = {
   name: { label: "Rename", mode: "queue", name: "rename" },
   priority: { label: "Set priority", mode: "queue", name: "priority" },
@@ -512,12 +534,17 @@ function jobRow(job, history, paused, columns) {
     const audit = jobButton("Details", "details", job);
     audit.addEventListener("click", () => openHistory(job));
     actions.append(audit);
-    if (byId("history-archive").value) {
+    const archived = Boolean(byId("history-archive").value);
+    if (archived) {
       actions.append(jobAction("Restore", "restore", job, true));
     } else {
       if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job), editJob("replacement", job),
         retryIndexButton(job), jobAction("Mark completed", "mark_as_completed", job, true));
       actions.append(jobAction("Archive", "archive", job, true));
+    }
+    actions.append(deleteHistoryButton(job, archived, false));
+    if (job.can_remove_output && data.can_delete_completed_output) {
+      actions.append(deleteHistoryButton(job, archived, true));
     }
   } else {
     status.append(cell("small", job.phase));

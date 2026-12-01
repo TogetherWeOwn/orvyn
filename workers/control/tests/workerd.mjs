@@ -762,6 +762,7 @@ try {
     "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
     "0016_media_duplicates.sql",
     "0017_failed_outputs.sql",
+    "0018_history_deletion.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -986,6 +987,9 @@ try {
   assert.equal((await protectedRequest("/api/jobs", { subject: "reader-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api?mode=queue&name=purge", { subject: "reader-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "operator-fixture" })).status, 403);
+  assert.equal((await protectedRequest("/api?mode=history&name=delete&value=all&del_files=1", {
+    subject: "operator-fixture",
+  })).status, 403);
   assert.equal((await protectedRequest("/api/jobs", { subject: "operator-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api/jobs", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "admin-fixture" })).status, 200);
@@ -1598,7 +1602,9 @@ try {
   assert.equal((await arr("history", { ...historyFilters, archive: 1 })).history.slots[0].nzo_id, job);
   assert.deepEqual(await arr("history", { name: "restore", value: job }), { status: true, nzo_ids: [job] });
   assert.equal((await arr("history", historyFilters)).history.slots[0].nzo_id, job);
-  await api(`/api?mode=history&name=delete&value=${job}`);
+  assert.deepEqual((await arr("history", { ...historyFilters, name: "delete", value: "filtered" })).nzo_ids, [job]);
+  assert.equal((await arr("history", { ...historyFilters, archive: 1 })).history.noofslots, 0);
+  assert.ok((await bucket.list({ prefix })).objects.length);
 
   settings.destination = { kind: "s3", external: {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
@@ -1615,9 +1621,34 @@ try {
   settings.retain_completed_nzbs = false;
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const externalId = external.nzo_ids[0];
+  assert.deepEqual((await arr("history", {
+    name: "delete", value: "page", nzo_ids: externalId, del_files: 1,
+  })).nzo_ids, [externalId]);
+  await until(() => !final.has(`/fixture-bucket/default/plain-${externalId}/plain.txt`));
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
-  assert.equal(await (await bucket.get(`tv/Repair only-${repairOnly}/beta.bin`)).text(), "ABCDEFGHijk");
+  const repairRoot = `tv/Repair only-${repairOnly}`;
+  assert.equal(await (await bucket.get(`${repairRoot}/beta.bin`)).text(), "ABCDEFGHijk");
+  assert.equal((await api(`/api/jobs?history_nzo_ids=${repairOnly}`)).history[0].can_remove_output, 1);
+  await bucket.put(`${repairRoot}/unmanaged.txt`, "neighbor");
+  await arr("history", { name: "archive", value: repairOnly });
+  assert.deepEqual((await arr("history", {
+    name: "delete", value: "all", archive: 1, nzo_ids: repairOnly, status: "Completed", del_files: 1,
+  })).nzo_ids, [repairOnly]);
+  await until(async () => (await bucket.head(`${repairRoot}/beta.bin`)) === null);
+  assert.equal(await (await bucket.get(`${repairRoot}/unmanaged.txt`)).text(), "neighbor");
+  await bucket.delete(`${repairRoot}/unmanaged.txt`);
+  assert.equal((await arr("history", { archive: 1, nzo_ids: repairOnly })).history.noofslots, 0);
+  const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
+  await db.prepare(
+    "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
+  ).bind(legacyOutput).run();
+  assert.equal((await request(`/api?mode=history&name=delete&value=${legacyOutput}&del_files=1`, {
+    headers: { "X-API-Key": key },
+  })).status, 409);
+  assert.equal((await arr("history", { nzo_ids: legacyOutput })).history.noofslots, 1);
+  await arr("history", { name: "delete", value: legacyOutput });
   settings.output.retain_failed_output = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const retainedJob = await add("Retain unrepairable output", ["alpha", "missing", "par2"], 0, "", { pp: "1" });
