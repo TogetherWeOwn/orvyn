@@ -254,6 +254,9 @@ pub fn safe_failure(message: &str) -> String {
         | "Archive read failed"
         | "ZIP extraction or checksum verification failed"
         | "Pipeline step failed" => message.into(),
+        "archive I/O failed: Invalid checksum" | "Archive checksum mismatch" => {
+            "Archive checksum mismatch".into()
+        }
         message if message.starts_with("SFV checksum mismatch") => "SFV checksum mismatch".into(),
         message if message.starts_with("invalid archive:") => "invalid archive or checksum".into(),
         message if message.starts_with("archive I/O failed:") => "Archive read failed".into(),
