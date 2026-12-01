@@ -71,6 +71,7 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
             name: file.hint.clone(),
             bytes: 0,
             complete: false,
+            digest: None,
         })
     });
     let (archives, _) = group_archives(hints.collect());

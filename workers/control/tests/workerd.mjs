@@ -166,6 +166,12 @@ parts.set("<password-continue>", parts.get("<zip>"));
 parts.set("<alpha-good>", ["alpha.bin", Buffer.from("12345678abcdefghZ")]);
 parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
 parts.set("<recovery-cancel>", parts.get("<recovery>"));
+parts.set("<processing-cancel>", ["processing.txt", empty]);
+parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
+  ["content/ALPHA.BIN", parts.get("<alpha>")[1]],
+  ["content/set.par2", parts.get("<par2>")[1]],
+  ["content/set.vol1+3.par2", parts.get("<recovery>")[1]],
+])]);
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -268,6 +274,7 @@ async function articles(request) {
   return new Response(Buffer.concat([length, header, ...payloads]));
 }
 
+const par2Requests = [];
 const uploads = new Map();
 const final = new Map();
 const feedRequests = [];
@@ -506,7 +513,13 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         DICTIONARIES: { className: "DictionaryShard", useSQLite: true },
       },
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
-      serviceBindings: { ARTICLES: articles, PAR2: "repair" },
+      serviceBindings: {
+        ARTICLES: articles,
+        PAR2: async (request) => {
+          par2Requests.push(new URL(request.url).pathname);
+          return (await mf.getWorker("repair")).fetch(request);
+        },
+      },
       outboundService: outbound,
     },
     {
@@ -852,7 +865,7 @@ try {
     alerts: { failures: true, completions: true, categories: ["tv"] },
   };
   await api("/api/settings", { method: "PUT", headers: { "X-Settings-Revision": revision }, body: JSON.stringify(scheduled) });
-  const redacted = await api("/api/settings");
+  let redacted = await api("/api/settings");
   assert.deepEqual(redacted.destination, {
     ...scheduled.destination, external: { ...scheduled.destination.external, secret_key: "" },
   });
@@ -869,14 +882,32 @@ try {
   assert.equal(redacted.propagation_delay_seconds, 25);
   assert.equal(redacted.monthly_quota_bytes, scheduled.monthly_quota_bytes);
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 123_456);
+  assert.equal(redacted.dashboard.refresh_seconds, 3);
+  const dashboardSettings = { ...redacted.dashboard, refresh_seconds: 12, compact: true, theme: "plum" };
+  const putDashboard = (revision, dashboard = dashboardSettings) => request("/api/settings/dashboard", {
+    method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(dashboard),
+  });
+  assert.equal((await putDashboard(revision)).status, 412);
+  const latest = (await request("/api/settings", { headers: { "X-API-Key": key } })).headers.get("x-settings-revision");
+  assert.equal((await putDashboard(latest, { ...dashboardSettings, refresh_seconds: 0 })).status, 400);
+  const updatedDashboard = await putDashboard(latest);
+  assert.equal(updatedDashboard.status, 200);
+  assert.notEqual(updatedDashboard.headers.get("x-settings-revision"), latest);
+  assert.deepEqual(await api("/api/settings"), { ...redacted, dashboard: dashboardSettings });
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(settings),
   })).status, 412);
+  // An older settings client omits the preferences property.
+  delete redacted.dashboard;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
+  redacted = await api("/api/settings");
+  assert.deepEqual(redacted.dashboard, dashboardSettings);
   assert.equal((await request("/api/admin/backup", { method: "POST" })).status, 401);
   await api("/api/admin/backup", { method: "POST" });
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   assert.equal((await api("/api/admin")).settings_locked, true);
+  const lockedRevision = (await request("/api/settings", { headers: { "X-API-Key": key } })).headers.get("x-settings-revision");
+  assert.equal((await putDashboard(lockedRevision)).status, 423);
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(settings),
   })).status, 423);
@@ -1251,6 +1282,23 @@ try {
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
   const staging = await mf.getR2Bucket("STAGING", "control");
+  await arr("pause_pp");
+  const processingCancel = await add("Cancel post-processing", ["processing-cancel"], -2);
+  const tooEarly = await request(`/api?mode=cancel_pp&value=${processingCancel}`, { headers: { "X-API-Key": key } });
+  assert.equal(tooEarly.status, 409);
+  await arr("queue", { name: "resume", value: processingCancel });
+  await until(async () => (await api("/api/jobs")).queue.some((entry) =>
+    entry.id === processingCancel && entry.phase === "Waiting for post-processing"));
+  await arr("cancel_pp", { value: processingCancel }, { method: "POST" });
+  await arr("resume_pp");
+  const processingResult = await finished(processingCancel);
+  assert.equal(processingResult.status, "Failed");
+  assert.equal(processingResult.fail_message, "Post-processing cancelled");
+  assert.equal(processingResult.storage, "");
+  assert.ok(await bucket.head(`_indexes/${processingCancel}.nzb`));
+  assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}/` })).objects.length, 0);
+  await arr("history", { name: "delete", value: processingCancel });
+  await until(async () => (await bucket.head(`_indexes/${processingCancel}.nzb`)) === null);
   await until(async () => (await staging.list()).objects.length === 0);
   assert.ok((await api(`/api/audit/${job}`)).some((event) => event.phase === "Verifying and repairing"));
   const historyFilters = { search: "struction", status: "Completed", nzo_ids: job, category: "tv,music" };
@@ -1977,11 +2025,32 @@ try {
 
   settings.output = { ...defaults };
   settings.reject_duplicates = false;
+  settings.output.quick_verify = true;
   await saveSettings();
   let callStart = calls.length;
+  let verifyStart = par2Requests.length;
   const healthy = await add("Healthy parity", ["alpha-good", "beta-good", "healthy-obfuscated-index", "recovery"], 0);
   assert.equal((await finished(healthy)).status, "Completed");
   assert.ok(!calls.slice(callStart).some(([id]) => id === "<recovery>"), "verified data skips recovery volumes");
+  assert.deepEqual(par2Requests.slice(verifyStart), [], "matching download digests avoid verification reads");
+  settings.output.quick_verify_ignored_extensions = ["BIN"];
+  settings.output.verify_extracted_parity = true;
+  await saveSettings();
+  verifyStart = par2Requests.length;
+  const fullCheck = await add("Excluded from quick check", ["alpha-good", "beta-good", "par2"], 0);
+  assert.equal((await finished(fullCheck)).status, "Completed");
+  assert.ok(par2Requests.slice(verifyStart).includes("/verify"), "ignored extensions use full verification");
+  const extractedParity = await add("Repair extracted parity", ["post-extract-parity"], 0);
+  const extractedResult = await finished(extractedParity);
+  assert.equal(extractedResult.status, "Completed", extractedResult.fail_message);
+  const extractedRoot = `tv/Repair extracted parity-${extractedParity}/`;
+  const extractedKeys = (await bucket.list({ prefix: extractedRoot })).objects.map(({ key }) => key);
+  assert.equal(extractedKeys.length, 2);
+  assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/ALPHA.BIN")))).text(), "12345678abcdefghZ");
+  assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/beta.bin")))).text(), "ABCDEFGHijk");
+  settings.output.quick_verify_ignored_extensions = [];
+  settings.output.verify_extracted_parity = false;
+  await saveSettings();
   callStart = calls.length;
   const degraded = await add("Degraded parity", ["alpha-good", "missing", "par2", "unavailable-recovery", "recovery"], 0);
   const degradedJob = await finished(degraded);
@@ -2027,6 +2096,10 @@ try {
   const cancelledPublish = await add("Cancel publish", ["filter-plain"], 0);
   try {
     await until(() => releasePublish);
+    const lateCancel = await request(`/api?mode=cancel_pp&value=${cancelledPublish}`, {
+      method: "POST", headers: { "X-API-Key": key },
+    });
+    assert.equal(lateCancel.status, 409);
     await api(`/api?mode=queue&name=delete&value=${cancelledPublish}`);
     assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(cancelledPublish).first("state"), "cancelling");
   } finally {

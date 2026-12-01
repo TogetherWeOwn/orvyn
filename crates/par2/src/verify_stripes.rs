@@ -53,6 +53,13 @@ pub trait VerificationExecutor {
     ) -> Result<VerificationReply>;
 }
 
+/// Hashes collected from an entire file before it was committed to staging.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct DownloadDigest {
+    pub full: Digest,
+    pub prefix: Digest,
+}
+
 impl VerificationJob {
     pub async fn execute(
         &self,
@@ -226,6 +233,20 @@ impl RecoverySet<'_> {
         mut artifact_for: impl FnMut(&[u8]) -> Option<&'a StagedArtifact>,
         cancel: &CancellationToken,
     ) -> Result<Verification<'a>> {
+        self.verify_parallel_with_digests(
+            executor,
+            |name| artifact_for(name).map(|artifact| (artifact, None)),
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn verify_parallel_with_digests<'a>(
+        &'a self,
+        executor: &impl VerificationExecutor,
+        mut input_for: impl FnMut(&[u8]) -> Option<(&'a StagedArtifact, Option<&'a DownloadDigest>)>,
+        cancel: &CancellationToken,
+    ) -> Result<Verification<'a>> {
         let mut statuses = Vec::with_capacity(self.files().len());
         for (index, file) in self.files().iter().enumerate() {
             check_cancel(cancel)?;
@@ -234,15 +255,26 @@ impl RecoverySet<'_> {
             } else {
                 &[]
             };
-            let artifact = artifact_for(&file.name);
-            let Some(source) = artifact else {
+            let Some((source, digest)) = input_for(&file.name) else {
                 statuses.push(FileStatus {
-                    artifact,
+                    artifact: None,
                     complete: false,
                     blocks: vec![BlockStatus::Missing; checksums.len()],
                 });
                 continue;
             };
+            if source.bytes() == file.length
+                && digest.is_some_and(|digest| {
+                    digest.full == file.md5 && digest.prefix == file.first_16k_md5
+                })
+            {
+                statuses.push(FileStatus {
+                    artifact: Some(source),
+                    complete: true,
+                    blocks: vec![BlockStatus::Verified; checksums.len()],
+                });
+                continue;
+            }
             let batch = ((STRIPE_BYTES / self.block_size()) as usize).clamp(1, MAX_CHECKSUMS);
             let results: Vec<_> = stream::iter(checksums.chunks(batch).enumerate())
                 .map(|(index, checksums)| async move {
@@ -268,7 +300,7 @@ impl RecoverySet<'_> {
             let complete = source.bytes() == file.length
                 && verify_hash(executor, source, file, cancel).await?;
             statuses.push(FileStatus {
-                artifact,
+                artifact: Some(source),
                 complete,
                 blocks,
             });

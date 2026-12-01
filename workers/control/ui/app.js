@@ -7,7 +7,12 @@ const speed = byId("speed-form");
 const editor = byId("job-editor");
 const editForm = byId("job-edit-form");
 const renameCategory = byId("rename-category");
-const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const dashboard = byId("dashboard-preferences");
+const localPreferencesKey = "dashboard-preferences";
+let date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+let sharedPreferences;
+let preferences;
+let refreshTimer;
 let key = "";
 let generation = 0;
 let refreshTask;
@@ -68,8 +73,9 @@ function mode(params, options = {}) {
 function showPage(focus = false) {
   const hash = location.hash.slice(1);
   const page = tabs.includes(hash) ? hash : "queue";
+  const combined = preferences?.combined && (page === "queue" || page === "history");
   for (const id of tabs) {
-    byId(id).hidden = !key || id !== page;
+    byId(id).hidden = !key || (id !== page && !(combined && (id === "queue" || id === "history")));
     const link = document.querySelector(`a[href="#${id}"]`);
     if (id === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -82,6 +88,7 @@ function showPage(focus = false) {
 function lock() {
   generation += 1;
   key = "";
+  clearInterval(refreshTimer);
   data = undefined;
   admin = undefined;
   revision = undefined;
@@ -149,6 +156,128 @@ function submit(form, action) {
   });
 }
 
+function browserPreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(localPreferencesKey));
+    if (saved && sharedPreferences) {
+      const merged = { ...sharedPreferences };
+      for (const [field, value] of Object.entries(sharedPreferences)) {
+        const control = dashboard.elements[field];
+        const stored = saved[field];
+        if (typeof stored !== typeof value) continue;
+        if (control instanceof HTMLSelectElement && ![...control.options].some((option) => option.value === stored)) continue;
+        if (field === "refresh_seconds" && (!Number.isInteger(stored) || stored < 2 || stored > 120)) continue;
+        merged[field] = stored;
+      }
+      return merged;
+    }
+  } catch {
+    // The browser may block persistent site data.
+  }
+}
+
+function fillDashboardPreferences() {
+  const local = browserPreferences();
+  const browser = dashboard.elements.scope.value === "browser";
+  for (const [field, value] of Object.entries(browser && local ? local : sharedPreferences)) {
+    const control = dashboard.elements[field];
+    if (control.type === "checkbox") control.checked = value;
+    else control.value = value;
+  }
+  dashboard.querySelector('button[type="submit"]').disabled = !browser && Boolean(admin?.settings_locked);
+  byId("dashboard-use-shared").hidden = !local;
+}
+
+function applyDashboardPreferences() {
+  const local = browserPreferences();
+  preferences = local || sharedPreferences;
+  const root = document.documentElement;
+  const { theme, clock, date_style } = preferences;
+  root.dataset.theme = theme;
+  root.toggleAttribute("data-compact", preferences.compact);
+  root.toggleAttribute("data-wide", preferences.wide);
+  document.querySelector('meta[name="color-scheme"]').content = theme === "system" ? "light dark" : theme === "light" ? "light" : "dark";
+  try {
+    localStorage.setItem("dashboard-theme", theme);
+  } catch {
+    // The setting can still apply to this page.
+  }
+  date = new Intl.DateTimeFormat(undefined, {
+    dateStyle: date_style, timeStyle: "short",
+    hour12: clock === "locale" ? undefined : clock === "h12",
+  });
+  dashboard.elements.scope.value = local ? "browser" : "shared";
+  fillDashboardPreferences();
+  clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => {
+    if (document.visibilityState === "visible") refresh();
+  }, preferences.refresh_seconds * 1000);
+  if (data) {
+    const jobs = data;
+    data = undefined;
+    render(jobs, jobs.query);
+    showPage();
+  }
+}
+
+dashboard.elements.scope.addEventListener("change", fillDashboardPreferences);
+submit(dashboard, async () => {
+  const current = generation;
+  const next = Object.fromEntries(Object.keys(sharedPreferences).map((field) => {
+    const control = dashboard.elements[field];
+    const value = control.type === "checkbox" ? control.checked :
+      control.type === "number" ? control.valueAsNumber : control.value;
+    return [field, value];
+  }));
+  if (dashboard.elements.scope.value === "browser") {
+    try {
+      localStorage.setItem(localPreferencesKey, JSON.stringify(next));
+    } catch {
+      throw new Error("This browser blocks saving site preferences.");
+    }
+  } else {
+    await api("/api/settings/dashboard", {
+      method: "PUT",
+      body: JSON.stringify(next),
+      headers: { "X-Settings-Revision": revision },
+      readHeaders: (headers) => {
+        if (current === generation) revision = headers.get("x-settings-revision");
+      },
+    });
+    if (current !== generation) return;
+    sharedPreferences = next;
+  }
+  applyDashboardPreferences();
+  notice("Dashboard preferences saved.");
+});
+byId("dashboard-use-shared").addEventListener("click", () => {
+  try {
+    localStorage.removeItem(localPreferencesKey);
+    applyDashboardPreferences();
+    dashboard.elements.scope.focus();
+    notice("This browser is using shared defaults.");
+  } catch {
+    notice("This browser blocks changing saved site preferences.", true);
+  }
+});
+window.addEventListener("storage", (event) => {
+  if (key && sharedPreferences && (event.key === localPreferencesKey || event.key === null)) applyDashboardPreferences();
+});
+document.addEventListener("keydown", (event) => {
+  if (!key || !preferences?.shortcuts || event.defaultPrevented || event.isComposing || event.repeat ||
+    !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey ||
+    event.target.closest("input, textarea, select, [contenteditable], dialog")) return;
+  const section = { KeyQ: "queue", KeyH: "history" }[event.code];
+  if (section) {
+    event.preventDefault();
+    if (location.hash === `#${section}`) showPage(true);
+    else location.hash = section;
+  } else if (event.code === "KeyR") {
+    event.preventDefault();
+    refresh();
+  }
+});
+
 submit(unlock, async () => {
   key = byId("api-key").value;
   try {
@@ -186,9 +315,11 @@ function jobButton(text, action, job) {
 function jobAction(text, action, job, history) {
   const button = jobButton(text, action, job);
   button.addEventListener("click", async () => {
+    if (!history && action === "delete" && preferences.confirm_queue && !confirm(`Cancel ${job.name}?`)) return;
+    if (history && action === "archive" && preferences.confirm_history && !confirm(`Archive ${job.name}?`)) return;
     button.disabled = true;
     try {
-      const target = action === "retry" ? "retry" : history ? "history" : "queue";
+      const target = ["retry", "cancel_pp"].includes(action) ? action : history ? "history" : "queue";
       await mode({ mode: target, name: action, value: job.id }, { method: "POST" });
       await refresh();
       if (!button.isConnected && document.activeElement === document.body) {
@@ -290,12 +421,21 @@ editForm.addEventListener("submit", async (event) => {
   }
 });
 
-function jobRow(job, history, paused) {
+function extraColumns(history) {
+  const priority = { "-2": "Paused", "-1": "Low", 0: "Normal", 1: "High", 2: "Force", 3: "Repair" };
+  return [
+    [history ? "history_size" : "queue_size", "Size", (job) => formatSize(job.bytes)],
+    history ? ["history_category", "Category", (job) => job.category || "Default"] :
+      ["queue_priority", "Priority", (job) => priority[job.priority] || "—"],
+  ].filter(([field]) => preferences[field]);
+}
+
+function jobRow(job, history, paused, columns) {
   const row = document.createElement("tr");
   row.dataset.id = job.id;
   const title = cell("th", job.name);
   const category = cell("small", job.category);
-  title.append(category);
+  if (!history || !preferences.history_category) title.append(category);
   if (!history) {
     const select = document.createElement("input");
     select.type = "checkbox";
@@ -374,19 +514,26 @@ function jobRow(job, history, paused) {
         }
       }
       actions.append(jobAction("Cancel", "delete", job, false));
+      if (job.running && job.post_processing > 0 && !job.output_prefix && [
+        "Waiting for post-processing", "Verifying and repairing", "Extracting archives", "Preparing output",
+      ].includes(job.phase)) {
+        actions.append(jobAction("Cancel post-processing", "cancel_pp", job, false));
+      }
     }
   }
   for (const [element, label] of [[status, history ? "Result" : "State"],
-    [detail, history ? "Finished" : "Progress"], [actions, "Actions"]]) {
+    [detail, history ? "Finished" : "Progress"], ...columns.map(([, label, value]) => [cell("td", value(job)), label]),
+    [actions, "Actions"]]) {
     element.setAttribute("role", "cell");
     const caption = cell("span", label);
     caption.className = "phone-label";
     caption.setAttribute("aria-hidden", "true");
     element.prepend(caption);
+    row.append(element);
   }
   row.setAttribute("role", "row");
   title.setAttribute("role", "rowheader");
-  row.append(title, status, detail, actions);
+  row.prepend(title);
   return row;
 }
 
@@ -395,11 +542,20 @@ function renderRows(id, jobs, history, paused) {
   const focus = document.activeElement;
   const focusedId = body.contains(focus) ? focus.closest("tr")?.dataset.id : null;
   const action = focusedId && focus.dataset.action;
-  const rows = jobs.map((job) => jobRow(job, history, paused));
+  const columns = extraColumns(history);
+  const heading = body.previousElementSibling.rows[0];
+  for (const column of heading.querySelectorAll("[data-extra-column]")) column.remove();
+  for (const [, label] of columns) {
+    const column = cell("th", label);
+    column.scope = "col";
+    column.dataset.extraColumn = "";
+    heading.insertBefore(column, heading.lastElementChild);
+  }
+  const rows = jobs.map((job) => jobRow(job, history, paused, columns));
   if (rows.length === 0) {
     const row = document.createElement("tr");
     const empty = cell("td", history ? "No matching finished downloads." : "The queue is empty.");
-    empty.colSpan = 4;
+    empty.colSpan = 4 + columns.length;
     empty.className = "empty";
     row.append(empty);
     rows.push(row);
@@ -611,7 +767,7 @@ for (const section of ["queue", "history"]) {
 }
 for (const [label, action] of [["pause", "pause"], ["resume", "resume"], ["cancel", "delete"]]) {
   byId(`queue-${label}-selected`).addEventListener("click", ({ currentTarget }) => {
-    if (label === "cancel" && !confirm(`Cancel ${selectedJobs.size} selected jobs?`)) return;
+    if (label === "cancel" && preferences.confirm_queue && !confirm(`Cancel ${selectedJobs.size} selected jobs?`)) return;
     runJobs(currentTarget, { mode: "queue", name: action, value: [...selectedJobs].join(",") });
   });
 }
@@ -628,7 +784,8 @@ async function purgeJobs(button, section, page) {
     const { nzo_ids } = page ? { nzo_ids: data[section].map(({ id }) => id) }
       : await api(`/api/jobs/selection?${new URLSearchParams({ ...jobParams(section), section })}`);
     if (!nzo_ids.length || current !== generation) return;
-    if (!confirm(`${history ? "Archive" : "Cancel"} ${nzo_ids.length} ${history ? "downloads" : "jobs"}?`)) return;
+    const confirmation = history ? preferences.confirm_history : preferences.confirm_queue;
+    if (confirmation && !confirm(`${history ? "Archive" : "Cancel"} ${nzo_ids.length} ${history ? "downloads" : "jobs"}?`)) return;
     await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history, nzo_ids }) });
     await refresh();
   } catch (error) {
@@ -901,6 +1058,8 @@ function addServer(server) {
 }
 
 function fillSettings(config) {
+  sharedPreferences = config.dashboard;
+  applyDashboardPreferences();
   settings.elements.reject_duplicate_names.checked = config.reject_duplicate_names;
   settings.elements.backup_duplicate_indexes.checked = config.backup_duplicate_indexes;
   settings.elements.allow_incomplete_nzb.checked = config.allow_incomplete_nzb;
@@ -1076,6 +1235,7 @@ const outputOptions = [
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
   "direct_unpack", "unpack_rar", "unpack_7z", "fast_fail",
+  "quick_verify", "quick_verify_ignored_extensions", "verify_extracted_parity",
   "unpack_tar", "join_numbered_parts", "join_transport_streams", "recursive_unpack",
 ];
 const sorterOptions = ["enabled", "kind", "categories", "folder", "filename", "minimum_bytes", "part_label"];
@@ -1362,6 +1522,7 @@ function readScheduledAction(row) {
 
 function renderAdmin(status) {
   admin = status;
+  dashboard.querySelector('button[type="submit"]').disabled = dashboard.elements.scope.value === "shared" && status.settings_locked;
   const verified = status.access === "verified";
   byId("admin-access").textContent = verified ? "Cloudflare Access verified" : "Local development access";
   byId("access-logout").hidden = !verified;
@@ -2070,6 +2231,3 @@ window.addEventListener("hashchange", () => showPage(true));
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") refresh();
 });
-setInterval(() => {
-  if (document.visibilityState === "visible") refresh();
-}, 3000);
