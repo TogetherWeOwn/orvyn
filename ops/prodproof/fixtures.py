@@ -4,10 +4,11 @@ Every payload byte is SHAKE-256 of a seed, so the expected member digests are kn
 before anything is uploaded. A fixture directory holds the posted files plus
 ``expected.json``::
 
-    {"case": str, "files": [{"name", "bytes", "sha256"}],
+    {"case": str, "root": str (optional), "files": [{"name", "bytes", "sha256"}],
      "members": [{"path", "bytes", "sha256"}]}
 
-``members`` are the paths (relative to the job output) the pipeline must publish.
+``members`` are the paths the pipeline must publish, relative to the job output
+folder plus the optional ``root`` folder. Readback requires exactly that key set.
 Any directory with that manifest can be used as a custom case.
 """
 
@@ -51,7 +52,7 @@ def build(case, directory, seed="prodproof v1"):
     """Create ``directory`` with the posted files and ``expected.json`` for ``case``."""
     if case not in CASES:
         raise ValueError(f"unknown fixture case {case}; choose from {', '.join(CASES)}")
-    directory = Path(directory)
+    directory = Path(directory).resolve()
     directory.mkdir(parents=True)
     members = _members(case, seed)
     stem = hashlib.sha256(f"{seed} {case}".encode()).hexdigest()[:12]
@@ -83,6 +84,8 @@ def build(case, directory, seed="prodproof v1"):
     manifest = {
         "case": case,
         "seed": seed,
+        # The pipeline publishes an archive's members under a folder named after the archive.
+        "root": stem,
         "files": [{"name": path.name, "bytes": path.stat().st_size,
                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                   for path in sorted(directory.iterdir()) if path.is_file()],

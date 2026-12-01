@@ -219,7 +219,12 @@ def _sudo(*args):
 
 
 class Lease:
-    """One proof run's public fixture endpoint. Every resource is journaled in ``lease.json``."""
+    """One proof run's public fixture endpoint.
+
+    Each resource is journaled in ``lease.json`` as an intent before it is created, and
+    retirement reconciles by the run's unique hostname, so a create whose response was
+    lost, or a crash between steps, still gets cleaned up.
+    """
 
     def __init__(self, cloud, config, directory):
         self.cloud, self.config = cloud, config
@@ -229,83 +234,83 @@ class Lease:
         self.server = None
         self.acme = Path(config["acme_path"]) if config.get("acme_path") else self.directory / "acme"
 
-    def _save(self):
+    def _save(self, **changes):
+        self.state.update(changes)
+        self.directory.mkdir(parents=True, exist_ok=True)
         pending = self.path.with_suffix(".pending")
         pending.write_text(json.dumps(self.state, indent=2) + "\n")
         pending.replace(self.path)
 
-    def _zone_call(self, path, method="GET", body=None):
-        return self.cloud.call(path, method, body, account=False)
+    def _zone_call(self, path, method="GET", body=None, retry=None):
+        return self.cloud.call(path, method, body, account=False, retry=retry)
 
     def _rule(self):
         cfg = self.config
         return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(cfg["port"]),
                 "-m", "comment", "--comment", self.state["host"], "-j", "ACCEPT"]
 
+    def _listening(self):
+        return subprocess.run(["ss", "-ltnH", f"( sport = :{self.config['port']} )"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
     def open(self, items, connections):
         cfg = self.config
         label = cfg.get("label", "proof")
         if not re.fullmatch(r"[a-z0-9-]{1,20}", label):
             raise ValueError("origin label must be short lowercase DNS text")
-        self.state = {"host": f"{label}-{secrets.token_hex(4)}.{cfg['zone']}", "port": cfg["port"]}
-        self._save()
-        if subprocess.run(["ss", "-ltnH", f"( sport = :{cfg['port']} )"], capture_output=True,
-                          text=True, check=True).stdout.strip():
+        host = f"{label}-{secrets.token_hex(4)}.{cfg['zone']}"
+        self._save(host=host, port=cfg["port"], token_name=f"proof DNS {host}")
+        if self._listening():
             raise RuntimeError(f"port {cfg['port']} is already listening")
         [zone] = self._zone_call("/zones?" + urllib.parse.urlencode({"name": cfg["zone"]}))
-        records = f"/zones/{zone['id']}/dns_records"
-        host = self.state["host"]
+        self._save(zone=zone["id"])
         for name in (host, "_acme-challenge." + host):
-            if self._zone_call(records + "?" + urllib.parse.urlencode({"name": name})):
+            if self._zone_call(f"/zones/{zone['id']}/dns_records?" + urllib.parse.urlencode({"name": name})):
                 raise RuntimeError("fixture hostname already has DNS records")
-        record = self._zone_call(records, "POST", {
+        self._save(dns=True)
+        self._zone_call(f"/zones/{zone['id']}/dns_records", "POST", {
             "name": host, "type": "A", "content": cfg["address"], "proxied": False, "ttl": 60,
             "comment": "Temporary proof fixture origin",
         })
-        self.state["dns"] = {"zone": zone["id"], "id": record["id"]}
-        self._save()
         self._certificate(zone["id"])
-        self.state["credentials"] = {"user": "fixture", "password": secrets.token_urlsafe(32)}
+        password = secrets.token_urlsafe(32)
+        self._save(credentials={"user": "fixture", "password": password})
         certificates = self.acme / "certificates"
-        self.server = Origin((cfg["address"], cfg["port"]), items, self.state["credentials"]["user"],
-                             self.state["credentials"]["password"], certificates / f"{host}.crt",
-                             certificates / f"{host}.key", connections)
+        self.server = Origin((cfg["address"], cfg["port"]), items, "fixture", password,
+                             certificates / f"{host}.crt", certificates / f"{host}.key", connections)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self._save(firewall=True)
         _sudo("iptables", "-w", "5", "-I", cfg.get("chain", "ufw-user-input"), "1", *self._rule())
-        self.state["firewall"] = True
-        self._save()
         return self.state
 
     def _certificate(self, zone):
         expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+        self._save(dns_token=True)
         token = self._zone_call("/user/tokens", "POST", {
-            "name": f"proof DNS {self.state['host']}",
+            "name": self.state["token_name"],
             "expires_on": expires.replace("+00:00", "Z"),
             "policies": [{"effect": "allow",
                           "permission_groups": [{"id": DNS_EDIT}, {"id": ZONE_READ}],
                           "resources": {f"com.cloudflare.api.account.zone.{zone}": "*"}}],
         })
-        self.state["dns_token"] = token["id"]
-        self._save()
         try:
             env = {**os.environ, "CF_DNS_API_TOKEN": token["value"], "CF_ZONE_API_TOKEN": token["value"]}
+            self._save(certificate=True)
             with (self.directory / "certificate.log").open("wb") as log:
                 subprocess.run([self.config["lego"], "run", "--accept-tos", "--path", str(self.acme),
                                 "--domains", self.state["host"], "--dns", "cloudflare"],
                                env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=300)
-            self.state["certificate"] = True
         finally:
-            self._zone_call(f"/user/tokens/{token['id']}", "DELETE")
-            self.state.pop("dns_token")
-            self._save()
+            self.cloud.revoke_tokens(self.state["token_name"], user=True)
+            self._save(dns_token=False)
 
     def stats(self):
         return dict(self.server.stats) if self.server else {}
 
     def retire(self):
-        """Remove every journaled resource. Safe to call repeatedly and after a crash."""
+        """Remove every run-owned resource. Safe to repeat and to run after a crash."""
         errors = []
-        if not self.state:
+        if not self.state.get("host"):
             return errors
         cfg, host = self.config, self.state["host"]
         chain = cfg.get("chain", "ufw-user-input")
@@ -318,60 +323,55 @@ class Lease:
             steps.append(("listener", stop))
         if self.state.get("firewall"):
             def firewall():
-                rules = _sudo("iptables", "-w", "5", "-S", chain)
-                for line in rules.splitlines():
+                for line in _sudo("iptables", "-w", "5", "-S", chain).splitlines():
                     words = shlex.split(line)
                     if words[:2] == ["-A", chain] and "--comment" in words and \
                             words[words.index("--comment") + 1] == host:
                         _sudo("iptables", "-w", "5", "-D", chain, *words[2:])
-                self.state["firewall"] = False
+                self._save(firewall=False)
             steps.append(("firewall", firewall))
         if self.state.get("dns_token"):
             def token():
-                self._zone_call(f"/user/tokens/{self.state['dns_token']}", "DELETE")
-                self.state.pop("dns_token")
+                self.cloud.revoke_tokens(self.state["token_name"], user=True)
+                self._save(dns_token=False)
             steps.append(("dns token", token))
-        if self.state.get("dns"):
+        if self.state.get("dns") and self.state.get("zone"):
             def dns():
-                info = self.state["dns"]
-                path = f"/zones/{info['zone']}/dns_records"
-                for record in self._zone_call(path + "?" + urllib.parse.urlencode({"name": host})):
-                    if record["id"] == info["id"]:
-                        self._zone_call(f"{path}/{record['id']}", "DELETE")
+                path = f"/zones/{self.state['zone']}/dns_records"
+                # The hostname is unique to this run, so every record under it is ours,
+                # including an ACME TXT record left by an interrupted lego run.
                 for name in (host, "_acme-challenge." + host):
+                    for record in self._zone_call(path + "?" + urllib.parse.urlencode({"name": name})):
+                        if record["name"] == name:
+                            self._zone_call(f"{path}/{record['id']}", "DELETE")
                     if self._zone_call(path + "?" + urllib.parse.urlencode({"name": name})):
                         raise RuntimeError(f"DNS record {name} remains")
-                self.state.pop("dns")
+                self._save(dns=False)
             steps.append(("dns", dns))
         if self.state.get("certificate"):
             def certificate():
-                with (self.directory / "revocation.log").open("wb") as log:
-                    subprocess.run([cfg["lego"], "certificates", "revoke", "--path", str(self.acme),
-                                    "--cert.name", host, "--reason", "5"],
-                                   stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+                certificates = self.acme / "certificates"
+                if (certificates / f"{host}.crt").exists():
+                    with (self.directory / "revocation.log").open("wb") as log:
+                        subprocess.run([cfg["lego"], "certificates", "revoke", "--path", str(self.acme),
+                                        "--cert.name", host, "--reason", "5"],
+                                       stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
                 for suffix in (".key", ".crt", ".issuer.crt", ".json"):
-                    (self.acme / "certificates" / f"{host}{suffix}").unlink(missing_ok=True)
-                self.state["certificate"] = False
+                    (certificates / f"{host}{suffix}").unlink(missing_ok=True)
+                self._save(certificate=False)
             steps.append(("certificate", certificate))
         if self.state.get("credentials"):
-            steps.append(("credentials", lambda: self.state.pop("credentials")))
+            steps.append(("credentials", lambda: self._save(credentials=None)))
         for label, step in steps:
             try:
                 step()
             except Exception as error:  # noqa: BLE001 - keep retiring the rest
                 errors.append(f"{label}: {type(error).__name__}: {error}")
-            finally:
-                self._save()
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            listening = subprocess.run(["ss", "-ltnH", f"( sport = :{cfg['port']} )"], capture_output=True,
-                                       text=True).stdout.strip()
-            if not listening:
+        while self._listening():
+            if time.monotonic() > deadline:
+                errors.append("listener: port still open")
                 break
             time.sleep(1)
-        else:
-            errors.append("listener: port still open")
-        self.state["retired"] = not errors
-        self._save()
+        self._save(retired=not errors)
         return errors
-

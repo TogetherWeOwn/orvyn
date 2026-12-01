@@ -99,14 +99,35 @@ def read_env(path):
     return values
 
 
+_SECRETS = set()
+
+
+def register_secret(value):
+    if isinstance(value, str) and len(value) >= 6:
+        _SECRETS.add(value)
+    return value
+
+
+def redact(text):
+    """Replace every resolved secret in text, longest first, so none reaches a receipt or stdout."""
+    text = str(text)
+    for value in sorted(_SECRETS, key=len, reverse=True):
+        text = text.replace(value, "***")
+    return text
+
+
 def secret(ref):
     """Resolve ``{"file": path, "key": NAME}`` (env file) or ``{"file": path, "json": NAME}``."""
     if isinstance(ref, str):
         return ref
     path = Path(ref["file"]).expanduser()
     if "json" in ref:
-        return json.loads(path.read_text())[ref["json"]]
-    return read_env(path)[ref["key"]]
+        value = json.loads(path.read_text())[ref["json"]]
+    else:
+        value = read_env(path)[ref["key"]]
+    if ref.get("public"):
+        return value
+    return register_secret(value)
 
 
 def optional_secret(ref):

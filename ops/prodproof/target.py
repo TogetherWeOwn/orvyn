@@ -4,16 +4,18 @@ import json
 import urllib.parse
 
 from cloud import HttpError, request
-from deployment import optional_secret, secret
+from deployment import optional_secret, redact, secret
 
 
 class Target:
     def __init__(self, name, config, deployment):
         self.name = name
         self.deployment = deployment
-        url = secret(config["url"]) if "url" in config else f"https://{deployment.route_host}"
-        if "://" not in url:
-            url = "https://" + url
+        ref = config.get("url", deployment.route_host)
+        url = secret({**ref, "public": True} if isinstance(ref, dict) else ref)
+        url = url if "://" in url else "https://" + url
+        if urllib.parse.urlsplit(url).scheme != "https":
+            raise ValueError(f"{name}: the target URL must use HTTPS")
         self.url = url.rstrip("/")
         self.access = {"CF-Access-Client-Id": secret(config["access_client_id"]),
                        "CF-Access-Client-Secret": secret(config["access_client_secret"])}
@@ -55,8 +57,8 @@ class Target:
         if json.loads(raw).get("status") is not True:
             raise RuntimeError(f"{self.name}: settings update was rejected")
 
-    def submit(self, name, nzb, pp=3):
-        query = urllib.parse.urlencode({"mode": "addfile", "name": name, "pp": pp})
+    def submit(self, name, nzb, pp=3, priority=0):
+        query = urllib.parse.urlencode({"mode": "addfile", "name": name, "pp": pp, "priority": priority})
         result = self.json(f"/api?{query}", "POST", nzb, "application/x-nzb")
         [job] = result["nzo_ids"]
         return job
@@ -79,7 +81,7 @@ class Target:
                 if status != 200 or kind not in headers.get("Content-Type", ""):
                     failures.append(f"{path} {status}")
             except Exception as error:  # noqa: BLE001 - every failure is a probe result
-                failures.append(f"{path} {type(error).__name__}: {error}")
+                failures.append(redact(f"{path} {type(error).__name__}: {error}"))
         for label, call in (
             ("version", lambda: self.mode("version")["version"]),
             ("queue", lambda: isinstance(self.mode("queue")["queue"]["slots"], list) or None),
@@ -89,5 +91,5 @@ class Target:
                 if not call():
                     failures.append(label)
             except Exception as error:  # noqa: BLE001
-                failures.append(f"{label} {type(error).__name__}: {error}")
+                failures.append(redact(f"{label} {type(error).__name__}: {error}"))
         return failures

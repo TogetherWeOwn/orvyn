@@ -5,7 +5,7 @@
   prodproof.py run --target production --sha SHA [--case zip --case repair --case 7z | --case DIR]
                    [--watch 30] [--out DIR]
   prodproof.py watch --target production [--minutes 30]
-  prodproof.py retire RUN_DIR
+  prodproof.py recover RUN_DIR
   prodproof.py fixture CASE DIR
   prodproof.py triage RECEIPT
 
@@ -58,8 +58,11 @@ def verdict(receipt):
     if run.get("sha256"):
         words.append(f"sha256={run['sha256']['matched']}/{run['sha256']['expected']}")
     if "cleanup_errors" in run:
-        clean = not run["cleanup_errors"] and all(not job.get("cleanup") for job in run["jobs"].values())
-        words.append("cleanup=" + ("clean" if clean else "dirty"))
+        audits = [job.get("cleanup") for job in run["jobs"].values()]
+        if run["cleanup_errors"] or any(audits):
+            words.append("cleanup=dirty")
+        else:
+            words.append("cleanup=" + ("clean" if audits and all(a == {} for a in audits) else "unverified"))
     if run.get("jobs"):
         seconds = [job["seconds"] for job in run["jobs"].values() if "seconds" in job]
         if seconds:
@@ -113,7 +116,7 @@ def cmd_preflight(args):
     except Exception as error:  # noqa: BLE001
         receipt["ok"] = False
         step, reason = (error.step, error.reason) if isinstance(error, proof.ProofFailure) else (
-            "preflight", f"{type(error).__name__}: {error}")
+            "preflight", deployment.redact(f"{type(error).__name__}: {error}"))
         receipt["failure"] = {"step": step, "reason": reason}
     return finish(receipt, run.directory / "receipt.json", operator)
 
@@ -147,16 +150,31 @@ def cmd_watch(args):
     return finish(receipt, Path(args.out or default_out(args, "watch")) / "receipt.json", operator)
 
 
-def cmd_retire(args):
+def cmd_recover(args):
+    """Undo a crashed run from its journal: settings, queue pause, jobs, grants, origin."""
     operator = deployment.operator(args.config)
     client = cloud_api.Cloudflare(operator["cloudflare"])
     directory = Path(args.directory)
-    lease = origin.Lease(client, operator["origin"], directory / "proof" if (directory / "proof").is_dir()
-                         else directory)
-    errors = lease.retire()
-    print(("PASS prodproof retire" if not errors else "FAIL prodproof retire " + json.dumps("; ".join(errors)))
-          + f" lease={lease.path}")
-    return 1 if errors else 0
+    directory = directory / "proof" if (directory / "proof").is_dir() else directory
+    journal = directory / "state.json"
+    if not journal.exists():
+        lease = origin.Lease(client, operator["origin"], directory)
+        errors = [deployment.redact(error) for error in lease.retire()]
+        receipt = {"schema": SCHEMA, "command": "recover", "target": "origin", "ok": not errors}
+        if errors:
+            receipt["failure"] = {"step": "restore", "reason": "; ".join(errors)}
+        return finish(receipt, directory / "recovery.json", operator)
+    state = json.loads(journal.read_text())
+    plan = deployment.load(state["target"])
+    tgt = target_api.Target(state["target"], operator["targets"][state["target"]], plan)
+    run = proof.Run(client, tgt, plan, operator, state["sha"], [], directory, state=state)
+    receipt = {"schema": SCHEMA, "command": "recover", "target": state["target"], "sha": state["sha"],
+               "started": stamp()}
+    receipt["proof"] = run.recover()
+    receipt["ok"] = receipt["proof"]["ok"]
+    if not receipt["ok"]:
+        receipt["failure"] = receipt["proof"]["failure"]
+    return finish(receipt, directory / "recovery.json", operator)
 
 
 def cmd_fixture(args):
@@ -211,9 +229,9 @@ def parser():
     watched.add_argument("--minutes", type=int, default=30)
     watched.add_argument("--interval", type=int, default=60)
     watched.set_defaults(func=cmd_watch)
-    retire = sub.add_parser("retire")
-    retire.add_argument("directory")
-    retire.set_defaults(func=cmd_retire)
+    recover = sub.add_parser("recover")
+    recover.add_argument("directory")
+    recover.set_defaults(func=cmd_recover)
     fixture = sub.add_parser("fixture")
     fixture.add_argument("case", choices=fixtures.CASES)
     fixture.add_argument("directory")
@@ -230,7 +248,8 @@ def main(argv=None):
     try:
         return args.func(args)
     except (OSError, KeyError, ValueError) as error:
-        print(f"FAIL prodproof {args.command} config {json.dumps(f'{type(error).__name__}: {error}')}")
+        reason = deployment.redact(f"{type(error).__name__}: {error}")
+        print(f"FAIL prodproof {args.command} config {json.dumps(reason)}")
         return 2
 
 

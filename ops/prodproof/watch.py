@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 import time
 
+from deployment import redact
+
 QUERY = """
 query ($account: string!, $start: Time!, $end: Time!, $scripts: [string!]!) {
   viewer { accounts(filter: {accountTag: $account}) {
@@ -20,16 +22,22 @@ def iso(moment):
     return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def outcomes(cloud, scripts, start, end, attempts=3, delay=60):
+def outcomes(cloud, scripts, start, end, required, attempts=4, delay=60, clock=time):
+    """Invocation rows for the window; ``required`` scripts must show traffic (the probes hit them)."""
     for attempt in range(attempts):
         try:
             data = cloud.graphql(QUERY, {"account": cloud.account, "start": iso(start), "end": iso(end),
                                          "scripts": list(scripts)})
-            return data["viewer"]["accounts"][0]["workersInvocationsAdaptive"]
-        except Exception:  # noqa: BLE001 - analytics lag or timeouts; retry then report
-            if attempt == attempts - 1:
-                raise
-            time.sleep(delay)
+            rows = data["viewer"]["accounts"][0]["workersInvocationsAdaptive"]
+            seen = {row["dimensions"]["scriptName"] for row in rows if row["sum"]["requests"]}
+            if set(required) <= seen:
+                return rows
+            error = RuntimeError("invocation analytics has no rows for the probed Worker yet")
+        except Exception as failure:  # noqa: BLE001 - analytics lag or timeouts; retry then report
+            error = failure
+        if attempt < attempts - 1:
+            clock.sleep(delay)
+    raise error
 
 
 def summarize(rows):
@@ -59,11 +67,12 @@ def watch(cloud, target, minutes=30, interval=60, max_errors=0, clock=time):
     receipt = {"start": iso(start), "end": iso(datetime.now(timezone.utc)), "minutes": minutes,
                "probes": probes, "probe_failures": failures}
     try:
-        summary = summarize(outcomes(cloud, target.deployment.scripts, start, datetime.now(timezone.utc)))
+        summary = summarize(outcomes(cloud, target.deployment.scripts, start, datetime.now(timezone.utc),
+                                     [target.deployment.control], clock=clock))
         receipt["workers"] = summary
         receipt["ok"] = not failures and summary["errors"] <= max_errors
     except Exception as error:  # noqa: BLE001
-        receipt["workers"] = {"error": f"{type(error).__name__}: {error}"}
+        receipt["workers"] = {"error": redact(f"{type(error).__name__}: {error}")}
         receipt["ok"] = False
     if failures:
         receipt["failure"] = {"step": "watch", "reason": f"{len(failures)} probe failures"}

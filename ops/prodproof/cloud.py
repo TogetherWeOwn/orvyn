@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from deployment import secret
+from deployment import register_secret, secret
 
 API = "https://api.cloudflare.com/client/v4"
 USER_AGENT = "prodproof/1"
@@ -25,26 +25,44 @@ class HttpError(RuntimeError):
         self.status = status
 
 
-def request(url, method="GET", body=None, headers=None, timeout=60, stream=False):
+MAX_PAGES = 1000
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Credentials ride on custom headers, so never follow a redirect anywhere."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def request(url, method="GET", body=None, headers=None, timeout=60, stream=False, retry=None):
+    """HTTPS only, no redirects. Only idempotent requests are retried unless ``retry`` says so."""
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError("refusing a non-HTTPS request")
+    if retry is None:
+        retry = method in ("GET", "HEAD", "DELETE")
     if isinstance(body, (dict, list)):
         body = json.dumps(body).encode()
     req = urllib.request.Request(url, data=body, method=method,
                                  headers={"User-Agent": USER_AGENT, **(headers or {})})
-    for attempt in range(3):
+    for attempt in range(3 if retry else 1):
         try:
-            response = urllib.request.urlopen(req, timeout=timeout)
+            response = _OPENER.open(req, timeout=timeout)
             if stream:
                 return response
             with response:
                 return response.status, response.headers, response.read()
         except urllib.error.HTTPError as error:
-            if error.code in (429, 502, 503, 504) and attempt < 2:
+            if retry and error.code in (429, 502, 503, 504) and attempt < 2:
                 time.sleep(2 * (attempt + 1))
                 continue
             raise HttpError(method, url, error.code) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            if attempt == 2:
-                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            if not retry or attempt == 2:
+                raise ConnectionError(f"{method} {urllib.parse.urlsplit(url).path}: {type(error).__name__}") from None
             time.sleep(2 * (attempt + 1))
 
 
@@ -57,9 +75,9 @@ class Cloudflare:
     def headers(self):
         return {"X-Auth-Email": self.email, "X-Auth-Key": self.key, "Content-Type": "application/json"}
 
-    def call(self, path, method="GET", body=None, account=True):
+    def call(self, path, method="GET", body=None, account=True, retry=None):
         url = API + (f"/accounts/{self.account}" if account else "") + path
-        _, _, raw = request(url, method, body, self.headers())
+        _, _, raw = request(url, method, body, self.headers(), retry=retry)
         payload = json.loads(raw)
         if not payload.get("success"):
             raise RuntimeError(f"Cloudflare API {method} {urllib.parse.urlsplit(path).path} failed")
@@ -73,7 +91,10 @@ class Cloudflare:
         return found[0]
 
     def sql(self, database, query, *params):
-        result = self.call(f"/d1/database/{database}/query", "POST", {"sql": query, "params": list(params)})
+        # Reads are safe to retry; a write is retried only when it is an idempotent DELETE.
+        idempotent = query.lstrip().upper().startswith(("SELECT", "DELETE"))
+        result = self.call(f"/d1/database/{database}/query", "POST", {"sql": query, "params": list(params)},
+                           retry=idempotent)
         return [row for statement in result for row in statement.get("results", [])]
 
     def serving(self, script):
@@ -86,8 +107,31 @@ class Cloudflare:
                         (detail.get("annotations") or {}).get("workers/tag")))
         return out
 
+    def domains(self, service):
+        """Hostnames attached to a Worker as custom domains."""
+        return {item["hostname"] for item in self.call("/workers/domains?" + urllib.parse.urlencode(
+            {"service": service})) if item.get("service") == service}
+
+    def tokens(self, user=False):
+        out = []
+        for page in range(1, 21):
+            items = self.call(f"/{'user/' if user else ''}tokens?per_page=50&page={page}", account=not user)
+            out += items
+            if len(items) < 50:
+                return out
+        raise RuntimeError("too many API tokens to list")
+
+    def revoke_tokens(self, name, user=False):
+        """Delete every token with exactly this name (run names are unique)."""
+        for item in self.tokens(user=user):
+            if item.get("name") == name:
+                self.call(f"/{'user/' if user else ''}tokens/{item['id']}", "DELETE", account=not user)
+        if any(item.get("name") == name for item in self.tokens(user=user)):
+            raise RuntimeError("a temporary token is still listed after revocation")
+
     def graphql(self, query, variables):
-        _, _, raw = request(API + "/graphql", "POST", {"query": query, "variables": variables}, self.headers())
+        _, _, raw = request(API + "/graphql", "POST", {"query": query, "variables": variables}, self.headers(),
+                            retry=True)
         payload = json.loads(raw)
         if payload.get("errors"):
             raise RuntimeError("Cloudflare GraphQL query failed")
@@ -97,23 +141,26 @@ class Cloudflare:
     def r2_grant(self, buckets, label, hours=2):
         """Short-lived bucket-scoped R2 credentials, revoked and verified gone on exit."""
         expires = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        token = self.call("/tokens", "POST", {
-            "name": label[:120],
-            "expires_on": expires,
-            "policies": [{
-                "effect": "allow",
-                "permission_groups": [{"id": R2_WRITE}],
-                "resources": {f"com.cloudflare.edge.r2.bucket.{self.account}_default_{bucket}": "*"
-                              for bucket in buckets},
-            }],
-        })
+        label = label[:120]
+        try:
+            token = self.call("/tokens", "POST", {
+                "name": label,
+                "expires_on": expires,
+                "policies": [{
+                    "effect": "allow",
+                    "permission_groups": [{"id": R2_WRITE}],
+                    "resources": {f"com.cloudflare.edge.r2.bucket.{self.account}_default_{bucket}": "*"
+                                  for bucket in buckets},
+                }],
+            })
+        except BaseException:
+            self.revoke_tokens(label)  # the create may have committed before its response was lost
+            raise
         try:
             yield S3(f"https://{self.account}.r2.cloudflarestorage.com", token["id"],
-                     hashlib.sha256(token["value"].encode()).hexdigest())
+                     register_secret(hashlib.sha256(register_secret(token["value"]).encode()).hexdigest()))
         finally:
-            self.call(f"/tokens/{token['id']}", "DELETE")
-            if any(item["id"] == token["id"] for item in self.call("/tokens")):
-                raise RuntimeError("temporary R2 grant still listed after revocation")
+            self.revoke_tokens(label)
 
 
 def _quote(value, safe="-_.~"):
@@ -159,39 +206,44 @@ class S3:
         url = f"{self.endpoint}/{bucket}/{_quote(key, safe='-_.~/')}"
         return url + ("?" + urllib.parse.urlencode(sorted(query.items())) if query else "")
 
-    def _send(self, method, url, body=b"", stream=False):
+    def _send(self, method, url, body=b"", stream=False, retry=None):
         payload = hashlib.sha256(body).hexdigest() if body else EMPTY
         headers = sign_v4(method, url, {}, payload, self.access_key, self.secret_key)
-        return request(url, method, body or None, headers, timeout=120, stream=stream)
+        return request(url, method, body or None, headers, timeout=120, stream=stream, retry=retry)
 
     def _xml(self, bucket, query):
         _, _, raw = self._send("GET", self._url(bucket, "", query))
         return ET.fromstring(raw)
 
+    @staticmethod
+    def _advance(seen, cursor):
+        if not cursor or cursor in seen or len(seen) >= MAX_PAGES:
+            raise RuntimeError("R2 listing returned a missing or repeated cursor")
+        seen.add(cursor)
+        return cursor
+
     def list(self, bucket, prefix):
         """Every object key and size under prefix."""
-        out, token = {}, None
+        out, query, seen = {}, {"list-type": "2", "prefix": prefix}, set()
         while True:
-            query = {"list-type": "2", "prefix": prefix}
-            if token:
-                query["continuation-token"] = token
             root = self._xml(bucket, query)
             for item in root.iterfind("{*}Contents"):
                 out[item.findtext("{*}Key")] = int(item.findtext("{*}Size"))
             if root.findtext("{*}IsTruncated") != "true":
                 return out
-            token = root.findtext("{*}NextContinuationToken")
+            query = {**query, "continuation-token": self._advance(seen, root.findtext("{*}NextContinuationToken"))}
 
     def uploads(self, bucket, prefix):
         """Incomplete multipart uploads under prefix."""
-        out, marker = [], {}
+        out, query, seen = [], {"uploads": "", "prefix": prefix}, set()
         while True:
-            root = self._xml(bucket, {"uploads": "", "prefix": prefix, **marker})
+            root = self._xml(bucket, query)
             out += [item.findtext("{*}Key") for item in root.iterfind("{*}Upload")]
             if root.findtext("{*}IsTruncated") != "true":
                 return out
-            marker = {"key-marker": root.findtext("{*}NextKeyMarker") or "",
-                      "upload-id-marker": root.findtext("{*}NextUploadIdMarker") or ""}
+            key, upload = root.findtext("{*}NextKeyMarker"), root.findtext("{*}NextUploadIdMarker") or ""
+            self._advance(seen, key and f"{key}\0{upload}")
+            query = {**query, "key-marker": key, "upload-id-marker": upload}
 
     def sha256(self, bucket, key):
         """Stream the object and return (bytes, hex SHA-256) without buffering it."""
@@ -203,7 +255,7 @@ class S3:
         return size, digest.hexdigest()
 
     def put(self, bucket, key, body):
-        self._send("PUT", self._url(bucket, key), body)
+        self._send("PUT", self._url(bucket, key), body, retry=True)
 
     def delete(self, bucket, key):
         self._send("DELETE", self._url(bucket, key))
