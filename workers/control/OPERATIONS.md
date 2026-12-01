@@ -20,6 +20,11 @@ Set `CF_ACCESS_DEV_BYPASS=true` in that file for local HTTP development on
 `localhost`, `127.0.0.1`, or `[::1]`. Both Access settings must be absent.
 API routes still require the API key.
 Set `APP_NAME` there or as a Worker variable to customize the dashboard title.
+Set `APP_BASE_PATH` to an optional mount such as `/downloads`. Use a leading
+slash and slash-separated segments made of letters, numbers, underscores, or
+hyphens. The dashboard is at `/downloads/` and the compatibility API is at
+`/downloads/api`. Root routes remain available to existing clients. The
+Cloudflare Access application must cover both paths.
 
 For the deterministic workerd smoke, build the control and repair Workers with
 `RUSTFLAGS='-C target-feature=+simd128' worker-build <crate-directory> --release --no-opt`.
@@ -43,6 +48,26 @@ explicit local development case.
 For automated API clients, use an Access policy that accepts a service token or
 another noninteractive Access identity. Configure the client or its gateway to
 present that credential in addition to the Worker API key.
+
+## Dashboard language
+
+Dashboard preferences support English and Spanish as a shared default or a
+browser override. Compatible clients can read or set the shared `misc.language`
+value as `en` or `es`. Use `mode=translate&lang=es&value=Queue` for one message
+or omit `value` for the catalog. Omit `lang` to use the shared default.
+
+## Staging reconciliation
+
+Administrators can find unowned NZBs and temporary objects from Settings or
+`mode=status&name=orphans`. Use `kind=index` or `kind=artifact` and follow the
+returned `cursor` when present. Objects with a D1 job are excluded. The
+compatibility mutations use POST and take exact IDs in `value`.
+`add_orphan` and `add_all_orphan` rebuild valid original NZBs as new paused
+jobs under current category settings. Artifacts and grab fragments alone lack
+the state required to resume a workflow. `delete_orphan` and
+`delete_all_orphan` remove objects for selected unowned IDs. Bulk requests
+accept up to eight IDs. A `more` result means the same ID has more objects
+to delete. The age-based staging sweep still runs automatically.
 
 ## Bindings and storage
 

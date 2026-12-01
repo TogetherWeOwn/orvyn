@@ -61,6 +61,10 @@ pub enum Command {
     Wake,
     PollFeeds,
     ScanInbox,
+    ReconcileOrphans {
+        operation: crate::orphans::Operation,
+        ids: Vec<String>,
+    },
     Pause {
         id: Option<String>,
         paused: bool,
@@ -132,6 +136,7 @@ pub struct QueueCoordinator {
     state: State,
     env: Env,
     applied_history_limit: Cell<u32>,
+    orphan_mutation: futures_util::lock::Mutex<()>,
 }
 
 impl DurableObject for QueueCoordinator {
@@ -140,6 +145,7 @@ impl DurableObject for QueueCoordinator {
             state,
             env,
             applied_history_limit: Cell::new(0),
+            orphan_mutation: futures_util::lock::Mutex::new(()),
         }
     }
 
@@ -174,6 +180,12 @@ impl DurableObject for QueueCoordinator {
                     .run()
                     .await?;
                 true
+            }
+            Command::ReconcileOrphans { operation, ids } => {
+                let _guard = self.orphan_mutation.lock().await;
+                let response = crate::orphans::apply(self, &self.env, &db, operation, ids).await?;
+                self.wake(Duration::from_millis(100)).await?;
+                return Ok(response);
             }
             Command::Pause { id: None, paused } => {
                 db.sql(
@@ -1302,6 +1314,13 @@ async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> 
 }
 
 pub async fn command(env: &Env, command: Command) -> Result<bool> {
+    command_result(env, command).await
+}
+
+pub async fn command_result<T: serde::de::DeserializeOwned>(
+    env: &Env,
+    command: Command,
+) -> Result<T> {
     use worker::{wasm_bindgen::JsValue, RequestInit};
     let body = serde_json::to_string(&command).map_err(|_| error("invalid queue command"))?;
     let mut init = RequestInit::new();

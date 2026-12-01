@@ -195,8 +195,10 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
     Ok(())
 }
 
-fn staging_owner(key: &str) -> Option<&str> {
-    let id = if let Some(index) = key.strip_prefix(INDEX_PREFIX) {
+pub(crate) fn staging_owner(key: &str) -> Option<&str> {
+    let id = if let Some(grab) = key.strip_prefix(GRAB_INDEX_PREFIX) {
+        grab.split_once('/')?.0
+    } else if let Some(index) = key.strip_prefix(INDEX_PREFIX) {
         index.strip_suffix(".nzb")?
     } else {
         // Existing artifact scopes append a hyphen and a stage name to the job ID.

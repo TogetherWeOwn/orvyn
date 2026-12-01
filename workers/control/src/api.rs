@@ -59,7 +59,20 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let Some(access) = access::authorize(&req, env, &url).await else {
         return failure("Cloudflare Access authorization required", 401);
     };
-    let path = url.path().trim_end_matches('/');
+    let mount = base_path(env)?;
+    let base = mounted_base(url.path(), &mount);
+    if !base.is_empty() && url.path() == base && req.method() == Method::Get {
+        let mut response = Response::empty()?.with_status(308);
+        response
+            .headers_mut()
+            .set("location", &format!("{base}/"))?;
+        return Ok(response);
+    }
+    let path = &url.path()[base.len()..];
+    if path.contains("//") {
+        return failure("Unknown route", 404);
+    }
+    let path = path.trim_end_matches('/');
     if req.method() == Method::Get {
         match path {
             "" => {
@@ -78,6 +91,9 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
                 )
             }
             "/app.css" => return asset("text/css; charset=utf-8", include_str!("../ui/app.css")),
+            "/translations/es.json" => {
+                return asset("application/json; charset=utf-8", crate::locale::SPANISH)
+            }
             _ => {}
         }
     }
@@ -174,6 +190,39 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     result
 }
 
+fn mounted_base<'a>(path: &str, mount: &'a str) -> &'a str {
+    match path.strip_prefix(mount) {
+        Some(path) if path.is_empty() || path.starts_with('/') => mount,
+        _ => "",
+    }
+}
+
+fn base_path(env: &Env) -> Result<String> {
+    let path = env
+        .var("APP_BASE_PATH")
+        .ok()
+        .map_or_else(String::new, |value| value.to_string());
+    if path.is_empty() || path == "/" {
+        return Ok(String::new());
+    }
+    if path.len() > 120
+        || !path.strip_prefix('/').is_some_and(|tail| {
+            !matches!(
+                tail.split('/').next(),
+                Some("api" | "cdn-cgi" | "translations")
+            ) && tail.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+        })
+    {
+        return Err(error("Invalid APP_BASE_PATH"));
+    }
+    Ok(path)
+}
+
 fn dashboard(env: &Env) -> Result<Response> {
     let mut entropy = [0; 18];
     getrandom::fill(&mut entropy).map_err(|_| error("Could not create CSP nonce"))?;
@@ -211,6 +260,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
     let mode = arg(&params, "mode");
     let db = Db::new(env)?;
     match (mode, arg(&params, "name")) {
+        ("translate", _) => crate::locale::translate(env, &db, &params).await,
         ("version", _) => Response::from_json(&json!({"version": CLIENT_VERSION})),
         ("server_stats", _) => {
             crate::provider_usage::stats(&db, &config::current(env, &db).await?).await
@@ -488,9 +538,14 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             success()
         }
         ("queue", "") | ("history", "") => list(env, &db, &params, mode == "history").await,
-        ("status", "delete_orphan" | "delete_all_orphan" | "add_orphan" | "add_all_orphan") => {
-            failure("Unsupported API mode", 400)
+        ("status", "orphans") if req.method() == Method::Get => {
+            crate::orphans::list(env, &db, &params).await
         }
+        ("status", "orphans") => failure("Unsupported method", 405),
+        (
+            "status",
+            action @ ("delete_orphan" | "delete_all_orphan" | "add_orphan" | "add_all_orphan"),
+        ) => crate::orphans::change(env, req.method(), action, &params).await,
         ("status" | "fullstatus", _) => compatible_status(env, &db).await,
         ("get_cats", _) => {
             let settings = config::current(env, &db).await?;
@@ -607,7 +662,23 @@ async fn native(
             let Ok(bytes) = bounded(request.stream()?, 4096).await else {
                 return failure("Dashboard preferences exceed the size limit", 413);
             };
-            let Ok(preferences) = serde_json::from_slice::<DashboardPreferences>(&bytes) else {
+            let Ok(mut fields) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes)
+            else {
+                return failure("Invalid dashboard preferences", 400);
+            };
+            let language = match fields.remove("language") {
+                Some(value) => {
+                    let Ok(language) = serde_json::from_value::<crate::locale::Language>(value)
+                    else {
+                        return failure("Choose a supported language: en or es", 400);
+                    };
+                    Some(language)
+                }
+                None => None,
+            };
+            let Ok(preferences) =
+                serde_json::from_value::<DashboardPreferences>(Value::Object(fields))
+            else {
                 return failure("Invalid dashboard preferences", 400);
             };
             if !(2..=120).contains(&preferences.refresh_seconds) {
@@ -623,6 +694,9 @@ async fn native(
                 );
             }
             let mut settings = config::decode(env, sealed.clone())?;
+            if let Some(language) = language {
+                settings.interface_language = language;
+            }
             settings.dashboard = preferences;
             crate::admin::save(env, &db, sealed.as_deref(), &settings, false).await
         }
@@ -647,6 +721,9 @@ async fn native(
             let previous = config::decode(env, sealed.clone())?;
             if fields.get("dashboard").is_none() {
                 settings.dashboard.clone_from(&previous.dashboard);
+            }
+            if fields.get("interface_language").is_none() {
+                settings.interface_language = previous.interface_language;
             }
             if fields.get("download").is_none() {
                 settings.download.clone_from(&previous.download);
@@ -998,8 +1075,11 @@ async fn native(
         }
         (Method::Get, "/api/media-client") => {
             let settings = config::current(env, &db).await?;
+            let mount = base_path(env)?;
+            let request_url = request.url()?;
+            let base = mounted_base(request_url.path(), &mount);
             Response::from_json(&json!({
-                "api_path": "/api", "completed_path": settings.completed_path,
+                "api_path": format!("{base}/api"), "completed_path": settings.completed_path,
                 "categories": client_categories(&settings),
             }))
         }

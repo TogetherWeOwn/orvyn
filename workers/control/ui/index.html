@@ -14,8 +14,8 @@
     } catch {}
   </script>
   <title>{{app_name}}</title>
-  <link rel="stylesheet" href="/app.css">
-  <script type="module" nonce="{{csp_nonce}}" src="/app.js"></script>
+  <link rel="stylesheet" href="./app.css">
+  <script type="module" nonce="{{csp_nonce}}" src="./app.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -38,7 +38,7 @@
       <div class="card sign-in">
         <h1 id="sign-in-heading">Unlock dashboard</h1>
         <p>Enter your Worker API key to manage downloads and settings.</p>
-        <form id="unlock" aria-labelledby="sign-in-heading" action="/" method="post">
+        <form id="unlock" aria-labelledby="sign-in-heading" action="./" method="post">
           <label for="api-key">API key</label>
           <input id="api-key" name="key" type="password" autocomplete="current-password" required>
           <button type="submit">Unlock dashboard</button>
@@ -63,11 +63,11 @@
       <div class="card settings-card">
         <h2 id="speed-heading">Speed limit</h2>
         <p id="live-bandwidth"></p>
-        <form id="timed-pause-form" action="/api" method="post">
+        <form id="timed-pause-form" action="./api" method="post">
           <label>Pause for minutes <input name="minutes" type="number" min="1" max="10080" required></label>
           <button type="submit" class="neutral compact">Start timed pause</button>
         </form>
-        <form id="speed-form" aria-labelledby="speed-heading" action="/api" method="post">
+        <form id="speed-form" aria-labelledby="speed-heading" action="./api" method="post">
           <div class="form-grid">
             <div class="field">
               <label for="speed-limit">Manual override</label>
@@ -82,7 +82,7 @@
         <label>Search names <input id="queue-search" type="search" maxlength="256"></label>
         <label>Categories <select id="queue-category" multiple size="3"></select></label>
         <label>Priority <select id="queue-priority">
-          <option value="">All priorities</option><option value="2">Force</option><option value="3">Repair</option>
+          <option value="">All priorities</option><option value="2">Force</option><option value="3">Highest</option>
           <option value="1">High</option><option value="0">Normal</option><option value="-1">Low</option><option value="-2">Paused</option>
         </select></label>
         <label>State <select id="queue-state">
@@ -122,7 +122,7 @@
       </div>
       <div class="card submission">
         <h2 id="add-heading">Add NZB</h2>
-        <form id="add" aria-labelledby="add-heading" action="/api?mode=addfile" method="post" enctype="multipart/form-data">
+        <form id="add" aria-labelledby="add-heading" action="./api?mode=addfile" method="post" enctype="multipart/form-data">
           <fieldset class="choices">
             <legend>Source</legend>
             <label><input type="radio" name="source" value="upload" checked> Upload file</label>
@@ -206,7 +206,7 @@
       <div class="section-heading"><h1 id="search-heading" tabindex="-1">Search indexers</h1></div>
       <div class="card settings-card">
         <search>
-          <form id="indexer-search" aria-labelledby="search-heading" action="/api/indexers/search" method="post">
+          <form id="indexer-search" aria-labelledby="search-heading" action="./api/indexers/search" method="post">
             <div class="form-grid">
               <label for="indexer-query">Release title
                 <input id="indexer-query" type="search" name="query" maxlength="128" required>
@@ -260,7 +260,7 @@
       </div>
       <div class="card settings-card">
         <h2 id="provider-speed-heading">Provider speed test</h2>
-        <form id="provider-speed" aria-labelledby="provider-speed-heading" action="/api/servers/control" method="post">
+        <form id="provider-speed" aria-labelledby="provider-speed-heading" action="./api/servers/control" method="post">
           <div class="form-grid">
             <label>Saved server <select name="endpoint" required></select></label>
             <label>Sample Message-ID <input name="article" maxlength="240" spellcheck="false" required aria-describedby="provider-speed-help"></label>
@@ -295,7 +295,7 @@
       </div>
       <div class="card settings-card">
         <h2 id="dashboard-preferences-heading">Dashboard preferences</h2>
-        <form id="dashboard-preferences" aria-labelledby="dashboard-preferences-heading" action="/api/settings/dashboard" method="post">
+        <form id="dashboard-preferences" aria-labelledby="dashboard-preferences-heading" action="./api/settings/dashboard" method="post">
           <div class="form-grid">
             <label>Apply to
               <select name="scope"><option value="shared">All browsers by default</option><option value="browser">This browser only</option></select>
@@ -305,6 +305,9 @@
             </label>
             <label>Date format
               <select name="date_style"><option value="short">Short</option><option value="medium">Medium</option><option value="long">Long</option></select>
+            </label>
+            <label>Interface language
+              <select name="language"><option value="en" lang="en">English</option><option value="es" lang="es">Español</option></select>
             </label>
             <label>Clock
               <select name="clock"><option value="locale">Browser default</option><option value="h12">12-hour</option><option value="h24">24-hour</option></select>
@@ -338,6 +341,21 @@
             <button id="dashboard-use-shared" class="neutral" type="button" hidden>Use shared defaults</button>
           </div>
         </form>
+      </div>
+      <div class="card settings-card" aria-labelledby="staging-orphans-heading">
+        <h2 id="staging-orphans-heading">Unowned staging objects</h2>
+        <p>Recoverable NZBs start as new paused downloads. Deletion removes staged objects for the selected IDs.</p>
+        <label>Object type
+          <select id="staging-orphan-kind"><option value="index">NZB indexes</option><option value="artifact">Download artifacts</option></select>
+        </label>
+        <div class="toolbar">
+          <button type="button" class="neutral compact" id="staging-orphan-load">Find unowned objects</button>
+          <button type="button" class="neutral compact" id="staging-orphan-next" disabled>Next</button>
+          <button type="button" class="neutral compact" id="staging-orphan-recover" disabled>Recover selected NZBs</button>
+          <button type="button" class="neutral compact" id="staging-orphan-delete" disabled>Delete selected objects</button>
+        </div>
+        <p id="staging-orphan-status" role="status"></p>
+        <ul id="staging-orphan-results"></ul>
       </div>
       <div class="card settings-card">
         <h2>Access and administration</h2>
@@ -379,12 +397,12 @@
       <div class="card settings-card">
         <h2>Portable configuration</h2>
         <p>Use a separate passphrase of at least 16 characters, and keep it for import. The encrypted file includes saved provider and integration credentials.</p>
-        <form id="export-configuration" aria-labelledby="export-configuration-heading" action="/api/admin/configuration/export" method="post">
+        <form id="export-configuration" aria-labelledby="export-configuration-heading" action="./api/admin/configuration/export" method="post">
           <h3 id="export-configuration-heading">Export settings</h3>
           <label>Archive passphrase <input name="passphrase" type="password" minlength="16" maxlength="128" autocomplete="new-password" required></label>
           <button class="neutral" type="submit">Download encrypted settings</button>
         </form>
-        <form id="import-configuration" aria-labelledby="import-configuration-heading" action="/api/admin/configuration/import" method="post">
+        <form id="import-configuration" aria-labelledby="import-configuration-heading" action="./api/admin/configuration/import" method="post">
           <h3 id="import-configuration-heading">Import settings</h3>
           <div class="form-grid">
             <label>Configuration archive <input name="archive" type="file" accept=".json,application/json" required></label>
@@ -400,7 +418,7 @@
       </div>
       <div class="card settings-card">
         <h2 id="rename-category-heading">Rename a category</h2>
-        <form id="rename-category" aria-labelledby="rename-category-heading" action="/api/categories/rename" method="post">
+        <form id="rename-category" aria-labelledby="rename-category-heading" action="./api/categories/rename" method="post">
           <div class="form-grid">
             <label>Category <select name="from" required></select></label>
             <label>New name <input name="to" pattern="[A-Za-z0-9_\-]{1,40}" maxlength="40" required></label>
@@ -408,7 +426,7 @@
           <button type="submit" class="neutral compact">Rename category and jobs</button>
         </form>
       </div>
-      <form id="settings-form" aria-labelledby="settings-heading" action="/api/settings" method="post">
+      <form id="settings-form" aria-labelledby="settings-heading" action="./api/settings" method="post">
         <fieldset id="settings-fields" class="settings-fields">
           <legend class="visually-hidden">Editable settings</legend>
         <div class="card settings-card">
@@ -966,8 +984,8 @@
       <div class="form-grid">
         <label>Default priority
           <select name="rule_priority">
-            <option value="0">Normal</option><option value="1">High</option><option value="2">Very high</option>
-            <option value="3">Force</option><option value="-1">Low</option><option value="-2">Paused</option>
+            <option value="0">Normal</option><option value="1">High</option><option value="2">Force</option>
+            <option value="3">Highest</option><option value="-1">Low</option><option value="-2">Paused</option>
           </select>
         </label>
         <label>Default post-processing

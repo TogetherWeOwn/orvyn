@@ -617,6 +617,8 @@ pub struct Settings {
     pub alerts: DashboardAlerts,
     #[serde(default)]
     pub dashboard: DashboardPreferences,
+    #[serde(default)]
+    pub interface_language: crate::locale::Language,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -750,6 +752,7 @@ impl Default for Settings {
             quota_rollover_day: first_day(),
             alerts: DashboardAlerts::default(),
             dashboard: DashboardPreferences::default(),
+            interface_language: crate::locale::Language::default(),
         }
     }
 }
