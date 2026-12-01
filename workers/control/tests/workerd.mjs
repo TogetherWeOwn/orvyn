@@ -2026,7 +2026,7 @@ try {
   const pausedChild = `job-${randomBytes(16).toString("base64url")}`;
   const staleIntake = `job-${randomBytes(16).toString("base64url")}`;
   await db.batch([
-    db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, phase, started) VALUES (?, 'Paused wrapper', 'tv', 0, 1, 'paused', 'Publishing', 1)").bind(pausedParent),
+    db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, phase) VALUES (?, 'Paused wrapper', 'tv', 0, 1, 'paused', 'Publishing')").bind(pausedParent),
     db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, phase, hidden, created, nested_parent) VALUES (?, 'Staged child', 'tv', 0, 1, 'ingesting', 'Nested NZB ready', 1, unixepoch() - 601, ?)").bind(pausedChild, pausedParent),
     db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, hidden, created) VALUES (?, 'Stale intake', 'tv', 0, 1, 'ingesting', 1, unixepoch() - 601)").bind(staleIntake),
   ]);
