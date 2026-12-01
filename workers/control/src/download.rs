@@ -166,6 +166,8 @@ struct Article {
 struct Envelope<T> {
     articles: Vec<Option<T>>,
     wire_bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wire_ms: Option<u32>,
     #[serde(default)]
     errors: Vec<usize>,
     #[serde(default)]
@@ -279,6 +281,7 @@ fn decode_batch(
     let mut envelope = Envelope {
         articles: vec![None; count],
         wire_bytes: raw.batch.wire_bytes,
+        wire_ms: raw.batch.wire_ms,
         errors: raw.batch.errors,
         blocked: raw.batch.blocked,
         unavailable: raw.batch.unavailable,
@@ -902,6 +905,7 @@ async fn read_articles(
     let mut envelope = Envelope {
         articles: vec![None; ids.len()],
         wire_bytes: 0,
+        wire_ms: Some(0),
         errors: Vec::new(),
         blocked: false,
         unavailable: false,
@@ -945,7 +949,12 @@ async fn read_articles(
                 meter.failed += ids.len() as u32;
                 charged.set(meter);
                 let mut replies = Vec::with_capacity(ids.len());
+                let reading = worker::Date::now().as_millis();
                 let result = client.pipeline_into(&requests, &mut replies).await;
+                let elapsed = worker::Date::now().as_millis().saturating_sub(reading);
+                envelope.wire_ms = envelope
+                    .wire_ms
+                    .map(|ms| ms.saturating_add(u32::try_from(elapsed).unwrap_or(u32::MAX)));
                 let next = start + replies.len();
                 for (position, reply) in (start..).zip(replies) {
                     match reply {
@@ -1105,6 +1114,7 @@ async fn fetch_batch(
         let mut init = RequestInit::new();
         init.with_method(Method::Post)
             .with_body(Some(body.as_str().into()));
+        crate::meter::service_call();
         let result = source
             .service
             .fetch("https://articles.internal/articles", Some(init))
@@ -1163,6 +1173,10 @@ async fn fetch_batch(
     };
     if envelope.articles.len() != ids.len() {
         return Err(error("invalid article count"));
+    }
+    // Batches from a Worker without transfer timing add neither bytes nor time to the rate.
+    if let Some(ms) = envelope.wire_ms {
+        crate::meter::wire(u64::from(envelope.wire_bytes), u64::from(ms));
     }
     let mut articles = Vec::new();
     for (position, meta) in envelope.articles.into_iter().enumerate() {

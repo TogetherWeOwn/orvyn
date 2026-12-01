@@ -734,7 +734,7 @@ pub async fn poll(
     {
         worker::console_error!("Could not record RSS notifications");
     }
-    db.0.prepare("DELETE FROM feed_items WHERE seen < unixepoch() - 7776000")
+    db.prepare("DELETE FROM feed_items WHERE seen < unixepoch() - 7776000")
         .run()
         .await?;
     Ok(!results.is_empty())
@@ -752,7 +752,7 @@ struct Delivery {
 
 pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
     let next: Option<Delivery> =
-        db.0.prepare(
+        db.prepare(
             "SELECT job_id, attempt, hook, sealed, payload, attempts, next_attempt FROM webhook_deliveries
              WHERE next_attempt <= unixepoch()
              UNION ALL
@@ -764,7 +764,6 @@ pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
         .await?;
     let Some(next) = next else {
         return Ok(db
-            .0
             .prepare("SELECT 1 AS pending FROM webhook_deliveries UNION ALL SELECT 1 FROM notification_outbox LIMIT 1")
             .first::<u8>(Some("pending"))
             .await?

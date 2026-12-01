@@ -38,6 +38,8 @@ pub struct Job {
     pub file_order: Option<String>,
     #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub benchmark_download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
 }
@@ -224,8 +226,13 @@ impl Db {
         Ok(Self(env.d1("DB")?))
     }
 
+    pub fn prepare(&self, query: impl Into<String>) -> D1PreparedStatement {
+        crate::meter::d1_query();
+        self.0.prepare(query)
+    }
+
     pub fn sql(&self, query: &str, args: &[JsValue]) -> Result<D1PreparedStatement> {
-        self.0.prepare(query).bind(args)
+        self.prepare(query).bind(args)
     }
 
     pub async fn job(&self, id: &str) -> Result<Option<Job>> {
@@ -286,7 +293,6 @@ impl Db {
             speed_limit: Option<i64>,
         }
         let row: Option<Row> = self
-            .0
             .prepare(
                 "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
                     (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
@@ -302,15 +308,13 @@ impl Db {
     }
 
     pub async fn active(&self) -> Result<Option<Job>> {
-        self.0
-            .prepare("SELECT * FROM jobs WHERE running = 1")
+        self.prepare("SELECT * FROM jobs WHERE running = 1")
             .first(None)
             .await
     }
 
     pub async fn paused(&self) -> Result<bool> {
         let paused: Option<u8> = self
-            .0
             .prepare(
                 "SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch()) AS paused
                 FROM queue_control WHERE id = 1",
@@ -321,7 +325,7 @@ impl Db {
     }
 
     pub async fn pause_until(&self) -> Result<Option<u64>> {
-        self.0.prepare("SELECT pause_until FROM queue_control WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()")
+        self.prepare("SELECT pause_until FROM queue_control WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()")
             .first(Some("pause_until")).await
     }
 
@@ -342,7 +346,6 @@ impl Db {
             speed_limit: Option<i64>,
         }
         Ok(self
-            .0
             .prepare("SELECT speed_limit FROM queue_control WHERE id = 1")
             .first::<Limit>(None)
             .await?
@@ -399,8 +402,7 @@ impl Db {
     }
 
     pub async fn server_stats(&self) -> Result<Vec<ServerStats>> {
-        self.0
-            .prepare("SELECT * FROM server_stats ORDER BY host, port")
+        self.prepare("SELECT * FROM server_stats ORDER BY host, port")
             .all()
             .await?
             .results()
@@ -513,7 +515,7 @@ impl Db {
     }
 
     pub async fn history_totals(&self) -> Result<HistoryTotals> {
-        self.0.prepare(
+        self.prepare(
             "SELECT
                 coalesce(sum(iif(finished >= unixepoch() - 86400, CAST(done_bytes AS REAL), 0)), 0) AS day,
                 coalesce(sum(iif(finished >= unixepoch() - 604800, CAST(done_bytes AS REAL), 0)), 0) AS week,
@@ -654,7 +656,7 @@ impl Db {
         }
         let [queue_list, queue_count] = queue;
         let [history_list, history_count] = history;
-        let control = self.0.prepare(
+        let control = self.prepare(
             "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
                 (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
                     FROM queue_control WHERE id = 1) AS paused,
@@ -662,7 +664,7 @@ impl Db {
                     WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
                 (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
         );
-        let completed = self.0.prepare(RECENT_COMPLETED);
+        let completed = self.prepare(RECENT_COMPLETED);
         let stats = self.queue_stats_statement(&JobFilters::default())?;
         let results = self
             .0
@@ -838,15 +840,14 @@ impl Db {
 
     pub async fn sort_queue(&self, sort: QueueSort, descending: bool) -> Result<()> {
         let order = sort.order(descending);
-        self.0
-            .prepare(format!(
-                "WITH ranked AS MATERIALIZED (
+        self.prepare(format!(
+            "WITH ranked AS MATERIALIZED (
             SELECT id, row_number() OVER (PARTITION BY priority ORDER BY {order}) AS position
             FROM jobs WHERE hidden = 0 AND finished IS NULL AND running = 0
         ) UPDATE jobs SET queue_position = ranked.position FROM ranked WHERE jobs.id = ranked.id"
-            ))
-            .run()
-            .await?;
+        ))
+        .run()
+        .await?;
         Ok(())
     }
 

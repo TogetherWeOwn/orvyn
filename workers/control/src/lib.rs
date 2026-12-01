@@ -19,6 +19,7 @@ mod indexers;
 mod integrations;
 mod locale;
 mod media_duplicates;
+mod meter;
 mod notifications;
 mod orphans;
 mod outbound;
@@ -28,6 +29,7 @@ mod pipeline;
 mod portable_config;
 mod provider_usage;
 mod queue_files;
+mod receipts;
 mod runtime;
 mod scheduler;
 mod staging;
@@ -62,10 +64,23 @@ async fn bounded(
 
 #[event(fetch)]
 async fn fetch(request: Request, env: Env, context: Context) -> Result<Response> {
-    let mut response = match api::serve(request, &env, &context).await {
+    let started = meter::now();
+    let method = request.method().to_string();
+    let route = api::route_label(&env, &request);
+    let usage = std::rc::Rc::new(meter::Meter::default());
+    let mut response = match meter::scope(usage.clone(), api::serve(request, &env, &context)).await
+    {
         Ok(response) => response,
         Err(_) => api::failure("Request could not be processed", 503)?,
     };
+    receipts::route(
+        &env,
+        &method,
+        &route,
+        response.status_code(),
+        &usage,
+        started,
+    );
     let headers = response.headers_mut();
     if !headers.has("cache-control")? {
         headers.set("cache-control", "no-store")?;

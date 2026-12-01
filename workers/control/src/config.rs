@@ -1367,7 +1367,7 @@ pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
 }
 
 pub async fn sealed_current(db: &Db) -> Result<Option<String>> {
-    db.0.prepare("SELECT sealed FROM configuration WHERE id = 1")
+    db.prepare("SELECT sealed FROM configuration WHERE id = 1")
         .first(Some("sealed"))
         .await
 }

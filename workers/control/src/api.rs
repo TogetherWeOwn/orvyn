@@ -188,6 +188,20 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     result
 }
 
+pub fn route_label(env: &Env, req: &Request) -> String {
+    let Ok(url) = req.url() else {
+        return "/".into();
+    };
+    let mount = base_path(env).unwrap_or_default();
+    let path = url.path()[mounted_base(url.path(), &mount).len()..].trim_end_matches('/');
+    // Match dispatch, where the last `mode` parameter wins.
+    let mode = (path == "/api")
+        .then(|| url.query_pairs().filter(|(key, _)| key == "mode").last())
+        .flatten()
+        .map(|(_, mode)| mode.into_owned());
+    crate::receipts::route_label(path, mode.as_deref())
+}
+
 fn mounted_base<'a>(path: &str, mount: &'a str) -> &'a str {
     match path.strip_prefix(mount) {
         Some(path) if path.is_empty() || path.starts_with('/') => mount,
@@ -1178,6 +1192,19 @@ async fn native(
         (Method::Get, path) if path.starts_with("/api/jobs/failed-output/") => {
             crate::pipeline::failed_output(env, &db, &path["/api/jobs/failed-output/".len()..])
                 .await
+        }
+        (Method::Get, "/api/receipts") => {
+            let params: Params = request.url()?.query_pairs().into_owned().collect();
+            let since_ms = arg(&params, "since_ms").parse().unwrap_or(0);
+            let limit = arg(&params, "limit").parse().unwrap_or(50u32).clamp(1, 200);
+            crate::receipts::list(&db, since_ms, limit).await
+        }
+        (Method::Get, path) if path.starts_with("/api/receipts/") => {
+            let id = &path["/api/receipts/".len()..];
+            if !valid_id(id) {
+                return failure("Unknown job", 404);
+            }
+            crate::receipts::show(&db, id).await
         }
         (Method::Get, path) if path.starts_with("/api/audit/") => {
             let id = path.trim_start_matches("/api/audit/");

@@ -121,7 +121,7 @@ pub struct State {
 }
 
 pub async fn state(db: &Db) -> Result<State> {
-    db.0.prepare(
+    db.prepare(
         "SELECT scheduled_minute, schedule_revision_minute,
                 post_processing_paused, quota_enabled, settings_locked
          FROM queue_control WHERE id = 1",
@@ -133,7 +133,6 @@ pub async fn state(db: &Db) -> Result<State> {
 
 pub async fn post_processing_paused(db: &Db) -> Result<bool> {
     Ok(db
-        .0
         .prepare("SELECT post_processing_paused FROM queue_control WHERE id = 1")
         .first::<u8>(Some("post_processing_paused"))
         .await?
@@ -178,7 +177,7 @@ pub(crate) async fn quota_usage(db: &Db, settings: &Settings) -> Result<QuotaUsa
 }
 
 pub async fn reset_quota(env: &Env, db: &Db) -> Result<worker::Response> {
-    db.0.prepare("UPDATE queue_control SET quota_epoch = quota_epoch + 1 WHERE id = 1")
+    db.prepare("UPDATE queue_control SET quota_epoch = quota_epoch + 1 WHERE id = 1")
         .run()
         .await?;
     crate::coordinator::command(env, crate::coordinator::Command::Wake).await?;

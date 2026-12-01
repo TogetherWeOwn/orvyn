@@ -39,6 +39,8 @@ pub fn required(method: Method, path: &str, params: &Params) -> Role {
             "/api/jobs" | "/api/jobs/selection" | "/api/media-client" | "/api/speedlimit",
         ) => Role::Reader,
         (Method::Get, path) if path.starts_with("/api/audit/") => Role::Reader,
+        (Method::Get, "/api/receipts") => Role::Reader,
+        (Method::Get, path) if path.starts_with("/api/receipts/") => Role::Reader,
         (Method::Post, "/api/jobs/retry" | "/api/jobs/purge") => Role::Operator,
         _ => Role::Admin,
     }

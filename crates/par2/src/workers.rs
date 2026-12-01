@@ -13,7 +13,8 @@ const STRIPE_PATH: &str = "/stripe";
 const VERIFY_PATH: &str = "/verify";
 const MAX_REQUEST: usize = 1024 * 1024;
 
-pub struct ServiceExecutor(pub worker::Fetcher);
+/// The callback runs once per service request so callers can attribute usage.
+pub struct ServiceExecutor(pub worker::Fetcher, pub fn());
 
 impl StripeExecutor for ServiceExecutor {
     async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
@@ -24,6 +25,7 @@ impl StripeExecutor for ServiceExecutor {
         init.with_method(Method::Post).with_body(Some(
             serde_json::to_string(&job).map_err(worker_error)?.into(),
         ));
+        (self.1)();
         let response = self
             .0
             .fetch(format!("https://internal{STRIPE_PATH}"), Some(init))
@@ -62,6 +64,7 @@ impl VerificationExecutor for ServiceExecutor {
         init.with_method(Method::Post).with_body(Some(
             serde_json::to_string(&job).map_err(worker_error)?.into(),
         ));
+        (self.1)();
         let mut response = self
             .0
             .fetch(format!("https://internal{VERIFY_PATH}"), Some(init))
