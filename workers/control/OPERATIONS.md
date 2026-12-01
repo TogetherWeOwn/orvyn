@@ -201,13 +201,11 @@ API key, and a fresh shared control/articles encryption key. Use synthetic
 fixtures and keep external integrations disabled.
 
 On a push to `main`, **Rust CI** runs checks and saves the tested build
-directories as the `workers-<SHA>` artifact. Every main push runs the full
-checks and builds the Worker bytes it ships; nothing is reused. A pull request
-run may skip its checks only when a successful main push run tested the same
-code (every tracked file except Markdown, recomputed from that commit's tree)
-and that run's own Rust checks job in that attempt passed Test, Build and lint
-Workers, the WebAssembly tests and the workerd smoke. The step summary records
-the source run, attempt and commit. In a checkout of that SHA,
+directories as the `workers-<SHA>` artifact. Every run runs the full checks;
+no run reuses another run's results or builds. The deploy job takes the
+artifact ID and digest that this run's Rust checks job recorded, confirms the
+artifact belongs to this run and commit, and downloads it by that ID, failing
+on any digest mismatch. In a checkout of that SHA,
 download the artifact into `workers/` from that run. With Wrangler 4.169.0,
 use the same builds for staging:
 
