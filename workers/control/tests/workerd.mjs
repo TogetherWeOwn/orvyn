@@ -795,7 +795,6 @@ async function assertRequestReferences() {
 }
 
 try {
-  await assertRequestReferences();
   // Check the production shard route with a mix of cached and spilled reads.
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
   const shard = dictionary.get(dictionary.idFromName("fragment-order"));
@@ -877,6 +876,7 @@ try {
   }
   const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
   await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  await assertRequestReferences();
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
   assert.equal((await development.fetch("http://fixture.example/")).status, 401);

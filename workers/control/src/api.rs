@@ -51,7 +51,11 @@ pub fn application_outcome(success: bool, message: &str, class: &'static str) ->
     }
 }
 
-fn error_outcome(mut result: Value, status: u16, class: &'static str) -> Result<Response> {
+pub(crate) fn error_outcome(
+    mut result: Value,
+    status: u16,
+    class: &'static str,
+) -> Result<Response> {
     let Some(context) = observability::current() else {
         return Ok(Response::from_json(&result)?.with_status(status));
     };
@@ -1672,7 +1676,18 @@ async fn handle_jobs(
 
 async fn mutate(env: &Env, value: &str, command: impl Fn(String) -> Command) -> Result<Response> {
     match handle_jobs(env, value, command).await? {
-        Some(ids) => Response::from_json(&json!({"status": true, "nzo_ids": ids})),
+        Some(ids) => {
+            let requested = value
+                .split(',')
+                .map(str::trim)
+                .collect::<std::collections::BTreeSet<_>>();
+            let result = json!({"status": true, "nzo_ids": ids});
+            if ids.len() < requested.len() {
+                error_outcome(result, 200, "job_operation_rejected")
+            } else {
+                Response::from_json(&result)
+            }
+        }
         None => failure("Invalid job ID", 400),
     }
 }

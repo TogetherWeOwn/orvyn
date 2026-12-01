@@ -170,9 +170,9 @@ function renderMessage(element, message, references = message?.references || [])
   }
 }
 
-function notice(text, error = false) {
+function notice(text, error = false, references) {
   const element = byId("notice");
-  renderMessage(element, text);
+  renderMessage(element, text, references);
   element.toggleAttribute("data-error", error);
 }
 
@@ -711,7 +711,7 @@ editForm.addEventListener("submit", async (event) => {
     } else {
       const result = await mode(params, { method: "POST" });
       if (field === "category" && result.nzo_ids.length !== ids.length) {
-        notice(`Category updated for ${result.nzo_ids.length} of ${ids.length} jobs. Jobs already publishing keep their category.`, true);
+        notice(`Category updated for ${result.nzo_ids.length} of ${ids.length} jobs. Jobs already publishing keep their category.`, true, [result.ref]);
       }
     }
     if (editing === edit && editor.open) editor.close();
@@ -2723,7 +2723,7 @@ byId("run-benchmark").addEventListener("click", async (event) => {
     const throughput = result.throughput_mb_s == null ? "" : ` · ${number(result.throughput_mb_s)} MB/s`;
     const egress = result.network_selftest;
     const network = egress ? (egress.status ? ` · Worker public IP ${egress.address}` : " · Network self-test failed") : "";
-    output.textContent = `Verified ${result.decoded_bytes / 1024 ** 2} MiB in ${number(result.elapsed_ms)} ms${throughput} · R2 operations ${dollars.format(result.r2_usd_per_gb)}/GB${network}`;
+    renderMessage(output, `Verified ${result.decoded_bytes / 1024 ** 2} MiB in ${number(result.elapsed_ms)} ms${throughput} · R2 operations ${dollars.format(result.r2_usd_per_gb)}/GB${network}`, [result.ref]);
   } catch (error) {
     if (current === generation) renderMessage(output, error);
   } finally {
