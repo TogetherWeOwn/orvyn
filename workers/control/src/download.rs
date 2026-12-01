@@ -33,10 +33,10 @@ const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_FRAME: usize = 4 + MAX_METADATA;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ProviderAction {
-    Test,
+    Test { message_id: Option<String> },
     Block { seconds: u16 },
     Unblock,
 }
@@ -364,7 +364,21 @@ impl ProviderConnections {
                     &serde_json::json!({"status": true, "connection_limit_cooldown": connection_limit_cooldown}),
                 )
             }
-            ProviderAction::Test => {
+            ProviderAction::Test { message_id } => {
+                if message_id.as_deref().is_some_and(|id| {
+                    id.len() > 240
+                        || !id
+                            .strip_prefix('<')
+                            .and_then(|id| id.strip_suffix('>'))
+                            .is_some_and(|id| {
+                                !id.is_empty()
+                                    && id.bytes().all(|byte| {
+                                        byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>')
+                                    })
+                            })
+                }) {
+                    return failure("Provide a valid NNTP Message-ID in angle brackets", 400);
+                }
                 if keys.active(&storage, now).await? {
                     return failure("Provider is cooling down", 409);
                 }
@@ -381,6 +395,7 @@ impl ProviderConnections {
                     .credentials()
                     .map_err(|_| error("invalid provider credentials"))?;
                 let timeout = Duration::from_secs(u64::from(server.policy.timeout_seconds.min(15)));
+                let started = worker::Date::now().as_millis();
                 match Client::connect(
                     &origin,
                     &route,
@@ -391,9 +406,49 @@ impl ProviderConnections {
                 )
                 .await
                 {
-                    Ok(client) => {
+                    Ok(mut client) => {
+                        let connected_ms = worker::Date::now().as_millis().saturating_sub(started);
+                        let transfer = if let Some(id) = message_id.as_deref() {
+                            let started = worker::Date::now().as_millis();
+                            let reply = client.pipeline(&[NntpRequest::Body(id)]).await;
+                            let elapsed_ms =
+                                worker::Date::now().as_millis().saturating_sub(started);
+                            match reply {
+                                Ok(replies) => match replies.into_iter().next() {
+                                    Some(Ok(NntpResponse::Body(body))) => {
+                                        let bytes = body.len();
+                                        Some(serde_json::json!({
+                                            "bytes": bytes, "elapsed_ms": elapsed_ms,
+                                            "mb_s": (elapsed_ms != 0).then(|| bytes as f64 / elapsed_ms as f64 / 1000.0),
+                                        }))
+                                    }
+                                    Some(Err(NntpError::Unavailable(_))) => {
+                                        return failure(
+                                            "Sample article is unavailable on this provider",
+                                            404,
+                                        );
+                                    }
+                                    _ => {
+                                        return failure(
+                                            "Provider did not return a bounded sample article",
+                                            502,
+                                        )
+                                    }
+                                },
+                                Err(_) => return failure("Could not read the sample article", 502),
+                            }
+                        } else {
+                            None
+                        };
+                        let transport = match server.transport {
+                            config::Transport::DirectTls => "direct_tls",
+                            config::Transport::Socks5 { .. } => "socks5_tls",
+                        };
                         let _ = client.quit().await;
-                        success()
+                        Response::from_json(&serde_json::json!({
+                            "status": true, "connected_ms": connected_ms, "transport": transport,
+                            "connection_cap": cap.get(), "transfer": transfer,
+                        }))
                     }
                     Err(ConnectError::Nntp(NntpError::LocalConnectionLimit)) => {
                         failure("Provider connection capacity is busy", 429)

@@ -33,6 +33,7 @@
   </header>
   <main id="main" tabindex="-1">
     <p id="notice" class="notice" role="status"></p>
+    <p id="release-notice" class="notice" hidden></p>
     <section id="locked">
       <div class="card sign-in">
         <h1 id="sign-in-heading">Unlock dashboard</h1>
@@ -257,6 +258,26 @@
         </div>
         <p id="benchmark-result" role="status"></p>
       </div>
+      <div class="card settings-card">
+        <h2 id="provider-speed-heading">Provider speed test</h2>
+        <form id="provider-speed" aria-labelledby="provider-speed-heading" action="/api/servers/control" method="post">
+          <div class="form-grid">
+            <label>Saved server <select name="endpoint" required></select></label>
+            <label>Sample Message-ID <input name="article" maxlength="240" spellcheck="false" required aria-describedby="provider-speed-help"></label>
+          </div>
+          <p id="provider-speed-help" class="help">Choose a known article with a body under 2 MiB. Include the angle brackets.</p>
+          <button type="submit">Measure transfer</button>
+        </form>
+      </div>
+      <div class="card settings-card">
+        <h2>Service diagnostics</h2>
+        <p class="help">Recent counts and timings. Events contain no request data.</p>
+        <div class="actions">
+          <button id="load-diagnostics" class="neutral" type="button">View recent events</button>
+          <button id="export-diagnostics" class="neutral" type="button">Download JSON</button>
+        </div>
+        <ul id="diagnostic-events"></ul>
+      </div>
     </section>
 
     <section id="settings" hidden aria-labelledby="settings-heading">
@@ -346,6 +367,19 @@
       <form id="settings-form" aria-labelledby="settings-heading" action="/api/settings" method="post">
         <fieldset id="settings-fields" class="settings-fields">
           <legend class="visually-hidden">Editable settings</legend>
+        <div class="card settings-card">
+          <h2>Diagnostic settings</h2>
+          <label>Log level
+            <select name="log_level">
+              <option value="off">Off</option>
+              <option value="error">Errors</option>
+              <option value="warn">Warnings and errors</option>
+              <option value="info">All events</option>
+            </select>
+          </label>
+          <label class="check"><input name="api_logging" type="checkbox"> Log API activity</label>
+          <label class="check"><input name="api_warnings" type="checkbox"> Warn on rejected API credentials</label>
+        </div>
         <div class="card settings-card">
           <h2>Completed downloads</h2>
           <fieldset class="choices">

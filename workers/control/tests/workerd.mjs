@@ -504,6 +504,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       modules: controlModules,
       bindings: {
         API_KEY: key, CONFIG_KEY: configKey, APP_NAME: "Fixture <Worker>",
+        RELEASE_AVAILABLE_VERSION: "9.0.0",
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
       },
@@ -672,7 +673,7 @@ try {
     "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
     "0008_automation_intake.sql", "0009_service_notifications.sql",
-    "0010_queue_grabs.sql",
+    "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
     "0013_queue_files.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
@@ -805,6 +806,51 @@ try {
   assert.equal(arrConfig.categories.find((category) => category.name === "tv").dir, "tv");
   assert.deepEqual(arrConfig.sorters, []);
   assert.deepEqual(arrConfig.servers[1].policy, settings.servers[1].policy);
+  assert.deepEqual(await arr("get_config", { section: "misc", keyword: "complete_dir" }), {
+    config: { misc: { complete_dir: "/media/incoming" } },
+  });
+  assert.deepEqual(await arr("get_config", { section: "categories", keyword: "tv" }), {
+    config: { categories: [arrConfig.categories.find(({ name }) => name === "tv")] },
+  });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({
+    ...settings,
+    output: { ...settings.output, sorters: [{ kind: "episode", categories: ["tv"], folder: "{release}" }] },
+  }) });
+  const { config: sortedConfig } = await arr("get_config");
+  assert.equal(sortedConfig.misc.enable_tv_sorting, false);
+  assert.deepEqual(sortedConfig.sorters[0].categories, ["tv"]);
+  await arr("set_config", { section: "misc", keyword: "log_level", value: "info" });
+  await arr("set_config", { section: "misc", keyword: "api_logging", value: "1" });
+  await arr("set_config", { section: "misc", keyword: "api_warnings", value: "true" });
+  const denied = await request("/api?mode=get_config&apikey=redaction-fixture");
+  assert.equal(denied.status, 401);
+  const warning = await until(async () =>
+    (await api("/api/warnings")).alerts.find(({ id }) => id === "api-credentials"),
+  );
+  assert.equal(warning.name, "API credential rejected");
+  const exportResult = await request("/api/diagnostics/export", { headers: { "X-API-Key": key } });
+  assert.equal(exportResult.status, 200);
+  assert.match(exportResult.headers.get("content-disposition"), /^attachment/);
+  const report = await exportResult.json();
+  assert.ok(report.events.some(({ event, status }) => event === "credential_rejected" && status === 401));
+  assert.ok(report.events.some(({ event }) => event === "api_read" || event === "compatibility_api"));
+  assert.ok(report.events.every((entry) => Object.keys(entry).sort().join() === "elapsed_ms,event,hits,minute,status"));
+  assert.ok(!JSON.stringify(await arr("showlog")).includes("redaction-fixture"));
+  const releaseNotice = await api("/api/release");
+  assert.equal(releaseNotice.available, "9.0.0");
+  assert.equal(releaseNotice.update_available, true);
+  const invalidMessage = await request("/api/servers/control", {
+    ...serverAction("test", { message_id: "<bad\r\ncommand>" }), headers: { "X-API-Key": key },
+  });
+  assert.equal(invalidMessage.status, 400);
+  await arr("set_config_default", { section: "misc", keyword: "log_level" });
+  await arr("del_config", { section: "misc", keyword: "api_logging" });
+  await arr("del_config", { section: "misc", keyword: "api_warnings" });
+  const diagnosticDefaults = await api("/api/settings");
+  assert.equal(diagnosticDefaults.log_level, "warn");
+  assert.equal(diagnosticDefaults.api_logging, false);
+  assert.equal(diagnosticDefaults.api_warnings, false);
+  console.log("Diagnostic settings, redacted export, release notice and provider input bounds passed");
   const nowUtc = new Date();
   const todayStart = Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate());
   const weekStart = todayStart - ((nowUtc.getUTCDay() + 6) % 7) * 86_400_000;
