@@ -27,6 +27,8 @@ pub struct Job {
     #[serde(default, skip_serializing)]
     pub grab_index_key: Option<String>,
     #[serde(default, skip_serializing)]
+    pub file_order: Option<String>,
+    #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
@@ -51,6 +53,7 @@ pub struct QueueStats {
     pub left: u64,
     pub rate: u64,
     pub active_id: Option<String>,
+    pub active_priority: Option<i32>,
     pub active: u64,
     pub running: u64,
     pub jobs: u64,
@@ -77,6 +80,9 @@ pub struct ServerCounters {
 pub struct Db(pub D1Database);
 
 pub const QUEUE_ORDER: &str = "priority DESC, queue_position IS NULL, queue_position, sequence";
+const CANCEL_QUEUE: &str = "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'),
+    grab_payload = NULL, cleanup = iif(running = 1, 0, 1),
+    finished = iif(running = 1, NULL, unixepoch())";
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct JobFilters {
@@ -86,6 +92,16 @@ pub struct JobFilters {
     pub priorities: Vec<i32>,
     pub ids: Vec<String>,
     pub archive: bool,
+}
+
+impl JobFilters {
+    pub fn has_conditions(&self) -> bool {
+        !self.search.is_empty()
+            || !self.categories.is_empty()
+            || !self.statuses.is_empty()
+            || !self.priorities.is_empty()
+            || !self.ids.is_empty()
+    }
 }
 
 const FILTER_JOBS: &str = "
@@ -227,19 +243,27 @@ impl Db {
             .results()
     }
 
-    pub async fn queue_stats(&self, category: &str) -> Result<QueueStats> {
+    pub async fn queue_stats(&self, filters: &JobFilters) -> Result<QueueStats> {
+        let filters = if filters.has_conditions() {
+            serde_json::to_string(filters)?.into()
+        } else {
+            JsValue::NULL
+        };
         self.sql(
-            "SELECT coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
+            &format!(
+                "SELECT coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
                coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
                coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
                             THEN download_rate END), 0) AS rate,
                max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
+               max(CASE WHEN running = 1 AND state = 'active' THEN priority END) AS active_priority,
                count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
                count(*) FILTER (WHERE running = 1) AS running,
                count(*) AS jobs
-             FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 = '' OR category = ?1)",
+             FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 IS NULL OR ({FILTER_JOBS}))"
+            ),
             &[
-                category.into(),
+                filters,
                 (worker::Date::now().as_millis().saturating_sub(10_000) as f64).into(),
             ],
         )?
@@ -320,6 +344,58 @@ impl Db {
         self.sql("UPDATE jobs SET phase = ?, done_bytes = max(done_bytes, min(bytes, ?)) WHERE id = ? AND running = 1",
             &[phase.into(), (bytes.min(9_007_199_254_740_991) as f64).into(), id.into()])?
             .run().await?;
+        Ok(())
+    }
+
+    pub async fn file_progress(
+        &self,
+        id: &str,
+        file: &crate::queue_files::FileProgress,
+        total: u64,
+    ) -> Result<()> {
+        let progress = self.sql(
+            "INSERT INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete)
+             SELECT id, ?2, attempt, ?3, ?4, ?5, ?6, ?7, ?8 FROM jobs WHERE id = ?1 AND running = 1
+             ON CONFLICT (job_id, file_id) DO UPDATE SET
+               attempt = excluded.attempt, position = excluded.position, name = excluded.name,
+               posted_at = excluded.posted_at, bytes = excluded.bytes,
+               done_bytes = CASE WHEN excluded.attempt = job_file_progress.attempt
+                  THEN max(excluded.done_bytes, job_file_progress.done_bytes) ELSE excluded.done_bytes END,
+               complete = CASE WHEN excluded.attempt = job_file_progress.attempt
+                  THEN coalesce(excluded.complete, job_file_progress.complete) ELSE excluded.complete END",
+            &[
+                id.into(), (file.file_id as u32).into(), (file.position as u32).into(),
+                file.name.as_str().into(), (file.posted_at as f64).into(),
+                (file.bytes as f64).into(), (file.done_bytes as f64).into(),
+                file.complete.map_or(JsValue::NULL, Into::into),
+            ],
+        )?;
+        let job = self.sql(
+            "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
+            &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
+        )?;
+        self.0.batch(vec![progress, job]).await?;
+        Ok(())
+    }
+
+    pub async fn file_committed(
+        &self,
+        id: &str,
+        file_id: usize,
+        name: &str,
+        complete: bool,
+        total: u64,
+    ) -> Result<()> {
+        let progress = self.sql(
+            "UPDATE job_file_progress SET name = coalesce(nullif(?3, ''), name), complete = ?4
+             WHERE job_id = ?1 AND file_id = ?2 AND attempt = (SELECT attempt FROM jobs WHERE id = ?1 AND running = 1)",
+            &[id.into(), (file_id as u32).into(), name.into(), u8::from(complete).into()],
+        )?;
+        let job = self.sql(
+            "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
+            &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
+        )?;
+        self.0.batch(vec![progress, job]).await?;
         Ok(())
     }
 
@@ -407,11 +483,7 @@ impl Db {
                 "hidden = 1, history_pinned = 0",
             )
         } else {
-            (
-                "finished IS NULL",
-                "hidden = 1, state = iif(running = 1, 'cancelling', 'deleted'), grab_payload = NULL,
-              cleanup = iif(running = 1, 0, 1), finished = iif(running = 1, NULL, unixepoch())",
-            )
+            ("finished IS NULL", CANCEL_QUEUE)
         };
         self.sql(
             &format!(
@@ -422,6 +494,28 @@ impl Db {
         .run()
         .await?;
         Ok(())
+    }
+
+    pub async fn cancel_queue(&self, ids: Option<&[String]>) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Cancelled {
+            id: String,
+        }
+        let rows: Vec<Cancelled> = self
+            .sql(
+                &format!(
+                    "UPDATE jobs SET {CANCEL_QUEUE} WHERE finished IS NULL AND hidden = 0
+                AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) RETURNING id"
+                ),
+                &[ids
+                    .map(serde_json::to_string)
+                    .transpose()?
+                    .map_or(JsValue::NULL, Into::into)],
+            )?
+            .all()
+            .await?
+            .results()?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
     pub async fn retain_history(&self, limit: u32) -> Result<()> {

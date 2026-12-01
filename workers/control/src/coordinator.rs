@@ -96,6 +96,10 @@ pub enum Command {
     Rename {
         id: String,
         name: String,
+        #[serde(default)]
+        update_password: bool,
+        #[serde(default)]
+        sealed_password: Option<String>,
     },
     Move {
         id: String,
@@ -265,9 +269,12 @@ impl DurableObject for QueueCoordinator {
                  AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')",
                 &[priority.into(), id.into()],
             )?.run().await?)?,
-            Command::Rename { id, name } => changed(db.sql(
-                "UPDATE jobs SET name = ? WHERE id = ? AND state IN ('queued', 'paused') AND hidden = 0",
-                &[name.into(), id.into()],
+            Command::Rename { id, name, update_password, sealed_password } => changed(db.sql(
+                "UPDATE jobs SET name = ?2, sealed_password = CASE WHEN ?3 THEN ?4 ELSE sealed_password END
+                 WHERE id = ?1 AND state IN ('queued', 'paused') AND hidden = 0
+                   AND (NOT ?3 OR (running = 0 AND cleanup = 0))",
+                &[id.into(), name.into(), u8::from(update_password).into(),
+                  sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
             )?.run().await?)?,
             Command::Move { id, target, position } => db.move_job(&id, &target, position).await?,
             Command::Retry { id, sealed_password } => self.retry(&db, &id, sealed_password.as_deref(), false).await?,
@@ -510,7 +517,8 @@ impl QueueCoordinator {
         };
         let result = db.sql("UPDATE OR IGNORE jobs SET name = ?1, category = ?2, priority = ?3, bytes = ?4,
                 fingerprint = ?5, sealed_password = coalesce(sealed_password, ?6), post_processing = ?7,
-                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0, grab_index_key = ?14
+                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0,
+                file_order = NULL, grab_index_key = ?14
             WHERE id = ?10 AND state = 'ingesting' AND hidden = 0 AND grab_attempts = ?11 AND attempt = ?13
               AND (NOT ?12 OR NOT EXISTS (
                 SELECT 1 FROM jobs AS other WHERE other.id <> ?10 AND other.name = ?1 COLLATE NOCASE
@@ -739,7 +747,7 @@ impl QueueCoordinator {
         self.deliver_service_notifications();
         let active = if let Some(active) = db.active().await? {
             Some(active)
-        } else if paused {
+        } else if bandwidth.paused {
             None
         } else {
             db.sql(
@@ -748,26 +756,31 @@ impl QueueCoordinator {
                  snapshot = CASE started WHEN 1 THEN snapshot ELSE (SELECT sealed FROM configuration WHERE id = 1) END
                  WHERE id = (SELECT id FROM jobs WHERE state = 'queued'
                     AND (started = 1 OR (posted_at <= ?2 AND NOT ?3))
-                    AND (NOT ?4 OR id = (
+                    AND (priority = 2 OR NOT (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
+                        FROM queue_control WHERE id = 1))
+                    AND (NOT ?4 OR (priority = 2 AND ?5) OR id = (
                         SELECT id FROM jobs WHERE state IN ('queued', 'paused') AND hidden = 0
                             ORDER BY {QUEUE_ORDER} LIMIT 1
                     )) ORDER BY {QUEUE_ORDER} LIMIT 1)
-                 AND NOT (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
-                    FROM queue_control WHERE id = 1)
                  RETURNING *"),
                 &[(now as f64).into(), (eligible as f64).into(), u8::from(quota_reached || servers_disabled).into(),
-                    u8::from(settings.queue_top_only).into()],
+                    u8::from(settings.queue_top_only).into(), u8::from(manual_pause).into()],
             )?.first(None).await?
         };
         if let Some(job) = active {
-            self.sync(db, job, paused).await?;
+            let ordinary_pause = manual_pause && job.priority != 2;
+            let yield_slot = (ordinary_pause && !bandwidth.paused)
+                .then_some((eligible, quota_reached || servers_disabled));
+            self.sync(db, job, ordinary_pause || bandwidth.paused, yield_slot)
+                .await?;
             Ok(true)
         } else {
-            if !paused && delay != 0 {
+            if !bandwidth.paused && delay != 0 {
                 let next: Option<u64> = db.sql(
-                    "SELECT posted_at FROM jobs WHERE state = 'queued' AND started = 0 AND posted_at > ?
+                    "SELECT posted_at FROM jobs WHERE state = 'queued' AND started = 0 AND posted_at > ?1
+                        AND (NOT ?2 OR priority = 2)
                      ORDER BY posted_at LIMIT 1",
-                    &[(eligible as f64).into()],
+                    &[(eligible as f64).into(), u8::from(manual_pause).into()],
                 )?.first(Some("posted_at")).await?;
                 if let Some(next) = next {
                     let wait = ((next + delay) * 1_000).saturating_sub(now).max(100);
@@ -797,7 +810,13 @@ impl QueueCoordinator {
         }
     }
 
-    async fn sync(&self, db: &Db, job: Job, paused: bool) -> Result<()> {
+    async fn sync(
+        &self,
+        db: &Db,
+        job: Job,
+        paused: bool,
+        yield_slot: Option<(u64, bool)>,
+    ) -> Result<()> {
         let workflow = Workflow::new(&self.env)?;
         let instance_id = instance_id(&job);
         let instance = if job.started == 0 {
@@ -872,6 +891,24 @@ impl QueueCoordinator {
                 db.sql(
                     "UPDATE jobs SET running = 0 WHERE id = ? AND state = 'paused'",
                     &[job.id.as_str().into()],
+                )?
+                .run()
+                .await?;
+            }
+            "paused" if job.state == "active" && yield_slot.is_some() => {
+                let (eligible, blocked) = yield_slot.expect("manual pause");
+                db.sql(
+                    "UPDATE jobs SET state = 'queued', running = 0, download_rate = 0
+                     WHERE id = ?1 AND state = 'active' AND running = 1 AND priority <> 2
+                       AND (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
+                            FROM queue_control WHERE id = 1)
+                       AND EXISTS (SELECT 1 FROM jobs WHERE state = 'queued' AND priority = 2
+                            AND (started = 1 OR (posted_at <= ?2 AND NOT ?3)))",
+                    &[
+                        job.id.as_str().into(),
+                        (eligible as f64).into(),
+                        u8::from(blocked).into(),
+                    ],
                 )?
                 .run()
                 .await?;

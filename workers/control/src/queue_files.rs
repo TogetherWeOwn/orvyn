@@ -1,0 +1,234 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use nzb_index::{subject_filename, NzbDocument};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use worker::{wasm_bindgen::JsValue, Env, Response, Result};
+
+use crate::{
+    api::{arg, failure, first_arg, valid_id, Params},
+    db::{Db, Job},
+    error,
+    pipeline::MAX_FILES,
+    staging,
+};
+
+#[derive(Deserialize)]
+pub(crate) struct FileProgress {
+    pub file_id: usize,
+    pub position: usize,
+    pub name: String,
+    pub posted_at: u64,
+    pub bytes: u64,
+    pub done_bytes: u64,
+    pub complete: Option<u8>,
+}
+
+impl FileProgress {
+    fn slot(&self) -> Value {
+        let state = match self.complete {
+            Some(1) => "Finished",
+            Some(_) => "Incomplete",
+            None if self.done_bytes > 0 => "Downloading",
+            None => "Queued",
+        };
+        json!({
+            "nzf_id": format!("file-{}", self.file_id + 1), "filename": self.name,
+            "status": if self.complete.is_some() { "finished" } else { "active" },
+            "transfer_state": state, "mb": crate::api::mib(self.bytes),
+            "mbleft": crate::api::mib(if self.complete == Some(1) { 0 } else { self.bytes.saturating_sub(self.done_bytes) }),
+            "bytes": self.bytes, "bytes_downloaded": self.done_bytes,
+            "age": crate::api::posting_age(self.posted_at),
+        })
+    }
+}
+
+pub(crate) fn selection(job: &Job) -> Result<Option<Vec<usize>>> {
+    job.file_order
+        .as_deref()
+        .map(|order| serde_json::from_str(order).map_err(Into::into))
+        .transpose()
+}
+
+fn order(job: &Job, index: &NzbDocument) -> Result<Vec<usize>> {
+    let order = selection(job)?.unwrap_or_else(|| (0..index.files().len()).collect());
+    if order.is_empty() || order.iter().any(|&id| id >= index.files().len()) {
+        return Err(error("Invalid saved file order"));
+    }
+    Ok(order)
+}
+
+pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response> {
+    let id = first_arg(params, &["value", "nzo_id"]);
+    if !valid_id(id) {
+        return failure("Invalid job ID", 400);
+    }
+    let Some(job) = db.job(id).await? else {
+        return failure("Job not found", 404);
+    };
+    if matches!(job.state.as_str(), "deleted" | "cancelling") {
+        return failure("Job not found", 404);
+    }
+    let saved: Vec<FileProgress> = db
+        .sql(
+            "SELECT file_id, position, name, posted_at, bytes, done_bytes, complete
+             FROM job_file_progress WHERE job_id = ? AND attempt = ? ORDER BY position",
+            &[id.into(), job.attempt.into()],
+        )?
+        .all()
+        .await?
+        .results()?;
+    let editable =
+        job.started == 0 && job.running == 0 && matches!(job.state.as_str(), "queued" | "paused");
+    let Some(index) = staging::load_index(
+        env,
+        &env.bucket("STAGING")?,
+        id,
+        job.grab_index_key.as_deref(),
+    )
+    .await?
+    else {
+        return Response::from_json(&json!({
+            "files": saved.iter().map(FileProgress::slot).collect::<Vec<_>>(), "editable": false
+        }));
+    };
+    let order = order(&job, &index)?;
+    let saved: BTreeMap<_, _> = saved.into_iter().map(|file| (file.file_id, file)).collect();
+    let slots: Vec<_> = order
+        .into_iter()
+        .enumerate()
+        .map(|(position, file_id)| {
+            if let Some(progress) = saved.get(&file_id) {
+                return progress.slot();
+            }
+            let file = &index.files()[file_id];
+            FileProgress {
+                file_id,
+                position,
+                name: subject_filename(&file.subject)
+                    .unwrap_or(&file.subject)
+                    .chars()
+                    .take(240)
+                    .collect(),
+                posted_at: file.date,
+                bytes: file.total_bytes(),
+                done_bytes: 0,
+                complete: None,
+            }
+            .slot()
+        })
+        .collect();
+    Response::from_json(&json!({"files": slots, "editable": editable}))
+}
+
+pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> Result<Response> {
+    let id = first_arg(params, &["nzo_id", "value"]);
+    if !valid_id(id) {
+        return failure("Invalid job ID", 400);
+    }
+    let selected = first_arg(params, &["nzf_ids", "value2"]);
+    let selected = if selected.is_empty() && params.contains_key("nzo_id") {
+        arg(params, "value")
+    } else {
+        selected
+    };
+    let Some(selected) = selected
+        .split(',')
+        .map(|value| {
+            value
+                .trim()
+                .strip_prefix("file-")?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)
+                .filter(|&position| position < MAX_FILES)
+        })
+        .collect::<Option<BTreeSet<_>>>()
+    else {
+        return failure("Invalid file IDs", 400);
+    };
+    let Some(job) = db.job(id).await? else {
+        return failure("Job not found", 404);
+    };
+    if job.started != 0 || job.running != 0 || !matches!(job.state.as_str(), "queued" | "paused") {
+        return failure("File selection is available before a download starts", 409);
+    }
+    let Some(index) = staging::load_index(
+        env,
+        &env.bucket("STAGING")?,
+        id,
+        job.grab_index_key.as_deref(),
+    )
+    .await?
+    else {
+        return failure("No retained NZB is available", 409);
+    };
+    let mut order = order(&job, &index)?;
+    if !selected.iter().all(|position| order.contains(position)) {
+        return failure("File selection changed. Reload the files.", 409);
+    }
+    if delete {
+        order.retain(|position| !selected.contains(position));
+        if order.is_empty() {
+            return failure("Keep at least one file or cancel the job", 400);
+        }
+    } else {
+        let direction = first_arg(params, &["direction", "value3", "name"]);
+        match direction {
+            "top" => order.sort_by_key(|position| !selected.contains(position)),
+            "bottom" => order.sort_by_key(|position| selected.contains(position)),
+            "up" | "down" => {
+                let distance = match arg(params, "size") {
+                    "" => 1,
+                    size => match size.parse::<usize>() {
+                        Ok(size) if size != 0 => size.min(MAX_FILES),
+                        _ => return failure("Invalid movement distance", 400),
+                    },
+                };
+                if direction == "down" {
+                    order.reverse();
+                }
+                let mut next = 0;
+                for position in 0..order.len() {
+                    if selected.contains(&order[position]) {
+                        let destination = next.max(position.saturating_sub(distance));
+                        order[destination..=position].rotate_right(1);
+                        next = destination + 1;
+                    }
+                }
+                if direction == "down" {
+                    order.reverse();
+                }
+            }
+            _ => return failure("Choose up, down, top or bottom", 400),
+        }
+    }
+    let bytes: u64 = order
+        .iter()
+        .map(|&position| index.files()[position].total_bytes())
+        .sum();
+    let saved = db
+        .sql(
+            "UPDATE jobs SET file_order = ?2, bytes = ?3
+             WHERE id = ?1 AND state IN ('queued', 'paused') AND hidden = 0 AND running = 0
+               AND started = 0 AND cleanup = 0 AND attempt = ?4 AND file_order IS ?5 AND grab_index_key IS ?6",
+            &[
+                id.into(), serde_json::to_string(&order)?.into(), (bytes as f64).into(), job.attempt.into(),
+                job.file_order.map_or(JsValue::NULL, Into::into),
+                job.grab_index_key.map_or(JsValue::NULL, Into::into),
+            ],
+        )?
+        .run()
+        .await?;
+    if saved.meta()?.and_then(|meta| meta.changes).unwrap_or(0) == 0 {
+        return failure(
+            "File selection changed or the job started. Reload the files.",
+            409,
+        );
+    }
+    let ids: Vec<_> = selected
+        .into_iter()
+        .map(|position| format!("file-{}", position + 1))
+        .collect();
+    Response::from_json(&json!({"status": true, "nzf_ids": ids}))
+}

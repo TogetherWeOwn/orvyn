@@ -86,7 +86,10 @@ async fn downloads(db: &Db, start: u64, end: u64) -> Result<(Downloads, u64)> {
         .first(None)
         .await?
         .ok_or_else(|| error("Missing benchmark download totals"))?;
-    let rate = db.queue_stats("").await?.rate;
+    let rate = db
+        .queue_stats(&crate::db::JobFilters::default())
+        .await?
+        .rate;
     Ok((downloads, rate))
 }
 

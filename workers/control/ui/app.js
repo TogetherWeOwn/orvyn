@@ -23,6 +23,11 @@ let searchTimer;
 const pages = { queue: 0, history: 0 };
 const selectedJobs = new Set();
 const historyDetail = byId("job-history-detail");
+const fileDialog = byId("job-files");
+let fileJob;
+let fileRequest = 0;
+let fileUpdated = 0;
+let fileWorking = false;
 let detailRequest = 0;
 let data;
 let serverCount = 0;
@@ -115,6 +120,7 @@ function lock() {
     }
   }
   if (historyDetail.open) historyDetail.close();
+  if (fileDialog.open) fileDialog.close();
   byId("settings-fields").disabled = false;
   for (const id of ["server-stats", "warning-items", "warnings-status", "server-stats-status", "admin-access",
     "settings-lock-status", "backup-status", "quota-status", "media-client",
@@ -350,32 +356,41 @@ const editActions = {
   category: { label: "Set category", mode: "change_cat" },
   processing: { label: "Set post-processing", mode: "change_opts" },
   password: { label: "Retry with password" },
+  replacement: { label: "Retry with NZB" },
 };
 
 function editJob(field, job) {
-  const action = editActions[field];
-  const button = jobButton(action.label, field, job);
-  button.addEventListener("click", () => {
-    editing = { job, field, action };
-    byId("job-editor-heading").textContent = `${action.label} · ${job.name}`;
-    byId("job-edit-notice").textContent = "";
-    for (const name of Object.keys(editActions)) {
-      const control = byId(`job-${name}`);
-      const visible = name === field;
-      byId(`job-${name}-field`).hidden = !visible;
-      control.disabled = !visible;
-      control.toggleAttribute("autofocus", visible);
-    }
-    const control = byId(`job-${field}`);
-    if (field === "category") {
-      const categories = [...byId("category").options].map((option) => option.value).filter((name) => name && name !== "*" && name !== "default");
-      if (job.category && !categories.includes(job.category)) categories.push(job.category);
-      control.replaceChildren(new Option("Default", ""), ...categories.map((name) => new Option(name, name)));
-    }
-    control.value = field === "processing" ? job.post_processing : field === "password" ? "" : job[field];
-    editor.showModal();
-  });
+  const button = jobButton(editActions[field].label, field, job);
+  button.addEventListener("click", () => openJobEditor(field, job, [job.id]));
   return button;
+}
+
+function openJobEditor(field, job, ids) {
+  const action = editActions[field];
+  editing = { job, field, action, ids };
+  const subject = ids.length === 1 ? job.name : `${ids.length} jobs`;
+  byId("job-editor-heading").textContent = `${action.label} · ${subject}`;
+  byId("job-edit-notice").textContent = "";
+  for (const name of Object.keys(editActions)) {
+    const control = byId(`job-${name}`);
+    const visible = name === field;
+    byId(`job-${name}-field`).hidden = !visible;
+    control.disabled = !visible;
+    control.toggleAttribute("autofocus", visible);
+  }
+  const control = byId(`job-${field}`);
+  if (field === "category") {
+    const categories = [...byId("category").options].map((option) => option.value).filter((name) => name && name !== "*" && name !== "default");
+    if (job.category && !categories.includes(job.category)) categories.push(job.category);
+    control.replaceChildren(new Option("Default", "default"), ...categories.map((name) => new Option(name, name)));
+    if (ids.length > 1) control.prepend(new Option("Select a category", ""));
+    control.required = ids.length > 1;
+  }
+  if (field === "category") control.value = ids.length === 1 ? job.category || "default" : "";
+  else if (field === "processing") control.value = job.post_processing;
+  else if (["password", "replacement"].includes(field)) control.value = "";
+  else control.value = job[field];
+  editor.showModal();
 }
 
 byId("close-editor").addEventListener("click", () => editor.close());
@@ -383,6 +398,7 @@ editor.addEventListener("close", () => {
   const edit = editing;
   editing = undefined;
   byId("job-password").value = "";
+  byId("job-replacement").value = "";
   if (edit && key && document.activeElement === document.body) {
     const section = edit.job.state === "failed" ? "history" : "queue";
     const row = [...byId(`${section}-rows`).rows].find((row) => row.dataset.id === edit.job.id);
@@ -392,18 +408,25 @@ editor.addEventListener("close", () => {
 editForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const edit = editing;
-  const { job, field, action } = edit;
+  const { job, field, action, ids } = edit;
   const button = event.submitter;
   const value2 = byId(`job-${field}`).value;
-  const params = { mode: action.mode, value: job.id, value2 };
+  const params = { mode: action.mode, value: ids.join(","), value2 };
   if (action.name) params.name = action.name;
   button.disabled = true;
   byId("job-edit-notice").textContent = "";
   try {
     if (field === "password") {
       await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({ id: job.id, password: value2 }) });
+    } else if (field === "replacement") {
+      const body = new FormData();
+      body.set("nzbfile", byId("job-replacement").files[0]);
+      await mode({ mode: "retry", value: job.id }, { method: "POST", body });
     } else {
-      await mode(params, { method: "POST" });
+      const result = await mode(params, { method: "POST" });
+      if (field === "category" && result.nzo_ids.length !== ids.length) {
+        notice(`Category updated for ${result.nzo_ids.length} of ${ids.length} jobs. Jobs already publishing keep their category.`, true);
+      }
     }
     if (editing === edit && editor.open) editor.close();
     await refresh();
@@ -443,7 +466,7 @@ function jobRow(job, history, paused, columns) {
     });
     title.prepend(select);
   }
-  const state = job.state === "active" && paused ? "paused" : job.state;
+  const state = job.state === "active" && paused && !(job.priority === 2 && data.queue_active) ? "paused" : job.state;
   const status = cell("td", `${state[0].toUpperCase()}${state.slice(1)}`);
   status.className = "status";
   status.dataset.state = state;
@@ -459,7 +482,7 @@ function jobRow(job, history, paused, columns) {
     if (byId("history-archive").value) {
       actions.append(jobAction("Restore", "restore", job, true));
     } else {
-      if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job),
+      if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job), editJob("replacement", job),
         jobAction("Mark completed", "mark_as_completed", job, true));
       actions.append(jobAction("Archive", "archive", job, true));
     }
@@ -473,6 +496,11 @@ function jobRow(job, history, paused, columns) {
     progress.className = "progress";
     progress.prepend(meter);
     detail.append(progress);
+    if (job.state !== "ingesting") {
+      const files = jobButton("Files", "files", job);
+      files.addEventListener("click", () => openFiles(job));
+      actions.append(files);
+    }
     if (["queued", "paused", "active"].includes(job.state) && !job.output_prefix && job.phase !== "Publishing") {
       actions.append(editJob("category", job));
     }
@@ -562,7 +590,26 @@ async function openHistory(job) {
   byId("job-history-summary").textContent = `${job.category} · ${formatSize(job.done_bytes)} transferred · Attempt ${job.attempt + 1}`;
   byId("job-history-status").textContent = "Loading activity…";
   byId("job-history-events").replaceChildren();
+  byId("job-history-files").replaceChildren();
+  byId("job-history-files-status").textContent = "Loading file activity…";
+  const elapsed = job.started_at_ms && job.finished ? Math.max(0, Math.floor((job.finished * 1000 - job.started_at_ms) / 1000)) : null;
+  const metrics = [
+    ["Result", job.state === "completed" ? "Completed" : "Failed"],
+    ["Queued", date.format(job.created * 1000)],
+    ["Finished", job.finished ? date.format(job.finished * 1000) : "—"],
+    ["Elapsed", elapsed === null ? "—" : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`],
+    ...(job.output ? [["Output", job.output]] : []),
+    ...(job.failure ? [["Failure", job.failure]] : []),
+  ];
+  byId("job-history-metrics").replaceChildren(...metrics.flatMap(([label, value]) => [cell("dt", label), cell("dd", value)]));
   historyDetail.showModal();
+  mode({ mode: "get_files", nzo_id: job.id }).then(({ files }) => {
+    if (current !== detailRequest || !historyDetail.open) return;
+    byId("job-history-files-status").textContent = files.length ? "" : "No recorded file activity.";
+    byId("job-history-files").replaceChildren(...files.map((file) => fileLine(file, false, false)));
+  }).catch((error) => {
+    if (current === detailRequest && historyDetail.open) byId("job-history-files-status").textContent = error.message;
+  });
   try {
     const events = await api(`/api/audit/${job.id}`);
     if (current !== detailRequest || !historyDetail.open) return;
@@ -572,6 +619,85 @@ async function openHistory(job) {
   } catch (error) {
     if (current === detailRequest && historyDetail.open) byId("job-history-status").textContent = error.message;
   }
+}
+
+function fileLine(file, editable, selected) {
+  const row = cell("li");
+  if (editable) {
+    const label = cell("label", file.filename);
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = file.nzf_id;
+    checkbox.checked = selected;
+    checkbox.className = "job-select";
+    label.prepend(checkbox);
+    row.append(label);
+  } else {
+    row.append(cell("span", file.filename));
+  }
+  row.append(cell("small", `${file.transfer_state} · ${formatSize(file.bytes_downloaded)} transferred · ${formatSize(file.bytes)} estimated`));
+  return row;
+}
+
+function openFiles(job) {
+  fileJob = job;
+  byId("job-files-title").textContent = job.name;
+  byId("job-files-status").textContent = "Loading files…";
+  byId("job-files-list").replaceChildren();
+  byId("job-files-actions").hidden = true;
+  fileDialog.showModal();
+  loadFiles();
+}
+
+async function loadFiles() {
+  const current = ++fileRequest;
+  const job = fileJob;
+  fileUpdated = Date.now();
+  const list = byId("job-files-list");
+  try {
+    const { files, editable } = await mode({ mode: "get_files", nzo_id: job.id });
+    if (current !== fileRequest || !fileDialog.open) return;
+    const selected = new Set([...list.querySelectorAll("input:checked")].map((checkbox) => checkbox.value));
+    const focus = list.contains(document.activeElement) ? document.activeElement.value : null;
+    list.replaceChildren(...files.map((file) => fileLine(file, editable, selected.has(file.nzf_id))));
+    if (focus) ([...list.querySelectorAll("input")].find((item) => item.value === focus) ||
+      fileDialog.querySelector('[method="dialog"] button')).focus({ preventScroll: true });
+    byId("job-files-actions").hidden = !editable || files.length < 2;
+    byId("job-files-status").textContent = files.length ? "" : "No file list available yet.";
+  } catch (error) {
+    if (current === fileRequest && fileDialog.open) byId("job-files-status").textContent = error.message;
+  }
+}
+
+fileDialog.addEventListener("close", () => {
+  fileRequest += 1;
+  if (key && document.activeElement === document.body) byId("queue-heading").focus();
+});
+for (const [action, deleteFiles] of [["move", false], ["delete", true]]) {
+  byId(`job-files-${action}`).addEventListener("click", async () => {
+    if (fileWorking) return;
+    const selected = [...byId("job-files-list").querySelectorAll("input:checked")].map((item) => item.value);
+    if (selected.length === 0) {
+      byId("job-files-status").textContent = "Select files first.";
+      return;
+    }
+    if (deleteFiles && !confirm(`Exclude ${selected.length} files from this download?`)) return;
+    const job = fileJob;
+    fileRequest += 1;
+    fileWorking = true;
+    try {
+      await mode({
+        mode: deleteFiles ? "queue" : "move_nzf_bulk", name: deleteFiles ? "delete_nzf" : "",
+        nzo_id: job.id, nzf_ids: selected.join(","), direction: byId("job-files-direction").value,
+      }, { method: "POST" });
+      if (fileDialog.open && fileJob === job) await loadFiles();
+      await refresh();
+    } catch (error) {
+      if (fileDialog.open && fileJob === job) byId("job-files-status").textContent = error.message;
+    } finally {
+      fileWorking = false;
+    }
+  });
 }
 
 function jobParams(section) {
@@ -601,7 +727,7 @@ function updateJobTools() {
   const history = jobParams("history");
   const loaded = data?.query === jobsPath();
   byId("queue-apply-sort").disabled = !loaded || queue.sort === "manual";
-  for (const action of ["pause", "resume", "cancel"]) {
+  for (const action of ["pause", "resume", "cancel", "category"]) {
     byId(`queue-${action}-selected`).disabled = !loaded || selectedJobs.size === 0 || selectedJobs.size > 40;
   }
   byId("queue-cancel-matching").disabled = !loaded || !data.queue_total;
@@ -661,6 +787,11 @@ for (const [label, action] of [["pause", "pause"], ["resume", "resume"], ["cance
     runJobs(currentTarget, { mode: "queue", name: action, value: [...selectedJobs].join(",") });
   });
 }
+byId("queue-category-selected").addEventListener("click", () => {
+  const ids = [...selectedJobs];
+  const job = data?.queue.find(({ id }) => selectedJobs.has(id));
+  if (job && ids.length <= 40) openJobEditor("category", job, ids);
+});
 async function purgeJobs(button, section, page) {
   const current = generation;
   button.disabled = true;
@@ -695,7 +826,7 @@ for (const target of ["page", "matching"]) {
 function render(jobs, query = jobsPath()) {
   const previous = data;
   data = { ...jobs, query };
-  if (previous?.query !== query || previous?.effective_pause !== jobs.effective_pause
+  if (previous?.query !== query || previous?.effective_pause !== jobs.effective_pause || previous?.queue_active !== jobs.queue_active
     || JSON.stringify(previous?.queue) !== JSON.stringify(jobs.queue)) {
     const eligible = new Set(jobs.queue.map(({ id }) => id));
     for (const id of selectedJobs) if (!eligible.has(id)) selectedJobs.delete(id);
@@ -744,6 +875,7 @@ async function refreshJobs() {
       }
       if (query !== jobsPath()) continue;
       render(jobs, query);
+      if (fileDialog.open && !fileWorking && Date.now() - fileUpdated > 8_000) loadFiles();
       if (!byId("benchmarks").hidden && Date.now() - benchmarksUpdated > 30_000) loadBenchmarks();
       if (Date.now() - panelUpdated > 15_000) {
         for (const page of ["settings", "warnings"]) {
