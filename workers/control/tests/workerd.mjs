@@ -211,6 +211,8 @@ const notifications = [];
 const throttleTimes = [];
 let peerFetches = 0;
 let peakPeerFetches = 0;
+let quotaRaceCharged;
+let quotaRaceOpen = false;
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
@@ -234,6 +236,17 @@ async function articles(request) {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
   const { ids, server, stat } = await request.json();
+  if (!quotaRaceOpen && server === 1 && ids.some((id) => (
+    id.startsWith("<quota-running-") && Number(id.slice(15, -1)) > 16
+  ))) {
+    quotaRaceCharged ??= (async () => {
+      const db = await mf.getD1Database("DB", "control");
+      return db.prepare("UPDATE server_transfer_daily SET bytes = bytes + 900 WHERE host = ? AND port = 563")
+        .bind("news.example.net").run();
+    })();
+    await quotaRaceCharged;
+    return new Response("Provider transfer quota is reached", { status: 423 });
+  }
   if (server === 1 && ids.some((id) => id.startsWith("<quota-wave-"))) {
     return new Response("Provider transfer quota is reached", { status: 423 });
   }
@@ -2684,6 +2697,26 @@ try {
   assert.equal((await api("/api/admin")).quota_used_bytes, 24);
   assert.equal(peakPeerFetches, 4);
   assert.deepEqual(new Set(calls.filter(([id]) => id.startsWith("<peer-")).map(([, server]) => server)), new Set([0, 1]));
+  backupProvider.enabled = false;
+  transferSettings.download.parallel_peers = false;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });
+  const runningQuotaSegments = Array.from({ length: 24 }, (_, position) => {
+    const id = `quota-running-${position + 1}`;
+    parts.set(`<${id}>`, ["quota-running.txt", Buffer.from("abc"), position * 3, 72]);
+    return `<segment bytes="3" number="${position + 1}">${id}</segment>`;
+  }).join("");
+  const runningQuota = (await api("/api?mode=addfile&name=Quota%20during%20download.nzb&pp=0", {
+    method: "POST", body: `<nzb><file poster="fixture" date="1" subject='"quota-running.txt" yEnc'><groups><group>alt.test</group></groups><segments>${runningQuotaSegments}</segments></file></nzb>`,
+  })).nzo_ids[0];
+  await until(() => quotaRaceCharged);
+  await setTimeout(200);
+  assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(runningQuota).first("state"), "active");
+  assert.equal((await arr("server_stats")).servers[primaryProvider.host].quota_used, 900);
+  quotaRaceOpen = true;
+  await arr("reset_quota", { value: 1 }, { method: "POST" });
+  assert.equal((await finished(runningQuota)).status, "Completed");
+  assert.equal(calls.filter(([id]) => id === "<quota-running-1>").length, 1);
+  backupProvider.enabled = true;
   backupProvider.tier = 3;
   transferSettings.download.parallel_peers = false;
   transferSettings.download.preflight = true;

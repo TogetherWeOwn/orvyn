@@ -862,6 +862,7 @@ struct BatchResult {
     blocked: bool,
     unavailable: bool,
     untested: bool,
+    quota: bool,
 }
 
 async fn fetch_batch(
@@ -904,6 +905,7 @@ async fn fetch_batch(
             blocked: true,
             unavailable: false,
             untested: false,
+            quota: false,
         });
     }
     if matches!(result.status_code(), 409 | 423 | 503) {
@@ -913,6 +915,7 @@ async fn fetch_batch(
             blocked: result.status_code() != 409,
             unavailable: result.status_code() == 503,
             untested: result.status_code() != 409,
+            quota: result.status_code() == 423,
         });
     }
     if result.status_code() != 200 {
@@ -967,6 +970,7 @@ async fn fetch_batch(
         blocked: envelope.blocked,
         unavailable: envelope.unavailable,
         untested: envelope.blocked && envelope.unavailable,
+        quota: false,
     })
 }
 
@@ -980,6 +984,7 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
                 blocked: false,
                 unavailable: true,
                 untested: false,
+                quota: false,
             })
     };
     let mut batch = fetch(ids).await;
@@ -1009,11 +1014,20 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;
         batch.untested = retry.untested;
+        batch.quota = retry.quota;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
     }
     batch
+}
+
+#[derive(Clone, Copy)]
+struct DownloadControls {
+    checked_at: u64,
+    bandwidth: config::Bandwidth,
+    available: [bool; config::MAX_SERVERS],
+    quota_reached: bool,
 }
 
 struct ArticleSource<'a> {
@@ -1026,52 +1040,57 @@ struct ArticleSource<'a> {
     policy: &'a config::DownloadPolicy,
     stat: bool,
     cancel: &'a CancellationToken,
-    controls: Option<(u64, config::Bandwidth, [bool; config::MAX_SERVERS])>,
+    controls: Option<DownloadControls>,
     next_peer: usize,
 }
 
 impl ArticleSource<'_> {
+    async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
+        let now = worker::Date::now().as_millis();
+        let (settings, limit) =
+            futures_util::try_join!(config::current(self.env, self.db), self.db.speed_limit())
+                .map_err(|_| download_error("could not read the bandwidth limit"))?;
+        let bandwidth = settings.bandwidth(limit, now);
+        let mut available = [false; config::MAX_SERVERS];
+        for (enabled, server) in available.iter_mut().zip(self.servers) {
+            *enabled = settings.server_enabled(server);
+        }
+        let eligible = self
+            .servers
+            .iter()
+            .zip(available)
+            .filter_map(|(server, enabled)| {
+                let live = settings.saved_server(server).unwrap_or(server);
+                (enabled && live.policy.eligible(self.posted_at, now)).then_some(live)
+            });
+        let quota_reached = crate::provider_usage::all_exhausted(self.db, eligible)
+            .await
+            .map_err(|_| download_error("could not read provider transfer quotas"))?;
+        let state = DownloadControls {
+            checked_at: now,
+            bandwidth,
+            available,
+            quota_reached,
+        };
+        self.controls = Some(state);
+        Ok(state)
+    }
+
     async fn controls(&mut self) -> nzb_storage::Result<(u32, [bool; config::MAX_SERVERS])> {
         loop {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
             let now = worker::Date::now().as_millis();
-            let (bandwidth, available) = match self.controls {
-                Some((at, state, available)) if now.saturating_sub(at) < 1_000 => {
-                    (state, available)
-                }
-                _ => {
-                    let (settings, limit) = futures_util::try_join!(
-                        config::current(self.env, self.db),
-                        self.db.speed_limit()
-                    )
-                    .map_err(|_| download_error("could not read the bandwidth limit"))?;
-                    let mut state = settings.bandwidth(limit, now);
-                    let mut available = [false; config::MAX_SERVERS];
-                    for (enabled, server) in available.iter_mut().zip(self.servers) {
-                        *enabled = settings.server_enabled(server);
-                    }
-                    let eligible =
-                        self.servers
-                            .iter()
-                            .zip(available)
-                            .filter_map(|(server, enabled)| {
-                                let live = settings.saved_server(server).unwrap_or(server);
-                                (enabled && live.policy.eligible(self.posted_at, now))
-                                    .then_some(live)
-                            });
-                    state.paused |= crate::provider_usage::all_exhausted(self.db, eligible)
-                        .await
-                        .map_err(|_| download_error("could not read provider transfer quotas"))?;
-                    self.controls = Some((now, state, available));
-                    (state, available)
-                }
+            let state = match self.controls {
+                Some(state) if now.saturating_sub(state.checked_at) < 1000 => state,
+                _ => self.refresh_controls().await?,
             };
-            if !bandwidth.paused && available.contains(&true) {
-                return Ok((bandwidth.bytes_per_second, available));
+            if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
+                return Ok((state.bandwidth.bytes_per_second, state.available));
             }
-            self.wait(5_000).await?;
+            self.wait(if state.quota_reached { 15_000 } else { 5_000 })
+                .await?;
         }
     }
 
@@ -1096,23 +1115,61 @@ impl ArticleSource<'_> {
         progress: u64,
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
+        let mut rechecked_open_quota = false;
+        loop {
+            let (errors, quota) = self.fetch_waves(segments, progress, &mut articles).await?;
+            if !articles
+                .iter()
+                .zip(errors)
+                .any(|(article, failed)| article.is_none() && failed)
+            {
+                return Ok(articles.into());
+            }
+            // The provider may spend its last available bytes after our cached
+            // quota check. Preserve received articles and wait before retrying gaps.
+            if quota {
+                if self.refresh_controls().await?.quota_reached {
+                    self.controls().await?;
+                    rechecked_open_quota = false;
+                    continue;
+                }
+                if !rechecked_open_quota {
+                    // A reset may have landed between the denial and the read.
+                    rechecked_open_quota = true;
+                    continue;
+                }
+            }
+            return Err(download_error(
+                "provider errors prevented confirming whether some articles are missing",
+            ));
+        }
+    }
+
+    async fn fetch_waves(
+        &mut self,
+        segments: &[NzbSegment],
+        progress: u64,
+        articles: &mut [Option<Fetched>],
+    ) -> nzb_storage::Result<(Vec<bool>, bool)> {
         let mut errors = vec![false; segments.len()];
+        let mut quota = false;
         let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
         tiers.sort_by_key(|(_, server)| server.tier);
         let mut attempted = vec![0u8; segments.len()];
         let mut blocked_peers = [false; config::MAX_SERVERS];
         for peers in tiers.chunk_by(|(_, a), (_, b)| a.tier == b.tier) {
             if self.policy.parallel_peers && peers.len() > 1 {
-                self.fetch_peers(
-                    peers,
-                    segments,
-                    progress,
-                    &mut articles,
-                    &mut errors,
-                    &mut attempted,
-                    &mut blocked_peers,
-                )
-                .await?;
+                quota |= self
+                    .fetch_peers(
+                        peers,
+                        segments,
+                        progress,
+                        articles,
+                        &mut errors,
+                        &mut attempted,
+                        &mut blocked_peers,
+                    )
+                    .await?;
             }
             for &(index, server) in peers {
                 if blocked_peers[index] {
@@ -1162,6 +1219,7 @@ impl ArticleSource<'_> {
                         unavailable |= response.unavailable;
                         blocked |= response.blocked;
                         untested |= response.untested;
+                        quota |= response.quota;
                         for (&position, reply) in positions.iter().zip(response.replies) {
                             match reply {
                                 Reply::Received(article) => articles[position] = Some(article),
@@ -1189,16 +1247,7 @@ impl ArticleSource<'_> {
                 }
             }
         }
-        if articles
-            .iter()
-            .zip(errors)
-            .any(|(article, failed)| article.is_none() && failed)
-        {
-            return Err(download_error(
-                "provider errors prevented confirming whether some articles are missing",
-            ));
-        }
-        Ok(articles.into())
+        Ok((errors, quota))
     }
 
     #[allow(
@@ -1214,7 +1263,8 @@ impl ArticleSource<'_> {
         errors: &mut [bool],
         attempted: &mut [u8],
         blocked: &mut [bool; config::MAX_SERVERS],
-    ) -> nzb_storage::Result<()> {
+    ) -> nzb_storage::Result<bool> {
+        let mut quota = false;
         let pending: Vec<_> = articles
             .iter()
             .enumerate()
@@ -1269,6 +1319,7 @@ impl ArticleSource<'_> {
             let mut untested = 0u8;
             for (((index, server), positions), response) in groups.into_iter().zip(responses) {
                 required_failed |= response.unavailable && server.policy.required;
+                quota |= response.quota;
                 bytes[index] += response.bytes;
                 blocked[index] |= response.blocked;
                 if response.untested {
@@ -1305,7 +1356,7 @@ impl ArticleSource<'_> {
                 return Err(download_error("a required provider is unavailable"));
             }
         }
-        Ok(())
+        Ok(quota)
     }
 
     fn lanes(&self, server: &config::Server, articles: usize) -> usize {
