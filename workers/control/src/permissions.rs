@@ -2,7 +2,7 @@ use worker::Method;
 
 use crate::{
     access::Role,
-    api::{arg, Params},
+    api::{arg, delete_completed_files, Params},
     credentials::{Credential, Scope},
 };
 
@@ -11,6 +11,7 @@ pub fn required(method: Method, path: &str, params: &Params) -> Role {
         return match (arg(params, "mode"), arg(params, "name")) {
             ("addfile", _) if method == Method::Post => Role::Submitter,
             ("addurl", _) => Role::Submitter,
+            ("history", "delete") if delete_completed_files(params) => Role::Admin,
             ("queue" | "history" | "status" | "fullstatus", "")
             | ("version" | "get_cats" | "get_scripts" | "get_config" | "get_files", _) => {
                 Role::Reader
@@ -94,6 +95,10 @@ pub fn audit_action(method: Method, path: &str, params: &Params) -> Option<&'sta
             ("status", "unblock_server") => Some("provider_control"),
             ("disconnect", _) => Some("provider_control"),
             ("reset_quota", _) => Some("reset_transfer_quota"),
+            ("history", "delete") if delete_completed_files(params) => {
+                Some("delete_completed_output")
+            }
+            ("history", "delete") => Some("delete_history"),
             ("set_config" | "set_config_default" | "del_config", _) => {
                 Some("edit_compatibility_settings")
             }

@@ -978,6 +978,13 @@ impl Pipeline {
                 .await?
                 .ok_or_else(|| error("missing job"))?;
             let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+            crate::history::record_destination(
+                &self.env,
+                context.db,
+                &self.id,
+                &settings.destination,
+            )
+            .await?;
             let directory = settings.category_directory(&job.category);
             let root = job
                 .output_prefix

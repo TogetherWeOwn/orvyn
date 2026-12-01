@@ -126,6 +126,17 @@ volumes are available. The queue publishes after PAR2 verification. If repair
 replaces any input to a direct extraction, the workflow extracts the repaired
 archive again.
 
+History actions can archive a job, permanently remove its history entry, or
+remove the history entry and files. Completed-file removal requires an
+administrator and covers the exact keys recorded by publication in R2 or the
+original S3 destination. Earlier downloads without a publication manifest can
+still be removed from history. Their files need to be removed at the destination.
+The compatibility command is `mode=history&name=delete`. Pass job IDs in
+`value`, use `value=filtered` with filters, use `value=page` with the displayed
+`nzo_ids`, or use `value=all` for the whole matching view. Set `archive=1` for
+archived history and `del_files=1` to include completed files. The response
+returns the accepted job IDs. Background cleanup retries storage failures.
+
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
 ties by default. Enable parallel downloads within a tier to share requests among
 its providers before falling back to higher tiers. The article Worker routes each

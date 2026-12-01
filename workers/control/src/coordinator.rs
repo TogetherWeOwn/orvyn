@@ -65,10 +65,6 @@ pub enum Command {
         id: Option<String>,
         paused: bool,
     },
-    Delete {
-        id: String,
-        history: bool,
-    },
     CancelProcessing {
         id: String,
     },
@@ -208,19 +204,6 @@ impl DurableObject for QueueCoordinator {
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
-            Command::Delete { id, history } => {
-                let sql = if history {
-                    "UPDATE jobs SET hidden = 1, grab_payload = NULL, history_pinned = 0,
-                     cleanup = CASE WHEN state = 'failed' THEN 1 ELSE cleanup END
-                     WHERE id = ? AND finished IS NOT NULL AND hidden = 0"
-                } else {
-                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'cancelling' ELSE 'deleted' END,
-                     hidden = 1, grab_payload = NULL, cleanup = CASE running WHEN 1 THEN 0 ELSE 1 END,
-                     finished = CASE running WHEN 1 THEN NULL ELSE unixepoch() END
-                     WHERE id = ? AND finished IS NULL AND hidden = 0"
-                };
-                changed(db.sql(sql, &[id.into()])?.run().await?)?
-            }
             Command::CancelProcessing { id } => changed(db.sql(
                 "UPDATE jobs SET state = 'cancelling', failure = 'Post-processing cancelled'
                  WHERE id = ? AND running = 1 AND finished IS NULL AND cleanup = 0 AND hidden = 0
@@ -248,7 +231,8 @@ impl DurableObject for QueueCoordinator {
                 } else {
                     changed(db.sql(
                         "UPDATE jobs SET hidden = 0, history_pinned = 1 WHERE id = ? AND finished IS NOT NULL
-                            AND state IN ('completed', 'failed') AND hidden = 1 AND cleanup = 0",
+                            AND state IN ('completed', 'failed') AND hidden = 1 AND cleanup = 0
+                            AND history_removed = 0",
                         &[id.into()],
                     )?.run().await?)?
                 }
@@ -761,6 +745,7 @@ impl QueueCoordinator {
         for job in &cleaning {
             self.cleanup(db, &job.id).await?;
         }
+        let removing_outputs = crate::history::clean_pending(&self.env, db, &settings).await?;
 
         let media_ready =
             !settings.media_duplicates.enabled() || media_duplicates::index_older_jobs(db).await?;
@@ -894,6 +879,7 @@ impl QueueCoordinator {
                 }
             }
             Ok(!cleaning.is_empty()
+                || removing_outputs
                 || ingesting.is_some()
                 || pending_notifications
                 || polled
@@ -1175,6 +1161,8 @@ impl QueueCoordinator {
             }
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
+                 publication_destination = CASE WHEN state = 'completed' AND output IS NOT NULL
+                   THEN publication_destination END,
                  failed_output = iif(state = 'failed' AND hidden = 0, failed_output, 0),
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
                  quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
@@ -1217,13 +1205,19 @@ impl QueueCoordinator {
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
         if job.state == "completed" {
-            db.sql(
+            let preserve = db.sql(
+                "INSERT OR IGNORE INTO completed_objects (job_id, object_key)
+                 SELECT final_objects.job_id, object_key FROM final_objects JOIN jobs ON jobs.id = job_id
+                 WHERE job_id = ?1 AND publication_destination IS NOT NULL AND output IS NOT NULL
+                 AND substr(object_key, 1, length(?2)) <> ?2",
+                &[id.into(), FAILED_PREFIX.into()],
+            )?;
+            let retire = db.sql(
                 "DELETE FROM final_objects WHERE job_id = ?
                      AND substr(object_key, 1, length(?2)) <> ?2",
                 &[id.into(), FAILED_PREFIX.into()],
-            )?
-            .run()
-            .await?;
+            )?;
+            db.0.batch(vec![preserve, retire]).await?;
         }
         let objects: Vec<Upload> = db
             .sql(

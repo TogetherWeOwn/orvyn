@@ -156,7 +156,9 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     } else if path == "/api" {
         compatible(req, env, params).await
     } else {
-        native(req, env, path, access).await
+        let can_delete_completed_output =
+            permissions::permits(role, credential, crate::access::Role::Admin);
+        native(req, env, path, access, can_delete_completed_output).await
     };
     let result = match (result, xml_mode) {
         (Ok(response), Some(mode)) => crate::client_xml::encode(response, &mode).await,
@@ -433,19 +435,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         }
         ("queue", "purge") | ("history", "purge") => purge(env, &params, mode == "history").await,
         ("queue", "delete") => delete_queue(env, &db, &params).await,
-        ("history", "delete") => {
-            if matches!(arg(&params, "del_files"), "1" | "true") {
-                return failure(
-                    "Completed files cannot be removed through this history command",
-                    409,
-                );
-            }
-            let value = arg(&params, "value");
-            if matches!(value, "all" | "filtered" | "page") {
-                return purge(env, &params, true).await;
-            }
-            mutate(env, value, |id| Command::Delete { id, history: true }).await
-        }
+        ("history", "delete") => delete_history(env, &db, &params).await,
         ("history", "archive") => {
             mutate(env, arg(&params, "value"), |id| Command::Archive { id }).await
         }
@@ -542,7 +532,13 @@ pub(crate) fn client_categories(settings: &Settings) -> Vec<Value> {
         .collect()
 }
 
-async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> Result<Response> {
+async fn native(
+    mut request: Request,
+    env: &Env,
+    path: &str,
+    access: Access,
+    can_delete_completed_output: bool,
+) -> Result<Response> {
     let db = Db::new(env)?;
     match (request.method(), path) {
         (Method::Get, "/api/diagnostics" | "/api/diagnostics/export") => {
@@ -1095,7 +1091,16 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             .await?;
             success()
         }
-        (Method::Get, "/api/jobs") => jobs(env, &db, access, &request.url()?).await,
+        (Method::Get, "/api/jobs") => {
+            jobs(
+                env,
+                &db,
+                access,
+                &request.url()?,
+                can_delete_completed_output,
+            )
+            .await
+        }
         (Method::Get, path) if path.starts_with("/api/jobs/retry-index/") => {
             crate::queue_files::retry_index(env, &db, &path["/api/jobs/retry-index/".len()..]).await
         }
@@ -1548,6 +1553,55 @@ async fn cancellation_response(env: &Env, ids: Vec<String>) -> Result<Response> 
     Response::from_json(&json!({"status": true, "nzo_ids": ids}))
 }
 
+pub(crate) fn delete_completed_files(params: &Params) -> bool {
+    matches!(arg(params, "del_files"), "1" | "true")
+}
+
+async fn delete_history(env: &Env, db: &Db, params: &Params) -> Result<Response> {
+    use crate::db::HistoryDeletion;
+
+    let mut query = match JobQuery::parse(params, 500) {
+        Ok(query) => query,
+        Err(message) => return failure(message, 400),
+    };
+    if !matches!(arg(params, "del_files"), "" | "0" | "false" | "1" | "true") {
+        return failure("Invalid completed file deletion option", 400);
+    }
+    match arg(params, "value") {
+        "all" => {}
+        "page" if !query.filters.ids.is_empty() => {}
+        "" | "filtered" if query.filters.has_conditions() => {}
+        "" | "filtered" | "page" => {
+            return failure("Provide history filters or exact job IDs", 400)
+        }
+        value => {
+            let ids: Vec<_> = value.split(',').map(str::trim).map(str::to_owned).collect();
+            if ids.len() > MAX_BULK_SELECTION as usize || !ids.iter().all(|id| valid_id(id)) {
+                return failure("Invalid job IDs", 400);
+            }
+            if query.filters.ids.is_empty() {
+                query.filters.ids = ids;
+            } else {
+                query.filters.ids.retain(|id| ids.contains(id));
+                if query.filters.ids.is_empty() {
+                    return Response::from_json(&json!({"status": true, "nzo_ids": []}));
+                }
+            }
+        }
+    }
+    match db
+        .delete_history(&query.filters, delete_completed_files(params))
+        .await?
+    {
+        HistoryDeletion::Removed(ids) => cancellation_response(env, ids).await,
+        HistoryDeletion::TooMany => failure("Refine the selection before deleting history", 413),
+        HistoryDeletion::UnknownDestination => failure(
+            "The original publication destination was not recorded for one or more jobs",
+            409,
+        ),
+    }
+}
+
 async fn purge(env: &Env, params: &Params, history: bool) -> Result<Response> {
     let query = match JobQuery::parse(params, 500) {
         Ok(query) => query,
@@ -1688,7 +1742,13 @@ impl JobQuery {
     }
 }
 
-async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Response> {
+async fn jobs(
+    env: &Env,
+    db: &Db,
+    access: Access,
+    url: &url::Url,
+    can_delete_completed_output: bool,
+) -> Result<Response> {
     let mut queue = Params::new();
     let mut history = Params::new();
     for (key, value) in url.query_pairs() {
@@ -1725,6 +1785,7 @@ async fn jobs(env: &Env, db: &Db, access: Access, url: &url::Url) -> Result<Resp
         "app_name": brand(env), "version": API_VERSION, "access": access.status(),
         "paused": manual_pause, "effective_pause": paused, "bandwidth": bandwidth,
         "queue": queue, "history": history, "queue_total": queue_total, "history_total": history_total,
+        "can_delete_completed_output": can_delete_completed_output,
         "queue_rate": stats.rate, "queue_eta": metrics["timeleft"],
         "queue_active": stats.active, "queue_size": stats.jobs,
         "queue_running": stats.running, "recent_completed": recent_completed, "pause_until": pause_until,
