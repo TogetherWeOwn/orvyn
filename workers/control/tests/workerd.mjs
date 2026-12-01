@@ -544,6 +544,19 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       outboundService: outbound,
     },
     {
+      name: "role-boundary", compatibilityDate: "2026-04-01", modules: controlModules,
+      bindings: {
+        API_KEY: key, CONFIG_KEY: configKey, CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience,
+        ACCESS_ALLOWED_HOSTS: "protected.example, alternate.example",
+        ACCESS_ROLE_MAP: JSON.stringify({
+          "subject:reader-fixture": "reader", "subject:operator-fixture": "operator",
+          "subject:submit-fixture": "submitter", "subject:admin-fixture": "admin",
+          "service:fixture.service": "submitter",
+        }),
+      },
+      d1Databases: { DB: "smoke-db" }, outboundService: outbound,
+    },
+    {
       name: "provider-controls", compatibilityDate: "2026-04-01",
       modules: await modules(root, "articles.mjs"),
       bindings: { CONFIG_KEY: configKey }, d1Databases: { DB: "smoke-db" },
@@ -694,7 +707,7 @@ try {
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
     "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
-    "0013_queue_files.sql",
+    "0012_access_administration.sql", "0013_queue_files.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -903,6 +916,90 @@ try {
   assert.deepEqual(await api("/api/media-client"), {
     api_path: "/api", completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
   });
+  const roleWorker = await mf.getWorker("role-boundary");
+  const protectedRequest = (path, { host = "protected.example", subject, service, apiKey = key, ...options } = {}) => {
+    const headers = new Headers(options.headers);
+    if (subject || service) headers.set("Cf-Access-Jwt-Assertion", token({ sub: subject, common_name: service }));
+    if (apiKey) headers.set("X-API-Key", apiKey);
+    return roleWorker.fetch(`https://${host}${path}`, { ...options, headers });
+  };
+  assert.equal((await protectedRequest("/", { host: "wrong.example", subject: "admin-fixture" })).status, 421);
+  assert.equal((await protectedRequest("/", { host: "alternate.example", subject: "admin-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=auth", { apiKey: "" })).status, 401);
+  assert.equal((await protectedRequest("/api/jobs", { subject: "unmapped-fixture" })).status, 401);
+  assert.equal((await protectedRequest("/api/jobs", { subject: "reader-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=queue&name=purge", { subject: "reader-fixture" })).status, 403);
+  assert.equal((await protectedRequest("/api/settings", { subject: "operator-fixture" })).status, 403);
+  assert.equal((await protectedRequest("/api/jobs", { subject: "operator-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api/jobs", { subject: "submit-fixture" })).status, 403);
+  assert.equal((await protectedRequest("/api/settings", { subject: "admin-fixture" })).status, 200);
+
+  const discovery = await api("/api?mode=auth");
+  assert.equal(discovery.auth, "apikey");
+  assert.equal(discovery.credential, "full");
+  assert.equal((await (await request("/api?mode=auth")).json()).credential, null);
+  const authAsXml = await request("/api?mode=auth&output=xml");
+  assert.equal(authAsXml.status, 200);
+  assert.match(authAsXml.headers.get("content-type"), /^text\/xml/);
+  assert.match(await authAsXml.text(), /<auth>apikey<\/auth>/);
+
+  const submitKey = (await arr("config", { name: "set_nzbkey" }, { method: "POST" })).api_key;
+  const withSubmit = { headers: { "X-API-Key": submitKey } };
+  const submitDiscovery = await request("/api?mode=auth", withSubmit);
+  assert.equal((await submitDiscovery.json()).auth, "nzbkey");
+  assert.equal((await request("/api/jobs", withSubmit)).status, 403);
+  assert.equal((await request("/api?mode=queue", withSubmit)).status, 403);
+  assert.equal((await request("/api?mode=config&name=set_apikey", { ...withSubmit, method: "POST" })).status, 403);
+  assert.equal((await request("/api/submit", { ...withSubmit, assertion: null, method: "POST" })).status, 401);
+  assert.equal((await request("/api/submit", { ...withSubmit, method: "POST" })).status, 400, "invalid NZB reaches submit validation");
+  assert.equal((await request(`/api?mode=addfile&nzbkey=${submitKey}`, { method: "POST" })).status, 400);
+  assert.equal((await protectedRequest("/api/submit", { apiKey: submitKey, subject: "reader-fixture", method: "POST" })).status, 403);
+  assert.equal((await protectedRequest("/api/submit", { apiKey: submitKey, service: "fixture.service", method: "POST" })).status, 400);
+  await api("/api/admin/credentials/submit", { method: "DELETE" });
+  assert.equal((await request("/api/submit", { ...withSubmit, method: "POST" })).status, 401);
+
+  const rotations = await Promise.all([0, 1].map(() => request("/api?mode=config&name=set_apikey", {
+    method: "POST", headers: { "X-API-Key": key },
+  })));
+  assert.equal(rotations.filter((response) => response.ok).length, 1);
+  const rotated = await rotations.find((response) => response.ok).json();
+  assert.ok(rotated.previous_until > Date.now() / 1000);
+  assert.equal((await request("/api/jobs", { headers: { "X-API-Key": key } })).status, 200);
+  assert.equal((await request("/api/admin/credentials/full", { method: "DELETE", headers: { "X-API-Key": key } })).status, 403);
+  const withFull = { headers: { "X-API-Key": rotated.api_key } };
+  assert.equal((await request("/api/settings", withFull)).status, 200);
+  assert.equal((await request("/api/admin/credentials/full", { ...withFull, method: "DELETE" })).status, 200);
+  assert.equal((await request("/api/jobs", withFull)).status, 401);
+
+  const passphrase = randomBytes(24).toString("base64url");
+  const archive = await api("/api/admin/configuration/export", { method: "POST", body: JSON.stringify({ passphrase }) });
+  assert.deepEqual(Object.keys(archive).sort(), ["ciphertext", "iterations", "kdf", "salt", "version"]);
+  assert.equal(archive.kdf, "pbkdf2-sha256");
+  assert.equal(archive.iterations, 600000);
+  assert.ok(!JSON.stringify(archive).includes("fixture-user"));
+  const importConfiguration = (passphrase, archive) => ({
+    method: "POST", body: JSON.stringify({ passphrase, archive }), headers: { "X-API-Key": key },
+  });
+  assert.equal((await request("/api/admin/configuration/import", importConfiguration("a different fixture phrase", archive))).status, 400);
+  assert.equal((await request("/api/admin/configuration/import", importConfiguration(passphrase, { ...archive, iterations: 1 }))).status, 400);
+  await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  assert.equal((await request("/api/admin/configuration/import", importConfiguration(passphrase, archive))).status, 423);
+  await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: false }) });
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, completed_path: "/fixture-changed" }) });
+  await api("/api/admin/configuration/import", importConfiguration(passphrase, archive));
+  assert.equal((await api("/api/settings")).completed_path, settings.completed_path);
+  const { records } = await api("/api/admin/audit");
+  assert.ok(records.every(({ verified }) => verified));
+  const imported = records.find(({ entry }) => entry.action === "import_configuration" && entry.outcome === 200).entry;
+  const auditKey = createHmac("sha256", Buffer.from(configKey, "base64")).update("admin-audit/key/v1").digest();
+  const expectedSignature = createHmac("sha256", auditKey).update("admin-audit/entry/v1\0").update(
+    JSON.stringify([imported.id, imported.created_ms, imported.actor, imported.action, 200]),
+  ).digest("base64url");
+  assert.equal(imported.outcome_signature, expectedSignature);
+  assert.ok(!JSON.stringify(records).includes(passphrase));
+  assert.ok(!JSON.stringify(records).includes(rotated.api_key));
+  assert.equal((await request("/api/admin/audit", withSubmit)).status, 401);
+  console.log("Host and Access roles, credential scopes, key rotation, encrypted transfer and signed audit passed");
   assert.equal((await request("/api/media-client")).status, 401);
   const wrongKey = await request("/api?mode=get_config&apikey=wrong&output=json");
   assert.equal(wrongKey.status, 401);
@@ -976,6 +1073,10 @@ try {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
   redacted = await api("/api/settings");
   assert.deepEqual(redacted.dashboard, dashboardSettings);
+  assert.ok((await api("/api/admin/audit")).records.some(({ verified, entry }) =>
+    verified && entry.action === "save_dashboard_preferences" && entry.outcome === 200,
+  ));
+
   assert.equal((await request("/api/admin/backup", { method: "POST" })).status, 401);
   await api("/api/admin/backup", { method: "POST" });
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });

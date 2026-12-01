@@ -7,20 +7,20 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use worker::{
     js_sys::Uint8Array, Env, FormEntry, Headers, Method, Request, RequestInit, Response, Result,
 };
 
 use crate::{
     access::{self, Access},
-    benchmarks, bounded,
+    audit, benchmarks, bounded,
     config::{self, Bandwidth, DashboardPreferences, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
+    credentials::Keys,
     db::{Db, Job, JobFilters, QueueSort, QueueStats},
     diagnostics,
     download::{self, ProviderAction},
-    error, integrations, output,
+    error, integrations, output, permissions,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
     staging,
 };
@@ -53,6 +53,9 @@ fn escape(text: &str) -> String {
 
 pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let url = req.url()?;
+    if !access::host_allowed(env, &url) {
+        return failure("Host is not allowed", 421);
+    }
     let Some(access) = access::authorize(&req, env, &url).await else {
         return failure("Cloudflare Access authorization required", 401);
     };
@@ -87,33 +90,85 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let started = worker::Date::now().as_millis();
     let supplied = incoming.as_deref().or_else(|| {
         (path == "/api")
-            .then(|| params.get("apikey").map(String::as_str))
+            .then(|| {
+                params
+                    .get("apikey")
+                    .or_else(|| params.get("nzbkey"))
+                    .map(String::as_str)
+            })
             .flatten()
     });
-    let expected = env.secret("API_KEY").ok().map(|value| value.to_string());
-    if !authorized(expected.as_deref(), supplied) {
+    let invalid_key = || {
         context.wait_until(diagnostics::record(
             env.clone(),
             diagnostics::Activity::Auth,
             401,
             started,
         ));
-        return failure("API key required or invalid", 401);
+        failure("API key required or invalid", 401)
+    };
+    if supplied.is_none_or(str::is_empty) && !(path == "/api" && arg(&params, "mode") == "auth") {
+        return invalid_key();
     }
-    let activity = diagnostics::Activity::classify(req.method(), path);
-    let result = if path == "/api" {
-        let xml_mode = arg(&params, "output")
-            .eq_ignore_ascii_case("xml")
-            .then(|| arg(&params, "mode").to_owned());
-        match (compatible(req, env, params).await, xml_mode) {
-            (Ok(response), Some(mode)) => crate::client_xml::encode(response, &mode).await,
-            (result, _) => result,
+    let db = Db::new(env)?;
+    let keys = Keys::load(env, &db).await?;
+    let credential = supplied.and_then(|key| keys.identify(key));
+    let method = req.method();
+    let role = access.role();
+    let xml_mode = (path == "/api" && arg(&params, "output").eq_ignore_ascii_case("xml"))
+        .then(|| arg(&params, "mode").to_owned());
+
+    if path == "/api"
+        && arg(&params, "mode") == "auth"
+        && matches!(method, Method::Get | Method::Post)
+    {
+        if supplied.is_some() && credential.is_none() {
+            return invalid_key();
         }
+        let reply = keys.discovery(credential, role)?;
+        return match xml_mode {
+            Some(mode) => crate::client_xml::encode(reply, &mode).await,
+            None => Ok(reply),
+        };
+    }
+    let Some(credential) = credential else {
+        return invalid_key();
+    };
+    if !permissions::permits(
+        role,
+        credential,
+        permissions::required(method.clone(), path, &params),
+    ) {
+        return failure("Credential or Access role does not allow this action", 403);
+    }
+    let entry = if let Some(action) = permissions::audit_action(method.clone(), path, &params) {
+        Some(audit::Entry::start(env, &db, access.actor(), action).await?)
+    } else {
+        None
+    };
+    let activity = diagnostics::Activity::classify(method.clone(), path);
+    let result = if let Some(scope) = permissions::credential_scope(path, &params) {
+        match method {
+            Method::Post => keys.rotate(&db, scope).await,
+            Method::Delete if path != "/api" => keys.reset(&db, scope).await,
+            _ => failure("Unsupported method", 405),
+        }
+    } else if path == "/api" {
+        compatible(req, env, params).await
     } else {
         native(req, env, path, access).await
     };
+    let result = match (result, xml_mode) {
+        (Ok(response), Some(mode)) => crate::client_xml::encode(response, &mode).await,
+        (result, _) => result,
+    };
     let status = result.as_ref().map_or(503, Response::status_code);
     context.wait_until(diagnostics::record(env.clone(), activity, status, started));
+    if let Some(entry) = entry {
+        if entry.finish(env, &db, status).await.is_err() {
+            worker::console_warn!("Could not sign administrative action outcome");
+        }
+    }
     result
 }
 
@@ -143,15 +198,6 @@ fn asset(content_type: &str, text: &str) -> Result<Response> {
     Ok(response)
 }
 
-fn authorized(expected: Option<&str>, supplied: Option<&str>) -> bool {
-    match (expected.filter(|key| !key.trim().is_empty()), supplied) {
-        (Some(expected), Some(supplied)) => {
-            bool::from(Sha256::digest(expected).ct_eq(&Sha256::digest(supplied)))
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn arg<'a>(params: &'a Params, key: &str) -> &'a str {
     params.get(key).map_or("", String::as_str)
 }
@@ -179,7 +225,6 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             let settings = config::current(env, &db).await?;
             crate::admin::compatible_warnings(&db, &settings, arg(&params, "name") == "clear").await
         }
-        ("auth", _) => Response::from_json(&json!({"auth": "apikey"})),
         ("addfile", _) if req.method() == Method::Post => ingest(req, env, params, false).await,
         ("addurl", _) => ingest(req, env, params, true).await,
         ("get_files", _) => crate::queue_files::list(env, &db, &params).await,
@@ -469,6 +514,10 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             diagnostics::export(&db, path.ends_with("/export")).await
         }
         (Method::Get, "/api/release") => diagnostics::release(env),
+        (Method::Post, "/api/submit") => {
+            let params = request.url()?.query_pairs().into_owned().collect();
+            ingest(request, env, params, false).await
+        }
         (Method::Get, "/api/benchmarks") => benchmarks::live(env, &db).await,
         (Method::Get, "/api/server-stats") => {
             Response::from_json(&json!({"servers": db.server_stats().await?}))

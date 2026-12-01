@@ -96,6 +96,12 @@ function lock() {
   panelRequest += 1;
   panelUpdated = 0;
   settings.reset();
+  byId("initial-setup").hidden = true;
+  byId("issued-key-field").hidden = true;
+  byId("issued-key").value = "";
+  byId("export-configuration").reset();
+  byId("import-configuration").reset();
+  byId("admin-audit").replaceChildren();
   renameCategory.reset();
   add.reset();
   speed.reset();
@@ -1087,6 +1093,7 @@ function fillSettings(config) {
   settings.elements.log_level.value = config.log_level;
   settings.elements.api_logging.checked = config.api_logging;
   settings.elements.api_warnings.checked = config.api_warnings;
+  byId("initial-setup").hidden = config.servers.some((server) => server.enabled);
   settings.elements.reject_duplicate_names.checked = config.reject_duplicate_names;
   settings.elements.backup_duplicate_indexes.checked = config.backup_duplicate_indexes;
   settings.elements.allow_incomplete_nzb.checked = config.allow_incomplete_nzb;
@@ -1567,7 +1574,7 @@ function renderAdmin(status) {
   admin = status;
   dashboard.querySelector('button[type="submit"]').disabled = dashboard.elements.scope.value === "shared" && status.settings_locked;
   const verified = status.access === "verified";
-  byId("admin-access").textContent = verified ? "Cloudflare Access verified" : "Local development access";
+  byId("admin-access").textContent = verified ? `Cloudflare Access verified · ${status.role}` : "Local development access";
   byId("access-logout").hidden = !verified;
   byId("settings-fields").disabled = status.settings_locked;
   byId("settings-lock-status").textContent = status.settings_locked
@@ -1727,6 +1734,96 @@ for (const [id, endpoint, field] of [
     return "Download controls updated.";
   });
 }
+
+byId("setup-provider").addEventListener("click", () => {
+  const first = byId("servers").querySelector('[name="host"]');
+  if (first) first.focus();
+  else byId("add-server").click();
+});
+
+for (const scope of ["full", "submit"]) {
+  adminAction(`rotate-${scope}-key`, async () => {
+    if (!confirm(scope === "full"
+      ? "Rotate the full API key? Copy the new key and update your clients within ten minutes."
+      : "Create a submit key? This replaces any existing submit key.")) return;
+    const current = generation;
+    const lockButton = byId("lock");
+    lockButton.disabled = true;
+    try {
+      const result = await api(`/api/admin/credentials/${scope}`, { method: "POST" });
+      if (current !== generation) return;
+      if (scope === "full") key = result.api_key;
+      byId("issued-key-field").hidden = false;
+      const field = byId("issued-key");
+      field.value = result.api_key;
+      field.focus();
+      field.select();
+      return "Key created. Copy it before leaving the dashboard.";
+    } finally {
+      lockButton.disabled = false;
+    }
+  });
+}
+
+adminAction("revoke-submit-key", async () => {
+  if (!confirm("Revoke the current submit key?")) return;
+  await api("/api/admin/credentials/submit", { method: "DELETE" });
+  byId("issued-key-field").hidden = true;
+  byId("issued-key").value = "";
+  return "Submit key revoked.";
+});
+
+const exportConfiguration = byId("export-configuration");
+submit(exportConfiguration, async () => {
+  const current = generation;
+  const passphrase = exportConfiguration.elements.passphrase.value;
+  exportConfiguration.reset();
+  const archive = await api("/api/admin/configuration/export", {
+    method: "POST", body: JSON.stringify({ passphrase }),
+  });
+  if (current !== generation) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(archive)], { type: "application/json" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "configuration-archive.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notice("Encrypted settings downloaded.");
+});
+
+const importConfiguration = byId("import-configuration");
+submit(importConfiguration, async () => {
+  const current = generation;
+  const file = importConfiguration.elements.archive.files[0];
+  if (!file || file.size > 96 * 1024) throw new Error("Choose a configuration archive up to 96 KiB.");
+  if (!confirm("Replace saved settings with this archive?")) return;
+  const passphrase = importConfiguration.elements.passphrase.value;
+  importConfiguration.reset();
+  let archive;
+  try {
+    archive = JSON.parse(await file.text());
+  } catch {
+    throw new Error("Choose a valid JSON configuration archive.");
+  }
+  if (current !== generation) return;
+  await api("/api/admin/configuration/import", {
+    method: "POST", body: JSON.stringify({ passphrase, archive }),
+  });
+  if (current !== generation) return;
+  await reloadSettings();
+  if (current === generation) notice("Configuration imported.");
+});
+
+adminAction("load-admin-audit", async () => {
+  const current = generation;
+  const { records } = await api("/api/admin/audit");
+  if (current !== generation) return;
+  byId("admin-audit").replaceChildren(...records.map(({ entry, verified }) => {
+    const outcome = entry.outcome == null ? "outcome unavailable" : `HTTP ${entry.outcome}`;
+    return cell("li", `${date.format(entry.created_ms)} · ${entry.action.replaceAll("_", " ")} · ${outcome} · ${verified ? "signature verified" : "signature invalid"}`);
+  }));
+  return records.length ? `${records.length} recent administrative actions.` : "No administrative actions recorded.";
+});
 
 function addFilter(list, addButton, filter = {}) {
   const row = listRow(list, "filter", addButton, 16, 1);

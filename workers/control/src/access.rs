@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use js_sys::{Array, Date, Object};
@@ -25,8 +25,21 @@ struct Config {
     audience: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Reader,
+    Submitter,
+    Operator,
+    Admin,
+}
+
 pub enum Access {
-    Verified { login_id: Option<String> },
+    Verified {
+        login_id: Option<String>,
+        actor: String,
+        role: Role,
+    },
     LocalDevelopment,
 }
 
@@ -37,12 +50,40 @@ impl Access {
             Self::LocalDevelopment => "local_development",
         }
     }
+
     pub fn login_id(&self) -> Option<&str> {
         match self {
-            Self::Verified { login_id } => login_id.as_deref(),
+            Self::Verified { login_id, .. } => login_id.as_deref(),
             Self::LocalDevelopment => None,
         }
     }
+
+    pub fn role(&self) -> Role {
+        match self {
+            Self::Verified { role, .. } => *role,
+            Self::LocalDevelopment => Role::Admin,
+        }
+    }
+
+    pub fn actor(&self) -> &str {
+        match self {
+            Self::Verified { actor, .. } => actor,
+            Self::LocalDevelopment => "local-development",
+        }
+    }
+}
+
+pub fn host_allowed(env: &Env, url: &Url) -> bool {
+    let Ok(value) = env.var("ACCESS_ALLOWED_HOSTS") else {
+        return true;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    value.to_string().split(',').any(|allowed| {
+        let allowed = allowed.trim();
+        !allowed.is_empty() && host.eq_ignore_ascii_case(allowed)
+    })
 }
 
 #[derive(Deserialize)]
@@ -122,8 +163,32 @@ pub async fn authorize(request: &Request, env: &Env, url: &Url) -> Option<Access
             if !verify(&config, &token).await {
                 return None;
             }
+            let payload = token.split('.').nth(1)?;
+            let claims: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+            let identity = identity(&claims);
+            let role = match env.var("ACCESS_ROLE_MAP") {
+                Ok(value) => {
+                    let roles: HashMap<String, Role> =
+                        serde_json::from_str(&value.to_string()).ok()?;
+                    *roles.get(identity.as_deref()?)?
+                }
+                Err(_) => Role::Admin,
+            };
+            let assertion = || {
+                format!(
+                    "assertion:{}",
+                    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
+                )
+            };
+            let identity = identity.unwrap_or_else(assertion);
+            let actor = URL_SAFE_NO_PAD.encode(Sha256::digest(
+                format!("{}\0{}", config.issuer, identity).as_bytes(),
+            ));
             Some(Access::Verified {
-                login_id: login_id(&token),
+                login_id: login_id(&claims),
+                actor,
+                role,
             })
         }
         (None, None)
@@ -139,9 +204,17 @@ pub async fn authorize(request: &Request, env: &Env, url: &Url) -> Option<Access
     }
 }
 
-fn login_id(verified_token: &str) -> Option<String> {
-    let payload = verified_token.split('.').nth(1)?;
-    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+fn identity(claims: &Value) -> Option<String> {
+    if let Some(subject) = claims["sub"].as_str().filter(|value| !value.is_empty()) {
+        return Some(format!("subject:{subject}"));
+    }
+    let service = claims["common_name"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    Some(format!("service:{service}"))
+}
+
+fn login_id(claims: &Value) -> Option<String> {
     // Service-token assertions lack a user's email. The identity never enters
     // notification payloads or logs.
     claims["email"].as_str().filter(|email| !email.is_empty())?;

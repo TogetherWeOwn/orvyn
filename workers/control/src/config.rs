@@ -1188,17 +1188,26 @@ impl Settings {
     }
 }
 
-fn cipher(env: &Env) -> Result<Aes256Gcm> {
-    let key = STANDARD
+pub(crate) fn config_key(env: &Env) -> Result<[u8; 32]> {
+    STANDARD
         .decode(env.secret("CONFIG_KEY")?.to_string())
-        .map_err(|_| error("invalid configuration encryption key"))?;
-    Aes256Gcm::new_from_slice(&key).map_err(|_| error("invalid configuration encryption key"))
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| error("invalid configuration encryption key"))
+}
+
+fn cipher(env: &Env) -> Result<Aes256Gcm> {
+    Ok(Aes256Gcm::new(&config_key(env)?.into()))
 }
 
 pub(crate) fn seal(env: &Env, data: &[u8], context: &[u8]) -> Result<String> {
+    seal_with(&cipher(env)?, data, context)
+}
+
+pub(crate) fn seal_with(cipher: &Aes256Gcm, data: &[u8], context: &[u8]) -> Result<String> {
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| error("could not generate configuration nonce"))?;
-    let ciphertext = cipher(env)?
+    let ciphertext = cipher
         .encrypt(
             &Nonce::from(nonce),
             Payload {
@@ -1213,13 +1222,17 @@ pub(crate) fn seal(env: &Env, data: &[u8], context: &[u8]) -> Result<String> {
 }
 
 pub(crate) fn unseal(env: &Env, value: &str, context: &[u8]) -> Result<Vec<u8>> {
+    unseal_with(&cipher(env)?, value, context)
+}
+
+pub(crate) fn unseal_with(cipher: &Aes256Gcm, value: &str, context: &[u8]) -> Result<Vec<u8>> {
     let data = STANDARD
         .decode(value)
         .map_err(|_| error("invalid stored configuration"))?;
     let (nonce, ciphertext) = data
         .split_first_chunk::<12>()
         .ok_or_else(|| error("invalid stored configuration"))?;
-    cipher(env)?
+    cipher
         .decrypt(
             &Nonce::from(*nonce),
             Payload {
