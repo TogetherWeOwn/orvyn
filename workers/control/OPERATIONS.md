@@ -233,8 +233,11 @@ release SHA** job and its dependents in the original push run. That rerun keeps
 the Rust job's outputs, so it deploys the staged bundle. The deploy job
 rechecks both variables before migrations. A rerun of the Rust job uploads a
 new bundle whose digest no longer matches, so it is held. Clear both variables
-after the release. To revoke an in-progress release, clear them and cancel the
-run. If the seven-day artifact has expired, clear authorization, rerun all
+after the release. A deploy job reads both variables when it starts and
+cannot re-read them later (the workflow token has no access to repository
+variables), so clearing them only stops jobs that have not started. To revoke
+an in-progress release, clear both variables and cancel the run; cancelling is
+what stops a deploy job that is already running. If the seven-day artifact has expired, clear authorization, rerun all
 jobs, and repeat staging and release verification using the rebuilt artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
