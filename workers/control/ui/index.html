@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-catalog-hash="{{catalog_hash}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <script nonce="{{csp_nonce}}">
+  <script>
     try {
       const theme = localStorage.getItem("dashboard-theme");
       if (["light", "dark", "plum"].includes(theme)) {
@@ -14,8 +14,8 @@
     } catch {}
   </script>
   <title>{{app_name}}</title>
-  <link rel="stylesheet" href="./app.css">
-  <script type="module" nonce="{{csp_nonce}}" src="./app.js"></script>
+  <link rel="stylesheet" href="./app.{{stylesheet_hash}}.css">
+  <script type="module" src="./app.{{script_hash}}.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>

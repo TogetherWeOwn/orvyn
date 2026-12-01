@@ -1,0 +1,165 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+#[path = "../src/ui_assets.rs"]
+mod ui_assets;
+
+use sha2::{Digest, Sha256};
+use ui_assets::{
+    etag, not_modified, render, route, Asset, CONTENT_SECURITY_POLICY, IMMUTABLE, REVALIDATE,
+    SPANISH_CATALOG, UNCACHEABLE,
+};
+
+fn short_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn fingerprints_follow_asset_content() {
+    for asset in [Asset::Script, Asset::Stylesheet, Asset::SpanishCatalog] {
+        assert_eq!(asset.fingerprint(), short_hash(asset.body()));
+    }
+    assert_eq!(Asset::SpanishCatalog.body(), SPANISH_CATALOG);
+}
+
+#[test]
+fn current_fingerprints_are_immutable() {
+    let script = format!("/app.{}.js", Asset::Script.fingerprint());
+    let stylesheet = format!("/app.{}.css", Asset::Stylesheet.fingerprint());
+    let catalog = format!(
+        "/translations/es.{}.json",
+        Asset::SpanishCatalog.fingerprint()
+    );
+    assert_eq!(route(&script), Some((Asset::Script, IMMUTABLE)));
+    assert_eq!(route(&stylesheet), Some((Asset::Stylesheet, IMMUTABLE)));
+    assert_eq!(route(&catalog), Some((Asset::SpanishCatalog, IMMUTABLE)));
+    assert_eq!(
+        Asset::Script.content_type(),
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(Asset::Stylesheet.content_type(), "text/css; charset=utf-8");
+    assert_eq!(
+        Asset::SpanishCatalog.content_type(),
+        "application/json; charset=utf-8"
+    );
+}
+
+#[test]
+fn legacy_paths_revalidate() {
+    assert_eq!(route("/app.js"), Some((Asset::Script, REVALIDATE)));
+    assert_eq!(route("/app.css"), Some((Asset::Stylesheet, REVALIDATE)));
+    assert_eq!(
+        route("/translations/es.json"),
+        Some((Asset::SpanishCatalog, REVALIDATE))
+    );
+}
+
+#[test]
+fn other_build_fingerprints_are_never_cached() {
+    let stale = if Asset::Script.fingerprint() == "0000000000000000" {
+        "1111111111111111"
+    } else {
+        "0000000000000000"
+    };
+    assert_eq!(
+        route(&format!("/app.{stale}.js")),
+        Some((Asset::Script, UNCACHEABLE))
+    );
+    assert_eq!(
+        route(&format!("/translations/es.{stale}.json")),
+        Some((Asset::SpanishCatalog, UNCACHEABLE))
+    );
+}
+
+#[test]
+fn malformed_asset_paths_are_unknown() {
+    let current = Asset::Script.fingerprint();
+    for path in [
+        "/app.ABCDEF0123456789.js",
+        "/app.0123.js",
+        "/app.0123456789abcdef0.js",
+        "/app..js",
+        "/app.0123456789abcdef.mjs",
+        "/app.json",
+        "/translations/fr.json",
+        "/api/jobs",
+        "",
+    ] {
+        assert_eq!(route(path), None, "{path}");
+    }
+    assert_eq!(
+        route(&format!("/app.{current}.css")).map(|(asset, _)| asset),
+        Some(Asset::Stylesheet)
+    );
+}
+
+#[test]
+fn page_references_current_fingerprints() {
+    let page = render("Fixture &lt;Worker&gt;");
+    assert!(page.contains(&format!(
+        r#"src="./app.{}.js""#,
+        Asset::Script.fingerprint()
+    )));
+    assert!(page.contains(&format!(
+        r#"href="./app.{}.css""#,
+        Asset::Stylesheet.fingerprint()
+    )));
+    assert!(page.contains(&format!(
+        r#"data-catalog-hash="{}""#,
+        Asset::SpanishCatalog.fingerprint()
+    )));
+    assert!(page.contains("<title>Fixture &lt;Worker&gt;</title>"));
+    assert!(!page.contains("{{"));
+    assert!(!page.contains("nonce"));
+}
+
+#[test]
+fn policy_allows_the_inline_script_by_hash() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let page = render("Fixture");
+    let inline = page
+        .split("<script>")
+        .nth(1)
+        .and_then(|tail| tail.split("</script>").next())
+        .expect("inline script");
+    let hash = STANDARD.encode(Sha256::digest(inline.as_bytes()));
+    assert!(CONTENT_SECURITY_POLICY.contains(&format!("script-src 'self' 'sha256-{hash}';")));
+    assert!(!CONTENT_SECURITY_POLICY.contains("nonce"));
+    assert!(!CONTENT_SECURITY_POLICY.contains("strict-dynamic"));
+    for directive in [
+        "default-src 'none'",
+        "style-src 'self'",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+        "require-trusted-types-for 'script'",
+    ] {
+        assert!(CONTENT_SECURITY_POLICY.contains(directive), "{directive}");
+    }
+}
+
+#[test]
+fn etag_tracks_the_rendered_page() {
+    let fixture = etag("Fixture");
+    assert!(fixture.starts_with('"') && fixture.ends_with('"'));
+    assert_eq!(fixture, etag("Fixture"));
+    assert_ne!(fixture, etag("Other"));
+    assert!(!fixture.starts_with("W/"));
+}
+
+#[test]
+fn conditional_requests_use_weak_comparison() {
+    let tag = etag("Fixture");
+    assert!(not_modified(Some(&tag), &tag));
+    assert!(not_modified(Some(&format!("W/{tag}")), &tag));
+    assert!(not_modified(Some(&format!("\"other\", {tag}")), &tag));
+    assert!(not_modified(Some("*"), &tag));
+    assert!(!not_modified(Some("\"other\""), &tag));
+    assert!(!not_modified(Some(""), &tag));
+    assert!(!not_modified(None, &tag));
+}

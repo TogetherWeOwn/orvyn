@@ -22,7 +22,7 @@ use crate::{
     download::{self, ProviderAction},
     error, integrations, output, permissions,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
-    staging,
+    staging, ui_assets,
 };
 
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,19 +82,17 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
                         login_id.to_owned(),
                     ));
                 }
-                return dashboard(env);
+                return dashboard(&req, env);
             }
-            "/app.js" => {
-                return asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../ui/app.js"),
-                )
+            path => {
+                if let Some((asset, cache_control)) = ui_assets::route(path) {
+                    let mut response = Response::ok(asset.body())?;
+                    let headers = response.headers_mut();
+                    headers.set("content-type", asset.content_type())?;
+                    headers.set("cache-control", cache_control)?;
+                    return Ok(response);
+                }
             }
-            "/app.css" => return asset("text/css; charset=utf-8", include_str!("../ui/app.css")),
-            "/translations/es.json" => {
-                return asset("application/json; charset=utf-8", crate::locale::SPANISH)
-            }
-            _ => {}
         }
     }
     if path != "/api" && !path.starts_with("/api/") {
@@ -223,29 +221,22 @@ fn base_path(env: &Env) -> Result<String> {
     Ok(path)
 }
 
-fn dashboard(env: &Env) -> Result<Response> {
-    let mut entropy = [0; 18];
-    getrandom::fill(&mut entropy).map_err(|_| error("Could not create CSP nonce"))?;
-    let nonce = URL_SAFE_NO_PAD.encode(entropy);
-    let mut response = Response::from_html(
-        include_str!("../ui/index.html")
-            .replace("{{csp_nonce}}", &nonce)
-            .replace("{{app_name}}", &escape(&brand(env))),
-    )?;
-    response.headers_mut().set(
+fn dashboard(req: &Request, env: &Env) -> Result<Response> {
+    let app_name = escape(&brand(env));
+    let etag = ui_assets::etag(&app_name);
+    let if_none_match = req.headers().get("if-none-match")?;
+    let mut response = if ui_assets::not_modified(if_none_match.as_deref(), &etag) {
+        Response::empty()?.with_status(304)
+    } else {
+        Response::from_html(ui_assets::render(&app_name))?
+    };
+    let headers = response.headers_mut();
+    headers.set(
         "content-security-policy",
-        &format!(
-            "default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'self'; \
-             connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
-             form-action 'self'; require-trusted-types-for 'script'"
-        ),
+        ui_assets::CONTENT_SECURITY_POLICY,
     )?;
-    Ok(response)
-}
-
-fn asset(content_type: &str, text: &str) -> Result<Response> {
-    let mut response = Response::ok(text)?;
-    response.headers_mut().set("content-type", content_type)?;
+    headers.set("etag", &etag)?;
+    headers.set("cache-control", ui_assets::REVALIDATE)?;
     Ok(response)
 }
 

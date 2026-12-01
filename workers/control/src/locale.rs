@@ -10,8 +10,6 @@ use crate::{
     db::Db,
 };
 
-pub const SPANISH: &str = include_str!("../ui/es.json");
-
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -46,7 +44,8 @@ pub async fn translate(env: &Env, db: &Db, params: &Params) -> Result<Response> 
     } else {
         return failure("Choose a supported language: en or es", 400);
     };
-    let mut messages: BTreeMap<String, String> = serde_json::from_str(SPANISH)?;
+    let mut messages: BTreeMap<String, String> =
+        serde_json::from_str(crate::ui_assets::SPANISH_CATALOG)?;
     if matches!(language, Language::En) {
         for (original, translation) in &mut messages {
             translation.clone_from(original);

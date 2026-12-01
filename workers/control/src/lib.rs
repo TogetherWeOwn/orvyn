@@ -31,6 +31,7 @@ mod queue_files;
 mod runtime;
 mod scheduler;
 mod staging;
+mod ui_assets;
 mod window;
 
 use futures_util::{Stream, StreamExt};
@@ -66,7 +67,9 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
         Err(_) => api::failure("Request could not be processed", 503)?,
     };
     let headers = response.headers_mut();
-    headers.set("cache-control", "no-store")?;
+    if !headers.has("cache-control")? {
+        headers.set("cache-control", "no-store")?;
+    }
     headers.set("x-content-type-options", "nosniff")?;
     headers.set("referrer-policy", "no-referrer")?;
     headers.set("x-frame-options", "DENY")?;

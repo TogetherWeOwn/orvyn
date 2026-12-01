@@ -1,0 +1,65 @@
+//! Fingerprints the dashboard so browsers can cache its assets forever and
+//! revalidate the page shell cheaply.
+
+use std::{env, fmt::Write as _, fs, path::PathBuf};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
+
+fn main() {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
+    let read = |name: &str| {
+        println!("cargo:rerun-if-changed=ui/{name}");
+        fs::read_to_string(root.join("ui").join(name)).expect("dashboard source")
+    };
+    let script = fingerprint(&read("app.js"));
+    let stylesheet = fingerprint(&read("app.css"));
+    let catalog = fingerprint(&read("es.json"));
+    let page = read("index.html")
+        .replace("{{script_hash}}", &script)
+        .replace("{{stylesheet_hash}}", &stylesheet)
+        .replace("{{catalog_hash}}", &catalog);
+    assert!(
+        !page.replace("{{app_name}}", "").contains("{{"),
+        "index.html may only leave {{app_name}} for request time"
+    );
+
+    let inline = inline_script(&page);
+    let inline_hash = STANDARD.encode(Sha256::digest(inline.as_bytes()));
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("output directory"));
+    fs::write(out.join("index.html"), &page).expect("write dashboard page");
+
+    for (key, value) in [
+        ("DASHBOARD_SCRIPT_HASH", &script),
+        ("DASHBOARD_STYLESHEET_HASH", &stylesheet),
+        ("DASHBOARD_CATALOG_HASH", &catalog),
+        ("DASHBOARD_PAGE_HASH", &fingerprint(&page)),
+        ("DASHBOARD_INLINE_SCRIPT_SHA256", &inline_hash),
+    ] {
+        println!("cargo:rustc-env={key}={value}");
+    }
+}
+
+/// First 16 hex characters of the SHA-256 digest.
+fn fingerprint(text: &str) -> String {
+    Sha256::digest(text.as_bytes())[..8]
+        .iter()
+        .fold(String::with_capacity(16), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The page may carry exactly one inline script; the CSP allows it by hash.
+fn inline_script(page: &str) -> &str {
+    let mut parts = page.split("<script>");
+    let (_, Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {
+        panic!("index.html must contain exactly one attribute-free inline <script>");
+    };
+    let body = &tail[..tail.find("</script>").expect("closed inline script")];
+    assert!(
+        !body.contains("{{") && !body.contains('\r'),
+        "the inline script must be byte-stable so its CSP hash matches"
+    );
+    body
+}
