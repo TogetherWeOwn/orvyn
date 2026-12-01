@@ -1132,6 +1132,7 @@ function fillSettings(config) {
     settings.elements[name].value = config.download[name];
   }
   settings.elements.article_preflight.checked = config.download.preflight;
+  settings.elements.parallel_peers.checked = config.download.parallel_peers;
   settings.elements.direct_decode.checked = config.download.direct_decode;
   settings.elements.max_job_size.value = config.max_job_bytes / 1024 ** 3;
   settings.elements.monthly_quota.value = config.monthly_quota_bytes / 1024 ** 3;
@@ -1233,6 +1234,7 @@ submit(settings, async () => {
     propagation_delay_seconds: +fields.get("propagation_delay_seconds"),
     download: {
       preflight: fields.has("article_preflight"),
+      parallel_peers: fields.has("parallel_peers"),
       minimum_completion_percent: +fields.get("minimum_completion_percent"),
       article_cache_mib: +fields.get("article_cache_mib"),
       direct_decode: fields.has("direct_decode"),

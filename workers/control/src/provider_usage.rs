@@ -15,7 +15,7 @@ pub struct Transfer {
     pub failed: u32,
 }
 
-pub async fn record(db: &Db, server: &config::Server, transfer: Transfer) -> Result<()> {
+pub async fn record(db: &Db, host: &str, port: u16, transfer: Transfer) -> Result<()> {
     if transfer.tried == 0 && transfer.bytes == 0 {
         return Ok(());
     }
@@ -26,8 +26,8 @@ pub async fn record(db: &Db, server: &config::Server, transfer: Transfer) -> Res
                 tried = tried + excluded.tried, failed = failed + excluded.failed"
         ),
         &[
-            server.host_key().into(),
-            server.port.into(),
+            host.into(),
+            port.into(),
             transfer.bytes.into(),
             transfer.tried.into(),
             transfer.failed.into(),
@@ -57,6 +57,22 @@ pub async fn quota_used(db: &Db, server: &config::Server) -> Result<u64> {
     .first(Some("quota_used_bytes"))
     .await?
     .ok_or_else(|| error("missing provider usage"))
+}
+
+pub async fn all_exhausted<'a>(
+    db: &Db,
+    servers: impl Iterator<Item = &'a config::Server>,
+) -> Result<bool> {
+    let servers: Vec<_> = servers.collect();
+    if servers.is_empty() || servers.iter().any(|server| server.policy.quota_bytes == 0) {
+        return Ok(false);
+    }
+    for server in servers {
+        if quota_used(db, server).await? < server.policy.quota_bytes {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub async fn reset_quota(db: &Db, server: &config::Server) -> Result<()> {

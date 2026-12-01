@@ -360,16 +360,24 @@ impl DurableObject for ProviderConnections {
             Either::Left(_) => None,
             Either::Right((result, _)) => Some(result),
         };
-        if !batch.stat {
-            if let Err(err) = crate::provider_usage::record(&db, server, charged.get()).await {
-                if live.policy.quota_bytes != 0 {
-                    return Err(err);
-                }
-                worker::console_warn!("Could not record provider transfer usage");
+        let transfer = charged.get();
+        if !batch.stat && transfer.tried != 0 {
+            let host = server.host_key();
+            let port = server.port;
+            let record =
+                async move { crate::provider_usage::record(&db, &host, port, transfer).await };
+            if live.policy.quota_bytes != 0 {
+                record.await?;
+            } else {
+                self.state.wait_until(async move {
+                    if record.await.is_err() {
+                        worker::console_warn!("Could not record provider transfer usage");
+                    }
+                });
             }
         }
         let Some(result) = result else {
-            return Response::error("Provider sessions were disconnected", 502);
+            return Response::error("Provider sessions were disconnected", 409);
         };
         let (envelope, output, failure) = result?;
         self.record_connection_peak(&batch, server, cap, limit.peak());
@@ -853,6 +861,7 @@ struct BatchResult {
     bytes: u64,
     blocked: bool,
     unavailable: bool,
+    untested: bool,
 }
 
 async fn fetch_batch(
@@ -894,14 +903,16 @@ async fn fetch_batch(
             bytes: 0,
             blocked: true,
             unavailable: false,
+            untested: false,
         });
     }
-    if matches!(result.status_code(), 423 | 503) {
+    if matches!(result.status_code(), 409 | 423 | 503) {
         return Ok(BatchResult {
             replies: (0..ids.len()).map(|_| Reply::Error).collect(),
             bytes: 0,
-            blocked: true,
+            blocked: result.status_code() != 409,
             unavailable: result.status_code() == 503,
+            untested: result.status_code() != 409,
         });
     }
     if result.status_code() != 200 {
@@ -955,6 +966,7 @@ async fn fetch_batch(
         bytes: u64::from(envelope.wire_bytes),
         blocked: envelope.blocked,
         unavailable: envelope.unavailable,
+        untested: envelope.blocked && envelope.unavailable,
     })
 }
 
@@ -967,6 +979,7 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
                 bytes: (ids.len() * ARTICLE_BYTES) as u64,
                 blocked: false,
                 unavailable: true,
+                untested: false,
             })
     };
     let mut batch = fetch(ids).await;
@@ -995,6 +1008,7 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         batch.bytes += retry.bytes;
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;
+        batch.untested = retry.untested;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
@@ -1033,11 +1047,23 @@ impl ArticleSource<'_> {
                         self.db.speed_limit()
                     )
                     .map_err(|_| download_error("could not read the bandwidth limit"))?;
-                    let state = settings.bandwidth(limit, now);
+                    let mut state = settings.bandwidth(limit, now);
                     let mut available = [false; config::MAX_SERVERS];
                     for (enabled, server) in available.iter_mut().zip(self.servers) {
                         *enabled = settings.server_enabled(server);
                     }
+                    let eligible =
+                        self.servers
+                            .iter()
+                            .zip(available)
+                            .filter_map(|(server, enabled)| {
+                                let live = settings.saved_server(server).unwrap_or(server);
+                                (enabled && live.policy.eligible(self.posted_at, now))
+                                    .then_some(live)
+                            });
+                    state.paused |= crate::provider_usage::all_exhausted(self.db, eligible)
+                        .await
+                        .map_err(|_| download_error("could not read provider transfer quotas"))?;
                     self.controls = Some((now, state, available));
                     (state, available)
                 }
@@ -1076,7 +1102,7 @@ impl ArticleSource<'_> {
         let mut attempted = vec![0u8; segments.len()];
         let mut blocked_peers = [false; config::MAX_SERVERS];
         for peers in tiers.chunk_by(|(_, a), (_, b)| a.tier == b.tier) {
-            if peers.len() > 1 {
+            if self.policy.parallel_peers && peers.len() > 1 {
                 self.fetch_peers(
                     peers,
                     segments,
@@ -1106,9 +1132,7 @@ impl ArticleSource<'_> {
                     })
                     .map(|(position, _)| position)
                     .collect();
-                let connections = usize::from(server.connection_cap(self.servers));
-                let depth = usize::from(server.policy.pipeline_depth);
-                let lanes = connections.min(pending.len().div_ceil(depth)).max(1);
+                let lanes = self.lanes(server, pending.len());
                 let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
                 let wave_size = batch * lanes;
                 for (group, wave) in pending.chunks(wave_size).enumerate() {
@@ -1132,10 +1156,12 @@ impl ArticleSource<'_> {
                     let mut wire_bytes = 0u64;
                     let mut unavailable = false;
                     let mut blocked = false;
+                    let mut untested = false;
                     for (positions, response) in wave.chunks(batch).zip(responses) {
                         wire_bytes += response.bytes;
                         unavailable |= response.unavailable;
                         blocked |= response.blocked;
+                        untested |= response.untested;
                         for (&position, reply) in positions.iter().zip(response.replies) {
                             match reply {
                                 Reply::Received(article) => articles[position] = Some(article),
@@ -1151,8 +1177,8 @@ impl ArticleSource<'_> {
                         return Err(download_error("a required provider is unavailable"));
                     }
                     if blocked {
-                        if unavailable {
-                            // A cooldown leaves later waves untested. A backup may still fill them.
+                        if untested {
+                            // A block or quota leaves later waves untested.
                             let next = group * wave_size + wave.len();
                             for &position in &pending[next..] {
                                 errors[position] = true;
@@ -1211,12 +1237,21 @@ impl ArticleSource<'_> {
             }
             let lanes = available.len().min(wave.len()).min(4);
             let first = self.next_peer % available.len();
-            let groups: Vec<_> = wave
+            let shares: Vec<_> = wave
                 .chunks(wave.len().div_ceil(lanes))
                 .enumerate()
                 .map(|(lane, positions)| (available[(first + lane) % available.len()], positions))
                 .collect();
-            self.next_peer = self.next_peer.wrapping_add(groups.len());
+            self.next_peer = self.next_peer.wrapping_add(shares.len());
+            let groups: Vec<_> = shares
+                .into_iter()
+                .flat_map(|(peer, positions)| {
+                    let lanes = self.lanes(peer.1, positions.len());
+                    positions
+                        .chunks(positions.len().div_ceil(lanes))
+                        .map(move |batch| (peer, batch))
+                })
+                .collect();
             let source = &*self;
             let responses = join_all(groups.iter().map(|&((index, _), positions)| async move {
                 let ids: Vec<_> = positions
@@ -1229,19 +1264,16 @@ impl ArticleSource<'_> {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            let mut wire_bytes = 0;
-            let mut delay = 0;
+            let mut bytes = [0; config::MAX_SERVERS];
+            let mut required_failed = false;
+            let mut untested = 0u8;
             for (((index, server), positions), response) in groups.into_iter().zip(responses) {
-                if response.unavailable && server.policy.required {
-                    return Err(download_error("a required provider is unavailable"));
-                }
-                wire_bytes += response.bytes;
-                delay = delay.max(provider_delay(
-                    response.bytes,
-                    server.bytes_per_second,
-                    start,
-                ));
+                required_failed |= response.unavailable && server.policy.required;
+                bytes[index] += response.bytes;
                 blocked[index] |= response.blocked;
+                if response.untested {
+                    untested |= 1 << index;
+                }
                 for (&position, reply) in positions.iter().zip(response.replies) {
                     attempted[position] |= 1 << index;
                     match reply {
@@ -1251,10 +1283,36 @@ impl ArticleSource<'_> {
                     }
                 }
             }
-            self.throttle(wire_bytes, global_limit, delay, start, progress)
-                .await?;
+            for (position, failed) in errors.iter_mut().enumerate() {
+                *failed |= !attempted[position] & untested != 0;
+            }
+            let delay = peers
+                .iter()
+                .map(|(index, server)| {
+                    provider_delay(bytes[*index], server.bytes_per_second, start)
+                })
+                .max()
+                .unwrap_or(0);
+            self.throttle(
+                bytes.into_iter().sum(),
+                global_limit,
+                delay,
+                start,
+                progress,
+            )
+            .await?;
+            if required_failed {
+                return Err(download_error("a required provider is unavailable"));
+            }
         }
         Ok(())
+    }
+
+    fn lanes(&self, server: &config::Server, articles: usize) -> usize {
+        let connections = usize::from(server.connection_cap(self.servers));
+        connections
+            .min(articles.div_ceil(usize::from(server.policy.pipeline_depth)))
+            .max(1)
     }
 
     async fn throttle(

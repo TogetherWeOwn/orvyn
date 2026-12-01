@@ -107,6 +107,7 @@ impl Default for ProviderPolicy {
 #[serde(default)]
 pub struct DownloadPolicy {
     pub preflight: bool,
+    pub parallel_peers: bool,
     pub minimum_completion_percent: u8,
     pub article_cache_mib: u8,
     pub direct_decode: bool,
@@ -117,6 +118,7 @@ impl Default for DownloadPolicy {
     fn default() -> Self {
         Self {
             preflight: false,
+            parallel_peers: false,
             minimum_completion_percent: 0,
             article_cache_mib: 32,
             direct_decode: true,

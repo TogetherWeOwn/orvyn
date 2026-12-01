@@ -500,6 +500,7 @@
               <input id="retry-delay-ms" name="retry_delay_ms" type="number" min="0" max="30000" required>
             </label>
             <label class="check" for="article-preflight"><input id="article-preflight" type="checkbox" name="article_preflight"> Check article availability before downloading</label>
+            <label class="check" for="parallel-peers"><input id="parallel-peers" type="checkbox" name="parallel_peers"> Download from servers in the same tier in parallel</label>
             <label class="check" for="direct-decode"><input id="direct-decode" type="checkbox" name="direct_decode"> Decode yEnc on article Workers</label>
             <label>Transfer quota (GiB)
               <input name="monthly_quota" type="number" min="0" max="8388607.999999999" step="any" required>
@@ -872,7 +873,7 @@
         <label>Monthly transfer quota (bytes, 0 for unlimited) <input name="quota_bytes" type="number" min="0" max="9007199254740991" step="1" value="0" required>
           <small>Stops new article batches once usage reaches the limit.</small>
         </label>
-        <label>Monthly starting usage (bytes) <input name="quota_starting_bytes" type="number" min="0" max="9007199254740991" step="1" value="0" required></label>
+        <label>Usage added each UTC month (bytes) <input name="quota_starting_bytes" type="number" min="0" max="9007199254740991" step="1" value="0" required></label>
         <label>TLS policy <select name="tls">
           <option value="default">Default verified TLS</option>
           <option value="tls13">TLS 1.3</option>

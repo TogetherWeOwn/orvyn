@@ -654,6 +654,8 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             }
             if fields.get("download").is_none() {
                 settings.download.clone_from(&previous.download);
+            } else if fields["download"].get("parallel_peers").is_none() {
+                settings.download.parallel_peers = previous.download.parallel_peers;
             }
             if fields.get("selftest_host").is_none() {
                 settings.selftest_host.clone_from(&previous.selftest_host);
@@ -1116,6 +1118,7 @@ async fn reset_provider_usage(
     };
     if quota {
         crate::provider_usage::reset_quota(db, server).await?;
+        coordinator::command(env, Command::Wake).await?;
     } else {
         crate::provider_usage::reset_counters(db, server).await?;
     }
