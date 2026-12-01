@@ -201,7 +201,11 @@ API key, and a fresh shared control/articles encryption key. Use synthetic
 fixtures and keep external integrations disabled.
 
 On a push to `main`, **Rust CI** runs checks and saves the tested build
-directories as the `workers-<SHA>` artifact. In a checkout of that SHA,
+directories as the `workers-<SHA>` artifact. Code identity is every tracked file
+except Markdown. When a passing main push already tested the same code, the run
+reuses that run's builds. When the passing run was for the final head of the
+pull request that produced the commit, the push skips the checks but still
+builds its own Workers. In a checkout of that SHA,
 download the artifact into `workers/` from that run. With Wrangler 4.169.0,
 use the same builds for staging:
 
@@ -390,6 +394,11 @@ cleanup.
 Set `propagation_delay_seconds` in `/api/settings` to hold new jobs until the
 latest posting timestamp in the NZB is old enough. It defaults to zero. Older
 eligible jobs can download while newer jobs wait.
+
+While jobs are active the queue re-checks them every 10 seconds, and a job
+waiting for paused post-processing re-checks every 10 seconds. Leave the
+`POLL_DIVISOR` variable unset in deployments; the local workerd smoke sets it
+to 10 to shorten those intervals.
 
 `GET /api/server-stats` returns cumulative totals by server host and port.
 `bytes` counts received NNTP article body bytes before yEnc decoding.
