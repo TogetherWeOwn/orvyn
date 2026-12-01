@@ -8,7 +8,7 @@ use std::{
 
 use futures_util::future::{select, Either};
 use nzb_index::NzbDocument;
-use nzb_par2::{workers::ServiceExecutor, RecoverySet};
+use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
 use nzb_storage::{
     cleanup_job,
     s3::S3Store,
@@ -51,6 +51,8 @@ struct PartReceipt {
     cursor: download::Cursor,
     etag: Option<String>,
     done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<checks::DigestCheckpoint>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,8 @@ struct Artifact {
     name: String,
     bytes: u64,
     complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<DownloadDigest>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,7 +224,13 @@ impl Pipeline {
                 worker::console_error!("Could not record the post-processing event");
             }
         }
-        db.progress(&self.id, name, active.done_bytes).await?;
+        if name == "Publishing" {
+            if !db.begin_publication(&self.id).await? {
+                return Ok(None);
+            }
+        } else {
+            db.progress(&self.id, name, active.done_bytes).await?;
+        }
         let context = Phase {
             db: &db,
             id: &self.id,
@@ -300,7 +310,7 @@ impl Pipeline {
         number: usize,
         part: u16,
         multipart: (&str, &str),
-        (cursor, prior): (download::Cursor, u64),
+        (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
         concurrent: bool,
         download_only: bool,
     ) -> Result<Option<PartReceipt>> {
@@ -312,6 +322,7 @@ impl Pipeline {
                 .get(number)
                 .ok_or_else(|| error("missing indexed file"))?;
             let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+            let offset = cursor.offset;
             let data = download::next_part(
                 &self.env,
                 context,
@@ -326,8 +337,19 @@ impl Pipeline {
                     cursor: data.cursor,
                     etag: None,
                     done: true,
+                    digest: None,
                 });
             }
+            let digest = if !data.cursor.partial
+                && settings.output.quick_verify
+                && data.cursor.meta.as_ref().is_some_and(|meta| {
+                    !settings.output.quick_verify_ignored(&meta.name)
+                        && parity_name(&meta.name).is_none()
+                }) {
+                checks::DigestCheckpoint::extend(digest.as_ref(), offset, &data.body)
+            } else {
+                None
+            };
             let etag = if data.body.is_empty() {
                 None
             } else if context.cancel.is_cancelled() {
@@ -349,6 +371,7 @@ impl Pipeline {
                 cursor: data.cursor,
                 etag,
                 done: data.done,
+                digest,
             })
         })
         .await
@@ -360,7 +383,7 @@ impl Pipeline {
         scope: String,
         upload: &str,
         progress: u64,
-        cursor: download::Cursor,
+        (cursor, digest): (download::Cursor, Option<checks::DigestCheckpoint>),
         parts: &[Part],
     ) -> Result<Option<Artifact>> {
         self.phase("Downloading", async |context| {
@@ -409,6 +432,9 @@ impl Pipeline {
                 name,
                 bytes: cursor.offset,
                 complete,
+                digest: digest
+                    .filter(|_| complete)
+                    .map(checks::DigestCheckpoint::finish),
             })
         })
         .await
@@ -500,6 +526,8 @@ impl Pipeline {
     ) -> Result<Option<Verified>> {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
+            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let policy = settings.output;
             let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<String, ParityGroup>::new();
             let mut unknown = 0usize;
@@ -564,13 +592,27 @@ impl Pipeline {
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
                         if let Some(artifact) = files.get(name) {
-                            inputs.insert(file.name.as_slice(), context.open(artifact).await?);
+                            let digest = artifact.digest.as_ref().filter(|_| {
+                                policy.quick_verify && !policy.quick_verify_ignored(name)
+                            });
+                            inputs.insert(
+                                file.name.as_slice(),
+                                (context.open(artifact).await?, digest.cloned()),
+                            );
                         }
                     }
                 }
                 let executor = ServiceExecutor(self.env.service("PAR2")?);
                 let verified = set
-                    .verify_parallel(&executor, |name| inputs.get(name), &context.cancel)
+                    .verify_parallel_with_digests(
+                        &executor,
+                        |name| {
+                            inputs
+                                .get(name)
+                                .map(|(artifact, digest)| (artifact, digest.as_ref()))
+                        },
+                        &context.cancel,
+                    )
                     .await
                     .map_err(|e| error(e.to_string()))?;
                 let mut missing = Vec::new();
@@ -629,6 +671,7 @@ impl Pipeline {
                                 name,
                                 bytes: result.bytes(),
                                 complete: true,
+                                digest: None,
                             },
                         );
                     }
@@ -808,6 +851,7 @@ impl Pipeline {
                         name,
                         bytes: artifact.bytes(),
                         complete: true,
+                        digest: None,
                     })
                     .collect();
                 if !output_planning {
@@ -1211,6 +1255,36 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
     }
+    if pp >= 2 && policy.verify_extracted_parity {
+        for (position, scope) in scopes.iter_mut().enumerate() {
+            let target = format!("{}-postrepair{position}", pipeline.id);
+            let Some(processed) = step_with_timeout(
+                workflow,
+                &format!("verify extracted archive {position}"),
+                "7 days",
+                {
+                    let (pipeline, source, target) =
+                        (pipeline.clone(), scope.clone(), target.clone());
+                    move || {
+                        let (pipeline, source, target) =
+                            (pipeline.clone(), source.clone(), target.clone());
+                        async move {
+                            pipeline
+                                .verify_extracted(&source, &target, keep_parity)
+                                .await
+                        }
+                    }
+                },
+            )
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            if processed {
+                *scope = target;
+            }
+        }
+    }
     if output_planning {
         let Some(prepared) = step_with_timeout(workflow, "prepare publication", "7 days", {
             let (pipeline, singles, scopes) = (pipeline.clone(), singles.clone(), scopes.clone());
@@ -1339,6 +1413,7 @@ async fn download_batch(
             return Ok(false);
         };
         let mut cursor = download::Cursor::default();
+        let mut digest = None;
         let mut parts = Vec::new();
         for part in 1..=10_000u16 {
             state.steps += 1;
@@ -1351,18 +1426,20 @@ async fn download_batch(
                 &format!("download file {index} part {part}"),
                 "7 days",
                 {
-                    let (pipeline, scope, upload, cursor) = (
+                    let (pipeline, scope, upload, cursor, digest) = (
                         pipeline.clone(),
                         scope.clone(),
                         upload.clone(),
                         cursor.clone(),
+                        digest.clone(),
                     );
                     move || {
-                        let (pipeline, scope, upload, cursor) = (
+                        let (pipeline, scope, upload, cursor, digest) = (
                             pipeline.clone(),
                             scope.clone(),
                             upload.clone(),
                             cursor.clone(),
+                            digest.clone(),
                         );
                         async move {
                             pipeline
@@ -1370,7 +1447,7 @@ async fn download_batch(
                                     index,
                                     part,
                                     (&scope, &upload),
-                                    (cursor, offset),
+                                    (cursor, offset, digest),
                                     concurrent,
                                     abort_download_only,
                                 )
@@ -1384,6 +1461,7 @@ async fn download_batch(
                 return Ok(false);
             };
             cursor = receipt.cursor;
+            digest = receipt.digest;
             if abort_download_only && cursor.partial {
                 return Err(error(
                     "Download has missing or damaged articles and recovery is disabled",
@@ -1405,16 +1483,17 @@ async fn download_batch(
         let Some(artifact) = step(workflow, &format!("commit file {index}"), {
             let pipeline = pipeline.clone();
             move || {
-                let (pipeline, scope, upload, cursor, parts) = (
+                let (pipeline, scope, upload, cursor, digest, parts) = (
                     pipeline.clone(),
                     scope.clone(),
                     upload.clone(),
                     cursor.clone(),
+                    digest.clone(),
                     parts.clone(),
                 );
                 async move {
                     pipeline
-                        .commit_file(index, scope, &upload, offset, cursor, &parts)
+                        .commit_file(index, scope, &upload, offset, (cursor, digest), &parts)
                         .await
                 }
             }

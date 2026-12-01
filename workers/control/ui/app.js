@@ -313,7 +313,7 @@ function jobAction(text, action, job, history) {
     if (history && action === "archive" && preferences.confirm_history && !confirm(`Archive ${job.name}?`)) return;
     button.disabled = true;
     try {
-      const target = action === "retry" ? "retry" : history ? "history" : "queue";
+      const target = ["retry", "cancel_pp"].includes(action) ? action : history ? "history" : "queue";
       await mode({ mode: target, name: action, value: job.id }, { method: "POST" });
       await refresh();
       if (!button.isConnected && document.activeElement === document.body) {
@@ -486,6 +486,11 @@ function jobRow(job, history, paused, columns) {
         }
       }
       actions.append(jobAction("Cancel", "delete", job, false));
+      if (job.running && job.post_processing > 0 && !job.output_prefix && [
+        "Waiting for post-processing", "Verifying and repairing", "Extracting archives", "Preparing output",
+      ].includes(job.phase)) {
+        actions.append(jobAction("Cancel post-processing", "cancel_pp", job, false));
+      }
     }
   }
   for (const [element, label] of [[status, history ? "Result" : "State"],
@@ -1098,6 +1103,7 @@ const outputOptions = [
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
   "direct_unpack", "unpack_rar", "unpack_7z", "fast_fail",
+  "quick_verify", "quick_verify_ignored_extensions", "verify_extracted_parity",
   "unpack_tar", "join_numbered_parts", "join_transport_streams", "recursive_unpack",
 ];
 const sorterOptions = ["enabled", "kind", "categories", "folder", "filename", "minimum_bytes", "part_label"];

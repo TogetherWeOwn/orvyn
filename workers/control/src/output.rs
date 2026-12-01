@@ -22,6 +22,9 @@ pub struct Policy {
     pub download_all_parity: bool,
     pub fast_fail: bool,
     pub keep_parity: bool,
+    pub quick_verify: bool,
+    pub verify_extracted_parity: bool,
+    pub quick_verify_ignored_extensions: Vec<String>,
     pub direct_unpack: bool,
     pub unpack_rar: bool,
     pub unpack_7z: bool,
@@ -54,6 +57,9 @@ impl Default for Policy {
             download_all_parity: false,
             fast_fail: true,
             keep_parity: false,
+            quick_verify: false,
+            verify_extracted_parity: false,
+            quick_verify_ignored_extensions: Vec::new(),
             direct_unpack: true,
             unpack_rar: true,
             unpack_7z: true,
@@ -340,6 +346,7 @@ impl Policy {
             &self.unwanted_extensions,
             &self.cleanup_extensions,
             &self.rename_ignore_extensions,
+            &self.quick_verify_ignored_extensions,
         ] {
             if list.len() > 64
                 || list.iter().any(|ext| {
@@ -424,6 +431,10 @@ impl Policy {
 
     pub(crate) fn rename_ignored(&self, path: &str) -> bool {
         listed(&self.rename_ignore_extensions, stem_ext(path).1)
+    }
+
+    pub(crate) fn quick_verify_ignored(&self, path: &str) -> bool {
+        listed(&self.quick_verify_ignored_extensions, stem_ext(path).1)
     }
 
     fn component(&self, value: &str, limit: usize) -> String {

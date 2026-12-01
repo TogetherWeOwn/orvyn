@@ -323,6 +323,14 @@ impl Db {
         Ok(())
     }
 
+    pub async fn begin_publication(&self, id: &str) -> Result<bool> {
+        let result = self.sql(
+            "UPDATE jobs SET phase = 'Publishing' WHERE id = ? AND running = 1 AND state <> 'cancelling'",
+            &[id.into()],
+        )?.run().await?;
+        Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+    }
+
     pub async fn download_sample(&self, id: &str, bytes: u64, rate: u64) -> Result<()> {
         self.sql(
             "UPDATE jobs SET done_bytes = max(done_bytes, min(bytes, ?2)),

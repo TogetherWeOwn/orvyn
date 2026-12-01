@@ -1,13 +1,199 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
+use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
 use nzb_storage::{RangeStore, MAX_RANGE_BYTES};
+use serde::{Deserialize, Serialize};
 use worker::Result;
 
-use super::{storage_error, Artifact, Phase, MAX_FILES};
+use super::{parity_name, safe_name, storage_error, Artifact, Phase, Pipeline, MAX_FILES};
 use crate::{error, output};
 
 const MAX_SFV_BYTES: u64 = 256 * 1024;
 pub(super) const MAX_RANGE_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const PREFIX_BYTES: usize = 16 * 1024;
+const MAX_EXTRACTED_PARITY_SETS: usize = 24;
+const MAX_EXTRACTED_PARITY_FILES: usize = 512;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct DigestCheckpoint {
+    state: Vec<u8>,
+    digest: DownloadDigest,
+}
+
+impl DigestCheckpoint {
+    pub(super) fn extend(prior: Option<&Self>, offset: u64, body: &[u8]) -> Option<Self> {
+        let (mut hash, prefix) = if offset == 0 {
+            (
+                Md5::new(),
+                Md5::digest(&body[..body.len().min(PREFIX_BYTES)]).into(),
+            )
+        } else {
+            let prior = prior?;
+            (
+                Md5::deserialize(prior.state.as_slice().try_into().ok()?).ok()?,
+                prior.digest.prefix,
+            )
+        };
+        hash.update(body);
+        Some(Self {
+            state: hash.serialize().to_vec(),
+            digest: DownloadDigest {
+                full: hash.finalize().into(),
+                prefix,
+            },
+        })
+    }
+
+    pub(super) fn finish(self) -> DownloadDigest {
+        self.digest
+    }
+}
+
+impl Pipeline {
+    pub(super) async fn verify_extracted(
+        &self,
+        source: &str,
+        target: &str,
+        keep_parity: bool,
+    ) -> Result<Option<bool>> {
+        self.phase("Verifying and repairing", async |context| {
+            let mut files = BTreeMap::new();
+            let mut parity = BTreeMap::<_, Vec<_>>::new();
+            let mut parity_count = 0;
+            for artifact in context.read_manifest(source).await? {
+                if parity_name(&artifact.name).is_some() && artifact.bytes >= 64 {
+                    let staged = context.open(&artifact).await?;
+                    let prefix = context
+                        .store
+                        .read_range(staged.key(), 0, 64)
+                        .await
+                        .map_err(storage_error)?;
+                    if let Some(set) = nzb_par2::probe_set_id(&prefix) {
+                        let directory = artifact.name.rsplit_once('/').map_or("", |(dir, _)| dir);
+                        parity
+                            .entry((directory.to_owned(), set))
+                            .or_default()
+                            .push(staged);
+                        parity_count += 1;
+                        if parity_count > MAX_EXTRACTED_PARITY_FILES
+                            || parity.len() > MAX_EXTRACTED_PARITY_SETS
+                        {
+                            return Err(error("too many PAR2 volumes in extracted output"));
+                        }
+                        if !keep_parity {
+                            continue;
+                        }
+                    }
+                }
+                if files.insert(artifact.name.clone(), artifact).is_some() {
+                    return Err(error("duplicate extracted filename"));
+                }
+            }
+            if parity.is_empty() {
+                return Ok(false);
+            }
+            let mut paths = BTreeMap::new();
+            for name in files.keys() {
+                paths
+                    .entry(name.to_lowercase())
+                    .and_modify(|path| *path = None)
+                    .or_insert(Some(name.clone()));
+            }
+            let journal = context.journal();
+            let mut output = context.fresh(&journal, target).await?;
+            let executor = ServiceExecutor(context.env.service("PAR2")?);
+            let mut covered = BTreeSet::new();
+            let mut checked_bytes = 0u64;
+            for (group, ((directory, _), volumes)) in parity.into_iter().enumerate() {
+                let volumes = volumes.iter().collect::<Vec<_>>();
+                let set = RecoverySet::read(&context.store, &volumes, &context.cancel)
+                    .await
+                    .map_err(|err| error(err.to_string()))?;
+                let mut inputs = BTreeMap::new();
+                let mut names = Vec::with_capacity(set.files().len());
+                for file in set.files() {
+                    let leaf = std::str::from_utf8(&file.name)
+                        .ok()
+                        .filter(|name| safe_name(name) && parity_name(name).is_none())
+                        .ok_or_else(|| error("invalid extracted PAR2 filename"))?;
+                    let path = if directory.is_empty() {
+                        leaf.to_owned()
+                    } else {
+                        format!("{directory}/{leaf}")
+                    };
+                    if !output::safe_path(&path) || !covered.insert(path.to_lowercase()) {
+                        return Err(error("conflicting extracted PAR2 output paths"));
+                    }
+                    let path = match paths.get(&path.to_lowercase()) {
+                        Some(Some(existing)) => existing.clone(),
+                        Some(None) => return Err(error("ambiguous extracted PAR2 filename")),
+                        None => path,
+                    };
+                    checked_bytes = checked_bytes.saturating_add(file.length);
+                    if checked_bytes > MAX_RANGE_SCAN_BYTES {
+                        return Err(error("extracted PAR2 exceeds the range-read budget"));
+                    }
+                    if let Some(artifact) = files.get(&path) {
+                        inputs.insert(file.name.as_slice(), context.open(artifact).await?);
+                    }
+                    names.push(path);
+                }
+                let verified = set
+                    .verify_parallel(&executor, |name| inputs.get(name), &context.cancel)
+                    .await
+                    .map_err(|err| error(err.to_string()))?;
+                let mut missing = Vec::new();
+                for (index, status) in verified.files().iter().enumerate() {
+                    if !status.complete {
+                        if index >= set.recoverable_files() {
+                            return Err(error(
+                                "extracted PAR2 found damage outside its recoverable files",
+                            ));
+                        }
+                        missing.push((index, format!("group-{group}/file-{index}")));
+                    }
+                }
+                if missing.is_empty() {
+                    continue;
+                }
+                if files.len().saturating_add(missing.len()) > super::publication::MAX_OUTPUTS {
+                    return Err(error("extracted PAR2 exceeds the output file limit"));
+                }
+                let repaired = verified
+                    .repair_plan()
+                    .map_err(|err| error(err.to_string()))?
+                    .stage_files(
+                        &executor,
+                        &context.store,
+                        &mut output,
+                        &missing,
+                        &context.cancel,
+                    )
+                    .await
+                    .map_err(|err| error(err.to_string()))?;
+                for ((index, key), artifact) in missing.into_iter().zip(repaired) {
+                    files.insert(
+                        names[index].clone(),
+                        Artifact {
+                            scope: target.into(),
+                            key,
+                            name: names[index].clone(),
+                            bytes: artifact.bytes(),
+                            complete: true,
+                            digest: None,
+                        },
+                    );
+                }
+            }
+            context
+                .write_manifest(target, &files.into_values().collect::<Vec<_>>())
+                .await?;
+            Ok(true)
+        })
+        .await
+    }
+}
 
 pub(super) async fn verify_sfv(
     context: &Phase<'_>,
