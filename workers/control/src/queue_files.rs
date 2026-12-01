@@ -9,7 +9,7 @@ use crate::{
     api::{arg, failure, first_arg, valid_id, Params},
     db::{Db, Job},
     error,
-    pipeline::MAX_FILES,
+    pipeline::{MAX_FILES, MAX_INDEX},
     staging,
 };
 
@@ -56,6 +56,76 @@ fn order(job: &Job, index: &NzbDocument) -> Result<Vec<usize>> {
         return Err(error("Invalid saved file order"));
     }
     Ok(order)
+}
+
+pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response> {
+    if !valid_id(id) {
+        return failure("Unknown job", 404);
+    }
+    let Some(job) = db
+        .sql("SELECT * FROM jobs WHERE id = ? AND state = 'failed' AND hidden = 0 AND running = 0 AND cleanup = 0", &[id.into()])?
+        .first::<Job>(None)
+        .await?
+    else {
+        return failure("No failed job with a retained NZB", 404);
+    };
+    let Some(object) = staging::read_index(
+        env,
+        &env.bucket("STAGING")?,
+        id,
+        job.grab_index_key.as_deref(),
+    )
+    .await?
+    else {
+        return failure("The original NZB is unavailable", 404);
+    };
+    if object.size() > MAX_INDEX as u64 {
+        return failure("The original NZB exceeds the size limit", 413);
+    }
+    let xml = object
+        .body()
+        .ok_or_else(|| error("missing NZB body"))?
+        .text()
+        .await?;
+    let index = NzbDocument::parse(&xml).map_err(|_| error("invalid retained NZB"))?;
+    let mut remaining = order(&job, &index)?;
+    drop(index);
+    #[derive(Deserialize)]
+    struct FinishedFile {
+        file_id: usize,
+    }
+    let finished: BTreeSet<_> = db
+        .sql("SELECT file_id FROM job_file_progress WHERE job_id = ? AND attempt = ? AND complete = 1", &[id.into(), job.attempt.into()])?
+        .all()
+        .await?
+        .results::<FinishedFile>()?
+        .into_iter()
+        .map(|file| file.file_id)
+        .collect();
+    let original_count = remaining.len();
+    remaining.retain(|file_id| !finished.contains(file_id));
+    let selected = if remaining.len() < original_count {
+        NzbDocument::select_xml_files(&xml, &remaining)
+            .map_err(|_| error("invalid retained NZB"))?
+    } else {
+        None
+    };
+    let Some(selected) = selected else {
+        return failure("This job has no subset of unfinished files to export", 409);
+    };
+    let mut response = Response::ok(selected)?;
+    response
+        .headers_mut()
+        .set("Content-Type", "application/x-nzb")?;
+    response.headers_mut().set(
+        "Content-Disposition",
+        &format!("attachment; filename=\"{id}-retry.nzb\""),
+    )?;
+    response.headers_mut().set("Cache-Control", "no-store")?;
+    response
+        .headers_mut()
+        .set("X-Content-Type-Options", "nosniff")?;
+    Ok(response)
 }
 
 pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response> {

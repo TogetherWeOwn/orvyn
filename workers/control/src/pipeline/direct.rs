@@ -1,6 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use futures_channel::oneshot;
+use futures_util::{stream, StreamExt};
 
 use super::{group_archives, Archive, Artifact, FilePlan, Phase, Pipeline, WorkflowStep};
 use crate::runtime::step;
@@ -58,6 +59,7 @@ impl Ready {
 pub(super) struct PlannedArchive {
     pub(super) archive: Archive,
     indices: Vec<usize>,
+    resume_download: Option<oneshot::Sender<()>>,
 }
 
 pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
@@ -83,11 +85,44 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
                 .iter()
                 .map(|artifact| artifact.scope.parse::<usize>().expect("planned file index"))
                 .collect();
-            PlannedArchive { archive, indices }
+            PlannedArchive {
+                archive,
+                indices,
+                resume_download: None,
+            }
         })
         .collect::<Vec<_>>();
     planned.sort_by_key(|plan| plan.indices.iter().copied().min());
     planned
+}
+
+pub(super) fn pause_after(
+    plans: &mut [PlannedArchive],
+    order: &[usize],
+) -> BTreeMap<usize, oneshot::Receiver<()>> {
+    let positions: BTreeMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(position, &index)| (index, position))
+        .collect();
+    let last = |plan: &PlannedArchive| {
+        plan.indices
+            .iter()
+            .copied()
+            .max_by_key(|index| positions[index])
+            .expect("nonempty archive plan")
+    };
+    // A later-finishing set must not occupy the extraction slot while the
+    // downloader is paused behind an earlier, complete set.
+    plans.sort_by_key(|plan| positions[&last(plan)]);
+    plans
+        .iter_mut()
+        .map(|plan| {
+            let (sender, receiver) = oneshot::channel();
+            plan.resume_download = Some(sender);
+            (last(plan), receiver)
+        })
+        .collect()
 }
 
 impl PlannedArchive {
@@ -142,52 +177,64 @@ pub(super) async fn run(
     files: Rc<Ready>,
     plans: Vec<PlannedArchive>,
     output_planning: bool,
+    concurrency: usize,
 ) -> Vec<(Archive, String)> {
-    let mut staged = Vec::new();
-    for (number, plan) in plans.into_iter().enumerate() {
-        let plan = Rc::new(plan);
-        let scope = format!("{}-direct{number}", pipeline.id);
-        let extracted = step(workflow, &format!("direct unpack {number}"), {
-            let (pipeline, files, plan, scope) =
-                (pipeline.clone(), files.clone(), plan.clone(), scope.clone());
-            move || {
-                let (pipeline, files, plan, scope) =
-                    (pipeline.clone(), files.clone(), plan.clone(), scope.clone());
-                async move {
-                    let result = if plan.archive.format == "rar" {
-                        pipeline
-                            .unpack(
-                                &scope,
-                                super::Unpack::Rar(&plan, &files),
-                                true,
-                                output_planning,
-                            )
-                            .await
-                    } else if let Some(archive) = plan.ready_archive(&files).await {
-                        pipeline
-                            .unpack(
-                                &scope,
-                                super::Unpack::Ready(&archive),
-                                true,
-                                output_planning,
-                            )
-                            .await
-                    } else {
-                        Ok(None)
-                    };
-                    // Speculative extraction never publishes and cannot make
-                    // an otherwise repairable download fail.
-                    Ok(matches!(result, Ok(Some(true))))
+    stream::iter(plans.into_iter().enumerate())
+        .map(|(number, mut plan)| {
+            let files = files.clone();
+            async move {
+                let resume_download = plan.resume_download.take();
+                let streaming = resume_download.is_none() && plan.archive.format == "rar";
+                let plan = Rc::new(plan);
+                let scope = format!("{}-direct{number}", pipeline.id);
+                let extracted = step(workflow, &format!("direct unpack {number}"), {
+                    let (pipeline, files, plan, scope) =
+                        (pipeline.clone(), files.clone(), plan.clone(), scope.clone());
+                    move || {
+                        let (pipeline, files, plan, scope) =
+                            (pipeline.clone(), files.clone(), plan.clone(), scope.clone());
+                        async move {
+                            let result = if streaming {
+                                pipeline
+                                    .unpack(
+                                        &scope,
+                                        super::Unpack::Rar(&plan, &files),
+                                        true,
+                                        output_planning,
+                                    )
+                                    .await
+                            } else if let Some(archive) = plan.ready_archive(&files).await {
+                                pipeline
+                                    .unpack(
+                                        &scope,
+                                        super::Unpack::Ready(&archive),
+                                        true,
+                                        output_planning,
+                                    )
+                                    .await
+                            } else {
+                                Ok(None)
+                            };
+                            // Speculative extraction never publishes and cannot make
+                            // an otherwise repairable download fail.
+                            Ok(matches!(result, Ok(Some(true))))
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                drop(resume_download);
+                if extracted {
+                    plan.ready_archive(&files)
+                        .await
+                        .map(|archive| (archive, scope))
+                } else {
+                    None
                 }
             }
         })
+        .buffered(concurrency.clamp(1, 2))
+        .filter_map(std::future::ready)
+        .collect()
         .await
-        .unwrap_or(false);
-        if extracted {
-            if let Some(archive) = plan.ready_archive(&files).await {
-                staged.push((archive, scope));
-            }
-        }
-    }
-    staged
 }

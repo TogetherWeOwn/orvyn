@@ -46,6 +46,10 @@ pub(crate) const fn default_post_processing() -> u8 {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Add(NewJob),
+    StageNested {
+        parent: String,
+        job: NewJob,
+    },
     Grab {
         id: String,
         name: String,
@@ -152,6 +156,7 @@ impl DurableObject for QueueCoordinator {
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
             Command::Add(job) => self.add(&db, job).await?,
+            Command::StageNested { parent, job } => self.add_index(&db, job, Some(&parent)).await?,
             Command::Grab { id, name, sealed } => changed(db.sql(
                 "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
                  VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
@@ -308,33 +313,45 @@ impl DurableObject for QueueCoordinator {
 
 impl QueueCoordinator {
     pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
+        self.add_index(db, job, None).await
+    }
+
+    async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
         let settings = config::current(&self.env, db).await?;
         let id = job.id.as_str();
         let inserted = db.sql(
-            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9
-             WHERE NOT ?10 OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE
+            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at, nested_parent)
+             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11
+             WHERE (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
+                 AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
+             AND (NOT ?10 OR NOT EXISTS (
+                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
                 AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (state <> 'ingesting' OR grab_payload IS NULL)
-             )
+             )) AND (?11 IS NULL OR ?6 IS NULL OR NOT EXISTS (
+                SELECT 1 FROM jobs WHERE fingerprint = ?6 AND id NOT IN (?1, ?11)
+                AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+             ))
              ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
                 finished = NULL, name = excluded.name, category = excluded.category,
                 priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
                 sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
-                posted_at = excluded.posted_at
-             WHERE jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed'
+                posted_at = excluded.posted_at, nested_parent = excluded.nested_parent
+             WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
+                OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
                 AND (excluded.fingerprint IS NULL OR NOT EXISTS (
                     SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
+                    AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
                     AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 ))",
             &[id.into(), job.name.as_str().into(), job.category.as_str().into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-              job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into()],
+              job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into(),
+              parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
         )?.run().await?;
         if !changed(inserted)? {
-            if settings.backup_duplicate_indexes {
+            if parent.is_none() && settings.backup_duplicate_indexes {
                 self.backup_duplicate(id, job.xml).await;
             }
             return Ok(false);
@@ -346,6 +363,9 @@ impl QueueCoordinator {
             .execute()
             .await;
         if write.is_err() {
+            if parent.is_some() {
+                return Err(error("could not stage the nested NZB"));
+            }
             db.sql(
                 "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
                  WHERE id = ? AND state = 'ingesting'",
@@ -354,6 +374,16 @@ impl QueueCoordinator {
             .run()
             .await?;
             return Err(error("could not store the NZB"));
+        }
+        if let Some(parent) = parent {
+            let ready = changed(db.sql(
+                "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
+                &[id.into(), parent.into()],
+            )?.run().await?)?;
+            if !ready {
+                self.env.bucket("STAGING")?.delete(index_key(id)).await?;
+            }
+            return Ok(ready);
         }
         let notification = async {
             let Some(sealed) = config::sealed_current(db).await? else {
@@ -664,7 +694,12 @@ impl QueueCoordinator {
         }
         db.0.prepare(
             "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
-            AND grab_payload IS NULL AND created < unixepoch() - 600",
+            AND grab_payload IS NULL AND created < unixepoch() - 600
+            AND (nested_parent IS NULL OR NOT EXISTS (
+                SELECT 1 FROM jobs AS parent WHERE parent.id = jobs.nested_parent
+                    AND parent.finished IS NULL AND parent.cleanup = 0
+                    AND parent.state IN ('active', 'paused', 'queued', 'cancelling')
+            ))",
         )
         .run()
         .await?;
@@ -844,6 +879,10 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .is_some_and(|outcome| outcome.discard);
+                let nested_jobs = status
+                    .output
+                    .as_ref()
+                    .map_or(0, |outcome| outcome.nested_jobs);
                 let output = status.output.and_then(|outcome| outcome.output);
                 let failure = status.error.and_then(|error| {
                     let message: String = error
@@ -854,19 +893,36 @@ impl QueueCoordinator {
                         .collect();
                     (!message.is_empty()).then_some(message)
                 });
-                db.sql(
-                    "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
+                let nested = db.sql(
+                    "WITH intake AS MATERIALIZED (
+                       SELECT id, ?2 > 0 AND phase = 'Nested NZB ready' AND EXISTS (
+                         SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state = 'completed'
+                           AND parent.running = 1 AND parent.cleanup = 1 AND parent.output IS NULL
+                       ) AS release FROM jobs WHERE nested_parent = ?1 AND state = 'ingesting'
+                     ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2, 'paused', 'queued'), 'deleted'),
+                       hidden = NOT intake.release, cleanup = NOT intake.release,
+                       phase = iif(intake.release, 'Waiting', 'Intake failed')
+                     FROM intake WHERE jobs.id = intake.id",
+                    &[job.id.as_str().into(), nested_jobs.into()],
+                )?;
+                let parent = db.sql(
+                    "WITH nested_ready AS MATERIALIZED (
+                       SELECT ?7 > 0 AND count(*) = ?7 AND count(*) FILTER (WHERE phase = 'Nested NZB ready') = ?7 AS complete
+                       FROM jobs WHERE nested_parent = ?2 AND state = 'ingesting'
+                     ) UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
                      CASE hidden WHEN 0 THEN 'failed' ELSE 'deleted' END WHEN ?6 = 1 THEN 'deleted'
-                     WHEN ?1 IS NOT NULL THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
+                     WHEN ?1 IS NOT NULL OR (SELECT complete FROM nested_ready) THEN 'completed'
+                     WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
                      failure = CASE WHEN state = 'cancelling' THEN CASE hidden WHEN 0 THEN failure END
-                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL THEN NULL
+                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL OR (SELECT complete FROM nested_ready) THEN NULL
                      WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
+                     WHEN ?7 > 0 THEN 'Not all nested NZBs were ready to queue'
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
                      cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
-                     done_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN bytes ELSE done_bytes END,
-                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL
+                     done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready)) THEN bytes ELSE done_bytes END,
+                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready))
                        THEN ?4 END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",
                     &[
@@ -882,10 +938,14 @@ impl QueueCoordinator {
                         }),
                         hold.map_or(worker::wasm_bindgen::JsValue::NULL, |hold| hold.phase().into()),
                         u8::from(discard).into(),
+                        nested_jobs.into(),
                     ],
-                )?
-                .run()
-                .await?;
+                )?;
+                db.0.batch(vec![parent, nested]).await?;
+                if nested_jobs > 0 {
+                    self.sort_on_arrival(db, &config::current(&self.env, db).await?)
+                        .await?;
+                }
             }
             "paused" if job.state == "paused" => {
                 db.sql(

@@ -28,8 +28,8 @@ use crate::{
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT_VERSION: &str = "4.5.0";
 const MAX_BULK_SELECTION: u32 = 2_000;
-const MAX_UPLOAD_ENTRIES: usize = 24;
-const MAX_EXPANDED_BUNDLE: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_ENTRIES: usize = 24;
+pub(crate) const MAX_EXPANDED_BUNDLE: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) type Params = HashMap<String, String>;
 
@@ -679,6 +679,17 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                     settings.output.verify_extracted_parity =
                         previous.output.verify_extracted_parity;
                 }
+                if output.get("direct_unpack_concurrency").is_none() {
+                    settings.output.direct_unpack_concurrency =
+                        previous.output.direct_unpack_concurrency;
+                }
+                if output.get("pause_download_during_processing").is_none() {
+                    settings.output.pause_download_during_processing =
+                        previous.output.pause_download_during_processing;
+                }
+                if output.get("resubmit_nzb_only").is_none() {
+                    settings.output.resubmit_nzb_only = previous.output.resubmit_nzb_only;
+                }
             }
             if fields.get("scheduled_actions").is_none() {
                 settings
@@ -1005,6 +1016,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             success()
         }
         (Method::Get, "/api/jobs") => jobs(env, &db, access, &request.url()?).await,
+        (Method::Get, path) if path.starts_with("/api/jobs/retry-index/") => {
+            crate::queue_files::retry_index(env, &db, &path["/api/jobs/retry-index/".len()..]).await
+        }
         (Method::Get, path) if path.starts_with("/api/audit/") => {
             let id = path.trim_start_matches("/api/audit/");
             if !valid_id(id) {

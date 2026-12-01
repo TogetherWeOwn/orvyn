@@ -16,6 +16,29 @@ fn parse_files(files: &str) -> Result<NzbDocument, NzbError> {
 const SEGMENT: &str = r#"<segment bytes="9" number="1">part@example</segment>"#;
 
 #[test]
+fn selects_retry_files_in_queue_order_and_keeps_metadata() {
+    let input = format!(
+        r#"<n:nzb xmlns:n="{NZB_NAMESPACE}"><n:head><n:meta type="password">a&amp;b</n:meta></n:head>{}{}{}</n:nzb>"#,
+        file(SEGMENT),
+        file(&SEGMENT.replace("part@", "next@")),
+        file(&SEGMENT.replace("part@", "last@")),
+    ).replace("<file ", "<n:file ").replace("</file>", "</n:file>")
+     .replace("<groups>", "<n:groups>").replace("</groups>", "</n:groups>")
+     .replace("<group>", "<n:group>").replace("</group>", "</n:group>")
+     .replace("<segments>", "<n:segments>").replace("</segments>", "</n:segments>")
+     .replace("<segment ", "<n:segment ").replace("</segment>", "</n:segment>");
+    let reduced = NzbDocument::select_xml_files(&input, &[2, 0])
+        .unwrap()
+        .unwrap();
+    let expected = NzbDocument::parse(&input)
+        .unwrap()
+        .into_selection(&[2, 0])
+        .unwrap();
+    assert_eq!(NzbDocument::parse(&reduced).unwrap(), expected);
+    assert!(reduced.len() < input.len());
+}
+
+#[test]
 fn parses_standard_namespace_doctype_entities_and_multiple_files() {
     let input = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
