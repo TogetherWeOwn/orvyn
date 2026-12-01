@@ -16,6 +16,7 @@ mod download;
 mod inbox;
 mod indexers;
 mod integrations;
+mod media_duplicates;
 mod notifications;
 mod outbound;
 mod output;

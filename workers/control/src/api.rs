@@ -672,6 +672,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("backup_duplicate_indexes").is_none() {
                 settings.backup_duplicate_indexes = previous.backup_duplicate_indexes;
             }
+            if fields.get("media_duplicates").is_none() {
+                settings.media_duplicates = previous.media_duplicates;
+            }
             if fields.get("allow_incomplete_nzb").is_none() {
                 settings.allow_incomplete_nzb = previous.allow_incomplete_nzb;
             }
@@ -1947,7 +1950,8 @@ fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
         "mb": mib(job.bytes), "mbleft": mib(remaining),
         "size": client_size(job.bytes), "sizeleft": client_size(remaining),
         "unpackopts": job.post_processing.to_string(),
-        "script": "None", "labels": [], "password": "",
+        "script": "None", "labels": if job.media_duplicate == 0 { &[][..] } else { &["Possible media duplicate"][..] },
+        "password": "",
         "percentage": (job.done_bytes.saturating_mul(100) / job.bytes.max(1)).min(100).to_string(),
         "timeleft": timeleft(remaining, rate), "time_added": job.created
     })

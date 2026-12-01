@@ -273,6 +273,10 @@ cleanup.
 
 ## Queue and bandwidth controls
 
+The Media duplicates settings apply to recognized episode, season pack and movie release names. The policy compares the normalized title and the episode, season or movie year with queued and completed jobs, including archived history. Each class can allow, warn, hold for explicit resume, or reject a match. The newer PROPER and REPACK option admits a correction when its revision exceeds all matching revisions. Article-index and exact-name rejection rules still apply. The defaults allow all three media classes.
+
+On the first use of a media policy, the queue indexes older jobs in batches of 64. Media-policy submissions may return HTTP 503 briefly while that index catches up. Existing queued downloads continue to run.
+
 Set `propagation_delay_seconds` in `/api/settings` to hold new jobs until the
 latest posting timestamp in the NZB is old enough. It defaults to zero. Older
 eligible jobs can download while newer jobs wait.

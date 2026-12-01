@@ -556,6 +556,30 @@
           <label class="check"><input type="checkbox" name="reject_duplicates" checked> Reject matching article indexes</label>
           <label class="check"><input type="checkbox" name="reject_duplicate_names"> Reject matching job names</label>
           <label class="check"><input type="checkbox" name="backup_duplicate_indexes"> Back up rejected duplicate NZBs in R2</label>
+          <fieldset>
+            <legend>Media duplicates</legend>
+            <div class="form-grid">
+              <label for="media-duplicate-episode">Episodes
+                <select id="media-duplicate-episode" name="media_duplicate_episode">
+                  <option value="allow">Allow</option><option value="warn">Warn</option>
+                  <option value="hold">Hold for review</option><option value="reject">Reject</option>
+                </select>
+              </label>
+              <label for="media-duplicate-season">Season packs
+                <select id="media-duplicate-season" name="media_duplicate_season">
+                  <option value="allow">Allow</option><option value="warn">Warn</option>
+                  <option value="hold">Hold for review</option><option value="reject">Reject</option>
+                </select>
+              </label>
+              <label for="media-duplicate-movie">Movies
+                <select id="media-duplicate-movie" name="media_duplicate_movie">
+                  <option value="allow">Allow</option><option value="warn">Warn</option>
+                  <option value="hold">Hold for review</option><option value="reject">Reject</option>
+                </select>
+              </label>
+            </div>
+            <label class="check" for="media-duplicate-corrections"><input type="checkbox" id="media-duplicate-corrections" name="media_duplicate_corrections"> Allow newer PROPER and REPACK releases</label>
+          </fieldset>
         </div>
         <div class="card settings-card">
           <div class="section-heading">
