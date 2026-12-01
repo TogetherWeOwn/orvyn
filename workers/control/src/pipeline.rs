@@ -250,7 +250,7 @@ impl Pipeline {
             }
             Delay::from(Duration::from_secs(10)).await;
         };
-        crate::meter::started();
+        crate::meter::started(active.attempt);
         if post_processing {
             use crate::notifications::{events, Kind};
             if events::from_job(&self.env, &db, &active, Kind::Processing)

@@ -20,6 +20,7 @@ pub struct Meter {
     pub wire_bytes: Cell<u64>,
     pub wire_ms: Cell<u64>,
     pub started_ms: Cell<Option<u64>>,
+    pub attempt: Cell<u32>,
     pub first_output_ms: Cell<Option<u64>>,
 }
 
@@ -82,8 +83,11 @@ pub fn wire(bytes: u64, ms: u64) {
     });
 }
 
-pub fn started() {
-    with(|meter| meter.started_ms.set(Some(now())));
+pub fn started(attempt: u32) {
+    with(|meter| {
+        meter.started_ms.set(Some(now()));
+        meter.attempt.set(attempt);
+    });
 }
 
 pub fn output(bytes: u64) {

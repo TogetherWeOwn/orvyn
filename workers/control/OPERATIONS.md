@@ -504,13 +504,18 @@ them with Cloudflare analytics:
 - service and Durable Object CPU comes from the job's time window, because only
   one job runs at a time.
 
-A step that the runtime stops at the CPU limit cannot record itself.
+A step that the runtime stops at the CPU limit cannot record itself. A receipt
+write that takes longer than two seconds is dropped so it never holds a
+finished step open. Job data points are written when cleanup records the
+finish time; held jobs are not counted until they finish.
 
 With the `METRICS` Analytics Engine binding, control writes one data point per
 finished job (`blob1 = 'job'`). It also writes one per HTTP request
 (`blob1 = 'route'`) with the route label, wall time, D1 queries and status.
-Route labels replace path segments that contain digits or capitals with
-`:id`. Without the binding, receipts still accumulate in D1.
+Route labels use known route words only. Other path segments become `:id`, and
+unknown compatibility modes become `other`. The D1 count covers the request
+itself, not work it defers with `waitUntil`. Without the binding, receipts
+still accumulate in D1.
 
 ## Media duplicate policy
 

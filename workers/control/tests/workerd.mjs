@@ -764,6 +764,7 @@ try {
     "0016_media_duplicates.sql",
     "0017_failed_outputs.sql",
     "0018_history_deletion.sql",
+    "0019_stage_receipts.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));

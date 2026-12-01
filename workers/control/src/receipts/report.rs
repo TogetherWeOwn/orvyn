@@ -19,8 +19,84 @@ pub fn stage(phase: &str) -> &'static str {
     }
 }
 
-pub const JOB_COLUMNS: &str =
-    "id, attempt, state, bytes, created, finished, started_at_ms, benchmark_download_bytes";
+/// Selects jobs from `{jobs}` (a subquery over `jobs`) with their current attempt's stage rows,
+/// in one statement so a concurrent completion cannot pair a job with another attempt's stages.
+pub fn joined_query(jobs: &str) -> String {
+    format!(
+        "SELECT j.id, j.attempt, j.state, j.bytes, j.created, j.finished, j.started_at_ms,
+           j.benchmark_download_bytes, s.stage, s.steps, s.failed_steps, s.bytes AS stage_bytes,
+           s.wall_ms, s.d1_queries, s.service_calls, s.wire_bytes, s.wire_ms, s.first_ms, s.last_ms,
+           s.first_output_ms
+         FROM ({jobs}) AS j
+         LEFT JOIN job_stage_receipts AS s ON s.job_id = j.id AND s.attempt = j.attempt
+         ORDER BY j.finished DESC, j.sequence DESC, s.stage"
+    )
+}
+
+#[derive(Deserialize)]
+pub struct JoinedRow {
+    id: String,
+    attempt: u32,
+    state: String,
+    bytes: u64,
+    created: u64,
+    finished: Option<u64>,
+    started_at_ms: Option<u64>,
+    benchmark_download_bytes: Option<u64>,
+    stage: Option<String>,
+    steps: Option<u64>,
+    failed_steps: Option<u64>,
+    stage_bytes: Option<u64>,
+    wall_ms: Option<u64>,
+    d1_queries: Option<u64>,
+    service_calls: Option<u64>,
+    wire_bytes: Option<u64>,
+    wire_ms: Option<u64>,
+    first_ms: Option<u64>,
+    last_ms: Option<u64>,
+    first_output_ms: Option<u64>,
+}
+
+/// Groups joined rows into jobs (in query order) and their stage rows.
+pub fn group(rows: Vec<JoinedRow>) -> Vec<(JobRow, Vec<StageRow>)> {
+    let mut jobs: Vec<(JobRow, Vec<StageRow>)> = Vec::new();
+    for row in rows {
+        if jobs.last().is_none_or(|(job, _)| job.id != row.id) {
+            jobs.push((
+                JobRow {
+                    id: row.id.clone(),
+                    attempt: row.attempt,
+                    state: row.state.clone(),
+                    bytes: row.bytes,
+                    created: row.created,
+                    finished: row.finished,
+                    started_at_ms: row.started_at_ms,
+                    benchmark_download_bytes: row.benchmark_download_bytes,
+                },
+                Vec::new(),
+            ));
+        }
+        if let (Some(stage), Some((job, stages))) = (row.stage, jobs.last_mut()) {
+            stages.push(StageRow {
+                job_id: job.id.clone(),
+                attempt: job.attempt,
+                stage,
+                steps: row.steps.unwrap_or(0),
+                failed_steps: row.failed_steps.unwrap_or(0),
+                bytes: row.stage_bytes.unwrap_or(0),
+                wall_ms: row.wall_ms.unwrap_or(0),
+                d1_queries: row.d1_queries.unwrap_or(0),
+                service_calls: row.service_calls.unwrap_or(0),
+                wire_bytes: row.wire_bytes.unwrap_or(0),
+                wire_ms: row.wire_ms.unwrap_or(0),
+                first_ms: row.first_ms.unwrap_or(0),
+                last_ms: row.last_ms.unwrap_or(0),
+                first_output_ms: row.first_output_ms,
+            });
+        }
+    }
+    jobs
+}
 
 #[derive(Deserialize)]
 pub struct JobRow {
@@ -134,15 +210,122 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
     })
 }
 
-/// Labels a request path for attribution. Segments with digits or capitals are identifiers.
+const MODES: &[&str] = &[
+    "add_all_orphan",
+    "add_orphan",
+    "addfile",
+    "addurl",
+    "auth",
+    "cancel_pp",
+    "change_cat",
+    "change_opts",
+    "config",
+    "create_backup",
+    "del_config",
+    "delete_all_orphan",
+    "delete_orphan",
+    "disconnect",
+    "eval_sort",
+    "fullstatus",
+    "get_cats",
+    "get_config",
+    "get_files",
+    "get_scripts",
+    "history",
+    "move_nzf_bulk",
+    "pause",
+    "pause_pp",
+    "queue",
+    "reset_quota",
+    "restart",
+    "resume",
+    "resume_pp",
+    "retry",
+    "retry_all",
+    "rss_now",
+    "server_stats",
+    "set_config",
+    "set_config_default",
+    "set_pause",
+    "showlog",
+    "sort",
+    "status",
+    "switch",
+    "test_email",
+    "test_indexer",
+    "test_prowl",
+    "test_pushbullet",
+    "test_pushover",
+    "test_server",
+    "translate",
+    "unblock_server",
+    "version",
+    "warnings",
+];
+
+const WORDS: &[&str] = &[
+    "activity",
+    "admin",
+    "api",
+    "app.css",
+    "app.js",
+    "audit",
+    "backup",
+    "benchmarks",
+    "caps",
+    "categories",
+    "configuration",
+    "control",
+    "credentials",
+    "dashboard",
+    "diagnostics",
+    "es.json",
+    "event",
+    "export",
+    "failed-output",
+    "feeds",
+    "full",
+    "grab",
+    "import",
+    "inbox",
+    "indexers",
+    "jobs",
+    "media-client",
+    "notifications",
+    "output",
+    "poll",
+    "post-processing-pause",
+    "preview",
+    "purge",
+    "quota",
+    "receipts",
+    "release",
+    "rename",
+    "reset",
+    "restore",
+    "retry",
+    "retry-index",
+    "run",
+    "scan",
+    "search",
+    "selection",
+    "server-stats",
+    "servers",
+    "settings",
+    "settings-lock",
+    "speedlimit",
+    "submit",
+    "test",
+    "translations",
+    "warnings",
+    "webhooks",
+];
+
+/// Labels a request path for attribution from fixed route words only, so request data never
+/// reaches analytics. Any other segment becomes `:id`; an unknown mode becomes `other`.
 pub fn route_label(path: &str, mode: Option<&str>) -> String {
     if path == "/api" {
-        let mode: String = mode
-            .unwrap_or("")
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-            .take(32)
-            .collect();
+        let mode = mode.filter(|mode| MODES.contains(mode)).unwrap_or("other");
         return format!("/api?mode={mode}");
     }
     let mut label = String::new();
@@ -152,19 +335,12 @@ pub fn route_label(path: &str, mode: Option<&str>) -> String {
         .take(6)
     {
         label.push('/');
-        if segment.len() > 40
-            || segment
-                .chars()
-                .any(|ch| ch.is_ascii_digit() || ch.is_ascii_uppercase() || !ch.is_ascii())
-        {
-            label.push_str(":id");
-        } else {
-            label.extend(
-                segment
-                    .chars()
-                    .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')),
-            );
-        }
+        label.push_str(
+            WORDS
+                .iter()
+                .find(|word| **word == segment)
+                .unwrap_or(&":id"),
+        );
     }
     if label.is_empty() {
         label.push('/');
@@ -188,7 +364,12 @@ mod tests {
             "/api/jobs/failed-output/:id/:id"
         );
         assert_eq!(route_label("/api", Some("queue")), "/api?mode=queue");
-        assert_eq!(route_label("/api", Some("a b/c")), "/api?mode=abc");
+        assert_eq!(route_label("/api", Some("apikey123")), "/api?mode=other");
+        assert_eq!(route_label("/api/jobs/secretvalue", None), "/api/jobs/:id");
+        assert_eq!(
+            route_label("/translations/es.json", None),
+            "/translations/es.json"
+        );
         assert_eq!(route_label("", None), "/");
         assert_eq!(route_label("/app.js", None), "/app.js");
     }
@@ -244,6 +425,33 @@ mod tests {
         assert_eq!(value["rates"]["fetch_mb_s"], 2.0);
         assert_eq!(value["rates"]["origin_mb_s_per_connection"], 4.2);
         assert!(value["stages"]["publish"].get("wire_ms").is_none());
+    }
+
+    #[test]
+    fn groups_joined_rows_by_job() {
+        let rows: Vec<JoinedRow> = serde_json::from_value(json!([
+            {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished": 9,
+             "started_at_ms": null, "benchmark_download_bytes": null, "stage": "fetch", "steps": 3,
+             "failed_steps": 1, "stage_bytes": 4, "wall_ms": 7, "d1_queries": 8, "service_calls": 2,
+             "wire_bytes": 6, "wire_ms": 1, "first_ms": 10, "last_ms": 20, "first_output_ms": null},
+            {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished": 9,
+             "started_at_ms": null, "benchmark_download_bytes": null, "stage": "verify", "steps": 1,
+             "failed_steps": 0, "stage_bytes": 4, "wall_ms": 3, "d1_queries": 2, "service_calls": 1,
+             "wire_bytes": 0, "wire_ms": 0, "first_ms": 21, "last_ms": 24, "first_output_ms": null},
+            {"id": "job-a", "attempt": 0, "state": "completed", "bytes": 1, "created": 1, "finished": 8,
+             "started_at_ms": 1000, "benchmark_download_bytes": 1, "stage": null, "steps": null,
+             "failed_steps": null, "stage_bytes": null, "wall_ms": null, "d1_queries": null,
+             "service_calls": null, "wire_bytes": null, "wire_ms": null, "first_ms": null,
+             "last_ms": null, "first_output_ms": null}
+        ]))
+        .unwrap();
+        let jobs = group(rows);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((jobs[0].0.id.as_str(), jobs[0].1.len()), ("job-b", 2));
+        let value = receipt(&jobs[0].0, &jobs[0].1, Some(9_000));
+        assert_eq!(value["stages"]["fetch"]["failed_steps"], 1);
+        assert_eq!(value["totals"]["d1_queries"], 10);
+        assert_eq!((jobs[1].0.id.as_str(), jobs[1].1.len()), ("job-a", 0));
     }
 
     #[test]

@@ -23,7 +23,8 @@ crons = ["*/15 * * * *"]
 
 [limits]
 cpu_ms = 300000
-subrequests = 100000
+# Workflow instances share this budget across steps; receipts add one D1 write per step.
+subrequests = 1000000
 
 [build]
 cwd = "workers/control"

@@ -1006,15 +1006,7 @@ impl QueueCoordinator {
                         u8::from(retained).into(),
                     ],
                 )?;
-                let results = db.0.batch(vec![parent, nested]).await?;
-                let ended = results
-                    .first()
-                    .and_then(|result| result.meta().ok().flatten())
-                    .and_then(|meta| meta.changes)
-                    .is_some_and(|changes| changes > 0);
-                if ended {
-                    crate::receipts::finished(&self.env, db, &job.id).await;
-                }
+                db.0.batch(vec![parent, nested]).await?;
                 if nested_jobs > 0 {
                     self.sort_on_arrival(db, &config::current(&self.env, db).await?)
                         .await?;
@@ -1199,7 +1191,15 @@ impl QueueCoordinator {
                     u8::from(held).into(),
                 ],
             )?);
-            db.0.batch(statements).await?;
+            let results = db.0.batch(statements).await?;
+            let first_finish = results
+                .last()
+                .and_then(|result| result.meta().ok().flatten())
+                .and_then(|meta| meta.changes)
+                .is_some_and(|changes| changes > 0);
+            if first_finish && !held && job.started == 1 && job.finished.is_none() {
+                crate::receipts::finished(&self.env, db, id, finished / 1_000 * 1_000).await;
+            }
         } else {
             for entry in uploads {
                 if let Some(upload) = entry.upload_id {
