@@ -822,6 +822,14 @@ try {
   await arr("set_config", { section: "misc", keyword: "log_level", value: "info" });
   await arr("set_config", { section: "misc", keyword: "api_logging", value: "1" });
   await arr("set_config", { section: "misc", keyword: "api_warnings", value: "true" });
+  const unsupportedXml = await request("/api?mode=unknown_fixture_mode&output=xml", {
+    headers: { "X-API-Key": key },
+  });
+  assert.equal(unsupportedXml.status, 400);
+  assert.match(await unsupportedXml.text(), /<status>False<\/status>/);
+  await until(() => db.prepare(
+    "SELECT hits FROM diagnostic_events WHERE event = 'compatibility_api' AND status = 400",
+  ).first("hits"));
   const denied = await request("/api?mode=get_config&apikey=redaction-fixture");
   assert.equal(denied.status, 401);
   const warning = await until(async () =>
