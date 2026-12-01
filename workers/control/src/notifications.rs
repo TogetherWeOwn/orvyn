@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use worker::{Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result};
+use worker::{Env, Headers, Method, Result};
 
 use crate::{config, error, integrations, outbound};
 
@@ -381,6 +381,7 @@ fn form(fields: &[(&str, &str)]) -> String {
 
 pub async fn send(
     env: &Env,
+    http: outbound::Client<'_>,
     target: &Target,
     priority: i8,
     id: &str,
@@ -483,14 +484,9 @@ pub async fn send(
         return Err(error("invalid notification endpoint"));
     }
     headers.set("content-type", content_type)?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_redirect(RequestRedirect::Manual)
-        .with_body(Some(body.into()));
     integrations::timed(async {
-        let response = Fetch::Request(Request::new_with_init(url, &init)?)
-            .send()
+        let response = http
+            .send(url, Method::Post, headers, body.as_bytes())
             .await?;
         Ok((200..300).contains(&response.status_code()))
     })

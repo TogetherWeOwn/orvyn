@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::JsFuture;
-use worker::{Delay, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Response, Result};
+use worker::{Delay, Env, Method, Request, Response, Result};
 
 use crate::{
     api::{clean_name, decode_index, failure, fetch_index, new_job, success},
@@ -325,9 +325,9 @@ fn feed_category<'a>(
         .unwrap_or("default")
 }
 
-async fn fetch_source(url: &str) -> Result<Vec<FeedItem>> {
+async fn fetch_source(http: outbound::Client<'_>, url: &str) -> Result<Vec<FeedItem>> {
     timed(async {
-        let (base, mut response) = outbound::get(url).await?;
+        let (base, mut response) = http.get(url).await?;
         let bytes = bounded(response.stream()?, MAX_FEED_BYTES).await?;
         let xml = std::str::from_utf8(&bytes).map_err(|_| error("feed must be UTF-8"))?;
         items(xml, &base)
@@ -335,14 +335,14 @@ async fn fetch_source(url: &str) -> Result<Vec<FeedItem>> {
     .await
 }
 
-async fn fetch_feed(feed: &Feed) -> Result<(Vec<FeedItem>, usize)> {
+async fn fetch_feed(http: outbound::Client<'_>, feed: &Feed) -> Result<(Vec<FeedItem>, usize)> {
     let cleanup = config::feed_pattern(&feed.title_cleanup).map_err(error)?;
     let mut items = Vec::new();
     let mut identities = HashSet::new();
     let mut links = HashSet::new();
     let mut unavailable = 0;
     for url in std::iter::once(&feed.url).chain(&feed.alternate_urls) {
-        let Ok(entries) = fetch_source(url).await else {
+        let Ok(entries) = fetch_source(http, url).await else {
             unavailable += 1;
             continue;
         };
@@ -395,7 +395,7 @@ pub(crate) fn source_job_id(source: &str, item: &[u8]) -> String {
 }
 
 async fn preview_feed(settings: &Settings, feed: &Feed) -> Result<Value> {
-    let (items, unavailable_sources) = fetch_feed(feed).await?;
+    let (items, unavailable_sources) = fetch_feed(outbound::Client::new(settings), feed).await?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
     let entries: Vec<_> = items
@@ -512,7 +512,7 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
             if input.id.len() != 43 {
                 return failure("Select an entry from the saved feed preview", 400);
             }
-            let Ok((items, _)) = fetch_feed(feed).await else {
+            let Ok((items, _)) = fetch_feed(outbound::Client::new(&settings), feed).await else {
                 return failure("Could not read the saved RSS or Atom feed", 502);
             };
             let Some(item) = items
@@ -522,7 +522,9 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
             else {
                 return failure("Entry is no longer in the feed preview", 404);
             };
-            let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
+            let Ok((filename, bytes)) =
+                timed(fetch_index(outbound::Client::new(&settings), &item.link)).await
+            else {
                 return failure("Could not download the selected NZB", 502);
             };
             let Ok((filename, bytes)) =
@@ -575,7 +577,7 @@ async fn poll_feed(
     feed: &Feed,
 ) -> Result<()> {
     let feed_id = feed_id(feed);
-    let (items, _) = fetch_feed(feed).await?;
+    let (items, _) = fetch_feed(outbound::Client::new(settings), feed).await?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
     let mut fetched = 0;
@@ -614,7 +616,9 @@ async fn poll_feed(
             continue;
         };
         fetched += 1;
-        let Ok((filename, bytes)) = timed(fetch_index(&item.link)).await else {
+        let Ok((filename, bytes)) =
+            timed(fetch_index(outbound::Client::new(settings), &item.link)).await
+        else {
             continue;
         };
         let Ok((filename, bytes)) =
@@ -743,7 +747,7 @@ struct Delivery {
     attempts: u8,
 }
 
-pub async fn deliver(env: &Env, db: &Db) -> Result<bool> {
+pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
     let next: Option<Delivery> =
         db.0.prepare(
             "SELECT job_id, attempt, hook, sealed, payload, attempts, next_attempt FROM webhook_deliveries
@@ -763,7 +767,9 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<bool> {
             .await?
             .is_some());
     };
-    let delivered = send_notification(env, db, &next).await.unwrap_or(false);
+    let delivered = send_notification(env, db, outbound::Client::new(settings), &next)
+        .await
+        .unwrap_or(false);
     let attempts = next.attempts + 1;
     // The old outbox remains readable while Workers from before the migration drain.
     let (table, key) = if next.payload.is_some() {
@@ -808,7 +814,12 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<bool> {
     Ok(true)
 }
 
-async fn send_notification(env: &Env, db: &Db, next: &Delivery) -> Result<bool> {
+async fn send_notification(
+    env: &Env,
+    db: &Db,
+    http: outbound::Client<'_>,
+    next: &Delivery,
+) -> Result<bool> {
     let settings = config::decode(env, Some(next.sealed.clone()))?;
     let hook = settings
         .webhooks
@@ -829,7 +840,7 @@ async fn send_notification(env: &Env, db: &Db, next: &Delivery) -> Result<bool> 
             .ok_or_else(|| error("missing notification job"))?;
         job_payload(&job, &settings, job.finished.unwrap_or(job.created) * 1_000).to_string()
     };
-    send(hook, &key, payload).await
+    send(http, hook, &key, payload).await
 }
 
 pub fn job_payload(job: &Job, settings: &Settings, finished: u64) -> Value {
@@ -859,7 +870,11 @@ pub struct WebhookTest {
     pub event: Option<WebhookEvent>,
 }
 
-pub async fn test_webhook(hook: &Webhook, event: Option<WebhookEvent>) -> Result<bool> {
+pub async fn test_webhook(
+    http: outbound::Client<'_>,
+    hook: &Webhook,
+    event: Option<WebhookEvent>,
+) -> Result<bool> {
     let event = event.unwrap_or(if hook.sends(WebhookEvent::Completed) {
         WebhookEvent::Completed
     } else {
@@ -877,7 +892,7 @@ pub async fn test_webhook(hook: &Webhook, event: Option<WebhookEvent>) -> Result
     if event == WebhookEvent::Failed {
         payload["failure"] = json!("Webhook test event");
     }
-    send(hook, &id, payload.to_string()).await
+    send(http, hook, &id, payload.to_string()).await
 }
 
 fn timestamp(millis: u64) -> String {
@@ -945,24 +960,24 @@ pub(crate) async fn signature(secret: &str, payload: &str) -> Result<String> {
     Ok(format!("sha256={hex}"))
 }
 
-async fn send(hook: &Webhook, key: &str, payload: String) -> Result<bool> {
+async fn send(
+    http: outbound::Client<'_>,
+    hook: &Webhook,
+    key: &str,
+    payload: String,
+) -> Result<bool> {
     timed(async {
         if !outbound::valid_url(&hook.url) {
             return Err(error("invalid webhook URL"));
         }
-        let mut init = RequestInit::new();
         let headers = worker::Headers::new();
         headers.set("content-type", "application/json")?;
         headers.set("idempotency-key", key)?;
         if let Some(secret) = hook.secret.as_deref().filter(|secret| !secret.is_empty()) {
             headers.set("x-webhook-signature", &signature(secret, &payload).await?)?;
         }
-        init.with_method(Method::Post)
-            .with_redirect(RequestRedirect::Manual)
-            .with_headers(headers)
-            .with_body(Some(payload.into()));
-        let response = Fetch::Request(Request::new_with_init(&hook.url, &init)?)
-            .send()
+        let response = http
+            .send(&hook.url, Method::Post, headers, payload.as_bytes())
             .await?;
         Ok((200..300).contains(&response.status_code()))
     })

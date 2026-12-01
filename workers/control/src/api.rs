@@ -660,6 +660,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             if fields.get("selftest_host").is_none() {
                 settings.selftest_host.clone_from(&previous.selftest_host);
             }
+            if fields.get("outbound_proxy").is_none() {
+                settings.outbound_proxy.clone_from(&previous.outbound_proxy);
+            }
             if fields.get("propagation_delay_seconds").is_none() {
                 settings.propagation_delay_seconds = previous.propagation_delay_seconds;
             }
@@ -1021,7 +1024,7 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             let Some(hook) = settings.webhooks.iter().find(|hook| hook.name == test.name) else {
                 return failure("Unknown webhook", 404);
             };
-            if integrations::test_webhook(hook, test.event)
+            if integrations::test_webhook(crate::outbound::Client::new(&settings), hook, test.event)
                 .await
                 .unwrap_or(false)
             {
@@ -2495,8 +2498,11 @@ async fn upload_indexes(mut req: Request, params: &mut Params) -> Result<Vec<(St
     Ok(uploads)
 }
 
-pub(crate) async fn fetch_index(value: &str) -> Result<(String, Vec<u8>)> {
-    index_body(crate::outbound::get(value).await?).await
+pub(crate) async fn fetch_index(
+    http: crate::outbound::Client<'_>,
+    value: &str,
+) -> Result<(String, Vec<u8>)> {
+    index_body(http.get(value).await?).await
 }
 
 pub(crate) async fn index_body(

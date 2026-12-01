@@ -53,6 +53,7 @@ pub enum Error {
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod tunnel {
+    use std::net::IpAddr;
     use std::sync::Arc;
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -83,6 +84,19 @@ mod tunnel {
                 ServerName::DnsName(host) => host.as_ref().as_bytes(),
                 _ => unreachable!("origin validated as a DNS name"),
             }
+        }
+
+        pub(crate) fn for_tls(host: &str, port: u16) -> Result<Self, Error> {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if port == 0 {
+                    return Err(Error::InvalidOrigin);
+                }
+                return Ok(Self {
+                    name: ServerName::IpAddress(ip.into()),
+                    port,
+                });
+            }
+            Self::new(host, port)
         }
     }
 
@@ -137,6 +151,18 @@ mod tunnel {
         secure(stream, origin, config).await
     }
 
+    pub(crate) async fn connect_https<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        origin: Origin,
+        address: IpAddr,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<tokio_rustls::client::TlsStream<S>, Error> {
+        negotiate_address(&mut stream, &origin, Some(address), credentials).await?;
+        let mut config = tls_config()?;
+        config.alpn_protocols.push(b"http/1.1".to_vec());
+        secure(stream, origin, config).await
+    }
+
     pub(crate) async fn secure<S: AsyncRead + AsyncWrite + Unpin>(
         stream: S,
         origin: Origin,
@@ -151,6 +177,19 @@ mod tunnel {
     async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
         stream: &mut S,
         origin: &Origin,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<(), Error> {
+        let address = match origin.name {
+            ServerName::IpAddress(address) => Some(address.into()),
+            _ => None,
+        };
+        negotiate_address(stream, origin, address, credentials).await
+    }
+
+    async fn negotiate_address<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        origin: &Origin,
+        address: Option<IpAddr>,
         credentials: Option<&ProxyCredentials>,
     ) -> Result<(), Error> {
         let method = if credentials.is_some() { 2 } else { 0 };
@@ -183,10 +222,23 @@ mod tunnel {
             }
         }
 
-        let host = origin.domain();
-        let mut request = Vec::with_capacity(host.len() + 7);
-        request.extend_from_slice(&[5, 1, 0, 3, host.len() as u8]);
-        request.extend_from_slice(host);
+        let mut request = Vec::with_capacity(260);
+        request.extend_from_slice(&[5, 1, 0]);
+        match address {
+            Some(IpAddr::V4(address)) => {
+                request.push(1);
+                request.extend_from_slice(&address.octets());
+            }
+            Some(IpAddr::V6(address)) => {
+                request.push(4);
+                request.extend_from_slice(&address.octets());
+            }
+            None => {
+                let host = origin.domain();
+                request.extend_from_slice(&[3, host.len() as u8]);
+                request.extend_from_slice(host);
+            }
+        }
         request.extend_from_slice(&origin.port.to_be_bytes());
         write(stream, &request).await?;
 
@@ -370,6 +422,27 @@ mod tunnel {
                 ));
                 server.await.unwrap();
             }
+
+            #[tokio::test]
+            async fn https_connect_pins_the_address_and_requires_tls() {
+                let (stream, mut peer) = duplex(4096);
+                let server = tokio::spawn(async move {
+                    expect(&mut peer, &[5, 1, 0]).await;
+                    peer.write_all(&[5, 0]).await.unwrap();
+                    expect(&mut peer, &[5, 1, 0, 1, 8, 8, 4, 4, 1, 187]).await;
+                    peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    assert_eq!(peer.read_u8().await.unwrap(), 22);
+                    peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                });
+                let origin = Origin::for_tls("origin.test", 443).unwrap();
+                assert!(matches!(
+                    connect_https(stream, origin, "8.8.4.4".parse().unwrap(), None).await,
+                    Err(Error::Tls)
+                ));
+                server.await.unwrap();
+            }
         }
     }
 }
@@ -377,4 +450,4 @@ mod tunnel {
 #[cfg(target_arch = "wasm32")]
 pub use tunnel::Tls13Cipher;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use tunnel::{connect, secure, tls_config, tls_config_for, Origin};
+pub(crate) use tunnel::{connect, connect_https, secure, tls_config, tls_config_for, Origin};

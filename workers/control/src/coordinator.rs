@@ -495,7 +495,12 @@ impl QueueCoordinator {
                     .await
             }
         };
-        let (filename, bytes) = match integrations::timed(api::fetch_index(&options.url)).await {
+        let (filename, bytes) = match integrations::timed(api::fetch_index(
+            crate::outbound::Client::new(settings),
+            &options.url,
+        ))
+        .await
+        {
             Ok(index) => index,
             Err(_) if lease.1 >= 3 => {
                 return self
@@ -737,7 +742,7 @@ impl QueueCoordinator {
             ))
             .await?;
         }
-        let pending_notifications = integrations::deliver(&self.env, db).await?;
+        let pending_notifications = integrations::deliver(&self.env, db, &settings).await?;
         let polled = integrations::poll(self, &self.env, db, &settings).await?;
         let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
             Ok(pending) => pending,
@@ -1192,6 +1197,7 @@ impl QueueCoordinator {
             return Ok(true);
         }
         let r2 = R2Store(self.env.bucket("COMPLETED")?);
+        let current;
         let s3 = if objects
             .iter()
             .any(|entry| !entry.object_key.starts_with(FAILED_PREFIX))
@@ -1199,10 +1205,13 @@ impl QueueCoordinator {
             let settings = crate::config::snapshot(&self.env, db, id).await?;
             match settings.destination {
                 crate::config::Destination::R2 => None,
-                crate::config::Destination::S3 { external } => Some(S3Store::new(
-                    external.config().map_err(|e| error(e.to_string()))?,
-                    WorkerHttp,
-                )),
+                crate::config::Destination::S3 { external } => {
+                    current = config::current(&self.env, db).await?;
+                    Some(S3Store::new(
+                        external.config().map_err(|e| error(e.to_string()))?,
+                        WorkerHttp(crate::outbound::Client::new(&current)),
+                    ))
+                }
             }
         } else {
             None
