@@ -219,8 +219,9 @@ const calls = [];
 const statCalls = [];
 const notifications = [];
 const throttleTimes = [];
-let peerFetches = 0;
-let peakPeerFetches = 0;
+const peerBatchRequests = [];
+let activePeerBatches = 0;
+let peakPeerBatches = 0;
 let quotaRaceCharged;
 let quotaRaceOpen = false;
 const rejectedFeedItems = [];
@@ -268,10 +269,11 @@ async function articles(request) {
     return new Response("Provider transfer quota is reached", { status: 423 });
   }
   if (ids.some((id) => id.startsWith("<peer-"))) {
-    peerFetches += 1;
-    peakPeerFetches = Math.max(peakPeerFetches, peerFetches);
+    peerBatchRequests.push([server, ids.length]);
+    activePeerBatches += 1;
+    peakPeerBatches = Math.max(peakPeerBatches, activePeerBatches);
     await setTimeout(50);
-    peerFetches -= 1;
+    activePeerBatches -= 1;
   }
   if (stat || ids.includes("<download-raw>")) {
     if (stat) for (const id of ids) statCalls.push([id, server]);
@@ -1898,6 +1900,7 @@ try {
   assert.equal(skippedResult.status, "Failed");
   assert.match(skippedResult.fail_message, /provider errors prevented confirming/);
   assert.ok(rejectedCooldownBatches > 0, "the primary must reject the batched request during cooldown");
+  assert.ok(rejectedCooldownBatches <= 4, "check cooldown once per Workflow attempt, including the three retries");
   const skippedRequests = calls.filter(([id]) => id === "<policy-cooldown-15>");
   assert.ok(skippedRequests.length > 0, "the backup must try the skipped article");
   assert.ok(skippedRequests.every(([, server]) => server === 0), "only the backup may attempt the last article");
@@ -3065,8 +3068,9 @@ try {
   })).nzo_ids[0];
   assert.equal((await finished(peer)).status, "Completed");
   assert.equal((await api("/api/admin")).quota_used_bytes, 24);
-  assert.equal(peakPeerFetches, 4);
-  assert.deepEqual(new Set(calls.filter(([id]) => id.startsWith("<peer-")).map(([, server]) => server)), new Set([0, 1]));
+  assert.equal(peakPeerBatches, 2, "both provider batches must run concurrently");
+  assert.deepEqual(peerBatchRequests.sort(([left], [right]) => left - right), [[0, 4], [1, 4]],
+    "send one four-article batch to each provider");
   backupProvider.enabled = false;
   transferSettings.download.parallel_peers = false;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });
