@@ -1,0 +1,692 @@
+"""Offline tests: python3 -m unittest discover -s ops/prodproof"""
+
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path
+import shutil
+import socket
+import tempfile
+import threading
+import unittest
+from zipfile import ZipFile
+
+import cloud
+import deployment
+import fixtures
+import origin
+import prodproof
+import proof
+import triage
+import watch
+
+
+def ydecode(lines):
+    out, escape = bytearray(), False
+    for line in lines:
+        if line.startswith(b".."):
+            line = line[1:]
+        for byte in line:
+            if escape:
+                out.append((byte - 64 - 42) & 255)
+                escape = False
+            elif byte == 61:
+                escape = True
+            else:
+                out.append((byte - 42) & 255)
+    return bytes(out)
+
+
+class DeploymentTest(unittest.TestCase):
+    def test_production_and_staging_come_from_wrangler(self):
+        production, staging = deployment.load("production"), deployment.load("staging")
+        self.assertEqual(len(set(production.scripts)), 3)
+        self.assertEqual(len(set(production.scripts) | set(staging.scripts)), 6)
+        self.assertTrue(production.database_id)
+        self.assertIsNone(staging.database_id)
+        self.assertNotEqual(production.staging_bucket, staging.staging_bucket)
+        self.assertNotEqual(production.completed_bucket, staging.completed_bucket)
+        self.assertNotEqual(production.workflow, staging.workflow)
+        self.assertTrue(production.route_host)
+        self.assertIsNone(staging.route_host)
+        self.assertEqual(production.base_path, staging.base_path)
+
+    def test_secret_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / "a.env"
+            env.write_text("# note\nexport TOKEN='abc'\nOTHER=x=y\n")
+            doc = Path(tmp) / "a.json"
+            doc.write_text('{"key": "v"}')
+            self.assertEqual(deployment.secret({"file": str(env), "key": "TOKEN"}), "abc")
+            self.assertEqual(deployment.secret({"file": str(env), "key": "OTHER"}), "x=y")
+            self.assertEqual(deployment.secret({"file": str(doc), "json": "key"}), "v")
+            self.assertIsNone(deployment.optional_secret({"file": str(Path(tmp) / "gone"), "key": "K"}))
+
+
+class SigV4Test(unittest.TestCase):
+    # Published AWS Signature Version 4 examples for Amazon S3.
+    KEY, SECRET = "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    WHEN = datetime(2013, 5, 24, tzinfo=timezone.utc)
+
+    def test_get_object_vector(self):
+        headers = cloud.sign_v4("GET", "https://examplebucket.s3.amazonaws.com/test.txt", {"Range": "bytes=0-9"},
+                                cloud.EMPTY, self.KEY, self.SECRET, "us-east-1", now=self.WHEN)
+        self.assertTrue(headers["authorization"].endswith(
+            "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"))
+
+    def test_list_objects_vector(self):
+        headers = cloud.sign_v4("GET", "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J", {},
+                                cloud.EMPTY, self.KEY, self.SECRET, "us-east-1", now=self.WHEN)
+        self.assertTrue(headers["authorization"].endswith(
+            "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"))
+
+
+class FixtureTest(unittest.TestCase):
+    def test_zip_is_deterministic_and_matches_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = fixtures.build("zip", Path(tmp) / "a")
+            second = fixtures.build("zip", Path(tmp) / "b")
+            self.assertEqual(first, second)
+            [archive] = Path(tmp, "a").glob("*.zip")
+            with ZipFile(archive) as reader:
+                for member in first["members"]:
+                    data = reader.read(member["path"])
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), member["sha256"])
+                    self.assertEqual(len(data), member["bytes"])
+
+    @unittest.skipUnless(shutil.which("par2"), "par2 not installed")
+    def test_repair_case_is_damaged_and_repairable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "r"
+            manifest = fixtures.build("repair", directory)
+            [archive] = directory.glob("*.zip")
+            with ZipFile(archive) as reader:
+                self.assertIsNotNone(reader.testzip())
+            import subprocess
+            subprocess.run(["par2", "repair", "-q", "-q", next(directory.glob("*.par2")).name], cwd=directory,
+                           check=True, stdout=subprocess.DEVNULL)
+            with ZipFile(archive) as reader:
+                for member in manifest["members"]:
+                    self.assertEqual(hashlib.sha256(reader.read(member["path"])).hexdigest(), member["sha256"])
+
+
+class OriginTest(unittest.TestCase):
+    def test_nntp_round_trip_returns_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "fixture"
+            source.mkdir()
+            data = bytes(range(256)) * 9000 + b"=\r\n.\x00" * 1000
+            (source / "x.bin").write_bytes(data)
+            nzb = Path(tmp) / "x.nzb"
+            items = origin.publish(source, nzb, token="t")
+            server = origin.Origin(("127.0.0.1", 0), items, "u", "p", connections=2)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with socket.create_connection(server.server_address, timeout=10) as conn:
+                    reader = conn.makefile("rb")
+                    self.assertTrue(reader.readline().startswith(b"201"))
+
+                    def command(line):
+                        conn.sendall(line + b"\r\n")
+                        return reader.readline()
+
+                    self.assertTrue(command(b"BODY <t.0.1@fixture.invalid>").startswith(b"480"))
+                    command(b"AUTHINFO USER u")
+                    self.assertTrue(command(b"AUTHINFO PASS p").startswith(b"281"))
+                    self.assertTrue(command(b"STAT <missing@fixture.invalid>").startswith(b"430"))
+                    out = bytearray()
+                    for number in range(1, len(items) + 1):
+                        self.assertTrue(command(f"BODY <t.0.{number}@fixture.invalid>".encode()).startswith(b"222"))
+                        lines = []
+                        while (line := reader.readline()) != b".\r\n":
+                            lines.append(line.rstrip(b"\r\n"))
+                        self.assertTrue(lines[0].startswith(b"=ybegin") and lines[-1].startswith(b"=yend"))
+                        out += ydecode(lines[2:-1])
+                    self.assertEqual(bytes(out), data)
+                self.assertEqual(server.stats["served"], len(items))
+                self.assertEqual(server.stats["missing"], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertIn(b"t.0.1@fixture.invalid", nzb.read_bytes())
+
+
+class TriageTest(unittest.TestCase):
+    def test_rules(self):
+        cases = {
+            ("lock", "another acceptance run holds /tmp/x"): "wait",
+            ("preflight", "worker-a serves [(100, 'abc')] instead of 100% def"): "wait",
+            ("terminal", "GET /api: HTTP 401"): "credentials",
+            ("terminal", "repair failed: Worker exceeded CPU time limit"): "platform-limit",
+            ("readback", "zip: SHA-256 mismatch"): "regression",
+            ("cleanup_audit", "leftovers {...}"): "regression",
+            ("watch", "invocation analytics unavailable"): "transient",
+            ("submit", "URLError: timed out"): "transient",
+            ("publish", "CalledProcessError: lego"): "harness",
+        }
+        for (step, reason), expected in cases.items():
+            self.assertEqual(triage.classify({"step": step, "reason": reason})["class"], expected, (step, reason))
+        self.assertEqual(triage.classify({"step": "other", "reason": "odd"})["class"], "unknown")
+
+
+class ReceiptTest(unittest.TestCase):
+    def test_phase_durations(self):
+        audit = [{"state": "completed", "phase": "Completed", "at": 130},
+                 {"state": "active", "phase": "Downloading", "at": 100},
+                 {"state": "queued", "phase": "Waiting", "at": 90}]
+        self.assertEqual([(p["phase"], p["seconds"]) for p in proof.phases(audit)],
+                         [("Waiting", 10), ("Downloading", 30), ("Completed", None)])
+
+    def test_verdict_line(self):
+        receipt = {"ok": True, "command": "run", "target": "production", "sha": "a" * 40, "path": "/r.json",
+                   "proof": {"jobs": {"zip": {"seconds": 41, "cleanup": {}}}, "sha256": {"matched": 2, "expected": 2},
+                             "cleanup_errors": []},
+                   "watch": {"minutes": 30, "probe_failures": [], "workers": {"errors": 0}}}
+        self.assertEqual(prodproof.verdict(receipt),
+                         "PASS prodproof run production aaaaaaaaaaaa cases=zip sha256=2/2 cleanup=clean "
+                         "slowest=41s watch=30m:0probe-fail:0err receipt=/r.json")
+        receipt.update(ok=False, failure={"step": "readback", "reason": "zip: SHA-256\nmismatch"},
+                       triage={"class": "regression"})
+        self.assertIn('step=readback class=regression "zip: SHA-256 mismatch"', prodproof.verdict(receipt))
+
+    def test_watch_summary_ignores_disconnects(self):
+        rows = [{"dimensions": {"scriptName": "a", "status": "success"}, "sum": {"requests": 9}},
+                {"dimensions": {"scriptName": "a", "status": "clientDisconnected"}, "sum": {"requests": 2}},
+                {"dimensions": {"scriptName": "b", "status": "exceededResources"}, "sum": {"requests": 1}}]
+        summary = watch.summarize(rows)
+        self.assertEqual(summary["errors"], 1)
+        self.assertEqual(summary["unexpected"], [{"script": "b", "status": "exceededResources", "requests": 1}])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects = {}
+
+    def list(self, bucket, prefix):
+        return {k: len(v) for (b, k), v in self.objects.items() if b == bucket and k.startswith(prefix)}
+
+    def uploads(self, bucket, prefix):
+        return []
+
+    def folders(self, bucket):
+        return sorted({k.split("/", 1)[0] + "/" for (b, k) in self.objects if b == bucket and "/" in k})
+
+    def sha256(self, bucket, key):
+        data = self.objects[(bucket, key)]
+        return len(data), hashlib.sha256(data).hexdigest()
+
+    def delete(self, bucket, key):
+        self.objects.pop((bucket, key), None)
+
+
+class FakeWorld:
+    """A deployed target that completes every job, publishing the fixture members."""
+
+    def __init__(self, plan, corrupt=False, leave_staging=False, extra_file=False,
+                 crash_after_submit=False):
+        self.plan, self.corrupt, self.leave_staging = plan, corrupt, leave_staging
+        self.extra_file, self.crash_after_submit = extra_file, crash_after_submit
+        self.s3, self.jobs, self.calls, self.paused = FakeS3(), {}, [], 0
+        self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
+        self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
+        self.url = "https://control.example"
+        self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
+                       "servers": [{"host": "real", "port": 563, "enabled": True}],
+                       "download": {"preflight": True, "minimum_completion_percent": 100},
+                       "reject_duplicates": True, "reject_duplicate_names": True}
+        for key in proof.INTEGRATIONS:
+            self.config[key] = []
+
+    # Cloudflare
+    account = "acct"
+
+    def database_id(self, name):
+        return "db"
+
+    def bindings(self, script):
+        return self.bound or {"DB": "db", "STAGING": self.plan.staging_bucket,
+                              "COMPLETED": self.plan.completed_bucket}
+
+    def domains(self, service):
+        return {"control.example"}
+
+    def revoke_tokens(self, name, user=False):
+        self.calls.append(("revoke", name))
+
+    def serving(self, script):
+        return [("v1", 100, "a" * 40)]
+
+    def r2_grant(self, buckets, label):
+        from contextlib import nullcontext
+        return nullcontext(self.s3)
+
+    def sql(self, database, query, *params):
+        if "SELECT output_prefix" in query:
+            return [{"output_prefix": self.output_prefixes.get(params[0])}]
+        if "FROM jobs WHERE id" in query:
+            return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
+        if "staging_uploads" in query and self.leave_staging:
+            return [{"1": 1}]
+        if "FROM queue_control" in query:
+            return [{"paused": self.paused, "pause_until": None}]
+        if "started_at_ms" in query:
+            return [{"id": job} for job in self.foreign]
+        if query.lstrip().startswith("UPDATE jobs SET quota_epoch"):
+            self.jobs[params[0]]["quota_epoch"] = -1
+            return []
+        if "FROM completed_objects" in query and "object_key" in query:
+            return [{"object_key": key} for key in self.journaled.get(params[0], [])]
+        if "substr(name" in query:
+            return [{"id": job, "name": row["name"]} for job, row in self.jobs.items()
+                    if row["name"].startswith(params[1])]
+        return []
+
+    # Target
+    name = "staging"
+
+    @property
+    def deployment(self):
+        return self.plan
+
+    def settings(self):
+        import copy
+        return copy.deepcopy(self.config), "r1"
+
+    def save_settings(self, edit):
+        config, _ = self.settings()
+        if self.restore_conflict and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            raise RuntimeError("PUT /api/settings: HTTP 409")  # the restoring write conflicts
+        if self.before_configure and not any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.before_configure(config)
+        edit(config)
+        if self.configure_fault == "rejected" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.configure_fault = None
+            self.config["servers"][0]["enabled"] = False  # an operator edit wins the revision race
+            raise cloud.HttpError("PUT", "https://control.example/api/settings", 412)
+        if self.configure_fault == "lost" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.configure_fault = None
+            self.config = config
+            raise ConnectionError("PUT /api/settings: response lost")
+        self.calls.append(("settings", [s["host"] for s in config["servers"] if s["enabled"]]))
+        self.config = config
+
+    def json(self, path):
+        return {"post_processing_paused": False}
+
+    def mode(self, mode, method="GET", **params):
+        self.calls.append((mode, params.get("name")))
+        if mode == "queue" and params.get("name") is None:
+            return {"queue": {"slots": []}}
+        if mode in ("pause", "resume"):
+            self.paused = int(mode == "pause")
+        if mode == "history" and params.get("name") == "delete":
+            job = self.jobs[params["value"]]
+            job["history_removed"] = 1
+            self.calls.append(("del_files", params.get("del_files")))
+            if params.get("del_files"):
+                for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
+                    self.s3.delete(self.plan.completed_bucket, key)
+        return {}
+
+    def submit(self, name, nzb, priority=0):
+        enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
+        assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
+        assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
+        job = f"job-{len(self.jobs):022d}"
+        case = name.rsplit("-", 1)[1].removesuffix(".nzb")
+        prefix = f"default/{name.removesuffix('.nzb')}-{job}/"
+        stem = hashlib.sha256(f"prodproof v1 {case}".encode()).hexdigest()[:12]
+        for path, data in fixtures._members(case, "prodproof v1").items():
+            if self.corrupt:
+                data = data[:-1] + b"!"
+            self.s3.objects[(self.plan.completed_bucket, f"{prefix}{stem}/{path}")] = data
+        if self.extra_file:
+            self.s3.objects[(self.plan.completed_bucket, f"{prefix}{stem}/stray.bin")] = b"x"
+        self.s3.objects[(self.plan.completed_bucket, f"_indexes/{job}.nzb")] = b"index"
+        self.jobs[job] = {"name": name, "state": "completed",
+                          "phase": "Completed", "finished": 1, "running": 0, "cleanup": 0,
+                          "hidden": 0, "history_removed": 0, "output": "/complete/" + prefix.rstrip("/"),
+                          "remove_output_after": None, "failure": None, "done_bytes": 1, "snapshot_cleared": 1}
+        if self.crash_after_submit:
+            raise ConnectionError("response lost")
+        return job
+
+    def audit(self, job):
+        if self.on_readback:
+            self.on_readback()
+        return [{"state": "completed", "phase": "Completed", "at": 2}, {"state": "queued", "phase": "Waiting", "at": 1}]
+
+
+class FakeLease:
+    retired = 0
+
+    def __init__(self, cloud, config, directory):
+        pass
+
+    def open(self, items, connections):
+        return {"host": "fixture-1.example", "port": 1565, "credentials": {"user": "u", "password": "p"}}
+
+    def stats(self):
+        return {"served": 0}
+
+    def retire(self):
+        FakeLease.retired += 1
+        return []
+
+
+class RunTest(unittest.TestCase):
+    def run_proof(self, world, cases=("zip",)):
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                run = proof.Run(world, world, world.plan, operator, "a" * 40, list(cases), Path(tmp) / "run")
+                receipt = run.execute()
+                receipt["state"] = run.state
+                return receipt
+            finally:
+                origin.Lease = original
+
+    def test_pass_path_reads_back_and_restores_everything(self):
+        world = FakeWorld(deployment.load("staging"))
+        baseline = world.settings()[0]
+        before = FakeLease.retired
+        receipt = self.run_proof(world)
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertEqual([s["step"] for s in receipt["steps"]],
+                         ["lock", "preflight", "fixtures", "publish", "configure", "submit", "terminal", "readback",
+                          "remove", "cleanup_audit", "restore"])
+        self.assertEqual(receipt["sha256"], {"matched": 2, "expected": 2})
+        self.assertEqual(world.settings()[0], baseline)
+        self.assertEqual(world.s3.objects, {})
+        self.assertEqual(FakeLease.retired, before + 1)
+        self.assertEqual(world.paused, 0)
+        self.assertTrue(receipt["settings_identical"])
+
+    def test_mismatch_fails_readback_and_still_cleans_up(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        baseline = world.settings()[0]
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["failure"]["step"], "readback")
+        self.assertEqual(world.settings()[0], baseline)
+        self.assertEqual(world.s3.objects, {})
+        self.assertEqual(receipt["cleanup_errors"], [])
+
+    def test_journal_leftover_fails_cleanup_audit(self):
+        receipt = self.run_proof(FakeWorld(deployment.load("staging"), leave_staging=True))
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["failure"]["step"], "cleanup_audit")
+        self.assertEqual(triage.classify(receipt["failure"])["class"], "regression")
+
+    def test_unexpected_published_file_fails_readback(self):
+        world = FakeWorld(deployment.load("staging"), extra_file=True)
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "readback")
+        self.assertIn("unexpected", receipt["failure"]["reason"])
+        self.assertEqual(world.s3.objects, {})
+
+    def test_lost_submit_response_is_found_by_tag_and_cleaned(self):
+        world = FakeWorld(deployment.load("staging"), crash_after_submit=True)
+        baseline = world.settings()[0]
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "submit")
+        self.assertEqual(len(receipt["state"]["jobs"]), 1)
+        self.assertTrue(all(job["history_removed"] for job in world.jobs.values()))
+        self.assertEqual(world.settings()[0], baseline)
+        self.assertEqual(world.paused, 0)
+
+    def test_recover_restores_owned_settings_from_the_journal(self):
+        world = FakeWorld(deployment.load("staging"))
+        baseline = world.settings()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                crashed = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                crashed.preflight()
+                crashed.hold_queue()
+                crashed.configure(FakeLease(None, None, None).open({}, 1))
+                # An operator adds a provider while the run is down; recovery must keep it.
+                world.config["servers"].append({"host": "new", "port": 563, "enabled": True})
+                state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
+                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run",
+                                    state=state).recover()
+            finally:
+                origin.Lease = original
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertEqual(world.paused, 0)
+        self.assertEqual([s["host"] for s in world.config["servers"]], ["real", "new"])
+        self.assertEqual({k: v for k, v in world.config.items() if k != "servers"},
+                         {k: v for k, v in baseline.items() if k != "servers"})
+
+
+class SafetyTest(unittest.TestCase):
+    def test_redaction(self):
+        deployment.register_secret("s3cr3t-value")
+        self.assertEqual(deployment.redact("header s3cr3t-value leaked"), "header *** leaked")
+
+    def test_http_and_redirects_are_refused(self):
+        with self.assertRaises(ValueError):
+            cloud.request("http://example.invalid/")
+        self.assertIsNone(cloud._NoRedirect().redirect_request(None, None, 302, "", {}, "https://x"))
+
+    def test_repeated_cursor_stops_listing(self):
+        seen = set()
+        cloud.S3._advance(seen, "a")
+        with self.assertRaises(RuntimeError):
+            cloud.S3._advance(seen, "a")
+        with self.assertRaises(RuntimeError):
+            cloud.S3._advance(seen, None)
+
+    def test_output_root_must_be_job_specific(self):
+        run = proof.Run.__new__(proof.Run)
+        run.state = {"completed_path": "/complete"}
+        job = "job-" + "a" * 22
+        self.assertEqual(run.output_root(job, f"/complete/default/x-{job}"), f"default/x-{job}/")
+        self.assertIsNone(run.output_root(job, "/complete/default"))
+        self.assertIsNone(run.output_root(job, f"/elsewhere/default/x-{job}"))
+
+    def test_unaudited_cleanup_is_not_clean(self):
+        receipt = {"ok": False, "command": "run", "target": "staging",
+                   "proof": {"jobs": {"zip": {}}, "cleanup_errors": []}}
+        self.assertIn("cleanup=unverified", prodproof.verdict(receipt))
+
+
+class RoundTwoTest(RunTest):
+    def test_queue_stays_paused_when_settings_cannot_be_restored(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        world.restore_conflict = True
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(world.paused, 1)
+        self.assertTrue(receipt["state"]["settings_applied"])
+        self.assertTrue(any("queue left paused" in e for e in receipt["cleanup_errors"]))
+
+    def test_provider_added_before_configure_is_restored_enabled(self):
+        world = FakeWorld(deployment.load("staging"))
+        original = proof.Run.prepare
+
+        def prepare(run):
+            original(run)
+            world.config["servers"].append({"host": "added", "port": 119, "enabled": True})
+        proof.Run.prepare = prepare
+        try:
+            receipt = self.run_proof(world)
+        finally:
+            proof.Run.prepare = original
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertEqual({s["host"]: s["enabled"] for s in world.config["servers"]}, {"real": True, "added": True})
+
+    def test_foreign_dispatch_after_settle_fails_the_proof(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.on_readback = lambda: world.foreign.append("job-" + "f" * 22)
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertIn("other jobs started", receipt["failure"]["reason"])
+
+    def test_files_are_kept_when_journaled_keys_leave_the_job_root(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.journaled["job-" + "0" * 22] = ["default/unrelated.bin"]
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "remove")
+        self.assertIn(("del_files", 0), world.calls)
+        self.assertNotIn(("del_files", 1), world.calls)
+
+    def test_proof_jobs_leave_quota_accounting(self):
+        world = FakeWorld(deployment.load("staging"))
+        self.assertTrue(self.run_proof(world)["ok"])
+        self.assertEqual([job["quota_epoch"] for job in world.jobs.values()], [-1])
+
+    def test_recover_refuses_a_different_deployment(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            run = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run")
+            run.journal(host="other.example", settings_applied=True, fixture_provider="f:1",
+                        baseline=proof.owned(world.config))
+            world.config["servers"][0]["enabled"] = False
+            receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
+        self.assertFalse(receipt["ok"])
+        self.assertFalse(world.config["servers"][0]["enabled"])
+        self.assertNotIn("finished", state)
+
+    def test_recover_without_r2_still_restores_and_reports_unverified(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                crashed = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                crashed.preflight()
+                crashed.hold_queue()
+                crashed.configure(FakeLease(None, None, None).open({}, 1))
+                job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
+                crashed.journal(jobs={"zip": job})
+
+                def refused(buckets, label):
+                    raise RuntimeError("HTTP 429")
+                world.r2_grant = refused
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            finally:
+                origin.Lease = original
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(world.paused, 0)
+        self.assertEqual([s["host"] for s in world.config["servers"]], ["real"])
+        self.assertTrue(any("unverified" in e for e in receipt["cleanup_errors"]))
+        self.assertIn("cleanup=unverified", prodproof.verdict(
+            {"ok": False, "command": "recover", "target": "staging", "proof": receipt}))
+
+    def test_duplicate_manifest_paths_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp) / "custom"
+            fixtures.build("zip", case)
+            manifest = __import__("json").loads((case / "expected.json").read_text())
+            manifest["members"].append(dict(manifest["members"][0], sha256="0" * 64))
+            (case / "expected.json").write_text(__import__("json").dumps(manifest))
+            receipt = self.run_proof(FakeWorld(deployment.load("staging")), cases=(str(case),))
+        self.assertEqual(receipt["failure"]["step"], "fixtures")
+
+    def test_recover_leaves_a_finishing_job_alone_and_accepts_deleted_jobs(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                crashed = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                crashed.preflight()
+                crashed.hold_queue()
+                crashed.configure(FakeLease(None, None, None).open({}, 1))
+                job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
+                crashed.journal(jobs={"zip": job})
+                # The job was cancelled after publishing; the product removed its output itself.
+                world.jobs[job].update(state="deleted", output=None)
+                for key in list(world.s3.objects):
+                    if job in key[1] and not key[1].startswith("_indexes/"):
+                        world.s3.objects.pop(key)
+                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            finally:
+                origin.Lease = original
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertNotIn(("queue", "delete"), world.calls)
+        self.assertNotIn(("history", "delete"), world.calls)
+
+    def test_tag_folder_scan_finds_output_without_a_journaled_prefix(self):
+        world = FakeWorld(deployment.load("staging"))
+        run = proof.Run(world, world, world.plan, {"targets": {}, "origin": {}}, "a" * 40, [], "/nonexistent")
+        job = "job-" + "1" * 22
+        world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "deleted", "finished": 1, "running": 0,
+                           "cleanup": 0, "hidden": 1, "history_removed": 0, "output": None,
+                           "remove_output_after": None, "snapshot_cleared": 1}
+        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}/x.bin")] = b"x"
+        found = run.leftovers(world.s3, "zip", job, None)
+        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}/"])
+
+
+class RoundThreeTest(RunTest):
+    def test_rejected_configure_write_leaves_operator_edit_alone(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.configure_fault = "rejected"
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertFalse(world.config["servers"][0]["enabled"])
+        self.assertFalse(receipt["state"].get("settings_applied"))
+        self.assertEqual(world.paused, 0)
+
+    def test_lost_configure_response_is_confirmed_and_restored(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.configure_fault = "lost"
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertEqual([(s["host"], s["enabled"]) for s in world.config["servers"]], [("real", True)])
+        self.assertEqual(world.paused, 0)
+
+    def test_safety_is_rechecked_on_the_revision_being_edited(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.before_configure = lambda config: config.update(history_max_entries=10)
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertIn("history retention", receipt["failure"]["reason"])
+        self.assertFalse(any(s["host"].startswith("fixture") for s in world.config["servers"]))
+
+    def test_rebound_database_is_refused(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.bound = {"DB": "restored-db", "STAGING": world.plan.staging_bucket,
+                       "COMPLETED": world.plan.completed_bucket}
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "preflight")
+        self.assertIn("different database", receipt["failure"]["reason"])
+
+    def test_audit_scans_recorded_output_prefix_and_observed_keys(self):
+        world = FakeWorld(deployment.load("staging"))
+        run = proof.Run(world, world, world.plan, {"targets": {}, "origin": {}}, "a" * 40, [], "/nonexistent")
+        job = "job-" + "2" * 22
+        world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "completed", "finished": 1, "running": 0,
+                           "cleanup": 0, "hidden": 1, "history_removed": 1, "output": None,
+                           "remove_output_after": None, "snapshot_cleared": 1}
+        world.output_prefixes[job] = f"tv/show/{run.tag}-zip-{job}"
+        world.s3.objects[(world.plan.completed_bucket, f"tv/show/{run.tag}-zip-{job}/x.bin")] = b"x"
+        world.s3.objects[(world.plan.completed_bucket, "default/stray.bin")] = b"y"
+        run.state["observed_keys"] = {job: ["default/stray.bin"]}
+        found = run.leftovers(world.s3, "zip", job, None)
+        bucket = world.plan.completed_bucket
+        self.assertEqual(set(found), {f"{bucket}/tv/show/{run.tag}-zip-{job}/", f"{bucket}/default/stray.bin"})
+
+    def test_busy_lock_writes_no_journal(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "lock"
+            operator = {"targets": {"staging": {"lock": str(lock)}}, "origin": {}}
+            import fcntl
+            with open(lock, "a") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"],
+                                    Path(tmp) / "run").execute()
+            self.assertEqual(receipt["failure"]["step"], "lock")
+            self.assertFalse((Path(tmp) / "run" / "state.json").exists())

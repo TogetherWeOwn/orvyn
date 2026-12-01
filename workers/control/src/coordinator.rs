@@ -298,11 +298,12 @@ impl DurableObject for QueueCoordinator {
 
     async fn alarm(&self) -> Result<Response> {
         let db = Db::new(&self.env)?;
+        let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
         match self.tick(&db).await {
-            Ok(true) => self.wake(Duration::from_secs(10)).await?,
+            Ok(true) => self.wake(tick).await?,
             Ok(false) => {}
             Err(err) => {
-                self.wake(Duration::from_secs(10)).await?;
+                self.wake(tick).await?;
                 return Err(err);
             }
         }

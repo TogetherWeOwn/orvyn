@@ -1288,10 +1288,15 @@ struct ArticleSource<'a> {
 }
 
 impl ArticleSource<'_> {
+    fn control_refresh_ms(&self) -> u64 {
+        let interval = Duration::from_millis(CONTROL_REFRESH_MS);
+        crate::runtime::poll_interval(self.env, interval).as_millis() as u64
+    }
+
     async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
         let now = worker::Date::now().as_millis();
         let live = match self.seed.take() {
-            Some(seed) if now.saturating_sub(seed.read_at) < CONTROL_REFRESH_MS => seed,
+            Some(seed) if now.saturating_sub(seed.read_at) < self.control_refresh_ms() => seed,
             _ => self
                 .db
                 .live_controls()
@@ -1333,7 +1338,9 @@ impl ArticleSource<'_> {
             }
             let now = worker::Date::now().as_millis();
             let state = match self.controls {
-                Some(state) if now.saturating_sub(state.checked_at) < CONTROL_REFRESH_MS => state,
+                Some(state) if now.saturating_sub(state.checked_at) < self.control_refresh_ms() => {
+                    state
+                }
                 _ => self.refresh_controls().await?,
             };
             if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
