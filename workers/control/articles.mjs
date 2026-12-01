@@ -1,6 +1,6 @@
-import { ArticleService } from "./build/index.js";
+import { ArticleService } from "./articles-build/index.js";
 
-export { ProviderConnections } from "./build/index.js";
+export { ProviderConnections } from "./articles-build/index.js";
 
 export default {
   fetch(request, env) {

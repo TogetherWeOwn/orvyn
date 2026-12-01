@@ -57,13 +57,14 @@ impl DownloadHash {
         }
     }
 
-    pub(crate) fn checkpoint(self) -> DigestCheckpoint {
+    pub(crate) fn checkpoint(&self) -> DigestCheckpoint {
         DigestCheckpoint {
             state: self.full.serialize().to_vec(),
             digest: DownloadDigest {
-                full: self.full.finalize().into(),
+                full: self.full.clone().finalize().into(),
                 prefix: self
                     .prefix
+                    .clone()
                     .map(|hash| hash.finalize().into())
                     .unwrap_or_else(|digest| digest),
             },

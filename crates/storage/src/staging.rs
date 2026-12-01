@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ops::AsyncFnOnce};
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 
 use crate::{
     multipart::{check_cancel, transfer},
@@ -47,7 +47,9 @@ pub enum Destination<'a, R, S> {
 }
 
 impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
-    async fn upload(
+    /// Upload a decoded stream while recording its final key and multipart state
+    /// for the coordinator's retry and cancellation cleanup.
+    pub async fn upload(
         &self,
         key: &str,
         input: crate::ByteStream<'_>,
@@ -55,6 +57,9 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
         cancel: &CancellationToken,
         journal: &impl PublicationJournal,
     ) -> Result<()> {
+        if key.is_empty() || key.len() > 1024 || key.starts_with(TEMP_PREFIX) {
+            return Err(StorageError::InvalidKey);
+        }
         match self {
             Self::R2(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
             Self::ExternalS3(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
@@ -210,9 +215,6 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         if !matches!(self.entries.get(artifact.key()), Some(None)) {
             return Err(StorageError::ForeignArtifact);
         }
-        if final_key.is_empty() || final_key.len() > 1024 || final_key.starts_with(TEMP_PREFIX) {
-            return Err(StorageError::InvalidKey);
-        }
         let body = self.store.read(artifact.key()).await?;
         destination
             .upload(final_key, body, artifact.bytes(), self.cancel, journal)
@@ -267,7 +269,7 @@ async fn cleanup_entries(
 async fn publish_to(
     store: &impl MultipartStore,
     key: &str,
-    body: crate::ByteStream<'_>,
+    mut body: crate::ByteStream<'_>,
     bytes: u64,
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
@@ -278,6 +280,16 @@ async fn publish_to(
     }
     check_cancel(cancel)?;
     if bytes == 0 {
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                return Err(StorageError::SizeMismatch {
+                    expected: 0,
+                    actual: chunk.len() as u64,
+                });
+            }
+            check_cancel(cancel)?;
+        }
         return store.put_empty(key).await;
     }
     let upload_id = store.begin(key).await?;

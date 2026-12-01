@@ -159,7 +159,7 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
 
             // The first recovery header straddles a range boundary. A second
             // recovery header declares a bad length and the third is truncated.
-            let mut damaged = vec![0; MAX_RANGE_BYTES - 3];
+            let mut damaged = vec![0; nzb_storage::MAX_RANGE_BYTES - 3];
             let start = damaged.len();
             damaged.extend_from_slice(&PARITY[..952]);
             damaged[start + 452..start + 460].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -266,7 +266,7 @@ fn wrong_size_duplicate_and_foreign_packets_do_not_inflate_recovery() {
 fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
-    let block_size = MAX_RANGE_BYTES + 8;
+    let block_size = 1024 * 1024 + 8;
     let first = vec![0x92; block_size - 1];
     let second = vec![0xe7; block_size - 5];
     let parity = two_file_parity(block_size, &first, &second);

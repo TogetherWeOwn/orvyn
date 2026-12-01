@@ -1358,12 +1358,64 @@ pub(crate) fn unseal_with(cipher: &Aes256Gcm, value: &str, context: &[u8]) -> Re
         .map_err(|_| error("could not decrypt stored configuration"))
 }
 
-pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
+fn decode_settings<T: serde::de::DeserializeOwned + Default>(
+    env: &Env,
+    value: Option<String>,
+) -> Result<T> {
     let Some(value) = value else {
-        return Ok(Settings::default());
+        return Ok(T::default());
     };
     let bytes = unseal(env, &value, &[])?;
     serde_json::from_slice(&bytes).map_err(|_| error("invalid stored configuration"))
+}
+
+pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
+    decode_settings(env, value)
+}
+
+// The service-only Worker decrypts the same saved configuration and job
+// snapshots as control. It needs only the NNTP settings and decoder mode.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ArticleSettings {
+    pub servers: Vec<Server>,
+    pub outbound_proxy: Option<Proxy>,
+    pub download: DownloadPolicy,
+}
+
+impl ArticleSettings {
+    pub async fn current(env: &Env, db: &Db) -> Result<std::rc::Rc<Self>> {
+        // Check D1 on each batch so live provider changes take effect immediately.
+        cached(&DECODED_ARTICLES, env, "live", sealed_current(db).await?)
+    }
+
+    pub async fn snapshot(
+        env: &Env,
+        db: &Db,
+        id: &str,
+        expected: Option<&str>,
+    ) -> Result<std::rc::Rc<Self>> {
+        // A running job's snapshot is immutable. A matching digest lets us
+        // reuse the snapshot already decoded for this job in the isolate.
+        let scope = format!("job:{id}");
+        if let Some(settings) =
+            expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
+        {
+            return Ok(settings);
+        }
+        cached(
+            &DECODED_ARTICLES,
+            env,
+            &scope,
+            sealed_snapshot(db, id).await?,
+        )
+    }
+
+    pub fn saved_server(&self, server: &Server) -> Option<&Server> {
+        self.servers
+            .iter()
+            .find(|candidate| candidate.same_endpoint(server))
+    }
 }
 
 pub async fn sealed_current(db: &Db) -> Result<Option<String>> {
@@ -1415,19 +1467,26 @@ pub fn digest(sealed: &str) -> String {
 }
 
 /// A configuration this isolate decoded, keyed by scope and sealed-value digest.
-struct Decoded {
+struct Decoded<T> {
     scope: String,
     digest: String,
-    settings: std::rc::Rc<Settings>,
+    settings: std::rc::Rc<T>,
 }
 
+type SettingsCache<T> = std::thread::LocalKey<std::cell::RefCell<Vec<Decoded<T>>>>;
+
 thread_local! {
-    static DECODED: std::cell::RefCell<Vec<Decoded>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DECODED: std::cell::RefCell<Vec<Decoded<Settings>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DECODED_ARTICLES: std::cell::RefCell<Vec<Decoded<ArticleSettings>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 const DECODED_ENTRIES: usize = 8;
 
-fn decoded(scope: &str, digest: &str) -> Option<std::rc::Rc<Settings>> {
-    DECODED.with_borrow(|entries| {
+fn decoded<T: 'static>(
+    cache: &'static SettingsCache<T>,
+    scope: &str,
+    digest: &str,
+) -> Option<std::rc::Rc<T>> {
+    cache.with_borrow(|entries| {
         entries
             .iter()
             .find(|entry| entry.scope == scope && entry.digest == digest)
@@ -1442,16 +1501,25 @@ pub fn decode_cached(
     scope: &str,
     sealed: Option<String>,
 ) -> Result<std::rc::Rc<Settings>> {
+    cached(&DECODED, env, scope, sealed)
+}
+
+fn cached<T: serde::de::DeserializeOwned + Default + 'static>(
+    cache: &'static SettingsCache<T>,
+    env: &Env,
+    scope: &str,
+    sealed: Option<String>,
+) -> Result<std::rc::Rc<T>> {
     let Some(sealed) = sealed else {
-        DECODED.with_borrow_mut(|entries| entries.retain(|entry| entry.scope != scope));
-        return Ok(std::rc::Rc::new(Settings::default()));
+        cache.with_borrow_mut(|entries| entries.retain(|entry| entry.scope != scope));
+        return Ok(std::rc::Rc::new(T::default()));
     };
     let known = digest(&sealed);
-    if let Some(settings) = decoded(scope, &known) {
+    if let Some(settings) = decoded(cache, scope, &known) {
         return Ok(settings);
     }
-    let settings = std::rc::Rc::new(decode(env, Some(sealed))?);
-    DECODED.with_borrow_mut(|entries| {
+    let settings = std::rc::Rc::new(decode_settings(env, Some(sealed))?);
+    cache.with_borrow_mut(|entries| {
         entries.retain(|entry| entry.scope != scope);
         if entries.len() >= DECODED_ENTRIES {
             entries.remove(0);
@@ -1463,27 +1531,4 @@ pub fn decode_cached(
         });
     });
     Ok(settings)
-}
-
-/// The job's configuration snapshot. A job's snapshot does not change while it
-/// runs, so when the caller names the digest of the snapshot it holds, a copy this
-/// isolate already decoded from that same value is reused without a database
-/// read. A changed or unknown digest always reads the stored value.
-pub async fn cached_snapshot(
-    env: &Env,
-    db: &Db,
-    id: &str,
-    expected: Option<&str>,
-) -> Result<std::rc::Rc<Settings>> {
-    let scope = format!("job:{id}");
-    if let Some(settings) = expected.and_then(|expected| decoded(&scope, expected)) {
-        return Ok(settings);
-    }
-    decode_cached(env, &scope, sealed_snapshot(db, id).await?)
-}
-
-/// The live configuration, read from D1 on every call so quota and server changes
-/// apply to the next batch. Only decoding is skipped when the value is unchanged.
-pub async fn verified_current(env: &Env, db: &Db) -> Result<std::rc::Rc<Settings>> {
-    decode_cached(env, "live", sealed_current(db).await?)
 }

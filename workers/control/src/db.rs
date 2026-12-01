@@ -542,22 +542,25 @@ impl Db {
         id: &str,
         file: &crate::queue_files::FileProgress,
         total: u64,
+        checkpoint: &str,
     ) -> Result<()> {
         let progress = self.sql(
-            "INSERT INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete)
-             SELECT id, ?2, attempt, ?3, ?4, ?5, ?6, ?7, ?8 FROM jobs WHERE id = ?1 AND running = 1
+            "INSERT INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete, download_checkpoint)
+             SELECT id, ?2, attempt, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM jobs WHERE id = ?1 AND running = 1
              ON CONFLICT (job_id, file_id) DO UPDATE SET
                attempt = excluded.attempt, position = excluded.position, name = excluded.name,
                posted_at = excluded.posted_at, bytes = excluded.bytes,
                done_bytes = CASE WHEN excluded.attempt = job_file_progress.attempt
                   THEN max(excluded.done_bytes, job_file_progress.done_bytes) ELSE excluded.done_bytes END,
                complete = CASE WHEN excluded.attempt = job_file_progress.attempt
-                  THEN coalesce(excluded.complete, job_file_progress.complete) ELSE excluded.complete END",
+                  THEN coalesce(excluded.complete, job_file_progress.complete) ELSE excluded.complete END,
+               download_checkpoint = excluded.download_checkpoint",
             &[
                 id.into(), (file.file_id as u32).into(), (file.position as u32).into(),
                 file.name.as_str().into(), (file.posted_at as f64).into(),
                 (file.bytes as f64).into(), (file.done_bytes as f64).into(),
                 file.complete.map_or(JsValue::NULL, Into::into),
+                checkpoint.into(),
             ],
         )?;
         let job = self.sql(
@@ -577,7 +580,7 @@ impl Db {
         total: u64,
     ) -> Result<()> {
         let progress = self.sql(
-            "UPDATE job_file_progress SET name = coalesce(nullif(?3, ''), name), complete = ?4
+            "UPDATE job_file_progress SET name = coalesce(nullif(?3, ''), name), complete = ?4, download_checkpoint = NULL
              WHERE job_id = ?1 AND file_id = ?2 AND attempt = (SELECT attempt FROM jobs WHERE id = ?1 AND running = 1)",
             &[id.into(), (file_id as u32).into(), name.into(), u8::from(complete).into()],
         )?;

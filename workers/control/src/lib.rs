@@ -1,4 +1,7 @@
 #![cfg(target_arch = "wasm32")]
+// The two entry points share configuration, storage and protocol types. Each
+// Wasm link retains only the code reachable from that Worker's exports.
+#![cfg_attr(feature = "articles-worker", allow(dead_code))]
 
 mod access;
 mod admin;
@@ -37,11 +40,9 @@ mod ui_assets;
 mod window;
 
 use futures_util::{Stream, StreamExt};
-use worker::{event, Context, Env, Error, Request, Response, Result};
+use worker::{Context, Env, Error, Request, Response, Result};
 
-pub use coordinator::QueueCoordinator;
 pub use download::ProviderConnections;
-pub use window::DictionaryShard;
 
 fn error(message: impl Into<String>) -> Error {
     Error::RustError(message.into())
@@ -62,7 +63,7 @@ async fn bounded(
     Ok(bytes)
 }
 
-#[event(fetch)]
+#[cfg_attr(not(feature = "articles-worker"), worker::event(fetch))]
 async fn fetch(request: Request, env: Env, context: Context) -> Result<Response> {
     let started = meter::now();
     let method = request.method().to_string();
@@ -101,7 +102,7 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
     Ok(response)
 }
 
-#[event(scheduled)]
+#[cfg_attr(not(feature = "articles-worker"), worker::event(scheduled))]
 async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
     if coordinator::command(&env, coordinator::Command::Wake)
         .await

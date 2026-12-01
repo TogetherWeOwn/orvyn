@@ -1,4 +1,4 @@
-// Run after building both Rust Workers with worker-build 0.9 and +simd128:
+// Run after building all three Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 import assert from "node:assert/strict";
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
@@ -14,12 +14,12 @@ const repair = new URL("../../par2-repair/", import.meta.url);
 const fixture = new URL("../../../crates/", import.meta.url);
 const read = (base, path) => readFile(new URL(path, base));
 
-async function modules(base, entry) {
+async function modules(base, entry, build = "build") {
   const files = [
-    ["ESModule", "build/index.js"],
-    ["CompiledWasm", "build/index_bg.wasm"],
+    ["ESModule", `${build}/index.js`],
+    ["CompiledWasm", `${build}/index_bg.wasm`],
   ];
-  if (entry !== "build/index.js") files.unshift(["ESModule", entry]);
+  if (entry !== `${build}/index.js`) files.unshift(["ESModule", entry]);
   return Promise.all(files.map(async ([type, path]) => ({
     type, path: fileURLToPath(new URL(path, base)), contents: await read(base, path),
   })));
@@ -641,7 +641,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     },
     {
       name: "provider-controls", compatibilityDate: "2026-04-01",
-      modules: await modules(root, "articles.mjs"),
+      modules: await modules(root, "articles.mjs", "articles-build"),
       bindings: { CONFIG_KEY: configKey }, d1Databases: { DB: "smoke-db" },
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
     },
@@ -807,6 +807,7 @@ try {
     "0017_failed_outputs.sql",
     "0018_history_deletion.sql",
     "0019_stage_receipts.sql",
+    "0020_download_checkpoint.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -2368,6 +2369,20 @@ try {
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
+  const savedPasswords = settings.passwords;
+  settings.passwords = [];
+  settings.output = { ...defaults, deobfuscate: false };
+  await saveSettings();
+  parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
+  const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });
+  const destinationResult = await finished(directDestination);
+  assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
+  assert.ok(destinationResult.stage_log.some(({ name }) => name === "Publishing"));
+  assert.ok(destinationResult.stage_log.every(({ name }) => name !== "Extracting archives" && name !== "Direct Unpack"));
+  assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}/direct/message.txt`)).text(), empty.toString());
+  assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
+  assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
+  settings.passwords = savedPasswords;
   settings.output = { ...defaults, direct_unpack_concurrency: 2, pause_download_during_processing: true, resubmit_nzb_only: true };
   await saveSettings();
   const stagedSets = await add("Archive boundary pause", ["direct-pause-first", "direct-pause-second", "direct-pause-tail"], 0);

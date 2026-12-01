@@ -2,7 +2,9 @@ use std::{cell::Cell, time::Duration};
 
 use nzb_storage::{workers::R2Store, MultipartStore};
 use serde::{Deserialize, Serialize};
-use worker::{durable_object, DurableObject, Env, Method, Request, Response, Result, State};
+#[cfg(not(feature = "articles-worker"))]
+use worker::Response;
+use worker::{Env, Method, Request, Result, State};
 
 use crate::{
     api::{self, Grab},
@@ -131,7 +133,7 @@ fn instance_id(job: &Job) -> String {
     }
 }
 
-#[durable_object]
+#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
 pub struct QueueCoordinator {
     state: State,
     env: Env,
@@ -139,7 +141,8 @@ pub struct QueueCoordinator {
     orphan_mutation: futures_util::lock::Mutex<()>,
 }
 
-impl DurableObject for QueueCoordinator {
+#[cfg(not(feature = "articles-worker"))]
+impl worker::DurableObject for QueueCoordinator {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
