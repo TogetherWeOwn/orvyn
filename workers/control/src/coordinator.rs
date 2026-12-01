@@ -132,7 +132,19 @@ pub enum Command {
     SpeedLimit {
         limit: Option<i64>,
     },
+    /// Sent by a pipeline as it returns, so its terminal status is collected without waiting
+    /// for the regular queue tick.
+    Settle {
+        id: String,
+    },
 }
+
+/// Polls only the Workflow status while a pipeline that announced its exit has not settled.
+const SETTLE_WINDOW_MS: u64 = 30_000;
+const SETTLE_FAST_MS: u64 = 2_000;
+/// Staged objects removed per cleanup pass, and how many are removed at once.
+const CLEANUP_PAGE: u32 = 64;
+const CLEANUP_CONCURRENCY: usize = 16;
 
 fn instance_id(job: &Job) -> String {
     if job.attempt == 0 {
@@ -148,6 +160,10 @@ pub struct QueueCoordinator {
     env: Env,
     applied_history_limit: Cell<u32>,
     orphan_mutation: futures_util::lock::Mutex<()>,
+    /// The job whose pipeline announced its exit, and when.
+    settling: std::cell::RefCell<Option<(String, u64)>>,
+    /// Set by a tick that left follow-up work (finalized job, cleanup pages) for the next one.
+    soon: Cell<bool>,
 }
 
 #[cfg(not(feature = "articles-worker"))]
@@ -158,6 +174,8 @@ impl worker::DurableObject for QueueCoordinator {
             env,
             applied_history_limit: Cell::new(0),
             orphan_mutation: futures_util::lock::Mutex::new(()),
+            settling: std::cell::RefCell::new(None),
+            soon: Cell::new(false),
         }
     }
 
@@ -260,8 +278,12 @@ impl QueueCoordinator {
                  WHERE id = ? AND running = 1 AND finished IS NULL AND cleanup = 0 AND hidden = 0
                  AND state IN ('active', 'paused') AND post_processing > 0
                  AND phase IN ('Waiting for post-processing', 'Verifying and repairing',
-                     'Extracting archives', 'Preparing output', 'Retaining failed repair files')
-                 AND output_prefix IS NULL",
+                     'Extracting archives', 'Preparing output', 'Retaining failed repair files',
+                     'Withdrawing early output')
+                 AND (output_prefix IS NULL OR (phase <> 'Preparing output' AND EXISTS (
+                     SELECT 1 FROM staging_uploads WHERE staging_uploads.job_id = jobs.id
+                     AND substr(staging_uploads.object_key, 1, length('_staging/' || jobs.id || '-verified'))
+                       = '_staging/' || jobs.id || '-verified')))",
                 &[id.into()],
             )?.run().await?)?,
             Command::Purge { history, filters } => {
@@ -330,6 +352,10 @@ impl QueueCoordinator {
                 "UPDATE queue_control SET speed_limit = ? WHERE id = 1",
                 &[limit.map_or(worker::wasm_bindgen::JsValue::NULL, |rate| (rate as f64).into())],
             )?.run().await?)?,
+            Command::Settle { id } => {
+                self.settling.replace(Some((id, worker::Date::now().as_millis())));
+                true
+            }
         };
         self.wake(Duration::from_millis(100)).await?;
         Response::from_json(&changed)
@@ -338,9 +364,21 @@ impl QueueCoordinator {
     #[cfg(not(feature = "articles-worker"))]
     async fn run_alarm(&self) -> Result<Response> {
         let db = Db::new(&self.env)?;
+        if let Some(delay) = self.settle_delay(&db).await {
+            self.wake(delay).await?;
+            return Response::ok("ok");
+        }
         let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
+        self.soon.set(false);
         match self.tick(&db).await {
-            Ok(true) => self.wake(tick).await?,
+            Ok(true) => {
+                let delay = if self.soon.get() || self.settling.borrow().is_some() {
+                    Duration::from_millis(100)
+                } else {
+                    tick
+                };
+                self.wake(delay).await?;
+            }
             Ok(false) => {}
             Err(err) => {
                 self.wake(tick).await?;
@@ -349,6 +387,43 @@ impl QueueCoordinator {
         }
         Response::ok("ok")
     }
+
+    /// While an announced pipeline exit is still running, returns the next poll delay instead
+    /// of running a full tick. Any lookup error falls back to the tick.
+    #[cfg(not(feature = "articles-worker"))]
+    async fn settle_delay(&self, db: &Db) -> Option<Duration> {
+        let (id, since) = self.settling.borrow().clone()?;
+        let elapsed = worker::Date::now().as_millis().saturating_sub(since);
+        let running = elapsed < SETTLE_WINDOW_MS
+            && async {
+                let job = db
+                    .active()
+                    .await?
+                    .filter(|job| job.id == id && job.started == 1);
+                let Some(job) = job else {
+                    return Ok::<_, worker::Error>(false);
+                };
+                let instance = Workflow::new(&self.env)?
+                    .instance(&instance_id(&job))
+                    .await?;
+                Ok(matches!(
+                    instance.status().await?.status.as_str(),
+                    "running" | "queued" | "waiting"
+                ))
+            }
+            .await
+            .unwrap_or(false);
+        if running {
+            return Some(Duration::from_millis(if elapsed < SETTLE_FAST_MS {
+                100
+            } else {
+                1_000
+            }));
+        }
+        self.settling.replace(None);
+        None
+    }
+
     pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
         let id = job.id.clone();
         let accepted = self.add_index(db, job, None).await?;
@@ -1138,7 +1213,16 @@ impl QueueCoordinator {
                         u8::from(retained).into(),
                     ],
                 )?;
-                db.0.batch(vec![parent, nested]).await?;
+                let finalized = db.0.batch(vec![parent, nested]).await?;
+                if finalized
+                    .first()
+                    .and_then(|result| result.meta().ok().flatten())
+                    .and_then(|meta| meta.changes)
+                    .is_some_and(|changes| changes > 0)
+                {
+                    // Clean up and finish the job on the next tick rather than the regular one.
+                    self.soon.set(true);
+                }
                 if nested_jobs > 0 {
                     self.sort_on_arrival(db, &config::current(&self.env, db).await?)
                         .await?;
@@ -1219,8 +1303,8 @@ impl QueueCoordinator {
         let journal = Journal { db, job_id: id };
         let uploads: Vec<Upload> = db
             .sql(
-                "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ? LIMIT 24",
-                &[id.into()],
+                "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ? LIMIT ?",
+                &[id.into(), CLEANUP_PAGE.into()],
             )?
             .all()
             .await?
@@ -1255,6 +1339,7 @@ impl QueueCoordinator {
             )
             .await?;
             if !self.clean_outputs(db, id).await? {
+                self.soon.set(true);
                 return Ok(());
             }
             let mut statements = Vec::new();
@@ -1301,6 +1386,13 @@ impl QueueCoordinator {
                     )?);
                 }
             }
+            // Download checkpoints hold upload IDs and ETags only a running pipeline needs.
+            statements.push(db.sql(
+                "UPDATE job_file_progress SET download_checkpoint = NULL
+                 WHERE job_id = ?1 AND download_checkpoint IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND cleanup = 1)",
+                &[id.into()],
+            )?);
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
                  publication_destination = CASE WHEN state = 'completed' AND output IS NOT NULL
@@ -1327,6 +1419,10 @@ impl QueueCoordinator {
                 .and_then(|result| result.meta().ok().flatten())
                 .and_then(|meta| meta.changes)
                 .is_some_and(|changes| changes > 0);
+            if first_finish {
+                // Let the next queued job start without waiting for the regular tick.
+                self.soon.set(true);
+            }
             if first_finish && !held && job.started == 1 && job.finished.is_none() {
                 crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
             }
@@ -1336,23 +1432,38 @@ impl QueueCoordinator {
                     .failure("job_failed");
             }
         } else {
-            for entry in uploads {
-                if let Some(upload) = entry.upload_id {
-                    store
-                        .abort(&entry.object_key, &upload)
-                        .await
-                        .map_err(|e| error(e.to_string()))?;
-                }
-                store.0.delete(&entry.object_key).await?;
-                journal
-                    .forget(&entry.object_key)
-                    .await
-                    .map_err(|e| error(e.to_string()))?;
-            }
+            use futures_util::TryStreamExt;
+            futures_util::stream::iter(uploads.into_iter().map(Ok::<_, worker::Error>))
+                .try_for_each_concurrent(CLEANUP_CONCURRENCY, |entry| {
+                    let (store, journal) = (&store, &journal);
+                    async move {
+                        if let Some(upload) = entry.upload_id {
+                            store
+                                .abort(&entry.object_key, &upload)
+                                .await
+                                .map_err(|e| error(e.to_string()))?;
+                        }
+                        store.0.delete(&entry.object_key).await?;
+                        journal
+                            .forget(&entry.object_key)
+                            .await
+                            .map_err(|e| error(e.to_string()))
+                    }
+                })
+                .await?;
+            self.soon.set(true);
         }
         Ok(())
     }
     async fn clean_outputs(&self, db: &Db, id: &str) -> Result<bool> {
+        clean_outputs(&self.env, db, id).await
+    }
+}
+
+/// Removes up to one page of the job's journaled final objects, keeping those that belong to a
+/// completed job or to retained failed output. Returns true once none remain to remove.
+pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> {
+    {
         use crate::pipeline::FAILED_PREFIX;
         use nzb_storage::{s3::S3Store, workers::WorkerHttp};
         let job = db
@@ -1390,17 +1501,17 @@ impl QueueCoordinator {
         if objects.is_empty() {
             return Ok(true);
         }
-        let r2 = R2Store(self.env.bucket("COMPLETED")?);
+        let r2 = R2Store(env.bucket("COMPLETED")?);
         let current;
         let s3 = if objects
             .iter()
             .any(|entry| !entry.object_key.starts_with(FAILED_PREFIX))
         {
-            let settings = crate::config::snapshot(&self.env, db, id).await?;
+            let settings = crate::config::snapshot(env, db, id).await?;
             match settings.destination {
                 crate::config::Destination::R2 => None,
                 crate::config::Destination::S3 { external } => {
-                    current = config::current(&self.env, db).await?;
+                    current = config::current(env, db).await?;
                     Some(S3Store::new(
                         external.config().map_err(|e| error(e.to_string()))?,
                         WorkerHttp(crate::outbound::Client::new(&current)),

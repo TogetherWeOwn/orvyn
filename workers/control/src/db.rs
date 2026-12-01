@@ -618,7 +618,7 @@ impl Db {
         total: u64,
     ) -> Result<()> {
         let progress = self.sql(
-            "UPDATE job_file_progress SET name = coalesce(nullif(?3, ''), name), complete = ?4, download_checkpoint = NULL
+            "UPDATE job_file_progress SET name = coalesce(nullif(?3, ''), name), complete = ?4
              WHERE job_id = ?1 AND file_id = ?2 AND attempt = (SELECT attempt FROM jobs WHERE id = ?1 AND running = 1)",
             &[id.into(), (file_id as u32).into(), name.into(), u8::from(complete).into()],
         )?;

@@ -22,6 +22,10 @@ pub struct Meter {
     pub started_ms: Cell<Option<u64>>,
     pub attempt: Cell<u32>,
     pub first_output_ms: Cell<Option<u64>>,
+    /// When the last input of the output being published landed in staging.
+    pub inputs_landed_ms: Cell<Option<u64>>,
+    /// Time from that landing to the first published file.
+    pub first_output_lag_ms: Cell<Option<u64>>,
 }
 
 thread_local! {
@@ -94,6 +98,11 @@ fn bump<T: Copy + std::ops::Add<Output = T>>(cell: &Cell<T>, by: T) {
     cell.set(cell.get() + by);
 }
 
+/// D1 queries counted so far by the current task's meter.
+pub fn d1_queries() -> u32 {
+    CURRENT.with_borrow(|meter| meter.as_ref().map_or(0, |meter| meter.d1_queries.get()))
+}
+
 pub fn d1_query() {
     with(|meter| bump(&meter.d1_queries, 1));
 }
@@ -124,9 +133,21 @@ pub fn output(bytes: u64) {
     with(|meter| {
         bump(&meter.bytes, bytes);
         if meter.first_output_ms.get().is_none() {
-            meter.first_output_ms.set(Some(now()));
+            let at = now();
+            meter.first_output_ms.set(Some(at));
+            meter.first_output_lag_ms.set(
+                meter
+                    .inputs_landed_ms
+                    .get()
+                    .map(|landed| at.saturating_sub(landed)),
+            );
         }
     });
+}
+
+/// Records when the last input of the files about to be published landed.
+pub fn inputs_landed(at: Option<u64>) {
+    with(|meter| meter.inputs_landed_ms.set(at));
 }
 
 pub fn now() -> u64 {

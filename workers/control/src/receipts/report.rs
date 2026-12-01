@@ -13,7 +13,7 @@ pub fn stage(phase: &str) -> &'static str {
         "Downloading" => "fetch",
         "Checking PAR2 recovery capacity" | "Verifying and repairing" => "verify",
         "Extracting archives" | "Direct Unpack" => "extract",
-        "Preparing output" | "Publishing" => "publish",
+        "Preparing output" | "Publishing" | "Withdrawing early output" => "publish",
         "Retaining failed repair files" => "retain",
         _ => "other",
     }
@@ -26,7 +26,7 @@ pub fn joined_query(jobs: &str) -> String {
         "SELECT j.id, j.attempt, j.state, j.bytes, j.created, j.finished, j.started_at_ms,
            j.benchmark_download_bytes, s.stage, s.steps, s.failed_steps, s.bytes AS stage_bytes,
            s.wall_ms, s.d1_queries, s.service_calls, s.wire_bytes, s.wire_ms, s.first_ms, s.last_ms,
-           s.first_output_ms
+           s.first_output_ms, s.first_output_lag_ms
          FROM ({jobs}) AS j
          LEFT JOIN job_stage_receipts AS s ON s.job_id = j.id AND s.attempt = j.attempt
          ORDER BY j.finished DESC, j.sequence DESC, s.stage"
@@ -55,6 +55,7 @@ pub struct JoinedRow {
     first_ms: Option<u64>,
     last_ms: Option<u64>,
     first_output_ms: Option<u64>,
+    first_output_lag_ms: Option<u64>,
 }
 
 /// Groups joined rows into jobs (in query order) and their stage rows.
@@ -92,6 +93,7 @@ pub fn group(rows: Vec<JoinedRow>) -> Vec<(JobRow, Vec<StageRow>)> {
                 first_ms: row.first_ms.unwrap_or(0),
                 last_ms: row.last_ms.unwrap_or(0),
                 first_output_ms: row.first_output_ms,
+                first_output_lag_ms: row.first_output_lag_ms,
             });
         }
     }
@@ -126,6 +128,8 @@ pub struct StageRow {
     pub first_ms: u64,
     pub last_ms: u64,
     pub first_output_ms: Option<u64>,
+    #[serde(default)]
+    pub first_output_lag_ms: Option<u64>,
 }
 
 fn rate(bytes: u64, ms: u64) -> Value {
@@ -160,6 +164,7 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         }
         if row.stage == "publish" || row.stage == "retain" {
             stage["first_output_ms"] = json!(row.first_output_ms);
+            stage["first_output_lag_ms"] = json!(row.first_output_lag_ms);
         }
         stages.insert(row.stage.clone(), stage);
         totals.steps += row.steps;
@@ -169,11 +174,11 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         totals.service_calls += row.service_calls;
     }
     let fetch = rows.iter().find(|row| row.stage == "fetch");
-    let first_output = rows
+    let first_publish = rows
         .iter()
-        .filter(|row| row.stage == "publish")
-        .filter_map(|row| row.first_output_ms)
-        .min();
+        .filter(|row| row.stage == "publish" && row.first_output_ms.is_some())
+        .min_by_key(|row| row.first_output_ms);
+    let first_output = first_publish.and_then(|row| row.first_output_ms);
     let decoded = job
         .benchmark_download_bytes
         .or(fetch.map(|row| row.bytes))
@@ -190,6 +195,8 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         "bytes": job.bytes,
         "decoded_bytes": decoded,
         "time_to_first_file_ms": first_output.map(|at| at.saturating_sub(started_ms)),
+        // From the moment the first published file's last input landed in staging.
+        "first_file_lag_ms": first_publish.and_then(|row| row.first_output_lag_ms),
         "totals": {
             "steps": totals.steps,
             "failed_steps": totals.failed_steps,
@@ -413,13 +420,18 @@ mod tests {
         };
         let rows = [
             row("fetch", 1, 2_000_000, None),
-            row("publish", 1, 1_900_000, Some(15_000)),
+            StageRow {
+                first_output_lag_ms: Some(1_200),
+                ..row("publish", 1, 1_900_000, Some(15_000))
+            },
             row("fetch", 0, 9, None),
         ];
         let value = receipt(&job, &rows, Some(20_000));
         assert_eq!(value["schema"], SCHEMA);
         assert_eq!(value["wall_ms"], 10_000);
         assert_eq!(value["time_to_first_file_ms"], 5_000);
+        assert_eq!(value["first_file_lag_ms"], 1_200);
+        assert_eq!(value["stages"]["publish"]["first_output_lag_ms"], 1_200);
         assert_eq!(value["stages"]["fetch"]["bytes"], 2_000_000);
         assert_eq!(value["totals"]["steps"], 4);
         assert_eq!(value["rates"]["pipeline_mb_s"], 0.2);
