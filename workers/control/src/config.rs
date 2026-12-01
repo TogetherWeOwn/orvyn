@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -27,6 +30,32 @@ pub struct Proxy {
     pub port: u16,
     #[serde(default)]
     pub login: Login,
+}
+
+impl Proxy {
+    pub fn endpoint(&self) -> std::result::Result<Endpoint, nzb_transport::workers::Error> {
+        Endpoint::new(&self.host, self.port)
+    }
+
+    pub fn credentials(
+        &self,
+    ) -> std::result::Result<Option<ProxyCredentials>, nzb_transport::Socks5Error> {
+        if self.login.username.is_empty() && self.login.password.is_empty() {
+            Ok(None)
+        } else {
+            ProxyCredentials::new(&self.login.username, &self.login.password).map(Some)
+        }
+    }
+
+    fn reuse_password(&mut self, previous: &Self) {
+        if self.login.password.is_empty()
+            && self.login.username == previous.login.username
+            && self.host == previous.host
+            && self.port == previous.port
+        {
+            self.login.password.clone_from(&previous.login.password);
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -153,6 +182,19 @@ impl ProviderPolicy {
 }
 
 impl Server {
+    pub fn with_proxy(&self, proxy: Option<&Proxy>) -> Cow<'_, Self> {
+        match (&self.transport, proxy) {
+            (Transport::DirectTls, Some(proxy)) => {
+                let mut server = self.clone();
+                server.transport = Transport::Socks5 {
+                    proxy: proxy.clone(),
+                };
+                Cow::Owned(server)
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+
     pub fn label(&self) -> &str {
         if self.display_name.is_empty() {
             &self.host
@@ -218,15 +260,8 @@ impl Server {
         let route = match &self.transport {
             Transport::DirectTls => Route::DirectTls,
             Transport::Socks5 { proxy } => Route::Socks5 {
-                proxy: Endpoint::new(&proxy.host, proxy.port)?,
-                credentials: if proxy.login.username.is_empty() && proxy.login.password.is_empty() {
-                    None
-                } else {
-                    Some(ProxyCredentials::new(
-                        &proxy.login.username,
-                        &proxy.login.password,
-                    )?)
-                },
+                proxy: proxy.endpoint()?,
+                credentials: proxy.credentials()?,
             },
         };
         let cipher = match self.policy.tls {
@@ -503,6 +538,8 @@ const fn default_feed_poll_minutes() -> u16 {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Settings {
     pub servers: Vec<Server>,
+    #[serde(default)]
+    pub outbound_proxy: Option<Proxy>,
     pub destination: Destination,
     pub completed_path: String,
     pub categories: Vec<String>,
@@ -672,6 +709,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             servers: Vec::new(),
+            outbound_proxy: None,
             destination: Destination::R2,
             completed_path: "/downloads/complete".into(),
             categories: ["tv", "movies", "music"].map(str::to_owned).into(),
@@ -896,6 +934,15 @@ impl Settings {
     }
 
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if self
+            .outbound_proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.endpoint().is_err() || proxy.credentials().is_err())
+        {
+            return Err(
+                "Enter a SOCKS5 host, port and both login fields when authentication is required",
+            );
+        }
         if !self.selftest_host.is_empty()
             && crate::outbound::selftest_url(&self.selftest_host).is_none()
         {
@@ -1163,6 +1210,9 @@ impl Settings {
                 proxy.login.password.clear();
             }
         }
+        if let Some(proxy) = &mut self.outbound_proxy {
+            proxy.login.password.clear();
+        }
         if let Destination::S3 { external } = &mut self.destination {
             external.secret_key.clear();
         }
@@ -1171,6 +1221,9 @@ impl Settings {
 
     pub fn reuse_secrets(&mut self, old: &Self) {
         self.password_count = 0;
+        if let (Some(proxy), Some(previous)) = (&mut self.outbound_proxy, &old.outbound_proxy) {
+            proxy.reuse_password(previous);
+        }
         if self.passwords.is_none() {
             self.passwords.clone_from(&old.passwords);
         }
@@ -1231,13 +1284,7 @@ impl Settings {
             if let (Transport::Socks5 { proxy }, Transport::Socks5 { proxy: previous }) =
                 (&mut server.transport, &previous.transport)
             {
-                if proxy.login.password.is_empty()
-                    && proxy.login.username == previous.login.username
-                    && proxy.host == previous.host
-                    && proxy.port == previous.port
-                {
-                    proxy.login.password.clone_from(&previous.login.password);
-                }
+                proxy.reuse_password(previous);
             }
         }
         if let (Destination::S3 { external }, Destination::S3 { external: previous }) =

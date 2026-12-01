@@ -346,9 +346,17 @@ const providerHosts = [
 let offsiteRequests = 0;
 let disabledIndexerRequests = 0;
 let grabRequests = 0;
+let selftestRequests = 0;
+const selftestDnsQueries = [];
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "cloudflare-dns.com" && url.searchParams.get("name") === "network-selftest.example.net") {
+    const type = url.searchParams.get("type");
+    selftestDnsQueries.push(type);
+    return Response.json({ Status: 0, Answer: [{ type: type === "A" ? 1 : 28, data: type === "A" ? "127.0.0.1" : "::1" }] });
+  }
   if (url.hostname === "network-selftest.example.net") {
+    selftestRequests += 1;
     assert.equal(url.protocol, "https:");
     assert.equal(request.headers.get("authorization"), null);
     return new Response("203.0.113.12\n");
@@ -2797,6 +2805,26 @@ try {
     "network-selftest.example.net");
   assert.deepEqual((await api("/api/benchmarks/run", { method: "POST" })).network_selftest,
     { status: true, address: "203.0.113.12" });
+  const directSelftests = selftestRequests;
+  const proxyConfig = {
+    ...tlsSettings,
+    outbound_proxy: {
+      host: "proxy.example.net", port: 1080,
+      login: { username: "fixture-user", password: randomBytes(16).toString("base64url") },
+    },
+  };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(proxyConfig) });
+  const proxyReadback = await api("/api/settings");
+  assert.equal(proxyReadback.outbound_proxy.login.password, "");
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(proxyReadback) });
+  proxyReadback.outbound_proxy.host = "other-proxy.example.net";
+  assert.equal((await request("/api/settings", {
+    method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(proxyReadback),
+  })).status, 400, "redacted credentials cannot move to a new proxy host");
+  assert.equal((await api("/api/benchmarks/run", { method: "POST" })).network_selftest.status, false);
+  assert.deepEqual(selftestDnsQueries, ["A", "AAAA"]);
+  assert.equal(selftestRequests, directSelftests, "private DNS results must never fall back to direct HTTPS");
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...tlsSettings, outbound_proxy: null }) });
   await db.prepare("INSERT INTO server_transfer_daily VALUES (?, ?, unixepoch('now', 'start of day'), ?, ?, ?)")
     .bind(primaryProvider.host, primaryProvider.port, 250, 5, 2).run();
   const statusBefore = await arr("server_stats");

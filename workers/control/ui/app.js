@@ -1174,6 +1174,13 @@ function fillSettings(config) {
   settings.elements.quota_period.value = config.quota_period;
   settings.elements.quota_rollover_day.value = config.quota_rollover_day;
   settings.elements.selftest_host.value = config.selftest_host;
+  const proxy = config.outbound_proxy;
+  settings.elements.outbound_proxy_enabled.checked = Boolean(proxy);
+  settings.elements.outbound_proxy_host.value = proxy?.host ?? "";
+  settings.elements.outbound_proxy_port.value = proxy?.port ?? 1080;
+  settings.elements.outbound_proxy_username.value = proxy?.login.username ?? "";
+  settings.elements.outbound_proxy_password.value = "";
+  byId("outbound-proxy-fields").disabled = !proxy;
   settings.elements.retain_completed_nzbs.checked = config.retain_completed_nzbs;
   settings.elements.helpful_warnings.checked = config.helpful_warnings;
   settings.elements.alert_failures.checked = config.alerts.failures;
@@ -1222,6 +1229,9 @@ submit(renameCategory, async () => {
 
 settings.addEventListener("change", (event) => {
   toggleDestination();
+  if (event.target.name === "outbound_proxy_enabled") {
+    byId("outbound-proxy-fields").disabled = !event.target.checked;
+  }
   if (["host", "port", "categories"].includes(event.target.name)) updateActionTargets();
 });
 byId("add-server").addEventListener("click", () => addServer().focus());
@@ -1264,6 +1274,11 @@ submit(settings, async () => {
   });
   const config = {
     servers, destination, completed_path: fields.get("completed_path").trim(),
+    outbound_proxy: fields.has("outbound_proxy_enabled") ? {
+      host: fields.get("outbound_proxy_host").trim(),
+      port: +fields.get("outbound_proxy_port"),
+      login: { username: fields.get("outbound_proxy_username"), password: fields.get("outbound_proxy_password") },
+    } : null,
     categories: categoryNames(),
     category_rules: readCategoryRules(),
     global_bytes_per_second: Math.round(+fields.get("global_bandwidth") * 1024),

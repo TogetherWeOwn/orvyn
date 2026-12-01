@@ -159,6 +159,7 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     }
     send(
         env,
+        crate::outbound::Client::new(&current),
         target,
         priority,
         &format!("{}-{}", row.id, row.target),
@@ -349,6 +350,7 @@ async fn test(env: &Env, settings: &Settings, input: Test, provider: Option<&str
         .max(-2);
     send(
         env,
+        crate::outbound::Client::new(settings),
         target,
         priority,
         &format!("test-{}", nonce()?),

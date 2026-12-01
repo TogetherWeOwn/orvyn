@@ -335,7 +335,8 @@ impl DurableObject for ProviderConnections {
             config::snapshot(&self.env, &db, &batch.job),
             config::current(&self.env, &db),
         )?;
-        let server = provider(&snapshot, batch.server)?;
+        let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
+        let server = server.as_ref();
         let saved = current.saved_server(server);
         let live = saved.unwrap_or(server);
         let now = worker::Date::now().as_millis();
@@ -368,8 +369,12 @@ impl DurableObject for ProviderConnections {
         let limit = self.connections.capped(cap);
         let session = self.session(server);
         let charged = Cell::new(crate::provider_usage::Transfer::default());
-        let keep =
-            saved.is_some_and(|live| live.policy.reuse_connections && live.same_connection(server));
+        let keep = saved.is_some_and(|live| {
+            live.policy.reuse_connections
+                && live
+                    .with_proxy(current.outbound_proxy.as_ref())
+                    .same_connection(server)
+        });
         let client = self.take_idle(server, keep, limit.maximum());
         let peak = client.as_ref().map_or(0, |_| limit.occupancy());
         let fetch = async {
@@ -519,6 +524,8 @@ impl ProviderConnections {
         let Some(server) = command.find(&settings) else {
             return failure("Saved server is unavailable", 404);
         };
+        let server = server.with_proxy(settings.outbound_proxy.as_ref());
+        let server = server.as_ref();
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();

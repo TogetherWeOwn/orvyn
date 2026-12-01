@@ -163,7 +163,7 @@ impl Client {
                 Route::DirectTls => Box::new(open(origin, SecureTransport::On, connections).await?),
                 #[cfg(feature = "socks5")]
                 Route::Socks5 { proxy, credentials } => {
-                    let target = crate::socks5::Origin::new(&origin.host, origin.port)?;
+                    let target = crate::socks5::Origin::for_tls(&origin.host, origin.port)?;
                     let config = crate::socks5::tls_config()?;
                     let socket = open(proxy, SecureTransport::Off, connections).await?;
                     Box::new(
@@ -246,6 +246,21 @@ async fn open(
         .await
         .map_err(|_| Error::Socket)?;
     Ok(socket)
+}
+
+/// Tunnel to a caller-validated address and verify TLS against the original HTTPS host.
+#[cfg(feature = "socks5")]
+pub async fn proxied_https_stream(
+    host: &str,
+    port: u16,
+    address: IpAddr,
+    proxy: &Endpoint,
+    credentials: Option<&crate::ProxyCredentials>,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>, Error> {
+    let target = crate::socks5::Origin::for_tls(host, port)?;
+    let limit = ConnectionLimit::new(NonZeroU16::MIN);
+    let socket = open(proxy, SecureTransport::Off, &limit).await?;
+    Ok(crate::socks5::connect_https(socket, target, address, credentials).await?)
 }
 
 trait Stream: AsyncRead + AsyncWrite + Unpin {}

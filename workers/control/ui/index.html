@@ -469,10 +469,32 @@
           <label class="field" for="selftest-host">Network self-test host
             <input id="selftest-host" name="selftest_host" maxlength="253" spellcheck="false" aria-describedby="selftest-help">
           </label>
-          <small id="selftest-help">Optional. The benchmark asks this HTTPS host to return the Worker’s public IP address.</small>
+          <small id="selftest-help">Optional. The benchmark asks this HTTPS host to return the public egress IP address.</small>
           <h3>Saved server statistics</h3>
           <p id="server-stats-status" class="help" role="status"></p>
           <ul id="server-stats" class="server-stats"></ul>
+        </div>
+        <div class="card settings-card">
+          <h2>Outbound proxy</h2>
+          <p>Applies to HTTPS integrations, external S3 and Usenet servers without their own proxy.</p>
+          <label class="check" for="outbound-proxy-enabled"><input id="outbound-proxy-enabled" type="checkbox" name="outbound_proxy_enabled"> Use a SOCKS5 proxy</label>
+          <fieldset id="outbound-proxy-fields" disabled>
+            <legend>Proxy connection</legend>
+            <div class="form-grid">
+              <label for="outbound-proxy-host">Proxy host
+                <input id="outbound-proxy-host" name="outbound_proxy_host" maxlength="253" spellcheck="false" required>
+              </label>
+              <label for="outbound-proxy-port">Proxy port
+                <input id="outbound-proxy-port" name="outbound_proxy_port" type="number" min="1" max="65535" value="1080" required>
+              </label>
+              <label for="outbound-proxy-username">Proxy username
+                <input id="outbound-proxy-username" name="outbound_proxy_username" maxlength="255" autocomplete="username">
+              </label>
+              <label for="outbound-proxy-password">Proxy password
+                <input id="outbound-proxy-password" name="outbound_proxy_password" type="password" maxlength="255" autocomplete="new-password">
+              </label>
+            </div>
+          </fieldset>
         </div>
         <div class="card settings-card">
           <h2>Bandwidth</h2>
