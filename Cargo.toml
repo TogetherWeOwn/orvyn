@@ -41,7 +41,7 @@ opt-level = 3
 [profile.articles]
 inherits = "release"
 opt-level = "z"
-strip = "symbols"
+strip = "debuginfo"
 
 [profile.articles.package.nzb-transport]
 opt-level = "s"

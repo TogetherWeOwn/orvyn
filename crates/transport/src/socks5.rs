@@ -111,6 +111,20 @@ mod tunnel {
         ChaCha20,
     }
 
+    #[derive(Debug)]
+    struct NoClientKeys;
+
+    impl rustls::crypto::KeyProvider for NoClientKeys {
+        fn load_private_key(
+            &self,
+            _: rustls::pki_types::PrivateKeyDer<'static>,
+        ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+            Err(rustls::Error::General(
+                "client certificate authentication is disabled".into(),
+            ))
+        }
+    }
+
     pub(crate) fn tls_config_for(
         policy: Option<Tls13Cipher>,
     ) -> Result<rustls::ClientConfig, Error> {
@@ -118,6 +132,9 @@ mod tunnel {
             TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
         };
         let mut provider = rustls_rustcrypto::provider();
+        // The config below always uses server authentication only. Excluding
+        // private-key loading lets article builds drop TLS certificate signing.
+        provider.key_provider = &NoClientKeys;
         if let Some(policy) = policy {
             provider.cipher_suites.retain(|suite| match policy {
                 Tls13Cipher::Any => suite.tls13().is_some(),

@@ -28,7 +28,7 @@ Cloudflare Access application must cover both paths.
 
 For the deterministic workerd smoke, build control with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --release`
 and repair with `worker-build workers/par2-repair --release --no-opt`.
-Build Articles with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile articles --no-opt --out-dir articles-build --features articles-worker`.
+Build Articles with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile articles --out-dir articles-build --features articles-worker`.
 Run `workers/control/tests/workerd.mjs` using the command in its header. The
 smoke exercises Direct Unpack before a later RAR volume commits, PAR2
 recovery of damaged and obfuscated volumes, 128 MiB RAR and 1 GiB 7z

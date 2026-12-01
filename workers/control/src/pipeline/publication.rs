@@ -44,7 +44,6 @@ pub(super) fn scope(id: &str, position: usize) -> String {
 pub(super) fn streamable(policy: &Policy) -> bool {
     policy.direct_unpack
         && !policy.pause_download_during_processing
-        && !policy.deobfuscate
         && !policy.collapse_folders
         && !policy.recursive_unpack
         && !policy.verify_extracted_parity
@@ -115,6 +114,34 @@ impl Phase<'_> {
 }
 
 impl Pipeline {
+    pub(super) async fn archive_names_are_static(
+        &self,
+        archives: &[Archive],
+    ) -> Result<Option<bool>> {
+        self.phase("Preparing output", async |context| {
+            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            for archive in archives {
+                let mut volumes = Vec::new();
+                for artifact in &archive.volumes {
+                    volumes.push(context.open(artifact).await?);
+                }
+                let volumes = volumes.iter().collect::<Vec<_>>();
+                let Ok(paths) =
+                    nzb_unpack::zip_paths(&context.store, &volumes, &context.cancel).await
+                else {
+                    return Ok(false);
+                };
+                if paths.iter().any(|path| {
+                    !settings.output.rename_ignored(path) && opaque(output::stem_ext(path).0)
+                }) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
+    }
+
     pub(super) async fn extract_to_destination(
         &self,
         scope: &str,

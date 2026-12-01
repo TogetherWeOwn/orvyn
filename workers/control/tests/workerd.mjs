@@ -2371,7 +2371,7 @@ try {
   const defaults = structuredClone(settings.output);
   const savedPasswords = settings.passwords;
   settings.passwords = [];
-  settings.output = { ...defaults, deobfuscate: false };
+  settings.output = { ...defaults, deobfuscate: true };
   await saveSettings();
   parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
   const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });

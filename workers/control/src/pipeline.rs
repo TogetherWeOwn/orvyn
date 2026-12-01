@@ -46,7 +46,7 @@ const CANCEL_WATCH_SECONDS: u64 = 10;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
 const MAX_DOWNLOAD_STEPS: usize = 22_000;
-const PARTS_PER_STEP: u16 = 4;
+const PARTS_PER_STEP: u16 = 3;
 const PREFLIGHT_WINDOW: usize = 256;
 
 fn download_key(scope: &str) -> String {
@@ -1206,11 +1206,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let direct_destination = pp == 3 && sizes.first().is_some_and(|file| file.direct_destination);
     let settings = config::snapshot(&pipeline.env, &db, &pipeline.id).await?;
     let policy = settings.output;
-    let mut plans = if pp >= 2 && !direct_destination && (!output_planning || policy.direct_unpack)
-    {
+    let mut plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
         direct::plan(&sizes)
             .into_iter()
-            .filter(|plan| archive_enabled(&policy, &plan.archive))
+            .filter(|plan| {
+                archive_enabled(&policy, &plan.archive)
+                    && !(direct_destination
+                        && (!policy.deobfuscate || plan.archive.format == "zip"))
+            })
             .collect()
     } else {
         Vec::new()
@@ -1481,7 +1484,26 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 .flat_map(|archive| archive.volumes.iter().cloned()),
         );
     }
-    if direct_destination && !verify_only && !archives.is_empty() && singles.is_empty() {
+    let mut stream_destination =
+        direct_destination && !verify_only && !archives.is_empty() && singles.is_empty();
+    if stream_destination && policy.deobfuscate {
+        stream_destination = false;
+        if archives.iter().all(|archive| archive.format == "zip") {
+            let Some(static_names) = step(workflow, "check ZIP publication paths", {
+                let (pipeline, archives) = (pipeline.clone(), archives.clone());
+                move || {
+                    let (pipeline, archives) = (pipeline.clone(), archives.clone());
+                    async move { pipeline.archive_names_are_static(&archives).await }
+                }
+            })
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            stream_destination = static_names;
+        }
+    }
+    if stream_destination {
         let mut completed = Vec::new();
         let mut output = None;
         for (position, archive) in archives.into_iter().enumerate() {

@@ -18,7 +18,7 @@ subrequests = 10000
 
 [build]
 cwd = "workers/control"
-command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature=+simd128' worker-build --profile articles --no-opt --out-dir articles-build . --features articles-worker"
+command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature=+simd128' worker-build --profile articles --out-dir articles-build . --features articles-worker"
 
 [[d1_databases]]
 binding = "DB"
