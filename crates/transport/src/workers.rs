@@ -17,6 +17,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use worker::{Delay, SecureTransport, Socket};
 
 use crate::nntp::{self, Credentials, Limits, Request, Response};
+#[cfg(feature = "socks5")]
+pub use crate::socks5::Tls13Cipher;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
@@ -71,6 +73,11 @@ pub enum Route {
     Socks5 {
         proxy: Endpoint,
         credentials: Option<crate::ProxyCredentials>,
+    },
+    #[cfg(feature = "socks5")]
+    VerifiedTls13 {
+        cipher: Tls13Cipher,
+        proxy: Option<(Endpoint, Option<crate::ProxyCredentials>)>,
     },
 }
 
@@ -155,6 +162,24 @@ impl Client {
                         crate::socks5::connect(socket, target, credentials.as_ref(), config)
                             .await?,
                     )
+                }
+                #[cfg(feature = "socks5")]
+                Route::VerifiedTls13 { cipher, proxy } => {
+                    let target = crate::socks5::Origin::new(&origin.host, origin.port)?;
+                    let config = crate::socks5::tls_config_for(Some(*cipher))?;
+                    let socket = open(
+                        proxy.as_ref().map_or(origin, |(endpoint, _)| endpoint),
+                        SecureTransport::Off,
+                        connections,
+                    )
+                    .await?;
+                    Box::new(match proxy {
+                        Some((_, credentials)) => {
+                            crate::socks5::connect(socket, target, credentials.as_ref(), config)
+                                .await?
+                        }
+                        None => crate::socks5::secure(socket, target, config).await?,
+                    })
                 }
             };
             Ok::<_, Error>(nntp::Client::connect(stream, credentials, limits).await?)

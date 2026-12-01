@@ -210,6 +210,41 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
     let db = Db::new(env)?;
     match (mode, arg(&params, "name")) {
         ("version", _) => Response::from_json(&json!({"version": CLIENT_VERSION})),
+        ("server_stats", _) => {
+            crate::provider_usage::stats(&db, &config::current(env, &db).await?).await
+        }
+        (mode @ ("reset_quota" | "disconnect"), _) => {
+            let selector = first_arg(&params, &["value", "host", "server"]);
+            let port = match arg(&params, "port") {
+                "" => None,
+                value => match value.parse::<u16>() {
+                    Ok(port) if port != 0 => Some(port),
+                    _ => return failure("Invalid server port", 400),
+                },
+            };
+            if selector.is_empty() && port.is_some() {
+                return failure("Choose a saved server for this port", 400);
+            }
+            if mode == "reset_quota" && selector.is_empty() {
+                return crate::scheduler::reset_quota(env, &db).await;
+            }
+            if mode == "disconnect" && selector.is_empty() {
+                let settings = config::current(env, &db).await?;
+                for server in &settings.servers {
+                    let result =
+                        download::provider_command(env, server, ProviderAction::Disconnect).await?;
+                    if result.status_code() != 200 {
+                        return Ok(result);
+                    }
+                }
+                return success();
+            }
+            if mode == "disconnect" {
+                provider_action(env, &db, selector, port, ProviderAction::Disconnect, true).await
+            } else {
+                reset_provider_usage(env, &db, selector, port, true, true).await
+            }
+        }
         ("rss_now", _) => {
             coordinator::command(env, Command::PollFeeds).await?;
             success()
@@ -522,6 +557,21 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         (Method::Get, "/api/server-stats") => {
             Response::from_json(&json!({"servers": db.server_stats().await?}))
         }
+        (Method::Post, "/api/admin/quota/reset") => crate::scheduler::reset_quota(env, &db).await,
+        (Method::Post, "/api/server-stats/reset") => {
+            #[derive(Deserialize)]
+            struct Reset {
+                host: String,
+                port: u16,
+                #[serde(default)]
+                quota: bool,
+            }
+            let bytes = bounded(request.stream()?, 1024).await?;
+            let Ok(reset) = serde_json::from_slice::<Reset>(&bytes) else {
+                return failure("Provide a saved server and transfer counter to reset", 400);
+            };
+            reset_provider_usage(env, &db, &reset.host, Some(reset.port), false, reset.quota).await
+        }
         (Method::Post, "/api/servers/control") => {
             #[derive(Deserialize)]
             struct Control {
@@ -546,7 +596,7 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             )
             .await
         }
-        (Method::Post, "/api/benchmarks/run") => benchmarks::run(env).await,
+        (Method::Post, "/api/benchmarks/run") => benchmarks::run(env, &db).await,
         (Method::Get, "/api/settings") => {
             let sealed = config::sealed_current(&db).await?;
             let revision = settings_revision(sealed.as_deref());
@@ -604,6 +654,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
             }
             if fields.get("download").is_none() {
                 settings.download.clone_from(&previous.download);
+            }
+            if fields.get("selftest_host").is_none() {
+                settings.selftest_host.clone_from(&previous.selftest_host);
             }
             if fields.get("propagation_delay_seconds").is_none() {
                 settings.propagation_delay_seconds = previous.propagation_delay_seconds;
@@ -743,8 +796,21 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                         }
                         if fields.get("policy").is_none() {
                             server.policy = old.policy.clone();
-                        } else if fields["policy"].get("disable_penalties").is_none() {
-                            server.policy.disable_penalties = old.policy.disable_penalties;
+                        } else {
+                            let policy = &fields["policy"];
+                            if policy.get("disable_penalties").is_none() {
+                                server.policy.disable_penalties = old.policy.disable_penalties;
+                            }
+                            if policy.get("quota_bytes").is_none() {
+                                server.policy.quota_bytes = old.policy.quota_bytes;
+                            }
+                            if policy.get("quota_starting_bytes").is_none() {
+                                server.policy.quota_starting_bytes =
+                                    old.policy.quota_starting_bytes;
+                            }
+                            if policy.get("tls").is_none() {
+                                server.policy.tls = old.policy.tls;
+                            }
                         }
                     }
                 }
@@ -1027,10 +1093,44 @@ async fn provider_action(
     action: ProviderAction,
     allow_slot: bool,
 ) -> Result<Response> {
-    if selector.is_empty() {
-        return failure("Choose a saved server", 400);
-    }
     let settings = config::current(env, db).await?;
+    let server = match saved_provider(&settings, selector, port, allow_slot) {
+        Ok(server) => server,
+        Err((message, code)) => return failure(message, code),
+    };
+    download::provider_command(env, server, action).await
+}
+
+async fn reset_provider_usage(
+    env: &Env,
+    db: &Db,
+    selector: &str,
+    port: Option<u16>,
+    allow_slot: bool,
+    quota: bool,
+) -> Result<Response> {
+    let settings = config::current(env, db).await?;
+    let server = match saved_provider(&settings, selector, port, allow_slot) {
+        Ok(server) => server,
+        Err((message, code)) => return failure(message, code),
+    };
+    if quota {
+        crate::provider_usage::reset_quota(db, server).await?;
+    } else {
+        crate::provider_usage::reset_counters(db, server).await?;
+    }
+    success()
+}
+
+fn saved_provider<'a>(
+    settings: &'a Settings,
+    selector: &str,
+    port: Option<u16>,
+    allow_slot: bool,
+) -> std::result::Result<&'a config::Server, (&'static str, u16)> {
+    if selector.is_empty() {
+        return Err(("Choose a saved server", 400));
+    }
     let saved =
         if allow_slot && port.is_none() && selector.bytes().all(|byte| byte.is_ascii_digit()) {
             selector
@@ -1045,14 +1145,11 @@ async fn provider_action(
             });
             let first = matches.next();
             if matches.next().is_some() {
-                return failure("Specify the saved server port", 400);
+                return Err(("Specify the saved server port", 400));
             }
             first
         };
-    let Some(server) = saved else {
-        return failure("Unknown saved server", 404);
-    };
-    download::provider_command(env, server, action).await
+    saved.ok_or(("Unknown saved server", 404))
 }
 
 pub(crate) fn settings_revision(sealed: Option<&str>) -> String {

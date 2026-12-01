@@ -1036,6 +1036,8 @@ impl QueueCoordinator {
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
+                 quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
+                   THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
                  sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
                  phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
                    WHEN 'paused' THEN phase ELSE

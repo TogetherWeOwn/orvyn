@@ -18,6 +18,19 @@ pub fn valid_url(value: &str) -> bool {
     value.len() <= 2048 && Url::parse(value).is_ok_and(|url| public_https(&url))
 }
 
+pub fn selftest_url(host: &str) -> Option<Url> {
+    if host.len() > 253
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return None;
+    }
+    Url::parse(&format!("https://{host}/"))
+        .ok()
+        .filter(public_https)
+}
+
 pub async fn get(value: &str) -> Result<(Url, Response)> {
     get_with_origin(value, None).await
 }

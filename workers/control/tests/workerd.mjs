@@ -212,6 +212,8 @@ const throttleTimes = [];
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
+let peerFetches = 0;
+let peakPeerFetches = 0;
 
 function largeIndex() {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -251,6 +253,12 @@ async function articles(request) {
     return new Response(Buffer.concat([length, header, ...payloads]), { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
+  if (ids.some((id) => id.startsWith("<peer-"))) {
+    peerFetches += 1;
+    peakPeerFetches = Math.max(peakPeerFetches, peerFetches);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    peerFetches -= 1;
+  }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
@@ -309,6 +317,11 @@ let disabledIndexerRequests = 0;
 let grabRequests = 0;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "network-selftest.example.net") {
+    assert.equal(url.protocol, "https:");
+    assert.equal(request.headers.get("authorization"), null);
+    return new Response("203.0.113.12\n");
+  }
   if (providerHosts.includes(url.hostname)) {
     const body = await request.text();
     const payload = request.headers.get("content-type").startsWith("application/json")
@@ -712,6 +725,8 @@ try {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   }
+  const transferQuota = (await read(root, "migrations/0015_transfer_quota.sql")).toString();
+  await db.batch(transferQuota.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
   assert.equal((await development.fetch("http://fixture.example/")).status, 401);
@@ -2596,6 +2611,59 @@ try {
     assert.equal((await finished(yielding)).status, "Completed");
   }
   process.stdout.write("Queue file controls, replacement retry, XML and compatibility status passed\n");
+  const transferSettings = await api("/api/settings");
+  const restoreTransfer = structuredClone(transferSettings);
+  const [backupProvider, primaryProvider] = transferSettings.servers;
+  backupProvider.tier = primaryProvider.tier;
+  backupProvider.enabled = primaryProvider.enabled = true;
+  primaryProvider.policy.quota_bytes = 900;
+  primaryProvider.policy.quota_starting_bytes = 650;
+  primaryProvider.policy.tls = "tls13_chacha20";
+  transferSettings.selftest_host = "network-selftest.example.net";
+  transferSettings.download.preflight = false;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });
+  const tlsSettings = await api("/api/settings");
+  assert.equal(tlsSettings.servers[1].policy.tls, "tls13_chacha20");
+  assert.equal(tlsSettings.selftest_host, "network-selftest.example.net");
+  assert.equal((await arr("get_config", { section: "misc", keyword: "selftest_host" })).config.misc.selftest_host,
+    "network-selftest.example.net");
+  assert.deepEqual((await api("/api/benchmarks/run", { method: "POST" })).network_selftest,
+    { status: true, address: "203.0.113.12" });
+  await db.prepare("INSERT INTO server_transfer_daily VALUES (?, ?, unixepoch('now', 'start of day'), ?, ?, ?)")
+    .bind(primaryProvider.host, primaryProvider.port, 250, 5, 2).run();
+  const statusBefore = await arr("server_stats");
+  assert.equal(statusBefore.servers[primaryProvider.host].quota_used, 900);
+  assert.equal(statusBefore.day, 250);
+  const providerWorker = await mf.getWorker("provider-controls");
+  assert.equal((await providerWorker.fetch("https://articles.internal/articles", {
+    method: "POST", body: JSON.stringify({ job: fileJob, server: 1, ids: ["<quota-test@fixture>"] }),
+  })).status, 423);
+  await arr("reset_quota", { value: 1 }, { method: "POST" });
+  let providerStats = (await arr("server_stats")).servers[primaryProvider.host];
+  assert.equal(providerStats.quota_used, 0);
+  assert.equal(providerStats.day, 250);
+  await api("/api/server-stats/reset", {
+    method: "POST", body: JSON.stringify({ host: primaryProvider.host, port: primaryProvider.port }),
+  });
+  providerStats = (await arr("server_stats")).servers[primaryProvider.host];
+  assert.equal(providerStats.day, 0);
+  assert.equal(providerStats.quota_used, 0);
+  assert.equal(await db.prepare("SELECT bytes FROM server_stats WHERE host = ?").bind(primaryProvider.host).first("bytes"), 0);
+  await arr("disconnect", { value: 1 }, { method: "POST" });
+  assert.ok((await api("/api/admin")).quota_used_bytes >= 0);
+  await arr("reset_quota", {}, { method: "POST" });
+  assert.equal(await db.prepare("SELECT quota_epoch FROM queue_control WHERE id = 1").first("quota_epoch"), 1);
+  for (const [id, bytes, offset] of [["peer-first", "abc", 0], ["peer-second", "def", 3]]) {
+    parts.set(`<${id}>`, ["peer.txt", Buffer.from(bytes), offset, 6]);
+  }
+  const peer = (await api("/api?mode=addfile&name=Parallel%20peers.nzb&pp=0", {
+    method: "POST", body: `<nzb>${twoSegments("peer")}</nzb>`,
+  })).nzo_ids[0];
+  assert.equal((await finished(peer)).status, "Completed");
+  assert.equal(peakPeerFetches, 2);
+  assert.deepEqual(new Set(calls.filter(([id]) => id.startsWith("<peer-")).map(([, server]) => server)), new Set([0, 1]));
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(restoreTransfer) });
+  process.stdout.write("Provider quota, counters, TLS and same-tier routing fixtures passed\n");
   process.stdout.write("workerd smoke passed\n");
 } finally {
   await mf.dispose();

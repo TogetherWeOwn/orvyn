@@ -69,6 +69,20 @@ pub struct ProviderPolicy {
     pub required: bool,
     pub outage_backoff_seconds: u16,
     pub disable_penalties: bool,
+    pub quota_bytes: u64,
+    pub quota_starting_bytes: u64,
+    pub tls: ProviderTls,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderTls {
+    #[default]
+    Default,
+    Tls13,
+    Tls13AesGcm,
+    #[serde(rename = "tls13_chacha20")]
+    Tls13ChaCha20,
 }
 
 impl Default for ProviderPolicy {
@@ -82,6 +96,9 @@ impl Default for ProviderPolicy {
             required: false,
             outage_backoff_seconds: 0,
             disable_penalties: false,
+            quota_bytes: 0,
+            quota_starting_bytes: 0,
+            tls: ProviderTls::Default,
         }
     }
 }
@@ -126,6 +143,8 @@ impl ProviderPolicy {
                 (86_400..=253_402_214_400).contains(&expiry) && expiry.is_multiple_of(86_400)
             })
             && self.outage_backoff_seconds <= 3600
+            && self.quota_bytes <= crate::api::MAX_SAFE_INTEGER
+            && self.quota_starting_bytes <= crate::api::MAX_SAFE_INTEGER
     }
 }
 
@@ -178,10 +197,10 @@ impl Server {
     pub fn route(
         &self,
     ) -> std::result::Result<nzb_transport::workers::Route, nzb_transport::workers::Error> {
-        use nzb_transport::workers::Route;
-        match &self.transport {
-            Transport::DirectTls => Ok(Route::DirectTls),
-            Transport::Socks5 { proxy } => Ok(Route::Socks5 {
+        use nzb_transport::workers::{Route, Tls13Cipher};
+        let route = match &self.transport {
+            Transport::DirectTls => Route::DirectTls,
+            Transport::Socks5 { proxy } => Route::Socks5 {
                 proxy: Endpoint::new(&proxy.host, proxy.port)?,
                 credentials: if proxy.login.username.is_empty() && proxy.login.password.is_empty() {
                     None
@@ -191,8 +210,27 @@ impl Server {
                         &proxy.login.password,
                     )?)
                 },
-            }),
+            },
+        };
+        let cipher = match self.policy.tls {
+            ProviderTls::Default => return Ok(route),
+            ProviderTls::Tls13 => Tls13Cipher::Any,
+            ProviderTls::Tls13AesGcm => Tls13Cipher::AesGcm,
+            ProviderTls::Tls13ChaCha20 => Tls13Cipher::ChaCha20,
+        };
+        if self
+            .host
+            .trim_end_matches('.')
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+        {
+            return Err(nzb_transport::workers::Error::Endpoint);
         }
+        let proxy = match route {
+            Route::Socks5 { proxy, credentials } => Some((proxy, credentials)),
+            _ => None,
+        };
+        Ok(Route::VerifiedTls13 { cipher, proxy })
     }
 }
 
@@ -500,6 +538,8 @@ pub struct Settings {
     #[serde(default)]
     pub download: DownloadPolicy,
     #[serde(default)]
+    pub selftest_host: String,
+    #[serde(default)]
     pub bandwidth_schedules: Vec<BandwidthSchedule>,
     #[serde(default)]
     pub propagation_delay_seconds: u32,
@@ -640,6 +680,7 @@ impl Default for Settings {
             history_max_entries: 0,
             global_bytes_per_second: 0,
             download: DownloadPolicy::default(),
+            selftest_host: String::new(),
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
             max_job_bytes: 0,
@@ -836,6 +877,11 @@ impl Settings {
     }
 
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if !self.selftest_host.is_empty()
+            && crate::outbound::selftest_url(&self.selftest_host).is_none()
+        {
+            return Err("Enter a public DNS hostname for the HTTPS self-test");
+        }
         if !(2..=120).contains(&self.dashboard.refresh_seconds) {
             return Err("Dashboard refresh must be between 2 and 120 seconds");
         }

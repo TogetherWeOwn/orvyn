@@ -167,13 +167,22 @@ pub(crate) async fn quota_usage(db: &Db, settings: &Settings) -> Result<QuotaUsa
         &format!(
         "SELECT coalesce(sum(CAST(coalesce(benchmark_download_bytes, bytes) AS REAL)), 0) AS bytes,
                 {start} AS started
-         FROM jobs WHERE state = 'completed' AND finished >= {start}"
+         FROM jobs WHERE state = 'completed' AND finished >= {start}
+            AND quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1)"
     ),
         &bind,
     )?
     .first(None)
     .await?
     .ok_or_else(|| error("missing quota usage"))
+}
+
+pub async fn reset_quota(env: &Env, db: &Db) -> Result<worker::Response> {
+    db.0.prepare("UPDATE queue_control SET quota_epoch = quota_epoch + 1 WHERE id = 1")
+        .run()
+        .await?;
+    crate::coordinator::command(env, crate::coordinator::Command::Wake).await?;
+    crate::api::success()
 }
 
 const CURRENT: &str = "(SELECT sealed FROM configuration WHERE id = 1)";
