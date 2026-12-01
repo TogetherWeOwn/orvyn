@@ -571,17 +571,24 @@ const inputConfig = {
   destination: { kind: "r2" }, completed_path: "/media/incoming", categories: ["tv"],
 };
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
-// Workflow steps keep their retry limit and backoff but first retry after 1 s instead of 10 s.
+// Workflow steps keep their retry limit and backoff with the first retry delay divided too.
+const pollDivisor = 10;
 const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadPipeline as Pipeline } from "./entry.mjs";
 export { default } from "./entry.mjs";
 export { QueueCoordinator, DictionaryShard };
+const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
+const scaled = (delay) => {
+  const [, count, unit] = /^(\\d+) (millisecond|second|minute|hour|day)s?$/.exec(delay) ?? [];
+  if (!unit) throw new Error(\`Invalid Workflow retry delay \${delay}\`);
+  return \`\${Math.ceil(count * units[unit] / ${pollDivisor})} milliseconds\`;
+};
 const fast = (step) => new Proxy(step, {
   get(target, property) {
     const value = Reflect.get(target, property);
     if (property !== "do") return typeof value === "function" ? value.bind(target) : value;
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
-      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: "1 second" } }, callback);
+      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } }, callback);
   },
 });
 export class DownloadPipeline extends Pipeline {
@@ -600,7 +607,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       bindings: {
         API_KEY: key, CONFIG_KEY: configKey, APP_NAME: "Fixture <Worker>",
         APP_BASE_PATH: "/fixture/downloads",
-        RELEASE_AVAILABLE_VERSION: "9.0.0", POLL_DIVISOR: "10",
+        RELEASE_AVAILABLE_VERSION: "9.0.0", POLL_DIVISOR: String(pollDivisor),
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
       },

@@ -201,10 +201,11 @@ API key, and a fresh shared control/articles encryption key. Use synthetic
 fixtures and keep external integrations disabled.
 
 On a push to `main`, **Rust CI** runs checks and saves the tested build
-directories as the `workers-<SHA>` artifact. When a passing run already tested
-the same code (every tracked file except Markdown), the push run reuses that
-run's builds instead of rebuilding: a main push, or the final head of the pull
-request that produced the commit. In a checkout of that SHA,
+directories as the `workers-<SHA>` artifact. Code identity is every tracked file
+except Markdown. When a passing main push already tested the same code, the run
+reuses that run's builds. When the passing run was for the final head of the
+pull request that produced the commit, the push skips the checks but still
+builds its own Workers. In a checkout of that SHA,
 download the artifact into `workers/` from that run. With Wrangler 4.169.0,
 use the same builds for staging:
 
