@@ -1518,6 +1518,7 @@ try {
   const downloadSettings = await api("/api/settings");
   assert.deepEqual(downloadSettings.download, settings.download);
   assert.equal(downloadSettings.servers[1].policy.disable_penalties, true);
+  assert.deepEqual((await arr("get_config", { section: "misc", keyword: "pre_check" })).config.misc, { pre_check: true });
   const raw = await add("Raw decode", ["download-raw"], 0, "", { pp: "0" });
   assert.equal((await finished(raw)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");

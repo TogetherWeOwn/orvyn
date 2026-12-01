@@ -36,7 +36,7 @@ fn view(settings: &Settings) -> Value {
     json!({
         "misc": {
             "complete_dir": settings.completed_path,
-            "pre_check": false,
+            "pre_check": settings.download.preflight,
             "quota_period": settings.quota_period,
             "quota_rollover_day": settings.quota_rollover_day,
             "enable_tv_sorting": false,
