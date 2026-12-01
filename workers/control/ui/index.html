@@ -653,6 +653,7 @@
             <legend>Archives and recovery</legend>
             <label class="check"><input type="checkbox" name="output_download_all_parity"> Download all PAR2 volumes</label>
             <label class="check"><input type="checkbox" name="output_fast_fail"> Stop early when PAR2 cannot repair the download</label>
+            <label class="check" for="retain-failed-output"><input id="retain-failed-output" type="checkbox" name="output_retain_failed_output"> Retain downloaded files for manual recovery after repair fails</label>
             <label class="check"><input type="checkbox" name="output_keep_parity"> Publish downloaded PAR2 files</label>
             <label class="check" for="quick-verify"><input id="quick-verify" type="checkbox" name="output_quick_verify"> Use download checksums for quick PAR2 verification</label>
             <label class="field" for="quick-verify-exclusions">Always run full PAR2 verification for extensions <input id="quick-verify-exclusions" name="output_quick_verify_ignored_extensions" aria-describedby="extension-help"></label>
@@ -910,6 +911,7 @@
       </div>
       <label class="check"><input type="checkbox" name="required_provider"> Stop on provider outage</label>
       <label class="check"><input type="checkbox" name="disable_penalties"> Skip automatic provider outage penalties</label>
+      <label class="check"><input type="checkbox" name="reuse_connections"> Keep idle connections open for up to 30 seconds</label>
       <fieldset class="choices mode">
         <legend>Transport</legend>
         <label><input type="radio" value="direct_tls" checked> Direct TLS</label>

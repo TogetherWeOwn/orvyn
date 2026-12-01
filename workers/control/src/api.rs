@@ -724,6 +724,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                 if output.get("fast_fail").is_none() {
                     settings.output.fast_fail = previous.output.fast_fail;
                 }
+                if output.get("retain_failed_output").is_none() {
+                    settings.output.retain_failed_output = previous.output.retain_failed_output;
+                }
                 if output.get("quick_verify").is_none() {
                     settings.output.quick_verify = previous.output.quick_verify;
                 }
@@ -826,6 +829,9 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
                             }
                             if policy.get("tls").is_none() {
                                 server.policy.tls = old.policy.tls;
+                            }
+                            if policy.get("reuse_connections").is_none() {
+                                server.policy.reuse_connections = old.policy.reuse_connections;
                             }
                         }
                     }
@@ -1090,6 +1096,10 @@ async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> 
         (Method::Get, path) if path.starts_with("/api/jobs/retry-index/") => {
             crate::queue_files::retry_index(env, &db, &path["/api/jobs/retry-index/".len()..]).await
         }
+        (Method::Get, path) if path.starts_with("/api/jobs/failed-output/") => {
+            crate::pipeline::failed_output(env, &db, &path["/api/jobs/failed-output/".len()..])
+                .await
+        }
         (Method::Get, path) if path.starts_with("/api/audit/") => {
             let id = path.trim_start_matches("/api/audit/");
             if !valid_id(id) {
@@ -1320,6 +1330,7 @@ async fn replace_index(req: Request, env: &Env, db: &Db, mut params: Params) -> 
             "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0, queue_position = NULL,
                 attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0, history_pinned = 0,
                 download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL,
+                cleanup = failed_output,
                 grab_payload = NULL, grab_attempts = 0, grab_after = 0, file_order = NULL,
                 grab_index_key = ?3, bytes = ?4, posted_at = ?5, fingerprint = ?6,
                 sealed_password = coalesce(?7, sealed_password)

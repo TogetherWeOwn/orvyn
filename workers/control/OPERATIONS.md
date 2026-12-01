@@ -292,6 +292,11 @@ the private `_indexes/` prefix in the completed R2 bucket until a successful
 retry, cancellation, or removal from history. Previously retained NZBs remain
 available for retry and move when the queue next cleans up the job.
 
+Enable **Keep idle connections open for up to 30 seconds** on a provider to
+reuse its authenticated NNTP session between batches. Idle sessions count
+toward the provider's account cap. **Disconnect** closes idle and active
+sessions for the selected endpoint immediately.
+
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
 repair), `2` (verify, repair, and extract while retaining the archives), and
 `3` (verify, repair, and extract). The default is `3`. A submitted archive
@@ -345,6 +350,15 @@ verifies the data. A verified set skips unused recovery volumes. Missing blocks
 or an incomplete PAR2 index cause additional volumes to be fetched as needed.
 Enable **Download all PAR2 volumes** to receive every indexed volume. **Publish
 downloaded PAR2 files** retains complete volumes in the final destination.
+
+Enable **Retain downloaded files for manual recovery after repair fails** to
+save received files in a private R2 prefix when recovery is exhausted. The job
+stays failed and reports no completed storage path to clients. An administrator
+can list the retained files at `GET /api/jobs/failed-output/<job-id>` and
+stream an attachment at `GET /api/jobs/failed-output/<job-id>/<part>`. Retrying,
+deleting, or marking the job complete removes the retained files. History
+limits and purge also remove them. Archiving hides the files until an
+administrator restores the history entry.
 
 When no password works, the job can fail, wait for a replacement password, or
 publish the encrypted archive. **Retry with password** submits a replacement

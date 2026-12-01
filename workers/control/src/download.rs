@@ -35,6 +35,7 @@ const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_FRAME: usize = 4 + MAX_METADATA;
 const RAW_ARTICLES: &str = "x-raw-articles";
+const IDLE_SESSION_MS: u64 = 30_000;
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -296,6 +297,13 @@ pub struct ProviderConnections {
     in_flight: Cell<usize>,
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
     sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
+    idle: RefCell<Vec<IdleSession>>,
+}
+
+struct IdleSession {
+    server: config::Server,
+    client: Client,
+    expires: u64,
 }
 
 impl DurableObject for ProviderConnections {
@@ -307,6 +315,7 @@ impl DurableObject for ProviderConnections {
             in_flight: Cell::new(0),
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
+            idle: RefCell::default(),
         }
     }
 
@@ -327,14 +336,17 @@ impl DurableObject for ProviderConnections {
             config::current(&self.env, &db),
         )?;
         let server = provider(&snapshot, batch.server)?;
-        let live = current.saved_server(server).unwrap_or(server);
+        let saved = current.saved_server(server);
+        let live = saved.unwrap_or(server);
         let now = worker::Date::now().as_millis();
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
+            self.close_idle(server);
             return Ok(Response::empty()?.with_status(204));
         }
         if live.policy.quota_bytes != 0
             && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
         {
+            self.close_idle(server);
             return Response::error("Provider transfer quota is reached", 423);
         }
         let cap = NonZeroU16::new(u16::from(
@@ -344,6 +356,7 @@ impl DurableObject for ProviderConnections {
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         if keys.active(&storage, &live.policy, now).await? {
+            self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
         }
         // Bound aggregate response memory across unrelated callers of this object.
@@ -355,7 +368,27 @@ impl DurableObject for ProviderConnections {
         let limit = self.connections.capped(cap);
         let session = self.session(server);
         let charged = Cell::new(crate::provider_usage::Transfer::default());
-        let fetch = read_articles(server, &batch, &limit, &charged);
+        let keep =
+            saved.is_some_and(|live| live.policy.reuse_connections && live.same_connection(server));
+        let client = self.take_idle(server, keep, limit.maximum());
+        let peak = client.as_ref().map_or(0, |_| limit.occupancy());
+        let fetch = async {
+            let reused = client.is_some();
+            let first = read_articles(server, &batch, &limit, &charged, client, keep).await?;
+            if reused
+                && first.envelope.batch.errors.len() == count
+                && matches!(
+                    first.failure,
+                    Some(NntpError::Closed | NntpError::Io(_) | NntpError::Timeout)
+                )
+            {
+                // Idle peers can close independently. Retry once on a fresh socket
+                // only when the old connection returned no article results.
+                read_articles(server, &batch, &limit, &charged, None, keep).await
+            } else {
+                Ok(first)
+            }
+        };
         let result = match select(pin!(session.cancelled()), pin!(fetch)).await {
             Either::Left(_) => None,
             Either::Right((result, _)) => Some(result),
@@ -379,18 +412,93 @@ impl DurableObject for ProviderConnections {
         let Some(result) = result else {
             return Response::error("Provider sessions were disconnected", 409);
         };
-        let (envelope, output, failure) = result?;
-        self.record_connection_peak(&batch, server, cap, limit.peak());
+        let ReadBatch {
+            envelope,
+            output,
+            failure,
+            idle,
+        } = result?;
+        self.record_connection_peak(&batch, server, cap, limit.peak().max(peak));
         if matches!(failure, Some(NntpError::LocalConnectionLimit)) {
             return Response::error("Provider is busy", 429);
         }
         keys.record(&storage, &live.policy, failure.as_ref())
             .await?;
+        if let Some(client) = idle {
+            let expires = worker::Date::now().as_millis() + IDLE_SESSION_MS;
+            if self.schedule_idle_alarm(expires).await.is_ok() && !session.is_cancelled() {
+                self.idle.borrow_mut().push(IdleSession {
+                    server: server.clone(),
+                    client,
+                    expires,
+                });
+            }
+        }
         encode_batch(&envelope, output)
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let now = worker::Date::now().as_millis();
+        let next = {
+            let mut idle = self.idle.borrow_mut();
+            idle.retain(|entry| entry.expires > now);
+            idle.iter().map(|entry| entry.expires).min()
+        };
+        if let Some(next) = next {
+            self.schedule_idle_alarm(next).await?;
+        }
+        Response::empty()
     }
 }
 
 impl ProviderConnections {
+    fn close_idle(&self, server: &config::Server) {
+        self.idle
+            .borrow_mut()
+            .retain(|entry| !entry.server.same_endpoint(server));
+    }
+
+    fn take_idle(&self, server: &config::Server, keep: bool, cap: usize) -> Option<Client> {
+        let now = worker::Date::now().as_millis();
+        let mut idle = self.idle.borrow_mut();
+        idle.retain(|entry| {
+            entry.expires > now
+                && (!entry.server.same_endpoint(server)
+                    || keep && entry.server.same_connection(server))
+        });
+        if self.connections.occupancy() > cap {
+            idle.clear();
+            return None;
+        }
+        if let Some(index) = idle
+            .iter()
+            .rposition(|entry| entry.server.same_connection(server))
+        {
+            return Some(idle.swap_remove(index).client);
+        }
+        if self.connections.occupancy() == cap {
+            // Idle leases for a sibling endpoint must not block an active batch.
+            idle.pop();
+        }
+        None
+    }
+
+    async fn schedule_idle_alarm(&self, due: u64) -> Result<()> {
+        let storage = self.state.storage();
+        if !storage
+            .get_alarm()
+            .await?
+            .is_some_and(|when| when <= due as i64)
+        {
+            storage
+                .set_alarm(Duration::from_millis(
+                    due.saturating_sub(worker::Date::now().as_millis()),
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
     fn session(&self, server: &config::Server) -> Rc<CancellationToken> {
         let mut sessions = self.sessions.borrow_mut();
         sessions.retain(|_, token| token.strong_count() != 0);
@@ -416,6 +524,7 @@ impl ProviderConnections {
         let now = worker::Date::now().as_millis();
         match command.action {
             ProviderAction::Disconnect => {
+                self.close_idle(server);
                 if let Some(session) = self
                     .sessions
                     .borrow_mut()
@@ -429,6 +538,7 @@ impl ProviderConnections {
             ProviderAction::Block {
                 seconds: seconds @ 1..=3600,
             } => {
+                self.close_idle(server);
                 storage
                     .put(&keys.manual, now + u64::from(seconds) * 1000)
                     .await?;
@@ -691,7 +801,9 @@ async fn read_articles(
     batch: &Batch,
     connections: &ConnectionLimit,
     charged: &Cell<crate::provider_usage::Transfer>,
-) -> Result<(RawEnvelope, Vec<Vec<u8>>, Option<NntpError>)> {
+    client: Option<Client>,
+    keep: bool,
+) -> Result<ReadBatch> {
     let ids = &batch.ids;
     let origin = server.origin().map_err(|e| error(e.to_string()))?;
     let route = server.route().map_err(|e| error(e.to_string()))?;
@@ -709,16 +821,22 @@ async fn read_articles(
     let mut output = Vec::new();
     let mut counters = ServerCounters::default();
     let mut failure = None;
-    match Client::connect(
-        &origin,
-        &route,
-        credentials.as_ref(),
-        connections,
-        limits,
-        Duration::from_secs(u64::from(server.policy.timeout_seconds)),
-    )
-    .await
-    {
+    let mut idle = None;
+    let connected = match client {
+        Some(client) => Ok(client),
+        None => {
+            Client::connect(
+                &origin,
+                &route,
+                credentials.as_ref(),
+                connections,
+                limits,
+                Duration::from_secs(u64::from(server.policy.timeout_seconds)),
+            )
+            .await
+        }
+    };
+    match connected {
         Ok(mut client) => {
             for (chunk, ids) in ids.chunks(depth).enumerate() {
                 let start = chunk * depth;
@@ -765,8 +883,12 @@ async fn read_articles(
                     break;
                 }
             }
-            if failure.is_none() && client.quit().await.is_err() {
-                counters.errors += 1;
+            if failure.is_none() {
+                if keep {
+                    idle = Some(client);
+                } else if client.quit().await.is_err() {
+                    counters.errors += 1;
+                }
             }
         }
         Err(err) => {
@@ -784,14 +906,22 @@ async fn read_articles(
         failure,
         Some(NntpError::ServerConnectionLimit(_) | NntpError::Authentication(_))
     );
-    Ok((
-        RawEnvelope {
+    Ok(ReadBatch {
+        envelope: RawEnvelope {
             batch: envelope,
             counters,
         },
         output,
         failure,
-    ))
+        idle,
+    })
+}
+
+struct ReadBatch {
+    envelope: RawEnvelope,
+    output: Vec<Vec<u8>>,
+    failure: Option<NntpError>,
+    idle: Option<Client>,
 }
 
 fn encode_batch(envelope: &impl Serialize, output: Vec<Vec<u8>>) -> Result<Response> {

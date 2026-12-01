@@ -30,10 +30,12 @@ use crate::{
 
 mod checks;
 mod direct;
+mod failed;
 mod join;
 mod nested;
 mod publication;
 
+pub(crate) use failed::{failed_output, FAILED_PREFIX};
 pub(crate) use publication::root_path;
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
@@ -102,6 +104,8 @@ pub struct Outcome {
     pub discard: bool,
     #[serde(default)]
     pub nested_jobs: u8,
+    #[serde(default)]
+    pub repair_failure: Option<failed::RepairFailure>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -129,6 +133,9 @@ enum Verified {
     NeedRecovery {
         blocks: usize,
         group: Option<String>,
+    },
+    Unrepairable {
+        repair_failure: String,
     },
 }
 
@@ -206,7 +213,11 @@ impl Pipeline {
         let db = Db::new(&self.env)?;
         let post_processing = matches!(
             name,
-            "Verifying and repairing" | "Extracting archives" | "Preparing output" | "Publishing"
+            "Verifying and repairing"
+                | "Extracting archives"
+                | "Preparing output"
+                | "Publishing"
+                | "Retaining failed repair files"
         );
         let active = loop {
             let active = db
@@ -675,7 +686,11 @@ impl Pipeline {
                         }
                     } else {
                         if position >= set.recoverable_files() {
-                            return Err(error("PAR2 found damage outside its recoverable files"));
+                            return failed::unrepairable(
+                                "PAR2 found damage outside its recoverable files",
+                                policy.retain_failed_output,
+                            )
+                            .map(|repair_failure| Verified::Unrepairable { repair_failure });
                         }
                         missing.push((position, format!("group-{group}/file-{position}")));
                     }
@@ -695,9 +710,12 @@ impl Pipeline {
                                     .cloned(),
                             });
                         }
-                        Err(err) => return Err(error(err.to_string())),
+                        Err(err) => {
+                            return failed::plan_failure(err, policy.retain_failed_output)
+                                .map(|repair_failure| Verified::Unrepairable { repair_failure });
+                        }
                     };
-                    let repaired = plan
+                    let repaired = match plan
                         .stage_files(
                             &executor,
                             &context.store,
@@ -706,7 +724,13 @@ impl Pipeline {
                             &context.cancel,
                         )
                         .await
-                        .map_err(|e| error(e.to_string()))?;
+                    {
+                        Ok(repaired) => repaired,
+                        Err(err) => {
+                            return failed::plan_failure(err, policy.retain_failed_output)
+                                .map(|repair_failure| Verified::Unrepairable { repair_failure });
+                        }
+                    };
                     for ((position, key), result) in missing.into_iter().zip(repaired) {
                         let name = std::str::from_utf8(&set.files()[position].name)
                             .ok()
@@ -749,9 +773,11 @@ impl Pipeline {
                 || files.len() > MAX_FILES
                 || files.values().any(|part| !part.complete)
             {
-                return Err(error(
+                return failed::unrepairable(
                     "download has missing or damaged files without usable recovery data",
-                ));
+                    policy.retain_failed_output,
+                )
+                .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
             if group == 0 {
                 checks::verify_sfv(context, &files).await?;
@@ -956,6 +982,9 @@ impl Pipeline {
             let root = job
                 .output_prefix
                 .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
+            if root.starts_with(FAILED_PREFIX) {
+                return Err(error("invalid publication path"));
+            }
             context
                 .db
                 .sql(
@@ -1050,6 +1079,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         hold: None,
         discard: false,
         nested_jobs: 0,
+        repair_failure: None,
     };
     let db = Db::new(&pipeline.env)?;
     let pp = db
@@ -1138,7 +1168,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             Batch {
                 order: &primary,
                 concurrent: !plans_empty,
-                early_recovery: early_recovery && policy.fast_fail && deferred.is_empty(),
+                early_recovery: early_recovery
+                    && policy.fast_fail
+                    && deferred.is_empty()
+                    && (pp == 0 || !policy.retain_failed_output),
                 abort_download_only: early_recovery && pp == 0,
                 completion: &mut completion,
                 pause_after,
@@ -1224,6 +1257,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 Verified::Files(files) => break (files, false),
                 Verified::Fallback { unchecked_archives } => break (unchecked_archives, pp == 1),
                 Verified::NeedRecovery { blocks, group } => (blocks, group),
+                Verified::Unrepairable { repair_failure } => {
+                    return pipeline
+                        .retain_failed(workflow, state.artifacts, repair_failure, cancelled)
+                        .await;
+                }
             };
             if let Some(group) = group {
                 deferred.sort_by_cached_key(|&index| {
@@ -1429,7 +1467,12 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                             (pipeline.clone(), source.clone(), target.clone());
                         async move {
                             pipeline
-                                .verify_extracted(&source, &target, keep_parity)
+                                .verify_extracted(
+                                    &source,
+                                    &target,
+                                    keep_parity,
+                                    policy.retain_failed_output,
+                                )
                                 .await
                         }
                     }
@@ -1439,8 +1482,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             else {
                 return Ok(cancelled);
             };
-            if processed {
-                *scope = target;
+            match processed {
+                checks::ExtractedVerification::Changed(true) => *scope = target,
+                checks::ExtractedVerification::Changed(false) => {}
+                checks::ExtractedVerification::Unrepairable { repair_failure } => {
+                    return pipeline
+                        .retain_failed(workflow, state.artifacts, repair_failure, cancelled)
+                        .await;
+                }
             }
         }
     }
@@ -1536,6 +1585,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         hold: None,
         discard: false,
         nested_jobs: 0,
+        repair_failure: None,
     })
 }
 

@@ -226,7 +226,7 @@ impl DurableObject for QueueCoordinator {
                  WHERE id = ? AND running = 1 AND finished IS NULL AND cleanup = 0 AND hidden = 0
                  AND state IN ('active', 'paused') AND post_processing > 0
                  AND phase IN ('Waiting for post-processing', 'Verifying and repairing',
-                     'Extracting archives', 'Preparing output')
+                     'Extracting archives', 'Preparing output', 'Retaining failed repair files')
                  AND output_prefix IS NULL",
                 &[id.into()],
             )?.run().await?)?,
@@ -477,6 +477,7 @@ impl QueueCoordinator {
                 "UPDATE jobs SET state = 'failed', phase = 'Grab failed',
               failure = 'Could not fetch the NZB after three attempts', finished = unixepoch()
               WHERE state = 'ingesting' AND hidden = 0 AND grab_payload IS NOT NULL
+                  AND cleanup = 0
                   AND grab_after <= unixepoch() AND grab_attempts >= 3",
             )
             .run()
@@ -486,7 +487,7 @@ impl QueueCoordinator {
             db.0.prepare(
                 "UPDATE jobs SET grab_attempts = grab_attempts + 1, grab_after = unixepoch() + 60
              WHERE id = (SELECT id FROM jobs WHERE state = 'ingesting' AND hidden = 0
-                AND grab_payload IS NOT NULL AND grab_after <= unixepoch() AND grab_attempts < 3
+                AND cleanup = 0 AND grab_payload IS NOT NULL AND grab_after <= unixepoch() AND grab_attempts < 3
                 ORDER BY grab_after, sequence LIMIT 1)
              RETURNING id, grab_payload, attempt, grab_attempts",
             )
@@ -667,7 +668,7 @@ impl QueueCoordinator {
         if !resume_extensions && changed(db.sql(
             "UPDATE jobs SET state = 'ingesting', phase = 'Fetching NZB', finished = NULL,
                 failure = NULL, grab_attempts = 0, grab_after = 0, attempt = attempt + 1, history_pinned = 0,
-                sealed_password = coalesce(?2, sealed_password)
+                sealed_password = coalesce(?2, sealed_password), cleanup = failed_output
              WHERE id = ?1 AND state = 'failed' AND hidden = 0 AND cleanup = 0 AND grab_payload IS NOT NULL",
             &[id.into(), sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
         )?.run().await?)? {
@@ -680,7 +681,7 @@ impl QueueCoordinator {
             "UPDATE OR IGNORE jobs SET state = 'queued', phase = 'Waiting', started = 0, queue_position = NULL,
                 attempt = attempt + 1, started_at_ms = NULL, finished = NULL, done_bytes = 0, history_pinned = 0,
                 download_rate = 0, rate_updated_ms = 0, failure = NULL, output = NULL, output_prefix = NULL,
-                sealed_password = coalesce(?2, sealed_password)
+                sealed_password = coalesce(?2, sealed_password), cleanup = failed_output
              WHERE id = ?1 AND cleanup = 0 AND running = 0 AND hidden = 0 AND
                ((state = 'failed' AND ?3 = 0)
                 OR (state = 'paused' AND phase = 'Waiting for archive password' AND ?2 IS NOT NULL)
@@ -839,7 +840,7 @@ impl QueueCoordinator {
                 &format!("UPDATE jobs SET state = 'active', phase = 'Starting', running = 1,
                  started_at_ms = coalesce(started_at_ms, ?), download_rate = 0, rate_updated_ms = 0,
                  snapshot = CASE started WHEN 1 THEN snapshot ELSE (SELECT sealed FROM configuration WHERE id = 1) END
-                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued'
+                 WHERE id = (SELECT id FROM jobs WHERE state = 'queued' AND cleanup = 0
                     AND (started = 1 OR (posted_at <= ?2 AND NOT ?3))
                     AND (priority = 2 OR NOT (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
                         FROM queue_control WHERE id = 1))
@@ -933,16 +934,25 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .map_or(0, |outcome| outcome.nested_jobs);
-                let output = status.output.and_then(|outcome| outcome.output);
-                let failure = status.error.and_then(|error| {
-                    let message: String = error
-                        .message
-                        .chars()
-                        .filter(|ch| !ch.is_control())
-                        .take(320)
-                        .collect();
-                    (!message.is_empty()).then_some(message)
-                });
+                let (output, repair_failure) = status
+                    .output
+                    .map(|outcome| (outcome.output, outcome.repair_failure))
+                    .unwrap_or_default();
+                let retained = status.status == "complete"
+                    && repair_failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.retained);
+                let failure = repair_failure
+                    .map(|failure| failure.message)
+                    .or_else(|| status.error.map(|error| error.message))
+                    .and_then(|message| {
+                        let message: String = message
+                            .chars()
+                            .filter(|ch| !ch.is_control())
+                            .take(320)
+                            .collect();
+                        (!message.is_empty()).then_some(message)
+                    });
                 let nested = db.sql(
                     "WITH intake AS MATERIALIZED (
                        SELECT id, ?2 > 0 AND phase = 'Nested NZB ready' AND EXISTS (
@@ -970,6 +980,7 @@ impl QueueCoordinator {
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
                      cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
+                     failed_output = CASE WHEN state <> 'cancelling' THEN ?8 ELSE 0 END,
                      output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
                      done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready)) THEN bytes ELSE done_bytes END,
                      benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready))
@@ -989,6 +1000,7 @@ impl QueueCoordinator {
                         hold.map_or(worker::wasm_bindgen::JsValue::NULL, |hold| hold.phase().into()),
                         u8::from(discard).into(),
                         nested_jobs.into(),
+                        u8::from(retained).into(),
                     ],
                 )?;
                 db.0.batch(vec![parent, nested]).await?;
@@ -1041,6 +1053,19 @@ impl QueueCoordinator {
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
+        if job.failed_output != 0 && matches!(job.state.as_str(), "queued" | "paused" | "ingesting")
+        {
+            if self.clean_outputs(db, id).await? {
+                db.sql(
+                    "UPDATE jobs SET cleanup = 0, failed_output = 0
+                        WHERE id = ? AND state IN ('queued', 'paused', 'ingesting')",
+                    &[id.into()],
+                )?
+                .run()
+                .await?;
+            }
+            return Ok(());
+        }
         if job.state == "deleted" && job.running == 0 && job.started == 1 {
             // A paused job can be removed after its workflow has released the queue slot.
             let instance = Workflow::new(&self.env)?
@@ -1145,6 +1170,7 @@ impl QueueCoordinator {
             }
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
+                 failed_output = iif(state = 'failed' AND hidden = 0, failed_output, 0),
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
                  quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
                    THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
@@ -1179,23 +1205,30 @@ impl QueueCoordinator {
         Ok(())
     }
     async fn clean_outputs(&self, db: &Db, id: &str) -> Result<bool> {
+        use crate::pipeline::FAILED_PREFIX;
         use nzb_storage::{s3::S3Store, workers::WorkerHttp};
         let job = db
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
         if job.state == "completed" {
-            db.sql("DELETE FROM final_objects WHERE job_id = ?", &[id.into()])?
-                .run()
-                .await?;
-            return Ok(true);
+            db.sql(
+                "DELETE FROM final_objects WHERE job_id = ?
+                     AND substr(object_key, 1, length(?2)) <> ?2",
+                &[id.into(), FAILED_PREFIX.into()],
+            )?
+            .run()
+            .await?;
         }
         let objects: Vec<Upload> = db
             .sql(
                 "SELECT object_key, upload_id FROM final_objects
                  LEFT JOIN final_uploads USING (job_id, object_key)
-                 WHERE final_objects.job_id = ? LIMIT 24",
-                &[id.into()],
+                 WHERE final_objects.job_id = ?1 AND NOT (
+                     ?2 AND substr(object_key, 1, length(?3)) = ?3
+                     AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND hidden = 0 AND state = 'failed')
+                 ) LIMIT 24",
+                &[id.into(), job.failed_output.into(), FAILED_PREFIX.into()],
             )?
             .all()
             .await?
@@ -1203,24 +1236,34 @@ impl QueueCoordinator {
         if objects.is_empty() {
             return Ok(true);
         }
-        let settings = crate::config::snapshot(&self.env, db, id).await?;
         let r2 = R2Store(self.env.bucket("COMPLETED")?);
-        let s3 = match settings.destination {
-            crate::config::Destination::R2 => None,
-            crate::config::Destination::S3 { external } => Some(S3Store::new(
-                external.config().map_err(|e| error(e.to_string()))?,
-                WorkerHttp,
-            )),
+        let s3 = if objects
+            .iter()
+            .any(|entry| !entry.object_key.starts_with(FAILED_PREFIX))
+        {
+            let settings = crate::config::snapshot(&self.env, db, id).await?;
+            match settings.destination {
+                crate::config::Destination::R2 => None,
+                crate::config::Destination::S3 { external } => Some(S3Store::new(
+                    external.config().map_err(|e| error(e.to_string()))?,
+                    WorkerHttp,
+                )),
+            }
+        } else {
+            None
         };
         for entry in objects {
+            let destination = s3
+                .as_ref()
+                .filter(|_| !entry.object_key.starts_with(FAILED_PREFIX));
             if let Some(upload_id) = entry.upload_id {
-                match &s3 {
+                match destination {
                     Some(store) => store.abort(&entry.object_key, &upload_id).await,
                     None => r2.abort(&entry.object_key, &upload_id).await,
                 }
                 .map_err(|e| error(e.to_string()))?;
             }
-            if let Some(store) = &s3 {
+            if let Some(store) = destination {
                 store
                     .delete(&entry.object_key)
                     .await
