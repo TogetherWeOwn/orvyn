@@ -697,7 +697,8 @@ impl QueueCoordinator {
             AND grab_payload IS NULL AND created < unixepoch() - 600
             AND (nested_parent IS NULL OR NOT EXISTS (
                 SELECT 1 FROM jobs AS parent WHERE parent.id = jobs.nested_parent
-                    AND parent.running = 1 AND parent.state <> 'cancelling'
+                    AND parent.finished IS NULL AND parent.cleanup = 0
+                    AND parent.state IN ('active', 'paused', 'queued', 'cancelling')
             ))",
         )
         .run()
@@ -878,10 +879,10 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .is_some_and(|outcome| outcome.discard);
-                let resubmitted = status
+                let nested_jobs = status
                     .output
                     .as_ref()
-                    .is_some_and(|outcome| outcome.resubmitted);
+                    .map_or(0, |outcome| outcome.nested_jobs);
                 let output = status.output.and_then(|outcome| outcome.output);
                 let failure = status.error.and_then(|error| {
                     let message: String = error
@@ -894,29 +895,34 @@ impl QueueCoordinator {
                 });
                 let nested = db.sql(
                     "WITH intake AS MATERIALIZED (
-                       SELECT id, ?2 AND phase = 'Nested NZB ready' AND EXISTS (
-                         SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state <> 'cancelling'
-                           AND parent.running = 1 AND parent.cleanup = 0
+                       SELECT id, ?2 > 0 AND phase = 'Nested NZB ready' AND EXISTS (
+                         SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state = 'completed'
+                           AND parent.running = 1 AND parent.cleanup = 1 AND parent.output IS NULL
                        ) AS release FROM jobs WHERE nested_parent = ?1 AND state = 'ingesting'
                      ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2, 'paused', 'queued'), 'deleted'),
                        hidden = NOT intake.release, cleanup = NOT intake.release,
                        phase = iif(intake.release, 'Waiting', 'Intake failed')
                      FROM intake WHERE jobs.id = intake.id",
-                    &[job.id.as_str().into(), u8::from(resubmitted).into()],
+                    &[job.id.as_str().into(), nested_jobs.into()],
                 )?;
                 let parent = db.sql(
-                    "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
+                    "WITH nested_ready AS MATERIALIZED (
+                       SELECT ?7 > 0 AND count(*) = ?7 AND count(*) FILTER (WHERE phase = 'Nested NZB ready') = ?7 AS complete
+                       FROM jobs WHERE nested_parent = ?2 AND state = 'ingesting'
+                     ) UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
                      CASE hidden WHEN 0 THEN 'failed' ELSE 'deleted' END WHEN ?6 = 1 THEN 'deleted'
-                     WHEN ?1 IS NOT NULL OR ?7 THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
+                     WHEN ?1 IS NOT NULL OR (SELECT complete FROM nested_ready) THEN 'completed'
+                     WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
                      failure = CASE WHEN state = 'cancelling' THEN CASE hidden WHEN 0 THEN failure END
-                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL OR ?7 THEN NULL
+                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL OR (SELECT complete FROM nested_ready) THEN NULL
                      WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
+                     WHEN ?7 > 0 THEN 'Not all nested NZBs were ready to queue'
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
                      cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
-                     done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR ?7) THEN bytes ELSE done_bytes END,
-                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR ?7)
+                     done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready)) THEN bytes ELSE done_bytes END,
+                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready))
                        THEN ?4 END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",
                     &[
@@ -932,11 +938,11 @@ impl QueueCoordinator {
                         }),
                         hold.map_or(worker::wasm_bindgen::JsValue::NULL, |hold| hold.phase().into()),
                         u8::from(discard).into(),
-                        u8::from(resubmitted).into(),
+                        nested_jobs.into(),
                     ],
                 )?;
-                db.0.batch(vec![nested, parent]).await?;
-                if resubmitted {
+                db.0.batch(vec![parent, nested]).await?;
+                if nested_jobs > 0 {
                     self.sort_on_arrival(db, &config::current(&self.env, db).await?)
                         .await?;
                 }

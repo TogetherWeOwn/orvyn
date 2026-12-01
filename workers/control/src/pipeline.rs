@@ -101,7 +101,7 @@ pub struct Outcome {
     #[serde(default)]
     pub discard: bool,
     #[serde(default)]
-    pub resubmitted: bool,
+    pub nested_jobs: u8,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1049,7 +1049,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         download_bytes: None,
         hold: None,
         discard: false,
-        resubmitted: false,
+        nested_jobs: 0,
     };
     let db = Db::new(&pipeline.env)?;
     let pp = db
@@ -1465,9 +1465,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     "A nested NZB could not be queued because it duplicates another job",
                 ))
             }
-            publication::Publication::Resubmitted => {
+            publication::Publication::Resubmitted(nested_jobs) => {
                 return Ok(Outcome {
-                    resubmitted: true,
+                    nested_jobs,
                     download_bytes: Some(state.bytes),
                     ..cancelled
                 });
@@ -1535,7 +1535,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         download_bytes: Some(state.bytes),
         hold: None,
         discard: false,
-        resubmitted: false,
+        nested_jobs: 0,
     })
 }
 

@@ -709,11 +709,13 @@ try {
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
     "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
-    "0013_queue_files.sql", "0014_nested_indexes.sql",
+    "0013_queue_files.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   }
+  const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
+  await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
   assert.equal((await development.fetch("http://fixture.example/")).status, 401);
@@ -2020,6 +2022,22 @@ try {
   ).bind(duplicateNested).first());
   assert.equal(await staging.head(`_indexes/${rejectedChild.id}.nzb`), null);
   assert.equal((await bucket.list({ prefix: `tv/Duplicate child wrapper-${duplicateNested}/` })).objects.length, 0);
+  const pausedParent = `job-${randomBytes(16).toString("base64url")}`;
+  const pausedChild = `job-${randomBytes(16).toString("base64url")}`;
+  const staleIntake = `job-${randomBytes(16).toString("base64url")}`;
+  await db.batch([
+    db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, phase, started) VALUES (?, 'Paused wrapper', 'tv', 0, 1, 'paused', 'Publishing', 1)").bind(pausedParent),
+    db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, phase, hidden, created, nested_parent) VALUES (?, 'Staged child', 'tv', 0, 1, 'ingesting', 'Nested NZB ready', 1, unixepoch() - 601, ?)").bind(pausedChild, pausedParent),
+    db.prepare("INSERT INTO jobs(id, name, category, priority, bytes, state, hidden, created) VALUES (?, 'Stale intake', 'tv', 0, 1, 'ingesting', 1, unixepoch() - 601)").bind(staleIntake),
+  ]);
+  await staging.put(`_indexes/${pausedChild}.nzb`, index(["nested-leaf"]));
+  await runSweep(Date.now());
+  await until(async () => (await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(staleIntake).first("state")) === "deleted");
+  assert.equal(await db.prepare("SELECT phase FROM jobs WHERE id = ?").bind(pausedChild).first("phase"), "Nested NZB ready");
+  assert.ok(await staging.head(`_indexes/${pausedChild}.nzb`));
+  await api(`/api?mode=queue&name=delete&value=${pausedParent}`);
+  await until(async () => (await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(pausedChild).first("state")) === "deleted"
+    && (await staging.head(`_indexes/${pausedChild}.nzb`)) === null);
   settings.output = structuredClone(defaults);
   const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
   assert.equal((await finished(passthrough)).status, "Completed");

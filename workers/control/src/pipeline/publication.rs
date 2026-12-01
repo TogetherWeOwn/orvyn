@@ -26,7 +26,7 @@ pub(super) enum Publication {
     Ready,
     Hold(Hold),
     Abort,
-    Resubmitted,
+    Resubmitted(u8),
     NestedRejected,
     Cancelled,
 }
@@ -290,6 +290,7 @@ async fn resubmit_indexes(
     if !context.db.begin_publication(context.id).await? {
         return Ok(Some(Publication::Cancelled));
     }
+    let expected = children.len() as u8;
     for job in children {
         if !coordinator::command(
             context.env,
@@ -303,7 +304,7 @@ async fn resubmit_indexes(
             return Ok(Some(Publication::NestedRejected));
         }
     }
-    Ok(Some(Publication::Resubmitted))
+    Ok(Some(Publication::Resubmitted(expected)))
 }
 
 fn filter(policy: &Policy, batches: &mut [Vec<Artifact>]) -> Result<Option<Publication>> {
