@@ -226,6 +226,7 @@ let quotaRaceOpen = false;
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
+let rejectedCooldownBatches = 0;
 let lastPauseManifests;
 
 function largeIndex() {
@@ -247,6 +248,11 @@ async function articles(request) {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
   const { ids, server, stat } = await request.json();
+  if (server === 1 && ids.includes("<policy-cooldown-0>")) {
+    // Admission rejects the entire batch before any article reaches NNTP.
+    rejectedCooldownBatches += 1;
+    return new Response("Cooling down", { status: 503 });
+  }
   if (!quotaRaceOpen && server === 1 && ids.some((id) => (
     id.startsWith("<quota-running-") && Number(id.slice(15, -1)) > 16
   ))) {
@@ -309,7 +315,6 @@ async function articles(request) {
     return new Response("Cooling down", { status: 503 });
   }
   if (server === 1 && ids.includes("<policy-retry-limit>")) return new Response("Temporary provider failure", { status: 502 });
-  if (server === 1 && ids.includes("<policy-cooldown-0>")) return new Response("Cooling down", { status: 503 });
   const segments = ids.map((id) => {
     if ((id === "<retry>" && !retryArticleAvailable) || (server === 0 && id === "<policy-cooldown-15>")) return null;
     return segment(id);
@@ -1892,9 +1897,10 @@ try {
   const skippedResult = await finished(skipped);
   assert.equal(skippedResult.status, "Failed");
   assert.match(skippedResult.fail_message, /provider errors prevented confirming/);
+  assert.ok(rejectedCooldownBatches > 0, "the primary must reject the batched request during cooldown");
   const skippedRequests = calls.filter(([id]) => id === "<policy-cooldown-15>");
   assert.ok(skippedRequests.length > 0, "the backup must try the skipped article");
-  assert.ok(skippedRequests.every(([, server]) => server === 0), "every Workflow attempt must skip the cooling-down provider");
+  assert.ok(skippedRequests.every(([, server]) => server === 0), "only the backup may attempt the last article");
   settings.servers[1].connections = previousConnections;
   await saveSettings();
   settings.output.download_all_parity = false;

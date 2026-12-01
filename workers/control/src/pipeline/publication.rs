@@ -119,7 +119,7 @@ impl Pipeline {
         archives: &[Archive],
     ) -> Result<Option<bool>> {
         self.phase("Preparing output", async |context| {
-            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let settings = context.settings()?;
             for archive in archives {
                 let mut volumes = Vec::new();
                 for artifact in &archive.volumes {
@@ -154,7 +154,7 @@ impl Pipeline {
                 .job(context.id)
                 .await?
                 .ok_or_else(|| error("missing job"))?;
-            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let settings = context.settings()?;
             let policy = &settings.output;
             let root = job.output_prefix.unwrap_or_else(|| {
                 root_path(

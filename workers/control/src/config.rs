@@ -1518,7 +1518,7 @@ fn cached<T: serde::de::DeserializeOwned + Default + 'static>(
     if let Some(settings) = decoded(cache, scope, &known) {
         return Ok(settings);
     }
-    let settings = std::rc::Rc::new(decode_settings(env, Some(sealed))?);
+    let settings = std::rc::Rc::new(decode_settings::<T>(env, Some(sealed))?);
     cache.with_borrow_mut(|entries| {
         entries.retain(|entry| entry.scope != scope);
         if entries.len() >= DECODED_ENTRIES {
