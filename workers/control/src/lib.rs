@@ -5,6 +5,8 @@
 
 mod access;
 mod admin;
+#[path = "../../analytics.rs"]
+mod analytics;
 mod api;
 mod audit;
 mod benchmarks;
@@ -108,17 +110,21 @@ async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleC
         .await
         .is_err()
     {
+        analytics::record_failure(&env, "queue_wake", 500);
         worker::console_error!("Could not wake the download queue");
     }
     if let Ok(db) = db::Db::new(&env) {
         if diagnostics::prune(&db).await.is_err() {
+            analytics::record_failure(&env, "diagnostics_prune", 500);
             worker::console_warn!("Could not prune diagnostic events");
         }
         if notifications::events::prune(&db).await.is_err() {
+            analytics::record_failure(&env, "notifications_prune", 500);
             worker::console_error!("Could not prune finished notification deliveries");
         }
     }
     if staging::sweep(&env, event.schedule() as u64).await.is_err() {
+        analytics::record_failure(&env, "staging_sweep", 500);
         worker::console_error!("Could not sweep orphaned staging objects");
     }
 }

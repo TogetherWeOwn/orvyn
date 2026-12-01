@@ -41,6 +41,10 @@ class_name = "ProviderConnections"
 tag = "v1"
 new_sqlite_classes = ["ProviderConnections"]
 
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics"
+
 [env.staging]
 name = "nzb-articles-staging"
 workers_dev = false
@@ -53,3 +57,7 @@ database_name = "nzb-control-staging"
 [[env.staging.durable_objects.bindings]]
 name = "PROVIDERS"
 class_name = "ProviderConnections"
+
+[[env.staging.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics_staging"

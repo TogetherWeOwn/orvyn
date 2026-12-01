@@ -777,7 +777,7 @@ Worker is active. Keep the additive D1 migration in place.
 ## NNTP connection diagnostics
 
 The article Worker's live logs report rising `NNTP connection peak` values
-for each job and endpoint. The count measures shared socket permits, including
+for each job and server slot. The count measures shared socket permits, including
 connections that are dialing or closing. Compare the highest reported `peak`
 with `cap` and use the server counters to confirm successful article retrieval.
 

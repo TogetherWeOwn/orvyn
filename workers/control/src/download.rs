@@ -266,6 +266,7 @@ impl ArticleService {
             Ok(response) => response,
             Err(_) => Response::error("Article batch unavailable", 502)?,
         };
+        crate::analytics::record_failure(&env, "articles", response.status_code());
         Ok(response.into())
     }
 }
@@ -559,7 +560,7 @@ impl DurableObject for ProviderConnections {
             return Response::error("Provider sessions were disconnected", 409);
         };
         let results = result?;
-        self.record_connection_peak(&batch, server, cap, limit.peak().max(reused_peak.get()));
+        self.record_connection_peak(&batch, cap, limit.peak().max(reused_peak.get()));
         if results
             .iter()
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
@@ -885,13 +886,7 @@ impl ProviderConnections {
         }
     }
 
-    fn record_connection_peak(
-        &self,
-        batch: &Batch,
-        server: &config::Server,
-        cap: NonZeroU16,
-        peak: usize,
-    ) {
+    fn record_connection_peak(&self, batch: &Batch, cap: NonZeroU16, peak: usize) {
         if peak == 0 {
             return;
         }
@@ -906,10 +901,9 @@ impl ProviderConnections {
         if peak > *previous {
             *previous = peak;
             worker::console_log!(
-                "NNTP connection peak job={} endpoint={}:{} peak={} cap={}",
+                "NNTP connection peak job={} server={} peak={} cap={}",
                 batch.job,
-                server.host_key(),
-                server.port,
+                batch.server,
                 peak,
                 cap,
             );
