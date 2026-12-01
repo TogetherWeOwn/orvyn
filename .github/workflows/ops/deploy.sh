@@ -26,6 +26,8 @@ bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" --json | 
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$GITHUB_STEP_SUMMARY"
 
 # A job rerun can reuse the release job's output after authorization was cleared.
+# RELEASE_SHA is the value when this job started; the workflow token cannot read
+# repository variables, so revoking a running deploy means cancelling the run.
 if [[ ${RELEASE_SHA:-} != "$GITHUB_SHA" ]]; then
   echo "::error::The revision is no longer authorized for production"
   exit 1

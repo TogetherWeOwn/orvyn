@@ -201,12 +201,13 @@ API key, and a fresh shared control/articles encryption key. Use synthetic
 fixtures and keep external integrations disabled.
 
 On a push to `main`, **Rust CI** runs checks and saves the tested build
-directories as the `workers-<SHA>` artifact. Code identity is every tracked file
-except Markdown. When a passing main push already tested the same code, the run
-reuses that run's builds. When the passing run was for the final head of the
-pull request that produced the commit, the push skips the checks but still
-builds its own Workers. In a checkout of that SHA,
-download the artifact into `workers/` from that run. With Wrangler 4.169.0,
+directories as the `workers-<SHA>` artifact. Every run runs the full checks;
+no run reuses another run's results or builds. The deploy job takes the
+artifact ID and digest that this run's Rust checks job recorded, confirms the
+artifact belongs to this run and commit, and downloads it by that ID, failing
+on any digest mismatch. In a checkout of that SHA,
+download the artifact into `workers/` from that run by its artifact ID, and
+record its SHA-256 digest from the artifact listing. With Wrangler 4.169.0,
 use the same builds for staging:
 
 ```sh
@@ -224,14 +225,20 @@ Review any pending schema migration and rehearse its undo in isolation first.
 Keep the production gate closed for feature SHAs until the final cut.
 
 The GitHub `production` environment restricts deployments to `main` and
-disables administrator bypass. The CI release gate uses the full reviewed SHA
-in the repository variable `PRODUCTION_RELEASE_SHA`. After applying the
-release gate, set the variable and rerun the **Check production release SHA**
-job and its dependents in the original push run. This reuses the staged
-artifact from the Rust job. Clear the variable after the release.
-To revoke an in-progress release, clear the variable and cancel the run.
-If the seven-day artifact has expired, clear authorization, rerun all jobs,
-and repeat staging and release verification using the rebuilt artifact.
+disables administrator bypass. The CI release gate requires two repository
+variables: `PRODUCTION_RELEASE_SHA`, the full reviewed SHA, and
+`PRODUCTION_RELEASE_DIGEST`, the SHA-256 digest of the staged Worker bundle.
+After applying the release gate, set both and rerun the **Check production
+release SHA** job and its dependents in the original push run. That rerun keeps
+the Rust job's outputs, so it deploys the staged bundle. The deploy job
+rechecks both variables before migrations. A rerun of the Rust job uploads a
+new bundle whose digest no longer matches, so it is held. Clear both variables
+after the release. A deploy job reads both variables when it starts and
+cannot re-read them later (the workflow token has no access to repository
+variables), so clearing them only stops jobs that have not started. To revoke
+an in-progress release, clear both variables and cancel the run; cancelling is
+what stops a deploy job that is already running. If the seven-day artifact has expired, clear authorization, rerun all
+jobs, and repeat staging and release verification using the rebuilt artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
