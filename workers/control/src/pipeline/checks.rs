@@ -70,7 +70,6 @@ impl Pipeline {
             let mut parity = BTreeMap::<_, Vec<_>>::new();
             let mut parity_count = 0;
             for artifact in context.read_manifest(source).await? {
-                crate::meter::processed(artifact.bytes);
                 if parity_name(&artifact.name).is_some() && artifact.bytes >= 64 {
                     let staged = context.open(&artifact).await?;
                     let prefix = context
@@ -141,6 +140,7 @@ impl Pipeline {
                         None => path,
                     };
                     checked_bytes = checked_bytes.saturating_add(file.length);
+                    crate::meter::processed(file.length);
                     if checked_bytes > MAX_RANGE_SCAN_BYTES {
                         return Err(error("extracted PAR2 exceeds the range-read budget"));
                     }

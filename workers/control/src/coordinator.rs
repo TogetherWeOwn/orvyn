@@ -1198,7 +1198,7 @@ impl QueueCoordinator {
                 .and_then(|meta| meta.changes)
                 .is_some_and(|changes| changes > 0);
             if first_finish && !held && job.started == 1 && job.finished.is_none() {
-                crate::receipts::finished(&self.env, db, id, finished / 1_000 * 1_000).await;
+                crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
             }
         } else {
             for entry in uploads {

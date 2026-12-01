@@ -233,6 +233,7 @@ const MODES: &[&str] = &[
     "get_scripts",
     "history",
     "move_nzf_bulk",
+    "nzbsearch",
     "pause",
     "pause_pp",
     "queue",

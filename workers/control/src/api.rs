@@ -195,9 +195,10 @@ pub fn route_label(env: &Env, req: &Request) -> String {
         return "/".into();
     };
     let mount = base_path(env).unwrap_or_default();
-    let path = &url.path()[mounted_base(url.path(), &mount).len()..];
+    let path = url.path()[mounted_base(url.path(), &mount).len()..].trim_end_matches('/');
+    // Match dispatch, where the last `mode` parameter wins.
     let mode = (path == "/api")
-        .then(|| url.query_pairs().find(|(key, _)| key == "mode"))
+        .then(|| url.query_pairs().filter(|(key, _)| key == "mode").last())
         .flatten()
         .map(|(_, mode)| mode.into_owned());
     crate::receipts::route_label(path, mode.as_deref())

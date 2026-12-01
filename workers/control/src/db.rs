@@ -38,6 +38,8 @@ pub struct Job {
     pub file_order: Option<String>,
     #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub benchmark_download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
 }

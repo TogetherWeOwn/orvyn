@@ -210,9 +210,11 @@ impl Pipeline {
         name: &str,
         action: impl AsyncFnOnce(&Phase<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
+        let entered = crate::meter::now();
         let meter = Rc::new(crate::meter::Meter::default());
         let result = crate::meter::scope(meter.clone(), self.metered_phase(name, action)).await;
-        crate::receipts::record_step(&self.env, &self.id, name, &meter, result.is_err()).await;
+        crate::receipts::record_step(&self.env, &self.id, name, &meter, entered, result.is_err())
+            .await;
         result
     }
 

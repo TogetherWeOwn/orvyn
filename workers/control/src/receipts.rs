@@ -15,14 +15,32 @@ pub use report::route_label;
 use report::{group, joined_query, receipt, stage, JobRow, JoinedRow, StageRow, SCHEMA};
 
 const METRICS: &str = "METRICS";
-// A receipt write must never hold a finished step open.
-const WRITE_LIMIT: Duration = Duration::from_secs(2);
+// A receipt write must never hold a finished step open or push it past its timeout.
+const WRITE_LIMIT_MS: u64 = 2_000;
+// The shortest Workflow step timeout (`runtime::step`) and the margin kept for its checkpoint.
+const STEP_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1_000;
+const CHECKPOINT_MARGIN_MS: u64 = 60_000;
 
-pub async fn record_step(env: &Env, id: &str, phase: &str, meter: &Meter, failed: bool) {
+pub async fn record_step(
+    env: &Env,
+    id: &str,
+    phase: &str,
+    meter: &Meter,
+    entered: u64,
+    failed: bool,
+) {
     let Some(started) = meter.started_ms.get() else {
         return;
     };
     let ended = crate::meter::now().max(started);
+    let limit = STEP_TIMEOUT_MS
+        .saturating_sub(CHECKPOINT_MARGIN_MS)
+        .saturating_sub(ended.saturating_sub(entered))
+        .min(WRITE_LIMIT_MS);
+    if limit == 0 {
+        worker::console_warn!("Skipped the stage receipt near the step timeout");
+        return;
+    }
     let write = async move {
         Db::new(env)?
             .sql(
@@ -62,7 +80,12 @@ pub async fn record_step(env: &Env, id: &str, phase: &str, meter: &Meter, failed
             .run()
             .await
     };
-    match select(std::pin::pin!(write), Delay::from(WRITE_LIMIT)).await {
+    match select(
+        std::pin::pin!(write),
+        Delay::from(Duration::from_millis(limit)),
+    )
+    .await
+    {
         Either::Left((Ok(_), _)) => {}
         _ => worker::console_warn!("Could not record the stage receipt"),
     }
@@ -92,7 +115,7 @@ pub async fn list(db: &Db, since_ms: u64, limit: u32) -> Result<Response> {
         db,
         "SELECT * FROM jobs WHERE finished IS NOT NULL AND finished >= ?1 AND history_removed = 0
          ORDER BY finished DESC, sequence DESC LIMIT ?2",
-        &[((since_ms / 1000) as f64).into(), limit.into()],
+        &[(since_ms.div_ceil(1000) as f64).into(), limit.into()],
     )
     .await?;
     let receipts: Vec<_> = found
@@ -102,17 +125,32 @@ pub async fn list(db: &Db, since_ms: u64, limit: u32) -> Result<Response> {
     Response::from_json(&serde_json::json!({ "receipts": receipts }))
 }
 
-/// Emits the finished job's receipt to Analytics Engine. D1 keeps the receipt itself.
-pub async fn finished(env: &Env, db: &Db, id: &str, finished_ms: u64) {
+/// Emits the finished job's receipt to Analytics Engine from the terminal snapshot, so a retry that
+/// starts meanwhile cannot mix attempts. D1 keeps the receipt itself.
+pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64) {
     let Ok(metrics) = env.analytics_engine(METRICS) else {
         return;
     };
     let emit = async {
-        let found = receipts(db, "SELECT * FROM jobs WHERE id = ?1", &[id.into()]).await?;
-        let Some((job, stages)) = found.first() else {
-            return Ok(());
+        let stages: Vec<StageRow> = db
+            .sql(
+                "SELECT * FROM job_stage_receipts WHERE job_id = ?1 AND attempt = ?2",
+                &[job.id.as_str().into(), job.attempt.into()],
+            )?
+            .all()
+            .await?
+            .results()?;
+        let row = JobRow {
+            id: job.id.clone(),
+            attempt: job.attempt,
+            state: job.state.clone(),
+            bytes: job.bytes,
+            created: job.created,
+            finished: Some(finished_ms / 1000),
+            started_at_ms: job.started_at_ms,
+            benchmark_download_bytes: job.benchmark_download_bytes,
         };
-        let receipt = receipt(job, stages, Some(finished_ms));
+        let receipt = receipt(&row, &stages, Some(finished_ms));
         let number = |value: &Value| value.as_f64().unwrap_or(0.0);
         let stage = |name: &str, field: &str| number(&receipt["stages"][name][field]);
         AnalyticsEngineDataPointBuilder::new()
