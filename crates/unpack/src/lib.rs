@@ -561,8 +561,8 @@ impl<S: RangeStore, P: WindowPool, V: Volumes> Events<'_, S, P, V> {
                         self.store.read_range(key, second.offset, second.length),
                     )
                     .await;
-                    // Report any failure in the speculative read only if the
-                    // decoder needs those bytes and the ordinary read fails.
+                    // Retry a speculative storage error on demand. Invalid
+                    // volume metadata is rejected before either read.
                     let _ = reply.send(Ok((bytes?, ahead.ok())));
                 }
                 Event::ReadPage(window, page, reply) => {

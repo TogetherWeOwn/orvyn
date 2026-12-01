@@ -167,7 +167,7 @@ impl DurableObject for DictionaryShard {
                         LEGACY_CHUNK_BYTES,
                     )
                 };
-                for (page, data) in pages.into_iter().zip(bytes.chunks_exact(PAGE_BYTES)) {
+                for (page, data) in pages.into_iter().zip(bytes.as_chunks::<PAGE_BYTES>().0) {
                     let parameters = std::iter::once((page as i32).into())
                         .chain(
                             data.chunks_exact(chunk_bytes)
