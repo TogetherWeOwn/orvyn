@@ -4,7 +4,7 @@ use futures_util::stream;
 use nzb_storage::{RangeStore, StorageError, MAX_RANGE_BYTES};
 
 use super::{archive_volume, storage_error, Artifact, Pipeline};
-use crate::{config, error};
+use crate::error;
 
 const TS_PACKET: u64 = 188;
 
@@ -14,9 +14,7 @@ impl Pipeline {
         files: Vec<Artifact>,
     ) -> worker::Result<Option<Vec<Artifact>>> {
         self.phase("Extracting archives", async |context| {
-            let policy = config::snapshot(context.env, context.db, context.id)
-                .await?
-                .output;
+            let policy = context.settings()?.output;
             let mut candidates = BTreeMap::<(String, usize), Vec<(u32, usize)>>::new();
             for (index, file) in files.iter().enumerate() {
                 let Some((name, number, width)) = split_name(&file.name) else {

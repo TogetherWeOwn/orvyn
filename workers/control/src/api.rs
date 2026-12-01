@@ -1807,6 +1807,20 @@ impl JobQuery {
         })
     }
 
+    fn statements(&self, db: &Db, history: bool) -> Result<[worker::D1PreparedStatement; 2]> {
+        Ok([
+            db.list_statement(
+                history,
+                self.start,
+                self.limit,
+                &self.filters,
+                self.sort,
+                self.descending,
+            )?,
+            db.count_statement(history, &self.filters)?,
+        ])
+    }
+
     async fn page(&self, db: &Db, history: bool) -> Result<(Vec<Job>, u64)> {
         futures_util::try_join!(
             db.list(
@@ -1842,25 +1856,21 @@ async fn jobs(
     else {
         return failure("Invalid queue or history filters", 400);
     };
-    let settings = config::current(env, db).await?;
-    let all_jobs = JobFilters::default();
-    let (
-        (queue, queue_total),
-        (history, history_total),
-        (stats, paused, metrics),
-        manual_pause,
-        bandwidth,
-        recent_completed,
-        pause_until,
-    ) = futures_util::try_join!(
-        queue.page(db, false),
-        history.page(db, true),
-        queue_metrics(db, &settings, &all_jobs),
-        db.paused(),
-        config::live_bandwidth(env, db),
-        db.recent_completed(),
-        db.pause_until(),
-    )?;
+    let view = db
+        .dashboard(queue.statements(db, false)?, history.statements(db, true)?)
+        .await?;
+    let settings = config::decode(env, view.sealed)?;
+    let manual_pause = view.paused;
+    let bandwidth = settings.bandwidth(view.speed_limit, worker::Date::now().as_millis());
+    let (stats, paused, metrics) =
+        queue_fields(&settings, view.stats, manual_pause, view.speed_limit);
+    let (queue, queue_total, history, history_total) = (
+        view.queue,
+        view.queue_total,
+        view.history,
+        view.history_total,
+    );
+    let (recent_completed, pause_until) = (view.recent_completed, view.pause_until);
     Response::from_json(&json!({
         "app_name": brand(env), "version": API_VERSION, "access": access.status(),
         "paused": manual_pause, "effective_pause": paused, "bandwidth": bandwidth,
@@ -1935,8 +1945,17 @@ async fn queue_metrics(
     settings: &Settings,
     filters: &JobFilters,
 ) -> Result<(QueueStats, bool, serde_json::Map<String, Value>)> {
-    let (mut stats, manual_pause, limit) =
+    let (stats, manual_pause, limit) =
         futures_util::try_join!(db.queue_stats(filters), db.paused(), db.speed_limit())?;
+    Ok(queue_fields(settings, stats, manual_pause, limit))
+}
+
+fn queue_fields(
+    settings: &Settings,
+    mut stats: QueueStats,
+    manual_pause: bool,
+    limit: Option<i64>,
+) -> (QueueStats, bool, serde_json::Map<String, Value>) {
     let Bandwidth {
         bytes_per_second,
         percent,
@@ -1981,7 +2000,7 @@ async fn queue_metrics(
     ]
     .into_iter()
     .collect();
-    Ok((stats, paused, fields))
+    (stats, paused, fields)
 }
 
 async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {

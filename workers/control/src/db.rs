@@ -85,7 +85,64 @@ pub struct ServerCounters {
     pub errors: u32,
 }
 
+/// Per-server counters added up across article batches.
+#[derive(Clone, Copy, Default)]
+pub struct ServerTotals {
+    pub bytes: u64,
+    pub articles_ok: u64,
+    pub articles_missing: u64,
+    pub errors: u64,
+}
+
+impl ServerTotals {
+    pub fn add(&mut self, counters: &ServerCounters) {
+        self.merge(&Self {
+            bytes: counters.bytes.into(),
+            articles_ok: counters.articles_ok.into(),
+            articles_missing: counters.articles_missing.into(),
+            errors: counters.errors.into(),
+        });
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.articles_ok = self.articles_ok.saturating_add(other.articles_ok);
+        self.articles_missing = self.articles_missing.saturating_add(other.articles_missing);
+        self.errors = self.errors.saturating_add(other.errors);
+    }
+}
+
 pub struct Db(pub D1Database);
+
+const RECENT_COMPLETED: &str = "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
+    AND hidden = 0 AND finished >= unixepoch() - 86400";
+
+pub struct Dashboard {
+    pub sealed: Option<String>,
+    pub paused: bool,
+    pub pause_until: Option<u64>,
+    pub speed_limit: Option<i64>,
+    pub queue: Vec<Job>,
+    pub queue_total: u64,
+    pub history: Vec<Job>,
+    pub history_total: u64,
+    pub stats: QueueStats,
+    pub recent_completed: u64,
+}
+
+/// The live configuration and queue speed limit as read at `read_at` (ms).
+#[derive(Clone)]
+pub struct LiveControls {
+    pub sealed: Option<String>,
+    pub speed_limit: Option<i64>,
+    pub read_at: u64,
+}
+
+pub struct ClaimedPhase {
+    pub job: Job,
+    pub snapshot: Option<String>,
+    pub live: LiveControls,
+}
 
 pub enum HistoryDeletion {
     Removed(Vec<String>),
@@ -177,6 +234,73 @@ impl Db {
             .await
     }
 
+    pub async fn job_state(&self, id: &str) -> Result<Option<String>> {
+        self.sql("SELECT state FROM jobs WHERE id = ?", &[id.into()])?
+            .first(Some("state"))
+            .await
+    }
+
+    /// Enters a pipeline phase in one statement: the job row, its configuration
+    /// snapshot and the live download controls. The phase name is only written
+    /// while the job holds the queue slot and is not being cancelled.
+    pub async fn claim_phase(&self, id: &str, phase: Option<&str>) -> Result<Option<ClaimedPhase>> {
+        #[derive(Deserialize)]
+        struct Extra {
+            snapshot: Option<String>,
+            live_sealed: Option<String>,
+            live_speed_limit: Option<i64>,
+        }
+        let result = self
+            .sql(
+                "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
+                    AND state <> 'cancelling' THEN ?2 ELSE phase END
+                 WHERE id = ?1
+                 RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
+                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit",
+                &[id.into(), phase.map_or(JsValue::NULL, Into::into)],
+            )?
+            .all()
+            .await?;
+        let (Some(job), Some(extra)) = (
+            result.results::<Job>()?.pop(),
+            result.results::<Extra>()?.pop(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(ClaimedPhase {
+            job,
+            snapshot: extra.snapshot,
+            live: LiveControls {
+                sealed: extra.live_sealed,
+                speed_limit: extra.live_speed_limit,
+                read_at: worker::Date::now().as_millis(),
+            },
+        }))
+    }
+
+    /// Reads the live configuration and the queue speed limit in one statement.
+    pub async fn live_controls(&self) -> Result<LiveControls> {
+        #[derive(Deserialize)]
+        struct Row {
+            sealed: Option<String>,
+            speed_limit: Option<i64>,
+        }
+        let row: Option<Row> = self
+            .0
+            .prepare(
+                "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
+                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
+            )
+            .first(None)
+            .await?;
+        let row = row.ok_or_else(|| crate::error("missing download controls"))?;
+        Ok(LiveControls {
+            sealed: row.sealed,
+            speed_limit: row.speed_limit,
+            read_at: worker::Date::now().as_millis(),
+        })
+    }
+
     pub async fn active(&self) -> Result<Option<Job>> {
         self.0
             .prepare("SELECT * FROM jobs WHERE running = 1")
@@ -230,19 +354,44 @@ impl Db {
         server: &crate::config::Server,
         counters: &ServerCounters,
     ) -> Result<()> {
+        let mut totals = ServerTotals::default();
+        totals.add(counters);
+        self.add_server_stats(&BTreeMap::from([(
+            (server.host_key(), server.port),
+            totals,
+        )]))
+        .await
+    }
+
+    /// Adds counters for several servers in one statement.
+    pub async fn add_server_stats(
+        &self,
+        servers: &BTreeMap<(String, u16), ServerTotals>,
+    ) -> Result<()> {
+        let rows: Vec<_> = servers
+            .iter()
+            .map(|((host, port), totals)| {
+                serde_json::json!([
+                    host,
+                    port,
+                    totals.bytes,
+                    totals.articles_ok,
+                    totals.articles_missing,
+                    totals.errors
+                ])
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
         self.sql(
             "INSERT INTO server_stats (host, port, bytes, articles_ok, articles_missing, errors)
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (host, port) DO UPDATE SET
+             SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4, value ->> 5
+             FROM json_each(?1) WHERE true
+             ON CONFLICT (host, port) DO UPDATE SET
              bytes = bytes + excluded.bytes, articles_ok = articles_ok + excluded.articles_ok,
              articles_missing = articles_missing + excluded.articles_missing, errors = errors + excluded.errors",
-            &[
-                server.host_key().into(),
-                server.port.into(),
-                counters.bytes.into(),
-                counters.articles_ok.into(),
-                counters.articles_missing.into(),
-                counters.errors.into(),
-            ],
+            &[serde_json::to_string(&rows)?.into()],
         )?
         .run()
         .await?;
@@ -258,6 +407,13 @@ impl Db {
     }
 
     pub async fn queue_stats(&self, filters: &JobFilters) -> Result<QueueStats> {
+        self.queue_stats_statement(filters)?
+            .first(None)
+            .await?
+            .ok_or_else(|| crate::error("missing queue metrics"))
+    }
+
+    fn queue_stats_statement(&self, filters: &JobFilters) -> Result<D1PreparedStatement> {
         let filters = if filters.has_conditions() {
             serde_json::to_string(filters)?.into()
         } else {
@@ -280,10 +436,7 @@ impl Db {
                 filters,
                 (worker::Date::now().as_millis().saturating_sub(10_000) as f64).into(),
             ],
-        )?
-        .first(None)
-        .await?
-        .ok_or_else(|| crate::error("missing queue metrics"))
+        )
     }
 
     pub async fn list(
@@ -295,6 +448,21 @@ impl Db {
         sort: QueueSort,
         descending: bool,
     ) -> Result<Vec<Job>> {
+        self.list_statement(history, start, limit, filters, sort, descending)?
+            .all()
+            .await?
+            .results()
+    }
+
+    pub fn list_statement(
+        &self,
+        history: bool,
+        start: u32,
+        limit: u32,
+        filters: &JobFilters,
+        sort: QueueSort,
+        descending: bool,
+    ) -> Result<D1PreparedStatement> {
         let query = if history {
             format!("SELECT jobs.*, (publication_destination IS NOT NULL AND output IS NOT NULL) AS can_remove_output,
                 (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
@@ -316,13 +484,21 @@ impl Db {
                 limit.into(),
                 start.into(),
             ],
-        )?
-        .all()
-        .await?
-        .results()
+        )
     }
 
     pub async fn count(&self, history: bool, filters: &JobFilters) -> Result<u64> {
+        self.count_statement(history, filters)?
+            .first(Some("total"))
+            .await?
+            .ok_or_else(|| crate::error("missing job count"))
+    }
+
+    pub fn count_statement(
+        &self,
+        history: bool,
+        filters: &JobFilters,
+    ) -> Result<D1PreparedStatement> {
         self.sql(
             &format!(
                 "SELECT count(*) AS total FROM jobs WHERE (finished IS NOT NULL) = ?2
@@ -333,10 +509,7 @@ impl Db {
                 serde_json::to_string(filters)?.into(),
                 u8::from(history).into(),
             ],
-        )?
-        .first(Some("total"))
-        .await?
-        .ok_or_else(|| crate::error("missing job count"))
+        )
     }
 
     pub async fn history_totals(&self) -> Result<HistoryTotals> {
@@ -458,15 +631,79 @@ impl Db {
             .transpose()
     }
 
-    pub async fn recent_completed(&self) -> Result<u64> {
-        self.0
-            .prepare(
-                "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
-            AND hidden = 0 AND finished >= unixepoch() - 86400",
-            )
-            .first(Some("count"))
-            .await?
-            .ok_or_else(|| crate::error("missing completed count"))
+    /// Reads everything the dashboard's job view needs in one round trip.
+    pub async fn dashboard(
+        &self,
+        queue: [D1PreparedStatement; 2],
+        history: [D1PreparedStatement; 2],
+    ) -> Result<Dashboard> {
+        #[derive(Deserialize)]
+        struct Control {
+            sealed: Option<String>,
+            paused: Option<u8>,
+            pause_until: Option<u64>,
+            speed_limit: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        struct Total {
+            total: u64,
+        }
+        #[derive(Deserialize)]
+        struct Completed {
+            count: u64,
+        }
+        let [queue_list, queue_count] = queue;
+        let [history_list, history_count] = history;
+        let control = self.0.prepare(
+            "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
+                (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
+                    FROM queue_control WHERE id = 1) AS paused,
+                (SELECT pause_until FROM queue_control
+                    WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
+                (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
+        );
+        let completed = self.0.prepare(RECENT_COMPLETED);
+        let stats = self.queue_stats_statement(&JobFilters::default())?;
+        let results = self
+            .0
+            .batch(vec![
+                control,
+                queue_list,
+                queue_count,
+                history_list,
+                history_count,
+                stats,
+                completed,
+            ])
+            .await?;
+        let missing = || crate::error("missing dashboard result");
+        let [control, queue_list, queue_count, history_list, history_count, stats, completed] =
+            <[worker::D1Result; 7]>::try_from(results).map_err(|_| missing())?;
+        let control = control.results::<Control>()?.pop().ok_or_else(missing)?;
+        Ok(Dashboard {
+            sealed: control.sealed,
+            paused: control.paused == Some(1),
+            pause_until: control.pause_until,
+            speed_limit: control.speed_limit,
+            queue: queue_list.results()?,
+            queue_total: queue_count
+                .results::<Total>()?
+                .pop()
+                .ok_or_else(missing)?
+                .total,
+            history: history_list.results()?,
+            history_total: history_count
+                .results::<Total>()?
+                .pop()
+                .ok_or_else(missing)?
+                .total,
+            stats: stats.results::<QueueStats>()?.pop().ok_or_else(missing)?,
+            recent_completed: completed
+                .results::<Completed>()?
+                .pop()
+                .ok_or_else(missing)?
+                .count,
+        })
     }
 
     pub async fn selection(

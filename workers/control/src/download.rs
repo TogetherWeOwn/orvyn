@@ -36,6 +36,74 @@ const MAX_METADATA: usize = 16 * 1024;
 const MAX_FRAME: usize = 4 + MAX_METADATA;
 const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
+/// How long a download trusts its last read of the pause state, speed limit and
+/// enabled servers before reading them again.
+const CONTROL_REFRESH_MS: u64 = 5_000;
+/// Minimum interval between download rate samples for one job. The queue
+/// treats a sample as current for 10 seconds.
+const RATE_SAMPLE_MS: u64 = 3_000;
+/// Per-server counters are added up in the isolate and written at most this often,
+/// and whenever a file finishes downloading.
+const STATS_FLUSH_MS: u64 = 15_000;
+
+#[derive(Default)]
+struct PendingStats {
+    servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
+    flushed_at: u64,
+}
+
+thread_local! {
+    static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
+    static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
+}
+
+fn add_stats(server: &config::Server, counters: &ServerCounters) {
+    PENDING_STATS.with_borrow_mut(|pending| {
+        pending
+            .servers
+            .entry((server.host_key(), server.port))
+            .or_default()
+            .add(counters);
+    });
+}
+
+/// Writes the counters added up in this isolate. Unless `force` is set, it only
+/// writes once `STATS_FLUSH_MS` has passed since the last write.
+pub(crate) async fn flush_stats(db: &Db, force: bool) {
+    let now = worker::Date::now().as_millis();
+    let servers = PENDING_STATS.with_borrow_mut(|pending| {
+        if pending.servers.is_empty()
+            || (!force && now.saturating_sub(pending.flushed_at) < STATS_FLUSH_MS)
+        {
+            return BTreeMap::new();
+        }
+        pending.flushed_at = now;
+        std::mem::take(&mut pending.servers)
+    });
+    if servers.is_empty() {
+        return;
+    }
+    if db.add_server_stats(&servers).await.is_err() {
+        worker::console_warn!("Could not update per-server download counters");
+        // Keep the counts for the next write.
+        PENDING_STATS.with_borrow_mut(|pending| {
+            for (key, totals) in servers {
+                pending.servers.entry(key).or_default().merge(&totals);
+            }
+        });
+    }
+}
+
+fn rate_sample_due(id: &str, now: u64) -> bool {
+    RATE_SAMPLED.with_borrow_mut(|(job, sampled)| {
+        if job == id && now.saturating_sub(*sampled) < RATE_SAMPLE_MS {
+            return false;
+        }
+        id.clone_into(job);
+        *sampled = now;
+        true
+    })
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -72,6 +140,16 @@ struct Batch {
     posted_at: u64,
     #[serde(default)]
     stat: bool,
+    /// Digest of the job snapshot the caller holds; lets the article service
+    /// and the provider object reuse a configuration they already decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    /// Digest of the live configuration the caller last read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<String>,
+    /// The caller aggregates per-server counters itself and wants them returned.
+    #[serde(default)]
+    return_counters: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -99,6 +177,8 @@ struct Envelope<T> {
     unavailable: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     present: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counters: Option<ServerCounters>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,7 +236,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     let bytes = bounded(request.stream()?, MAX_METADATA).await?;
     let batch = parse_batch(&bytes)?;
     let db = Db::new(env)?;
-    let settings = config::snapshot(env, &db, &batch.job).await?;
+    let settings = config::cached_snapshot(env, &db, &batch.job, batch.snapshot.as_deref()).await?;
     let server = provider(&settings, batch.server)?;
     let mut response = provider_object(
         env,
@@ -180,10 +260,14 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     )
     .await?;
     drop(response);
-    let (envelope, output, counters) = decode_batch(&bytes, batch.ids.len())?;
+    let (mut envelope, output, counters) = decode_batch(&bytes, batch.ids.len())?;
     // Release the wire buffer before assembling a second response of similar size.
     drop(bytes);
-    record_stats(&db, server, &counters).await;
+    if batch.return_counters {
+        envelope.counters = Some(counters);
+    } else {
+        record_stats(&db, server, &counters).await;
+    }
     encode_batch(&envelope, output)
 }
 
@@ -202,6 +286,7 @@ fn decode_batch(
         blocked: raw.batch.blocked,
         unavailable: raw.batch.unavailable,
         present: raw.batch.present,
+        counters: None,
     };
     let mut counters = raw.counters;
     let mut output = Vec::new();
@@ -298,6 +383,10 @@ pub struct ProviderConnections {
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
     sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
     idle: RefCell<Vec<IdleSession>>,
+    /// Transfer counters for servers without a transfer quota, written at most
+    /// every `STATS_FLUSH_MS`. Quota servers are written with every batch.
+    transfers: RefCell<BTreeMap<(String, u16), crate::provider_usage::TransferTotals>>,
+    transfers_flushed: Cell<u64>,
 }
 
 struct IdleSession {
@@ -316,6 +405,8 @@ impl DurableObject for ProviderConnections {
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
             idle: RefCell::default(),
+            transfers: RefCell::default(),
+            transfers_flushed: Cell::new(0),
         }
     }
 
@@ -332,8 +423,8 @@ impl DurableObject for ProviderConnections {
         let batch = parse_batch(&bounded(request.stream()?, MAX_METADATA).await?)?;
         let db = Db::new(&self.env)?;
         let (snapshot, current) = futures_util::try_join!(
-            config::snapshot(&self.env, &db, &batch.job),
-            config::current(&self.env, &db),
+            config::cached_snapshot(&self.env, &db, &batch.job, batch.snapshot.as_deref()),
+            config::cached_current(&self.env, &db, batch.live.as_deref()),
         )?;
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
@@ -400,18 +491,16 @@ impl DurableObject for ProviderConnections {
         };
         let transfer = charged.get();
         if !batch.stat && transfer.tried != 0 {
-            let host = server.host_key();
-            let port = server.port;
-            let record =
-                async move { crate::provider_usage::record(&db, &host, port, transfer).await };
             if live.policy.quota_bytes != 0 {
-                record.await?;
+                crate::provider_usage::record(
+                    &db,
+                    &server.host_key(),
+                    server.port,
+                    transfer.into(),
+                )
+                .await?;
             } else {
-                self.state.wait_until(async move {
-                    if record.await.is_err() {
-                        worker::console_warn!("Could not record provider transfer usage");
-                    }
-                });
+                self.add_transfer(server, transfer).await?;
             }
         }
         let Some(result) = result else {
@@ -443,6 +532,10 @@ impl DurableObject for ProviderConnections {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        let pending = self.take_transfers();
+        if !pending.is_empty() {
+            record_transfers(&Db::new(&self.env)?, pending).await;
+        }
         let now = worker::Date::now().as_millis();
         let next = {
             let mut idle = self.idle.borrow_mut();
@@ -456,7 +549,52 @@ impl DurableObject for ProviderConnections {
     }
 }
 
+async fn record_transfers(
+    db: &Db,
+    pending: BTreeMap<(String, u16), crate::provider_usage::TransferTotals>,
+) {
+    for ((host, port), totals) in pending {
+        if crate::provider_usage::record(db, &host, port, totals)
+            .await
+            .is_err()
+        {
+            worker::console_warn!("Could not record provider transfer usage");
+        }
+    }
+}
+
 impl ProviderConnections {
+    fn take_transfers(&self) -> BTreeMap<(String, u16), crate::provider_usage::TransferTotals> {
+        self.transfers_flushed.set(worker::Date::now().as_millis());
+        std::mem::take(&mut *self.transfers.borrow_mut())
+    }
+
+    async fn add_transfer(
+        &self,
+        server: &config::Server,
+        transfer: crate::provider_usage::Transfer,
+    ) -> Result<()> {
+        let first = {
+            let mut transfers = self.transfers.borrow_mut();
+            let first = transfers.is_empty();
+            transfers
+                .entry((server.host_key(), server.port))
+                .or_default()
+                .add(transfer);
+            first
+        };
+        let now = worker::Date::now().as_millis();
+        if now.saturating_sub(self.transfers_flushed.get()) >= STATS_FLUSH_MS {
+            let pending = self.take_transfers();
+            let db = Db::new(&self.env)?;
+            self.state
+                .wait_until(async move { record_transfers(&db, pending).await });
+        } else if first {
+            // Write the remainder after the last batch even if no batch follows.
+            self.schedule_idle_alarm(now + STATS_FLUSH_MS).await?;
+        }
+        Ok(())
+    }
     fn close_idle(&self, server: &config::Server) {
         self.idle
             .borrow_mut()
@@ -824,6 +962,7 @@ async fn read_articles(
         blocked: false,
         unavailable: false,
         present: Vec::new(),
+        counters: None,
     };
     let mut output = Vec::new();
     let mut counters = ServerCounters::default();
@@ -1013,6 +1152,9 @@ async fn fetch_batch(
         ids: ids.iter().map(|id| (*id).to_owned()).collect(),
         posted_at: source.posted_at,
         stat: source.stat,
+        snapshot: source.snapshot.clone(),
+        live: source.live.clone(),
+        return_counters: !source.stat,
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
@@ -1066,11 +1208,14 @@ async fn fetch_batch(
     let (envelope, mut payload, mut bodies) = if raw {
         let (envelope, bodies, counters) = decode_batch(&bytes, ids.len())?;
         if !batch.stat {
-            record_stats(source.db, &source.servers[server], &counters).await;
+            add_stats(&source.servers[server], &counters);
         }
         (envelope, &[][..], bodies.into_iter())
     } else {
-        let (envelope, payload) = unpack_batch::<Envelope<ArticleMeta>>(&bytes)?;
+        let (mut envelope, payload) = unpack_batch::<Envelope<ArticleMeta>>(&bytes)?;
+        if let Some(counters) = envelope.counters.take() {
+            add_stats(&source.servers[server], &counters);
+        }
         (envelope, payload, Vec::new().into_iter())
     };
     if envelope.articles.len() != ids.len() {
@@ -1179,15 +1324,29 @@ struct ArticleSource<'a> {
     cancel: &'a CancellationToken,
     controls: Option<DownloadControls>,
     next_peer: usize,
+    /// Digest of the job snapshot, sent with each article batch.
+    snapshot: Option<String>,
+    /// Digest of the live configuration last read, sent with each article batch.
+    live: Option<String>,
+    /// Controls read with the phase, used for the first check.
+    seed: Option<crate::db::LiveControls>,
 }
 
 impl ArticleSource<'_> {
     async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
         let now = worker::Date::now().as_millis();
-        let (settings, limit) =
-            futures_util::try_join!(config::current(self.env, self.db), self.db.speed_limit())
-                .map_err(|_| download_error("could not read the bandwidth limit"))?;
-        let bandwidth = settings.bandwidth(limit, now);
+        let live = match self.seed.take() {
+            Some(seed) if now.saturating_sub(seed.read_at) < CONTROL_REFRESH_MS => seed,
+            _ => self
+                .db
+                .live_controls()
+                .await
+                .map_err(|_| download_error("could not read the bandwidth limit"))?,
+        };
+        self.live = live.sealed.as_deref().map(config::digest);
+        let settings = config::decode_cached(self.env, "live", live.sealed)
+            .map_err(|_| download_error("could not read the bandwidth limit"))?;
+        let bandwidth = settings.bandwidth(live.speed_limit, now);
         let mut available = [false; config::MAX_SERVERS];
         for (enabled, server) in available.iter_mut().zip(self.servers) {
             *enabled = settings.server_enabled(server);
@@ -1220,7 +1379,7 @@ impl ArticleSource<'_> {
             }
             let now = worker::Date::now().as_millis();
             let state = match self.controls {
-                Some(state) if now.saturating_sub(state.checked_at) < 1000 => state,
+                Some(state) if now.saturating_sub(state.checked_at) < CONTROL_REFRESH_MS => state,
                 _ => self.refresh_controls().await?,
             };
             if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
@@ -1524,7 +1683,8 @@ impl ArticleSource<'_> {
                 remaining.div_ceil(u64::from(limit))
             };
             let delay = global_delay.max(deadline.saturating_sub(now));
-            if wire_bytes != 0 {
+            flush_stats(self.db, false).await;
+            if wire_bytes != 0 && rate_sample_due(self.id, now) {
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay);
                 self.db
                     .download_sample(self.id, progress, rate)
@@ -1753,6 +1913,9 @@ pub async fn next_part(
         .append(&mut body)
         .await
         .map_err(|err| error(err.to_string()))?;
+    if done {
+        flush_stats(context.db, true).await;
+    }
     Ok(Data {
         cursor: download.cursor,
         body,
@@ -1780,6 +1943,9 @@ impl<'a> ArticleSource<'a> {
             cancel: &context.cancel,
             controls: None,
             next_peer: 0,
+            snapshot: context.snapshot_digest(),
+            live: None,
+            seed: context.take_live(),
         })
     }
 }

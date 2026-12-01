@@ -1399,6 +1399,93 @@ pub fn encode(env: &Env, settings: &Settings) -> Result<String> {
 }
 
 pub async fn live_bandwidth(env: &Env, db: &Db) -> Result<Bandwidth> {
-    let (settings, limit) = futures_util::try_join!(current(env, db), db.speed_limit())?;
-    Ok(settings.bandwidth(limit, worker::Date::now().as_millis()))
+    let live = db.live_controls().await?;
+    let settings = decode(env, live.sealed)?;
+    Ok(settings.bandwidth(live.speed_limit, worker::Date::now().as_millis()))
+}
+
+/// A short content digest of a sealed configuration. Isolates that receive it
+/// can reuse a configuration they already decoded from the same sealed value.
+pub fn digest(sealed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(sealed.as_bytes())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+thread_local! {
+    static DECODED: std::cell::RefCell<Vec<(String, String, std::rc::Rc<Settings>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+const DECODED_ENTRIES: usize = 8;
+
+fn decoded(scope: &str, digest: &str) -> Option<std::rc::Rc<Settings>> {
+    DECODED.with_borrow(|entries| {
+        entries
+            .iter()
+            .find(|(key, known, _)| key == scope && known == digest)
+            .map(|(_, _, settings)| settings.clone())
+    })
+}
+
+fn remember(scope: &str, digest: String, settings: &std::rc::Rc<Settings>) {
+    DECODED.with_borrow_mut(|entries| {
+        entries.retain(|(key, _, _)| key != scope);
+        if entries.len() >= DECODED_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push((scope.to_owned(), digest, settings.clone()));
+    });
+}
+
+async fn cached(
+    env: &Env,
+    scope: &str,
+    expected: Option<&str>,
+    read: impl std::future::Future<Output = Result<Option<String>>>,
+) -> Result<std::rc::Rc<Settings>> {
+    if let Some(settings) = expected.and_then(|expected| decoded(scope, expected)) {
+        return Ok(settings);
+    }
+    decode_cached(env, scope, read.await?)
+}
+
+/// Decodes a sealed configuration, reusing this isolate's copy of the same value.
+pub fn decode_cached(
+    env: &Env,
+    scope: &str,
+    sealed: Option<String>,
+) -> Result<std::rc::Rc<Settings>> {
+    let Some(sealed) = sealed else {
+        return Ok(std::rc::Rc::new(Settings::default()));
+    };
+    let known = digest(&sealed);
+    if let Some(settings) = decoded(scope, &known) {
+        return Ok(settings);
+    }
+    let settings = std::rc::Rc::new(decode(env, Some(sealed))?);
+    remember(scope, known, &settings);
+    Ok(settings)
+}
+
+/// The job's configuration snapshot. When the caller names the digest of the
+/// snapshot it holds, a copy this isolate already decoded is reused without a
+/// database read. A changed or unknown digest always reads the stored value.
+pub async fn cached_snapshot(
+    env: &Env,
+    db: &Db,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<std::rc::Rc<Settings>> {
+    cached(env, &format!("job:{id}"), expected, sealed_snapshot(db, id)).await
+}
+
+/// The live configuration, reused only when it matches the caller's digest.
+pub async fn cached_current(
+    env: &Env,
+    db: &Db,
+    expected: Option<&str>,
+) -> Result<std::rc::Rc<Settings>> {
+    cached(env, "live", expected, sealed_current(db)).await
 }
