@@ -361,6 +361,7 @@
         <div class="actions admin-actions">
           <button id="post-processing-pause" class="neutral" type="button" disabled>Pause post-processing</button>
           <button id="quota-toggle" class="neutral" type="button" disabled>Disable quota</button>
+          <button id="quota-reset" class="neutral" type="button" disabled>Reset transfer quota</button>
         </div>
       </div>
       <div class="card settings-card">
@@ -465,6 +466,10 @@
           </div>
           <p id="servers-empty">Add a server to start downloading.</p>
           <div id="servers"></div>
+          <label class="field" for="selftest-host">Network self-test host
+            <input id="selftest-host" name="selftest_host" maxlength="253" spellcheck="false" aria-describedby="selftest-help">
+          </label>
+          <small id="selftest-help">Optional. The benchmark asks this HTTPS host to return the Worker’s public IP address.</small>
           <h3>Saved server statistics</h3>
           <p id="server-stats-status" class="help" role="status"></p>
           <ul id="server-stats" class="server-stats"></ul>
@@ -495,6 +500,7 @@
               <input id="retry-delay-ms" name="retry_delay_ms" type="number" min="0" max="30000" required>
             </label>
             <label class="check" for="article-preflight"><input id="article-preflight" type="checkbox" name="article_preflight"> Check article availability before downloading</label>
+            <label class="check" for="parallel-peers"><input id="parallel-peers" type="checkbox" name="parallel_peers"> Download from servers in the same tier in parallel</label>
             <label class="check" for="direct-decode"><input id="direct-decode" type="checkbox" name="direct_decode"> Decode yEnc on article Workers</label>
             <label>Transfer quota (GiB)
               <input name="monthly_quota" type="number" min="0" max="8388607.999999999" step="any" required>
@@ -867,6 +873,16 @@
         <label>Article retention (days, 0 for unlimited) <input name="retention_days" type="number" min="0" max="100000" value="0" required></label>
         <label>Expires at midnight UTC <input name="expires_at" type="date" min="1970-01-02" max="9999-12-31"></label>
         <label>Outage cooldown (seconds) <input name="outage_backoff_seconds" type="number" min="0" max="3600" value="0" required></label>
+        <label>Monthly transfer quota (bytes, 0 for unlimited) <input name="quota_bytes" type="number" min="0" max="9007199254740991" step="1" value="0" required>
+          <small>Stops new article batches once usage reaches the limit.</small>
+        </label>
+        <label>Usage added each UTC month (bytes) <input name="quota_starting_bytes" type="number" min="0" max="9007199254740991" step="1" value="0" required></label>
+        <label>TLS policy <select name="tls">
+          <option value="default">Default verified TLS</option>
+          <option value="tls13">TLS 1.3</option>
+          <option value="tls13_aes_gcm">TLS 1.3 with AES-GCM</option>
+          <option value="tls13_chacha20">TLS 1.3 with ChaCha20-Poly1305</option>
+        </select></label>
       </div>
       <label class="check"><input type="checkbox" name="required_provider"> Stop on provider outage</label>
       <label class="check"><input type="checkbox" name="disable_penalties"> Skip automatic provider outage penalties</label>
@@ -888,6 +904,9 @@
         <button class="neutral compact" type="button" data-provider-action="test">Test saved connection</button>
         <button class="neutral compact" type="button" data-provider-action="block">Block for 5 minutes</button>
         <button class="neutral compact" type="button" data-provider-action="unblock">Unblock server</button>
+        <button class="neutral compact" type="button" data-provider-action="disconnect">Disconnect sessions</button>
+        <button class="neutral compact" type="button" data-provider-action="reset_counters">Reset server counters</button>
+        <button class="neutral compact" type="button" data-provider-action="reset_quota">Reset server quota</button>
       </div>
       <p class="help" data-provider-status role="status"></p>
       <button class="neutral compact remove-server" type="button">Remove server</button>

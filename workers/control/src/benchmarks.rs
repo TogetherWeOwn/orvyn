@@ -1,11 +1,14 @@
-use futures_util::StreamExt;
+use futures_util::{
+    future::{select, Either},
+    StreamExt,
+};
 use js_sys::Date;
 use nzb_storage::{workers::R2Store, MultipartStore, Part, StagingStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use wasm_bindgen::JsValue;
-use worker::{Env, Response, Result};
+use worker::{Delay, Env, Response, Result};
 
 use crate::{db::Db, error};
 
@@ -93,7 +96,46 @@ async fn downloads(db: &Db, start: u64, end: u64) -> Result<(Downloads, u64)> {
     Ok((downloads, rate))
 }
 
-pub async fn run(env: &Env) -> Result<Response> {
+pub async fn run(env: &Env, db: &Db) -> Result<Response> {
+    let settings = crate::config::current(env, db).await?;
+    let selftest = async {
+        let url = crate::outbound::selftest_url(&settings.selftest_host)?;
+        let request = async move {
+            let (_, mut response) = crate::outbound::get_with_origin(url.as_str(), Some(&url))
+                .await
+                .ok()?;
+            if response.status_code() != 200 {
+                return None;
+            }
+            let body = crate::bounded(response.stream().ok()?, 64).await.ok()?;
+            let ip = std::str::from_utf8(&body)
+                .ok()?
+                .trim()
+                .parse::<std::net::IpAddr>()
+                .ok()?;
+            Some(ip.to_string())
+        };
+        Some(
+            match select(
+                std::pin::pin!(request),
+                std::pin::pin!(Delay::from(std::time::Duration::from_secs(3))),
+            )
+            .await
+            {
+                Either::Left((address, _)) => address,
+                Either::Right(_) => None,
+            },
+        )
+    };
+    let (result, egress) = futures_util::future::join(run_local(env), selftest).await;
+    let mut report = result?;
+    if let Some(address) = egress {
+        report["network_selftest"] = json!({"status": address.is_some(), "address": address});
+    }
+    Response::from_json(&report)
+}
+
+async fn run_local(env: &Env) -> Result<serde_json::Value> {
     let started = Date::now();
     let mut entropy = [0; 16];
     getrandom::fill(&mut entropy).map_err(|_| error("Could not allocate benchmark key"))?;
@@ -111,7 +153,7 @@ pub async fn run(env: &Env) -> Result<Response> {
     let removed = store.delete(&key).await;
     result?;
     removed.map_err(worker_error)?;
-    Response::from_json(&json!({
+    Ok(json!({
         "fixture": "yenc-r2-round-trip-v1",
         "decoded_bytes": BENCHMARK_BYTES,
         "sha256": crate::pipeline::hex_bytes(&expected),

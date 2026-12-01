@@ -127,12 +127,16 @@ replaces any input to a direct extraction, the workflow extracts the repaired
 archive again.
 
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
-ties. Each server only receives requests for articles that earlier servers did
-not provide. The article Worker routes each provider to a shared Durable Object
-that owns its NNTP connections. Article Worker invocations decode the returned
-batches in parallel. Known aliases for the same provider share the lowest
+ties by default. Enable parallel downloads within a tier to share requests among
+its providers before falling back to higher tiers. The article Worker routes each
+provider to a shared Durable Object that owns its NNTP connections. Article
+Worker invocations decode batches in parallel. Known aliases share the lowest
 configured connection cap. A provider that reports a connection limit or an
 account that fails authentication cools down while the downloader tries backups.
+Provider quotas start on the first day of each UTC month. The quota counts wire
+bytes plus the configured starting usage. It stops admission of new article
+batches once the limit is reached. Batches already admitted can finish. Resetting
+server statistics and resetting its quota affect their own counters.
 Category defaults control priority and the output directory.
 Enabled RSS and Atom feeds are checked at the configured interval or on demand
 using the feed rules below. Feed URLs, webhook URLs and the archive password list are stored

@@ -1,7 +1,9 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     num::NonZeroU16,
+    pin::pin,
+    rc::{Rc, Weak},
     time::Duration,
 };
 
@@ -40,6 +42,7 @@ pub enum ProviderAction {
     Test { message_id: Option<String> },
     Block { seconds: u16 },
     Unblock,
+    Disconnect,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -292,6 +295,7 @@ pub struct ProviderConnections {
     connections: ConnectionLimit,
     in_flight: Cell<usize>,
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
+    sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
 }
 
 impl DurableObject for ProviderConnections {
@@ -302,6 +306,7 @@ impl DurableObject for ProviderConnections {
             connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap()),
             in_flight: Cell::new(0),
             connection_peaks: RefCell::default(),
+            sessions: RefCell::default(),
         }
     }
 
@@ -327,6 +332,11 @@ impl DurableObject for ProviderConnections {
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             return Ok(Response::empty()?.with_status(204));
         }
+        if live.policy.quota_bytes != 0
+            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
+        {
+            return Response::error("Provider transfer quota is reached", 423);
+        }
         let cap = NonZeroU16::new(u16::from(
             server.connection_cap(snapshot.servers.iter().chain(&current.servers)),
         ))
@@ -343,7 +353,33 @@ impl DurableObject for ProviderConnections {
         }
         let _batch = InFlight::new(&self.in_flight, count);
         let limit = self.connections.capped(cap);
-        let (envelope, output, failure) = read_articles(server, &batch, &limit).await?;
+        let session = self.session(server);
+        let charged = Cell::new(crate::provider_usage::Transfer::default());
+        let fetch = read_articles(server, &batch, &limit, &charged);
+        let result = match select(pin!(session.cancelled()), pin!(fetch)).await {
+            Either::Left(_) => None,
+            Either::Right((result, _)) => Some(result),
+        };
+        let transfer = charged.get();
+        if !batch.stat && transfer.tried != 0 {
+            let host = server.host_key();
+            let port = server.port;
+            let record =
+                async move { crate::provider_usage::record(&db, &host, port, transfer).await };
+            if live.policy.quota_bytes != 0 {
+                record.await?;
+            } else {
+                self.state.wait_until(async move {
+                    if record.await.is_err() {
+                        worker::console_warn!("Could not record provider transfer usage");
+                    }
+                });
+            }
+        }
+        let Some(result) = result else {
+            return Response::error("Provider sessions were disconnected", 409);
+        };
+        let (envelope, output, failure) = result?;
         self.record_connection_peak(&batch, server, cap, limit.peak());
         if matches!(failure, Some(NntpError::LocalConnectionLimit)) {
             return Response::error("Provider is busy", 429);
@@ -355,6 +391,19 @@ impl DurableObject for ProviderConnections {
 }
 
 impl ProviderConnections {
+    fn session(&self, server: &config::Server) -> Rc<CancellationToken> {
+        let mut sessions = self.sessions.borrow_mut();
+        sessions.retain(|_, token| token.strong_count() != 0);
+        let slot = sessions
+            .entry((server.host_key(), server.port))
+            .or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let token = Rc::new(CancellationToken::new());
+            *slot = Rc::downgrade(&token);
+            token
+        })
+    }
+
     async fn manage(&self, command: ProviderCommand) -> Result<Response> {
         use crate::api::{failure, success};
 
@@ -366,6 +415,17 @@ impl ProviderConnections {
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();
         match command.action {
+            ProviderAction::Disconnect => {
+                if let Some(session) = self
+                    .sessions
+                    .borrow_mut()
+                    .remove(&(server.host_key(), server.port))
+                    .and_then(|token| token.upgrade())
+                {
+                    session.cancel();
+                }
+                success()
+            }
             ProviderAction::Block {
                 seconds: seconds @ 1..=3600,
             } => {
@@ -421,80 +481,92 @@ impl ProviderConnections {
                     .map_err(|_| error("invalid provider credentials"))?;
                 let timeout = Duration::from_secs(u64::from(server.policy.timeout_seconds.min(15)));
                 let started = worker::Date::now().as_millis();
-                match Client::connect(
-                    &origin,
-                    &route,
-                    credentials.as_ref(),
-                    &connections,
-                    Limits::default(),
-                    timeout,
-                )
-                .await
-                {
-                    Ok(mut client) => {
-                        let connected_ms = worker::Date::now().as_millis().saturating_sub(started);
-                        let transfer = if let Some(id) = message_id.as_deref() {
-                            let started = worker::Date::now().as_millis();
-                            let reply = client.pipeline(&[NntpRequest::Body(id)]).await;
-                            let elapsed_ms =
+                let session = self.session(server);
+                let test = async move {
+                    match Client::connect(
+                        &origin,
+                        &route,
+                        credentials.as_ref(),
+                        &connections,
+                        Limits::default(),
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok(mut client) => {
+                            let connected_ms =
                                 worker::Date::now().as_millis().saturating_sub(started);
-                            match reply {
-                                Ok(replies) => match replies.into_iter().next() {
-                                    Some(Ok(NntpResponse::Body(body))) => {
-                                        let bytes = body.len();
-                                        Some(serde_json::json!({
-                                            "bytes": bytes, "elapsed_ms": elapsed_ms,
-                                            "mb_s": (elapsed_ms != 0).then(|| bytes as f64 / elapsed_ms as f64 / 1000.0),
-                                        }))
-                                    }
-                                    Some(Err(NntpError::Unavailable(_))) => {
-                                        return failure(
+                            let transfer = if let Some(id) = message_id.as_deref() {
+                                let started = worker::Date::now().as_millis();
+                                let reply = client.pipeline(&[NntpRequest::Body(id)]).await;
+                                let elapsed_ms =
+                                    worker::Date::now().as_millis().saturating_sub(started);
+                                match reply {
+                                    Ok(replies) => {
+                                        match replies.into_iter().next() {
+                                            Some(Ok(NntpResponse::Body(body))) => {
+                                                let bytes = body.len();
+                                                Some(serde_json::json!({
+                                                    "bytes": bytes, "elapsed_ms": elapsed_ms,
+                                                    "mb_s": (elapsed_ms != 0).then(|| bytes as f64 / elapsed_ms as f64 / 1000.0),
+                                                }))
+                                            }
+                                            Some(Err(NntpError::Unavailable(_))) => {
+                                                return failure(
                                             "Sample article is unavailable on this provider",
                                             404,
                                         );
+                                            }
+                                            _ => return failure(
+                                                "Provider did not return a bounded sample article",
+                                                502,
+                                            ),
+                                        }
                                     }
-                                    _ => {
-                                        return failure(
-                                            "Provider did not return a bounded sample article",
-                                            502,
-                                        )
+                                    Err(_) => {
+                                        return failure("Could not read the sample article", 502)
                                     }
-                                },
-                                Err(_) => return failure("Could not read the sample article", 502),
-                            }
-                        } else {
-                            None
-                        };
-                        let transport = match server.transport {
-                            config::Transport::DirectTls => "direct_tls",
-                            config::Transport::Socks5 { .. } => "socks5_tls",
-                        };
-                        let _ = client.quit().await;
-                        Response::from_json(&serde_json::json!({
-                            "status": true, "connected_ms": connected_ms, "transport": transport,
-                            "connection_cap": cap.get(), "transfer": transfer,
-                        }))
+                                }
+                            } else {
+                                None
+                            };
+                            let transport = match server.transport {
+                                config::Transport::DirectTls => "direct_tls",
+                                config::Transport::Socks5 { .. } => "socks5_tls",
+                            };
+                            let _ = client.quit().await;
+                            Response::from_json(&serde_json::json!({
+                                "status": true, "connected_ms": connected_ms, "transport": transport,
+                                "connection_cap": cap.get(), "transfer": transfer,
+                            }))
+                        }
+                        Err(ConnectError::Nntp(NntpError::LocalConnectionLimit)) => {
+                            failure("Provider connection capacity is busy", 429)
+                        }
+                        Err(err) => {
+                            let reason = match err {
+                                ConnectError::Nntp(reason) => reason,
+                                _ => NntpError::Closed,
+                            };
+                            keys.record(&storage, &server.policy, Some(&reason)).await?;
+                            let message = match reason {
+                                NntpError::Authentication(_) => {
+                                    "Provider rejected the saved credentials"
+                                }
+                                NntpError::ServerConnectionLimit(_) => {
+                                    "Provider reported its connection limit"
+                                }
+                                _ => "Could not establish a secure NNTP session",
+                            };
+                            failure(message, 502)
+                        }
                     }
-                    Err(ConnectError::Nntp(NntpError::LocalConnectionLimit)) => {
-                        failure("Provider connection capacity is busy", 429)
-                    }
-                    Err(err) => {
-                        let reason = match err {
-                            ConnectError::Nntp(reason) => reason,
-                            _ => NntpError::Closed,
-                        };
-                        keys.record(&storage, &server.policy, Some(&reason)).await?;
-                        let message = match reason {
-                            NntpError::Authentication(_) => {
-                                "Provider rejected the saved credentials"
-                            }
-                            NntpError::ServerConnectionLimit(_) => {
-                                "Provider reported its connection limit"
-                            }
-                            _ => "Could not establish a secure NNTP session",
-                        };
-                        failure(message, 502)
-                    }
+                };
+                let cancelled = pin!(session.cancelled());
+                let test = pin!(test);
+                match select(cancelled, test).await {
+                    Either::Left(_) => failure("Provider sessions were disconnected", 409),
+                    Either::Right((result, _)) => result,
                 }
             }
         }
@@ -618,6 +690,7 @@ async fn read_articles(
     server: &config::Server,
     batch: &Batch,
     connections: &ConnectionLimit,
+    charged: &Cell<crate::provider_usage::Transfer>,
 ) -> Result<(RawEnvelope, Vec<Vec<u8>>, Option<NntpError>)> {
     let ids = &batch.ids;
     let origin = server.origin().map_err(|e| error(e.to_string()))?;
@@ -659,6 +732,10 @@ async fn read_articles(
                         }
                     })
                     .collect();
+                let mut meter = charged.get();
+                meter.tried += ids.len() as u32;
+                meter.failed += ids.len() as u32;
+                charged.set(meter);
                 let mut replies = Vec::with_capacity(ids.len());
                 let result = client.pipeline_into(&requests, &mut replies).await;
                 let next = start + replies.len();
@@ -666,6 +743,10 @@ async fn read_articles(
                     match reply {
                         Ok(NntpResponse::Body(body)) => {
                             envelope.wire_bytes += body.len() as u32;
+                            let mut meter = charged.get();
+                            meter.bytes = envelope.wire_bytes;
+                            meter.failed -= 1;
+                            charged.set(meter);
                             envelope.articles[position] = Some(body.len());
                             output.push(body);
                         }
@@ -780,6 +861,8 @@ struct BatchResult {
     bytes: u64,
     blocked: bool,
     unavailable: bool,
+    untested: bool,
+    quota: bool,
 }
 
 async fn fetch_batch(
@@ -821,14 +904,18 @@ async fn fetch_batch(
             bytes: 0,
             blocked: true,
             unavailable: false,
+            untested: false,
+            quota: false,
         });
     }
-    if result.status_code() == 503 {
+    if matches!(result.status_code(), 409 | 423 | 503) {
         return Ok(BatchResult {
             replies: (0..ids.len()).map(|_| Reply::Error).collect(),
             bytes: 0,
-            blocked: true,
-            unavailable: true,
+            blocked: result.status_code() != 409,
+            unavailable: result.status_code() == 503,
+            untested: result.status_code() != 409,
+            quota: result.status_code() == 423,
         });
     }
     if result.status_code() != 200 {
@@ -882,6 +969,8 @@ async fn fetch_batch(
         bytes: u64::from(envelope.wire_bytes),
         blocked: envelope.blocked,
         unavailable: envelope.unavailable,
+        untested: envelope.blocked && envelope.unavailable,
+        quota: false,
     })
 }
 
@@ -894,6 +983,8 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
                 bytes: (ids.len() * ARTICLE_BYTES) as u64,
                 blocked: false,
                 unavailable: true,
+                untested: false,
+                quota: false,
             })
     };
     let mut batch = fetch(ids).await;
@@ -922,11 +1013,21 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         batch.bytes += retry.bytes;
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;
+        batch.untested = retry.untested;
+        batch.quota = retry.quota;
         for (position, reply) in positions.into_iter().zip(retry.replies) {
             batch.replies[position] = reply;
         }
     }
     batch
+}
+
+#[derive(Clone, Copy)]
+struct DownloadControls {
+    checked_at: u64,
+    bandwidth: config::Bandwidth,
+    available: [bool; config::MAX_SERVERS],
+    quota_reached: bool,
 }
 
 struct ArticleSource<'a> {
@@ -939,39 +1040,57 @@ struct ArticleSource<'a> {
     policy: &'a config::DownloadPolicy,
     stat: bool,
     cancel: &'a CancellationToken,
-    controls: Option<(u64, config::Bandwidth, [bool; config::MAX_SERVERS])>,
+    controls: Option<DownloadControls>,
+    next_peer: usize,
 }
 
 impl ArticleSource<'_> {
+    async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
+        let now = worker::Date::now().as_millis();
+        let (settings, limit) =
+            futures_util::try_join!(config::current(self.env, self.db), self.db.speed_limit())
+                .map_err(|_| download_error("could not read the bandwidth limit"))?;
+        let bandwidth = settings.bandwidth(limit, now);
+        let mut available = [false; config::MAX_SERVERS];
+        for (enabled, server) in available.iter_mut().zip(self.servers) {
+            *enabled = settings.server_enabled(server);
+        }
+        let eligible = self
+            .servers
+            .iter()
+            .zip(available)
+            .filter_map(|(server, enabled)| {
+                let live = settings.saved_server(server).unwrap_or(server);
+                (enabled && live.policy.eligible(self.posted_at, now)).then_some(live)
+            });
+        let quota_reached = crate::provider_usage::all_exhausted(self.db, eligible)
+            .await
+            .map_err(|_| download_error("could not read provider transfer quotas"))?;
+        let state = DownloadControls {
+            checked_at: now,
+            bandwidth,
+            available,
+            quota_reached,
+        };
+        self.controls = Some(state);
+        Ok(state)
+    }
+
     async fn controls(&mut self) -> nzb_storage::Result<(u32, [bool; config::MAX_SERVERS])> {
         loop {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
             let now = worker::Date::now().as_millis();
-            let (bandwidth, available) = match self.controls {
-                Some((at, state, available)) if now.saturating_sub(at) < 1_000 => {
-                    (state, available)
-                }
-                _ => {
-                    let (settings, limit) = futures_util::try_join!(
-                        config::current(self.env, self.db),
-                        self.db.speed_limit()
-                    )
-                    .map_err(|_| download_error("could not read the bandwidth limit"))?;
-                    let state = settings.bandwidth(limit, now);
-                    let mut available = [false; config::MAX_SERVERS];
-                    for (enabled, server) in available.iter_mut().zip(self.servers) {
-                        *enabled = settings.server_enabled(server);
-                    }
-                    self.controls = Some((now, state, available));
-                    (state, available)
-                }
+            let state = match self.controls {
+                Some(state) if now.saturating_sub(state.checked_at) < 1000 => state,
+                _ => self.refresh_controls().await?,
             };
-            if !bandwidth.paused && available.contains(&true) {
-                return Ok((bandwidth.bytes_per_second, available));
+            if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
+                return Ok((state.bandwidth.bytes_per_second, state.available));
             }
-            self.wait(5_000).await?;
+            self.wait(if state.quota_reached { 15_000 } else { 5_000 })
+                .await?;
         }
     }
 
@@ -996,123 +1115,297 @@ impl ArticleSource<'_> {
         progress: u64,
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
-        let mut errors = vec![false; segments.len()];
-        let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
-        tiers.sort_by_key(|(_, server)| server.tier);
-        for (index, server) in tiers {
-            if !server
-                .policy
-                .eligible(self.posted_at, worker::Date::now().as_millis())
-            {
-                continue;
-            }
-            let pending: Vec<_> = articles
+        let mut rechecked_open_quota = false;
+        loop {
+            let (errors, quota) = self.fetch_waves(segments, progress, &mut articles).await?;
+            if !articles
                 .iter()
-                .enumerate()
-                .filter(|(_, article)| article.is_none())
-                .map(|(position, _)| position)
-                .collect();
-            let connections = usize::from(server.connection_cap(self.servers));
-            let depth = usize::from(server.policy.pipeline_depth);
-            let lanes = connections.min(pending.len().div_ceil(depth)).max(1);
-            let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
-            let wave_size = batch * lanes;
-            for (group, wave) in pending.chunks(wave_size).enumerate() {
-                let (global_limit, available) = self.controls().await?;
-                if !available[index] {
-                    break;
+                .zip(errors)
+                .any(|(article, failed)| article.is_none() && failed)
+            {
+                return Ok(articles.into());
+            }
+            // The provider may spend its last available bytes after our cached
+            // quota check. Preserve received articles and wait before retrying gaps.
+            if quota {
+                if self.refresh_controls().await?.quota_reached {
+                    self.controls().await?;
+                    rechecked_open_quota = false;
+                    continue;
                 }
-                let start = worker::Date::now().as_millis();
-                let source = &*self;
-                let responses = join_all(wave.chunks(batch).map(|positions| async move {
-                    let ids: Vec<_> = positions
-                        .iter()
-                        .map(|&position| segments[position].message_id.as_str())
-                        .collect();
-                    retry_batch(source, index, &ids).await
-                }))
-                .await;
-                if self.cancel.is_cancelled() {
-                    return Err(StorageError::Cancelled);
-                }
-                let mut wire_bytes = 0u64;
-                let mut unavailable = false;
-                let mut blocked = false;
-                for (positions, response) in wave.chunks(batch).zip(responses) {
-                    wire_bytes += response.bytes;
-                    unavailable |= response.unavailable;
-                    blocked |= response.blocked;
-                    for (&position, reply) in positions.iter().zip(response.replies) {
-                        match reply {
-                            Reply::Received(article) => articles[position] = Some(article),
-                            Reply::Missing => {}
-                            Reply::Error => errors[position] = true,
-                        }
-                    }
-                }
-                let elapsed = worker::Date::now().as_millis().saturating_sub(start).max(1);
-                let sent = wire_bytes * 1_000;
-                let provider = u64::from(server.bytes_per_second);
-                let provider_delay = if provider == 0 {
-                    0
-                } else {
-                    sent.div_ceil(provider).saturating_sub(elapsed)
-                };
-                let mut remaining = sent.saturating_sub(elapsed * u64::from(global_limit));
-                let mut limit = global_limit;
-                let deadline = worker::Date::now().as_millis() + provider_delay;
-                loop {
-                    let now = worker::Date::now().as_millis();
-                    let global_delay = if limit == 0 {
-                        0
-                    } else {
-                        remaining.div_ceil(u64::from(limit))
-                    };
-                    let delay = global_delay.max(deadline.saturating_sub(now));
-                    if wire_bytes != 0 {
-                        let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay);
-                        self.db
-                            .download_sample(self.id, progress, rate)
-                            .await
-                            .map_err(|_| download_error("could not record download progress"))?;
-                    }
-                    if delay == 0 {
-                        break;
-                    }
-                    let wait = delay.min(5_000);
-                    self.wait(wait).await?;
-                    remaining = if limit == 0 {
-                        0
-                    } else {
-                        remaining.saturating_sub(wait * u64::from(limit))
-                    };
-                    limit = self.controls().await?.0;
-                }
-                if unavailable && server.policy.required {
-                    return Err(download_error("a required provider is unavailable"));
-                }
-                if blocked {
-                    if unavailable {
-                        // A cooldown leaves later waves untested. A backup may still fill them.
-                        let next = group * wave_size + wave.len();
-                        for &position in &pending[next..] {
-                            errors[position] = true;
-                        }
-                    }
-                    break;
+                if !rechecked_open_quota {
+                    // A reset may have landed between the denial and the read.
+                    rechecked_open_quota = true;
+                    continue;
                 }
             }
-        }
-        if articles
-            .iter()
-            .zip(errors)
-            .any(|(article, failed)| article.is_none() && failed)
-        {
             return Err(download_error(
                 "provider errors prevented confirming whether some articles are missing",
             ));
         }
-        Ok(articles.into())
+    }
+
+    async fn fetch_waves(
+        &mut self,
+        segments: &[NzbSegment],
+        progress: u64,
+        articles: &mut [Option<Fetched>],
+    ) -> nzb_storage::Result<(Vec<bool>, bool)> {
+        let mut errors = vec![false; segments.len()];
+        let mut quota = false;
+        let mut tiers: Vec<_> = self.servers.iter().enumerate().collect();
+        tiers.sort_by_key(|(_, server)| server.tier);
+        let mut attempted = vec![0u8; segments.len()];
+        let mut blocked_peers = [false; config::MAX_SERVERS];
+        for peers in tiers.chunk_by(|(_, a), (_, b)| a.tier == b.tier) {
+            if self.policy.parallel_peers && peers.len() > 1 {
+                quota |= self
+                    .fetch_peers(
+                        peers,
+                        segments,
+                        progress,
+                        articles,
+                        &mut errors,
+                        &mut attempted,
+                        &mut blocked_peers,
+                    )
+                    .await?;
+            }
+            for &(index, server) in peers {
+                if blocked_peers[index] {
+                    continue;
+                }
+                if !server
+                    .policy
+                    .eligible(self.posted_at, worker::Date::now().as_millis())
+                {
+                    continue;
+                }
+                let pending: Vec<_> = articles
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, article)| {
+                        article.is_none() && attempted[*position] & (1 << index) == 0
+                    })
+                    .map(|(position, _)| position)
+                    .collect();
+                let lanes = self.lanes(server, pending.len());
+                let batch = pending.len().div_ceil(lanes).min(MAX_WAVE / lanes).max(1);
+                let wave_size = batch * lanes;
+                for (group, wave) in pending.chunks(wave_size).enumerate() {
+                    let (global_limit, available) = self.controls().await?;
+                    if !available[index] {
+                        break;
+                    }
+                    let start = worker::Date::now().as_millis();
+                    let source = &*self;
+                    let responses = join_all(wave.chunks(batch).map(|positions| async move {
+                        let ids: Vec<_> = positions
+                            .iter()
+                            .map(|&position| segments[position].message_id.as_str())
+                            .collect();
+                        retry_batch(source, index, &ids).await
+                    }))
+                    .await;
+                    if self.cancel.is_cancelled() {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let mut wire_bytes = 0u64;
+                    let mut unavailable = false;
+                    let mut blocked = false;
+                    let mut untested = false;
+                    for (positions, response) in wave.chunks(batch).zip(responses) {
+                        wire_bytes += response.bytes;
+                        unavailable |= response.unavailable;
+                        blocked |= response.blocked;
+                        untested |= response.untested;
+                        quota |= response.quota;
+                        for (&position, reply) in positions.iter().zip(response.replies) {
+                            match reply {
+                                Reply::Received(article) => articles[position] = Some(article),
+                                Reply::Missing => {}
+                                Reply::Error => errors[position] = true,
+                            }
+                        }
+                    }
+                    let provider_delay = provider_delay(wire_bytes, server.bytes_per_second, start);
+                    self.throttle(wire_bytes, global_limit, provider_delay, start, progress)
+                        .await?;
+                    if unavailable && server.policy.required {
+                        return Err(download_error("a required provider is unavailable"));
+                    }
+                    if blocked {
+                        if untested {
+                            // A block or quota leaves later waves untested.
+                            let next = group * wave_size + wave.len();
+                            for &position in &pending[next..] {
+                                errors[position] = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((errors, quota))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "peer waves share ordered article and failure state"
+    )]
+    async fn fetch_peers(
+        &mut self,
+        peers: &[(usize, &config::Server)],
+        segments: &[NzbSegment],
+        progress: u64,
+        articles: &mut [Option<Fetched>],
+        errors: &mut [bool],
+        attempted: &mut [u8],
+        blocked: &mut [bool; config::MAX_SERVERS],
+    ) -> nzb_storage::Result<bool> {
+        let mut quota = false;
+        let pending: Vec<_> = articles
+            .iter()
+            .enumerate()
+            .filter_map(|(position, article)| article.is_none().then_some(position))
+            .collect();
+        for wave in pending.chunks(MAX_WAVE) {
+            let (global_limit, available) = self.controls().await?;
+            let start = worker::Date::now().as_millis();
+            let available: Vec<_> = peers
+                .iter()
+                .copied()
+                .filter(|(index, server)| {
+                    available[*index]
+                        && !blocked[*index]
+                        && server.policy.eligible(self.posted_at, start)
+                })
+                .collect();
+            if available.len() < 2 {
+                break;
+            }
+            let lanes = available.len().min(wave.len()).min(4);
+            let first = self.next_peer % available.len();
+            let shares: Vec<_> = wave
+                .chunks(wave.len().div_ceil(lanes))
+                .enumerate()
+                .map(|(lane, positions)| (available[(first + lane) % available.len()], positions))
+                .collect();
+            self.next_peer = self.next_peer.wrapping_add(shares.len());
+            let groups: Vec<_> = shares
+                .into_iter()
+                .flat_map(|(peer, positions)| {
+                    let lanes = self.lanes(peer.1, positions.len());
+                    positions
+                        .chunks(positions.len().div_ceil(lanes))
+                        .map(move |batch| (peer, batch))
+                })
+                .collect();
+            let source = &*self;
+            let responses = join_all(groups.iter().map(|&((index, _), positions)| async move {
+                let ids: Vec<_> = positions
+                    .iter()
+                    .map(|&position| segments[position].message_id.as_str())
+                    .collect();
+                retry_batch(source, index, &ids).await
+            }))
+            .await;
+            if self.cancel.is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
+            let mut bytes = [0; config::MAX_SERVERS];
+            let mut required_failed = false;
+            let mut untested = 0u8;
+            for (((index, server), positions), response) in groups.into_iter().zip(responses) {
+                required_failed |= response.unavailable && server.policy.required;
+                quota |= response.quota;
+                bytes[index] += response.bytes;
+                blocked[index] |= response.blocked;
+                if response.untested {
+                    untested |= 1 << index;
+                }
+                for (&position, reply) in positions.iter().zip(response.replies) {
+                    attempted[position] |= 1 << index;
+                    match reply {
+                        Reply::Received(article) => articles[position] = Some(article),
+                        Reply::Missing => {}
+                        Reply::Error => errors[position] = true,
+                    }
+                }
+            }
+            for (position, failed) in errors.iter_mut().enumerate() {
+                *failed |= !attempted[position] & untested != 0;
+            }
+            let delay = peers
+                .iter()
+                .map(|(index, server)| {
+                    provider_delay(bytes[*index], server.bytes_per_second, start)
+                })
+                .max()
+                .unwrap_or(0);
+            self.throttle(
+                bytes.into_iter().sum(),
+                global_limit,
+                delay,
+                start,
+                progress,
+            )
+            .await?;
+            if required_failed {
+                return Err(download_error("a required provider is unavailable"));
+            }
+        }
+        Ok(quota)
+    }
+
+    fn lanes(&self, server: &config::Server, articles: usize) -> usize {
+        let connections = usize::from(server.connection_cap(self.servers));
+        connections
+            .min(articles.div_ceil(usize::from(server.policy.pipeline_depth)))
+            .max(1)
+    }
+
+    async fn throttle(
+        &mut self,
+        wire_bytes: u64,
+        global_limit: u32,
+        provider_delay: u64,
+        start: u64,
+        progress: u64,
+    ) -> nzb_storage::Result<()> {
+        let elapsed = worker::Date::now().as_millis().saturating_sub(start).max(1);
+        let sent = wire_bytes * 1_000;
+        let mut remaining = sent.saturating_sub(elapsed * u64::from(global_limit));
+        let mut limit = global_limit;
+        let deadline = worker::Date::now().as_millis() + provider_delay;
+        loop {
+            let now = worker::Date::now().as_millis();
+            let global_delay = if limit == 0 {
+                0
+            } else {
+                remaining.div_ceil(u64::from(limit))
+            };
+            let delay = global_delay.max(deadline.saturating_sub(now));
+            if wire_bytes != 0 {
+                let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay);
+                self.db
+                    .download_sample(self.id, progress, rate)
+                    .await
+                    .map_err(|_| download_error("could not record download progress"))?;
+            }
+            if delay == 0 {
+                return Ok(());
+            }
+            let wait = delay.min(5_000);
+            self.wait(wait).await?;
+            remaining = if limit == 0 {
+                0
+            } else {
+                remaining.saturating_sub(wait * u64::from(limit))
+            };
+            limit = self.controls().await?.0;
+        }
     }
 
     async fn fetch_bodies(
@@ -1129,6 +1422,17 @@ impl ArticleSource<'_> {
                 _ => None,
             })
             .collect())
+    }
+}
+
+fn provider_delay(bytes: u64, limit: u32, start: u64) -> u64 {
+    let elapsed = worker::Date::now().as_millis().saturating_sub(start).max(1);
+    if limit == 0 {
+        0
+    } else {
+        (bytes * 1_000)
+            .div_ceil(u64::from(limit))
+            .saturating_sub(elapsed)
     }
 }
 
@@ -1338,6 +1642,7 @@ impl<'a> ArticleSource<'a> {
             stat,
             cancel: &context.cancel,
             controls: None,
+            next_peer: 0,
         })
     }
 }

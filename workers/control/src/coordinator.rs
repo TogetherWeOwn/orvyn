@@ -258,6 +258,7 @@ impl DurableObject for QueueCoordinator {
             }
             Command::MarkCompleted { id } => changed(db.sql(
                 "UPDATE jobs SET state = 'completed', phase = 'Marked completed', failure = NULL, grab_payload = NULL,
+                    quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1),
                     cleanup = 1 WHERE id = ? AND state = 'failed' AND finished IS NOT NULL AND running = 0 AND hidden = 0",
                 &[id.into()],
             )?.run().await?)?,
@@ -750,11 +751,15 @@ impl QueueCoordinator {
             && crate::scheduler::state(db).await?.quota_enabled != 0
             && crate::scheduler::quota_bytes(db, &settings).await? >= settings.monthly_quota_bytes;
         let now = worker::Date::now().as_millis();
-        let servers_disabled = !settings.servers.is_empty()
-            && !settings
+        let eligible_servers = || {
+            settings
                 .servers
                 .iter()
-                .any(|server| server.enabled && server.policy.eligible(0, now));
+                .filter(|server| server.enabled && server.policy.eligible(0, now))
+        };
+        let servers_disabled = !settings.servers.is_empty()
+            && (eligible_servers().next().is_none()
+                || crate::provider_usage::all_exhausted(db, eligible_servers()).await?);
         let bandwidth = settings.bandwidth(limit, now);
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
@@ -1096,6 +1101,8 @@ impl QueueCoordinator {
             statements.push(db.sql(
                 "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
                  finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
+                 quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
+                   THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
                  sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
                  phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
                    WHEN 'paused' THEN phase ELSE

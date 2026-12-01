@@ -37,6 +37,7 @@ fn view(settings: &Settings) -> Value {
         "misc": {
             "complete_dir": settings.completed_path,
             "pre_check": settings.download.preflight,
+            "selftest_host": settings.selftest_host,
             "quota_period": settings.quota_period,
             "quota_rollover_day": settings.quota_rollover_day,
             "enable_tv_sorting": false,
@@ -145,6 +146,7 @@ fn update_misc(
     defaults: &Settings,
 ) -> std::result::Result<(), &'static str> {
     match key {
+        "selftest_host" => settings.selftest_host = value.trim().to_owned(),
         "complete_dir" => settings.completed_path = value.to_owned(),
         "quota_period" => {
             settings.quota_period = serde_json::from_value(json!(value))

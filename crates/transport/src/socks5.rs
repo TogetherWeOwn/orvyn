@@ -87,14 +87,43 @@ mod tunnel {
     }
 
     pub(crate) fn tls_config() -> Result<rustls::ClientConfig, Error> {
-        let provider = Arc::new(rustls_rustcrypto::provider());
+        tls_config_for(None)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Tls13Cipher {
+        Any,
+        AesGcm,
+        ChaCha20,
+    }
+
+    pub(crate) fn tls_config_for(
+        policy: Option<Tls13Cipher>,
+    ) -> Result<rustls::ClientConfig, Error> {
+        use rustls::CipherSuite::{
+            TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
+        };
+        let mut provider = rustls_rustcrypto::provider();
+        if let Some(policy) = policy {
+            provider.cipher_suites.retain(|suite| match policy {
+                Tls13Cipher::Any => suite.tls13().is_some(),
+                Tls13Cipher::AesGcm => matches!(
+                    suite.suite(),
+                    TLS13_AES_128_GCM_SHA256 | TLS13_AES_256_GCM_SHA384
+                ),
+                Tls13Cipher::ChaCha20 => suite.suite() == TLS13_CHACHA20_POLY1305_SHA256,
+            });
+        }
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Ok(rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|_| Error::Tls)?
-            .with_root_certificates(roots)
-            .with_no_client_auth())
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider));
+        let builder = if policy.is_some() {
+            builder.with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            builder.with_safe_default_protocol_versions()
+        }
+        .map_err(|_| Error::Tls)?;
+        Ok(builder.with_root_certificates(roots).with_no_client_auth())
     }
 
     /// The returned stream is available only after the verified TLS handshake.
@@ -105,6 +134,14 @@ mod tunnel {
         config: rustls::ClientConfig,
     ) -> Result<tokio_rustls::client::TlsStream<S>, Error> {
         negotiate(&mut stream, &origin, credentials).await?;
+        secure(stream, origin, config).await
+    }
+
+    pub(crate) async fn secure<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        origin: Origin,
+        config: rustls::ClientConfig,
+    ) -> Result<tokio_rustls::client::TlsStream<S>, Error> {
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(origin.name, stream)
             .await
@@ -189,6 +226,39 @@ mod tunnel {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+        #[cfg_attr(not(target_arch = "wasm32"), test)]
+        fn strict_tls_can_select_verified_tls13_ciphers() {
+            use rustls::CipherSuite::{
+                TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
+            };
+            for (policy, expected) in [
+                (
+                    Tls13Cipher::Any,
+                    &[
+                        TLS13_AES_128_GCM_SHA256,
+                        TLS13_AES_256_GCM_SHA384,
+                        TLS13_CHACHA20_POLY1305_SHA256,
+                    ][..],
+                ),
+                (
+                    Tls13Cipher::AesGcm,
+                    &[TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384],
+                ),
+                (Tls13Cipher::ChaCha20, &[TLS13_CHACHA20_POLY1305_SHA256]),
+            ] {
+                let config = tls_config_for(Some(policy)).unwrap();
+                let suites = &config.crypto_provider().cipher_suites;
+                assert_eq!(suites.len(), expected.len());
+                assert!(suites.iter().all(|suite| expected.contains(&suite.suite())));
+                assert!(rustls::ClientConnection::new(
+                    Arc::new(config),
+                    Origin::new("news.example.net", 563).unwrap().name
+                )
+                .is_ok());
+            }
+        }
 
         #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
         #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -305,4 +375,6 @@ mod tunnel {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use tunnel::{connect, tls_config, Origin};
+pub use tunnel::Tls13Cipher;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use tunnel::{connect, secure, tls_config, tls_config_for, Origin};

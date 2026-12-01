@@ -22,6 +22,7 @@ mod output;
 mod permissions;
 mod pipeline;
 mod portable_config;
+mod provider_usage;
 mod queue_files;
 mod runtime;
 mod scheduler;

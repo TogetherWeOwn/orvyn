@@ -23,7 +23,7 @@ pub fn required(method: Method, path: &str, params: &Params) -> Role {
             | ("history", "purge" | "delete" | "archive" | "restore" | "mark_as_completed")
             | (
                 "switch" | "change_cat" | "change_opts" | "retry" | "retry_all" | "pause"
-                | "resume" | "cancel_pp" | "move_nzf_bulk",
+                | "resume" | "cancel_pp" | "move_nzf_bulk" | "server_stats" | "disconnect",
                 _,
             ) => Role::Operator,
             _ => Role::Admin,
@@ -92,6 +92,8 @@ pub fn audit_action(method: Method, path: &str, params: &Params) -> Option<&'sta
                 Some("change_post_processing_pause")
             }
             ("status", "unblock_server") => Some("provider_control"),
+            ("disconnect", _) => Some("provider_control"),
+            ("reset_quota", _) => Some("reset_transfer_quota"),
             ("set_config" | "set_config_default" | "del_config", _) => {
                 Some("edit_compatibility_settings")
             }
@@ -108,6 +110,9 @@ pub fn audit_action(method: Method, path: &str, params: &Params) -> Option<&'sta
         (Method::Post, "/api/admin/configuration/import") => Some("import_configuration"),
         (Method::Put, "/api/admin/settings-lock") => Some("change_settings_lock"),
         (Method::Put, "/api/admin/quota") => Some("change_quota"),
+        (Method::Post, "/api/admin/quota/reset" | "/api/server-stats/reset") => {
+            Some("reset_transfer_quota")
+        }
         (Method::Put, "/api/admin/post-processing-pause") => Some("change_post_processing_pause"),
         (Method::Post, "/api/servers/control") => Some("provider_control"),
         _ => None,

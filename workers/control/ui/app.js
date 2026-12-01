@@ -131,7 +131,7 @@ function lock() {
   for (const id of ["server-stats", "warning-items", "warnings-status", "server-stats-status", "admin-access",
     "settings-lock-status", "backup-status", "quota-status", "media-client",
     "indexer-releases", "indexer-search-status", "indexer-job-category"]) byId(id).replaceChildren();
-  for (const id of ["settings-lock", "backup-settings", "restore-settings", "post-processing-pause", "quota-toggle"]) {
+  for (const id of ["settings-lock", "backup-settings", "restore-settings", "post-processing-pause", "quota-toggle", "quota-reset"]) {
     byId(id).disabled = true;
   }
   byId("access-logout").hidden = true;
@@ -1025,6 +1025,11 @@ function addServer(server) {
   const radios = [...item.querySelectorAll('input[type="radio"]')];
   const proxy = item.querySelector(".proxy");
   serverCount += 1;
+  for (const name of ["quota_bytes", "quota_starting_bytes", "tls"]) {
+    const control = get(name);
+    control.id = `server-${serverCount}-${name}`;
+    control.closest("label").htmlFor = control.id;
+  }
   for (const radio of radios) {
     radio.name = `transport-${serverCount}`;
     radio.checked = radio.value === (server?.transport.mode ?? "direct_tls");
@@ -1038,7 +1043,8 @@ function addServer(server) {
     get("connections").value = server.connections;
     get("tier").value = server.tier;
     get("rate").value = server.bytes_per_second / 1024;
-    for (const name of ["pipeline_depth", "timeout_seconds", "article_attempts", "retention_days", "outage_backoff_seconds"]) {
+    for (const name of ["pipeline_depth", "timeout_seconds", "article_attempts", "retention_days", "outage_backoff_seconds",
+      "quota_bytes", "quota_starting_bytes", "tls"]) {
       get(name).value = server.policy[name];
     }
     get("expires_at").value = server.policy.expires_at === null ? "" : new Date(server.policy.expires_at * 1000).toISOString().slice(0, 10);
@@ -1074,12 +1080,18 @@ function addServer(server) {
       providerStatus.textContent = action === "test" ? "Testing saved connection…" : "Updating server…";
       for (const control of providerButtons) control.disabled = true;
       try {
-        const result = await api("/api/servers/control", {
-          method: "POST", body: JSON.stringify({ host, port, action, ...(action === "block" ? { seconds: 300 } : {}) }),
+        const reset = action === "reset_counters" || action === "reset_quota";
+        const payload = reset ? { host, port, quota: action === "reset_quota" }
+          : { host, port, action, ...(action === "block" ? { seconds: 300 } : {}) };
+        const result = await api(reset ? "/api/server-stats/reset" : "/api/servers/control", {
+          method: "POST", body: JSON.stringify(payload),
         });
         providerStatus.textContent = {
           test: `NNTP via ${result.transport === "socks5_tls" ? "SOCKS5 and TLS" : "direct TLS"} connected in ${result.connected_ms} ms. Shared cap ${result.connection_cap}.`,
           block: "Server blocked for five minutes.",
+          disconnect: "Disconnect signal sent to active sessions.",
+          reset_counters: "Server counters reset.",
+          reset_quota: "Server quota reset until the next UTC month.",
           unblock: result.connection_limit_cooldown
             ? "Local block cleared. The provider connection-limit cooldown is still active."
             : "Server block cleared.",
@@ -1144,11 +1156,13 @@ function fillSettings(config) {
     settings.elements[name].value = config.download[name];
   }
   settings.elements.article_preflight.checked = config.download.preflight;
+  settings.elements.parallel_peers.checked = config.download.parallel_peers;
   settings.elements.direct_decode.checked = config.download.direct_decode;
   settings.elements.max_job_size.value = config.max_job_bytes / 1024 ** 3;
   settings.elements.monthly_quota.value = config.monthly_quota_bytes / 1024 ** 3;
   settings.elements.quota_period.value = config.quota_period;
   settings.elements.quota_rollover_day.value = config.quota_rollover_day;
+  settings.elements.selftest_host.value = config.selftest_host;
   settings.elements.retain_completed_nzbs.checked = config.retain_completed_nzbs;
   settings.elements.helpful_warnings.checked = config.helpful_warnings;
   settings.elements.alert_failures.checked = config.alerts.failures;
@@ -1229,6 +1243,8 @@ submit(settings, async () => {
         required: input(item, "required_provider").checked,
         disable_penalties: input(item, "disable_penalties").checked,
         outage_backoff_seconds: +val("outage_backoff_seconds"),
+        quota_bytes: +val("quota_bytes"), quota_starting_bytes: +val("quota_starting_bytes"),
+        tls: val("tls"),
       },
       bytes_per_second: Math.round(+val("rate") * 1024), transport,
       login: { username: val("username"), password: val("password") },
@@ -1242,6 +1258,7 @@ submit(settings, async () => {
     propagation_delay_seconds: +fields.get("propagation_delay_seconds"),
     download: {
       preflight: fields.has("article_preflight"),
+      parallel_peers: fields.has("parallel_peers"),
       minimum_completion_percent: +fields.get("minimum_completion_percent"),
       article_cache_mib: +fields.get("article_cache_mib"),
       direct_decode: fields.has("direct_decode"),
@@ -1250,6 +1267,7 @@ submit(settings, async () => {
     max_job_bytes: Math.round(+fields.get("max_job_size") * 1024 ** 3),
     monthly_quota_bytes: Math.round(+fields.get("monthly_quota") * 1024 ** 3),
     quota_period: fields.get("quota_period"), quota_rollover_day: +fields.get("quota_rollover_day"),
+    selftest_host: fields.get("selftest_host").trim(),
     retain_completed_nzbs: fields.has("retain_completed_nzbs"),
     bandwidth_schedules: [...byId("schedules").children].map(readSchedule),
     scheduled_actions: [...byId("scheduled-actions").children].map(readScheduledAction),
@@ -1621,6 +1639,7 @@ function renderAdmin(status) {
     byId(id).disabled = false;
   }
   byId("backup-settings").disabled = false;
+  byId("quota-reset").disabled = !status.quota_limit_bytes;
   byId("restore-settings").disabled = !status.backup_at || status.settings_locked;
 }
 
@@ -1747,6 +1766,11 @@ adminAction("restore-settings", async () => {
   await api("/api/admin/restore", { method: "POST" });
   if (key) await reloadSettings();
   return "Settings restored.";
+});
+adminAction("quota-reset", async () => {
+  await api("/api/admin/quota/reset", { method: "POST" });
+  if (key) await loadPanel("settings");
+  return "Transfer quota reset.";
 });
 for (const [id, endpoint, field] of [
   ["settings-lock", "settings-lock", "settings_locked"],
@@ -2383,7 +2407,9 @@ byId("run-benchmark").addEventListener("click", async (event) => {
     const result = await api("/api/benchmarks/run", { method: "POST" });
     if (current !== generation) return;
     const throughput = result.throughput_mb_s == null ? "" : ` · ${number(result.throughput_mb_s)} MB/s`;
-    output.textContent = `Verified ${result.decoded_bytes / 1024 ** 2} MiB in ${number(result.elapsed_ms)} ms${throughput} · R2 operations ${dollars.format(result.r2_usd_per_gb)}/GB`;
+    const egress = result.network_selftest;
+    const network = egress ? (egress.status ? ` · Worker public IP ${egress.address}` : " · Network self-test failed") : "";
+    output.textContent = `Verified ${result.decoded_bytes / 1024 ** 2} MiB in ${number(result.elapsed_ms)} ms${throughput} · R2 operations ${dollars.format(result.r2_usd_per_gb)}/GB${network}`;
   } catch (error) {
     if (current === generation) output.textContent = error.message;
   } finally {
