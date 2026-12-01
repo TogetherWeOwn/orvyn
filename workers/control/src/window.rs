@@ -20,6 +20,7 @@ use crate::{bounded, error};
 const PAGES_PER_SHARD: usize = 32;
 const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
 const SQL_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_WRITE_PAGES: usize = 2;
 const SHARDS: usize = MAX_WINDOW_BYTES / PAGE_BYTES / PAGES_PER_SHARD;
 const FRAGMENTS_PER_SHARD: usize = PAGES_PER_SHARD * PAGE_BYTES / FRAGMENT_BYTES;
 const LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
@@ -49,19 +50,19 @@ static WRITE_CHUNKS: LazyLock<String> = LazyLock::new(|| {
     format!("INSERT OR REPLACE INTO pages VALUES {values}")
 });
 
-/// Each object retains its most-recent page in RAM. Its private SQLite spill
+/// Each object retains the last page batch in RAM. Its private SQLite spill
 /// survives idle eviction, which can occur while later volumes download.
 #[durable_object]
 pub struct DictionaryShard {
     state: State,
-    hot: RefCell<Option<(usize, Vec<u8>)>>,
+    hot: RefCell<Vec<(usize, Vec<u8>)>>,
 }
 
 impl DurableObject for DictionaryShard {
     fn new(state: State, _: Env) -> Self {
         Self {
             state,
-            hot: RefCell::new(None),
+            hot: RefCell::new(Vec::new()),
         }
     }
 
@@ -89,25 +90,36 @@ impl DurableObject for DictionaryShard {
         // The pool chooses one write format for its fresh, per-attempt shards.
         // Existing callers still write and read the original layout.
         let chunked = path.starts_with("/chunked-pages/");
-        let Some(page) = path
+        let Some(pages) = path
             .strip_prefix(if chunked {
                 "/chunked-pages/"
             } else {
                 "/pages/"
             })
-            .and_then(|p| p.parse::<usize>().ok())
-            .filter(|&p| p < PAGES_PER_SHARD)
+            .and_then(|pages| {
+                pages
+                    .split(',')
+                    .take(MAX_WRITE_PAGES + 1)
+                    .map(|page| {
+                        page.parse::<usize>()
+                            .ok()
+                            .filter(|&page| page < PAGES_PER_SHARD)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|pages| match pages.as_slice() {
+                [_] => true,
+                [first, second] => chunked && first != second && request.method() == Method::Put,
+                _ => false,
+            })
         else {
             return Response::error("Unknown dictionary page", 404);
         };
         let sql = storage.sql();
         match request.method() {
             Method::Get => {
-                if let Some((_, bytes)) = self
-                    .hot
-                    .borrow()
-                    .as_ref()
-                    .filter(|(index, _)| *index == page)
+                let page = pages[0];
+                if let Some((_, bytes)) = self.hot.borrow().iter().find(|(index, _)| *index == page)
                 {
                     return Response::from_bytes(bytes.clone());
                 }
@@ -126,15 +138,16 @@ impl DurableObject for DictionaryShard {
                 if bytes.len() != PAGE_BYTES {
                     return Response::error("Dictionary page lost", 410);
                 }
-                self.hot.replace(Some((page, bytes.clone())));
+                self.remember(page, bytes.clone());
                 Response::from_bytes(bytes)
             }
             Method::Put => {
-                let bytes = bounded(request.stream()?, PAGE_BYTES).await?;
-                if bytes.len() != PAGE_BYTES {
+                let length = pages.len() * PAGE_BYTES;
+                let bytes = bounded(request.stream()?, length).await?;
+                if bytes.len() != length {
                     return Response::error("Invalid dictionary page length", 400);
                 }
-                if self.hot.borrow().is_none() {
+                if self.hot.borrow().is_empty() {
                     if storage.get_alarm().await?.is_none() {
                         storage.set_alarm(LIFETIME).await?;
                     }
@@ -154,15 +167,16 @@ impl DurableObject for DictionaryShard {
                         LEGACY_CHUNK_BYTES,
                     )
                 };
-                let parameters = std::iter::once((page as i32).into())
-                    .chain(
-                        bytes
-                            .chunks_exact(chunk_bytes)
-                            .map(|chunk| chunk.to_vec().into()),
-                    )
-                    .collect::<Vec<worker::SqlStorageValue>>();
-                sql.exec(statement, parameters)?;
-                self.hot.replace(Some((page, bytes)));
+                for (page, data) in pages.into_iter().zip(bytes.chunks_exact(PAGE_BYTES)) {
+                    let parameters = std::iter::once((page as i32).into())
+                        .chain(
+                            data.chunks_exact(chunk_bytes)
+                                .map(|chunk| chunk.to_vec().into()),
+                        )
+                        .collect::<Vec<worker::SqlStorageValue>>();
+                    sql.exec(statement, parameters)?;
+                    self.remember(page, data.to_vec());
+                }
                 Response::empty()
             }
             _ => Response::error("Invalid dictionary page operation", 405),
@@ -177,6 +191,16 @@ impl DurableObject for DictionaryShard {
 }
 
 impl DictionaryShard {
+    fn remember(&self, page: usize, bytes: Vec<u8>) {
+        let mut hot = self.hot.borrow_mut();
+        if let Some(position) = hot.iter().position(|(index, _)| *index == page) {
+            hot.remove(position);
+        } else if hot.len() == MAX_WRITE_PAGES {
+            hot.remove(0);
+        }
+        hot.push((page, bytes));
+    }
+
     fn fragments(&self, indices: &[usize]) -> Result<Response> {
         let mut bytes = vec![0; indices.len() * FRAGMENT_BYTES];
         let mut cold = Vec::new();
@@ -189,7 +213,7 @@ impl DictionaryShard {
             let offset = index * FRAGMENT_BYTES;
             let page = offset / PAGE_BYTES;
             let within = offset % PAGE_BYTES;
-            if let Some((_, data)) = hot.as_ref().filter(|(cached, _)| *cached == page) {
+            if let Some((_, data)) = hot.iter().find(|(cached, _)| *cached == page) {
                 destination.copy_from_slice(&data[within..within + FRAGMENT_BYTES]);
             } else {
                 cold.push((index, destination));
@@ -404,6 +428,49 @@ impl WindowPool for DictionaryPool {
             .map_err(pool_error)?;
         if response.status_code() != 200 {
             return Err(io::Error::other("dictionary shard refused page"));
+        }
+        Ok(())
+    }
+
+    async fn write_pair(&self, window: u32, pages: [(usize, Vec<u8>); 2]) -> io::Result<()> {
+        let [(first, first_bytes), (second, second_bytes)] = pages;
+        if first / PAGES_PER_SHARD != second / PAGES_PER_SHARD {
+            let (first, second) = futures_util::future::join(
+                self.write(window, first, first_bytes),
+                self.write(window, second, second_bytes),
+            )
+            .await;
+            return first.and(second);
+        }
+        let shard = first / PAGES_PER_SHARD;
+        if shard >= SHARDS
+            || first == second
+            || first_bytes.len() != PAGE_BYTES
+            || second_bytes.len() != PAGE_BYTES
+        {
+            return Err(io::Error::other("invalid dictionary page batch"));
+        }
+        let bytes = Uint8Array::new_with_length((2 * PAGE_BYTES) as u32);
+        bytes.subarray(0, PAGE_BYTES as u32).copy_from(&first_bytes);
+        bytes
+            .subarray(PAGE_BYTES as u32, (2 * PAGE_BYTES) as u32)
+            .copy_from(&second_bytes);
+        self.live.borrow_mut().insert((window, shard));
+        let mut init = RequestInit::new();
+        init.with_method(Method::Put).with_body(Some(bytes.into()));
+        let url = format!(
+            "https://dictionary.internal/chunked-pages/{},{}",
+            first % PAGES_PER_SHARD,
+            second % PAGES_PER_SHARD,
+        );
+        let response = self
+            .stub(window, shard)
+            .map_err(pool_error)?
+            .fetch_with_request(Request::new_with_init(&url, &init).map_err(pool_error)?)
+            .await
+            .map_err(pool_error)?;
+        if response.status_code() != 200 {
+            return Err(io::Error::other("dictionary shard refused page batch"));
         }
         Ok(())
     }

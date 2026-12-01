@@ -743,7 +743,7 @@ try {
     return (index + Math.floor(index / fragmentsPerPage) * 17) % 251;
   }
   try {
-    for (let page = 0; page < 3; page += 1) {
+    function dictionaryPage(page) {
       const bytes = Buffer.alloc(fragmentBytes * fragmentsPerPage);
       for (let fragment = 0; fragment < fragmentsPerPage; fragment += 1) {
         bytes.fill(
@@ -752,8 +752,19 @@ try {
           (fragment + 1) * fragmentBytes,
         );
       }
-      const layout = page === 0 ? "pages" : "chunked-pages";
-      assert.equal((await shard.fetch(`${dictionaryUrl}/${layout}/${page}`, { method: "PUT", body: bytes })).status, 200);
+      return bytes;
+    }
+    assert.equal((await shard.fetch(`${dictionaryUrl}/pages/0`, {
+      method: "PUT", body: dictionaryPage(0),
+    })).status, 200);
+    assert.equal((await shard.fetch(`${dictionaryUrl}/chunked-pages/2,1`, {
+      method: "PUT", body: Buffer.concat([dictionaryPage(2), dictionaryPage(1)]),
+    })).status, 200);
+    // Evict the two batch writes from RAM so both layouts are read from SQLite.
+    for (const page of [3, 4]) {
+      assert.equal((await shard.fetch(`${dictionaryUrl}/chunked-pages/${page}`, {
+        method: "PUT", body: dictionaryPage(page),
+      })).status, 200);
     }
     const fragments = [512, 128, 255, 383, 127, 128, 640];
     const response = await shard.fetch(`${dictionaryUrl}/fragments`, {
@@ -774,7 +785,7 @@ try {
     assert.equal(page.length, fragmentBytes * fragmentsPerPage);
     assert.equal(page[(383 % fragmentsPerPage) * fragmentBytes], fragmentValue(383));
     assert.equal((await shard.fetch(`${dictionaryUrl}/fragments`, {
-      method: "POST", body: JSON.stringify([128, 768]),
+      method: "POST", body: JSON.stringify([128, 1280]),
     })).status, 410);
   } finally {
     assert.equal((await shard.fetch(`${dictionaryUrl}/window`, { method: "DELETE" })).status, 200);

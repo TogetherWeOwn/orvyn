@@ -1,11 +1,12 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::BTreeSet;
 
-use crate::{MAX_WINDOW_BYTES, PAGE_BYTES};
+use crate::PAGE_BYTES;
 
 pub const FRAGMENT_BYTES: usize = 8 * 1024;
 pub const MAX_FRAGMENTS: usize = 512;
 const FRAGMENTS_PER_PAGE: usize = PAGE_BYTES / FRAGMENT_BYTES;
 const CACHE_FRAGMENTS: usize = 16 * 1024 * 1024 / FRAGMENT_BYTES;
+const NO_SLOT: u16 = u16::MAX;
 
 pub(crate) enum Operation {
     Literals {
@@ -30,26 +31,33 @@ pub(crate) struct History {
     pub(crate) literals: Vec<u8>,
     pub(crate) reads: BTreeSet<usize>,
     pub(crate) pending_bytes: usize,
-    fragments: HashMap<usize, (u64, Vec<u8>)>,
-    order: VecDeque<usize>,
+    fragments: Vec<Fragment>,
+    slots: Vec<u16>,
+    next_slot: usize,
     generations: Vec<u64>,
 }
 
-impl Default for History {
-    fn default() -> Self {
+struct Fragment {
+    index: usize,
+    generation: u64,
+    bytes: Vec<u8>,
+}
+
+impl History {
+    pub(crate) fn new(window_bytes: usize) -> Self {
+        let pages = window_bytes.div_ceil(PAGE_BYTES);
         Self {
             operations: Vec::new(),
             literals: Vec::new(),
             reads: BTreeSet::new(),
             pending_bytes: 0,
-            fragments: HashMap::new(),
-            order: VecDeque::new(),
-            generations: vec![0; MAX_WINDOW_BYTES / PAGE_BYTES],
+            fragments: Vec::new(),
+            slots: vec![NO_SLOT; pages * FRAGMENTS_PER_PAGE],
+            next_slot: 0,
+            generations: vec![0; pages],
         }
     }
-}
 
-impl History {
     pub(crate) fn write(&mut self, offset: usize, bytes: &[u8]) {
         let start = self.literals.len();
         self.literals.extend_from_slice(bytes);
@@ -82,19 +90,36 @@ impl History {
     }
 
     pub(crate) fn fragment(&self, index: usize) -> Option<&[u8]> {
-        let (generation, bytes) = self.fragments.get(&index)?;
-        (*generation == self.generations[index / FRAGMENTS_PER_PAGE]).then_some(bytes)
+        let slot = self.slots[index];
+        if slot == NO_SLOT {
+            return None;
+        }
+        let fragment = &self.fragments[slot as usize];
+        (fragment.generation == self.generations[index / FRAGMENTS_PER_PAGE])
+            .then_some(fragment.bytes.as_slice())
     }
 
     pub(crate) fn remember(&mut self, index: usize, bytes: Vec<u8>) {
         let generation = self.generations[index / FRAGMENTS_PER_PAGE];
-        if self.fragments.insert(index, (generation, bytes)).is_none() {
-            self.order.push_back(index);
-            if self.order.len() > CACHE_FRAGMENTS {
-                self.fragments
-                    .remove(&self.order.pop_front().expect("fragment cache is full"));
-            }
+        let fragment = Fragment {
+            index,
+            generation,
+            bytes,
+        };
+        let current = self.slots[index];
+        if current != NO_SLOT {
+            self.fragments[current as usize] = fragment;
+            return;
         }
+        let slot = self.next_slot;
+        if slot == self.fragments.len() {
+            self.fragments.push(fragment);
+        } else {
+            self.slots[self.fragments[slot].index] = NO_SLOT;
+            self.fragments[slot] = fragment;
+        }
+        self.slots[index] = slot as u16;
+        self.next_slot = (slot + 1) % CACHE_FRAGMENTS;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -103,7 +128,8 @@ impl History {
         self.reads.clear();
         self.pending_bytes = 0;
         self.fragments.clear();
-        self.order.clear();
+        self.slots.fill(NO_SLOT);
+        self.next_slot = 0;
         self.generations.fill(0);
     }
 }

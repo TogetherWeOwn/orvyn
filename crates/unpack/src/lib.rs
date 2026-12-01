@@ -545,6 +545,26 @@ impl<S: RangeStore, P: WindowPool, V: Volumes> Events<'_, S, P, V> {
                     let bytes = self.store.read_range(key, offset, length).await?;
                     let _ = reply.send(Ok(bytes));
                 }
+                Event::ReadAhead(first, second, reply) => {
+                    let (key, size) = locate(&mut self.volumes, self.cancel, first.volume).await?;
+                    if first.offset > size || first.length as u64 > size - first.offset {
+                        return Err(Error::Invalid("range exceeds archive volume"));
+                    }
+                    let first_key = key.to_owned();
+                    let (key, size) = locate(&mut self.volumes, self.cancel, second.volume).await?;
+                    if second.offset > size || second.length as u64 > size - second.offset {
+                        return Err(Error::Invalid("range exceeds archive volume"));
+                    }
+                    let (bytes, ahead) = futures_util::future::join(
+                        self.store
+                            .read_range(&first_key, first.offset, first.length),
+                        self.store.read_range(key, second.offset, second.length),
+                    )
+                    .await;
+                    // Report any failure in the speculative read only if the
+                    // decoder needs those bytes and the ordinary read fails.
+                    let _ = reply.send(Ok((bytes?, ahead.ok())));
+                }
                 Event::ReadPage(window, page, reply) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;
                     let _ = reply.send(pool.read(window, page).await);
@@ -556,6 +576,10 @@ impl<S: RangeStore, P: WindowPool, V: Volumes> Events<'_, S, P, V> {
                 Event::WritePage(window, page, bytes, reply) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;
                     let _ = reply.send(pool.write(window, page, bytes).await);
+                }
+                Event::WritePagePair(window, pages, reply) => {
+                    let pool = self.pool.ok_or(Error::Runtime)?;
+                    let _ = reply.send(pool.write_pair(window, pages).await);
                 }
                 Event::ReleaseWindow(window) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;
