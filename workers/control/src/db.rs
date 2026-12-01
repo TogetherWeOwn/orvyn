@@ -25,6 +25,8 @@ pub struct Job {
     pub attempt: u32,
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
+    pub nested_index: u8,
+    #[serde(default, skip_serializing)]
     pub grab_index_key: Option<String>,
     #[serde(default, skip_serializing)]
     pub file_order: Option<String>,

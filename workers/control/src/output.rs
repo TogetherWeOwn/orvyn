@@ -26,6 +26,9 @@ pub struct Policy {
     pub verify_extracted_parity: bool,
     pub quick_verify_ignored_extensions: Vec<String>,
     pub direct_unpack: bool,
+    pub direct_unpack_concurrency: usize,
+    pub pause_download_during_processing: bool,
+    pub resubmit_nzb_only: bool,
     pub unpack_rar: bool,
     pub unpack_7z: bool,
     pub unpack_tar: bool,
@@ -61,6 +64,9 @@ impl Default for Policy {
             verify_extracted_parity: false,
             quick_verify_ignored_extensions: Vec::new(),
             direct_unpack: true,
+            direct_unpack_concurrency: 1,
+            pause_download_during_processing: false,
+            resubmit_nzb_only: false,
             unpack_rar: true,
             unpack_7z: true,
             unpack_tar: false,
@@ -339,6 +345,9 @@ pub(crate) fn safe_path(path: &str) -> bool {
 
 impl Policy {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=2).contains(&self.direct_unpack_concurrency) {
+            return Err("Use one or two concurrent Direct Unpack archives");
+        }
         if !(32..=240).contains(&self.max_folder_bytes) {
             return Err("Use a maximum folder length between 32 and 240 bytes");
         }

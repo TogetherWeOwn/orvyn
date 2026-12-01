@@ -98,6 +98,8 @@ pub struct Outcome {
     pub hold: Option<Hold>,
     #[serde(default)]
     pub discard: bool,
+    #[serde(default)]
+    pub resubmitted: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -762,6 +764,36 @@ impl Pipeline {
         .await
     }
 
+    async fn group_opaque_rar(&self, mut archives: Vec<Archive>) -> Result<Option<Vec<Archive>>> {
+        self.phase("Verifying and repairing", async |context| {
+            let mut candidates = Vec::new();
+            let mut staged = Vec::new();
+            for (index, archive) in archives.iter().enumerate() {
+                if archive.format == "rar" && archive.volumes.len() == 1 {
+                    candidates.push(index);
+                    staged.push(context.open(&archive.volumes[0]).await?);
+                }
+            }
+            let inputs = staged.iter().collect::<Vec<_>>();
+            let groups = nzb_unpack::opaque_rar_sets(&context.store, &inputs, &context.cancel)
+                .await
+                .map_err(|err| error(err.to_string()))?;
+            for group in groups {
+                let mut ordered = group.into_iter().map(|position| candidates[position]);
+                let first = ordered
+                    .next()
+                    .expect("RAR group contains at least two volumes");
+                for next in ordered {
+                    let volume = archives[next].volumes.pop().expect("single RAR volume");
+                    archives[first].volumes.push(volume);
+                }
+            }
+            archives.retain(|archive| !archive.volumes.is_empty());
+            Ok(archives)
+        })
+        .await
+    }
+
     async fn unpack(
         &self,
         scope: &str,
@@ -1014,6 +1046,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         download_bytes: None,
         hold: None,
         discard: false,
+        resubmitted: false,
     };
     let db = Db::new(&pipeline.env)?;
     let pp = db
@@ -1035,7 +1068,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let output_planning = sizes.first().is_some_and(|file| file.output_planning);
     let settings = config::snapshot(&pipeline.env, &db, &pipeline.id).await?;
     let policy = settings.output;
-    let plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
+    let mut plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
         direct::plan(&sizes)
             .into_iter()
             .filter(|plan| archive_enabled(&policy, &plan.archive))
@@ -1052,6 +1085,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
     }
+    let pause_after = if policy.pause_download_during_processing {
+        direct::pause_after(&mut plans, &primary)
+    } else {
+        BTreeMap::new()
+    };
     let articles = primary.iter().map(|&index| sizes[index].articles).sum();
     let minimum = settings.download.minimum_completion_percent;
     let mut state = DownloadState::default();
@@ -1100,6 +1138,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 early_recovery: early_recovery && policy.fast_fail && deferred.is_empty(),
                 abort_download_only: early_recovery && pp == 0,
                 completion: &mut completion,
+                pause_after,
             },
         )
         .await;
@@ -1107,7 +1146,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         db.download_sample(&pipeline.id, 0, 0).await?;
         result
     };
-    let direct_unpack = direct::run(&pipeline, workflow, ready.clone(), plans, output_planning);
+    let direct_unpack = direct::run(
+        &pipeline,
+        workflow,
+        ready.clone(),
+        plans,
+        output_planning,
+        policy.direct_unpack_concurrency,
+    );
     let (downloaded, extracted) = futures_util::future::join(downloads, direct_unpack).await;
     if !downloaded? {
         return Ok(cancelled);
@@ -1207,6 +1253,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     early_recovery: false,
                     abort_download_only: false,
                     completion: &mut Completion::new(0, 0),
+                    pause_after: BTreeMap::new(),
                 },
             )
             .await?
@@ -1240,6 +1287,26 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         (Vec::new(), files)
     };
+    if policy.unpack_rar
+        && archives
+            .iter()
+            .filter(|archive| archive.format == "rar" && archive.volumes.len() == 1)
+            .count()
+            >= 2
+    {
+        let Some(grouped) = step(workflow, "recover opaque RAR sets", {
+            let pipeline = pipeline.clone();
+            move || {
+                let (pipeline, archives) = (pipeline.clone(), archives.clone());
+                async move { pipeline.group_opaque_rar(archives).await }
+            }
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        archives = grouped;
+    }
     {
         let mut disabled = Vec::new();
         archives.retain(|archive| {
@@ -1380,6 +1447,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         };
         match prepared {
             publication::Publication::Ready => {}
+            publication::Publication::Cancelled => return Ok(cancelled),
+            publication::Publication::Resubmitted => {
+                return Ok(Outcome {
+                    resubmitted: true,
+                    download_bytes: Some(state.bytes),
+                    ..cancelled
+                });
+            }
             publication::Publication::Hold(hold) => {
                 return Ok(Outcome {
                     hold: Some(hold),
@@ -1443,6 +1518,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         download_bytes: Some(state.bytes),
         hold: None,
         discard: false,
+        resubmitted: false,
     })
 }
 
@@ -1460,6 +1536,7 @@ struct Batch<'a> {
     early_recovery: bool,
     abort_download_only: bool,
     completion: &'a mut Completion,
+    pause_after: BTreeMap<usize, futures_channel::oneshot::Receiver<()>>,
 }
 
 struct Completion {
@@ -1507,6 +1584,7 @@ async fn download_batch(
         early_recovery,
         abort_download_only,
         completion,
+        mut pause_after,
     } = batch;
     for (position, &index) in order.iter().enumerate() {
         let file = &files[index];
@@ -1650,6 +1728,9 @@ async fn download_batch(
             if let Some(failure) = failure {
                 return Err(error(failure));
             }
+        }
+        if let Some(resume) = pause_after.remove(&index) {
+            let _ = resume.await;
         }
     }
 

@@ -25,6 +25,39 @@ const SPLIT_RAR5: &[&[u8]] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn discovers_reversed_opaque_rar_volumes_without_filenames() {
+    futures_executor::block_on(async {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(&storage, &storage, "opaque", &cancel, async |job| {
+            let mut staged = Vec::new();
+            for (index, volume) in SPLIT_RAR5.iter().rev().enumerate() {
+                staged.push(
+                    job.stage(
+                        &format!("arbitrary-{index}"),
+                        stream::iter([Ok(volume.to_vec())]),
+                    )
+                    .await?,
+                );
+            }
+            let inputs = staged.iter().collect::<Vec<_>>();
+            assert_eq!(
+                opaque_rar_sets(&storage, &inputs, &cancel).await.unwrap(),
+                vec![(0..inputs.len()).rev().collect::<Vec<_>>()]
+            );
+            assert!(opaque_rar_sets(&storage, &inputs[1..], &cancel)
+                .await
+                .unwrap()
+                .is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn encrypted_archives_extract_via_ranges() {
     futures_executor::block_on(extract_encrypted_archives());
 }

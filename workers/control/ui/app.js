@@ -328,6 +328,30 @@ function jobButton(text, action, job) {
   return button;
 }
 
+function retryIndexButton(job) {
+  const button = jobButton("Download retry NZB", "retry-index", job);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const response = await fetch(`/api/jobs/retry-index/${encodeURIComponent(job.id)}`, {
+        headers: { "X-API-Key": key }, cache: "no-store",
+      });
+      if (!response.ok) throw new Error((await response.json()).error || "Could not export the retry NZB.");
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${job.id}-retry.nzb`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 function jobAction(text, action, job, history) {
   const button = jobButton(text, action, job);
   button.addEventListener("click", async () => {
@@ -483,7 +507,7 @@ function jobRow(job, history, paused, columns) {
       actions.append(jobAction("Restore", "restore", job, true));
     } else {
       if (job.state === "failed") actions.append(jobAction("Retry", "retry", job, true), editJob("password", job), editJob("replacement", job),
-        jobAction("Mark completed", "mark_as_completed", job, true));
+        retryIndexButton(job), jobAction("Mark completed", "mark_as_completed", job, true));
       actions.append(jobAction("Archive", "archive", job, true));
     }
   } else {
@@ -1277,7 +1301,8 @@ const outputOptions = [
   "unwanted_extensions", "cleanup_extensions", "rename_ignore_extensions",
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
-  "direct_unpack", "unpack_rar", "unpack_7z", "fast_fail",
+  "direct_unpack", "direct_unpack_concurrency", "pause_download_during_processing", "resubmit_nzb_only",
+  "unpack_rar", "unpack_7z", "fast_fail",
   "quick_verify", "quick_verify_ignored_extensions", "verify_extracted_parity",
   "unpack_tar", "join_numbered_parts", "join_transport_streams", "recursive_unpack",
 ];

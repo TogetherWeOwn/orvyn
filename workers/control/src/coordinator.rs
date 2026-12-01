@@ -36,6 +36,8 @@ pub struct NewJob {
     pub sealed_password: Option<String>,
     #[serde(default = "default_post_processing")]
     pub post_processing: u8,
+    #[serde(default)]
+    pub nested_index: bool,
 }
 
 pub(crate) const fn default_post_processing() -> u8 {
@@ -46,6 +48,10 @@ pub(crate) const fn default_post_processing() -> u8 {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Add(NewJob),
+    AddNested {
+        parent: String,
+        job: NewJob,
+    },
     Grab {
         id: String,
         name: String,
@@ -152,6 +158,7 @@ impl DurableObject for QueueCoordinator {
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
             Command::Add(job) => self.add(&db, job).await?,
+            Command::AddNested { parent, job } => self.add_index(&db, job, Some(&parent)).await?,
             Command::Grab { id, name, sealed } => changed(db.sql(
                 "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
                  VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
@@ -308,33 +315,45 @@ impl DurableObject for QueueCoordinator {
 
 impl QueueCoordinator {
     pub(crate) async fn add(&self, db: &Db, job: NewJob) -> Result<bool> {
+        self.add_index(db, job, None).await
+    }
+
+    async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
         let settings = config::current(&self.env, db).await?;
         let id = job.id.as_str();
+        if parent.is_some() && self.nested_added(db, id).await? {
+            return Ok(true);
+        }
         let inserted = db.sql(
-            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9
-             WHERE NOT ?10 OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE
+            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at, nested_index)
+             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11
+             WHERE (?12 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?12 AND running = 1
+                 AND phase = 'Publishing' AND state <> 'cancelling' AND nested_index = 0))
+             AND (NOT ?10 OR NOT EXISTS (
+                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?12 IS NULL OR id <> ?1)
                 AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (state <> 'ingesting' OR grab_payload IS NULL)
-             )
+             ))
              ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
                 finished = NULL, name = excluded.name, category = excluded.category,
                 priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
                 sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
-                posted_at = excluded.posted_at
-             WHERE jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed'
+                posted_at = excluded.posted_at, nested_index = excluded.nested_index
+             WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
+                OR (?12 IS NOT NULL AND jobs.nested_index = 1 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
                 AND (excluded.fingerprint IS NULL OR NOT EXISTS (
                     SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
+                    AND duplicate.id <> ?1
                     AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 ))",
             &[id.into(), job.name.as_str().into(), job.category.as_str().into(), job.priority.into(),
               (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
               job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-              job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into()],
+              job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into(),
+              u8::from(job.nested_index).into(), parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
         )?.run().await?;
         if !changed(inserted)? {
-            if settings.backup_duplicate_indexes {
+            if parent.is_none() && settings.backup_duplicate_indexes {
                 self.backup_duplicate(id, job.xml).await;
             }
             return Ok(false);
@@ -399,7 +418,13 @@ impl QueueCoordinator {
         if added {
             self.sort_on_arrival(db, &settings).await?;
         }
-        Ok(added)
+        Ok(added || (parent.is_some() && self.nested_added(db, id).await?))
+    }
+
+    async fn nested_added(&self, db: &Db, id: &str) -> Result<bool> {
+        Ok(db.job(id).await?.is_some_and(|job| {
+            job.nested_index != 0 && !matches!(job.state.as_str(), "ingesting" | "deleted")
+        }))
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
@@ -844,6 +869,10 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .is_some_and(|outcome| outcome.discard);
+                let resubmitted = status
+                    .output
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.resubmitted);
                 let output = status.output.and_then(|outcome| outcome.output);
                 let failure = status.error.and_then(|error| {
                     let message: String = error
@@ -857,16 +886,16 @@ impl QueueCoordinator {
                 db.sql(
                     "UPDATE jobs SET state = CASE WHEN state = 'cancelling' THEN
                      CASE hidden WHEN 0 THEN 'failed' ELSE 'deleted' END WHEN ?6 = 1 THEN 'deleted'
-                     WHEN ?1 IS NOT NULL THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
+                     WHEN ?1 IS NOT NULL OR ?7 THEN 'completed' WHEN ?5 IS NOT NULL THEN 'paused' ELSE 'failed' END,
                      failure = CASE WHEN state = 'cancelling' THEN CASE hidden WHEN 0 THEN failure END
-                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL THEN NULL
+                     WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL OR ?7 THEN NULL
                      WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
                      ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
                      cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
-                     done_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN bytes ELSE done_bytes END,
-                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL
+                     done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR ?7) THEN bytes ELSE done_bytes END,
+                     benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR ?7)
                        THEN ?4 END
                      WHERE id = ?2 AND running = 1 AND cleanup = 0",
                     &[
@@ -882,6 +911,7 @@ impl QueueCoordinator {
                         }),
                         hold.map_or(worker::wasm_bindgen::JsValue::NULL, |hold| hold.phase().into()),
                         u8::from(discard).into(),
+                        u8::from(resubmitted).into(),
                     ],
                 )?
                 .run()

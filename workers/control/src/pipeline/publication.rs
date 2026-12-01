@@ -1,12 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nzb_storage::{CleanupJournal, RangeStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use worker::Result;
 
-use super::{manifest_key, storage_error, Artifact, Hold, Phase, Pipeline, MAX_MANIFEST};
+use super::{
+    manifest_key, storage_error, Artifact, Hold, Phase, Pipeline, MAX_INDEX, MAX_MANIFEST,
+};
 use crate::{
-    config, error,
+    api::{self, Params},
+    config,
+    coordinator::{self, Command, ID_PREFIX},
+    db::Job,
+    error,
     output::{self, Collision, Policy, Sort, UnwantedAction},
 };
 
@@ -18,6 +26,8 @@ pub(super) enum Publication {
     Ready,
     Hold(Hold),
     Abort,
+    Resubmitted,
+    Cancelled,
 }
 
 pub(super) fn scope(id: &str, position: usize) -> String {
@@ -124,6 +134,11 @@ impl Pipeline {
             if let Some(outcome) = filter(policy, &mut batches)? {
                 return Ok(outcome);
             }
+            if policy.resubmit_nzb_only && job.post_processing > 0 && job.nested_index == 0 {
+                if let Some(outcome) = resubmit_indexes(context, &settings, &job, &batches).await? {
+                    return Ok(outcome);
+                }
+            }
             let mut used = BTreeMap::new();
             let mut suffixes = BTreeMap::new();
             for (position, batch) in batches.iter_mut().enumerate() {
@@ -203,6 +218,83 @@ impl Pipeline {
         })
         .await
     }
+}
+
+async fn resubmit_indexes(
+    context: &Phase<'_>,
+    settings: &config::Settings,
+    parent: &Job,
+    batches: &[Vec<Artifact>],
+) -> Result<Option<Publication>> {
+    let files: Vec<_> = batches.iter().flatten().collect();
+    if files.is_empty()
+        || files.len() > api::MAX_UPLOAD_ENTRIES
+        || files.iter().any(|file| {
+            !file.complete
+                || !(1..=MAX_INDEX as u64).contains(&file.bytes)
+                || !output::stem_ext(&file.name).1.eq_ignore_ascii_case("nzb")
+        })
+        || files.iter().map(|file| file.bytes).sum::<u64>() > api::MAX_EXPANDED_BUNDLE as u64
+    {
+        return Ok(None);
+    }
+    let mut params = Params::new();
+    params.insert("cat".into(), parent.category.clone());
+    params.insert("priority".into(), parent.priority.to_string());
+    let mut children = Vec::with_capacity(files.len());
+    for (position, file) in files.into_iter().enumerate() {
+        let staged = context.open(file).await?;
+        let length = file.bytes as usize;
+        let mut bytes = Vec::with_capacity(length);
+        for offset in (0..length).step_by(nzb_storage::MAX_RANGE_BYTES) {
+            let chunk = context
+                .store
+                .read_range(
+                    staged.key(),
+                    offset as u64,
+                    (length - offset).min(nzb_storage::MAX_RANGE_BYTES),
+                )
+                .await
+                .map_err(storage_error)?;
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"nested-nzb\0");
+        digest.update(parent.id.as_bytes());
+        digest.update((position as u32).to_le_bytes());
+        digest.update(&bytes);
+        let id = format!(
+            "{ID_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(&digest.finalize()[..16])
+        );
+        let filename = file
+            .name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&file.name)
+            .to_owned();
+        let Ok(mut child) = api::prepare_index(context.env, settings, &params, filename, bytes, id)
+        else {
+            return Ok(None);
+        };
+        child.nested_index = true;
+        children.push(child);
+    }
+    if !context.db.begin_publication(context.id).await? {
+        return Ok(Some(Publication::Cancelled));
+    }
+    let mut accepted = true;
+    for job in children {
+        accepted &= coordinator::command(
+            context.env,
+            Command::AddNested {
+                parent: parent.id.clone(),
+                job,
+            },
+        )
+        .await?;
+    }
+    Ok(accepted.then_some(Publication::Resubmitted))
 }
 
 fn filter(policy: &Policy, batches: &mut [Vec<Artifact>]) -> Result<Option<Publication>> {

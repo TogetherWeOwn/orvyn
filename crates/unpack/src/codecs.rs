@@ -5,7 +5,7 @@ use nzb_window::{WindowFactory, CACHE_BYTES, MAX_WINDOW_BYTES};
 use sevenz_rust2::{Archive, ArchiveReader, EncoderMethod, Password};
 use unrar_rs::{
     crypto::KdfCache, probe_volume, ArchiveFormat, DecodeMode, LimitKind, Limits, RarArchive,
-    RarError,
+    RarError, VolumeProbe,
 };
 use zip::{result::ZipError, ZipArchive};
 
@@ -153,6 +153,72 @@ fn order_rar_volumes(
         .ok_or(Error::Invalid("missing RAR volumes"))?;
     volumes.clone_from_slice(&ordered);
     Ok(())
+}
+
+pub(super) fn opaque_rar_sets(probes: &[Option<VolumeProbe>]) -> Vec<Vec<usize>> {
+    let candidates: Vec<_> = probes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, probe)| {
+            let probe = probe.as_ref()?;
+            (probe.is_multi_volume && !probe.is_header_encrypted).then_some((index, probe))
+        })
+        .collect();
+    let mut groups = Vec::new();
+    for &(first, head) in &candidates {
+        if !head.is_first_volume || !head.has_next_volume || head.volume_number.unwrap_or(0) != 0 {
+            continue;
+        }
+        let sole_start = candidates
+            .iter()
+            .filter(|(_, probe)| probe.is_first_volume && probe.format == head.format)
+            .count()
+            == 1;
+        let mut group = vec![first];
+        let mut seen = vec![false; probes.len()];
+        seen[first] = true;
+        let mut previous = head;
+        while previous.has_next_volume {
+            let mut matching = candidates.iter().filter(|(index, candidate)| {
+                candidate.format == head.format
+                    && !candidate.is_first_volume
+                    && !seen[*index]
+                    && candidate
+                        .volume_number
+                        .is_none_or(|number| number == group.len())
+                    && match (previous.files.last(), candidate.files.first()) {
+                        (Some(end), Some(start)) if end.split_after && start.split_before => {
+                            end.name == start.name
+                        }
+                        (Some(end), Some(start)) => {
+                            sole_start
+                                && !end.split_after
+                                && !start.split_before
+                                && candidate.volume_number.is_some()
+                        }
+                        _ => false,
+                    }
+            });
+            let Some(&(index, next)) = matching.next() else {
+                break;
+            };
+            if matching.next().is_some() {
+                break;
+            }
+            group.push(index);
+            seen[index] = true;
+            previous = next;
+        }
+        if !previous.has_next_volume {
+            groups.push(group);
+        }
+    }
+    let mut uses = vec![0usize; probes.len()];
+    for &index in groups.iter().flatten() {
+        uses[index] += 1;
+    }
+    groups.retain(|group| group.iter().all(|&index| uses[index] == 1));
+    groups
 }
 
 pub(crate) fn decode_streaming_rar(

@@ -83,14 +83,40 @@ pub enum NzbError {
 }
 
 impl NzbDocument {
+    /// Copy selected file elements in queue order while preserving the original
+    /// root namespaces and metadata, including any archive password.
+    pub fn select_xml_files(xml: &str, positions: &[usize]) -> Result<Option<String>, NzbError> {
+        let doc = xml_document(xml)?;
+        let files: Vec<_> = doc
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name("file"))
+            .map(|node| node.range())
+            .collect();
+        let (Some(first), Some(last)) = (files.first(), files.last()) else {
+            return Ok(None);
+        };
+        if positions.is_empty() || positions.len() >= files.len() {
+            return Ok(None);
+        }
+        let mut selected = String::with_capacity(xml.len());
+        selected.push_str(&xml[..first.start]);
+        let mut used = vec![false; files.len()];
+        for &position in positions {
+            let Some(range) = files.get(position) else {
+                return Ok(None);
+            };
+            if std::mem::replace(&mut used[position], true) {
+                return Ok(None);
+            }
+            selected.push_str(&xml[range.clone()]);
+        }
+        selected.push_str(&xml[last.end..]);
+        Ok(Some(selected))
+    }
+
     pub fn parse(xml: &str) -> Result<Self, NzbError> {
-        let doc = roxmltree::Document::parse_with_options(
-            xml,
-            ParsingOptions {
-                allow_dtd: has_external_doctype(xml)?,
-                ..Default::default()
-            },
-        )?;
+        let doc = xml_document(xml)?;
         let root = doc.root_element();
         let namespace = root.tag_name().namespace();
         if root.tag_name().name() != "nzb" || !matches!(namespace, None | Some(NZB_NAMESPACE)) {
@@ -176,6 +202,16 @@ impl NzbDocument {
     pub fn segment_count(&self) -> usize {
         self.total_segments
     }
+}
+
+fn xml_document(xml: &str) -> Result<roxmltree::Document<'_>, NzbError> {
+    Ok(roxmltree::Document::parse_with_options(
+        xml,
+        ParsingOptions {
+            allow_dtd: has_external_doctype(xml)?,
+            ..Default::default()
+        },
+    )?)
 }
 
 impl NzbFile {

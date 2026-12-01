@@ -173,6 +173,10 @@ parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
   ["content/set.par2", parts.get("<par2>")[1]],
   ["content/set.vol1+3.par2", parts.get("<recovery>")[1]],
 ])]);
+parts.set("<direct-pause-first>", ["first.zip", storedZip([["message.txt", empty]])]);
+parts.set("<direct-pause-second>", ["second.zip", storedZip([["message.txt", empty]])]);
+parts.set("<direct-pause-tail>", ["tail.txt", empty]);
+parts.set("<nested-leaf>", ["leaf.txt", empty]);
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -193,6 +197,9 @@ function index(ids, password = "") {
   }).join("")}</nzb>`;
 }
 
+parts.set("<nested-child>", ["child.nzb", Buffer.from(index(["nested-leaf"]))]);
+parts.set("<nested-parent>", ["wrapper.zip", storedZip([["container.nzb", index(["nested-child"])]])]);
+
 const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
 const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
 const filler = Buffer.alloc(segmentBytes, 0x61);
@@ -212,6 +219,7 @@ const throttleTimes = [];
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
+let lastPauseManifests;
 
 function largeIndex() {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -251,6 +259,10 @@ async function articles(request) {
     return new Response(Buffer.concat([length, header, ...payloads]), { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
+  if (ids.includes("<direct-pause-tail>")) {
+    const bucket = await mf.getR2Bucket("STAGING", "control");
+    lastPauseManifests = (await bucket.list()).objects.filter(({ key }) => /-direct[01]\/manifest\.json$/.test(key));
+  }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
@@ -694,7 +706,7 @@ try {
     "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
     "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
-    "0013_queue_files.sql",
+    "0013_queue_files.sql", "0014_nested_indexes.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1430,6 +1442,12 @@ try {
   })).nzo_ids[0];
   const hopelessResult = await finished(hopeless);
   assert.equal(hopelessResult.status, "Failed");
+  const retryIndex = await request(`/api/jobs/retry-index/${hopeless}`, { headers: { "X-API-Key": key } });
+  assert.equal(retryIndex.status, 200);
+  assert.equal(retryIndex.headers.get("content-type"), "application/x-nzb");
+  const reducedIndex = await retryIndex.text();
+  assert.match(reducedIndex, /<segment[^>]+>missing-alpha<\/segment>/);
+  assert.doesNotMatch(reducedIndex, /<segment[^>]+>par2<\/segment>/);
   // The 11-byte and 17-byte missing files occupy two and three 8-byte blocks.
   assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 5 missing or damaged blocks, 3 recovery blocks available/);
   assert.deepEqual(await arr("history", { name: "archive", value: hopeless }), { status: true, nzo_ids: [hopeless] });
@@ -1973,6 +1991,26 @@ try {
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
+  settings.output = { ...defaults, direct_unpack_concurrency: 2, pause_download_during_processing: true, resubmit_nzb_only: true };
+  await saveSettings();
+  const stagedSets = await add("Archive boundary pause", ["direct-pause-first", "direct-pause-second", "direct-pause-tail"], 0);
+  assert.equal((await finished(stagedSets)).status, "Completed");
+  assert.equal(lastPauseManifests.filter(({ key }) => key.includes(stagedSets)).length, 2);
+  settings.output.pause_download_during_processing = false;
+  await saveSettings();
+  const overlappingSets = await add("Two Direct Unpack archives", ["direct-pause-second", "direct-pause-first"], 0);
+  assert.equal((await finished(overlappingSets)).status, "Completed");
+  const nestedParent = await add("NZB wrapper", ["nested-parent"], 0);
+  const parentResult = await finished(nestedParent);
+  assert.equal(parentResult.status, "Completed");
+  assert.equal(await db.prepare("SELECT output FROM jobs WHERE id = ?").bind(nestedParent).first("output"), null);
+  const nestedChild = await db.prepare("SELECT id, category FROM jobs WHERE nested_index = 1").first();
+  assert.equal(nestedChild.category, "tv");
+  assert.equal((await finished(nestedChild.id)).status, "Completed");
+  assert.equal((await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_index = 1").first()).count, 1);
+  const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}/` })).objects;
+  assert.ok(childOutput.some(({ key }) => key.endsWith("/child.nzb")));
+  settings.output = structuredClone(defaults);
   const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
   assert.equal((await finished(passthrough)).status, "Completed");
   assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}/passthrough.tar`)).arrayBuffer()), unsafeTar);

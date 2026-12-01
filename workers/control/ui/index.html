@@ -585,6 +585,9 @@
             <label class="field" for="quick-verify-exclusions">Always run full PAR2 verification for extensions <input id="quick-verify-exclusions" name="output_quick_verify_ignored_extensions" aria-describedby="extension-help"></label>
             <label class="check" for="verify-extracted-parity"><input id="verify-extracted-parity" type="checkbox" name="output_verify_extracted_parity"> Apply PAR2 verification and repair to extracted files</label>
             <label class="check"><input type="checkbox" name="output_direct_unpack"> Extract during download when possible</label>
+            <label class="field" for="direct-unpack-concurrency">Concurrent Direct Unpack archives <input id="direct-unpack-concurrency" name="output_direct_unpack_concurrency" type="number" min="1" max="2" step="1" required></label>
+            <label class="check" for="pause-download-during-processing"><input id="pause-download-during-processing" type="checkbox" name="output_pause_download_during_processing"> Pause downloads while a staged archive is extracted</label>
+            <label class="check" for="resubmit-nzb-only"><input id="resubmit-nzb-only" type="checkbox" name="output_resubmit_nzb_only"> Queue NZBs from downloads that contain only NZBs</label>
             <label class="check"><input type="checkbox" name="output_join_numbered_parts"> Join numbered file parts</label>
             <label class="check"><input type="checkbox" name="output_join_transport_streams"> Join numbered MPEG transport streams</label>
             <label class="check"><input type="checkbox" name="output_recursive_unpack"> Extract nested archives</label>

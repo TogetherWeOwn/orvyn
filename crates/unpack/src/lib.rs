@@ -8,7 +8,7 @@ mod window;
 
 use std::{collections::BTreeSet, io, pin::pin};
 
-use futures_channel::mpsc;
+use futures_channel::{mpsc, oneshot};
 use futures_util::{
     future::{select, Either},
     stream, StreamExt,
@@ -159,6 +159,42 @@ pub async fn verify_archive<B: RangeStore>(
             _ => return Err(Error::Invalid("unexpected decoder output")),
         }
     }
+}
+
+/// Find complete, unambiguous numbered sets among otherwise ungrouped RAR
+/// volumes. A set still goes through ordinary extraction and checksum checks.
+pub async fn opaque_rar_sets<B: RangeStore>(
+    store: &B,
+    volumes: &[&StagedArtifact],
+    cancel: &CancellationToken,
+) -> Result<Vec<Vec<usize>>> {
+    if volumes.len() < 2 || volumes.len() > MAX_VOLUMES {
+        return Ok(Vec::new());
+    }
+    let sizes = volumes.iter().map(|file| file.bytes()).collect::<Vec<_>>();
+    let (send, receive) = oneshot::channel();
+    let receiver = bridge::start(move |bridge| {
+        let reader = input::Reader::new(bridge, &sizes)?;
+        let mut probes = Vec::with_capacity(sizes.len());
+        for mut volume in reader.volumes() {
+            volume.set_catalog_budget(Some((64 * 1024, 256 * 1024)))?;
+            probes.push(unrar_rs::probe_volume(&mut volume).ok());
+        }
+        let _ = send.send(codecs::opaque_rar_sets(&probes));
+        Ok(())
+    })?;
+    let mut events = Events {
+        store,
+        volumes,
+        receiver,
+        cancel,
+        pool: None::<&()>,
+    };
+    let Event::Done(result) = events.next().await? else {
+        return Err(Error::Runtime);
+    };
+    result?;
+    receive.await.map_err(|_| Error::Runtime)
 }
 
 async fn archive_events<'a, B: RangeStore, P: WindowPool>(
