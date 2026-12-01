@@ -621,6 +621,14 @@ unknown compatibility modes become `other`. The D1 count covers the request
 itself, not work it defers with `waitUntil`. Without the binding, receipts
 still accumulate in D1.
 
+Article and PAR2 service failures and scheduled control failures write to the
+same dataset as `blob1 = 'worker_error'`, with the operation in `blob2` and
+the status in `double1`. Chart counts with `SUM(_sample_interval)` so Analytics
+Engine's query sampling is accounted for. Article 5xx responses count as
+failures, while the provider capacity, quota, and disconnect responses are
+handled by the caller. Platform terminations remain visible in Worker
+invocation analytics.
+
 ## Media duplicate policy
 
 The Media duplicates settings apply to recognized episode, season pack and movie release names. The policy compares the normalized title and the episode, season or movie year with queued and completed jobs, including archived history. Each class can allow, warn, hold for explicit resume, or reject a match. The newer PROPER and REPACK option admits a correction when its revision exceeds all matching revisions. Article-index and exact-name rejection rules still apply. The defaults allow all three media classes.
