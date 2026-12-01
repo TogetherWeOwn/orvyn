@@ -75,6 +75,10 @@ service = "nzb-articles"
 binding = "PAR2"
 service = "nzb-par2"
 
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics"
+
 [env.staging]
 name = "nzb-control-staging"
 workers_dev = false
@@ -123,3 +127,7 @@ service = "nzb-articles-staging"
 [[env.staging.services]]
 binding = "PAR2"
 service = "nzb-par2-staging"
+
+[[env.staging.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics_staging"

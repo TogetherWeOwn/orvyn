@@ -101,8 +101,8 @@ impl Entry {
 
 pub async fn recent(env: &Env, db: &Db) -> Result<Response> {
     let key = signing_key(env)?;
-    let records =
-        db.0.prepare(
+    let records = db
+        .prepare(
             "SELECT id, created_ms, actor, action, intent_signature, outcome, outcome_signature
          FROM admin_audit ORDER BY created_ms DESC, id DESC LIMIT 200",
         )

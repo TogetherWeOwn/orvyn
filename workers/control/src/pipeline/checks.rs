@@ -70,6 +70,7 @@ impl Pipeline {
             let mut parity = BTreeMap::<_, Vec<_>>::new();
             let mut parity_count = 0;
             for artifact in context.read_manifest(source).await? {
+                crate::meter::processed(artifact.bytes);
                 if parity_name(&artifact.name).is_some() && artifact.bytes >= 64 {
                     let staged = context.open(&artifact).await?;
                     let prefix = context
@@ -110,7 +111,8 @@ impl Pipeline {
             }
             let journal = context.journal();
             let mut output = context.fresh(&journal, target).await?;
-            let executor = ServiceExecutor(context.env.service("PAR2")?);
+            let executor =
+                ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
             let mut covered = BTreeSet::new();
             let mut checked_bytes = 0u64;
             for (group, ((directory, _), volumes)) in parity.into_iter().enumerate() {

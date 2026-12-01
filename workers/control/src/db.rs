@@ -167,8 +167,13 @@ impl Db {
         Ok(Self(env.d1("DB")?))
     }
 
+    pub fn prepare(&self, query: impl Into<String>) -> D1PreparedStatement {
+        crate::meter::d1_query();
+        self.0.prepare(query)
+    }
+
     pub fn sql(&self, query: &str, args: &[JsValue]) -> Result<D1PreparedStatement> {
-        self.0.prepare(query).bind(args)
+        self.prepare(query).bind(args)
     }
 
     pub async fn job(&self, id: &str) -> Result<Option<Job>> {
@@ -178,15 +183,13 @@ impl Db {
     }
 
     pub async fn active(&self) -> Result<Option<Job>> {
-        self.0
-            .prepare("SELECT * FROM jobs WHERE running = 1")
+        self.prepare("SELECT * FROM jobs WHERE running = 1")
             .first(None)
             .await
     }
 
     pub async fn paused(&self) -> Result<bool> {
         let paused: Option<u8> = self
-            .0
             .prepare(
                 "SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch()) AS paused
                 FROM queue_control WHERE id = 1",
@@ -197,7 +200,7 @@ impl Db {
     }
 
     pub async fn pause_until(&self) -> Result<Option<u64>> {
-        self.0.prepare("SELECT pause_until FROM queue_control WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()")
+        self.prepare("SELECT pause_until FROM queue_control WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()")
             .first(Some("pause_until")).await
     }
 
@@ -218,7 +221,6 @@ impl Db {
             speed_limit: Option<i64>,
         }
         Ok(self
-            .0
             .prepare("SELECT speed_limit FROM queue_control WHERE id = 1")
             .first::<Limit>(None)
             .await?
@@ -250,8 +252,7 @@ impl Db {
     }
 
     pub async fn server_stats(&self) -> Result<Vec<ServerStats>> {
-        self.0
-            .prepare("SELECT * FROM server_stats ORDER BY host, port")
+        self.prepare("SELECT * FROM server_stats ORDER BY host, port")
             .all()
             .await?
             .results()
@@ -340,7 +341,7 @@ impl Db {
     }
 
     pub async fn history_totals(&self) -> Result<HistoryTotals> {
-        self.0.prepare(
+        self.prepare(
             "SELECT
                 coalesce(sum(iif(finished >= unixepoch() - 86400, CAST(done_bytes AS REAL), 0)), 0) AS day,
                 coalesce(sum(iif(finished >= unixepoch() - 604800, CAST(done_bytes AS REAL), 0)), 0) AS week,
@@ -459,14 +460,13 @@ impl Db {
     }
 
     pub async fn recent_completed(&self) -> Result<u64> {
-        self.0
-            .prepare(
-                "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
+        self.prepare(
+            "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
             AND hidden = 0 AND finished >= unixepoch() - 86400",
-            )
-            .first(Some("count"))
-            .await?
-            .ok_or_else(|| crate::error("missing completed count"))
+        )
+        .first(Some("count"))
+        .await?
+        .ok_or_else(|| crate::error("missing completed count"))
     }
 
     pub async fn selection(
@@ -601,15 +601,14 @@ impl Db {
 
     pub async fn sort_queue(&self, sort: QueueSort, descending: bool) -> Result<()> {
         let order = sort.order(descending);
-        self.0
-            .prepare(format!(
-                "WITH ranked AS MATERIALIZED (
+        self.prepare(format!(
+            "WITH ranked AS MATERIALIZED (
             SELECT id, row_number() OVER (PARTITION BY priority ORDER BY {order}) AS position
             FROM jobs WHERE hidden = 0 AND finished IS NULL AND running = 0
         ) UPDATE jobs SET queue_position = ranked.position FROM ranked WHERE jobs.id = ranked.id"
-            ))
-            .run()
-            .await?;
+        ))
+        .run()
+        .await?;
         Ok(())
     }
 

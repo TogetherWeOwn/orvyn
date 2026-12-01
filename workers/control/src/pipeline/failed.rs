@@ -88,6 +88,7 @@ impl Pipeline {
                     .publish_journaled(&artifact, &key, &destination, &final_journal)
                     .await
                     .map_err(storage_error)?;
+                crate::meter::output(file.bytes);
                 context
                     .db
                     .sql(

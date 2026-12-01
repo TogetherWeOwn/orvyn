@@ -476,6 +476,42 @@ runtime and storage location. Run it from the dashboard or call it with a
 valid Access assertion and `X-API-Key`. The workerd integration runs it twice
 and compares the payload checksum, operation counts, and cleanup.
 
+## Stage receipts and route usage
+
+Every Workflow step adds its usage to the job's stage receipt in D1. Each
+stage records:
+
+- steps and failed steps;
+- bytes processed and wall time;
+- D1 queries and article or PAR2 service calls;
+- for fetch, raw article bytes and per-connection transfer time.
+
+`GET /api/receipts/<job-id>` returns the receipt (`job-receipt/v1`) for the
+job's latest attempt. It includes:
+
+- time to first published file;
+- pipeline and fetch rates;
+- `origin_mb_s_per_connection`, the article server's throughput per
+  connection, without decode, R2 or D1 time.
+
+`GET /api/receipts?since_ms=<epoch ms>&limit=<1-200>` lists finished jobs,
+newest first. Both routes need the Reader role.
+
+Workers cannot read their own CPU time, so receipts carry no CPU figures. Join
+them with Cloudflare analytics:
+
+- control CPU per job comes from the Workflow instance;
+- service and Durable Object CPU comes from the job's time window, because only
+  one job runs at a time.
+
+A step that the runtime stops at the CPU limit cannot record itself.
+
+With the `METRICS` Analytics Engine binding, control writes one data point per
+finished job (`blob1 = 'job'`). It also writes one per HTTP request
+(`blob1 = 'route'`) with the route label, wall time, D1 queries and status.
+Route labels replace path segments that contain digits or capitals with
+`:id`. Without the binding, receipts still accumulate in D1.
+
 ## Media duplicate policy
 
 The Media duplicates settings apply to recognized episode, season pack and movie release names. The policy compares the normalized title and the episode, season or movie year with queued and completed jobs, including archived history. Each class can allow, warn, hold for explicit resume, or reject a match. The newer PROPER and REPACK option admits a correction when its revision exceeds all matching revisions. Article-index and exact-name rejection rules still apply. The defaults allow all three media classes.
