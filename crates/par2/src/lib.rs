@@ -37,6 +37,8 @@ pub enum Error {
         available: usize,
         limit: usize,
     },
+    #[error("repaired file checksum did not match")]
+    RepairChecksum,
     #[error("repair worker failed: {0}")]
     Worker(String),
 }

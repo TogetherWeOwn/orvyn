@@ -116,8 +116,16 @@ impl ConnectionLimit {
         self.peak.get()
     }
 
+    pub fn occupancy(&self) -> usize {
+        self.capacity - self.slots.available_permits()
+    }
+
+    pub fn maximum(&self) -> usize {
+        self.cap
+    }
+
     fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
-        let in_use = self.capacity - self.slots.available_permits();
+        let in_use = self.occupancy();
         if in_use >= self.cap {
             return Err(nntp::Error::LocalConnectionLimit);
         }

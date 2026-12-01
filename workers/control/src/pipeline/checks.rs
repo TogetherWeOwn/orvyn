@@ -50,13 +50,21 @@ impl DigestCheckpoint {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ExtractedVerification {
+    Changed(bool),
+    Unrepairable { repair_failure: String },
+}
+
 impl Pipeline {
     pub(super) async fn verify_extracted(
         &self,
         source: &str,
         target: &str,
         keep_parity: bool,
-    ) -> Result<Option<bool>> {
+        retain: bool,
+    ) -> Result<Option<ExtractedVerification>> {
         self.phase("Verifying and repairing", async |context| {
             let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<_, Vec<_>>::new();
@@ -91,7 +99,7 @@ impl Pipeline {
                 }
             }
             if parity.is_empty() {
-                return Ok(false);
+                return Ok(ExtractedVerification::Changed(false));
             }
             let mut paths = BTreeMap::new();
             for name in files.keys() {
@@ -147,9 +155,13 @@ impl Pipeline {
                 for (index, status) in verified.files().iter().enumerate() {
                     if !status.complete {
                         if index >= set.recoverable_files() {
-                            return Err(error(
+                            return super::failed::unrepairable(
                                 "extracted PAR2 found damage outside its recoverable files",
-                            ));
+                                retain,
+                            )
+                            .map(|repair_failure| {
+                                ExtractedVerification::Unrepairable { repair_failure }
+                            });
                         }
                         missing.push((index, format!("group-{group}/file-{index}")));
                     }
@@ -160,9 +172,15 @@ impl Pipeline {
                 if files.len().saturating_add(missing.len()) > super::publication::MAX_OUTPUTS {
                     return Err(error("extracted PAR2 exceeds the output file limit"));
                 }
-                let repaired = verified
-                    .repair_plan()
-                    .map_err(|err| error(err.to_string()))?
+                let plan = match verified.repair_plan() {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        return super::failed::plan_failure(err, retain).map(|repair_failure| {
+                            ExtractedVerification::Unrepairable { repair_failure }
+                        })
+                    }
+                };
+                let repaired = match plan
                     .stage_files(
                         &executor,
                         &context.store,
@@ -171,7 +189,14 @@ impl Pipeline {
                         &context.cancel,
                     )
                     .await
-                    .map_err(|err| error(err.to_string()))?;
+                {
+                    Ok(repaired) => repaired,
+                    Err(err) => {
+                        return super::failed::plan_failure(err, retain).map(|repair_failure| {
+                            ExtractedVerification::Unrepairable { repair_failure }
+                        })
+                    }
+                };
                 for ((index, key), artifact) in missing.into_iter().zip(repaired) {
                     files.insert(
                         names[index].clone(),
@@ -189,7 +214,7 @@ impl Pipeline {
             context
                 .write_manifest(target, &files.into_values().collect::<Vec<_>>())
                 .await?;
-            Ok(true)
+            Ok(ExtractedVerification::Changed(true))
         })
         .await
     }
