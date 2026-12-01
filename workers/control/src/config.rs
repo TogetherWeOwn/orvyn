@@ -617,6 +617,8 @@ pub struct Settings {
     pub alerts: DashboardAlerts,
     #[serde(default)]
     pub dashboard: DashboardPreferences,
+    #[serde(default)]
+    pub interface_language: crate::locale::Language,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -631,7 +633,6 @@ pub struct DashboardPreferences {
     pub history_size: bool,
     pub history_category: bool,
     pub date_style: DateStyle,
-    pub language: crate::locale::Language,
     pub clock: Clock,
     pub theme: Theme,
     pub shortcuts: bool,
@@ -679,7 +680,6 @@ impl Default for DashboardPreferences {
             history_size: false,
             history_category: false,
             date_style: DateStyle::default(),
-            language: crate::locale::Language::default(),
             clock: Clock::default(),
             theme: Theme::default(),
             shortcuts: false,
@@ -752,6 +752,7 @@ impl Default for Settings {
             quota_rollover_day: first_day(),
             alerts: DashboardAlerts::default(),
             dashboard: DashboardPreferences::default(),
+            interface_language: crate::locale::Language::default(),
         }
     }
 }

@@ -40,7 +40,7 @@ impl Language {
 pub async fn translate(env: &Env, db: &Db, params: &Params) -> Result<Response> {
     let requested = crate::api::first_arg(params, &["lang", "language"]);
     let language = if requested.is_empty() {
-        config::current(env, db).await?.dashboard.language
+        config::current(env, db).await?.interface_language
     } else if let Some(language) = Language::parse(requested) {
         language
     } else {

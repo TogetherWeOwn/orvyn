@@ -1009,10 +1009,10 @@ try {
   assert.equal((await protectedRequest("/api/jobs", { subject: "reader-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api?mode=queue&name=purge", { subject: "reader-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "operator-fixture" })).status, 403);
-  assert.equal((await protectedRequest("/api?mode=status&name=orphans", { subject: "operator-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/jobs", { subject: "operator-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api/jobs", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "admin-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=status&name=orphans", { subject: "operator-fixture" })).status, 403);
 
   const discovery = await api("/api?mode=auth");
   assert.equal(discovery.auth, "apikey");
@@ -1134,10 +1134,11 @@ try {
   assert.equal(redacted.monthly_quota_bytes, scheduled.monthly_quota_bytes);
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 123_456);
   assert.equal(redacted.dashboard.refresh_seconds, 3);
-  assert.equal(redacted.dashboard.language, "en");
-  const dashboardSettings = { ...redacted.dashboard, refresh_seconds: 12, compact: true, theme: "plum", language: "es" };
+  assert.equal(redacted.interface_language, "en");
+  const dashboardSettings = { ...redacted.dashboard, refresh_seconds: 12, compact: true, theme: "plum" };
   const putDashboard = (revision, dashboard = dashboardSettings) => request("/api/settings/dashboard", {
-    method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(dashboard),
+    method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision },
+    body: JSON.stringify({ ...dashboard, language: "es" }),
   });
   assert.equal((await putDashboard(revision)).status, 412);
   const latest = (await request("/api/settings", { headers: { "X-API-Key": key } })).headers.get("x-settings-revision");
@@ -1145,16 +1146,18 @@ try {
   const updatedDashboard = await putDashboard(latest);
   assert.equal(updatedDashboard.status, 200);
   assert.notEqual(updatedDashboard.headers.get("x-settings-revision"), latest);
-  assert.deepEqual(await api("/api/settings"), { ...redacted, dashboard: dashboardSettings });
+  assert.deepEqual(await api("/api/settings"), { ...redacted, dashboard: dashboardSettings, interface_language: "es" });
   assert.deepEqual(await arr("translate", { value: "Queue" }), { language: "es", translation: "Cola" });
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(settings),
   })).status, 412);
   // An older settings client omits the preferences property.
   delete redacted.dashboard;
+  delete redacted.interface_language;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
   redacted = await api("/api/settings");
   assert.deepEqual(redacted.dashboard, dashboardSettings);
+  assert.equal(redacted.interface_language, "es");
   assert.ok((await api("/api/admin/audit")).records.some(({ verified, entry }) =>
     verified && entry.action === "save_dashboard_preferences" && entry.outcome === 200,
   ));

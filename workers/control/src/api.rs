@@ -60,10 +60,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         return failure("Cloudflare Access authorization required", 401);
     };
     let mount = base_path(env)?;
-    let base = match url.path().strip_prefix(&mount) {
-        Some(path) if path.is_empty() || path.starts_with('/') => mount.as_str(),
-        _ => "",
-    };
+    let base = mounted_base(url.path(), &mount);
     if !base.is_empty() && url.path() == base && req.method() == Method::Get {
         let mut response = Response::empty()?.with_status(308);
         response
@@ -175,7 +172,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     } else if path == "/api" {
         compatible(req, env, params).await
     } else {
-        native(req, env, path, base, access).await
+        native(req, env, path, access).await
     };
     let result = match (result, xml_mode) {
         (Ok(response), Some(mode)) => crate::client_xml::encode(response, &mode).await,
@@ -191,6 +188,13 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     result
 }
 
+fn mounted_base<'a>(path: &str, mount: &'a str) -> &'a str {
+    match path.strip_prefix(mount) {
+        Some(path) if path.is_empty() || path.starts_with('/') => mount,
+        _ => "",
+    }
+}
+
 fn base_path(env: &Env) -> Result<String> {
     let path = env
         .var("APP_BASE_PATH")
@@ -201,13 +205,15 @@ fn base_path(env: &Env) -> Result<String> {
     }
     if path.len() > 120
         || !path.strip_prefix('/').is_some_and(|tail| {
-            !matches!(tail.split('/').next(), Some("api" | "cdn-cgi"))
-                && tail.split('/').all(|segment| {
-                    !segment.is_empty()
-                        && segment
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                })
+            !matches!(
+                tail.split('/').next(),
+                Some("api" | "cdn-cgi" | "translations")
+            ) && tail.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
         })
     {
         return Err(error("Invalid APP_BASE_PATH"));
@@ -591,13 +597,7 @@ pub(crate) fn client_categories(settings: &Settings) -> Vec<Value> {
         .collect()
 }
 
-async fn native(
-    mut request: Request,
-    env: &Env,
-    path: &str,
-    base: &str,
-    access: Access,
-) -> Result<Response> {
+async fn native(mut request: Request, env: &Env, path: &str, access: Access) -> Result<Response> {
     let db = Db::new(env)?;
     match (request.method(), path) {
         (Method::Get, "/api/diagnostics" | "/api/diagnostics/export") => {
@@ -666,10 +666,23 @@ async fn native(
             let Ok(bytes) = bounded(request.stream()?, 4096).await else {
                 return failure("Dashboard preferences exceed the size limit", 413);
             };
-            let Ok(fields) = serde_json::from_slice::<Value>(&bytes) else {
+            let Ok(mut fields) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes)
+            else {
                 return failure("Invalid dashboard preferences", 400);
             };
-            let Ok(mut preferences) = DashboardPreferences::deserialize(&fields) else {
+            let language = match fields.remove("language") {
+                Some(value) => {
+                    let Ok(language) = serde_json::from_value::<crate::locale::Language>(value)
+                    else {
+                        return failure("Choose a supported language: en or es", 400);
+                    };
+                    Some(language)
+                }
+                None => None,
+            };
+            let Ok(preferences) =
+                serde_json::from_value::<DashboardPreferences>(Value::Object(fields))
+            else {
                 return failure("Invalid dashboard preferences", 400);
             };
             if !(2..=120).contains(&preferences.refresh_seconds) {
@@ -685,8 +698,8 @@ async fn native(
                 );
             }
             let mut settings = config::decode(env, sealed.clone())?;
-            if fields.get("language").is_none() {
-                preferences.language = settings.dashboard.language;
+            if let Some(language) = language {
+                settings.interface_language = language;
             }
             settings.dashboard = preferences;
             crate::admin::save(env, &db, sealed.as_deref(), &settings, false).await
@@ -712,8 +725,9 @@ async fn native(
             let previous = config::decode(env, sealed.clone())?;
             if fields.get("dashboard").is_none() {
                 settings.dashboard.clone_from(&previous.dashboard);
-            } else if fields["dashboard"].get("language").is_none() {
-                settings.dashboard.language = previous.dashboard.language;
+            }
+            if fields.get("interface_language").is_none() {
+                settings.interface_language = previous.interface_language;
             }
             if fields.get("download").is_none() {
                 settings.download.clone_from(&previous.download);
@@ -1065,6 +1079,9 @@ async fn native(
         }
         (Method::Get, "/api/media-client") => {
             let settings = config::current(env, &db).await?;
+            let mount = base_path(env)?;
+            let request_url = request.url()?;
+            let base = mounted_base(request_url.path(), &mount);
             Response::from_json(&json!({
                 "api_path": format!("{base}/api"), "completed_path": settings.completed_path,
                 "categories": client_categories(&settings),

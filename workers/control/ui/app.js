@@ -1297,7 +1297,7 @@ function addServer(server) {
 }
 
 function fillSettings(config) {
-  sharedPreferences = config.dashboard;
+  sharedPreferences = { ...config.dashboard, language: config.interface_language };
   applyDashboardPreferences();
   providerSpeed.elements.endpoint.replaceChildren(...config.servers.map((server) =>
     new Option(server.display_name || `${server.host}:${server.port}`, JSON.stringify({

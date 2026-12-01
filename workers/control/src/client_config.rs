@@ -49,7 +49,7 @@ fn view(settings: &Settings) -> Value {
             "log_level": settings.log_level,
             "api_logging": settings.api_logging,
             "api_warnings": settings.api_warnings,
-            "language": settings.dashboard.language,
+            "language": settings.interface_language,
         },
         "categories": client_categories(settings),
         "servers": servers,
@@ -150,7 +150,7 @@ fn update_misc(
         "selftest_host" => settings.selftest_host = value.trim().to_owned(),
         "complete_dir" => settings.completed_path = value.to_owned(),
         "language" => {
-            settings.dashboard.language = crate::locale::Language::parse(value)
+            settings.interface_language = crate::locale::Language::parse(value)
                 .ok_or("Choose a supported language: en or es")?;
         }
         "quota_period" => {
