@@ -6,9 +6,17 @@ preview_urls = false
 routes = [{ pattern = "dl.pyr8zdl.com", custom_domain = true }]
 
 [observability]
-# Enable invocation telemetry separately for benchmark windows.
-enabled = false
+enabled = true
+head_sampling_rate = 1.0
 redact_query_string = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+# Fetch spans record URL paths, which can contain webhook or download credentials.
+enabled = false
 
 [observability.issues]
 enabled = true
