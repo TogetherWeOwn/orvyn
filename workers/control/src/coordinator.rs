@@ -158,8 +158,8 @@ impl DurableObject for QueueCoordinator {
             Command::Add(job) => self.add(&db, job).await?,
             Command::StageNested { parent, job } => self.add_index(&db, job, Some(&parent)).await?,
             Command::Grab { id, name, sealed } => changed(db.sql(
-                "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload, media_key)
-                 VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?, '')",
+                "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
+                 VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
                 &[id.into(), name.into(), sealed.into()],
             )?.run().await?)?,
             Command::TimedPause { minutes } => changed(db.sql(

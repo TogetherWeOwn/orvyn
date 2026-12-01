@@ -132,10 +132,8 @@ impl Identity {
                     format!("season:{season}"),
                 ));
             }
-            if pair.is_some_and(|(season, rest)| {
-                season_number(season).is_some()
-                    && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
-            }) {
+            if pair.is_some_and(|(_, rest)| rest.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+            {
                 return None;
             }
         }
@@ -249,14 +247,14 @@ pub async fn index_older_jobs(db: &Db) -> Result<bool> {
     struct LegacyJob {
         id: String,
         name: String,
-        grab_payload: Option<String>,
     }
 
     const BATCH: usize = 64;
     let jobs: Vec<LegacyJob> = db
         .sql(
-            "SELECT id, name, CASE WHEN grab_payload IS NOT NULL THEN '' END AS grab_payload
-             FROM jobs WHERE media_key IS NULL ORDER BY sequence LIMIT ?",
+            "SELECT id, name FROM jobs
+             WHERE media_key IS NULL AND grab_payload IS NULL AND state NOT IN ('failed', 'deleted')
+             ORDER BY sequence LIMIT ?",
             &[(BATCH as u32).into()],
         )?
         .all()
@@ -268,14 +266,10 @@ pub async fn index_older_jobs(db: &Db) -> Result<bool> {
     let updates: Vec<_> = jobs
         .iter()
         .map(|job| {
-            let identity = job
-                .grab_payload
-                .is_none()
-                .then(|| Identity::parse(&job.name))
-                .flatten();
-            let (key, revision) = identity.map_or((String::new(), 0), |identity| {
-                (identity.key, identity.revision)
-            });
+            let (key, revision) = Identity::parse(&job.name)
+                .map_or((String::new(), 0), |identity| {
+                    (identity.key, identity.revision)
+                });
             (job.id.as_str(), key, revision)
         })
         .collect();
@@ -284,7 +278,7 @@ pub async fn index_older_jobs(db: &Db) -> Result<bool> {
             SELECT value ->> 0 AS id, value ->> 1 AS media_key, value ->> 2 AS media_revision
             FROM json_each(?)
          ) UPDATE jobs SET media_key = updates.media_key, media_revision = updates.media_revision
-         FROM updates WHERE jobs.id = updates.id AND jobs.media_key IS NULL",
+         FROM updates WHERE jobs.id = updates.id AND jobs.media_key IS NULL AND jobs.grab_payload IS NULL",
         &[serde_json::to_string(&updates)?.into()],
     )?
     .run()

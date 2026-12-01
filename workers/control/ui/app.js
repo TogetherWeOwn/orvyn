@@ -556,7 +556,9 @@ function jobRow(job, history, paused, columns) {
       if (job.phase === "Waiting for archive password") {
         if (!job.running) actions.append(editJob("password", job));
       } else {
-        if (job.phase !== "Waiting for extension policy") actions.append(editJob("priority", job));
+        if (!["Waiting for extension policy", "Possible media duplicate"].includes(job.phase)) {
+          actions.append(editJob("priority", job));
+        }
         const action = job.state === "paused" ? "resume" : "pause";
         if (job.phase !== "Waiting for extension policy" || !job.running) {
           actions.append(jobAction(action === "pause" ? "Pause" : "Resume", action, job, false));

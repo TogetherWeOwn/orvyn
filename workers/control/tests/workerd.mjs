@@ -1151,6 +1151,8 @@ try {
       .bind("schedule-failed", "Schedule failure", "tv", 0, 1, "failed", "Fixture failure", Math.floor(day / 1000)),
     db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state) VALUES (?, ?, ?, ?, ?, ?)")
       .bind("schedule-held", "Schedule hold", "tv", 0, 1, "queued"),
+    db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, phase)
+      VALUES ('schedule-media', 'Media hold', 'tv', 0, 1, 'paused', 'Possible media duplicate')`),
   ]);
   assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state, failure }) => [id, state, failure]), [
     ["schedule-failed", "failed", "Fixture failure"],
@@ -1185,6 +1187,8 @@ try {
   assert.equal((await api("/api/jobs")).paused, false);
   assert.equal((await api("/api/settings")).servers[0].enabled, false);
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = 'schedule-held'").first()).state, "paused");
+  assert.deepEqual((await db.prepare("SELECT state FROM job_audit WHERE job_id = 'schedule-media'").all()).results,
+    [{ state: "paused" }], "category scheduling cannot resume a media hold");
   assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state }) => [id, state]), [
     ["providers", "warning"],
   ]);
@@ -1192,8 +1196,8 @@ try {
   assert.equal((await api("/api/settings")).servers[0].enabled, true, "backup captures state at its place in the action list");
   await until(async () => (await db.prepare("SELECT cleanup FROM jobs WHERE id = 'schedule-failed'").first()).cleanup === 0);
   await db.batch([
-    db.prepare("DELETE FROM job_audit WHERE job_id IN ('schedule-failed', 'schedule-held')"),
-    db.prepare("DELETE FROM jobs WHERE id IN ('schedule-failed', 'schedule-held')"),
+    db.prepare("DELETE FROM job_audit WHERE job_id IN ('schedule-failed', 'schedule-held', 'schedule-media')"),
+    db.prepare("DELETE FROM jobs WHERE id IN ('schedule-failed', 'schedule-held', 'schedule-media')"),
   ]);
   await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: false }) });
   await api("/api/admin/quota", { method: "PUT", body: JSON.stringify({ enabled: true }) });
