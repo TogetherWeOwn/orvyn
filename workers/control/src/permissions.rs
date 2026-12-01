@@ -12,15 +12,18 @@ pub fn required(method: Method, path: &str, params: &Params) -> Role {
             ("addfile", _) if method == Method::Post => Role::Submitter,
             ("addurl", _) => Role::Submitter,
             ("queue" | "history" | "status" | "fullstatus", "")
-            | ("version" | "get_cats" | "get_scripts" | "get_config", _) => Role::Reader,
+            | ("version" | "get_cats" | "get_scripts" | "get_config" | "get_files", _) => {
+                Role::Reader
+            }
             (
                 "queue",
-                "priority" | "rename" | "switch" | "sort" | "purge" | "delete" | "pause" | "resume",
+                "priority" | "rename" | "switch" | "sort" | "purge" | "delete" | "delete_nzf"
+                | "pause" | "resume",
             )
             | ("history", "purge" | "delete" | "archive" | "restore" | "mark_as_completed")
             | (
                 "switch" | "change_cat" | "change_opts" | "retry" | "retry_all" | "pause"
-                | "resume",
+                | "resume" | "cancel_pp" | "move_nzf_bulk",
                 _,
             ) => Role::Operator,
             _ => Role::Admin,

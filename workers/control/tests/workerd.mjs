@@ -918,6 +918,11 @@ try {
   assert.equal(discovery.auth, "apikey");
   assert.equal(discovery.credential, "full");
   assert.equal((await (await request("/api?mode=auth")).json()).credential, null);
+  const authAsXml = await request("/api?mode=auth&output=xml");
+  assert.equal(authAsXml.status, 200);
+  assert.match(authAsXml.headers.get("content-type"), /^text\/xml/);
+  assert.match(await authAsXml.text(), /<auth>apikey<\/auth>/);
+
   const submitKey = (await arr("config", { name: "set_nzbkey" }, { method: "POST" })).api_key;
   const withSubmit = { headers: { "X-API-Key": submitKey } };
   const submitDiscovery = await request("/api?mode=auth", withSubmit);
