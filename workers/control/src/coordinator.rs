@@ -897,17 +897,17 @@ impl QueueCoordinator {
                     && repair_failure
                         .as_ref()
                         .is_some_and(|failure| failure.retained);
-                let failure = repair_failure.map(|failure| failure.message).or_else(|| {
-                    status.error.and_then(|error| {
-                        let message: String = error
-                            .message
+                let failure = repair_failure
+                    .map(|failure| failure.message)
+                    .or_else(|| status.error.map(|error| error.message))
+                    .and_then(|message| {
+                        let message: String = message
                             .chars()
                             .filter(|ch| !ch.is_control())
                             .take(320)
                             .collect();
                         (!message.is_empty()).then_some(message)
-                    })
-                });
+                    });
                 let nested = db.sql(
                     "WITH intake AS MATERIALIZED (
                        SELECT id, ?2 > 0 AND phase = 'Nested NZB ready' AND EXISTS (

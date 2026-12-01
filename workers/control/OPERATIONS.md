@@ -356,8 +356,9 @@ save received files in a private R2 prefix when recovery is exhausted. The job
 stays failed and reports no completed storage path to clients. An administrator
 can list the retained files at `GET /api/jobs/failed-output/<job-id>` and
 stream an attachment at `GET /api/jobs/failed-output/<job-id>/<part>`. Retrying,
-deleting, or marking the job complete removes the retained files. Archiving
-hides them until the administrator restores the history entry.
+deleting, or marking the job complete removes the retained files. History
+limits and purge also remove them. Archiving hides the files until an
+administrator restores the history entry.
 
 When no password works, the job can fail, wait for a replacement password, or
 publish the encrypted archive. **Retry with password** submits a replacement

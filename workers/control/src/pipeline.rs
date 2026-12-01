@@ -982,6 +982,9 @@ impl Pipeline {
             let root = job
                 .output_prefix
                 .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
+            if root.starts_with(FAILED_PREFIX) {
+                return Err(error("invalid publication path"));
+            }
             context
                 .db
                 .sql(

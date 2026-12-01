@@ -370,7 +370,7 @@ impl DurableObject for ProviderConnections {
         let charged = Cell::new(crate::provider_usage::Transfer::default());
         let keep =
             saved.is_some_and(|live| live.policy.reuse_connections && live.same_connection(server));
-        let client = self.take_idle(server, keep, cap);
+        let client = self.take_idle(server, keep, limit.maximum());
         let peak = client.as_ref().map_or(0, |_| limit.occupancy());
         let fetch = async {
             let reused = client.is_some();
@@ -458,7 +458,7 @@ impl ProviderConnections {
             .retain(|entry| !entry.server.same_endpoint(server));
     }
 
-    fn take_idle(&self, server: &config::Server, keep: bool, cap: NonZeroU16) -> Option<Client> {
+    fn take_idle(&self, server: &config::Server, keep: bool, cap: usize) -> Option<Client> {
         let now = worker::Date::now().as_millis();
         let mut idle = self.idle.borrow_mut();
         idle.retain(|entry| {
@@ -466,7 +466,6 @@ impl ProviderConnections {
                 && (!entry.server.same_endpoint(server)
                     || keep && entry.server.same_connection(server))
         });
-        let cap = usize::from(cap.get());
         if self.connections.occupancy() > cap {
             idle.clear();
             return None;

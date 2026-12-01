@@ -428,7 +428,7 @@ impl<'a> RepairPlan<'a> {
                             || full.finalize_reset()[..] != file.md5
                             || prefix.finalize_reset()[..] != file.first_16k_md5)
                     {
-                        return Err(Error::Invalid("repaired file checksum"));
+                        return Err(Error::RepairChecksum);
                     }
                     Ok(bytes)
                 });

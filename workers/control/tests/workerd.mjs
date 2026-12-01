@@ -1571,7 +1571,7 @@ try {
   const retainedPart = retainedFiles.find(({ name }) => name === "alpha.bin").part;
   const retainedDownload = await request(`${retainedPath}/${retainedPart}`, { headers: { "X-API-Key": key } });
   assert.equal(retainedDownload.status, 200);
-  assert.equal(retainedDownload.headers.get("content-disposition"), "attachment");
+  assert.equal(retainedDownload.headers.get("content-disposition"), "attachment; filename*=UTF-8''alpha%2Ebin");
   assert.equal(await retainedDownload.text(), "12345678XXXXXXXxZ");
   assert.equal((await staging.list({ prefix: `_staging/${retainedJob}-` })).objects.length, 0);
   await arr("history", { name: "delete", value: retainedJob });

@@ -120,6 +120,10 @@ impl ConnectionLimit {
         self.capacity - self.slots.available_permits()
     }
 
+    pub fn maximum(&self) -> usize {
+        self.cap
+    }
+
     fn acquire(&self) -> Result<OwnedSemaphorePermit, nntp::Error> {
         let in_use = self.occupancy();
         if in_use >= self.cap {

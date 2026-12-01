@@ -33,7 +33,7 @@ pub(super) fn plan_failure(err: nzb_par2::Error, retain: bool) -> Result<String>
         err,
         nzb_par2::Error::InsufficientRecovery { .. }
             | nzb_par2::Error::RepairMatrixLimit { .. }
-            | nzb_par2::Error::Invalid("repaired file checksum")
+            | nzb_par2::Error::RepairChecksum
     );
     unrepairable(err, retain && terminal)
 }
@@ -149,9 +149,11 @@ pub(crate) async fn failed_output(env: &Env, db: &Db, path: &str) -> Result<Resp
     let body = object
         .body()
         .ok_or_else(|| error("Failed output has no body"))?;
+    let name = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
+    let attachment = format!("attachment; filename*=UTF-8''{name}");
     Response::builder()
         .with_header("content-type", "application/octet-stream")?
-        .with_header("content-disposition", "attachment")?
+        .with_header("content-disposition", &attachment)?
         .with_header("content-length", &length.to_string())?
         .with_header("cache-control", "no-store")?
         .from_stream(body.stream()?)
