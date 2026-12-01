@@ -1,0 +1,361 @@
+"""Offline tests: python3 -m unittest discover -s ops/prodproof"""
+
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path
+import shutil
+import socket
+import tempfile
+import threading
+import unittest
+from zipfile import ZipFile
+
+import cloud
+import deployment
+import fixtures
+import origin
+import prodproof
+import proof
+import triage
+import watch
+
+
+def ydecode(lines):
+    out, escape = bytearray(), False
+    for line in lines:
+        if line.startswith(b".."):
+            line = line[1:]
+        for byte in line:
+            if escape:
+                out.append((byte - 64 - 42) & 255)
+                escape = False
+            elif byte == 61:
+                escape = True
+            else:
+                out.append((byte - 42) & 255)
+    return bytes(out)
+
+
+class DeploymentTest(unittest.TestCase):
+    def test_production_and_staging_come_from_wrangler(self):
+        production, staging = deployment.load("production"), deployment.load("staging")
+        self.assertEqual(len(set(production.scripts)), 3)
+        self.assertEqual(len(set(production.scripts) | set(staging.scripts)), 6)
+        self.assertTrue(production.database_id)
+        self.assertIsNone(staging.database_id)
+        self.assertNotEqual(production.staging_bucket, staging.staging_bucket)
+        self.assertNotEqual(production.completed_bucket, staging.completed_bucket)
+        self.assertNotEqual(production.workflow, staging.workflow)
+        self.assertTrue(production.route_host)
+        self.assertIsNone(staging.route_host)
+        self.assertEqual(production.base_path, staging.base_path)
+
+    def test_secret_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / "a.env"
+            env.write_text("# note\nexport TOKEN='abc'\nOTHER=x=y\n")
+            doc = Path(tmp) / "a.json"
+            doc.write_text('{"key": "v"}')
+            self.assertEqual(deployment.secret({"file": str(env), "key": "TOKEN"}), "abc")
+            self.assertEqual(deployment.secret({"file": str(env), "key": "OTHER"}), "x=y")
+            self.assertEqual(deployment.secret({"file": str(doc), "json": "key"}), "v")
+            self.assertIsNone(deployment.optional_secret({"file": str(Path(tmp) / "gone"), "key": "K"}))
+
+
+class SigV4Test(unittest.TestCase):
+    # Published AWS Signature Version 4 examples for Amazon S3.
+    KEY, SECRET = "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    WHEN = datetime(2013, 5, 24, tzinfo=timezone.utc)
+
+    def test_get_object_vector(self):
+        headers = cloud.sign_v4("GET", "https://examplebucket.s3.amazonaws.com/test.txt", {"Range": "bytes=0-9"},
+                                cloud.EMPTY, self.KEY, self.SECRET, "us-east-1", now=self.WHEN)
+        self.assertTrue(headers["authorization"].endswith(
+            "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"))
+
+    def test_list_objects_vector(self):
+        headers = cloud.sign_v4("GET", "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J", {},
+                                cloud.EMPTY, self.KEY, self.SECRET, "us-east-1", now=self.WHEN)
+        self.assertTrue(headers["authorization"].endswith(
+            "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"))
+
+
+class FixtureTest(unittest.TestCase):
+    def test_zip_is_deterministic_and_matches_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = fixtures.build("zip", Path(tmp) / "a")
+            second = fixtures.build("zip", Path(tmp) / "b")
+            self.assertEqual(first, second)
+            [archive] = Path(tmp, "a").glob("*.zip")
+            with ZipFile(archive) as reader:
+                for member in first["members"]:
+                    data = reader.read(member["path"])
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), member["sha256"])
+                    self.assertEqual(len(data), member["bytes"])
+
+    @unittest.skipUnless(shutil.which("par2"), "par2 not installed")
+    def test_repair_case_is_damaged_and_repairable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "r"
+            manifest = fixtures.build("repair", directory)
+            [archive] = directory.glob("*.zip")
+            with ZipFile(archive) as reader:
+                self.assertIsNotNone(reader.testzip())
+            import subprocess
+            subprocess.run(["par2", "repair", "-q", "-q", next(directory.glob("*.par2")).name], cwd=directory,
+                           check=True, stdout=subprocess.DEVNULL)
+            with ZipFile(archive) as reader:
+                for member in manifest["members"]:
+                    self.assertEqual(hashlib.sha256(reader.read(member["path"])).hexdigest(), member["sha256"])
+
+
+class OriginTest(unittest.TestCase):
+    def test_nntp_round_trip_returns_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "fixture"
+            source.mkdir()
+            data = bytes(range(256)) * 9000 + b"=\r\n.\x00" * 1000
+            (source / "x.bin").write_bytes(data)
+            nzb = Path(tmp) / "x.nzb"
+            items = origin.publish(source, nzb, token="t")
+            server = origin.Origin(("127.0.0.1", 0), items, "u", "p", connections=2)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with socket.create_connection(server.server_address, timeout=10) as conn:
+                    reader = conn.makefile("rb")
+                    self.assertTrue(reader.readline().startswith(b"201"))
+
+                    def command(line):
+                        conn.sendall(line + b"\r\n")
+                        return reader.readline()
+
+                    self.assertTrue(command(b"BODY <t.0.1@fixture.invalid>").startswith(b"480"))
+                    command(b"AUTHINFO USER u")
+                    self.assertTrue(command(b"AUTHINFO PASS p").startswith(b"281"))
+                    self.assertTrue(command(b"STAT <missing@fixture.invalid>").startswith(b"430"))
+                    out = bytearray()
+                    for number in range(1, len(items) + 1):
+                        self.assertTrue(command(f"BODY <t.0.{number}@fixture.invalid>".encode()).startswith(b"222"))
+                        lines = []
+                        while (line := reader.readline()) != b".\r\n":
+                            lines.append(line.rstrip(b"\r\n"))
+                        self.assertTrue(lines[0].startswith(b"=ybegin") and lines[-1].startswith(b"=yend"))
+                        out += ydecode(lines[2:-1])
+                    self.assertEqual(bytes(out), data)
+                self.assertEqual(server.stats["served"], len(items))
+                self.assertEqual(server.stats["missing"], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+            self.assertIn(b"t.0.1@fixture.invalid", nzb.read_bytes())
+
+
+class TriageTest(unittest.TestCase):
+    def test_rules(self):
+        cases = {
+            ("lock", "another acceptance run holds /tmp/x"): "wait",
+            ("preflight", "nzb-control serves [(100, 'abc')] instead of 100% def"): "wait",
+            ("terminal", "GET /api: HTTP 401"): "credentials",
+            ("terminal", "repair failed: Worker exceeded CPU time limit"): "platform-limit",
+            ("readback", "zip: SHA-256 mismatch"): "regression",
+            ("cleanup_audit", "leftovers {...}"): "regression",
+            ("watch", "invocation analytics unavailable"): "transient",
+            ("submit", "URLError: timed out"): "transient",
+            ("publish", "CalledProcessError: lego"): "harness",
+        }
+        for (step, reason), expected in cases.items():
+            self.assertEqual(triage.classify({"step": step, "reason": reason})["class"], expected, (step, reason))
+        self.assertEqual(triage.classify({"step": "other", "reason": "odd"})["class"], "unknown")
+
+
+class ReceiptTest(unittest.TestCase):
+    def test_phase_durations(self):
+        audit = [{"state": "completed", "phase": "Completed", "at": 130},
+                 {"state": "active", "phase": "Downloading", "at": 100},
+                 {"state": "queued", "phase": "Waiting", "at": 90}]
+        self.assertEqual([(p["phase"], p["seconds"]) for p in proof.phases(audit)],
+                         [("Waiting", 10), ("Downloading", 30), ("Completed", None)])
+
+    def test_verdict_line(self):
+        receipt = {"ok": True, "command": "run", "target": "production", "sha": "a" * 40, "path": "/r.json",
+                   "proof": {"jobs": {"zip": {"seconds": 41, "cleanup": {}}}, "sha256": {"matched": 2, "expected": 2},
+                             "cleanup_errors": []},
+                   "watch": {"minutes": 30, "probe_failures": [], "workers": {"errors": 0}}}
+        self.assertEqual(prodproof.verdict(receipt),
+                         "PASS prodproof run production aaaaaaaaaaaa cases=zip sha256=2/2 cleanup=clean "
+                         "slowest=41s watch=30m:0probe-fail:0err receipt=/r.json")
+        receipt.update(ok=False, failure={"step": "readback", "reason": "zip: SHA-256\nmismatch"},
+                       triage={"class": "regression"})
+        self.assertIn('step=readback class=regression "zip: SHA-256 mismatch"', prodproof.verdict(receipt))
+
+    def test_watch_summary_ignores_disconnects(self):
+        rows = [{"dimensions": {"scriptName": "a", "status": "success"}, "sum": {"requests": 9}},
+                {"dimensions": {"scriptName": "a", "status": "clientDisconnected"}, "sum": {"requests": 2}},
+                {"dimensions": {"scriptName": "b", "status": "exceededResources"}, "sum": {"requests": 1}}]
+        summary = watch.summarize(rows)
+        self.assertEqual(summary["errors"], 1)
+        self.assertEqual(summary["unexpected"], [{"script": "b", "status": "exceededResources", "requests": 1}])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects = {}
+
+    def list(self, bucket, prefix):
+        return {k: len(v) for (b, k), v in self.objects.items() if b == bucket and k.startswith(prefix)}
+
+    def uploads(self, bucket, prefix):
+        return []
+
+    def sha256(self, bucket, key):
+        data = self.objects[(bucket, key)]
+        return len(data), hashlib.sha256(data).hexdigest()
+
+    def delete(self, bucket, key):
+        self.objects.pop((bucket, key), None)
+
+
+class FakeWorld:
+    """A deployed target that completes every job, publishing the fixture members."""
+
+    def __init__(self, plan, corrupt=False, leave_staging=False):
+        self.plan, self.corrupt, self.leave_staging = plan, corrupt, leave_staging
+        self.s3, self.jobs, self.calls = FakeS3(), {}, []
+        self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
+                       "servers": [{"host": "real", "port": 563, "enabled": True}],
+                       "download": {}, "reject_duplicates": True, "reject_duplicate_names": True}
+        for key in proof.INTEGRATIONS:
+            self.config[key] = []
+
+    # Cloudflare
+    account = "acct"
+
+    def database_id(self, name):
+        return "db"
+
+    def serving(self, script):
+        return [("v1", 100, "a" * 40)]
+
+    def r2_grant(self, buckets, label):
+        from contextlib import nullcontext
+        return nullcontext(self.s3)
+
+    def sql(self, database, query, *params):
+        if "FROM jobs WHERE id" in query:
+            return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
+        if "staging_uploads" in query and self.leave_staging:
+            return [{"1": 1}]
+        return []
+
+    # Target
+    name = "staging"
+
+    @property
+    def deployment(self):
+        return self.plan
+
+    def settings(self):
+        import copy
+        return copy.deepcopy(self.config), "r1"
+
+    def save_settings(self, edit):
+        config, _ = self.settings()
+        edit(config)
+        self.calls.append(("settings", [s["host"] for s in config["servers"] if s["enabled"]]))
+        self.config = config
+
+    def json(self, path):
+        return {"post_processing_paused": False}
+
+    def mode(self, mode, method="GET", **params):
+        self.calls.append((mode, params.get("name")))
+        if mode == "queue":
+            return {"queue": {"slots": []}}
+        if mode == "history" and params.get("name") == "delete":
+            job = self.jobs[params["value"]]
+            job["history_removed"] = 1
+            for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
+                self.s3.delete(self.plan.completed_bucket, key)
+        return {}
+
+    def submit(self, name, nzb):
+        enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
+        assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
+        job = f"job-{len(self.jobs):022d}"
+        case = name.rsplit("-", 1)[1].removesuffix(".nzb")
+        prefix = f"default/{name}-{job}/"
+        for path, data in fixtures._members(case, "prodproof v1").items():
+            if self.corrupt:
+                data = data[:-1] + b"!"
+            self.s3.objects[(self.plan.completed_bucket, prefix + path)] = data
+        self.s3.objects[(self.plan.completed_bucket, f"_indexes/{job}.nzb")] = b"index"
+        self.jobs[job] = {"state": "completed", "phase": "Completed", "finished": 1, "running": 0, "cleanup": 0,
+                          "hidden": 0, "history_removed": 0, "output": "/complete/" + prefix.rstrip("/"),
+                          "remove_output_after": None, "failure": None, "done_bytes": 1, "snapshot_cleared": 1}
+        return job
+
+    def audit(self, job):
+        return [{"state": "completed", "phase": "Completed", "at": 2}, {"state": "queued", "phase": "Waiting", "at": 1}]
+
+
+class FakeLease:
+    retired = 0
+
+    def __init__(self, cloud, config, directory):
+        pass
+
+    def open(self, items, connections):
+        return {"host": "fixture-1.example", "port": 1565, "credentials": {"user": "u", "password": "p"}}
+
+    def stats(self):
+        return {"served": 0}
+
+    def retire(self):
+        FakeLease.retired += 1
+        return []
+
+
+class RunTest(unittest.TestCase):
+    def run_proof(self, world):
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                run = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                return run.execute()
+            finally:
+                origin.Lease = original
+
+    def test_pass_path_reads_back_and_restores_everything(self):
+        world = FakeWorld(deployment.load("staging"))
+        baseline = world.settings()[0]
+        before = FakeLease.retired
+        receipt = self.run_proof(world)
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertEqual([s["step"] for s in receipt["steps"]],
+                         ["lock", "preflight", "fixtures", "publish", "configure", "submit", "terminal", "readback",
+                          "remove", "cleanup_audit", "restore"])
+        self.assertEqual(receipt["sha256"], {"matched": 2, "expected": 2})
+        self.assertEqual(world.settings()[0], baseline)
+        self.assertEqual(world.s3.objects, {})
+        self.assertEqual(FakeLease.retired, before + 1)
+
+    def test_mismatch_fails_readback_and_still_cleans_up(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        baseline = world.settings()[0]
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["failure"]["step"], "readback")
+        self.assertEqual(world.settings()[0], baseline)
+        self.assertEqual(world.s3.objects, {})
+        self.assertEqual(receipt["cleanup_errors"], [])
+
+    def test_journal_leftover_fails_cleanup_audit(self):
+        receipt = self.run_proof(FakeWorld(deployment.load("staging"), leave_staging=True))
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["failure"]["step"], "cleanup_audit")
+        self.assertEqual(triage.classify(receipt["failure"])["class"], "regression")

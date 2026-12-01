@@ -245,6 +245,42 @@ against the existing deployment should use an approved operations-only
 revision. Follow the production hostname and Worker Issues for 30 minutes
 after release and record the run and observed health.
 
+### Release proof harness
+
+`ops/prodproof/prodproof.py` runs the staging and production acceptance proof
+without manual steps. It needs Python 3.11+, `par2`, `7z`, `lego`, `sudo -n
+iptables`, and an operator config outside the repository
+(`$PRODPROOF_CONFIG`, default `~/.config/prodproof/config.json`). The config
+holds references to secret files, the fixture origin address, the firewall
+chain, and per-target lock files. Worker, D1, bucket and Workflow names come
+from the Wrangler files.
+
+```sh
+ops/prodproof/prodproof.py preflight --target staging --sha "$SHA"
+ops/prodproof/prodproof.py run --target production --sha "$SHA" \
+  --case zip --case repair --case 7z --watch 30
+ops/prodproof/prodproof.py retire "$RUN_DIR"   # after a crash
+```
+
+`run` holds the target's acceptance lock and checks that all three Workers
+serve 100% of `$SHA`, the queue is idle, and no integrations are configured.
+It builds deterministic SHAKE-256 fixtures. `repair` ships a damaged ZIP with
+PAR2 recovery, and `--case DIR` accepts any directory with an `expected.json`.
+It publishes the fixtures from a temporary authenticated NNTP/TLS origin, with
+a DNS-only name, a CA certificate, and one firewall rule. Then it points the
+target at that origin, submits each case, and streams each published member
+from R2 through a bucket-scoped expiring grant to compare its SHA-256. It
+deletes history with files and audits for zero staging objects, multipart
+uploads, and journal rows. It always restores settings, provider counters, the
+grant, and the origin. `--watch` then probes the dashboard and API every
+minute and counts non-success Worker invocations.
+
+stdout is one verdict line. Exit 0 means PASS and 1 means FAIL. The receipt
+JSON sits next to it and holds per-job phase timings and the origin's
+served-article counts. A FAIL is classified by deterministic rules (`wait`,
+`transient`, `credentials`, `platform-limit`, `regression`, `harness`). Only
+failures that no rule matches go to the Workers AI decision model.
+
 For a failed or partial deployment, use the run summary and Cloudflare's
 Deployments tab to identify the services that changed. If the previous Worker
 versions support the current schema, use Cloudflare version rollback on the

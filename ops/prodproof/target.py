@@ -1,0 +1,93 @@
+"""Authenticated client for one deployed control Worker (dashboard + JSON API)."""
+
+import json
+import urllib.parse
+
+from cloud import HttpError, request
+from deployment import optional_secret, secret
+
+
+class Target:
+    def __init__(self, name, config, deployment):
+        self.name = name
+        self.deployment = deployment
+        url = secret(config["url"]) if "url" in config else f"https://{deployment.route_host}"
+        if "://" not in url:
+            url = "https://" + url
+        self.url = url.rstrip("/")
+        self.access = {"CF-Access-Client-Id": secret(config["access_client_id"]),
+                       "CF-Access-Client-Secret": secret(config["access_client_secret"])}
+        # Ordered candidates: a rotation may have swapped the primary key mid-run.
+        self.keys = [key for key in (optional_secret(ref) for ref in config["api_keys"]) if key]
+        if not self.keys:
+            raise RuntimeError(f"{name}: no API key resolved")
+
+    def raw(self, path, method="GET", body=None, ctype="application/json", headers=None):
+        last = None
+        for key in dict.fromkeys(self.keys):
+            try:
+                return request(self.url + path, method, body,
+                               {**self.access, "X-API-Key": key, "Content-Type": ctype, **(headers or {})})
+            except HttpError as error:
+                if error.status != 401:
+                    raise
+                last = error
+        raise last
+
+    def json(self, path, method="GET", body=None, ctype="application/json"):
+        status, headers, raw = self.raw(path, method, body, ctype)
+        if status != 200 or "json" not in headers.get("Content-Type", ""):
+            raise RuntimeError(f"{self.name} {urllib.parse.urlsplit(path).path} returned {status}")
+        return json.loads(raw)
+
+    def mode(self, mode, method="GET", **params):
+        query = urllib.parse.urlencode({"mode": mode, **params})
+        return self.json(f"/api?{query}", method)
+
+    def settings(self):
+        _, headers, raw = self.raw("/api/settings")
+        return json.loads(raw), headers["X-Settings-Revision"]
+
+    def save_settings(self, edit):
+        config, revision = self.settings()
+        edit(config)
+        _, _, raw = self.raw("/api/settings", "PUT", config, headers={"X-Settings-Revision": revision})
+        if json.loads(raw).get("status") is not True:
+            raise RuntimeError(f"{self.name}: settings update was rejected")
+
+    def submit(self, name, nzb, pp=3):
+        query = urllib.parse.urlencode({"mode": "addfile", "name": name, "pp": pp})
+        result = self.json(f"/api?{query}", "POST", nzb, "application/x-nzb")
+        [job] = result["nzo_ids"]
+        return job
+
+    def history(self, job, archive=0):
+        return self.mode("history", nzo_ids=job, archive=archive)["history"]["slots"]
+
+    def audit(self, job):
+        return self.json(f"/api/audit/{urllib.parse.quote(job)}")
+
+    def probe(self):
+        """One end-to-end health probe: dashboard, version, queue and media-client routes."""
+        failures = []
+        checks = [("/", "text/html")]
+        if self.deployment.base_path:
+            checks.append((self.deployment.base_path + "/", "text/html"))
+        for path, kind in checks:
+            try:
+                status, headers, _ = self.raw(path)
+                if status != 200 or kind not in headers.get("Content-Type", ""):
+                    failures.append(f"{path} {status}")
+            except Exception as error:  # noqa: BLE001 - every failure is a probe result
+                failures.append(f"{path} {type(error).__name__}: {error}")
+        for label, call in (
+            ("version", lambda: self.mode("version")["version"]),
+            ("queue", lambda: isinstance(self.mode("queue")["queue"]["slots"], list) or None),
+            ("media-client", lambda: self.json("/api/media-client")["api_path"] == "/api" or None),
+        ):
+            try:
+                if not call():
+                    failures.append(label)
+            except Exception as error:  # noqa: BLE001
+                failures.append(f"{label} {type(error).__name__}: {error}")
+        return failures
