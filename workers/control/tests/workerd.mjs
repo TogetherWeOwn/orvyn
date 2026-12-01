@@ -200,7 +200,7 @@ function index(ids, password = "") {
 parts.set("<nested-child>", ["child.nzb", Buffer.from(index(["nested-leaf"]))]);
 parts.set("<nested-parent>", ["wrapper.zip", storedZip([["container.nzb", index(["nested-child"])]])]);
 parts.set("<nested-duplicate>", ["duplicate-wrapper.zip", storedZip([
-  ["new.nzb", index(["nested-leaf"])], ["existing.nzb", index(["nested-child"])],
+  ["a-new.nzb", index(["nested-leaf"])], ["z-existing.nzb", index(["nested-child"])],
 ])]);
 
 const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
