@@ -444,6 +444,12 @@ pub struct Settings {
     #[serde(default = "enabled")]
     pub helpful_warnings: bool,
     #[serde(default)]
+    pub log_level: crate::diagnostics::Level,
+    #[serde(default)]
+    pub api_logging: bool,
+    #[serde(default)]
+    pub api_warnings: bool,
+    #[serde(default)]
     pub webhooks: Vec<Webhook>,
     #[serde(default)]
     pub passwords: Option<Vec<String>>,
@@ -592,6 +598,9 @@ impl Default for Settings {
             indexers: Vec::new(),
             notifications: Vec::new(),
             helpful_warnings: true,
+            log_level: Default::default(),
+            api_logging: false,
+            api_warnings: false,
             webhooks: Vec::new(),
             passwords: None,
             password_count: 0,

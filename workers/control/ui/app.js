@@ -4,6 +4,7 @@ const unlock = byId("unlock");
 const add = byId("add");
 const settings = byId("settings-form");
 const speed = byId("speed-form");
+const providerSpeed = byId("provider-speed");
 const editor = byId("job-editor");
 const editForm = byId("job-edit-form");
 const renameCategory = byId("rename-category");
@@ -98,6 +99,10 @@ function lock() {
   byId("indexer-results").hidden = true;
   benchmarksUpdated = 0;
   byId("benchmark-result").textContent = "";
+  byId("release-notice").hidden = true;
+  byId("diagnostic-events").replaceChildren();
+  providerSpeed.reset();
+  providerSpeed.elements.endpoint.replaceChildren();
   clearTimeout(searchTimer);
   viewRevision += 1;
   selectedJobs.clear();
@@ -287,6 +292,17 @@ submit(unlock, async () => {
   byId("navigation").hidden = false;
   byId("lock").hidden = false;
   showPage(true);
+  const current = generation;
+  try {
+    const release = await api("/api/release");
+    if (current === generation && release.update_available) {
+      const banner = byId("release-notice");
+      banner.textContent = `Release ${release.available} is available. Running ${release.current}.`;
+      banner.hidden = false;
+    }
+  } catch {
+    // Update information is optional and does not affect the dashboard.
+  }
 });
 
 function cell(tag, text = "") {
@@ -899,7 +915,8 @@ function addServer(server) {
           method: "POST", body: JSON.stringify({ host, port, action, ...(action === "block" ? { seconds: 300 } : {}) }),
         });
         providerStatus.textContent = {
-          test: "Secure NNTP connection established.", block: "Server blocked for five minutes.",
+          test: `NNTP via ${result.transport === "socks5_tls" ? "SOCKS5 and TLS" : "direct TLS"} connected in ${result.connected_ms} ms. Shared cap ${result.connection_cap}.`,
+          block: "Server blocked for five minutes.",
           unblock: result.connection_limit_cooldown
             ? "Local block cleared. The provider connection-limit cooldown is still active."
             : "Server block cleared.",
@@ -928,6 +945,15 @@ function addServer(server) {
 function fillSettings(config) {
   sharedPreferences = config.dashboard;
   applyDashboardPreferences();
+  providerSpeed.elements.endpoint.replaceChildren(...config.servers.map((server) =>
+    new Option(server.display_name || `${server.host}:${server.port}`, JSON.stringify({
+      host: server.host, port: server.port,
+    })),
+  ));
+  providerSpeed.querySelector("button").disabled = !config.servers.length;
+  settings.elements.log_level.value = config.log_level;
+  settings.elements.api_logging.checked = config.api_logging;
+  settings.elements.api_warnings.checked = config.api_warnings;
   settings.elements.reject_duplicate_names.checked = config.reject_duplicate_names;
   settings.elements.backup_duplicate_indexes.checked = config.backup_duplicate_indexes;
   settings.elements.allow_incomplete_nzb.checked = config.allow_incomplete_nzb;
@@ -1067,6 +1093,9 @@ submit(settings, async () => {
     feed_poll_minutes: Number(fields.get("feed_poll_minutes")),
     enable_nzbsearch: fields.has("enable_nzbsearch"),
     helpful_warnings: fields.has("helpful_warnings"),
+    log_level: fields.get("log_level"),
+    api_logging: fields.has("api_logging"),
+    api_warnings: fields.has("api_warnings"),
     notifications: [...byId("notifications").children].map(readNotification),
     inbox: fields.get("inbox_prefix").trim() ? {
       prefix: fields.get("inbox_prefix").trim(),
@@ -2093,6 +2122,53 @@ byId("run-benchmark").addEventListener("click", async (event) => {
     button.disabled = false;
   }
 });
+
+submit(providerSpeed, async () => {
+  const current = generation;
+  const endpoint = JSON.parse(providerSpeed.elements.endpoint.value);
+  const { transfer } = await api("/api/servers/control", {
+    method: "POST",
+    body: JSON.stringify({ ...endpoint, action: "test", message_id: providerSpeed.elements.article.value.trim() }),
+  });
+  if (current !== generation) return;
+  const rate = transfer.mb_s == null ? "" : ` · ${number(transfer.mb_s)} MB/s`;
+  notice(`Read ${number(transfer.bytes)} bytes in ${transfer.elapsed_ms} ms${rate}.`);
+});
+
+for (const id of ["load-diagnostics", "export-diagnostics"]) {
+  byId(id).addEventListener("click", async (event) => {
+    const current = generation;
+    const button = event.currentTarget;
+    const download = id === "export-diagnostics";
+    button.disabled = true;
+    try {
+      const result = await api(download ? "/api/diagnostics/export" : "/api/diagnostics");
+      if (current !== generation) return;
+      if (download) {
+        saveJson(result, "service-diagnostics.json");
+        notice("Diagnostic export downloaded.");
+      } else {
+        byId("diagnostic-events").replaceChildren(...result.events.map((entry) =>
+          cell("li", `${date.format(entry.minute * 60_000)} · ${entry.event.replaceAll("_", " ")} · HTTP ${entry.status} · ${entry.hits} requests · up to ${entry.elapsed_ms} ms`),
+        ));
+        notice(result.events.length ? `${result.events.length} recent diagnostic entries.` : "No recent diagnostic events.");
+      }
+    } catch (error) {
+      if (current === generation) notice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+function saveJson(value, filename) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 byId("lock").addEventListener("click", lock);
 window.addEventListener("hashchange", () => showPage(true));
