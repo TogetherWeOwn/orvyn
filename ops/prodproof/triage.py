@@ -14,7 +14,8 @@ decision model (Clef), and only its probabilities are kept. Classes:
 
 import json
 import re
-import urllib.request
+
+from cloud import request
 
 RULES = (
     ("wait", "re-run when the other acceptance run finishes", ("lock",), r"another acceptance run"),
@@ -62,12 +63,11 @@ def clef(failure, config, timeout=30):
         return None
     url = (f"https://api.cloudflare.com/client/v4/accounts/{config['account']}/ai/run/@cf/cloudflare/clef")
     state = json.dumps(failure)[:3500]
-    request = urllib.request.Request(url, method="POST", data=json.dumps(
-        {"model": "clef", "state": state, "questions": QUESTIONS}).encode(), headers={
-        "Authorization": f"Bearer {config['token']}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = json.loads(response.read())
+        _, _, body = request(url, "POST", {"model": "clef", "state": state, "questions": QUESTIONS},
+                             {"Authorization": f"Bearer {config['token']}", "Content-Type": "application/json"},
+                             timeout=timeout, retry=True)
+        raw = json.loads(body)
         answers = raw.get("result", raw)["answers"]
         scores = {key: float(answers[key]["noul"]) for key in QUESTIONS}
     except Exception:  # noqa: BLE001 - the model is optional

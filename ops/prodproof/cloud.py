@@ -157,8 +157,18 @@ class Cloudflare:
             self.revoke_tokens(label)  # the create may have committed before its response was lost
             raise
         try:
-            yield S3(f"https://{self.account}.r2.cloudflarestorage.com", token["id"],
-                     register_secret(hashlib.sha256(register_secret(token["value"]).encode()).hexdigest()))
+            s3 = S3(f"https://{self.account}.r2.cloudflarestorage.com", token["id"],
+                    register_secret(hashlib.sha256(register_secret(token["value"]).encode()).hexdigest()))
+            # A new token takes a few seconds to reach R2; wait until it authenticates.
+            for attempt in range(30):
+                try:
+                    s3.list(buckets[0], "_prodproof-probe/")
+                    break
+                except HttpError as error:
+                    if error.status not in (401, 403) or attempt == 29:
+                        raise
+                    time.sleep(2)
+            yield s3
         finally:
             self.revoke_tokens(label)
 
@@ -229,6 +239,16 @@ class S3:
             root = self._xml(bucket, query)
             for item in root.iterfind("{*}Contents"):
                 out[item.findtext("{*}Key")] = int(item.findtext("{*}Size"))
+            if root.findtext("{*}IsTruncated") != "true":
+                return out
+            query = {**query, "continuation-token": self._advance(seen, root.findtext("{*}NextContinuationToken"))}
+
+    def folders(self, bucket):
+        """Top-level folder prefixes of a bucket (delimiter listing)."""
+        out, query, seen = [], {"list-type": "2", "delimiter": "/", "prefix": ""}, set()
+        while True:
+            root = self._xml(bucket, query)
+            out += [item.findtext("{*}Prefix") for item in root.iterfind("{*}CommonPrefixes")]
             if root.findtext("{*}IsTruncated") != "true":
                 return out
             query = {**query, "continuation-token": self._advance(seen, root.findtext("{*}NextContinuationToken"))}

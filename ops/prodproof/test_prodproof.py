@@ -211,6 +211,9 @@ class FakeS3:
     def uploads(self, bucket, prefix):
         return []
 
+    def folders(self, bucket):
+        return sorted({k.split("/", 1)[0] + "/" for (b, k) in self.objects if b == bucket and "/" in k})
+
     def sha256(self, bucket, key):
         data = self.objects[(bucket, key)]
         return len(data), hashlib.sha256(data).hexdigest()
@@ -227,6 +230,7 @@ class FakeWorld:
         self.plan, self.corrupt, self.leave_staging = plan, corrupt, leave_staging
         self.extra_file, self.crash_after_submit = extra_file, crash_after_submit
         self.s3, self.jobs, self.calls, self.paused = FakeS3(), {}, [], 0
+        self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -261,6 +265,13 @@ class FakeWorld:
             return [{"1": 1}]
         if "FROM queue_control" in query:
             return [{"paused": self.paused, "pause_until": None}]
+        if "started_at_ms" in query:
+            return [{"id": job} for job in self.foreign]
+        if query.lstrip().startswith("UPDATE jobs SET quota_epoch"):
+            self.jobs[params[0]]["quota_epoch"] = -1
+            return []
+        if "FROM completed_objects" in query and "object_key" in query:
+            return [{"object_key": key} for key in self.journaled.get(params[0], [])]
         if "substr(name" in query:
             return [{"id": job, "name": row["name"]} for job, row in self.jobs.items()
                     if row["name"].startswith(params[1])]
@@ -279,6 +290,8 @@ class FakeWorld:
 
     def save_settings(self, edit):
         config, _ = self.settings()
+        if self.restore_conflict and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            raise RuntimeError("PUT /api/settings: HTTP 409")  # the restoring write conflicts
         edit(config)
         self.calls.append(("settings", [s["host"] for s in config["servers"] if s["enabled"]]))
         self.config = config
@@ -295,8 +308,10 @@ class FakeWorld:
         if mode == "history" and params.get("name") == "delete":
             job = self.jobs[params["value"]]
             job["history_removed"] = 1
-            for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
-                self.s3.delete(self.plan.completed_bucket, key)
+            self.calls.append(("del_files", params.get("del_files")))
+            if params.get("del_files"):
+                for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
+                    self.s3.delete(self.plan.completed_bucket, key)
         return {}
 
     def submit(self, name, nzb, priority=0):
@@ -323,6 +338,8 @@ class FakeWorld:
         return job
 
     def audit(self, job):
+        if self.on_readback:
+            self.on_readback()
         return [{"state": "completed", "phase": "Completed", "at": 2}, {"state": "queued", "phase": "Waiting", "at": 1}]
 
 
@@ -461,3 +478,135 @@ class SafetyTest(unittest.TestCase):
         receipt = {"ok": False, "command": "run", "target": "staging",
                    "proof": {"jobs": {"zip": {}}, "cleanup_errors": []}}
         self.assertIn("cleanup=unverified", prodproof.verdict(receipt))
+
+
+class RoundTwoTest(RunTest):
+    def test_queue_stays_paused_when_settings_cannot_be_restored(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        world.restore_conflict = True
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(world.paused, 1)
+        self.assertTrue(receipt["state"]["settings_applied"])
+        self.assertTrue(any("queue left paused" in e for e in receipt["cleanup_errors"]))
+
+    def test_provider_added_before_configure_is_restored_enabled(self):
+        world = FakeWorld(deployment.load("staging"))
+        original = proof.Run.prepare
+
+        def prepare(run):
+            original(run)
+            world.config["servers"].append({"host": "added", "port": 119, "enabled": True})
+        proof.Run.prepare = prepare
+        try:
+            receipt = self.run_proof(world)
+        finally:
+            proof.Run.prepare = original
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertEqual({s["host"]: s["enabled"] for s in world.config["servers"]}, {"real": True, "added": True})
+
+    def test_foreign_dispatch_after_settle_fails_the_proof(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.on_readback = lambda: world.foreign.append("job-" + "f" * 22)
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertIn("other jobs started", receipt["failure"]["reason"])
+
+    def test_files_are_kept_when_journaled_keys_leave_the_job_root(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.journaled["job-" + "0" * 22] = ["default/unrelated.bin"]
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "remove")
+        self.assertIn(("del_files", 0), world.calls)
+        self.assertNotIn(("del_files", 1), world.calls)
+
+    def test_proof_jobs_leave_quota_accounting(self):
+        world = FakeWorld(deployment.load("staging"))
+        self.assertTrue(self.run_proof(world)["ok"])
+        self.assertEqual([job["quota_epoch"] for job in world.jobs.values()], [-1])
+
+    def test_recover_refuses_a_different_deployment(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            run = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run")
+            run.journal(host="other.example", settings_applied=True, fixture_provider="f:1",
+                        baseline=proof.owned(world.config))
+            world.config["servers"][0]["enabled"] = False
+            receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
+        self.assertFalse(receipt["ok"])
+        self.assertFalse(world.config["servers"][0]["enabled"])
+        self.assertNotIn("finished", state)
+
+    def test_recover_without_r2_still_restores_and_reports_unverified(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                crashed = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                crashed.preflight()
+                crashed.hold_queue()
+                crashed.configure(FakeLease(None, None, None).open({}, 1))
+                job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
+                crashed.journal(jobs={"zip": job})
+
+                def refused(buckets, label):
+                    raise RuntimeError("HTTP 429")
+                world.r2_grant = refused
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            finally:
+                origin.Lease = original
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(world.paused, 0)
+        self.assertEqual([s["host"] for s in world.config["servers"]], ["real"])
+        self.assertTrue(any("unverified" in e for e in receipt["cleanup_errors"]))
+        self.assertIn("cleanup=unverified", prodproof.verdict(
+            {"ok": False, "command": "recover", "target": "staging", "proof": receipt}))
+
+    def test_duplicate_manifest_paths_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp) / "custom"
+            fixtures.build("zip", case)
+            manifest = __import__("json").loads((case / "expected.json").read_text())
+            manifest["members"].append(dict(manifest["members"][0], sha256="0" * 64))
+            (case / "expected.json").write_text(__import__("json").dumps(manifest))
+            receipt = self.run_proof(FakeWorld(deployment.load("staging")), cases=(str(case),))
+        self.assertEqual(receipt["failure"]["step"], "fixtures")
+
+    def test_recover_leaves_a_finishing_job_alone_and_accepts_deleted_jobs(self):
+        world = FakeWorld(deployment.load("staging"))
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                crashed = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                crashed.preflight()
+                crashed.hold_queue()
+                crashed.configure(FakeLease(None, None, None).open({}, 1))
+                job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
+                crashed.journal(jobs={"zip": job})
+                # The job was cancelled after publishing; the product removed its output itself.
+                world.jobs[job].update(state="deleted", output=None)
+                for key in list(world.s3.objects):
+                    if job in key[1] and not key[1].startswith("_indexes/"):
+                        world.s3.objects.pop(key)
+                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            finally:
+                origin.Lease = original
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertNotIn(("queue", "delete"), world.calls)
+        self.assertNotIn(("history", "delete"), world.calls)
+
+    def test_tag_folder_scan_finds_output_without_a_journaled_prefix(self):
+        world = FakeWorld(deployment.load("staging"))
+        run = proof.Run(world, world, world.plan, {"targets": {}, "origin": {}}, "a" * 40, [], "/nonexistent")
+        job = "job-" + "1" * 22
+        world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "deleted", "finished": 1, "running": 0,
+                           "cleanup": 0, "hidden": 1, "history_removed": 0, "output": None,
+                           "remove_output_after": None, "snapshot_cleared": 1}
+        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}/x.bin")] = b"x"
+        found = run.leftovers(world.s3, "zip", job, None)
+        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}/"])

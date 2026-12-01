@@ -119,7 +119,7 @@ def redact(text):
 def secret(ref):
     """Resolve ``{"file": path, "key": NAME}`` (env file) or ``{"file": path, "json": NAME}``."""
     if isinstance(ref, str):
-        return ref
+        return register_secret(ref)
     path = Path(ref["file"]).expanduser()
     if "json" in ref:
         value = json.loads(path.read_text())[ref["json"]]

@@ -12,7 +12,7 @@ class Target:
         self.name = name
         self.deployment = deployment
         ref = config.get("url", deployment.route_host)
-        url = secret({**ref, "public": True} if isinstance(ref, dict) else ref)
+        url = secret({**ref, "public": True}) if isinstance(ref, dict) else ref
         url = url if "://" in url else "https://" + url
         if urllib.parse.urlsplit(url).scheme != "https":
             raise ValueError(f"{name}: the target URL must use HTTPS")

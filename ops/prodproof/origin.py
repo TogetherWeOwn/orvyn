@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
 import socketserver
 import ssl
 import subprocess
@@ -214,6 +215,19 @@ class Origin(socketserver.ThreadingTCPServer):
             self.slots.release()
 
 
+def _die_with_parent():
+    """Run in the child before exec: the kernel kills it if the harness dies (PR_SET_PDEATHSIG)."""
+    import ctypes
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
+
+
+def _alive(pid, marker):
+    try:
+        return marker.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
 def _sudo(*args):
     return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30).stdout
 
@@ -297,9 +311,19 @@ class Lease:
             env = {**os.environ, "CF_DNS_API_TOKEN": token["value"], "CF_ZONE_API_TOKEN": token["value"]}
             self._save(certificate=True)
             with (self.directory / "certificate.log").open("wb") as log:
-                subprocess.run([self.config["lego"], "run", "--accept-tos", "--path", str(self.acme),
-                                "--domains", self.state["host"], "--dns", "cloudflare"],
-                               env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=300)
+                child = subprocess.Popen([self.config["lego"], "run", "--accept-tos", "--path", str(self.acme),
+                                          "--domains", self.state["host"], "--dns", "cloudflare"],
+                                         env=env, stdout=log, stderr=subprocess.STDOUT,
+                                         preexec_fn=_die_with_parent)
+                self._save(lego_pid=child.pid)
+                try:
+                    if child.wait(timeout=300):
+                        raise subprocess.CalledProcessError(child.returncode, "lego run")
+                except BaseException:
+                    child.kill()
+                    child.wait()
+                    raise
+                self._save(lego_pid=None)
         finally:
             self.cloud.revoke_tokens(self.state["token_name"], user=True)
             self._save(dns_token=False)
@@ -315,6 +339,18 @@ class Lease:
         cfg, host = self.config, self.state["host"]
         chain = cfg.get("chain", "ufw-user-input")
         steps = []
+        if pid := self.state.get("lego_pid"):
+            def provisioning():
+                # A certificate request still running would recreate what we are about to remove.
+                if _alive(pid, host):
+                    os.kill(pid, signal.SIGKILL)
+                deadline = time.monotonic() + 10
+                while _alive(pid, host):
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("certificate request process did not stop")
+                    time.sleep(0.5)
+                self._save(lego_pid=None)
+            steps.append(("certificate request", provisioning))
         if self.server:
             def stop():
                 self.server.shutdown()
@@ -363,6 +399,9 @@ class Lease:
         if self.state.get("credentials"):
             steps.append(("credentials", lambda: self._save(credentials=None)))
         for label, step in steps:
+            if label in ("dns", "certificate") and any(e.startswith("certificate request") for e in errors):
+                errors.append(f"{label}: skipped while a certificate request may still be running")
+                continue
             try:
                 step()
             except Exception as error:  # noqa: BLE001 - keep retiring the rest

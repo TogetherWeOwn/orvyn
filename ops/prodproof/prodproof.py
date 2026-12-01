@@ -59,10 +59,12 @@ def verdict(receipt):
         words.append(f"sha256={run['sha256']['matched']}/{run['sha256']['expected']}")
     if "cleanup_errors" in run:
         audits = [job.get("cleanup") for job in run["jobs"].values()]
-        if run["cleanup_errors"] or any(audits):
+        if any(audits):
             words.append("cleanup=dirty")
+        elif not audits or any(audit is None for audit in audits):
+            words.append("cleanup=unverified")
         else:
-            words.append("cleanup=" + ("clean" if audits and all(a == {} for a in audits) else "unverified"))
+            words.append("cleanup=" + ("dirty" if run["cleanup_errors"] else "clean"))
     if run.get("jobs"):
         seconds = [job["seconds"] for job in run["jobs"].values() if "seconds" in job]
         if seconds:

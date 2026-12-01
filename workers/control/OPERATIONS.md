@@ -285,12 +285,20 @@ It audits staging objects, multipart uploads, failed-output keys, journal
 rows and the job row's terminal flags, and checks that serving versions did
 not change.
 
-Every change is first written to `state.json` in the run directory.
-Restoration puts back only the provider flags and download fields the run
-changed, so concurrent settings edits survive. It resumes the queue only if
-the run paused it. It also finds jobs by the run tag, clears scoped provider
-counters, revokes grants by name, and retires the origin by its unique
-hostname. `recover` repeats that from the journal under the same lock.
+Every change is first written to `state.json` in the run directory, and
+settings are journaled from the same revision the run edits. Restoration puts
+back only the provider flags and download fields the run changed, so
+concurrent settings edits survive. Files are deleted with history only when
+every journaled key sits under the job's own output folder. Restoration
+resumes the queue only if the run paused it and settings were verifiably
+restored. It confirms no other job started during the window, finds jobs by
+the run tag (including submissions whose response was lost), and clears
+scoped provider counters. It also marks removed proof jobs as outside
+transfer-quota accounting, revokes grants by name, and retires the origin by
+its unique hostname after any certificate request has stopped. `recover`
+rereads the journal under the same lock and checks that the target still
+matches it, then repeats restoration. When R2 access is unavailable it
+reports cleanup as unverified.
 `--watch` then probes the dashboard and API every minute and counts
 non-success Worker invocations. Missing telemetry is a failure.
 
