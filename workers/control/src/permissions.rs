@@ -12,9 +12,10 @@ pub fn required(method: Method, path: &str, params: &Params) -> Role {
             ("addfile", _) if method == Method::Post => Role::Submitter,
             ("addurl", _) => Role::Submitter,
             ("queue" | "history" | "status" | "fullstatus", "")
-            | ("version" | "get_cats" | "get_scripts" | "get_config" | "get_files", _) => {
-                Role::Reader
-            }
+            | (
+                "version" | "get_cats" | "get_scripts" | "get_config" | "get_files" | "translate",
+                _,
+            ) => Role::Reader,
             (
                 "queue",
                 "priority" | "rename" | "switch" | "sort" | "purge" | "delete" | "delete_nzf"
@@ -92,6 +93,12 @@ pub fn audit_action(method: Method, path: &str, params: &Params) -> Option<&'sta
                 Some("change_post_processing_pause")
             }
             ("status", "unblock_server") => Some("provider_control"),
+            ("status", "delete_orphan" | "delete_all_orphan") if method == Method::Post => {
+                Some("delete_orphan_staging")
+            }
+            ("status", "add_orphan" | "add_all_orphan") if method == Method::Post => {
+                Some("recover_orphan_index")
+            }
             ("disconnect", _) => Some("provider_control"),
             ("reset_quota", _) => Some("reset_transfer_quota"),
             ("set_config" | "set_config_default" | "del_config", _) => {

@@ -49,6 +49,7 @@ fn view(settings: &Settings) -> Value {
             "log_level": settings.log_level,
             "api_logging": settings.api_logging,
             "api_warnings": settings.api_warnings,
+            "language": settings.dashboard.language,
         },
         "categories": client_categories(settings),
         "servers": servers,
@@ -148,6 +149,10 @@ fn update_misc(
     match key {
         "selftest_host" => settings.selftest_host = value.trim().to_owned(),
         "complete_dir" => settings.completed_path = value.to_owned(),
+        "language" => {
+            settings.dashboard.language = crate::locale::Language::parse(value)
+                .ok_or("Choose a supported language: en or es")?;
+        }
         "quota_period" => {
             settings.quota_period = serde_json::from_value(json!(value))
                 .map_err(|_| "Choose daily, weekly or monthly")?;

@@ -17,7 +17,7 @@ enabled = true
 BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2"
 BENCHMARK_STAGING_BUCKET = "nzb-staging"
 BENCHMARK_COMPLETED_BUCKET = "nzb-completed"
-
+APP_BASE_PATH = "/downloads"
 [triggers]
 crons = ["*/15 * * * *"]
 
@@ -85,7 +85,7 @@ routes = []
 BENCHMARK_WORKER_SCRIPTS = "nzb-control-staging,nzb-articles-staging,nzb-par2-staging"
 BENCHMARK_STAGING_BUCKET = "nzb-stage-input"
 BENCHMARK_COMPLETED_BUCKET = "nzb-stage-output"
-
+APP_BASE_PATH = "/downloads"
 [env.staging.triggers]
 crons = []
 

@@ -576,6 +576,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       modules: controlModules,
       bindings: {
         API_KEY: key, CONFIG_KEY: configKey, APP_NAME: "Fixture <Worker>",
+        APP_BASE_PATH: "/fixture/downloads",
         RELEASE_AVAILABLE_VERSION: "9.0.0",
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
@@ -798,7 +799,29 @@ try {
   const policy = shell.headers.get("content-security-policy");
   const nonce = policy.match(/'nonce-([^']+)'/)[1];
   const html = await shell.text();
-  assert.ok(html.includes(`nonce="${nonce}" src="/app.js"`));
+  assert.ok(html.includes(`nonce="${nonce}" src="./app.js"`));
+  const mount = "/fixture/downloads";
+  assert.equal((await request(mount, { assertion: null, redirect: "manual" })).status, 401);
+  const mountRedirect = await request(mount, { redirect: "manual" });
+  assert.equal(mountRedirect.status, 308);
+  assert.equal(mountRedirect.headers.get("location"), `${mount}/`);
+  assert.equal((await request(`${mount}//`)).status, 404);
+  assert.equal((await request(`${mount}-other/api?mode=auth`)).status, 404);
+  assert.equal((await request(`${mount}/api/jobs`)).status, 401);
+  const mountedDashboard = await request(`${mount}/`);
+  assert.match(await mountedDashboard.text(), /src="\.\/app\.js"/);
+  assert.equal((await request(`${mount}/app.js`, { assertion: null })).status, 401);
+  assert.equal((await request(`${mount}/app.js`)).status, 200);
+  assert.equal((await request(`${mount}/app.css`)).status, 200);
+  assert.equal((await api(`${mount}/api/media-client`)).api_path, `${mount}/api`);
+  assert.equal((await api(`${mount}/api?mode=version`)).version, "4.5.0");
+  assert.equal((await api(`${mount}/translations/es.json`)).Queue, "Cola");
+  assert.deepEqual(await api(`${mount}/api?mode=translate&lang=es&value=Queue`), {
+    language: "es", translation: "Cola",
+  });
+  assert.equal((await request(`${mount}/api?mode=translate&lang=invalid`, {
+    headers: { "X-API-Key": key },
+  })).status, 400);
   assert.match(html, /Fixture &lt;Worker&gt;/);
   assert.match(html, /Sonarr and Radarr/);
   assert.match(html, /Preview saved feed/);
@@ -986,6 +1009,7 @@ try {
   assert.equal((await protectedRequest("/api/jobs", { subject: "reader-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api?mode=queue&name=purge", { subject: "reader-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "operator-fixture" })).status, 403);
+  assert.equal((await protectedRequest("/api?mode=status&name=orphans", { subject: "operator-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/jobs", { subject: "operator-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api/jobs", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "admin-fixture" })).status, 200);
@@ -1110,7 +1134,8 @@ try {
   assert.equal(redacted.monthly_quota_bytes, scheduled.monthly_quota_bytes);
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 123_456);
   assert.equal(redacted.dashboard.refresh_seconds, 3);
-  const dashboardSettings = { ...redacted.dashboard, refresh_seconds: 12, compact: true, theme: "plum" };
+  assert.equal(redacted.dashboard.language, "en");
+  const dashboardSettings = { ...redacted.dashboard, refresh_seconds: 12, compact: true, theme: "plum", language: "es" };
   const putDashboard = (revision, dashboard = dashboardSettings) => request("/api/settings/dashboard", {
     method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(dashboard),
   });
@@ -1121,6 +1146,7 @@ try {
   assert.equal(updatedDashboard.status, 200);
   assert.notEqual(updatedDashboard.headers.get("x-settings-revision"), latest);
   assert.deepEqual(await api("/api/settings"), { ...redacted, dashboard: dashboardSettings });
+  assert.deepEqual(await arr("translate", { value: "Queue" }), { language: "es", translation: "Cola" });
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(settings),
   })).status, 412);
@@ -2530,6 +2556,27 @@ try {
   const orphanId = `job-${randomBytes(16).toString("base64url")}`;
   const orphans = [`_indexes/${orphanId}.nzb`, `_staging/${orphanId}-d0/file`, "_benchmarks/interrupted"];
   await Promise.all([...orphans, heldArtifact].map((key) => staging.put(key, "fixture")));
+  const recoveredIds = Array.from({ length: 3 }, () => `job-${randomBytes(16).toString("base64url")}`);
+  await Promise.all(recoveredIds.map((id, i) => staging.put(`_indexes/${id}.nzb`, index([`recover-${i}`]))));
+  const listed = (await arr("status", { name: "orphans" })).orphans;
+  assert.equal(listed.filter(({ id }) => recoveredIds.includes(id)).length, 3);
+  assert.ok(!listed.some(({ id }) => id === held));
+  assert.equal((await arr("status", { name: "orphans", kind: "artifact" })).orphans[0].id, orphanId);
+  const recover = (name, value) => arr("status", { name, value }, { method: "POST" });
+  const single = (await recover("add_orphan", recoveredIds[0])).results[0];
+  assert.equal(single.state, "recovered");
+  assert.deepEqual((await recover("add_orphan", recoveredIds[0])).results[0], single);
+  const bulk = (await recover("add_all_orphan", recoveredIds.slice(1).join(","))).results;
+  assert.ok(bulk.every(({ state }) => state === "recovered"));
+  const rebuilt = [single, ...bulk].map(({ job_id }) => job_id);
+  assert.ok(rebuilt.every((id) => !recoveredIds.includes(id)));
+  assert.equal((await arr("queue", { nzo_ids: rebuilt.join(","), status: "Paused" })).queue.noofslots, 3);
+  assert.equal((await recover("delete_orphan", held)).results[0].state, "owned");
+  assert.equal((await recover("delete_orphan", recoveredIds[0])).results[0].state, "deleted");
+  assert.ok((await recover("delete_all_orphan", recoveredIds.slice(1).join(","))).results.every(({ state }) => state === "deleted"));
+  for (const id of recoveredIds) assert.equal(await staging.head(`_indexes/${id}.nzb`), null);
+  await arr("queue", { name: "delete", value: rebuilt.join(",") });
+  await until(async () => (await staging.list()).objects.length === 5);
   assert.equal((await runSweep(Date.now())).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
   assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).outcome, "ok");

@@ -1,4 +1,77 @@
 const byId = (id) => document.getElementById(id);
+const appUrl = (path) => new URL(path.slice(1), import.meta.url);
+const translatedAttributes = ["aria-label", "placeholder", "title", "alt"];
+const originalCopy = new WeakMap();
+let messages = {};
+let spanishCatalog;
+let localeGeneration = 0;
+let requestedLanguage = "en";
+
+function t(message, values) {
+  const translated = Object.hasOwn(messages, message) ? messages[message] : message;
+  return values ? translated.replace(/\{(\w+)\}/g, (label, name) => values[name] ?? label) : translated;
+}
+
+function localize(root, capture = false) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      return node.nodeName === "SCRIPT" || node.classList?.contains("identity")
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  for (let node = walker.currentNode; node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (capture && node.data.trim()) originalCopy.set(node, node.data.trim());
+      const original = originalCopy.get(node);
+      if (original) node.data = node.data.replace(/\S(?:[\s\S]*\S)?/, () => t(original));
+    } else {
+      if (capture) {
+        const attributes = translatedAttributes.filter((name) => node.hasAttribute(name));
+        if (attributes.length) originalCopy.set(node, attributes.map((name) => [name, node.getAttribute(name)]));
+      }
+      for (const [name, original] of originalCopy.get(node) || []) {
+        if (node.hasAttribute(name)) node.setAttribute(name, t(original));
+      }
+    }
+  }
+  return root;
+}
+
+localize(document.body, true);
+
+async function setLanguage(language) {
+  if (requestedLanguage === language) return;
+  requestedLanguage = language;
+  const current = ++localeGeneration;
+  try {
+    if (language === "es") {
+      spanishCatalog ??= fetch(appUrl("/translations/es.json")).then((response) => {
+        if (!response.ok) throw new Error("Could not load the interface language.");
+        return response.json();
+      }).catch((error) => {
+        spanishCatalog = undefined;
+        throw error;
+      });
+      const catalog = await spanishCatalog;
+      if (current !== localeGeneration) return;
+      messages = catalog;
+    } else {
+      messages = {};
+    }
+    document.documentElement.lang = language;
+    localize(document.body);
+    if (data) {
+      const jobs = data;
+      data = undefined;
+      render(jobs, jobs.query);
+    }
+  } catch (error) {
+    if (current === localeGeneration) {
+      requestedLanguage = document.documentElement.lang;
+      notice(error.message, true);
+    }
+  }
+}
 const tabs = ["queue", "history", "search", "warnings", "benchmarks", "settings"];
 const unlock = byId("unlock");
 const add = byId("add");
@@ -38,10 +111,12 @@ let revision;
 let admin;
 let panelRequest = 0;
 let panelUpdated = 0;
+let orphanCursor;
+let orphanRequest = 0;
 
 function notice(text, error = false) {
   const element = byId("notice");
-  element.textContent = text;
+  element.textContent = t(text);
   element.toggleAttribute("data-error", error);
 }
 
@@ -49,7 +124,7 @@ async function api(path, { method = "GET", body, headers: supplied, readHeaders 
   const headers = new Headers(supplied);
   headers.set("X-API-Key", key);
   if (typeof body === "string") headers.set("Content-Type", "application/json");
-  const response = await fetch(path, { method, body, headers, cache: "no-store" });
+  const response = await fetch(appUrl(path), { method, body, headers, cache: "no-store" });
   const result = await response.json();
   if (!response.ok || result.status === false) {
     throw new Error(result.error || "The request failed.");
@@ -93,6 +168,7 @@ function lock() {
   data = undefined;
   admin = undefined;
   revision = undefined;
+  clearOrphanList();
   panelRequest += 1;
   panelUpdated = 0;
   settings.reset();
@@ -213,11 +289,12 @@ function applyDashboardPreferences() {
   } catch {
     // The setting can still apply to this page.
   }
-  date = new Intl.DateTimeFormat(undefined, {
+  date = new Intl.DateTimeFormat(preferences.language, {
     dateStyle: date_style, timeStyle: "short",
     hour12: clock === "locale" ? undefined : clock === "h12",
   });
   dashboard.elements.scope.value = local ? "browser" : "shared";
+  setLanguage(preferences.language);
   fillDashboardPreferences();
   clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
@@ -274,6 +351,94 @@ byId("dashboard-use-shared").addEventListener("click", () => {
 window.addEventListener("storage", (event) => {
   if (key && sharedPreferences && (event.key === localPreferencesKey || event.key === null)) applyDashboardPreferences();
 });
+
+const orphanList = byId("staging-orphan-results");
+const orphanStatus = byId("staging-orphan-status");
+const orphanKind = byId("staging-orphan-kind");
+const orphanLoad = byId("staging-orphan-load");
+const orphanNext = byId("staging-orphan-next");
+const orphanRecover = byId("staging-orphan-recover");
+const orphanDelete = byId("staging-orphan-delete");
+
+function orphanIds() {
+  return [...new Set([...orphanList.querySelectorAll("input:checked")].map((input) => input.value))];
+}
+
+function updateOrphanActions() {
+  const ids = orphanIds();
+  const recoverable = new Set([...orphanList.querySelectorAll("input[data-recoverable]")].map((input) => input.value));
+  orphanNext.disabled = !orphanCursor;
+  orphanDelete.disabled = ids.length === 0 || ids.length > 8;
+  orphanRecover.disabled = orphanDelete.disabled || ids.some((id) => !recoverable.has(id));
+}
+
+function clearOrphanList() {
+  orphanRequest += 1;
+  orphanCursor = undefined;
+  orphanList.replaceChildren();
+  orphanStatus.textContent = "";
+  updateOrphanActions();
+}
+
+async function loadOrphans(cursor = "", result = "") {
+  clearOrphanList();
+  const current = orphanRequest;
+  orphanStatus.textContent = t("Looking for unowned staging objects…");
+  try {
+    const response = await mode({ mode: "status", name: "orphans", kind: orphanKind.value, cursor });
+    if (current !== orphanRequest) return;
+    orphanCursor = response.cursor;
+    for (const object of response.orphans) {
+      const label = document.createElement("label");
+      const select = document.createElement("input");
+      select.type = "checkbox";
+      select.value = object.id;
+      select.toggleAttribute("data-recoverable", object.recoverable);
+      label.append(select, ` ${object.key}`);
+      const row = document.createElement("li");
+      row.append(label);
+      orphanList.append(row);
+    }
+    orphanStatus.textContent = result || (response.orphans.length ? "" : t("This page has no unowned objects."));
+    updateOrphanActions();
+  } catch (error) {
+    if (current === orphanRequest) orphanStatus.textContent = t(error.message);
+  }
+}
+
+async function reconcileOrphans(recover) {
+  const ids = orphanIds();
+  if (!ids.length || ids.length > 8) return;
+  if (!recover && !confirm(t("Permanently delete staged objects for the {count} selected IDs?", { count: ids.length }))) return;
+  clearOrphanList();
+  const current = orphanRequest;
+  const action = recover
+    ? ids.length === 1 ? "add_orphan" : "add_all_orphan"
+    : ids.length === 1 ? "delete_orphan" : "delete_all_orphan";
+  try {
+    const response = await mode({ mode: "status", name: action, value: ids.join(",") }, { method: "POST" });
+    if (current !== orphanRequest) return;
+    const states = {
+      recovered: "Recovered", deleted: "Deleted", more: "More objects remain", owned: "Job exists",
+      missing: "Already absent", missing_index: "No index", invalid_index: "Invalid index", duplicate: "Duplicate",
+    };
+    const result = response.results.map(({ state, id, job_id }) => `${t(states[state] ?? state)} · ${job_id ?? id}`).join(" · ");
+    await loadOrphans("", result);
+  } catch (error) {
+    if (current === orphanRequest) {
+      orphanStatus.textContent = t(error.message);
+      updateOrphanActions();
+    }
+  }
+}
+
+orphanKind.addEventListener("change", clearOrphanList);
+orphanList.addEventListener("change", updateOrphanActions);
+orphanLoad.addEventListener("click", () => loadOrphans());
+orphanNext.addEventListener("click", () => loadOrphans(orphanCursor));
+orphanRecover.addEventListener("click", () => reconcileOrphans(true));
+orphanDelete.addEventListener("click", () => reconcileOrphans(false));
+
 document.addEventListener("keydown", (event) => {
   if (!key || !preferences?.shortcuts || event.defaultPrevented || event.isComposing || event.repeat ||
     !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey ||
@@ -328,9 +493,9 @@ function jobButton(text, action, job) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "neutral compact";
-  button.textContent = text;
+  button.textContent = t(text);
   button.dataset.action = action;
-  button.setAttribute("aria-label", `${text} ${job.name}`);
+  button.setAttribute("aria-label", `${t(text)} ${job.name}`);
   return button;
 }
 
@@ -339,7 +504,7 @@ function retryIndexButton(job) {
   button.addEventListener("click", async () => {
     button.disabled = true;
     try {
-      const response = await fetch(`/api/jobs/retry-index/${encodeURIComponent(job.id)}`, {
+      const response = await fetch(appUrl(`/api/jobs/retry-index/${encodeURIComponent(job.id)}`), {
         headers: { "X-API-Key": key }, cache: "no-store",
       });
       if (!response.ok) throw new Error((await response.json()).error || "Could not export the retry NZB.");
@@ -361,8 +526,8 @@ function retryIndexButton(job) {
 function jobAction(text, action, job, history) {
   const button = jobButton(text, action, job);
   button.addEventListener("click", async () => {
-    if (!history && action === "delete" && preferences.confirm_queue && !confirm(`Cancel ${job.name}?`)) return;
-    if (history && action === "archive" && preferences.confirm_history && !confirm(`Archive ${job.name}?`)) return;
+    if (!history && action === "delete" && preferences.confirm_queue && !confirm(t("Cancel {job}?", { job: job.name }))) return;
+    if (history && action === "archive" && preferences.confirm_history && !confirm(t("Archive {job}?", { job: job.name }))) return;
     button.disabled = true;
     try {
       const target = ["retry", "cancel_pp"].includes(action) ? action : history ? "history" : "queue";
@@ -399,7 +564,7 @@ function openJobEditor(field, job, ids) {
   const action = editActions[field];
   editing = { job, field, action, ids };
   const subject = ids.length === 1 ? job.name : `${ids.length} jobs`;
-  byId("job-editor-heading").textContent = `${action.label} · ${subject}`;
+  byId("job-editor-heading").textContent = `${t(action.label)} · ${subject}`;
   byId("job-edit-notice").textContent = "";
   for (const name of Object.keys(editActions)) {
     const control = byId(`job-${name}`);
@@ -468,7 +633,7 @@ editForm.addEventListener("submit", async (event) => {
 });
 
 function extraColumns(history) {
-  const priority = { "-2": "Paused", "-1": "Low", 0: "Normal", 1: "High", 2: "Force", 3: "Repair" };
+  const priority = { "-2": "Paused", "-1": "Low", 0: "Normal", 1: "High", 2: "Force", 3: "Highest" };
   return [
     [history ? "history_size" : "queue_size", "Size", (job) => formatSize(job.bytes)],
     history ? ["history_category", "Category", (job) => job.category || "Default"] :
@@ -500,7 +665,7 @@ function jobRow(job, history, paused, columns) {
     title.prepend(select);
   }
   const state = job.state === "active" && paused && !(job.priority === 2 && data.queue_active) ? "paused" : job.state;
-  const status = cell("td", `${state[0].toUpperCase()}${state.slice(1)}`);
+  const status = cell("td", t(`${state[0].toUpperCase()}${state.slice(1)}`));
   status.className = "status";
   status.dataset.state = state;
   const detail = cell("td");
@@ -520,7 +685,7 @@ function jobRow(job, history, paused, columns) {
       actions.append(jobAction("Archive", "archive", job, true));
     }
   } else {
-    status.append(cell("small", job.phase));
+    status.append(cell("small", t(job.phase)));
     const meter = document.createElement("progress");
     meter.max = 100;
     meter.value = Math.floor(job.done_bytes / Math.max(1, job.bytes) * 100);
@@ -597,7 +762,7 @@ function renderRows(id, jobs, history, paused) {
   const heading = body.previousElementSibling.rows[0];
   for (const column of heading.querySelectorAll("[data-extra-column]")) column.remove();
   for (const [, label] of columns) {
-    const column = cell("th", label);
+    const column = cell("th", t(label));
     column.scope = "col";
     column.dataset.extraColumn = "";
     heading.insertBefore(column, heading.lastElementChild);
@@ -605,7 +770,7 @@ function renderRows(id, jobs, history, paused) {
   const rows = jobs.map((job) => jobRow(job, history, paused, columns));
   if (rows.length === 0) {
     const row = document.createElement("tr");
-    const empty = cell("td", history ? "No matching finished downloads." : "The queue is empty.");
+    const empty = cell("td", t(history ? "No matching finished downloads." : "The queue is empty."));
     empty.colSpan = 4 + columns.length;
     empty.className = "empty";
     row.append(empty);
@@ -623,10 +788,10 @@ async function openHistory(job) {
   const current = ++detailRequest;
   byId("job-history-title").textContent = job.name;
   byId("job-history-summary").textContent = `${job.category} · ${formatSize(job.done_bytes)} transferred · Attempt ${job.attempt + 1}`;
-  byId("job-history-status").textContent = "Loading activity…";
+  byId("job-history-status").textContent = t("Loading activity…");
   byId("job-history-events").replaceChildren();
   byId("job-history-files").replaceChildren();
-  byId("job-history-files-status").textContent = "Loading file activity…";
+  byId("job-history-files-status").textContent = t("Loading file activity…");
   const elapsed = job.started_at_ms && job.finished ? Math.max(0, Math.floor((job.finished * 1000 - job.started_at_ms) / 1000)) : null;
   const metrics = [
     ["Result", job.state === "completed" ? "Completed" : "Failed"],
@@ -641,7 +806,7 @@ async function openHistory(job) {
   historyDetail.showModal();
   mode({ mode: "get_files", nzo_id: job.id }).then(({ files }) => {
     if (current !== detailRequest || !historyDetail.open) return;
-    byId("job-history-files-status").textContent = files.length ? "" : "No recorded file activity.";
+    byId("job-history-files-status").textContent = files.length ? "" : t("No recorded file activity.");
     byId("job-history-files").replaceChildren(...files.map((file) => fileLine(file, false, false)));
   }).catch((error) => {
     if (current === detailRequest && historyDetail.open) byId("job-history-files-status").textContent = error.message;
@@ -649,7 +814,7 @@ async function openHistory(job) {
   try {
     const events = await api(`/api/audit/${job.id}`);
     if (current !== detailRequest || !historyDetail.open) return;
-    byId("job-history-status").textContent = events.length ? "" : "No activity recorded.";
+    byId("job-history-status").textContent = events.length ? "" : t("No activity recorded.");
     byId("job-history-events").replaceChildren(...events.map(({ at, phase, state }) =>
       cell("li", `${date.format(at * 1000)} · ${phase} (${state})`)));
   } catch (error) {
@@ -678,7 +843,7 @@ function fileLine(file, editable, selected) {
 function openFiles(job) {
   fileJob = job;
   byId("job-files-title").textContent = job.name;
-  byId("job-files-status").textContent = "Loading files…";
+  byId("job-files-status").textContent = t("Loading files…");
   byId("job-files-list").replaceChildren();
   byId("job-files-actions").hidden = true;
   fileDialog.showModal();
@@ -699,7 +864,7 @@ async function loadFiles() {
     if (focus) ([...list.querySelectorAll("input")].find((item) => item.value === focus) ||
       fileDialog.querySelector('[method="dialog"] button')).focus({ preventScroll: true });
     byId("job-files-actions").hidden = !editable || files.length < 2;
-    byId("job-files-status").textContent = files.length ? "" : "No file list available yet.";
+    byId("job-files-status").textContent = files.length ? "" : t("No file list available yet.");
   } catch (error) {
     if (current === fileRequest && fileDialog.open) byId("job-files-status").textContent = error.message;
   }
@@ -714,10 +879,10 @@ for (const [action, deleteFiles] of [["move", false], ["delete", true]]) {
     if (fileWorking) return;
     const selected = [...byId("job-files-list").querySelectorAll("input:checked")].map((item) => item.value);
     if (selected.length === 0) {
-      byId("job-files-status").textContent = "Select files first.";
+      byId("job-files-status").textContent = t("Select files first.");
       return;
     }
-    if (deleteFiles && !confirm(`Exclude ${selected.length} files from this download?`)) return;
+    if (deleteFiles && !confirm(t("Exclude {count} files from this download?", { count: selected.length }))) return;
     const job = fileJob;
     fileRequest += 1;
     fileWorking = true;
@@ -776,7 +941,9 @@ function updateJobTools() {
     const { start, limit } = jobParams(section);
     const total = data?.[`${section}_total`] || 0;
     const status = byId(`${section}-page`);
-    const text = !loaded ? "Loading…" : !total ? "0 results" : `${start + 1}–${Math.min(start + limit, total)} of ${total}`;
+    const text = !loaded ? t("Loading…") : !total ? t("0 results") : t("{first}–{last} of {total}", {
+      first: start + 1, last: Math.min(start + limit, total), total,
+    });
     if (status.textContent !== text) status.textContent = text;
     byId(`${section}-prev`).disabled = !loaded || !start;
     byId(`${section}-next`).disabled = !loaded || start + limit >= total;
@@ -819,7 +986,8 @@ for (const section of ["queue", "history"]) {
 }
 for (const [label, action] of [["pause", "pause"], ["resume", "resume"], ["cancel", "delete"]]) {
   byId(`queue-${label}-selected`).addEventListener("click", ({ currentTarget }) => {
-    if (label === "cancel" && preferences.confirm_queue && !confirm(`Cancel ${selectedJobs.size} selected jobs?`)) return;
+    if (label === "cancel" && preferences.confirm_queue &&
+      !confirm(t("Cancel {count} selected jobs?", { count: selectedJobs.size }))) return;
     runJobs(currentTarget, { mode: "queue", name: action, value: [...selectedJobs].join(",") });
   });
 }
@@ -837,7 +1005,8 @@ async function purgeJobs(button, section, page) {
       : await api(`/api/jobs/selection?${new URLSearchParams({ ...jobParams(section), section })}`);
     if (!nzo_ids.length || current !== generation) return;
     const confirmation = history ? preferences.confirm_history : preferences.confirm_queue;
-    if (confirmation && !confirm(`${history ? "Archive" : "Cancel"} ${nzo_ids.length} ${history ? "downloads" : "jobs"}?`)) return;
+    if (confirmation && !confirm(t(history ? "Archive {count} downloads?" : "Cancel {count} jobs?",
+      { count: nzo_ids.length }))) return;
     await api("/api/jobs/purge", { method: "POST", body: JSON.stringify({ history, nzo_ids }) });
     await refresh();
   } catch (error) {
@@ -875,15 +1044,18 @@ function render(jobs, query = jobsPath()) {
   byId("active-count").textContent = jobs.queue_active;
   byId("waiting-count").textContent = jobs.queue_size - jobs.queue_active;
   byId("complete-count").textContent = jobs.recent_completed;
-  byId("queue-pause").textContent = jobs.paused ? "Resume queue" : "Pause queue";
+  byId("queue-pause").textContent = t(jobs.paused ? "Resume queue" : "Pause queue");
   const { bandwidth } = jobs;
-  const cap = bandwidth.bytes_per_second ? `${number(bandwidth.bytes_per_second / 1024)} KiB/s limit` : "Unlimited";
-  const measured = jobs.queue_rate ? `${formatSize(jobs.queue_rate)}/s · ${jobs.queue_eta} remaining` : "No active transfer";
+  const cap = bandwidth.bytes_per_second
+    ? t("{speed} KiB/s limit", { speed: number(bandwidth.bytes_per_second / 1024) }) : t("Unlimited");
+  const measured = jobs.queue_rate
+    ? t("{size}/s · {time} remaining", { size: formatSize(jobs.queue_rate), time: jobs.queue_eta })
+    : t("No active transfer");
   const schedule = { pause: "Schedule paused", throttle: "Schedule limiting speed", resume: "Schedule restored baseline" };
-  byId("live-bandwidth").textContent = [bandwidth.paused ? "Downloads paused by schedule" : cap,
-    bandwidth.paused ? "" : schedule[bandwidth.schedule],
-    jobs.pause_until ? `Manual pause until ${date.format(jobs.pause_until * 1000)}` : "", measured].filter(Boolean).join(" · ");
-  byId("access-status").textContent = jobs.access === "verified" ? "Verified" : "Local development bypass";
+  byId("live-bandwidth").textContent = [bandwidth.paused ? t("Downloads paused by schedule") : cap,
+    bandwidth.paused ? "" : t(schedule[bandwidth.schedule]),
+    jobs.pause_until ? t("Manual pause until {time}", { time: date.format(jobs.pause_until * 1000) }) : "", measured].filter(Boolean).join(" · ");
+  byId("access-status").textContent = t(jobs.access === "verified" ? "Verified" : "Local development bypass");
 }
 
 function refresh() {
@@ -1026,7 +1198,7 @@ function showServerEmpty() {
 }
 
 function addServer(server) {
-  const item = byId("server-template").content.cloneNode(true).firstElementChild;
+  const item = template("server");
   const get = (name) => item.querySelector(`[name="${name}"]`);
   const radios = [...item.querySelectorAll('input[type="radio"]')];
   const proxy = item.querySelector(".proxy");
@@ -1080,11 +1252,11 @@ function addServer(server) {
       const host = get("host").value.trim();
       const port = Number(get("port").value);
       if (!server || host !== server.host || port !== server.port) {
-        providerStatus.textContent = "Save this endpoint before running a server action.";
+        providerStatus.textContent = t("Save this endpoint before running a server action.");
         return;
       }
       const action = button.dataset.providerAction;
-      providerStatus.textContent = action === "test" ? "Testing saved connection…" : "Updating server…";
+      providerStatus.textContent = t(action === "test" ? "Testing saved connection…" : "Updating server…");
       for (const control of providerButtons) control.disabled = true;
       try {
         const reset = action === "reset_counters" || action === "reset_quota";
@@ -1351,7 +1523,7 @@ function input(row, name) {
 }
 
 function template(name) {
-  return byId(`${name}-template`).content.cloneNode(true).firstElementChild;
+  return localize(byId(`${name}-template`).content.cloneNode(true).firstElementChild, true);
 }
 
 const outputOptions = [
@@ -1685,7 +1857,7 @@ function formatSize(bytes) {
 }
 
 function renderServerStats(servers) {
-  byId("server-stats-status").textContent = servers.length ? "" : "No server activity recorded yet.";
+  byId("server-stats-status").textContent = servers.length ? "" : t("No server activity recorded yet.");
   byId("server-stats").replaceChildren(...servers.map((server) => {
     const item = cell("li");
     item.append(cell("strong", `${server.host}:${server.port}`),
@@ -1695,7 +1867,7 @@ function renderServerStats(servers) {
 }
 
 function renderWarnings(alerts) {
-  byId("warnings-status").textContent = alerts.length ? "" : "No recent alerts match your settings.";
+  byId("warnings-status").textContent = alerts.length ? "" : t("No recent alerts match your settings.");
   byId("warning-items").replaceChildren(...alerts.map((alert) => {
     const item = cell("li");
     const summary = { failed: alert.failure || "Download failed", completed: "Download completed", warning: "Service warning" };
@@ -1790,13 +1962,13 @@ adminAction("settings-reload", async () => {
   return "Settings reloaded.";
 });
 adminAction("backup-settings", async () => {
-  if (admin.backup_at && !window.confirm("Replace the existing settings backup?")) return;
+  if (admin.backup_at && !window.confirm(t("Replace the existing settings backup?"))) return;
   await api("/api/admin/backup", { method: "POST" });
   if (key) await loadPanel("settings");
   return "Settings backed up.";
 });
 adminAction("restore-settings", async () => {
-  if (!window.confirm("Replace the saved settings with the latest backup?")) return;
+  if (!window.confirm(t("Replace the saved settings with the latest backup?"))) return;
   await api("/api/admin/restore", { method: "POST" });
   if (key) await reloadSettings();
   return "Settings restored.";
@@ -1826,9 +1998,9 @@ byId("setup-provider").addEventListener("click", () => {
 
 for (const scope of ["full", "submit"]) {
   adminAction(`rotate-${scope}-key`, async () => {
-    if (!confirm(scope === "full"
+    if (!confirm(t(scope === "full"
       ? "Rotate the full API key? Copy the new key and update your clients within ten minutes."
-      : "Create a submit key? This replaces any existing submit key.")) return;
+      : "Create a submit key? This replaces any existing submit key."))) return;
     const current = generation;
     const lockButton = byId("lock");
     lockButton.disabled = true;
@@ -1849,7 +2021,7 @@ for (const scope of ["full", "submit"]) {
 }
 
 adminAction("revoke-submit-key", async () => {
-  if (!confirm("Revoke the current submit key?")) return;
+  if (!confirm(t("Revoke the current submit key?"))) return;
   await api("/api/admin/credentials/submit", { method: "DELETE" });
   byId("issued-key-field").hidden = true;
   byId("issued-key").value = "";
@@ -1879,7 +2051,7 @@ submit(importConfiguration, async () => {
   const current = generation;
   const file = importConfiguration.elements.archive.files[0];
   if (!file || file.size > 96 * 1024) throw new Error("Choose a configuration archive up to 96 KiB.");
-  if (!confirm("Replace saved settings with this archive?")) return;
+  if (!confirm(t("Replace saved settings with this archive?"))) return;
   const passphrase = importConfiguration.elements.passphrase.value;
   importConfiguration.reset();
   let archive;
@@ -2073,11 +2245,11 @@ const feedOutcomes = {
 };
 
 async function feedActivity(row, name, action) {
-  if (action === "clear" && !window.confirm(`Clear saved RSS activity for ${name}?`)) return;
+  if (action === "clear" && !window.confirm(t("Clear saved RSS activity for {name}?", { name }))) return;
   const status = row.querySelector(".feed-status");
   const list = row.querySelector(".feed-preview");
   const preview = action === "preview";
-  status.textContent = "Reading saved feed activity…";
+  status.textContent = t("Reading saved feed activity…");
   list.replaceChildren();
   for (const control of row.querySelectorAll(".preview-feed, .feed-activity, .clear-feed-activity")) {
     control.disabled = true;
@@ -2085,7 +2257,7 @@ async function feedActivity(row, name, action) {
   try {
     if (action === "clear") {
       await api("/api/feeds/activity", { method: "DELETE", body: JSON.stringify({ name }) });
-      status.textContent = "Feed activity cleared.";
+      status.textContent = t("Feed activity cleared.");
       return;
     }
     const route = preview ? "preview" : "activity";
@@ -2162,7 +2334,7 @@ function addIndexer(indexer) {
   button.addEventListener("click", async () => {
     button.disabled = true;
     list.replaceChildren();
-    status.textContent = "Testing saved indexer…";
+    status.textContent = t("Testing saved indexer…");
     try {
       const { operations, categories } = await indexerApi("caps", { name: indexer.name });
       for (const { id, name, children } of categories) {
@@ -2205,7 +2377,7 @@ submit(indexerSearch, async () => {
   const list = byId("indexer-releases");
   list.replaceChildren();
   byId("indexer-results").hidden = false;
-  status.textContent = "Searching…";
+  status.textContent = t("Searching…");
   try {
     const { releases, unavailable } = await indexerApi("search", search);
     if (current !== generation) return;
@@ -2223,7 +2395,7 @@ submit(indexerSearch, async () => {
           const job_category = byId("indexer-job-category").value;
           await indexerApi("grab", { ...search, id, indexer, job_category });
           if (current !== generation) return;
-          button.textContent = "Queued";
+          button.textContent = t("Queued");
           button.removeAttribute("aria-label");
           notice(`Added ${title} to the queue.`);
           await refresh();
@@ -2291,7 +2463,7 @@ function addNotification(config) {
       test.disabled = true;
       try {
         await api("/api/notifications/test", { method: "POST", body: JSON.stringify({ name: config.name }) });
-        status.textContent = "Test delivered.";
+        status.textContent = t("Test delivered.");
       } catch (error) {
         status.textContent = error.message;
       } finally {
@@ -2365,7 +2537,7 @@ byId("scan-inbox").addEventListener("click", async ({ currentTarget: button }) =
   button.disabled = true;
   try {
     await api("/api/inbox/scan", { method: "POST" });
-    status.textContent = "Inbox scan scheduled.";
+    status.textContent = t("Inbox scan scheduled.");
   } catch (error) {
     status.textContent = error.message;
   } finally {
@@ -2436,7 +2608,7 @@ byId("run-benchmark").addEventListener("click", async (event) => {
   const output = byId("benchmark-result");
   const current = generation;
   button.disabled = true;
-  output.textContent = "Running benchmark…";
+  output.textContent = t("Running benchmark…");
   try {
     const result = await api("/api/benchmarks/run", { method: "POST" });
     if (current !== generation) return;
