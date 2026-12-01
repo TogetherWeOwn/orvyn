@@ -752,6 +752,7 @@ try {
     "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
     "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
+    "0017_failed_outputs.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1556,6 +1557,35 @@ try {
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Repair only-${repairOnly}/beta.bin`)).text(), "ABCDEFGHijk");
+  settings.output.retain_failed_output = true;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const retainedJob = await add("Retain unrepairable output", ["alpha", "missing", "par2"], 0, "", { pp: "1" });
+  const retainedResult = await finished(retainedJob);
+  assert.equal(retainedResult.status, "Failed");
+  assert.match(retainedResult.fail_message, /PAR2 repair needs/);
+  assert.equal(retainedResult.storage, "");
+  const retainedPath = `/api/jobs/failed-output/${retainedJob}`;
+  assert.equal((await request(retainedPath, { assertion: null })).status, 401);
+  const { files: retainedFiles } = await api(retainedPath);
+  assert.deepEqual(retainedFiles.map(({ name }) => name).sort(), ["alpha.bin", "set.par2"]);
+  const retainedPart = retainedFiles.find(({ name }) => name === "alpha.bin").part;
+  const retainedDownload = await request(`${retainedPath}/${retainedPart}`, { headers: { "X-API-Key": key } });
+  assert.equal(retainedDownload.status, 200);
+  assert.equal(retainedDownload.headers.get("content-disposition"), "attachment");
+  assert.equal(await retainedDownload.text(), "12345678XXXXXXXxZ");
+  assert.equal((await staging.list({ prefix: `_staging/${retainedJob}-` })).objects.length, 0);
+  await arr("history", { name: "delete", value: retainedJob });
+  await until(async () => (await bucket.list({ prefix: `/failed/${retainedJob}/` })).objects.length === 0);
+  assert.equal((await request(retainedPath, { headers: { "X-API-Key": key } })).status, 404);
+  const retryRetained = await add("Retry retained output", ["alpha", "missing", "par2"], 0, "", { pp: "1" });
+  assert.equal((await finished(retryRetained)).status, "Failed");
+  assert.ok((await api(`/api/jobs/failed-output/${retryRetained}`)).files.length);
+  settings.output.retain_failed_output = false;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await arr("retry", { value: retryRetained }, { method: "POST" });
+  assert.equal((await finished(retryRetained)).status, "Failed");
+  assert.equal((await bucket.list({ prefix: `/failed/${retryRetained}/` })).objects.length, 0);
+  await arr("history", { name: "delete", value: retryRetained });
   const twoSegments = (prefix) => `<file poster="fixture" date="1" subject='"${prefix}.bin" yEnc'><groups><group>alt.test</group></groups><segments>
     <segment bytes="3" number="1">${prefix}-first</segment>
     <segment bytes="3" number="2">${prefix}-second</segment>

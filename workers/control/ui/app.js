@@ -629,6 +629,7 @@ async function openHistory(job) {
     ["Finished", job.finished ? date.format(job.finished * 1000) : "—"],
     ["Elapsed", elapsed === null ? "—" : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`],
     ...(job.output ? [["Output", job.output]] : []),
+    ...(job.failed_output ? [["Failed output", "Retained for manual recovery"]] : []),
     ...(job.failure ? [["Failure", job.failure]] : []),
   ];
   byId("job-history-metrics").replaceChildren(...metrics.flatMap(([label, value]) => [cell("dt", label), cell("dd", value)]));
@@ -1050,6 +1051,7 @@ function addServer(server) {
     get("expires_at").value = server.policy.expires_at === null ? "" : new Date(server.policy.expires_at * 1000).toISOString().slice(0, 10);
     get("required_provider").checked = server.policy.required;
     get("disable_penalties").checked = server.policy.disable_penalties;
+    get("reuse_connections").checked = server.policy.reuse_connections;
     get("username").value = server.login.username;
     if (server.transport.mode === "socks5") {
       get("proxy_host").value = server.transport.proxy.host;
@@ -1242,6 +1244,7 @@ submit(settings, async () => {
         expires_at: val("expires_at") ? input(item, "expires_at").valueAsNumber / 1000 : null,
         required: input(item, "required_provider").checked,
         disable_penalties: input(item, "disable_penalties").checked,
+        reuse_connections: input(item, "reuse_connections").checked,
         outage_backoff_seconds: +val("outage_backoff_seconds"),
         quota_bytes: +val("quota_bytes"), quota_starting_bytes: +val("quota_starting_bytes"),
         tls: val("tls"),
@@ -1327,6 +1330,7 @@ const outputOptions = [
   "ignore_samples", "deobfuscate", "flat", "collapse_folders", "replace_spaces",
   "replace_underscores", "replace_dots", "ascii_names", "download_all_parity", "keep_parity",
   "direct_unpack", "direct_unpack_concurrency", "pause_download_during_processing", "resubmit_nzb_only",
+  "retain_failed_output",
   "unpack_rar", "unpack_7z", "fast_fail",
   "quick_verify", "quick_verify_ignored_extensions", "verify_extracted_parity",
   "unpack_tar", "join_numbered_parts", "join_transport_streams", "recursive_unpack",

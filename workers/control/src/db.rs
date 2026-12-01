@@ -18,6 +18,8 @@ pub struct Job {
     pub phase: String,
     pub failure: Option<String>,
     pub output: Option<String>,
+    #[serde(default)]
+    pub failed_output: u8,
     pub created: u64,
     pub finished: Option<u64>,
     pub started_at_ms: Option<u64>,
@@ -482,7 +484,7 @@ impl Db {
         let (membership, update) = if history {
             (
                 "finished IS NOT NULL AND state IN ('completed', 'failed')",
-                "hidden = 1, history_pinned = 0",
+                "hidden = 1, history_pinned = 0, cleanup = max(cleanup, failed_output)",
             )
         } else {
             ("finished IS NULL", CANCEL_QUEUE)
@@ -522,7 +524,7 @@ impl Db {
 
     pub async fn retain_history(&self, limit: u32) -> Result<()> {
         self.sql(
-            "UPDATE jobs SET hidden = 1 WHERE id IN (
+            "UPDATE jobs SET hidden = 1, cleanup = max(cleanup, failed_output) WHERE id IN (
                 SELECT id FROM jobs WHERE finished IS NOT NULL AND hidden = 0
                    AND history_pinned = 0 AND state IN ('completed', 'failed')
                 ORDER BY finished DESC, sequence DESC LIMIT -1 OFFSET ?

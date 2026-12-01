@@ -14,14 +14,14 @@ use crate::{db::Db, error};
 
 pub const MAX_SERVERS: usize = 8;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Login {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Proxy {
     pub host: String,
     pub port: u16,
@@ -29,7 +29,7 @@ pub struct Proxy {
     pub login: Login,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Transport {
     DirectTls,
@@ -72,9 +72,10 @@ pub struct ProviderPolicy {
     pub quota_bytes: u64,
     pub quota_starting_bytes: u64,
     pub tls: ProviderTls,
+    pub reuse_connections: bool,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderTls {
     #[default]
@@ -99,6 +100,7 @@ impl Default for ProviderPolicy {
             quota_bytes: 0,
             quota_starting_bytes: 0,
             tls: ProviderTls::Default,
+            reuse_connections: false,
         }
     }
 }
@@ -161,6 +163,19 @@ impl Server {
 
     pub fn host_key(&self) -> String {
         self.host.trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.port == other.port && self.host_key() == other.host_key()
+    }
+
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.same_endpoint(other)
+            && self.login == other.login
+            && self.transport == other.transport
+            && self.policy.tls == other.policy.tls
+            && self.policy.timeout_seconds == other.policy.timeout_seconds
+            && self.policy.pipeline_depth == other.policy.pipeline_depth
     }
 
     pub fn connection_group(&self) -> String {
@@ -799,10 +814,9 @@ impl Settings {
     }
 
     pub fn saved_server(&self, server: &Server) -> Option<&Server> {
-        let host = server.host_key();
         self.servers
             .iter()
-            .find(|candidate| candidate.port == server.port && candidate.host_key() == host)
+            .find(|candidate| candidate.same_endpoint(server))
     }
 
     pub fn bandwidth(&self, limit: Option<i64>, now_ms: u64) -> Bandwidth {
