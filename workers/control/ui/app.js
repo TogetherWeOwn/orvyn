@@ -482,6 +482,9 @@ function jobRow(job, history, paused, columns) {
   const title = cell("th", job.name);
   const category = cell("small", job.category);
   if (!history || !preferences.history_category) title.append(category);
+  if (job.media_duplicate && job.phase !== "Possible media duplicate") {
+    title.append(cell("small", "Possible media duplicate"));
+  }
   if (!history) {
     const select = document.createElement("input");
     select.type = "checkbox";
@@ -553,7 +556,9 @@ function jobRow(job, history, paused, columns) {
       if (job.phase === "Waiting for archive password") {
         if (!job.running) actions.append(editJob("password", job));
       } else {
-        if (job.phase !== "Waiting for extension policy") actions.append(editJob("priority", job));
+        if (!["Waiting for extension policy", "Possible media duplicate"].includes(job.phase)) {
+          actions.append(editJob("priority", job));
+        }
         const action = job.state === "paused" ? "resume" : "pause";
         if (job.phase !== "Waiting for extension policy" || !job.running) {
           actions.append(jobAction(action === "pause" ? "Pause" : "Resume", action, job, false));
@@ -1134,6 +1139,10 @@ function fillSettings(config) {
   byId("initial-setup").hidden = config.servers.some((server) => server.enabled);
   settings.elements.reject_duplicate_names.checked = config.reject_duplicate_names;
   settings.elements.backup_duplicate_indexes.checked = config.backup_duplicate_indexes;
+  for (const kind of ["episode", "season", "movie"]) {
+    settings.elements[`media_duplicate_${kind}`].value = config.media_duplicates[kind];
+  }
+  settings.elements.media_duplicate_corrections.checked = config.media_duplicates.allow_corrections;
   settings.elements.allow_incomplete_nzb.checked = config.allow_incomplete_nzb;
   settings.elements.queue_arrival_sort.value = config.queue_arrival_sort;
   settings.elements.queue_arrival_direction.value = config.queue_arrival_descending ? "desc" : "asc";
@@ -1297,6 +1306,12 @@ submit(settings, async () => {
     reject_duplicates: fields.has("reject_duplicates"),
     reject_duplicate_names: fields.has("reject_duplicate_names"),
     backup_duplicate_indexes: fields.has("backup_duplicate_indexes"),
+    media_duplicates: {
+      episode: fields.get("media_duplicate_episode"),
+      season: fields.get("media_duplicate_season"),
+      movie: fields.get("media_duplicate_movie"),
+      allow_corrections: fields.has("media_duplicate_corrections"),
+    },
     allow_incomplete_nzb: fields.has("allow_incomplete_nzb"),
     queue_arrival_sort: fields.get("queue_arrival_sort"),
     queue_arrival_descending: fields.get("queue_arrival_direction") === "desc",

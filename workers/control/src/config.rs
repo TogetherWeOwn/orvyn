@@ -577,6 +577,8 @@ pub struct Settings {
     pub reject_duplicate_names: bool,
     #[serde(default)]
     pub backup_duplicate_indexes: bool,
+    #[serde(default)]
+    pub media_duplicates: crate::media_duplicates::Policy,
     #[serde(default = "enabled")]
     pub allow_incomplete_nzb: bool,
     #[serde(default)]
@@ -728,6 +730,7 @@ impl Default for Settings {
             reject_duplicates: true,
             reject_duplicate_names: false,
             backup_duplicate_indexes: false,
+            media_duplicates: Default::default(),
             allow_incomplete_nzb: true,
             queue_arrival_sort: Default::default(),
             queue_arrival_descending: false,

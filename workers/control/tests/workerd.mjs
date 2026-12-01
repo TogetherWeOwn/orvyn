@@ -760,6 +760,7 @@ try {
     "0008_automation_intake.sql", "0009_service_notifications.sql",
     "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
     "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
+    "0016_media_duplicates.sql",
     "0017_failed_outputs.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
@@ -1159,6 +1160,8 @@ try {
       .bind("schedule-failed", "Schedule failure", "tv", 0, 1, "failed", "Fixture failure", Math.floor(day / 1000)),
     db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state) VALUES (?, ?, ?, ?, ?, ?)")
       .bind("schedule-held", "Schedule hold", "tv", 0, 1, "queued"),
+    db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, phase)
+      VALUES ('schedule-media', 'Media hold', 'tv', 0, 1, 'paused', 'Possible media duplicate')`),
   ]);
   assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state, failure }) => [id, state, failure]), [
     ["schedule-failed", "failed", "Fixture failure"],
@@ -1193,6 +1196,8 @@ try {
   assert.equal((await api("/api/jobs")).paused, false);
   assert.equal((await api("/api/settings")).servers[0].enabled, false);
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = 'schedule-held'").first()).state, "paused");
+  assert.deepEqual((await db.prepare("SELECT state FROM job_audit WHERE job_id = 'schedule-media'").all()).results,
+    [{ state: "paused" }], "category scheduling cannot resume a media hold");
   assert.deepEqual((await api("/api/warnings")).alerts.map(({ id, state }) => [id, state]), [
     ["providers", "warning"],
   ]);
@@ -1200,8 +1205,8 @@ try {
   assert.equal((await api("/api/settings")).servers[0].enabled, true, "backup captures state at its place in the action list");
   await until(async () => (await db.prepare("SELECT cleanup FROM jobs WHERE id = 'schedule-failed'").first()).cleanup === 0);
   await db.batch([
-    db.prepare("DELETE FROM job_audit WHERE job_id IN ('schedule-failed', 'schedule-held')"),
-    db.prepare("DELETE FROM jobs WHERE id IN ('schedule-failed', 'schedule-held')"),
+    db.prepare("DELETE FROM job_audit WHERE job_id IN ('schedule-failed', 'schedule-held', 'schedule-media')"),
+    db.prepare("DELETE FROM jobs WHERE id IN ('schedule-failed', 'schedule-held', 'schedule-media')"),
   ]);
   await api("/api/admin/post-processing-pause", { method: "PUT", body: JSON.stringify({ enabled: false }) });
   await api("/api/admin/quota", { method: "PUT", body: JSON.stringify({ enabled: true }) });
@@ -1215,6 +1220,54 @@ try {
   await db.prepare("UPDATE queue_control SET pause_until = unixepoch() - 1 WHERE id = 1").run();
   assert.equal((await arr("queue")).queue.paused, false, "timed pause expires without operator action");
   await api("/api?mode=pause");
+  const mediaSettings = await api("/api/settings");
+  const mediaPolicy = { episode: "hold", season: "warn", movie: "reject", allow_corrections: true };
+  const legacyMediaId = "legacy-media-fixture";
+  await db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, finished, hidden)
+    VALUES (?, 'Fixture.Movie.1998.1080p', 'movies', 0, 0, 'completed', unixepoch(), 1)`).bind(legacyMediaId).run();
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...mediaSettings, media_duplicates: mediaPolicy }) });
+  assert.deepEqual((await api("/api/settings")).media_duplicates, mediaPolicy);
+  const episode = await add("Fixture.Show.S01E02.1080p", ["duplicate-episode-1"], -2);
+  const heldEpisode = await add("fixture_show_1x02_720p", ["duplicate-episode-2"], 0);
+  const episodeQueue = async () => (await arr("queue", { nzo_ids: heldEpisode })).queue.slots[0];
+  assert.equal((await episodeQueue()).status, "Paused");
+  assert.deepEqual((await episodeQueue()).labels, ["Possible media duplicate"]);
+  await arr("queue", { name: "switch", value: heldEpisode, value2: episode });
+  assert.equal((await episodeQueue()).status, "Paused");
+  await arr("queue", { name: "resume", value: heldEpisode });
+  assert.equal((await episodeQueue()).stage, "Waiting");
+  const season = await add("Fixture.Show.S01.Complete", ["duplicate-season-1"], -2);
+  const warnedSeason = await add("Fixture Show S01 WEB", ["duplicate-season-2"], 0);
+  const seasonSlot = (await arr("queue", { nzo_ids: warnedSeason })).queue.slots[0];
+  assert.equal(seasonSlot.status, "Queued");
+  assert.deepEqual(seasonSlot.labels, ["Possible media duplicate"]);
+  const movieUpload = (name, article) => request(`/api?${new URLSearchParams({ mode: "addfile", name: `${name}.nzb` })}`, {
+    method: "POST", headers: { "X-API-Key": key }, body: index([article]),
+  });
+  assert.equal((await movieUpload("Fixture Movie 1998 WEB", "duplicate-movie-1")).status, 409);
+  const proper = await add("Fixture.Movie.1998.PROPER.1080p", ["duplicate-movie-2"], -2);
+  assert.equal((await movieUpload("Fixture Movie 1998 REPACK WEB", "duplicate-movie-3")).status, 409);
+  const repack = await add("Fixture.Movie.1998.REPACK2.WEB", ["duplicate-movie-4"], -2);
+  const simultaneous = await Promise.all([
+    movieUpload("Another.Fixture.1998.1080p", "duplicate-race-1"),
+    movieUpload("Another Fixture 1998 WEB", "duplicate-race-2"),
+  ]);
+  assert.deepEqual(simultaneous.map(({ status }) => status).sort(), [200, 409]);
+  const concurrentWinner = (await simultaneous.find(({ ok }) => ok).json()).nzo_ids[0];
+  const remoteDuplicate = (await arr("addurl", {
+    name: "https://index.example.net/plain.nzb", nzbname: "Fixture.Show.S01E02.Remote",
+  })).nzo_ids[0];
+  const remoteSlot = await until(async () =>
+    (await arr("queue", { nzo_ids: remoteDuplicate })).queue.slots.find(({ status }) => status === "Paused"));
+  assert.equal(remoteSlot.stage, "Possible media duplicate");
+  const mediaJobs = [episode, heldEpisode, season, warnedSeason, proper, repack, concurrentWinner, remoteDuplicate];
+  await arr("queue", { name: "delete", value: mediaJobs.join(",") });
+  await db.batch([
+    db.prepare("DELETE FROM job_audit WHERE job_id = ?").bind(legacyMediaId),
+    db.prepare("DELETE FROM jobs WHERE id = ?").bind(legacyMediaId),
+  ]);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(mediaSettings) });
+  console.log("Media identities, archived duplicates, corrections, warning, hold, and URL intake passed");
   const intakeSettings = structuredClone(settings);
   intakeSettings.max_job_bytes = 100;
   intakeSettings.servers[0].display_name = "Primary fixture";

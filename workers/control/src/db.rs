@@ -26,6 +26,8 @@ pub struct Job {
     pub output_prefix: Option<String>,
     pub attempt: u32,
     pub post_processing: u8,
+    #[serde(default)]
+    pub media_duplicate: u8,
     #[serde(default, skip_serializing)]
     pub nested_parent: Option<String>,
     #[serde(default, skip_serializing)]
@@ -586,7 +588,7 @@ impl Db {
              UPDATE jobs SET queue_position = moved.position,
                   priority = CASE WHEN jobs.id = ?1 THEN moved.priority ELSE jobs.priority END,
                   state = CASE WHEN jobs.id <> ?1 THEN jobs.state
-                      WHEN jobs.phase IN ('Waiting for archive password', 'Waiting for extension policy') THEN jobs.state
+                      WHEN jobs.phase IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate') THEN jobs.state
                       WHEN moved.priority = -2 THEN 'paused'
                       WHEN jobs.priority = -2 AND jobs.state = 'paused' THEN 'queued'
                       ELSE jobs.state END

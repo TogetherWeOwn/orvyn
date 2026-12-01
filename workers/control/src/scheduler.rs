@@ -403,7 +403,8 @@ fn job_state(
     } else {
         (
             "CASE running WHEN 1 THEN 'active' ELSE 'queued' END",
-            "state = 'paused' AND priority <> -2",
+            "state = 'paused' AND priority <> -2
+             AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate')",
         )
     };
     guarded(

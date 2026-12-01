@@ -201,13 +201,13 @@ pub(crate) fn is_sidecar(extension: &str) -> bool {
     )
 }
 
-fn words(value: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words(value: &str) -> impl DoubleEndedIterator<Item = &str> {
     value
         .split(['.', '_', ' ', '-'])
         .filter(|word| !word.is_empty())
 }
 
-fn number(text: &str, digits: usize) -> Option<u32> {
+pub(crate) fn number(text: &str, digits: usize) -> Option<u32> {
     (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()

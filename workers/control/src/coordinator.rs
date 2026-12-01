@@ -8,7 +8,7 @@ use crate::{
     api::{self, Grab},
     config::{self, WebhookEvent},
     db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
-    error, integrations,
+    error, integrations, media_duplicates,
     notifications::{
         events::{self, Guard},
         Kind, Message,
@@ -200,9 +200,11 @@ impl DurableObject for QueueCoordinator {
                     return Response::from_json(&resumed);
                 }
                 let sql = if paused {
-                    "UPDATE jobs SET state = 'paused' WHERE id = ? AND state IN ('queued', 'active')"
+                    "UPDATE jobs SET state = 'paused' WHERE id = ?1 AND state IN ('queued', 'active')"
                 } else {
-                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END WHERE id = ? AND state = 'paused' AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')"
+                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END,
+                     phase = iif(phase = 'Possible media duplicate', 'Waiting', phase)
+                     WHERE id = ?1 AND state = 'paused' AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')"
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
@@ -272,7 +274,7 @@ impl DurableObject for QueueCoordinator {
                  WHEN ?1 = -2 THEN 'paused'
                  WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
                  ELSE state END WHERE id = ?2 AND state IN ('queued', 'paused', 'active') AND hidden = 0
-                 AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')",
+                 AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate')",
                 &[priority.into(), id.into()],
             )?.run().await?)?,
             Command::Rename { id, name, update_password, sealed_password } => changed(db.sql(
@@ -320,10 +322,38 @@ impl QueueCoordinator {
     async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
         let settings = config::current(&self.env, db).await?;
         let id = job.id.as_str();
+        let media = settings.media_duplicates.intake(&job.name);
+        if media.action != media_duplicates::Action::Allow
+            && !media_duplicates::index_older_jobs(db).await?
+        {
+            return Err(error("Media duplicate indexing is in progress"));
+        }
+        let mut bindings = vec![
+            id.into(),
+            job.name.as_str().into(),
+            job.category.as_str().into(),
+            job.priority.into(),
+            (job.bytes as f64).into(),
+            job.fingerprint
+                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+            job.sealed_password
+                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+            job.post_processing.into(),
+            (job.posted_at as f64).into(),
+            u8::from(settings.reject_duplicate_names).into(),
+            parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+        ];
+        bindings.extend(media.bindings());
+        let verdict = media_duplicates::VERDICT;
         let inserted = db.sql(
-            "INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint, sealed_password, post_processing, posted_at, nested_parent)
-             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11
-             WHERE (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
+            &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
+                 (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
+             admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
+             INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
+                 sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
+             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
+             FROM admission WHERE duplicate <> 3
+             AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
                  AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
              AND (NOT ?10 OR NOT EXISTS (
                 SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
@@ -337,19 +367,16 @@ impl QueueCoordinator {
                 finished = NULL, name = excluded.name, category = excluded.category,
                 priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
                 sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
-                posted_at = excluded.posted_at, nested_parent = excluded.nested_parent
+                posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
+                media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
              WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
                 OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
                 AND (excluded.fingerprint IS NULL OR NOT EXISTS (
                     SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
                     AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
                     AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-                ))",
-            &[id.into(), job.name.as_str().into(), job.category.as_str().into(), job.priority.into(),
-              (job.bytes as f64).into(), job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-              job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-              job.post_processing.into(), (job.posted_at as f64).into(), u8::from(settings.reject_duplicate_names).into(),
-              parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
+                ))"),
+            &bindings,
         )?.run().await?;
         if !changed(inserted)? {
             if parent.is_none() && settings.backup_duplicate_indexes {
@@ -407,20 +434,12 @@ impl QueueCoordinator {
             Ok(notification) => statements.extend(notification),
             Err(_) => worker::console_error!("Could not record the job intake notification"),
         }
-        statements.push(
-            db.sql(
-                "UPDATE jobs SET state = ?, hidden = 0 WHERE id = ? AND state = 'ingesting'",
-                &[
-                    if job.priority == -2 {
-                        "paused"
-                    } else {
-                        "queued"
-                    }
-                    .into(),
-                    id.into(),
-                ],
-            )?,
-        );
+        statements.push(db.sql(
+            "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
+                 phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
+                 WHERE id = ?1 AND state = 'ingesting'",
+            &[id.into(), media_duplicates::HOLD_PHASE.into()],
+        )?);
         let mut results = db.0.batch(statements).await?;
         let added = changed(
             results
@@ -547,27 +566,45 @@ impl QueueCoordinator {
                 .fail_grab(db, &id, lease, "Could not store the NZB. Retry the grab.")
                 .await;
         }
-        let state = if job.priority == -2 {
-            "paused"
-        } else {
-            "queued"
-        };
-        let result = db.sql("UPDATE OR IGNORE jobs SET name = ?1, category = ?2, priority = ?3, bytes = ?4,
+        let media = settings.media_duplicates.intake(&job.name);
+        let mut bindings = vec![
+            job.name.as_str().into(),
+            job.category.as_str().into(),
+            job.priority.into(),
+            (job.bytes as f64).into(),
+            job.fingerprint
+                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+            job.sealed_password
+                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+            job.post_processing.into(),
+            (job.posted_at as f64).into(),
+            media_duplicates::HOLD_PHASE.into(),
+            id.as_str().into(),
+            lease.1.into(),
+            u8::from(settings.reject_duplicate_names).into(),
+            lease.0.into(),
+            key.as_str().into(),
+        ];
+        bindings.extend(media.bindings());
+        let verdict = media_duplicates::VERDICT;
+        let result = db.sql(&format!(
+            "WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
+                (VALUES (?10, NULL, ?15, ?16, ?17, ?18)),
+             admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
+             UPDATE OR IGNORE jobs SET name = ?1, category = ?2, priority = ?3, bytes = ?4,
                 fingerprint = ?5, sealed_password = coalesce(sealed_password, ?6), post_processing = ?7,
-                posted_at = ?8, state = ?9, phase = 'Waiting', grab_payload = NULL, grab_after = 0,
-                file_order = NULL, grab_index_key = ?14
-            WHERE id = ?10 AND state = 'ingesting' AND hidden = 0 AND grab_attempts = ?11 AND attempt = ?13
+                posted_at = ?8, state = iif(?3 = -2 OR duplicate = 2, 'paused', 'queued'),
+                phase = iif(duplicate = 2, ?9, 'Waiting'), grab_payload = NULL, grab_after = 0,
+                file_order = NULL, grab_index_key = ?14, media_key = admission.media_key,
+                media_revision = admission.media_revision, media_duplicate = duplicate
+            FROM admission
+            WHERE jobs.id = admission.id AND duplicate <> 3
+              AND jobs.state = 'ingesting' AND hidden = 0 AND grab_attempts = ?11 AND attempt = ?13
               AND (NOT ?12 OR NOT EXISTS (
                 SELECT 1 FROM jobs AS other WHERE other.id <> ?10 AND other.name = ?1 COLLATE NOCASE
                 AND other.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
                 AND (other.state <> 'ingesting' OR other.grab_payload IS NULL)
-              ))",
-            &[job.name.as_str().into(), job.category.as_str().into(), job.priority.into(), (job.bytes as f64).into(),
-                job.fingerprint.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-                job.sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-                job.post_processing.into(), (job.posted_at as f64).into(), state.into(),
-                id.as_str().into(), lease.1.into(), u8::from(settings.reject_duplicate_names).into(),
-                lease.0.into(), key.as_str().into()],
+              ))"), &bindings,
         )?.run().await?;
         if changed(result)? {
             let notice = async {
@@ -725,7 +762,9 @@ impl QueueCoordinator {
             self.cleanup(db, &job.id).await?;
         }
 
-        let grab_finished = self.grab(db, &settings).await?;
+        let media_ready =
+            !settings.media_duplicates.enabled() || media_duplicates::index_older_jobs(db).await?;
+        let grab_finished = media_ready && self.grab(db, &settings).await?;
         let history_limit = settings.history_max_entries;
         if history_limit > 0
             && (history_limit != self.applied_history_limit.get()
@@ -743,14 +782,20 @@ impl QueueCoordinator {
             .await?;
         }
         let pending_notifications = integrations::deliver(&self.env, db, &settings).await?;
-        let polled = integrations::poll(self, &self.env, db, &settings).await?;
-        let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
-            Ok(pending) => pending,
-            Err(_) => {
-                worker::console_error!("Could not scan the managed inbox");
-                self.wake(Duration::from_secs(120)).await?;
-                false
-            }
+        let (polled, inbox_pending) = if media_ready {
+            let polled = integrations::poll(self, &self.env, db, &settings).await?;
+            let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
+                Ok(pending) => pending,
+                Err(_) => {
+                    worker::console_error!("Could not scan the managed inbox");
+                    self.wake(Duration::from_secs(120)).await?;
+                    false
+                }
+            };
+            (polled, inbox_pending)
+        } else {
+            self.wake(Duration::from_secs(1)).await?;
+            (false, false)
         };
         let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
         let quota_reached = settings.monthly_quota_bytes != 0
@@ -919,11 +964,11 @@ impl QueueCoordinator {
                          SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state = 'completed'
                            AND parent.running = 1 AND parent.cleanup = 1 AND parent.output IS NULL
                        ) AS release FROM jobs WHERE nested_parent = ?1 AND state = 'ingesting'
-                     ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2, 'paused', 'queued'), 'deleted'),
+                     ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'), 'deleted'),
                        hidden = NOT intake.release, cleanup = NOT intake.release,
-                       phase = iif(intake.release, 'Waiting', 'Intake failed')
+                       phase = CASE WHEN NOT intake.release THEN 'Intake failed' WHEN media_duplicate = 2 THEN ?3 ELSE 'Waiting' END
                      FROM intake WHERE jobs.id = intake.id",
-                    &[job.id.as_str().into(), nested_jobs.into()],
+                    &[job.id.as_str().into(), nested_jobs.into(), media_duplicates::HOLD_PHASE.into()],
                 )?;
                 let parent = db.sql(
                     "WITH nested_ready AS MATERIALIZED (
