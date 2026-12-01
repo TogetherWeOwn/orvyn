@@ -68,6 +68,7 @@ pub struct ProviderPolicy {
     pub expires_at: Option<u64>,
     pub required: bool,
     pub outage_backoff_seconds: u16,
+    pub disable_penalties: bool,
 }
 
 impl Default for ProviderPolicy {
@@ -80,6 +81,29 @@ impl Default for ProviderPolicy {
             expires_at: None,
             required: false,
             outage_backoff_seconds: 0,
+            disable_penalties: false,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DownloadPolicy {
+    pub preflight: bool,
+    pub minimum_completion_percent: u8,
+    pub article_cache_mib: u8,
+    pub direct_decode: bool,
+    pub retry_delay_ms: u16,
+}
+
+impl Default for DownloadPolicy {
+    fn default() -> Self {
+        Self {
+            preflight: false,
+            minimum_completion_percent: 0,
+            article_cache_mib: 32,
+            direct_decode: true,
+            retry_delay_ms: 250,
         }
     }
 }
@@ -474,6 +498,8 @@ pub struct Settings {
     #[serde(default)]
     pub global_bytes_per_second: u32,
     #[serde(default)]
+    pub download: DownloadPolicy,
+    #[serde(default)]
     pub bandwidth_schedules: Vec<BandwidthSchedule>,
     #[serde(default)]
     pub propagation_delay_seconds: u32,
@@ -613,6 +639,7 @@ impl Default for Settings {
             queue_top_only: false,
             history_max_entries: 0,
             global_bytes_per_second: 0,
+            download: DownloadPolicy::default(),
             bandwidth_schedules: Vec::new(),
             propagation_delay_seconds: 0,
             max_job_bytes: 0,
@@ -811,6 +838,12 @@ impl Settings {
     pub fn validate(&self) -> std::result::Result<(), &'static str> {
         if !(2..=120).contains(&self.dashboard.refresh_seconds) {
             return Err("Dashboard refresh must be between 2 and 120 seconds");
+        }
+        if self.download.minimum_completion_percent > 100
+            || !(2..=32).contains(&self.download.article_cache_mib)
+            || self.download.retry_delay_ms > 30_000
+        {
+            return Err("Set minimum completion to 0–100%, article cache to 2–32 MiB and retry delay to 0–30,000 milliseconds");
         }
         if self.max_job_bytes > crate::api::MAX_SAFE_INTEGER {
             return Err("Enter a maximum job size from 0 to 9007199254740991 bytes");

@@ -441,6 +441,18 @@
               <input name="max_job_size" type="number" min="0" max="8388607.999999999" step="any" required>
               <small>Applies to uploads, URLs and RSS. Enter 0 for unlimited.</small>
             </label>
+            <label for="minimum-completion-percent">Minimum article completion (%)
+              <input id="minimum-completion-percent" name="minimum_completion_percent" type="number" min="0" max="100" required aria-describedby="minimum-completion-help">
+              <small id="minimum-completion-help">Stop when missing articles make this target unreachable. Enter 0 to disable the threshold.</small>
+            </label>
+            <label for="article-cache-mib">Article cache budget (MiB)
+              <input id="article-cache-mib" name="article_cache_mib" type="number" min="2" max="32" required>
+            </label>
+            <label for="retry-delay-ms">Article retry delay (milliseconds)
+              <input id="retry-delay-ms" name="retry_delay_ms" type="number" min="0" max="30000" required>
+            </label>
+            <label class="check" for="article-preflight"><input id="article-preflight" type="checkbox" name="article_preflight"> Check article availability before downloading</label>
+            <label class="check" for="direct-decode"><input id="direct-decode" type="checkbox" name="direct_decode"> Decode yEnc on article Workers</label>
             <label>Transfer quota (GiB)
               <input name="monthly_quota" type="number" min="0" max="8388607.999999999" step="any" required>
               <small>Hold new jobs after completed downloads reach this quota. Enter 0 for unlimited.</small>
@@ -811,6 +823,7 @@
         <label>Outage cooldown (seconds) <input name="outage_backoff_seconds" type="number" min="0" max="3600" value="0" required></label>
       </div>
       <label class="check"><input type="checkbox" name="required_provider"> Stop on provider outage</label>
+      <label class="check"><input type="checkbox" name="disable_penalties"> Skip automatic provider outage penalties</label>
       <fieldset class="choices mode">
         <legend>Transport</legend>
         <label><input type="radio" value="direct_tls" checked> Direct TLS</label>

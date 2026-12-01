@@ -68,6 +68,7 @@ parts.set("<policy-expired>", ["policy-expired.txt", empty]);
 parts.set("<policy-outage-required>", ["policy-outage-required.txt", empty]);
 parts.set("<policy-outage-optional>", ["policy-outage-optional.txt", empty]);
 parts.set("<policy-retry-limit>", ["policy-retry-limit.txt", empty]);
+parts.set("<download-raw>", ["raw.txt", Buffer.from("abc")]);
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
   parts.set(`<${segment}>`, ["cooldown.bin", Buffer.from([position]), position, cooldownSegments.length]);
@@ -205,6 +206,7 @@ let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
 const calls = [];
+const statCalls = [];
 const notifications = [];
 const throttleTimes = [];
 const rejectedFeedItems = [];
@@ -229,7 +231,25 @@ async function articles(request) {
   if (new URL(request.url).pathname === "/provider") {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
-  const { ids, server } = await request.json();
+  const { ids, server, stat } = await request.json();
+  if (stat || ids.includes("<download-raw>")) {
+    if (stat) for (const id of ids) statCalls.push([id, server]);
+    else for (const id of ids) calls.push([id, server]);
+    const body = Buffer.from("=ybegin line=128 size=3 name=raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1");
+    const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
+    const payloads = stat ? [] : [body];
+    const header = Buffer.from(JSON.stringify({
+      batch: {
+        articles: ids.map(() => stat ? null : body.length),
+        wire_bytes: stat ? 0 : body.length,
+        present,
+      },
+      counters: { bytes: stat ? 0 : body.length, articles_ok: 0, articles_missing: 0, errors: 0 },
+    }));
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(header.length);
+    return new Response(Buffer.concat([length, header, ...payloads]), { headers: { "x-raw-articles": "1" } });
+  }
   for (const id of ids) calls.push([id, server]);
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
   if (ids.includes("<rar-last>") && server === 1) {
@@ -1502,6 +1522,36 @@ try {
   assert.deepEqual((await api("/api/server-stats")).servers, [{
     host: "news.example.net", port: 563, bytes: 4_500_000_000, articles_ok: 42, articles_missing: 7, errors: 3,
   }]);
+  const defaultDownload = settings.download;
+  settings.download = {
+    preflight: true, minimum_completion_percent: 100, article_cache_mib: 2,
+    direct_decode: false, retry_delay_ms: 10,
+  };
+  settings.servers[1].policy.disable_penalties = true;
+  await saveSettings();
+  const downloadSettings = await api("/api/settings");
+  assert.deepEqual(downloadSettings.download, settings.download);
+  assert.equal(downloadSettings.servers[1].policy.disable_penalties, true);
+  assert.deepEqual((await arr("get_config", { section: "misc", keyword: "pre_check" })).config.misc, { pre_check: true });
+  const raw = await add("Raw decode", ["download-raw"], 0, "", { pp: "0" });
+  assert.equal((await finished(raw)).status, "Completed");
+  assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");
+  assert.deepEqual(statCalls.filter(([id]) => id === "<download-raw>"), [["<download-raw>", 1]]);
+  const missingPreflight = await add("Missing preflight", ["missing-preflight"], 0, "");
+  const failedPreflight = await finished(missingPreflight);
+  assert.equal(failedPreflight.status, "Failed");
+  assert.match(failedPreflight.fail_message, /completion threshold/);
+  assert.deepEqual(statCalls.filter(([id]) => id === "<missing-preflight>"), [
+    ["<missing-preflight>", 1], ["<missing-preflight>", 0],
+  ]);
+  assert.equal(calls.some(([id]) => id === "<missing-preflight>"), false);
+  settings.download.preflight = false;
+  await saveSettings();
+  const missingBody = await add("Missing without preflight", ["missing-body"], 0, "");
+  assert.match((await finished(missingBody)).fail_message, /completion threshold/);
+  settings.download = defaultDownload;
+  settings.servers[1].policy.disable_penalties = false;
+  await saveSettings();
   const secured = (await arr("addurl", {
     name: "https://index.example.net/Remote%20secured%20archive.nzb?token=signed%2Ba%26b",
     password: "fixture-pass", cat: "tv", priority: "-100", pp: "2",

@@ -1013,6 +1013,7 @@ function addServer(server) {
     }
     get("expires_at").value = server.policy.expires_at === null ? "" : new Date(server.policy.expires_at * 1000).toISOString().slice(0, 10);
     get("required_provider").checked = server.policy.required;
+    get("disable_penalties").checked = server.policy.disable_penalties;
     get("username").value = server.login.username;
     if (server.transport.mode === "socks5") {
       get("proxy_host").value = server.transport.proxy.host;
@@ -1108,6 +1109,11 @@ function fillSettings(config) {
   showServerEmpty();
   settings.elements.global_bandwidth.value = config.global_bytes_per_second / 1024;
   settings.elements.propagation_delay_seconds.value = config.propagation_delay_seconds;
+  for (const name of ["minimum_completion_percent", "article_cache_mib", "retry_delay_ms"]) {
+    settings.elements[name].value = config.download[name];
+  }
+  settings.elements.article_preflight.checked = config.download.preflight;
+  settings.elements.direct_decode.checked = config.download.direct_decode;
   settings.elements.max_job_size.value = config.max_job_bytes / 1024 ** 3;
   settings.elements.monthly_quota.value = config.monthly_quota_bytes / 1024 ** 3;
   settings.elements.quota_period.value = config.quota_period;
@@ -1190,6 +1196,7 @@ submit(settings, async () => {
         article_attempts: +val("article_attempts"), retention_days: +val("retention_days"),
         expires_at: val("expires_at") ? input(item, "expires_at").valueAsNumber / 1000 : null,
         required: input(item, "required_provider").checked,
+        disable_penalties: input(item, "disable_penalties").checked,
         outage_backoff_seconds: +val("outage_backoff_seconds"),
       },
       bytes_per_second: Math.round(+val("rate") * 1024), transport,
@@ -1202,6 +1209,13 @@ submit(settings, async () => {
     category_rules: readCategoryRules(),
     global_bytes_per_second: Math.round(+fields.get("global_bandwidth") * 1024),
     propagation_delay_seconds: +fields.get("propagation_delay_seconds"),
+    download: {
+      preflight: fields.has("article_preflight"),
+      minimum_completion_percent: +fields.get("minimum_completion_percent"),
+      article_cache_mib: +fields.get("article_cache_mib"),
+      direct_decode: fields.has("direct_decode"),
+      retry_delay_ms: +fields.get("retry_delay_ms"),
+    },
     max_job_bytes: Math.round(+fields.get("max_job_size") * 1024 ** 3),
     monthly_quota_bytes: Math.round(+fields.get("monthly_quota") * 1024 ** 3),
     quota_period: fields.get("quota_period"), quota_rollover_day: +fields.get("quota_rollover_day"),

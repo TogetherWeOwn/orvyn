@@ -41,6 +41,7 @@ pub const MAX_FILES: usize = 512;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
 const MAX_DOWNLOAD_STEPS: usize = 22_000;
+const PREFLIGHT_WINDOW: usize = 256;
 
 fn download_key(scope: &str) -> String {
     format!("_staging/{scope}/file")
@@ -70,6 +71,8 @@ struct Artifact {
 struct FilePlan {
     bytes: u64,
     hint: String,
+    #[serde(default)]
+    articles: usize,
     #[serde(default)]
     early_recovery: bool,
     #[serde(default)]
@@ -281,12 +284,30 @@ impl Pipeline {
                 .map(|file| FilePlan {
                     bytes: file.total_bytes(),
                     hint: subject_filename(&file.subject).unwrap_or_default().into(),
+                    articles: file.segments().len(),
                     early_recovery: true,
                     output_planning: true,
                     defer_parity: !settings.output.download_all_parity,
                     manual_order: context.file_order.is_some(),
                 })
                 .collect())
+        })
+        .await
+    }
+
+    async fn preflight(&self, number: usize, start: usize) -> Result<Option<usize>> {
+        self.phase("Checking article availability", async |context| {
+            let index = context.index().await?;
+            let file = index
+                .files()
+                .get(number)
+                .ok_or_else(|| error("missing indexed file"))?;
+            let segments = file.segments();
+            let window = segments
+                .get(start..(start + PREFLIGHT_WINDOW).min(segments.len()))
+                .ok_or_else(|| error("missing indexed articles"))?;
+            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            download::missing_articles(context, &self.env, &settings, file, window).await
         })
         .await
     }
@@ -335,7 +356,7 @@ impl Pipeline {
                 &self.env,
                 context,
                 file,
-                &settings.servers,
+                &settings,
                 (cursor, prior),
                 concurrent,
             )
@@ -528,7 +549,7 @@ impl Pipeline {
                 let settings = config::snapshot(&self.env, context.db, self.id.as_str()).await?;
                 for &number in remaining {
                     let file = &index.files()[number];
-                    let Some(probe) = download::probe_file(&self.env, context, file, &settings.servers, progress).await else {
+                    let Some(probe) = download::probe_file(&self.env, context, file, &settings, progress).await else {
                         return Ok(None);
                     };
                     let name = output_name(&probe.meta.name, Some(&file.subject));
@@ -1012,9 +1033,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     };
     let output_planning = sizes.first().is_some_and(|file| file.output_planning);
-    let policy = config::snapshot(&pipeline.env, &db, &pipeline.id)
-        .await?
-        .output;
+    let settings = config::snapshot(&pipeline.env, &db, &pipeline.id).await?;
+    let policy = settings.output;
     let plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
         direct::plan(&sizes)
             .into_iter()
@@ -1032,7 +1052,41 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
     }
+    let articles = primary.iter().map(|&index| sizes[index].articles).sum();
+    let minimum = settings.download.minimum_completion_percent;
     let mut state = DownloadState::default();
+    if settings.download.preflight {
+        state.steps = primary
+            .iter()
+            .map(|&index| sizes[index].articles.div_ceil(PREFLIGHT_WINDOW))
+            .sum();
+        if state.steps > MAX_DOWNLOAD_STEPS {
+            return Err(error("NZB exceeds the workflow step budget"));
+        }
+        let mut completion = Completion::new(articles, minimum.max(1));
+        for &index in &primary {
+            for start in (0..sizes[index].articles).step_by(PREFLIGHT_WINDOW) {
+                let Some(missing) = step_with_timeout(
+                    workflow,
+                    &format!("check articles {index} from {start}"),
+                    "7 days",
+                    {
+                        let pipeline = pipeline.clone();
+                        move || {
+                            let pipeline = pipeline.clone();
+                            async move { pipeline.preflight(index, start).await }
+                        }
+                    },
+                )
+                .await?
+                else {
+                    return Ok(cancelled);
+                };
+                completion.record(missing)?;
+            }
+        }
+    }
+    let mut completion = Completion::new(articles, minimum);
     let downloads = async {
         let result = download_batch(
             &pipeline,
@@ -1045,6 +1099,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 concurrent: !plans_empty,
                 early_recovery: early_recovery && policy.fast_fail && deferred.is_empty(),
                 abort_download_only: early_recovery && pp == 0,
+                completion: &mut completion,
             },
         )
         .await;
@@ -1151,6 +1206,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     concurrent: false,
                     early_recovery: false,
                     abort_download_only: false,
+                    completion: &mut Completion::new(0, 0),
                 },
             )
             .await?
@@ -1403,6 +1459,36 @@ struct Batch<'a> {
     concurrent: bool,
     early_recovery: bool,
     abort_download_only: bool,
+    completion: &'a mut Completion,
+}
+
+struct Completion {
+    missing: usize,
+    allowed_missing: usize,
+}
+
+impl Completion {
+    fn new(total: usize, minimum_percent: u8) -> Self {
+        let allowed_missing = if minimum_percent == 0 {
+            usize::MAX
+        } else {
+            total * usize::from(100 - minimum_percent) / 100
+        };
+        Self {
+            missing: 0,
+            allowed_missing,
+        }
+    }
+
+    fn record(&mut self, missing: usize) -> Result<()> {
+        self.missing += missing;
+        if self.missing > self.allowed_missing {
+            return Err(error(
+                "Too many missing articles to meet the completion threshold",
+            ));
+        }
+        Ok(())
+    }
 }
 
 async fn download_batch(
@@ -1420,6 +1506,7 @@ async fn download_batch(
         concurrent,
         early_recovery,
         abort_download_only,
+        completion,
     } = batch;
     for (position, &index) in order.iter().enumerate() {
         let file = &files[index];
@@ -1442,7 +1529,7 @@ async fn download_batch(
         for part in 1..=10_000u16 {
             state.steps += 1;
             if state.steps > MAX_DOWNLOAD_STEPS {
-                return Err(error("NZB exceeds the workflow multipart step budget"));
+                return Err(error("NZB exceeds the workflow step budget"));
             }
             // Low limits and scheduled pauses can extend the wall time of a multipart step.
             let Some(receipt) = step_with_timeout(
@@ -1484,6 +1571,7 @@ async fn download_batch(
             else {
                 return Ok(false);
             };
+            completion.record(receipt.cursor.missing_articles - cursor.missing_articles)?;
             cursor = receipt.cursor;
             digest = receipt.digest;
             if abort_download_only && cursor.partial {
