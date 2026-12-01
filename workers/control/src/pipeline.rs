@@ -993,17 +993,22 @@ impl Pipeline {
                 )?
                 .run()
                 .await?;
-            let (r2, s3);
-            let destination: WorkerDestination<'_> = match &settings.destination {
-                config::Destination::R2 => {
-                    r2 = R2Store(self.env.bucket("COMPLETED")?);
-                    Destination::R2(&r2)
-                }
-                config::Destination::S3 { external } => {
-                    s3 = S3Store::new(external.config().map_err(storage_error)?, WorkerHttp);
-                    Destination::ExternalS3(&s3)
-                }
-            };
+            let (r2, s3, current);
+            let destination: WorkerDestination<'_, crate::outbound::Client<'_>> =
+                match &settings.destination {
+                    config::Destination::R2 => {
+                        r2 = R2Store(self.env.bucket("COMPLETED")?);
+                        Destination::R2(&r2)
+                    }
+                    config::Destination::S3 { external } => {
+                        current = config::current(&self.env, context.db).await?;
+                        s3 = S3Store::new(
+                            external.config().map_err(storage_error)?,
+                            WorkerHttp(crate::outbound::Client::new(&current)),
+                        );
+                        Destination::ExternalS3(&s3)
+                    }
+                };
             let artifacts = if let Some(scope) = scope {
                 context.read_manifest(scope).await?
             } else {

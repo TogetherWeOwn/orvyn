@@ -143,6 +143,16 @@ using the feed rules below. Feed URLs, webhook URLs and the archive password lis
 in the encrypted configuration. Webhook receivers may receive a retry with the
 same `Idempotency-Key` header.
 
+The optional **Outbound proxy** routes RSS and Atom, URL grabs, indexer calls,
+webhooks, service notifications, the network self-test, and external S3 through
+SOCKS5. Usenet servers that use direct TLS inherit it. A server with its own
+SOCKS5 route keeps that route. Use a proxy you trust with its optional login.
+HTTPS integrations resolve through Cloudflare's public DNS resolver and tunnel
+to a public address. TLS verifies the original hostname and the integration's
+existing redirect policy still applies. If the proxy fails, those requests
+fail closed. Cloudflare Access verification and account analytics continue to
+use their existing Cloudflare control-plane routes.
+
 ## Staging and production releases
 
 The default Wrangler targets are the existing production services. Stage with

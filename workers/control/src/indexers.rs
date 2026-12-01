@@ -143,7 +143,12 @@ fn category(node: roxmltree::Node<'_, '_>, depth: u8) -> Option<Category> {
     })
 }
 
-async fn xml(indexer: &Indexer, operation: &str, search: Option<&Search>) -> Result<(Url, String)> {
+async fn xml(
+    http: outbound::Client<'_>,
+    indexer: &Indexer,
+    operation: &str,
+    search: Option<&Search>,
+) -> Result<(Url, String)> {
     timed(async {
         let mut url = indexer.url()?;
         {
@@ -159,7 +164,7 @@ async fn xml(indexer: &Indexer, operation: &str, search: Option<&Search>) -> Res
                 }
             }
         }
-        let (url, mut response) = outbound::get_with_origin(url.as_str(), Some(&url)).await?;
+        let (url, mut response) = http.get_with_origin(url.as_str(), Some(&url)).await?;
         let bytes = bounded(response.stream()?, MAX_RESPONSE).await?;
         let xml = String::from_utf8(bytes).map_err(|_| error("indexer response must be UTF-8"))?;
         Ok((url, xml))
@@ -173,8 +178,8 @@ struct Capabilities {
     categories: Vec<Category>,
 }
 
-async fn caps(indexer: &Indexer) -> Result<Capabilities> {
-    let (_, xml) = xml(indexer, "caps", None).await?;
+async fn caps(http: outbound::Client<'_>, indexer: &Indexer) -> Result<Capabilities> {
+    let (_, xml) = xml(http, indexer, "caps", None).await?;
     let document =
         roxmltree::Document::parse(&xml).map_err(|_| error("invalid capabilities XML"))?;
     let root = document.root_element();
@@ -205,8 +210,12 @@ async fn caps(indexer: &Indexer) -> Result<Capabilities> {
     })
 }
 
-async fn search(indexer: &Indexer, search: &Search) -> Result<(Vec<FeedItem>, u64)> {
-    let (url, xml) = xml(indexer, "search", Some(search)).await?;
+async fn search(
+    http: outbound::Client<'_>,
+    indexer: &Indexer,
+    search: &Search,
+) -> Result<(Vec<FeedItem>, u64)> {
+    let (url, xml) = xml(http, indexer, "search", Some(search)).await?;
     let items: Vec<_> = items(&xml, &url)?
         .into_iter()
         .filter(|item| Url::parse(&item.link).is_ok_and(|link| link.origin() == url.origin()))
@@ -234,17 +243,21 @@ async fn search_all<'a>(
     settings: &'a Settings,
     query: &Search,
 ) -> Vec<(&'a Indexer, Result<(Vec<FeedItem>, u64)>)> {
+    let http = outbound::Client::new(settings);
     stream::iter(settings.indexers.iter().filter(|indexer| indexer.enabled))
-        .map(|indexer| async move { (indexer, search(indexer, query).await) })
+        .map(|indexer| async move { (indexer, search(http, indexer, query).await) })
         .buffered(3)
         .collect()
         .await
 }
 
-async fn download(indexer: &Indexer, item: &FeedItem) -> Result<(String, Vec<u8>)> {
+async fn download(
+    http: outbound::Client<'_>,
+    indexer: &Indexer,
+    item: &FeedItem,
+) -> Result<(String, Vec<u8>)> {
     let origin = indexer.url()?;
-    timed(async { index_body(outbound::get_with_origin(&item.link, Some(&origin)).await?).await })
-        .await
+    timed(async { index_body(http.get_with_origin(&item.link, Some(&origin)).await?).await }).await
 }
 
 fn compat_search(params: &Params) -> Option<Search> {
@@ -327,6 +340,7 @@ fn compat_categories(categories: Vec<Category>) -> Vec<CompatCategory> {
 
 pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response> {
     let settings = config::current(env, db).await?;
+    let http = outbound::Client::new(&settings);
     let operation = arg(params, "name");
     if operation == "test_indexer" {
         let saved = settings
@@ -337,7 +351,7 @@ pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response>
         let key = arg(params, "api_key");
         let online = if host.is_empty() && key.is_empty() {
             match saved {
-                Some(indexer) => caps(indexer).await.is_ok(),
+                Some(indexer) => caps(http, indexer).await.is_ok(),
                 None => false,
             }
         } else {
@@ -362,7 +376,7 @@ pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response>
                 enabled: true,
                 notes: String::new(),
             };
-            validate(std::slice::from_ref(&indexer)).is_ok() && caps(&indexer).await.is_ok()
+            validate(std::slice::from_ref(&indexer)).is_ok() && caps(http, &indexer).await.is_ok()
         };
         let message = if online {
             "Connected"
@@ -377,7 +391,7 @@ pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response>
     if operation == "caps" {
         let enabled = settings.indexers.iter().filter(|indexer| indexer.enabled);
         let results: Vec<_> = stream::iter(enabled.clone())
-            .map(caps)
+            .map(|indexer| caps(http, indexer))
             .buffered(3)
             .collect()
             .await;
@@ -414,13 +428,13 @@ pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response>
         if id.len() != 43 {
             return failure("Select a release from search results", 400);
         }
-        let Ok((items, _)) = search(indexer, &query).await else {
+        let Ok((items, _)) = search(http, indexer, &query).await else {
             return failure("Could not refresh indexer results", 502);
         };
         let Some(item) = items.into_iter().find(|item| item.identity == id) else {
             return failure("Release is no longer in the search results", 404);
         };
-        let Ok((filename, bytes)) = download(indexer, &item).await else {
+        let Ok((filename, bytes)) = download(http, indexer, &item).await else {
             return failure("Could not download the selected NZB", 502);
         };
         let Ok((_, xml)) = crate::api::decode_index(filename, bytes) else {
@@ -460,6 +474,7 @@ pub async fn serve(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<R
         return failure("Indexer request exceeds the size limit", 413);
     };
     let settings = config::current(env, db).await?;
+    let http = outbound::Client::new(&settings);
     if path != "/api/indexers/caps" && !settings.enable_nzbsearch {
         return failure("Indexer search is disabled", 409);
     }
@@ -479,7 +494,7 @@ pub async fn serve(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<R
             else {
                 return failure("Unknown indexer", 404);
             };
-            match caps(indexer).await {
+            match caps(http, indexer).await {
                 Ok(response) => Response::from_json(&response),
                 Err(_) => failure("Could not read indexer capabilities", 502),
             }
@@ -527,13 +542,13 @@ pub async fn serve(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<R
             else {
                 return failure("Unknown or disabled indexer", 404);
             };
-            let Ok((items, _)) = search(indexer, &grab.search).await else {
+            let Ok((items, _)) = search(http, indexer, &grab.search).await else {
                 return failure("Could not refresh indexer results", 502);
             };
             let Some(item) = items.into_iter().find(|item| item.identity == grab.id) else {
                 return failure("Release is no longer in the search results", 404);
             };
-            let Ok((filename, bytes)) = download(indexer, &item).await else {
+            let Ok((filename, bytes)) = download(http, indexer, &item).await else {
                 return failure("Could not download the selected NZB", 502);
             };
             let category = if grab.job_category.is_empty() {

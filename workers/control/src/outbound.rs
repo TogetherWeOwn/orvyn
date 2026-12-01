@@ -1,7 +1,15 @@
 use url::{Host, Url};
-use worker::{Fetch, Request, RequestInit, RequestRedirect, Response, Result};
+use worker::{
+    js_sys::Uint8Array, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response,
+    Result,
+};
 
-use crate::error;
+use crate::{
+    config::{Proxy, Settings},
+    error,
+};
+
+mod proxy;
 
 fn public_https(url: &Url) -> bool {
     url.scheme() == "https"
@@ -31,33 +39,91 @@ pub fn selftest_url(host: &str) -> Option<Url> {
         .filter(public_https)
 }
 
-pub async fn get(value: &str) -> Result<(Url, Response)> {
-    get_with_origin(value, None).await
-}
+#[derive(Clone, Copy)]
+pub(crate) struct Client<'a>(Option<&'a Proxy>);
 
-pub async fn get_with_origin(value: &str, origin: Option<&Url>) -> Result<(Url, Response)> {
-    let mut url = Url::parse(value).map_err(|_| error("invalid HTTPS URL"))?;
-    for _ in 0..=4 {
-        if !public_https(&url) || origin.is_some_and(|origin| url.origin() != origin.origin()) {
-            return Err(error("URL must use public HTTPS"));
-        }
-        let mut init = RequestInit::new();
-        init.with_redirect(RequestRedirect::Manual);
-        let request = Request::new_with_init(url.as_str(), &init)?;
-        let response = Fetch::Request(request).send().await?;
-        if (300..400).contains(&response.status_code()) {
-            let location = response
-                .headers()
-                .get("location")?
-                .ok_or_else(|| error("missing redirect location"))?;
-            url = url
-                .join(&location)
-                .map_err(|_| error("invalid redirect location"))?;
-        } else if response.status_code() == 200 {
-            return Ok((url, response));
+impl<'a> Client<'a> {
+    pub fn new(settings: &'a Settings) -> Self {
+        Self(settings.outbound_proxy.as_ref())
+    }
+
+    pub async fn send(
+        self,
+        value: &str,
+        method: Method,
+        headers: Headers,
+        body: &[u8],
+    ) -> Result<Response> {
+        if let Some(proxy) = self.0 {
+            let url = Url::parse(value).map_err(|_| error("invalid HTTPS URL"))?;
+            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                return Err(error("proxy requests must use HTTPS"));
+            }
+            if matches!(url.host(), Some(Host::Domain(_))) && !public_https(&url) {
+                return Err(error("proxy requests must use a public HTTPS destination"));
+            }
+            proxy::send(proxy, &url, method, headers, body).await
         } else {
-            return Err(error("HTTPS request was rejected"));
+            direct(value, method, headers, body).await
         }
     }
-    Err(error("too many HTTPS redirects"))
+
+    pub async fn get(self, value: &str) -> Result<(Url, Response)> {
+        self.get_with_origin(value, None).await
+    }
+
+    pub async fn get_with_origin(
+        self,
+        value: &str,
+        origin: Option<&Url>,
+    ) -> Result<(Url, Response)> {
+        let mut url = Url::parse(value).map_err(|_| error("invalid HTTPS URL"))?;
+        for _ in 0..=4 {
+            if !public_https(&url) || origin.is_some_and(|origin| url.origin() != origin.origin()) {
+                return Err(error("URL must use public HTTPS"));
+            }
+            let response = self
+                .send(url.as_str(), Method::Get, Headers::new(), &[])
+                .await?;
+            if (300..400).contains(&response.status_code()) {
+                let location = response
+                    .headers()
+                    .get("location")?
+                    .ok_or_else(|| error("missing redirect location"))?;
+                url = url
+                    .join(&location)
+                    .map_err(|_| error("invalid redirect location"))?;
+            } else if response.status_code() == 200 {
+                return Ok((url, response));
+            } else {
+                return Err(error("HTTPS request was rejected"));
+            }
+        }
+        Err(error("too many HTTPS redirects"))
+    }
+}
+
+impl nzb_storage::workers::WorkerFetch for Client<'_> {
+    async fn send(
+        &self,
+        value: &str,
+        method: Method,
+        headers: Headers,
+        body: &[u8],
+    ) -> Result<Response> {
+        (*self).send(value, method, headers, body).await
+    }
+}
+
+async fn direct(value: &str, method: Method, headers: Headers, body: &[u8]) -> Result<Response> {
+    let mut init = RequestInit::new();
+    init.with_method(method)
+        .with_headers(headers)
+        .with_redirect(RequestRedirect::Manual);
+    if !body.is_empty() {
+        init.with_body(Some(Uint8Array::from(body).into()));
+    }
+    Fetch::Request(Request::new_with_init(value, &init)?)
+        .send()
+        .await
 }

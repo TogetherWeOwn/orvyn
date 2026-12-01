@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use worker::{
-    js_sys::{Reflect, Uint8Array},
-    Bucket, Fetch, Headers, Request, RequestInit, RequestRedirect,
-};
+use worker::{js_sys::Reflect, Bucket, Headers, Method, Response};
 
 use crate::{
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
@@ -15,7 +12,7 @@ use crate::{
     StagingStore, StorageError,
 };
 
-pub type WorkerDestination<'a> = Destination<'a, R2Store, S3Store<WorkerHttp>>;
+pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<H>>>;
 
 pub struct R2Store(pub Bucket);
 
@@ -217,9 +214,20 @@ fn invalid_record() -> StorageError {
     }
 }
 
-pub struct WorkerHttp;
+#[allow(async_fn_in_trait, reason = "Workers fetch futures are isolate-local")]
+pub trait WorkerFetch {
+    async fn send(
+        &self,
+        url: &str,
+        method: Method,
+        headers: Headers,
+        body: &[u8],
+    ) -> worker::Result<Response>;
+}
 
-impl S3Http for WorkerHttp {
+pub struct WorkerHttp<H>(pub H);
+
+impl<H: WorkerFetch> S3Http for WorkerHttp<H> {
     fn now(&self) -> DateTime<Utc> {
         DateTime::from_timestamp_millis(worker::Date::now().as_millis() as i64)
             .expect("JavaScript current date is representable")
@@ -251,16 +259,12 @@ impl S3Http for WorkerHttp {
                 .set("content-type", "application/xml")
                 .map_err(error)?;
         }
-        let mut init = RequestInit::new();
-        init.with_method(method)
-            .with_headers(headers)
-            .with_redirect(RequestRedirect::Manual);
-        // Fetch supplies Host from the signed URL.
-        if !request.body.is_empty() {
-            init.with_body(Some(Uint8Array::from(request.body).into()));
-        }
-        let request = Request::new_with_init(&request.url, &init).map_err(error)?;
-        let mut response = Fetch::Request(request).send().await.map_err(error)?;
+        // The transport supplies Host from the signed URL and keeps redirects manual.
+        let mut response = self
+            .0
+            .send(&request.url, method, headers, request.body)
+            .await
+            .map_err(error)?;
         let status = response.status_code();
         let etag = response.headers().get("etag").map_err(error)?;
         let mut body = Vec::new();
