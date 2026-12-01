@@ -10,6 +10,14 @@ crate-type = ["cdylib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+
+[build-dependencies]
+base64 = "0.22"
+sha2 = "0.11"
+
+[dev-dependencies]
+base64 = "0.22"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
@@ -40,7 +48,6 @@ nzb-transport = { path = "../../crates/transport" }
 nzb-unpack = { path = "../../crates/unpack" }
 serde-wasm-bindgen = "0.6"
 wasm-bindgen-futures = "0.4"
-sha2 = "0.11"
 subtle = "2"
 url = "2"
 wasm-bindgen = "0.2"

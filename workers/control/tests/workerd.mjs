@@ -830,9 +830,42 @@ try {
   assert.equal((await request("/", { assertion: serviceAssertion })).status, 200);
   const shell = await request("/");
   const policy = shell.headers.get("content-security-policy");
-  const nonce = policy.match(/'nonce-([^']+)'/)[1];
+  assert.match(policy, /script-src 'self' 'sha256-[A-Za-z0-9+/]+=*';/);
+  assert.doesNotMatch(policy, /nonce|strict-dynamic/);
   const html = await shell.text();
-  assert.ok(html.includes(`nonce="${nonce}" src="./app.js"`));
+  assert.doesNotMatch(html, /nonce/);
+  const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const inlineHash = createHash("sha256").update(inlineScript).digest("base64");
+  assert.ok(policy.includes(`'sha256-${inlineHash}'`), "CSP allows the rendered inline script");
+  const scriptPath = html.match(/src="\.(\/app\.[0-9a-f]{16}\.js)"/)[1];
+  const stylePath = html.match(/href="\.(\/app\.[0-9a-f]{16}\.css)"/)[1];
+  const catalogPath = `/translations/es.${html.match(/data-catalog-hash="([0-9a-f]{16})"/)[1]}.json`;
+  const etag = shell.headers.get("etag");
+  assert.match(etag, /^"[0-9a-f]{16}-[0-9a-f]{16}"$/);
+  assert.equal(shell.headers.get("cache-control"), "no-cache");
+  for (const ifNoneMatch of [etag, `W/${etag}`]) {
+    const revalidated = await request("/", { headers: { "If-None-Match": ifNoneMatch } });
+    assert.equal(revalidated.status, 304);
+    assert.equal(await revalidated.text(), "");
+    assert.equal(revalidated.headers.get("etag"), etag);
+    assert.equal(revalidated.headers.get("content-security-policy"), policy);
+    assert.equal(revalidated.headers.get("x-frame-options"), "DENY");
+  }
+  assert.equal((await request("/", { headers: { "If-None-Match": '"stale"' } })).status, 200);
+  assert.equal((await request("/", { assertion: null, headers: { "If-None-Match": etag } })).status, 401);
+  for (const path of [scriptPath, stylePath, catalogPath]) {
+    const hashed = await request(path);
+    assert.equal(hashed.status, 200, path);
+    assert.equal(hashed.headers.get("cache-control"), "private, max-age=31536000, immutable");
+    assert.equal((await request(path, { assertion: null })).status, 401);
+  }
+  const staleScript = await request("/app.0000000000000000.js");
+  assert.equal(staleScript.status, 200);
+  assert.equal(staleScript.headers.get("cache-control"), "no-store");
+  assert.equal(await staleScript.text(), await (await request(scriptPath)).text());
+  assert.equal((await request("/app.not-a-hash.js")).status, 404);
+  assert.equal((await request("/app.js")).headers.get("cache-control"), "no-cache");
+  assert.equal((await request("/api?mode=version")).headers.get("cache-control"), "no-store");
   const mount = "/fixture/downloads";
   assert.equal((await request(mount, { assertion: null, redirect: "manual" })).status, 401);
   const mountRedirect = await request(mount, { redirect: "manual" });
@@ -842,10 +875,14 @@ try {
   assert.equal((await request(`${mount}-other/api?mode=auth`)).status, 404);
   assert.equal((await request(`${mount}/api/jobs`)).status, 401);
   const mountedDashboard = await request(`${mount}/`);
-  assert.match(await mountedDashboard.text(), /src="\.\/app\.js"/);
-  assert.equal((await request(`${mount}/app.js`, { assertion: null })).status, 401);
+  assert.equal(await mountedDashboard.text(), html);
+  assert.equal(mountedDashboard.headers.get("etag"), etag);
+  assert.equal((await request(`${mount}${scriptPath}`, { assertion: null })).status, 401);
+  assert.equal((await request(`${mount}${scriptPath}`)).status, 200);
+  assert.equal((await request(`${mount}${stylePath}`)).status, 200);
   assert.equal((await request(`${mount}/app.js`)).status, 200);
   assert.equal((await request(`${mount}/app.css`)).status, 200);
+  assert.equal((await api(`${mount}${catalogPath}`)).Queue, "Cola");
   assert.equal((await api(`${mount}/api/media-client`)).api_path, `${mount}/api`);
   assert.equal((await api(`${mount}/api?mode=version`)).version, "4.5.0");
   assert.equal((await api(`${mount}/translations/es.json`)).Queue, "Cola");

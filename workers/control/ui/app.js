@@ -1,5 +1,7 @@
 const byId = (id) => document.getElementById(id);
 const appUrl = (path) => new URL(path.slice(1), import.meta.url);
+const catalogHash = document.documentElement.dataset.catalogHash;
+const spanishCatalogPath = catalogHash ? `/translations/es.${catalogHash}.json` : "/translations/es.json";
 const translatedAttributes = ["aria-label", "placeholder", "title", "alt"];
 const originalCopy = new WeakMap();
 let messages = {};
@@ -45,7 +47,7 @@ async function setLanguage(language) {
   const current = ++localeGeneration;
   try {
     if (language === "es") {
-      spanishCatalog ??= fetch(appUrl("/translations/es.json")).then((response) => {
+      spanishCatalog ??= fetch(appUrl(spanishCatalogPath)).then((response) => {
         if (!response.ok) throw new Error("Could not load the interface language.");
         return response.json();
       }).catch((error) => {

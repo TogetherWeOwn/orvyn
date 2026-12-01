@@ -5,7 +5,7 @@ use worker::Result;
 
 use super::{archive_enabled, group_archives, Archive, Artifact, Pipeline, Unpack, WorkflowStep};
 use crate::{
-    config, error,
+    error,
     output::{PasswordAction, Policy},
     runtime::step_with_timeout,
 };
@@ -117,7 +117,7 @@ impl Pipeline {
                         .read_checkpoint(&format!("{target}s{}", position - 1))
                         .await?
                 };
-                let settings = config::snapshot(context.env, context.db, context.id).await?;
+                let settings = context.settings()?;
                 Ok((state, settings.output))
             })
             .await?

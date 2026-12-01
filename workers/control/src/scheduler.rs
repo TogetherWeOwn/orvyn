@@ -232,18 +232,21 @@ pub async fn save(
         != 0)
 }
 
+/// Applies due scheduled actions. Returns the delay until the next action and
+/// whether any action was applied in this call.
 pub async fn run(
     db: &Db,
     env: &Env,
     now: u64,
     settings: &mut Settings,
     sealed: Option<String>,
-) -> Result<Option<u64>> {
+) -> Result<(Option<u64>, bool)> {
     let Some(mut sealed) =
         sealed.filter(|_| settings.scheduled_actions.iter().any(|rule| rule.enabled))
     else {
-        return Ok(None);
+        return Ok((None, false));
     };
+    let mut applied = false;
     let state = state(db).await?;
     let mut cursor = state.scheduled_minute;
     let minute = now / MINUTE_MS;
@@ -258,7 +261,7 @@ pub async fn run(
         .min()
     {
         if due > minute {
-            return Ok(Some(due * MINUTE_MS - now));
+            return Ok((Some(due * MINUTE_MS - now), applied));
         }
         let actions: Vec<_> = settings
             .scheduled_actions
@@ -267,15 +270,16 @@ pub async fn run(
             .map(|rule| rule.action.clone())
             .collect();
         let next = apply(db, env, settings, &sealed, cursor, due, &actions).await?;
+        applied = true;
         let Some(next) = next else {
             *settings = config::current(env, db).await?;
-            return Ok(Some(100));
+            return Ok((Some(100), true));
         };
         sealed = next;
         cursor = due as i64;
         from = due + 1;
     }
-    Ok(None)
+    Ok((None, applied))
 }
 
 async fn apply(

@@ -98,7 +98,7 @@ impl Pipeline {
                 .job(context.id)
                 .await?
                 .ok_or_else(|| error("missing job"))?;
-            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let settings = context.settings()?;
             let policy = &settings.output;
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);

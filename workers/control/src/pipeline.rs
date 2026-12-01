@@ -22,7 +22,7 @@ use worker::{Delay, Env, Result};
 
 use crate::{
     config,
-    db::{Db, FinalJournal, Journal},
+    db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
     runtime::{step, step_with_timeout, WorkflowStep},
     staging,
@@ -40,6 +40,8 @@ pub(crate) use publication::root_path;
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
+/// How often a running phase checks whether its job is being cancelled.
+const CANCEL_WATCH_SECONDS: u64 = 10;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
 const MAX_DOWNLOAD_STEPS: usize = 22_000;
@@ -153,9 +155,26 @@ pub struct Phase<'a> {
     pub cancel: CancellationToken,
     store: R2Store,
     env: &'a Env,
+    snapshot: Option<String>,
+    live: std::cell::RefCell<Option<LiveControls>>,
 }
 
 impl Phase<'_> {
+    /// The job's configuration snapshot, read when the phase started. A job's
+    /// snapshot does not change while it holds the queue slot.
+    pub fn settings(&self) -> Result<config::Settings> {
+        config::decode(self.env, self.snapshot.clone())
+    }
+
+    pub fn snapshot_digest(&self) -> Option<String> {
+        self.snapshot.as_deref().map(config::digest)
+    }
+
+    /// The live controls read with the phase, handed out once.
+    pub fn take_live(&self) -> Option<LiveControls> {
+        self.live.borrow_mut().take()
+    }
+
     fn journal(&self) -> Journal<'_> {
         Journal {
             db: self.db,
@@ -232,11 +251,17 @@ impl Pipeline {
                 | "Publishing"
                 | "Retaining failed repair files"
         );
-        let active = loop {
-            let active = db
-                .job(&self.id)
+        // Ordinary phases record their name in the same statement that reads the
+        // job, its snapshot and the live download controls.
+        let records_phase = !post_processing && name != "Publishing";
+        // Counters left by an earlier download in this isolate are written once due.
+        crate::download::flush_stats(&db, false).await;
+        let claimed = loop {
+            let claimed = db
+                .claim_phase(&self.id, records_phase.then_some(name))
                 .await?
                 .ok_or_else(|| error("job unavailable"))?;
+            let active = &claimed.job;
             if active.state == "cancelling" {
                 return Ok(None);
             }
@@ -244,7 +269,7 @@ impl Pipeline {
                 return Err(error("waiting for the job to regain the queue slot"));
             }
             if !post_processing || !crate::scheduler::post_processing_paused(&db).await? {
-                break active;
+                break claimed;
             }
             if active.phase != "Waiting for post-processing" {
                 db.progress(&self.id, "Waiting for post-processing", active.done_bytes)
@@ -256,6 +281,11 @@ impl Pipeline {
             ))
             .await;
         };
+        let ClaimedPhase {
+            job: active,
+            snapshot,
+            live,
+        } = claimed;
         crate::meter::started(active.attempt);
         if post_processing {
             use crate::notifications::{events, Kind};
@@ -270,7 +300,7 @@ impl Pipeline {
             if !db.begin_publication(&self.id).await? {
                 return Ok(None);
             }
-        } else {
+        } else if !records_phase {
             db.progress(&self.id, name, active.done_bytes).await?;
         }
         let context = Phase {
@@ -281,16 +311,18 @@ impl Pipeline {
             cancel: CancellationToken::new(),
             store: R2Store(self.env.bucket("STAGING")?),
             env: &self.env,
+            snapshot,
+            live: std::cell::RefCell::new(Some(live)),
         };
         let watch = async {
             loop {
                 Delay::from(crate::runtime::poll_interval(
                     &self.env,
-                    Duration::from_secs(5),
+                    Duration::from_secs(CANCEL_WATCH_SECONDS),
                 ))
                 .await;
-                if let Ok(Some(job)) = db.job(&self.id).await {
-                    if job.state == "cancelling" {
+                if let Ok(Some(state)) = db.job_state(&self.id).await {
+                    if state == "cancelling" {
                         context.cancel.cancel();
                         break;
                     }
@@ -301,6 +333,8 @@ impl Pipeline {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
+        // A failed or cancelled step may be retried in another isolate.
+        crate::download::flush_stats(&db, cancelled || result.is_err()).await;
         if cancelled {
             Ok(None)
         } else {
@@ -314,7 +348,7 @@ impl Pipeline {
             if index.files().len() > MAX_FILES {
                 return Err(error("NZB contains too many files"));
             }
-            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let settings = context.settings()?;
             Ok(index
                 .files()
                 .iter()
@@ -344,7 +378,7 @@ impl Pipeline {
             let window = segments
                 .get(start..(start + PREFLIGHT_WINDOW).min(segments.len()))
                 .ok_or_else(|| error("missing indexed articles"))?;
-            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let settings = context.settings()?;
             download::missing_articles(context, &self.env, &settings, file, window).await
         })
         .await
@@ -388,7 +422,7 @@ impl Pipeline {
                 .files()
                 .get(number)
                 .ok_or_else(|| error("missing indexed file"))?;
-            let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+            let settings = context.settings()?;
             let offset = cursor.offset;
             let data = download::next_part(
                 &self.env,
@@ -585,7 +619,7 @@ impl Pipeline {
             // Read only the first article of each pending file when an abort is possible.
             if !remaining.is_empty() {
                 let index = context.index().await?;
-                let settings = config::snapshot(&self.env, context.db, self.id.as_str()).await?;
+                let settings = context.settings()?;
                 for &number in remaining {
                     let file = &index.files()[number];
                     let Some(probe) = download::probe_file(&self.env, context, file, &settings, progress).await else {
@@ -610,7 +644,7 @@ impl Pipeline {
     ) -> Result<Option<Verified>> {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
-            let settings = config::snapshot(context.env, context.db, context.id).await?;
+            let settings = context.settings()?;
             let policy = settings.output;
             let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<String, ParityGroup>::new();
@@ -878,7 +912,7 @@ impl Pipeline {
                     Unpack::Rar(plan, _) => &plan.archive.prefix,
                 };
                 let index = context.index().await?;
-                let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+                let settings = context.settings()?;
                 let password = context.db.archive_password(&self.env, &self.id).await?;
                 let mut seen = BTreeSet::new();
                 let mut passwords = index
@@ -1003,7 +1037,7 @@ impl Pipeline {
                 .job(&self.id)
                 .await?
                 .ok_or_else(|| error("missing job"))?;
-            let settings = config::snapshot(&self.env, context.db, &self.id).await?;
+            let settings = context.settings()?;
             crate::history::record_destination(
                 &self.env,
                 context.db,

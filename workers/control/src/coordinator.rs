@@ -717,12 +717,13 @@ impl QueueCoordinator {
     }
 
     async fn tick(&self, db: &Db) -> Result<bool> {
-        let sealed = config::sealed_current(db).await?;
+        let probe = Probe::read(db).await?;
+        let sealed = probe.sealed.clone();
         let mut settings = config::decode(&self.env, sealed.clone())?;
         let schedule_time = worker::Date::now().as_millis();
-        if let Some(wait) =
-            crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?
-        {
+        let (wait, scheduled) =
+            crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?;
+        if let Some(wait) = wait {
             self.wake(Duration::from_millis(
                 wait.saturating_sub(
                     worker::Date::now()
@@ -733,36 +734,56 @@ impl QueueCoordinator {
             ))
             .await?;
         }
-        db.prepare(
-            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
+        // Each step below runs only when the probe, or an earlier step of this
+        // tick, shows it has work. `touched` records job changes made by this tick;
+        // applied scheduled actions can change any job or queue control.
+        let mut touched = scheduled;
+        if probe.stale_intake != 0 || touched {
+            touched |= changed(
+                db.prepare(
+                    "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
             AND grab_payload IS NULL AND created < unixepoch() - 600
             AND (nested_parent IS NULL OR NOT EXISTS (
                 SELECT 1 FROM jobs AS parent WHERE parent.id = jobs.nested_parent
                     AND parent.finished IS NULL AND parent.cleanup = 0
                     AND parent.state IN ('active', 'paused', 'queued', 'cancelling')
             ))",
-        )
-        .run()
-        .await?;
+                )
+                .run()
+                .await?,
+            )?;
+        }
         #[derive(Deserialize)]
         struct Cleaning {
             id: String,
         }
-        let cleaning: Vec<Cleaning> = db
-            .prepare(
+        let cleaning: Vec<Cleaning> = if probe.cleanup != 0 || touched {
+            db.prepare(
                 "SELECT id FROM jobs WHERE cleanup = 1 ORDER BY running DESC, sequence LIMIT 8",
             )
             .all()
             .await?
-            .results()?;
+            .results()?
+        } else {
+            Vec::new()
+        };
         for job in &cleaning {
             self.cleanup(db, &job.id).await?;
         }
-        let removing_outputs = crate::history::clean_pending(&self.env, db, &settings).await?;
+        touched |= !cleaning.is_empty();
+        let removing_outputs = if probe.outputs_due != 0 || touched {
+            crate::history::clean_pending(&self.env, db, &settings).await?
+        } else {
+            false
+        };
+        touched |= removing_outputs;
 
         let media_ready =
             !settings.media_duplicates.enabled() || media_duplicates::index_older_jobs(db).await?;
-        let grab_finished = media_ready && self.grab(db, &settings).await?;
+        let grabs = media_ready && (probe.grabs != 0 || touched);
+        let grab_finished = grabs && self.grab(db, &settings).await?;
+        // A grab claims or fails an ingesting job even when it reports no result.
+        touched |= grabs;
         let history_limit = settings.history_max_entries;
         if history_limit > 0
             && (history_limit != self.applied_history_limit.get()
@@ -772,21 +793,40 @@ impl QueueCoordinator {
             db.retain_history(history_limit).await?;
         }
         self.applied_history_limit.set(history_limit);
-        if let Some(until) = db.pause_until().await? {
+        // Applied scheduled actions can change the pause state and speed limit.
+        let control = if scheduled {
+            let (paused, limit, until) =
+                futures_util::try_join!(db.paused(), db.speed_limit(), db.pause_until())?;
+            (paused, limit, until)
+        } else {
+            (probe.paused != 0, probe.speed_limit, probe.pause_until)
+        };
+        let (manual_pause, limit, pause_until) = control;
+        if let Some(until) = pause_until {
             let now = worker::Date::now().as_millis();
             self.wake(Duration::from_millis(
                 (until * 1_000).saturating_sub(now).max(100),
             ))
             .await?;
         }
-        let pending_notifications = integrations::deliver(&self.env, db, &settings).await?;
+        let pending_notifications = if probe.deliveries != 0 || touched {
+            integrations::deliver(&self.env, db, &settings).await?
+        } else {
+            false
+        };
         let (polled, inbox_pending) = if media_ready {
             let polled = integrations::poll(self, &self.env, db, &settings).await?;
             let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
-                Ok(pending) => pending,
+                Ok(scanned) => {
+                    // A scanned page may have added jobs even when it was the last one.
+                    touched |= scanned.is_some();
+                    scanned.unwrap_or(false)
+                }
                 Err(_) => {
                     worker::console_error!("Could not scan the managed inbox");
                     self.wake(Duration::from_secs(120)).await?;
+                    // A failed scan may have added jobs before it stopped.
+                    touched = true;
                     false
                 }
             };
@@ -795,7 +835,7 @@ impl QueueCoordinator {
             self.wake(Duration::from_secs(1)).await?;
             (false, false)
         };
-        let (manual_pause, limit) = futures_util::try_join!(db.paused(), db.speed_limit())?;
+        touched |= polled || inbox_pending;
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
             && crate::scheduler::quota_bytes(db, &settings).await? >= settings.monthly_quota_bytes;
@@ -813,8 +853,9 @@ impl QueueCoordinator {
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
         let paused = manual_pause || bandwidth.paused;
+        let observed = events::watches_queue(&settings);
         let observation = async {
-            if events::watches_queue(&settings) {
+            if observed {
                 if let Some(sealed) = config::sealed_current(db).await? {
                     let busy = db.count(false, &JobFilters::default()).await? != 0;
                     let no_providers = !settings.servers.iter().any(|server| server.enabled);
@@ -833,10 +874,17 @@ impl QueueCoordinator {
         if observation.is_err() {
             worker::console_error!("Could not record the queue notification state");
         }
-        self.deliver_service_notifications();
-        let active = if let Some(active) = db.active().await? {
+        if probe.service_notifications != 0 || touched || observed {
+            self.deliver_service_notifications();
+        }
+        let active = match probe.active {
+            Some(active) if !touched => Some(active),
+            _ if touched => db.active().await?,
+            _ => None,
+        };
+        let active = if let Some(active) = active {
             Some(active)
-        } else if bandwidth.paused {
+        } else if bandwidth.paused || (probe.queued == 0 && !touched) {
             None
         } else {
             db.sql(
@@ -864,7 +912,7 @@ impl QueueCoordinator {
                 .await?;
             Ok(true)
         } else {
-            if !bandwidth.paused && delay != 0 {
+            if !bandwidth.paused && delay != 0 && (probe.queued != 0 || touched) {
                 let next: Option<u64> = db.sql(
                     "SELECT posted_at FROM jobs WHERE state = 'queued' AND started = 0 AND posted_at > ?1
                         AND (NOT ?2 OR priority = 2)
@@ -876,10 +924,14 @@ impl QueueCoordinator {
                     self.wake(Duration::from_millis(wait)).await?;
                 }
             }
-            let ingesting = db
-                .prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
-                .first::<String>(Some("id"))
-                .await?;
+            let ingesting = if touched {
+                db.prepare("SELECT id FROM jobs WHERE state = 'ingesting' LIMIT 1")
+                    .first::<String>(Some("id"))
+                    .await?
+                    .is_some()
+            } else {
+                probe.ingesting != 0
+            };
             if bandwidth.paused
                 && !manual_pause
                 && db.count(false, &JobFilters::default()).await? != 0
@@ -893,7 +945,7 @@ impl QueueCoordinator {
             }
             Ok(!cleaning.is_empty()
                 || removing_outputs
-                || ingesting.is_some()
+                || ingesting
                 || pending_notifications
                 || polled
                 || inbox_pending)
@@ -1303,6 +1355,93 @@ impl QueueCoordinator {
             .await?;
         }
         Ok(false)
+    }
+}
+
+/// What the queue has to do, read in one statement at the start of a tick.
+struct Probe {
+    sealed: Option<String>,
+    paused: u8,
+    pause_until: Option<u64>,
+    speed_limit: Option<i64>,
+    stale_intake: u8,
+    grabs: u8,
+    ingesting: u8,
+    cleanup: u8,
+    outputs_due: u8,
+    queued: u8,
+    deliveries: u8,
+    service_notifications: u8,
+    active: Option<Job>,
+}
+
+impl Probe {
+    async fn read(db: &Db) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Row {
+            probe_sealed: Option<String>,
+            probe_paused: Option<u8>,
+            probe_pause_until: Option<u64>,
+            probe_speed_limit: Option<i64>,
+            probe_stale_intake: u8,
+            probe_grabs: u8,
+            probe_ingesting: u8,
+            probe_cleanup: u8,
+            probe_outputs_due: u8,
+            probe_queued: u8,
+            probe_deliveries: u8,
+            probe_service_notifications: u8,
+            id: Option<String>,
+        }
+        let result = db
+            .prepare(
+                "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS probe_sealed,
+                (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
+                    FROM queue_control WHERE id = 1) AS probe_paused,
+                (SELECT pause_until FROM queue_control
+                    WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS probe_pause_until,
+                (SELECT speed_limit FROM queue_control WHERE id = 1) AS probe_speed_limit,
+                EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting' AND grab_payload IS NULL
+                    AND created < unixepoch() - 600) AS probe_stale_intake,
+                EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting'
+                    AND grab_payload IS NOT NULL) AS probe_grabs,
+                EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting') AS probe_ingesting,
+                EXISTS (SELECT 1 FROM jobs WHERE cleanup = 1) AS probe_cleanup,
+                EXISTS (SELECT 1 FROM jobs WHERE remove_output_after <= unixepoch()) AS probe_outputs_due,
+                EXISTS (SELECT 1 FROM jobs WHERE state = 'queued' AND cleanup = 0) AS probe_queued,
+                EXISTS (SELECT 1 FROM webhook_deliveries
+                    UNION ALL SELECT 1 FROM notification_outbox) AS probe_deliveries,
+                EXISTS (SELECT 1 FROM service_notifications WHERE finished = 0)
+                    AS probe_service_notifications,
+                active.*
+             FROM (SELECT 1) LEFT JOIN (SELECT * FROM jobs WHERE running = 1 LIMIT 1) AS active",
+            )
+            .all()
+            .await?;
+        let row = result
+            .results::<Row>()?
+            .pop()
+            .ok_or_else(|| error("missing queue probe"))?;
+        let active = if row.id.is_some() {
+            result.results::<Job>()?.pop()
+        } else {
+            None
+        };
+        Ok(Self {
+            sealed: row.probe_sealed,
+            paused: row.probe_paused.unwrap_or(0),
+            pause_until: row.probe_pause_until,
+            speed_limit: row.probe_speed_limit,
+            stale_intake: row.probe_stale_intake,
+            grabs: row.probe_grabs,
+            ingesting: row.probe_ingesting,
+            cleanup: row.probe_cleanup,
+            outputs_due: row.probe_outputs_due,
+            queued: row.probe_queued,
+            deliveries: row.probe_deliveries,
+            service_notifications: row.probe_service_notifications,
+            active,
+        })
     }
 }
 

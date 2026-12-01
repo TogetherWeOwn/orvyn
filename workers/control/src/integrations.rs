@@ -699,6 +699,9 @@ pub async fn poll(
     db: &Db,
     settings: &Settings,
 ) -> Result<bool> {
+    if !settings.feeds.iter().any(|feed| feed.enabled) {
+        return Ok(false);
+    }
     // Claim the latest interval boundary to catch up if its cron wake was missed.
     // An explicit poll sets next_poll to zero, which is due at any time.
     let interval = u32::from(settings.feed_poll_minutes.max(15)) * 60;

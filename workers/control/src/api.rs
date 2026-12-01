@@ -22,7 +22,7 @@ use crate::{
     download::{self, ProviderAction},
     error, integrations, output, permissions,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
-    staging,
+    staging, ui_assets,
 };
 
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,19 +82,17 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
                         login_id.to_owned(),
                     ));
                 }
-                return dashboard(env);
+                return dashboard(&req, env);
             }
-            "/app.js" => {
-                return asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../ui/app.js"),
-                )
+            path => {
+                if let Some((asset, cache_control)) = ui_assets::route(path) {
+                    let mut response = Response::ok(asset.body())?;
+                    let headers = response.headers_mut();
+                    headers.set("content-type", asset.content_type())?;
+                    headers.set("cache-control", cache_control)?;
+                    return Ok(response);
+                }
             }
-            "/app.css" => return asset("text/css; charset=utf-8", include_str!("../ui/app.css")),
-            "/translations/es.json" => {
-                return asset("application/json; charset=utf-8", crate::locale::SPANISH)
-            }
-            _ => {}
         }
     }
     if path != "/api" && !path.starts_with("/api/") {
@@ -237,29 +235,22 @@ fn base_path(env: &Env) -> Result<String> {
     Ok(path)
 }
 
-fn dashboard(env: &Env) -> Result<Response> {
-    let mut entropy = [0; 18];
-    getrandom::fill(&mut entropy).map_err(|_| error("Could not create CSP nonce"))?;
-    let nonce = URL_SAFE_NO_PAD.encode(entropy);
-    let mut response = Response::from_html(
-        include_str!("../ui/index.html")
-            .replace("{{csp_nonce}}", &nonce)
-            .replace("{{app_name}}", &escape(&brand(env))),
-    )?;
-    response.headers_mut().set(
+fn dashboard(req: &Request, env: &Env) -> Result<Response> {
+    let app_name = escape(&brand(env));
+    let etag = ui_assets::etag(&app_name);
+    let if_none_match = req.headers().get("if-none-match")?;
+    let mut response = if ui_assets::not_modified(if_none_match.as_deref(), &etag) {
+        Response::empty()?.with_status(304)
+    } else {
+        Response::from_html(ui_assets::render(&app_name))?
+    };
+    let headers = response.headers_mut();
+    headers.set(
         "content-security-policy",
-        &format!(
-            "default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'self'; \
-             connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
-             form-action 'self'; require-trusted-types-for 'script'"
-        ),
+        ui_assets::CONTENT_SECURITY_POLICY,
     )?;
-    Ok(response)
-}
-
-fn asset(content_type: &str, text: &str) -> Result<Response> {
-    let mut response = Response::ok(text)?;
-    response.headers_mut().set("content-type", content_type)?;
+    headers.set("etag", &etag)?;
+    headers.set("cache-control", ui_assets::REVALIDATE)?;
     Ok(response)
 }
 
@@ -1834,6 +1825,20 @@ impl JobQuery {
         })
     }
 
+    fn statements(&self, db: &Db, history: bool) -> Result<[worker::D1PreparedStatement; 2]> {
+        Ok([
+            db.list_statement(
+                history,
+                self.start,
+                self.limit,
+                &self.filters,
+                self.sort,
+                self.descending,
+            )?,
+            db.count_statement(history, &self.filters)?,
+        ])
+    }
+
     async fn page(&self, db: &Db, history: bool) -> Result<(Vec<Job>, u64)> {
         futures_util::try_join!(
             db.list(
@@ -1869,25 +1874,21 @@ async fn jobs(
     else {
         return failure("Invalid queue or history filters", 400);
     };
-    let settings = config::current(env, db).await?;
-    let all_jobs = JobFilters::default();
-    let (
-        (queue, queue_total),
-        (history, history_total),
-        (stats, paused, metrics),
-        manual_pause,
-        bandwidth,
-        recent_completed,
-        pause_until,
-    ) = futures_util::try_join!(
-        queue.page(db, false),
-        history.page(db, true),
-        queue_metrics(db, &settings, &all_jobs),
-        db.paused(),
-        config::live_bandwidth(env, db),
-        db.recent_completed(),
-        db.pause_until(),
-    )?;
+    let view = db
+        .dashboard(queue.statements(db, false)?, history.statements(db, true)?)
+        .await?;
+    let settings = config::decode(env, view.sealed)?;
+    let manual_pause = view.paused;
+    let bandwidth = settings.bandwidth(view.speed_limit, worker::Date::now().as_millis());
+    let (stats, paused, metrics) =
+        queue_fields(&settings, view.stats, manual_pause, view.speed_limit);
+    let (queue, queue_total, history, history_total) = (
+        view.queue,
+        view.queue_total,
+        view.history,
+        view.history_total,
+    );
+    let (recent_completed, pause_until) = (view.recent_completed, view.pause_until);
     Response::from_json(&json!({
         "app_name": brand(env), "version": API_VERSION, "access": access.status(),
         "paused": manual_pause, "effective_pause": paused, "bandwidth": bandwidth,
@@ -1962,8 +1963,17 @@ async fn queue_metrics(
     settings: &Settings,
     filters: &JobFilters,
 ) -> Result<(QueueStats, bool, serde_json::Map<String, Value>)> {
-    let (mut stats, manual_pause, limit) =
+    let (stats, manual_pause, limit) =
         futures_util::try_join!(db.queue_stats(filters), db.paused(), db.speed_limit())?;
+    Ok(queue_fields(settings, stats, manual_pause, limit))
+}
+
+fn queue_fields(
+    settings: &Settings,
+    mut stats: QueueStats,
+    manual_pause: bool,
+    limit: Option<i64>,
+) -> (QueueStats, bool, serde_json::Map<String, Value>) {
     let Bandwidth {
         bytes_per_second,
         percent,
@@ -2008,7 +2018,7 @@ async fn queue_metrics(
     ]
     .into_iter()
     .collect();
-    Ok((stats, paused, fields))
+    (stats, paused, fields)
 }
 
 async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
