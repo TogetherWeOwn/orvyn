@@ -2218,7 +2218,10 @@ try {
     assert.ok(Array.isArray((await arr("warnings", { name: "show" })).warnings));
     assert.deepEqual(await arr("warnings", { name: "clear" }), { warnings: [] });
     assert.equal((await arr("config", { name: "create_backup" })).result, true);
-    await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...inputConfig, notifications: [] }) });
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({
+      ...inputConfig, notifications: [], monthly_quota_bytes: 0,
+    }) });
+    assert.equal((await api("/api/settings")).monthly_quota_bytes, 0);
   }
 
   await api("/api/settings", { method: "PUT", body: JSON.stringify({
