@@ -15,57 +15,22 @@ pub struct Transfer {
     pub failed: u32,
 }
 
-/// Transfer counters added up across article batches.
-#[derive(Clone, Copy, Default)]
-pub struct TransferTotals {
-    pub bytes: u64,
-    pub tried: u64,
-    pub failed: u64,
-}
-
-impl TransferTotals {
-    pub fn add(&mut self, transfer: Transfer) {
-        self.bytes = self.bytes.saturating_add(transfer.bytes.into());
-        self.tried = self.tried.saturating_add(transfer.tried.into());
-        self.failed = self.failed.saturating_add(transfer.failed.into());
-    }
-}
-
-impl From<Transfer> for TransferTotals {
-    fn from(transfer: Transfer) -> Self {
-        let mut totals = Self::default();
-        totals.add(transfer);
-        totals
-    }
-}
-
-/// Start of the current UTC day in Unix seconds, the key of `server_transfer_daily`.
-pub fn utc_day(now_ms: u64) -> u64 {
-    now_ms / 86_400_000 * 86_400
-}
-
-/// Adds transfer totals to the UTC day (Unix seconds) in which they happened.
-pub async fn record(
-    db: &Db,
-    host: &str,
-    port: u16,
-    day: u64,
-    transfer: TransferTotals,
-) -> Result<()> {
+pub async fn record(db: &Db, host: &str, port: u16, transfer: Transfer) -> Result<()> {
     if transfer.tried == 0 && transfer.bytes == 0 {
         return Ok(());
     }
     db.sql(
-        "INSERT INTO server_transfer_daily VALUES (?1, ?2, ?6, ?3, ?4, ?5)
-        ON CONFLICT (host, port, day) DO UPDATE SET bytes = bytes + excluded.bytes,
-            tried = tried + excluded.tried, failed = failed + excluded.failed",
+        &format!(
+            "INSERT INTO server_transfer_daily VALUES (?1, ?2, {TODAY}, ?3, ?4, ?5)
+            ON CONFLICT (host, port, day) DO UPDATE SET bytes = bytes + excluded.bytes,
+                tried = tried + excluded.tried, failed = failed + excluded.failed"
+        ),
         &[
             host.into(),
             port.into(),
-            (transfer.bytes as f64).into(),
-            (transfer.tried as f64).into(),
-            (transfer.failed as f64).into(),
-            (day as f64).into(),
+            transfer.bytes.into(),
+            transfer.tried.into(),
+            transfer.failed.into(),
         ],
     )?
     .run()

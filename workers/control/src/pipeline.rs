@@ -311,6 +311,8 @@ impl Pipeline {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
+        // A failed or cancelled step may be retried in another isolate.
+        crate::download::flush_stats(&db, cancelled || result.is_err()).await;
         if cancelled {
             Ok(None)
         } else {
