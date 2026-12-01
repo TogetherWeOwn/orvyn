@@ -609,7 +609,10 @@ const controlModules = [
   ...await modules(root, "entry.mjs"),
 ];
 const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
-const logCanaries = [syntheticSecret, key, configKey, validAssertion, analyticsToken, inputConfig.servers[1].login.password];
+const logCanaries = [
+  syntheticSecret, key, configKey, validAssertion, analyticsToken,
+  inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
+];
 const observations = [];
 let secretLogged = false;
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -3174,6 +3177,7 @@ try {
   })).nzo_ids[0];
   assert.match((await finished(quotaWave)).fail_message, /provider errors prevented confirming/);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(restoreTransfer) });
+  assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   process.stdout.write("Provider quota, counters, TLS and same-tier routing fixtures passed\n");
   process.stdout.write("workerd smoke passed\n");
 } finally {

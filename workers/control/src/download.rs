@@ -393,17 +393,18 @@ pub async fn provider_command(
     init.with_method(Method::Post)
         .with_headers(observability::headers()?)
         .with_body(Some(body.into()));
-    let response = env
+    let mut response = env
         .service("ARTICLES")?
         .fetch("https://articles.internal/provider", Some(init))
         .await?;
-    if response.status_code() >= 400
-        && !response
-            .headers()
-            .get("content-type")?
-            .is_some_and(|content_type| content_type.starts_with("application/json"))
-    {
-        return crate::api::failure("Provider operation failed", response.status_code());
+    let status = response.status_code();
+    if status >= 400 {
+        let body = response.json::<serde_json::Value>().await.ok();
+        let message = body
+            .as_ref()
+            .and_then(|body| body["error"].as_str())
+            .unwrap_or("Provider operation failed");
+        return crate::api::failure(message, status);
     }
     // Service binding responses have immutable headers. The public Worker adds
     // its security headers before returning this response.

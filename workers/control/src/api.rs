@@ -65,7 +65,7 @@ pub(crate) fn error_outcome(
         .headers_mut()
         .set(HEADER, context.reference().as_str())?;
     if status < 400 {
-        context.failure(class);
+        context.failure_status(status, class);
     }
     Ok(response)
 }

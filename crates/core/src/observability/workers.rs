@@ -125,7 +125,11 @@ impl Observation {
     }
 
     pub fn failure(&self, class: &'static str) {
-        self.emit(500, Some(class), self.job_ref.as_ref(), None);
+        self.failure_status(500, class);
+    }
+
+    pub fn failure_status(&self, status: u16, class: &'static str) {
+        self.emit(status, Some(class), self.job_ref.as_ref(), None);
     }
 
     fn emit(
@@ -152,7 +156,7 @@ impl Observation {
         };
         let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
         if let Ok(value) = serde::Serialize::serialize(&event, &serializer) {
-            if status >= 400 {
+            if error_class.is_some() {
                 web_sys::console::error_1(&value);
             } else {
                 web_sys::console::log_1(&value);

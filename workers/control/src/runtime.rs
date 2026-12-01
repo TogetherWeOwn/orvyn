@@ -226,6 +226,9 @@ fn traced_failure(context: &Observation, message: &str) -> worker::Error {
 pub fn safe_failure(message: &str) -> String {
     let message = message.strip_prefix("Error: ").unwrap_or(message);
     let (_, message) = split_failure(message);
+    let message = message
+        .strip_prefix("storage backend download articles failed: ")
+        .unwrap_or(message);
     match message {
         "job unavailable"
         | "waiting for the job to regain the queue slot"
@@ -249,10 +252,14 @@ pub fn safe_failure(message: &str) -> String {
         | "repaired file checksum did not match"
         | "invalid archive or checksum"
         | "Archive read failed"
+        | "ZIP extraction or checksum verification failed"
         | "Pipeline step failed" => message.into(),
         message if message.starts_with("SFV checksum mismatch") => "SFV checksum mismatch".into(),
         message if message.starts_with("invalid archive:") => "invalid archive or checksum".into(),
-        message if message.starts_with("archive I/O:") => "Archive read failed".into(),
+        message if message.starts_with("archive I/O failed:") => "Archive read failed".into(),
+        message if message.starts_with("ZIP extraction failed:") => {
+            "ZIP extraction or checksum verification failed".into()
+        }
         message if message.starts_with("PAR2 repair needs ") => {
             "PAR2 repair needs more recovery data".into()
         }
