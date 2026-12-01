@@ -824,7 +824,7 @@ try {
   for (const path of [scriptPath, stylePath, catalogPath]) {
     const hashed = await request(path);
     assert.equal(hashed.status, 200, path);
-    assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(hashed.headers.get("cache-control"), "private, max-age=31536000, immutable");
     assert.equal((await request(path, { assertion: null })).status, 401);
   }
   const staleScript = await request("/app.0000000000000000.js");

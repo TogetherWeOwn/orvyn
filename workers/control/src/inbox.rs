@@ -47,14 +47,16 @@ struct Page {
     lease: u64,
 }
 
+/// Scans one inbox page when a scan is due. Returns `None` when no page was
+/// scanned, otherwise whether more pages remain.
 pub async fn scan(
     queue: &QueueCoordinator,
     env: &Env,
     db: &Db,
     settings: &Settings,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let Some(inbox) = &settings.inbox else {
-        return Ok(false);
+        return Ok(None);
     };
     let page: Option<Page> = db
         .sql(
@@ -67,7 +69,7 @@ pub async fn scan(
         .first(None)
         .await?;
     let Some(page) = page else {
-        return Ok(false);
+        return Ok(None);
     };
     let bucket = env.bucket("STAGING")?;
     let mut list = bucket.list().prefix(&inbox.prefix).limit(12);
@@ -175,7 +177,7 @@ pub async fn scan(
     )?
     .run()
     .await?;
-    Ok(more)
+    Ok(Some(more))
 }
 
 async fn ignore(db: &Db, id: &str) -> Result<()> {

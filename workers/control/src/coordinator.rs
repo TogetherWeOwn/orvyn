@@ -719,11 +719,10 @@ impl QueueCoordinator {
         let probe = Probe::read(db).await?;
         let sealed = probe.sealed.clone();
         let mut settings = config::decode(&self.env, sealed.clone())?;
-        let scheduled = settings.scheduled_actions.iter().any(|rule| rule.enabled);
         let schedule_time = worker::Date::now().as_millis();
-        if let Some(wait) =
-            crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?
-        {
+        let (wait, scheduled) =
+            crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?;
+        if let Some(wait) = wait {
             self.wake(Duration::from_millis(
                 wait.saturating_sub(
                     worker::Date::now()
@@ -735,9 +734,10 @@ impl QueueCoordinator {
             .await?;
         }
         // Each step below runs only when the probe, or an earlier step of this
-        // tick, shows it has work. `touched` records job changes made by this tick.
-        let mut touched = false;
-        if probe.stale_intake != 0 {
+        // tick, shows it has work. `touched` records job changes made by this tick;
+        // applied scheduled actions can change any job or queue control.
+        let mut touched = scheduled;
+        if probe.stale_intake != 0 || touched {
             touched |= changed(
                 db.0.prepare(
                     "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1 WHERE state = 'ingesting'
@@ -779,9 +779,10 @@ impl QueueCoordinator {
 
         let media_ready =
             !settings.media_duplicates.enabled() || media_duplicates::index_older_jobs(db).await?;
-        let grab_finished = media_ready && probe.grabs != 0 && self.grab(db, &settings).await?;
+        let grabs = media_ready && (probe.grabs != 0 || touched);
+        let grab_finished = grabs && self.grab(db, &settings).await?;
         // A grab claims or fails an ingesting job even when it reports no result.
-        touched |= media_ready && probe.grabs != 0;
+        touched |= grabs;
         let history_limit = settings.history_max_entries;
         if history_limit > 0
             && (history_limit != self.applied_history_limit.get()
@@ -791,7 +792,7 @@ impl QueueCoordinator {
             db.retain_history(history_limit).await?;
         }
         self.applied_history_limit.set(history_limit);
-        // Scheduled actions can change the pause state and speed limit in this tick.
+        // Applied scheduled actions can change the pause state and speed limit.
         let control = if scheduled {
             let (paused, limit, until) =
                 futures_util::try_join!(db.paused(), db.speed_limit(), db.pause_until())?;
@@ -815,10 +816,16 @@ impl QueueCoordinator {
         let (polled, inbox_pending) = if media_ready {
             let polled = integrations::poll(self, &self.env, db, &settings).await?;
             let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
-                Ok(pending) => pending,
+                Ok(scanned) => {
+                    // A scanned page may have added jobs even when it was the last one.
+                    touched |= scanned.is_some();
+                    scanned.unwrap_or(false)
+                }
                 Err(_) => {
                     worker::console_error!("Could not scan the managed inbox");
                     self.wake(Duration::from_secs(120)).await?;
+                    // A failed scan may have added jobs before it stopped.
+                    touched = true;
                     false
                 }
             };

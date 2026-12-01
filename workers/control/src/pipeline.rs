@@ -241,6 +241,8 @@ impl Pipeline {
         // Ordinary phases record their name in the same statement that reads the
         // job, its snapshot and the live download controls.
         let records_phase = !post_processing && name != "Publishing";
+        // Counters left by an earlier download in this isolate are written once due.
+        crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
                 .claim_phase(&self.id, records_phase.then_some(name))

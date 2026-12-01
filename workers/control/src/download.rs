@@ -94,6 +94,18 @@ pub(crate) async fn flush_stats(db: &Db, force: bool) {
     }
 }
 
+/// The caller's live-configuration digest, when its read is recent enough to
+/// stand in for a fresh one. Batches retried for a long time read D1 again.
+fn recent_live(batch: &Batch) -> Option<&str> {
+    let age = worker::Date::now()
+        .as_millis()
+        .saturating_sub(batch.live_read_at);
+    batch
+        .live
+        .as_deref()
+        .filter(|_| batch.live_read_at != 0 && age < CONTROL_REFRESH_MS)
+}
+
 fn rate_sample_due(id: &str, now: u64) -> bool {
     RATE_SAMPLED.with_borrow_mut(|(job, sampled)| {
         if job == id && now.saturating_sub(*sampled) < RATE_SAMPLE_MS {
@@ -144,9 +156,12 @@ struct Batch {
     /// and the provider object reuse a configuration they already decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<String>,
-    /// Digest of the live configuration the caller last read.
+    /// Digest of the live configuration the caller last read, and when it read it.
+    /// A provider reuses its decoded copy only while that read is recent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live: Option<String>,
+    #[serde(default)]
+    live_read_at: u64,
     /// The caller aggregates per-server counters itself and wants them returned.
     #[serde(default)]
     return_counters: bool,
@@ -385,7 +400,7 @@ pub struct ProviderConnections {
     idle: RefCell<Vec<IdleSession>>,
     /// Transfer counters for servers without a transfer quota, written at most
     /// every `STATS_FLUSH_MS`. Quota servers are written with every batch.
-    transfers: RefCell<BTreeMap<(String, u16), crate::provider_usage::TransferTotals>>,
+    transfers: RefCell<BTreeMap<TransferKey, crate::provider_usage::TransferTotals>>,
     transfers_flushed: Cell<u64>,
 }
 
@@ -424,7 +439,7 @@ impl DurableObject for ProviderConnections {
         let db = Db::new(&self.env)?;
         let (snapshot, current) = futures_util::try_join!(
             config::cached_snapshot(&self.env, &db, &batch.job, batch.snapshot.as_deref()),
-            config::cached_current(&self.env, &db, batch.live.as_deref()),
+            config::cached_current(&self.env, &db, recent_live(&batch)),
         )?;
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
@@ -434,6 +449,12 @@ impl DurableObject for ProviderConnections {
         if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             self.close_idle(server);
             return Ok(Response::empty()?.with_status(204));
+        }
+        if live.policy.quota_bytes != 0 {
+            // Usage buffered while this server had no quota counts toward it now.
+            let buffered = self
+                .take_transfers(|(host, port, _)| *port == live.port && *host == live.host_key());
+            record_transfers(&db, buffered).await?;
         }
         if live.policy.quota_bytes != 0
             && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
@@ -496,6 +517,7 @@ impl DurableObject for ProviderConnections {
                     &db,
                     &server.host_key(),
                     server.port,
+                    crate::provider_usage::utc_day(worker::Date::now().as_millis()),
                     transfer.into(),
                 )
                 .await?;
@@ -532,9 +554,13 @@ impl DurableObject for ProviderConnections {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        let pending = self.take_transfers();
-        if !pending.is_empty() {
-            record_transfers(&Db::new(&self.env)?, pending).await;
+        let pending = self.take_transfers(|_| true);
+        if !pending.is_empty()
+            && record_transfers(&Db::new(&self.env)?, pending)
+                .await
+                .is_err()
+        {
+            worker::console_warn!("Could not record provider transfer usage");
         }
         let now = worker::Date::now().as_millis();
         let next = {
@@ -549,24 +575,31 @@ impl DurableObject for ProviderConnections {
     }
 }
 
+/// Server host key, port and the UTC day (Unix seconds) a transfer happened in.
+type TransferKey = (String, u16, u64);
+
 async fn record_transfers(
     db: &Db,
-    pending: BTreeMap<(String, u16), crate::provider_usage::TransferTotals>,
-) {
-    for ((host, port), totals) in pending {
-        if crate::provider_usage::record(db, &host, port, totals)
-            .await
-            .is_err()
-        {
-            worker::console_warn!("Could not record provider transfer usage");
-        }
+    pending: BTreeMap<TransferKey, crate::provider_usage::TransferTotals>,
+) -> Result<()> {
+    for ((host, port, day), totals) in pending {
+        crate::provider_usage::record(db, &host, port, day, totals).await?;
     }
+    Ok(())
 }
 
 impl ProviderConnections {
-    fn take_transfers(&self) -> BTreeMap<(String, u16), crate::provider_usage::TransferTotals> {
-        self.transfers_flushed.set(worker::Date::now().as_millis());
-        std::mem::take(&mut *self.transfers.borrow_mut())
+    /// Removes and returns the buffered transfer totals whose key matches.
+    fn take_transfers(
+        &self,
+        matches: impl Fn(&TransferKey) -> bool,
+    ) -> BTreeMap<TransferKey, crate::provider_usage::TransferTotals> {
+        let mut transfers = self.transfers.borrow_mut();
+        let (taken, kept) = std::mem::take(&mut *transfers)
+            .into_iter()
+            .partition(|(key, _)| matches(key));
+        *transfers = kept;
+        taken
     }
 
     async fn add_transfer(
@@ -574,21 +607,29 @@ impl ProviderConnections {
         server: &config::Server,
         transfer: crate::provider_usage::Transfer,
     ) -> Result<()> {
+        let now = worker::Date::now().as_millis();
         let first = {
             let mut transfers = self.transfers.borrow_mut();
             let first = transfers.is_empty();
             transfers
-                .entry((server.host_key(), server.port))
+                .entry((
+                    server.host_key(),
+                    server.port,
+                    crate::provider_usage::utc_day(now),
+                ))
                 .or_default()
                 .add(transfer);
             first
         };
-        let now = worker::Date::now().as_millis();
         if now.saturating_sub(self.transfers_flushed.get()) >= STATS_FLUSH_MS {
-            let pending = self.take_transfers();
-            let db = Db::new(&self.env)?;
-            self.state
-                .wait_until(async move { record_transfers(&db, pending).await });
+            self.transfers_flushed.set(now);
+            let pending = self.take_transfers(|_| true);
+            if record_transfers(&Db::new(&self.env)?, pending)
+                .await
+                .is_err()
+            {
+                worker::console_warn!("Could not record provider transfer usage");
+            }
         } else if first {
             // Write the remainder after the last batch even if no batch follows.
             self.schedule_idle_alarm(now + STATS_FLUSH_MS).await?;
@@ -1154,6 +1195,7 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         live: source.live.clone(),
+        live_read_at: source.live_read_at,
         return_counters: !source.stat,
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
@@ -1326,8 +1368,9 @@ struct ArticleSource<'a> {
     next_peer: usize,
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
-    /// Digest of the live configuration last read, sent with each article batch.
+    /// Digest of the live configuration last read and when, sent with each article batch.
     live: Option<String>,
+    live_read_at: u64,
     /// Controls read with the phase, used for the first check.
     seed: Option<crate::db::LiveControls>,
 }
@@ -1344,6 +1387,7 @@ impl ArticleSource<'_> {
                 .map_err(|_| download_error("could not read the bandwidth limit"))?,
         };
         self.live = live.sealed.as_deref().map(config::digest);
+        self.live_read_at = live.read_at;
         let settings = config::decode_cached(self.env, "live", live.sealed)
             .map_err(|_| download_error("could not read the bandwidth limit"))?;
         let bandwidth = settings.bandwidth(live.speed_limit, now);
@@ -1909,13 +1953,11 @@ pub async fn next_part(
             }),
     };
     let mut body = Vec::with_capacity(PART_SIZE);
-    let done = download
-        .append(&mut body)
-        .await
-        .map_err(|err| error(err.to_string()))?;
-    if done {
-        flush_stats(context.db, true).await;
-    }
+    let appended = download.append(&mut body).await;
+    // A finished, failed or cancelled file writes its counters now; a later part
+    // of the same file can still add to them.
+    flush_stats(context.db, !matches!(appended, Ok(false))).await;
+    let done = appended.map_err(|err| error(err.to_string()))?;
     Ok(Data {
         cursor: download.cursor,
         body,
@@ -1945,6 +1987,7 @@ impl<'a> ArticleSource<'a> {
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             live: None,
+            live_read_at: 0,
             seed: context.take_live(),
         })
     }

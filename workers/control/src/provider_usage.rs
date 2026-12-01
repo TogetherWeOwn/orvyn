@@ -39,22 +39,33 @@ impl From<Transfer> for TransferTotals {
     }
 }
 
-pub async fn record(db: &Db, host: &str, port: u16, transfer: TransferTotals) -> Result<()> {
+/// Start of the current UTC day in Unix seconds, the key of `server_transfer_daily`.
+pub fn utc_day(now_ms: u64) -> u64 {
+    now_ms / 86_400_000 * 86_400
+}
+
+/// Adds transfer totals to the UTC day (Unix seconds) in which they happened.
+pub async fn record(
+    db: &Db,
+    host: &str,
+    port: u16,
+    day: u64,
+    transfer: TransferTotals,
+) -> Result<()> {
     if transfer.tried == 0 && transfer.bytes == 0 {
         return Ok(());
     }
     db.sql(
-        &format!(
-            "INSERT INTO server_transfer_daily VALUES (?1, ?2, {TODAY}, ?3, ?4, ?5)
-            ON CONFLICT (host, port, day) DO UPDATE SET bytes = bytes + excluded.bytes,
-                tried = tried + excluded.tried, failed = failed + excluded.failed"
-        ),
+        "INSERT INTO server_transfer_daily VALUES (?1, ?2, ?6, ?3, ?4, ?5)
+        ON CONFLICT (host, port, day) DO UPDATE SET bytes = bytes + excluded.bytes,
+            tried = tried + excluded.tried, failed = failed + excluded.failed",
         &[
             host.into(),
             port.into(),
             (transfer.bytes as f64).into(),
             (transfer.tried as f64).into(),
             (transfer.failed as f64).into(),
+            (day as f64).into(),
         ],
     )?
     .run()

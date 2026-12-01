@@ -16,7 +16,8 @@ pub const CONTENT_SECURITY_POLICY: &str = concat!(
 );
 
 /// Fingerprinted URL whose content matches this build.
-pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+/// `private`: assets sit behind the Access check, so shared caches must not keep them.
+pub const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 /// The page shell and unfingerprinted URLs that pages cached before fingerprinting use.
 pub const REVALIDATE: &str = "no-cache";
 /// Fingerprint from another build, seen while a deploy rolls out.
