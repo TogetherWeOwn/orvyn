@@ -28,6 +28,47 @@ struct Term {
     factors: Vec<u16>,
 }
 
+#[derive(Clone, Copy)]
+struct ReadRange<'a> {
+    key: &'a str,
+    offset: u64,
+    length: usize,
+}
+
+impl ReadRange<'_> {
+    fn extend(&mut self, next: Self) -> bool {
+        if self.key != next.key
+            || self.offset.checked_add(self.length as u64) != Some(next.offset)
+            || next.length > MAX_STRIPE_BYTES - self.length
+        {
+            return false;
+        }
+        self.length += next.length;
+        true
+    }
+
+    async fn read(self, store: &impl RangeStore, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        let bytes = store.read_range(self.key, self.offset, self.length).await?;
+        if bytes.len() != self.length {
+            return Err(Error::Invalid("short repair input range"));
+        }
+        Ok(bytes)
+    }
+}
+
+impl Term {
+    fn range(&self) -> ReadRange<'_> {
+        ReadRange {
+            key: &self.key,
+            offset: self.offset,
+            length: self.bytes,
+        }
+    }
+}
+
 /// Linear combinations over an independent byte range. Each input is read
 /// once and contributes to every requested output in this stripe. The result
 /// concatenates the equal-width outputs in request order.
@@ -53,11 +94,7 @@ impl StripeJob {
         {
             return Err(Error::Invalid("repair stripe layout"));
         }
-        let mut output = vec![0; self.length * self.outputs];
         for term in &self.terms {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled.into());
-            }
             if term.bytes == 0
                 || term.bytes > self.length
                 || !term.key.starts_with("_staging/")
@@ -66,15 +103,33 @@ impl StripeJob {
             {
                 return Err(Error::Invalid("repair stripe input"));
             }
-            let data = store.read_range(&term.key, term.offset, term.bytes).await?;
-            if data.len() != term.bytes {
-                return Err(Error::Invalid("short repair stripe input"));
-            }
-            for (part, &factor) in output.chunks_exact_mut(self.length).zip(&term.factors) {
-                if factor != 0 {
-                    mul_add(part, &data, factor);
+        }
+
+        let mut output = vec![0; self.length * self.outputs];
+        let mut terms = self.terms.as_slice();
+        while let Some((first, rest)) = terms.split_first() {
+            // A stripe can cover hundreds of consecutive small PAR2 blocks.
+            let mut range = first.range();
+            let mut count = 1;
+            for term in rest {
+                if !range.extend(term.range()) {
+                    break;
                 }
+                count += 1;
             }
+            let data = range.read(store, cancel).await?;
+            let (batch, remaining) = terms.split_at(count);
+            let mut data = data.as_slice();
+            for term in batch {
+                let (input, rest) = data.split_at(term.bytes);
+                for (part, &factor) in output.chunks_exact_mut(self.length).zip(&term.factors) {
+                    if factor != 0 {
+                        mul_add(part, input, factor);
+                    }
+                }
+                data = rest;
+            }
+            terms = remaining;
         }
         Ok(output)
     }
@@ -380,7 +435,7 @@ impl<'a> RepairPlan<'a> {
             let mut full = Md5::new();
             let mut prefix = Md5::new();
             let mut verified_bytes = 0u64;
-            let input = stream::iter(0..file.slices.len())
+            let mut ranges = (0..file.slices.len())
                 .flat_map(|index| {
                     let size = (file.length - index as u64 * block_size).min(block_size);
                     let block = &self.blocks[start + index];
@@ -397,23 +452,25 @@ impl<'a> RepairPlan<'a> {
                             (scratch.artifact.key(), 0, Some((scratch, slot))),
                         )
                     };
-                    stream::iter(stripe_ranges(size, width).map(move |(offset, length)| {
+                    stripe_ranges(size, width).map(move |(offset, length)| {
                         let position = source.2.map_or(source.1 + offset, |(scratch, slot)| {
                             scratch.offset(slot, offset)
                         });
-                        (source.0, position, length)
-                    }))
+                        ReadRange {
+                            key: source.0,
+                            offset: position,
+                            length,
+                        }
+                    })
                 })
-                .map(|(key, offset, length)| async move {
-                    if cancel.is_cancelled() {
-                        return Err(StorageError::Cancelled.into());
-                    }
-                    let bytes = store.read_range(key, offset, length).await?;
-                    if bytes.len() != length {
-                        return Err(Error::Invalid("short repaired file range"));
-                    }
-                    Ok(bytes)
-                })
+                .peekable();
+            let merged = std::iter::from_fn(|| {
+                let mut range = ranges.next()?;
+                while ranges.next_if(|next| range.extend(*next)).is_some() {}
+                Some(range)
+            });
+            let input = stream::iter(merged)
+                .map(|range| range.read(store, cancel))
                 .buffered(ASSEMBLY_READS)
                 .chain(stream::once(async { Ok(Vec::new()) }))
                 .map(|chunk| {
@@ -614,5 +671,54 @@ fn mul_add(output: &mut [u8], data: &[u8], factor: u16) {
         let [lo, hi] = result.to_le_bytes();
         out[0] ^= lo;
         out[1] ^= hi;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct Ranges<'a> {
+        data: &'a [u8],
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl RangeStore for Ranges<'_> {
+        async fn read_range(
+            &self,
+            _key: &str,
+            offset: u64,
+            length: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            self.reads.borrow_mut().push((offset, length));
+            let start = offset as usize;
+            Ok(self.data[start..start + length].to_vec())
+        }
+    }
+
+    #[test]
+    fn adjacent_stripe_terms_share_a_read_without_changing_their_weights() {
+        let store = Ranges {
+            data: &[0x35, 0x11, 0x72, 0xa2, 0, 0, 0x40, 0x12],
+            reads: RefCell::default(),
+        };
+        let job = StripeJob {
+            length: 2,
+            outputs: 2,
+            terms: [(0, [1, 0]), (2, [0, 1]), (6, [1, 1])]
+                .into_iter()
+                .map(|(offset, factors)| Term {
+                    key: "_staging/archive".into(),
+                    offset,
+                    bytes: 2,
+                    factors: factors.into(),
+                })
+                .collect(),
+        };
+        let output =
+            futures_executor::block_on(job.execute(&store, &CancellationToken::new())).unwrap();
+        assert_eq!(output, [0x75, 0x03, 0x32, 0xb0]);
+        assert_eq!(*store.reads.borrow(), [(0, 4), (6, 2)]);
     }
 }

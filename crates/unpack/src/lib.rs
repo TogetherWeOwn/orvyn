@@ -259,23 +259,21 @@ async fn archive_events<'a, B: RangeStore, P: WindowPool>(
     })
 }
 
-/// List ZIP member paths from its central directory without decoding entries.
-pub async fn zip_paths(
+/// List ZIP or 7z member paths from the catalog without decoding entries.
+pub async fn catalog_paths(
     store: &impl RangeStore,
     volumes: &[&StagedArtifact],
     cancel: &CancellationToken,
 ) -> Result<Vec<String>> {
     let mut volumes = volumes.to_vec();
-    if identify(&mut volumes, store, cancel).await? != Format::Zip {
-        return Err(Error::Format);
-    }
+    let format = identify(&mut volumes, store, cancel).await?;
     let sizes = volumes
         .iter()
         .map(|volume| volume.bytes())
         .collect::<Vec<_>>();
     let (send, receive) = oneshot::channel();
     let receiver = bridge::start(move |bridge| {
-        let _ = send.send(codecs::zip_paths(&sizes, &bridge));
+        let _ = send.send(codecs::catalog_paths(format, &sizes, &bridge));
         Ok(())
     })?;
     let mut events = Events {

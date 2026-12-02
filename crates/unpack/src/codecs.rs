@@ -374,20 +374,8 @@ fn seven_zip(
     pool: Option<(usize, WindowFactory)>,
     local_heap: u64,
 ) -> Result<()> {
-    // Bound both the raw and decoded catalog before allocating payload decoders.
-    const HEADER_LIMIT_KIB: usize = 512;
     let password = password.map_or_else(Password::empty, Password::from);
-    let catalog =
-        match Archive::read_with_memory_limit(&mut reader, &Password::empty(), HEADER_LIMIT_KIB) {
-            Err(sevenz_rust2::Error::PasswordRequired) if !password.is_empty() => {
-                Archive::read_with_memory_limit(&mut reader, &password, HEADER_LIMIT_KIB)
-            }
-            result => result,
-        }
-        .map_err(seven_zip_error)?;
-    if catalog.files.len() > MAX_ENTRIES {
-        return Err(Error::Invalid("too many 7z entries"));
-    }
+    let catalog = seven_zip_catalog(&mut reader, &password)?;
     let encrypted = catalog
         .files
         .iter()
@@ -457,8 +445,7 @@ fn seven_zip(
                 return Ok(true);
             }
             // Windows reparse points and Unix symbolic links carry special data.
-            let attributes = entry.windows_attributes();
-            if attributes & 0x400 != 0 || (attributes >> 16) & 0o170000 == 0o120000 {
+            if seven_zip_link(entry.windows_attributes()) {
                 return Err(sevenz_rust2::Error::Other("7z link entry".into()));
             }
             let output_error = |error| sevenz_rust2::Error::Io(error, "stage 7z entry".into());
@@ -476,6 +463,42 @@ fn seven_zip(
         })
         .map_err(seven_zip_error)?;
     Ok(())
+}
+
+fn seven_zip_catalog(reader: &mut Reader, password: &Password) -> Result<Archive> {
+    // Bound both the raw and decoded catalog before allocating payload decoders.
+    const HEADER_LIMIT_KIB: usize = 512;
+    let catalog =
+        match Archive::read_with_memory_limit(reader, &Password::empty(), HEADER_LIMIT_KIB) {
+            Err(sevenz_rust2::Error::PasswordRequired) if !password.is_empty() => {
+                Archive::read_with_memory_limit(reader, password, HEADER_LIMIT_KIB)
+            }
+            result => result,
+        }
+        .map_err(seven_zip_error)?;
+    if catalog.files.len() > MAX_ENTRIES {
+        return Err(Error::Invalid("too many 7z entries"));
+    }
+    Ok(catalog)
+}
+
+fn seven_zip_paths(mut reader: Reader) -> Result<Vec<String>> {
+    let catalog = seven_zip_catalog(&mut reader, &Password::empty())?;
+    let mut paths = Vec::new();
+    for (index, entry) in catalog.files.iter().enumerate() {
+        if entry.is_directory() {
+            continue;
+        }
+        if catalog.is_file_encrypted(index) || seven_zip_link(entry.windows_attributes()) {
+            return Err(Error::Invalid("7z requires full output planning"));
+        }
+        paths.push(entry.name().to_owned());
+    }
+    Ok(paths)
+}
+
+fn seven_zip_link(attributes: u32) -> bool {
+    attributes & 0x400 != 0 || (attributes >> 16) & 0o170000 == 0o120000
 }
 
 fn seven_zip_error(error: sevenz_rust2::Error) -> Error {
@@ -506,8 +529,17 @@ fn open_zip(reader: Reader) -> Result<ZipArchive<split_zip::Normalized>> {
     Ok(archive)
 }
 
-pub(crate) fn zip_paths(sizes: &[u64], bridge: &Bridge) -> Result<Vec<String>> {
-    let archive = open_zip(Reader::new(bridge.clone(), sizes)?)?;
+pub(crate) fn catalog_paths(format: Format, sizes: &[u64], bridge: &Bridge) -> Result<Vec<String>> {
+    let reader = Reader::new(bridge.clone(), sizes)?;
+    match format {
+        Format::Zip => zip_paths(reader),
+        Format::SevenZip => seven_zip_paths(reader),
+        _ => Err(Error::Format),
+    }
+}
+
+fn zip_paths(reader: Reader) -> Result<Vec<String>> {
+    let archive = open_zip(reader)?;
     let mut paths = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
