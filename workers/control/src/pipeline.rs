@@ -917,19 +917,23 @@ impl Pipeline {
                     )
                     .await
             };
-            if done || part + 1 >= parts.end {
+            // A long transfer yields its file at a journaled part once the invocation nears its
+            // D1 query limit; the next step resumes it.
+            if done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET {
                 commit.await?;
                 break;
             }
             // Lanes already run files side by side and may share an isolate, so only a serial
-            // step holds a second part in memory. A failed upload ends the prefetch at once.
+            // step holds a second part in memory. Both halves settle before an error returns, so
+            // no issued part upload outlives this attempt and races its retry.
             fetched = Some(if share > 1 {
                 commit.await?;
                 download.part(more_parts(part + 1)).await?
             } else {
-                futures_util::future::try_join(commit, download.part(more_parts(part + 1)))
-                    .await?
-                    .1
+                let (committed, next) =
+                    futures_util::future::join(commit, download.part(more_parts(part + 1))).await;
+                committed?;
+                next?
             });
             part += 1;
         }
@@ -2810,13 +2814,17 @@ impl Pipeline {
         futures_util::future::join_all(calls).await;
         // Results count in file order. A lane after an unfinished one is not reported, as in
         // a serial step; its committed upload is adopted again when the job reaches it.
+        // Past the job's missing-article allowance the result is final, so a later lane's
+        // error cannot replace the completion-threshold failure.
         let mut receipts = Vec::new();
+        let mut missing = 0;
         for result in results.into_inner().into_iter().flatten() {
             let Some(receipt) = result? else {
                 // A cancelled job ends its lanes without a receipt.
                 return Ok(None);
             };
-            let unfinished = lane_unfinished(&receipt);
+            missing += receipt.missing;
+            let unfinished = lane_unfinished(&receipt) || missing > allowance;
             receipts.push(receipt);
             if unfinished {
                 break;
