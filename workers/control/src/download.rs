@@ -551,13 +551,20 @@ impl ProviderConnections {
             }
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         };
-        // A block set while this batch waited applies before it opens a connection.
+        // A block set, or quota used up, while this batch waited applies before it opens a
+        // connection.
         if keys
             .active(&storage, &live.policy, worker::Date::now().as_millis())
             .await?
         {
             self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
+        }
+        if live.policy.quota_bytes != 0
+            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
+        {
+            self.close_idle(server);
+            return Response::error("Provider transfer quota is reached", 423);
         }
         let reservation = InFlight::new(self.in_flight.clone(), count);
         let session = self.session(server);

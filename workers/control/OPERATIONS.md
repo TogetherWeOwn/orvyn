@@ -451,8 +451,9 @@ the private `_indexes/` prefix in the completed R2 bucket until a successful
 retry, cancellation, or removal from history. Previously retained NZBs remain
 available for retry and move when the queue next cleans up the job.
 
-A running download reuses each authenticated NNTP session for its next batch
-for up to 5 seconds. Enable **Keep idle connections open for up to 30
+After each batch, an authenticated NNTP session stays open for up to 5 seconds.
+The next batch for the same endpoint, credentials, proxy and connection
+settings reuses it, even when it belongs to another job. Enable **Keep idle connections open for up to 30
 seconds** on a provider to also keep them across longer gaps. Idle sessions
 count toward the provider's account cap. **Disconnect** closes idle and active
 sessions for the selected endpoint immediately.
