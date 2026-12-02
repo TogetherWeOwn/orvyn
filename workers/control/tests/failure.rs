@@ -12,6 +12,9 @@ fn storage_limit_failures_stay_detectable_after_sanitising() {
         "storage backend upload failed: multipart upload exceeds 10000 parts",
         "S3 UploadPart returned HTTP 507",
         "Error: S3 PutObject returned HTTP 507",
+        "cleanup failed ([S3Response(\"AbortMultipartUpload\")]) after operation error \
+         Some(S3Status { operation: \"UploadPart\", status: 507 })",
+        "cleanup failed ([]) after operation error Some(PartLimit(10000))",
     ] {
         assert!(storage_limit(raw), "{raw}");
         let safe = safe_failure(raw);

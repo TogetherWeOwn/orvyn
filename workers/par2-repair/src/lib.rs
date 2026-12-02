@@ -24,11 +24,11 @@ async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response> {
             }
             Err(error) => Err(error),
         };
-        // The correlated HTTP handler reports backend errors as 503.
+        // The correlated HTTP handler reports backend errors as 500.
         analytics::record_failure(
             &env,
             "par2",
-            response.as_ref().map_or(503, Response::status_code),
+            response.as_ref().map_or(500, Response::status_code),
         );
         response
     })

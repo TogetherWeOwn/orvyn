@@ -52,12 +52,10 @@ pub fn safe_failure(message: &str) -> String {
             "PAR2 repair needs more recovery data".into()
         }
         // Storage-limit notifications match these shapes after sanitising.
-        message if message.contains("multipart upload exceeds ") => {
+        message if part_limit(message) => {
             "multipart upload exceeds the destination part limit".into()
         }
-        message if message.contains("S3 ") && message.contains(" returned HTTP 507") => {
-            "S3 destination returned HTTP 507".into()
-        }
+        message if destination_full(message) => "S3 destination returned HTTP 507".into(),
         _ => recovery_counts(message).unwrap_or_else(|| "Pipeline step failed".into()),
     }
 }
@@ -73,7 +71,16 @@ fn recovery_counts(message: &str) -> Option<String> {
 
 /// Failures that mean the destination ran out of space or parts. Also matches
 /// the fixed messages `safe_failure` keeps for them.
+/// A cleanup failure embeds the original error in its debug form.
 pub fn storage_limit(message: &str) -> bool {
-    message.contains("multipart upload exceeds ")
-        || (message.contains("S3 ") && message.contains(" returned HTTP 507"))
+    part_limit(message) || destination_full(message)
+}
+
+fn part_limit(message: &str) -> bool {
+    message.contains("multipart upload exceeds ") || message.contains("PartLimit(")
+}
+
+fn destination_full(message: &str) -> bool {
+    (message.contains("S3 ") && message.contains(" returned HTTP 507"))
+        || (message.contains("S3Status {") && message.contains("status: 507 }"))
 }
