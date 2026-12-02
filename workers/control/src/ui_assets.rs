@@ -7,11 +7,14 @@ pub const SPANISH_CATALOG: &str = include_str!("../ui/es.json");
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const PAGE_HASH: &str = env!("DASHBOARD_PAGE_HASH");
 
-/// The page is deterministic, so its one inline script is allowed by hash.
+/// The deterministic inline script is allowed by hash. Cloudflare injects its
+/// analytics script at the edge and receives beacons on the page's origin.
 pub const CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'none'; script-src 'self' 'sha256-",
     env!("DASHBOARD_INLINE_SCRIPT_SHA256"),
-    "'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+    "' https://static.cloudflareinsights.com/beacon.min.js \
+     https://static.cloudflareinsights.com/beacon.min.js/; \
+     style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
      frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'"
 );
 

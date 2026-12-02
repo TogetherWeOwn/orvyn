@@ -126,7 +126,13 @@ fn policy_allows_the_inline_script_by_hash() {
         .and_then(|tail| tail.split("</script>").next())
         .expect("inline script");
     let hash = STANDARD.encode(Sha256::digest(inline.as_bytes()));
-    assert!(CONTENT_SECURITY_POLICY.contains(&format!("script-src 'self' 'sha256-{hash}';")));
+    assert!(CONTENT_SECURITY_POLICY
+        .split("; ")
+        .any(|directive| directive
+            == format!(
+            "script-src 'self' 'sha256-{hash}' https://static.cloudflareinsights.com/beacon.min.js \
+             https://static.cloudflareinsights.com/beacon.min.js/"
+        )));
     assert!(!CONTENT_SECURITY_POLICY.contains("nonce"));
     assert!(!CONTENT_SECURITY_POLICY.contains("strict-dynamic"));
     for directive in [

@@ -10,11 +10,10 @@ use worker::{
     wasm_bindgen::JsValue, AnalyticsEngineDataPointBuilder, Delay, Env, Response, Result,
 };
 
-use crate::{db::Db, meter::Meter};
+use crate::{analytics::METRICS, db::Db, meter::Meter};
 pub use report::route_label;
 use report::{group, joined_query, receipt, stage, JobRow, JoinedRow, StageRow, SCHEMA};
 
-const METRICS: &str = "METRICS";
 // A receipt write must never hold a finished step open or push it past its timeout.
 const WRITE_LIMIT_MS: u64 = 2_000;
 // Time kept before the step deadline for the Workflow checkpoint.

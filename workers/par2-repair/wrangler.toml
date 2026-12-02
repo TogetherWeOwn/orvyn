@@ -5,9 +5,17 @@ workers_dev = false
 preview_urls = false
 
 [observability]
-# Enable invocation telemetry separately for benchmark windows.
-enabled = false
+enabled = true
+head_sampling_rate = 1.0
 redact_query_string = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1.0
 
 [observability.issues]
 enabled = true
@@ -24,6 +32,10 @@ command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature
 binding = "STAGING"
 bucket_name = "nzb-staging"
 
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics"
+
 [env.staging]
 name = "nzb-par2-staging"
 workers_dev = false
@@ -32,3 +44,7 @@ preview_urls = false
 [[env.staging.r2_buckets]]
 binding = "STAGING"
 bucket_name = "nzb-stage-input"
+
+[[env.staging.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "nzb_control_metrics_staging"

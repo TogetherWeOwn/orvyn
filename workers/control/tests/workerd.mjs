@@ -849,7 +849,11 @@ try {
   assert.equal((await request("/", { assertion: serviceAssertion })).status, 200);
   const shell = await request("/");
   const policy = shell.headers.get("content-security-policy");
-  assert.match(policy, /script-src 'self' 'sha256-[A-Za-z0-9+/]+=*';/);
+  const scriptSrc = policy.split("; ").find((directive) => directive.startsWith("script-src "));
+  assert.match(scriptSrc, /^script-src 'self' 'sha256-[A-Za-z0-9+/]+=*' /);
+  assert.ok(scriptSrc.endsWith(
+    "https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/"
+  ));
   assert.doesNotMatch(policy, /nonce|strict-dynamic/);
   const html = await shell.text();
   assert.doesNotMatch(html, /nonce/);
