@@ -1,6 +1,6 @@
 use futures_util::{stream, StreamExt, TryStreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
-use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
+use nzb_storage::{part_range, CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -202,12 +202,13 @@ struct StripeReader<'a, S> {
 impl<S: RangeStore> StripeReader<'_, S> {
     async fn at(&mut self, position: u64, end: u64) -> Result<&[u8]> {
         if position < self.position || position - self.position >= self.data.len() as u64 {
-            let bytes = (self.length - position).min(MAX_RANGE_BYTES as u64) as usize;
-            self.data = self.store.read_range(self.key, position, bytes).await?;
+            let (offset, bytes) = part_range(position, self.length);
+            self.data = Vec::new();
+            self.data = self.store.read_range(self.key, offset, bytes).await?;
             if self.data.len() != bytes {
                 return Err(Error::Invalid("short verification stripe range"));
             }
-            self.position = position;
+            self.position = offset;
         }
         let start = (position - self.position) as usize;
         let count = (end - position).min((self.data.len() - start) as u64) as usize;

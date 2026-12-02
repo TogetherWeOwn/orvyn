@@ -4,7 +4,14 @@ use crate::Result;
 use crate::{Result, StorageError};
 
 /// Maximum single staging read. Larger reads use successive ranges.
-pub const MAX_RANGE_BYTES: usize = 1024 * 1024;
+pub const MAX_RANGE_BYTES: usize = crate::PART_SIZE;
+
+/// Return the multipart-aligned range containing a position in an object.
+pub fn part_range(position: u64, size: u64) -> (u64, usize) {
+    let start = position / MAX_RANGE_BYTES as u64 * MAX_RANGE_BYTES as u64;
+    let length = size.saturating_sub(start).min(MAX_RANGE_BYTES as u64) as usize;
+    (start, length)
+}
 
 /// Random access to the immutable snapshot of a staged object.
 #[allow(async_fn_in_trait, reason = "Worker storage futures are isolate-local")]

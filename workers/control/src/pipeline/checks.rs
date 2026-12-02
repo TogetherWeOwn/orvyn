@@ -16,37 +16,59 @@ const MAX_EXTRACTED_PARITY_SETS: usize = 24;
 const MAX_EXTRACTED_PARITY_FILES: usize = 512;
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct DigestCheckpoint {
+pub(crate) struct DigestCheckpoint {
     state: Vec<u8>,
     digest: DownloadDigest,
 }
 
 impl DigestCheckpoint {
-    pub(super) fn extend(prior: Option<&Self>, offset: u64, body: &[u8]) -> Option<Self> {
-        let (mut hash, prefix) = if offset == 0 {
-            (
-                Md5::new(),
-                Md5::digest(&body[..body.len().min(PREFIX_BYTES)]).into(),
-            )
-        } else {
-            let prior = prior?;
-            (
-                Md5::deserialize(prior.state.as_slice().try_into().ok()?).ok()?,
-                prior.digest.prefix,
-            )
-        };
-        hash.update(body);
+    pub(super) fn finish(self) -> DownloadDigest {
+        self.digest
+    }
+}
+
+pub(crate) struct DownloadHash {
+    full: Md5,
+    prefix: std::result::Result<Md5, [u8; 16]>,
+}
+
+impl DownloadHash {
+    pub(crate) fn resume(prior: Option<DigestCheckpoint>, offset: u64) -> Option<Self> {
+        if offset == 0 {
+            return Some(Self {
+                full: Md5::new(),
+                prefix: Ok(Md5::new()),
+            });
+        }
+        let prior = prior?;
         Some(Self {
-            state: hash.serialize().to_vec(),
-            digest: DownloadDigest {
-                full: hash.finalize().into(),
-                prefix,
-            },
+            full: Md5::deserialize(prior.state.as_slice().try_into().ok()?).ok()?,
+            prefix: Err(prior.digest.prefix),
         })
     }
 
-    pub(super) fn finish(self) -> DownloadDigest {
-        self.digest
+    pub(crate) fn append(&mut self, offset: u64, body: &[u8]) {
+        self.full.update(body);
+        if let Ok(prefix) = &mut self.prefix {
+            let count = (PREFIX_BYTES as u64)
+                .saturating_sub(offset)
+                .min(body.len() as u64);
+            prefix.update(&body[..count as usize]);
+        }
+    }
+
+    pub(crate) fn checkpoint(&self) -> DigestCheckpoint {
+        DigestCheckpoint {
+            state: self.full.serialize().to_vec(),
+            digest: DownloadDigest {
+                full: self.full.clone().finalize().into(),
+                prefix: self
+                    .prefix
+                    .clone()
+                    .map(|hash| hash.finalize().into())
+                    .unwrap_or_else(|digest| digest),
+            },
+        }
     }
 }
 

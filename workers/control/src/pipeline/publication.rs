@@ -1,19 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use nzb_storage::{CleanupJournal, RangeStore};
+use nzb_storage::{
+    s3::S3Store,
+    workers::{R2Store, WorkerDestination, WorkerHttp},
+    CleanupJournal, Destination, RangeStore,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::Result;
 
 use super::{
-    manifest_key, storage_error, Artifact, Hold, Phase, Pipeline, MAX_INDEX, MAX_MANIFEST,
+    manifest_key, storage_error, Archive, Artifact, Hold, Phase, Pipeline, MAX_INDEX, MAX_MANIFEST,
 };
 use crate::{
     api::{self, Params},
     config,
     coordinator::{self, Command, ID_PREFIX},
-    db::Job,
+    db::{FinalJournal, Job},
     error,
     output::{self, Collision, Policy, Sort, UnwantedAction},
 };
@@ -33,6 +37,29 @@ pub(super) enum Publication {
 
 pub(super) fn scope(id: &str, position: usize) -> String {
     format!("{id}-publish{position}")
+}
+
+/// These policies determine final names and acceptance from each entry header.
+/// Content-dependent checks and job-wide rewrites use the staged output plan.
+pub(super) fn streamable(policy: &Policy) -> bool {
+    policy.direct_unpack
+        && !policy.pause_download_during_processing
+        && !policy.collapse_folders
+        && !policy.recursive_unpack
+        && !policy.verify_extracted_parity
+        && !policy.resubmit_nzb_only
+        && !policy.ignore_samples
+        && policy.cleanup_extensions.is_empty()
+        && policy.sorters.iter().all(|sorter| !sorter.enabled)
+        && matches!(policy.collision, Collision::Fail)
+        && matches!(policy.unwanted_action, UnwantedAction::Allow)
+        && matches!(policy.password_action, output::PasswordAction::Fail)
+}
+
+#[derive(Deserialize, Serialize)]
+struct DestinationManifest {
+    names: Vec<String>,
+    metadata_bytes: usize,
 }
 
 impl Phase<'_> {
@@ -87,6 +114,183 @@ impl Phase<'_> {
 }
 
 impl Pipeline {
+    pub(super) async fn archive_names_are_static(
+        &self,
+        archives: &[Archive],
+    ) -> Result<Option<bool>> {
+        self.phase("Preparing output", async |context| {
+            let settings = context.settings()?;
+            for archive in archives {
+                let mut volumes = Vec::new();
+                for artifact in &archive.volumes {
+                    volumes.push(context.open(artifact).await?);
+                }
+                let volumes = volumes.iter().collect::<Vec<_>>();
+                let Ok(paths) =
+                    nzb_unpack::zip_paths(&context.store, &volumes, &context.cancel).await
+                else {
+                    return Ok(false);
+                };
+                if paths.iter().any(|path| {
+                    !settings.output.rename_ignored(path) && opaque(output::stem_ext(path).0)
+                }) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    pub(super) async fn extract_to_destination(
+        &self,
+        scope: &str,
+        archive: &Archive,
+        completed: &[String],
+    ) -> Result<Option<String>> {
+        self.phase("Publishing", async |context| {
+            let job = context
+                .db
+                .job(context.id)
+                .await?
+                .ok_or_else(|| error("missing job"))?;
+            let settings = context.settings()?;
+            let policy = &settings.output;
+            let root = job.output_prefix.unwrap_or_else(|| {
+                root_path(
+                    policy,
+                    None,
+                    settings.category_directory(&job.category),
+                    &job.name,
+                    context.id,
+                )
+            });
+            if root.starts_with(super::FAILED_PREFIX) {
+                return Err(error("invalid publication path"));
+            }
+            crate::history::record_destination(
+                context.env,
+                context.db,
+                context.id,
+                &settings.destination,
+            )
+            .await?;
+            context
+                .db
+                .sql(
+                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
+                    &[root.as_str().into(), context.id.into()],
+                )?
+                .run()
+                .await?;
+
+            let mut used = BTreeSet::new();
+            let mut metadata_bytes = 0;
+            for scope in completed {
+                let manifest: DestinationManifest = context.read_checkpoint(scope).await?;
+                used.extend(manifest.names);
+                metadata_bytes += manifest.metadata_bytes;
+            }
+            let prior_bytes = metadata_bytes;
+            let (r2, s3, current);
+            let destination: WorkerDestination<'_, crate::outbound::Client<'_>> =
+                match &settings.destination {
+                    config::Destination::R2 => {
+                        r2 = R2Store(context.env.bucket("COMPLETED")?);
+                        Destination::R2(&r2)
+                    }
+                    config::Destination::S3 { external } => {
+                        current = config::current(context.env, context.db).await?;
+                        s3 = S3Store::new(
+                            external.config().map_err(storage_error)?,
+                            WorkerHttp(crate::outbound::Client::new(&current)),
+                        );
+                        Destination::ExternalS3(&s3)
+                    }
+                };
+            let final_journal = FinalJournal {
+                db: context.db,
+                job_id: context.id,
+            };
+            let mut volumes = Vec::new();
+            for artifact in &archive.volumes {
+                volumes.push(context.open(artifact).await?);
+            }
+            let volumes = volumes.iter().collect::<Vec<_>>();
+            let password = context.db.archive_password(context.env, context.id).await?;
+            let pool = crate::window::DictionaryPool::new(context.env, false)?;
+            let result = nzb_unpack::decode_outputs(
+                &context.store,
+                &volumes,
+                &archive.prefix,
+                |_| password,
+                &context.cancel,
+                Some(&pool),
+                async |path: &str, size, bytes| {
+                    let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+                    let (stem, extension) = output::stem_ext(leaf);
+                    let name = if policy.rename_ignored(leaf) {
+                        policy.relative_path(folder, leaf)
+                    } else {
+                        policy.file_path(folder, stem, extension)
+                    };
+                    if !output::safe_path(&name) || root.len() + name.len() + 1 > MAX_KEY_BYTES {
+                        return Err(nzb_unpack::Error::Invalid(
+                            "invalid or oversized output path",
+                        ));
+                    }
+                    let canonical = name.to_lowercase();
+                    if !used.insert(canonical.clone()) {
+                        return Err(nzb_unpack::Error::Invalid("output filenames collide"));
+                    }
+                    metadata_bytes += "unpacked/".len() + 2 * path.len();
+                    if used.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
+                        return Err(nzb_unpack::Error::Invalid(
+                            "output exceeds the publication metadata limit",
+                        ));
+                    }
+                    destination
+                        .upload(
+                            &format!("{root}/{name}"),
+                            bytes,
+                            size,
+                            &context.cancel,
+                            &final_journal,
+                        )
+                        .await?;
+                    crate::meter::output(size);
+                    Ok(canonical)
+                },
+            )
+            .await;
+            pool.close().await;
+            let entries = result.map_err(|err| {
+                if err.is_password_error() {
+                    error("No supplied archive password worked")
+                } else {
+                    error(err.to_string())
+                }
+            })?;
+            if entries.is_empty() {
+                return Err(error("empty archive output manifest"));
+            }
+            context
+                .write_checkpoint(
+                    scope,
+                    &DestinationManifest {
+                        names: entries.into_iter().map(|(_, name)| name).collect(),
+                        metadata_bytes: metadata_bytes - prior_bytes,
+                    },
+                )
+                .await?;
+            Ok(format!(
+                "{}/{root}",
+                settings.completed_path.trim_end_matches('/')
+            ))
+        })
+        .await
+    }
+
     pub(super) async fn prepare_output(
         &self,
         singles: Vec<Artifact>,

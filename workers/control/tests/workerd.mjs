@@ -1,4 +1,4 @@
-// Run after building both Rust Workers with worker-build 0.9 and +simd128:
+// Run after building all three Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 import assert from "node:assert/strict";
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
@@ -14,12 +14,12 @@ const repair = new URL("../../par2-repair/", import.meta.url);
 const fixture = new URL("../../../crates/", import.meta.url);
 const read = (base, path) => readFile(new URL(path, base));
 
-async function modules(base, entry) {
+async function modules(base, entry, build = "build") {
   const files = [
-    ["ESModule", "build/index.js"],
-    ["CompiledWasm", "build/index_bg.wasm"],
+    ["ESModule", `${build}/index.js`],
+    ["CompiledWasm", `${build}/index_bg.wasm`],
   ];
-  if (entry !== "build/index.js") files.unshift(["ESModule", entry]);
+  if (entry !== `${build}/index.js`) files.unshift(["ESModule", entry]);
   return Promise.all(files.map(async ([type, path]) => ({
     type, path: fileURLToPath(new URL(path, base)), contents: await read(base, path),
   })));
@@ -219,13 +219,15 @@ const calls = [];
 const statCalls = [];
 const notifications = [];
 const throttleTimes = [];
-let peerFetches = 0;
-let peakPeerFetches = 0;
+const peerBatchRequests = [];
+let activePeerBatches = 0;
+let peakPeerBatches = 0;
 let quotaRaceCharged;
 let quotaRaceOpen = false;
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
+let rejectedCooldownBatches = 0;
 let lastPauseManifests;
 
 function largeIndex() {
@@ -247,6 +249,11 @@ async function articles(request) {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
   const { ids, server, stat } = await request.json();
+  if (server === 1 && ids.includes("<policy-cooldown-0>")) {
+    // Admission rejects the entire batch before any article reaches NNTP.
+    rejectedCooldownBatches += 1;
+    return new Response("Cooling down", { status: 503 });
+  }
   if (!quotaRaceOpen && server === 1 && ids.some((id) => (
     id.startsWith("<quota-running-") && Number(id.slice(15, -1)) > 16
   ))) {
@@ -262,10 +269,11 @@ async function articles(request) {
     return new Response("Provider transfer quota is reached", { status: 423 });
   }
   if (ids.some((id) => id.startsWith("<peer-"))) {
-    peerFetches += 1;
-    peakPeerFetches = Math.max(peakPeerFetches, peerFetches);
+    peerBatchRequests.push([server, ids.length]);
+    activePeerBatches += 1;
+    peakPeerBatches = Math.max(peakPeerBatches, activePeerBatches);
     await setTimeout(50);
-    peerFetches -= 1;
+    activePeerBatches -= 1;
   }
   if (stat || ids.includes("<download-raw>")) {
     if (stat) for (const id of ids) statCalls.push([id, server]);
@@ -309,7 +317,6 @@ async function articles(request) {
     return new Response("Cooling down", { status: 503 });
   }
   if (server === 1 && ids.includes("<policy-retry-limit>")) return new Response("Temporary provider failure", { status: 502 });
-  if (server === 1 && ids.includes("<policy-cooldown-0>")) return new Response("Cooling down", { status: 503 });
   const segments = ids.map((id) => {
     if ((id === "<retry>" && !retryArticleAvailable) || (server === 0 && id === "<policy-cooldown-15>")) return null;
     return segment(id);
@@ -641,7 +648,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     },
     {
       name: "provider-controls", compatibilityDate: "2026-04-01",
-      modules: await modules(root, "articles.mjs"),
+      modules: await modules(root, "articles.mjs", "articles-build"),
       bindings: { CONFIG_KEY: configKey }, d1Databases: { DB: "smoke-db" },
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
     },
@@ -807,6 +814,7 @@ try {
     "0017_failed_outputs.sql",
     "0018_history_deletion.sql",
     "0019_stage_receipts.sql",
+    "0020_download_checkpoint.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1891,9 +1899,11 @@ try {
   const skippedResult = await finished(skipped);
   assert.equal(skippedResult.status, "Failed");
   assert.match(skippedResult.fail_message, /provider errors prevented confirming/);
+  assert.ok(rejectedCooldownBatches > 0, "the primary must reject the batched request during cooldown");
+  assert.ok(rejectedCooldownBatches <= 4, "check cooldown once per Workflow attempt, including the three retries");
   const skippedRequests = calls.filter(([id]) => id === "<policy-cooldown-15>");
   assert.ok(skippedRequests.length > 0, "the backup must try the skipped article");
-  assert.ok(skippedRequests.every(([, server]) => server === 0), "every Workflow attempt must skip the cooling-down provider");
+  assert.ok(skippedRequests.every(([, server]) => server === 0), "only the backup may attempt the last article");
   settings.servers[1].connections = previousConnections;
   await saveSettings();
   settings.output.download_all_parity = false;
@@ -2368,6 +2378,20 @@ try {
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
+  const savedPasswords = settings.passwords;
+  settings.passwords = [];
+  settings.output = { ...defaults, deobfuscate: true };
+  await saveSettings();
+  parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
+  const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });
+  const destinationResult = await finished(directDestination);
+  assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
+  assert.ok(destinationResult.stage_log.some(({ name }) => name === "Publishing"));
+  assert.ok(destinationResult.stage_log.every(({ name }) => name !== "Extracting archives" && name !== "Direct Unpack"));
+  assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}/direct/message.txt`)).text(), empty.toString());
+  assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
+  assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
+  settings.passwords = savedPasswords;
   settings.output = { ...defaults, direct_unpack_concurrency: 2, pause_download_during_processing: true, resubmit_nzb_only: true };
   await saveSettings();
   const stagedSets = await add("Archive boundary pause", ["direct-pause-first", "direct-pause-second", "direct-pause-tail"], 0);
@@ -3044,8 +3068,9 @@ try {
   })).nzo_ids[0];
   assert.equal((await finished(peer)).status, "Completed");
   assert.equal((await api("/api/admin")).quota_used_bytes, 24);
-  assert.equal(peakPeerFetches, 4);
-  assert.deepEqual(new Set(calls.filter(([id]) => id.startsWith("<peer-")).map(([, server]) => server)), new Set([0, 1]));
+  assert.equal(peakPeerBatches, 2, "both provider batches must run concurrently");
+  assert.deepEqual(peerBatchRequests.sort(([left], [right]) => left - right), [[0, 4], [1, 4]],
+    "send one four-article batch to each provider");
   backupProvider.enabled = false;
   transferSettings.download.parallel_peers = false;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });

@@ -9,4 +9,5 @@ dist/
 *.bak
 
 /workers/*/build/
+/workers/control/articles-build/
 __pycache__/

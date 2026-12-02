@@ -383,18 +383,30 @@ async fn find_packet(
     mut position: u64,
     cancel: &CancellationToken,
 ) -> Result<Option<u64>> {
-    while reader.artifact.bytes().saturating_sub(position) >= HEADER as u64 {
+    let mut boundary = [0; 2 * (MAGIC.len() - 1)];
+    let mut carry = 0;
+    let size = reader.artifact.bytes();
+    while size.saturating_sub(position.saturating_sub(carry as u64)) >= HEADER as u64 {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
         }
         let bytes = reader.at(position, MAX_RANGE_BYTES).await?;
+        if bytes.is_empty() {
+            break;
+        }
+        let head = bytes.len().min(MAGIC.len() - 1);
+        boundary[carry..carry + head].copy_from_slice(&bytes[..head]);
+        if let Some(offset) = memchr::memmem::find(&boundary[..carry + head], MAGIC) {
+            let candidate = position - carry as u64 + offset as u64;
+            return Ok((size - candidate >= HEADER as u64).then_some(candidate));
+        }
         if let Some(offset) = memchr::memmem::find(bytes, MAGIC) {
             let candidate = position + offset as u64;
-            return Ok((reader.artifact.bytes() - candidate >= HEADER as u64).then_some(candidate));
+            return Ok((size - candidate >= HEADER as u64).then_some(candidate));
         }
-        // Refill from the overlap so a signature crossing two ranges is visible.
-        position += bytes.len().saturating_sub(MAGIC.len() - 1) as u64;
-        reader.buffer.clear();
+        carry = head;
+        boundary[..carry].copy_from_slice(&bytes[bytes.len() - carry..]);
+        position += bytes.len() as u64;
     }
     Ok(None)
 }

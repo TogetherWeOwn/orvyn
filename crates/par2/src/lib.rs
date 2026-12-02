@@ -15,7 +15,7 @@ pub use verify_stripes::{
     DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
 };
 
-use nzb_storage::{RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
+use nzb_storage::{part_range, RangeStore, StagedArtifact, StorageError};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -68,14 +68,15 @@ impl<'a, S: RangeStore> Window<'a, S> {
         let Some(remaining) = self.artifact.bytes().checked_sub(position) else {
             return Err(Error::Invalid("object offset"));
         };
-        let length = remaining.min(MAX_RANGE_BYTES as u64) as usize;
-        if length == 0 {
+        if remaining == 0 {
             return Ok(&[]);
         }
         if position < self.offset || position - self.offset >= self.buffer.len() as u64 {
+            let (offset, length) = part_range(position, self.artifact.bytes());
+            self.buffer = Vec::new();
             self.buffer = self
                 .store
-                .read_range(self.artifact.key(), position, length)
+                .read_range(self.artifact.key(), offset, length)
                 .await?;
             if self.buffer.len() != length {
                 return Err(StorageError::SizeMismatch {
@@ -84,7 +85,7 @@ impl<'a, S: RangeStore> Window<'a, S> {
                 }
                 .into());
             }
-            self.offset = position;
+            self.offset = offset;
         }
         let start = (position - self.offset) as usize;
         let end = start + max.min(self.buffer.len() - start);

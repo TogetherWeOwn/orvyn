@@ -497,12 +497,32 @@ fn seven_zip_error(error: sevenz_rust2::Error) -> Error {
     }
 }
 
-fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
+fn open_zip(reader: Reader) -> Result<ZipArchive<split_zip::Normalized>> {
     let reader = split_zip::normalize(reader)?;
-    let mut archive = ZipArchive::new(reader).map_err(zip_error)?;
+    let archive = ZipArchive::new(reader).map_err(zip_error)?;
     if archive.len() > MAX_ENTRIES {
         return Err(Error::Invalid("too many ZIP entries"));
     }
+    Ok(archive)
+}
+
+pub(crate) fn zip_paths(sizes: &[u64], bridge: &Bridge) -> Result<Vec<String>> {
+    let archive = open_zip(Reader::new(bridge.clone(), sizes)?)?;
+    let mut paths = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index_data(index).map_err(zip_error)?;
+        if !entry.is_dir() {
+            if entry.is_symlink() || entry.encrypted() {
+                return Err(Error::Invalid("ZIP requires full output planning"));
+            }
+            paths.push(entry.name().map_err(zip_error)?.into_owned());
+        }
+    }
+    Ok(paths)
+}
+
+fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
+    let mut archive = open_zip(reader)?;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
         if entry.is_dir() {

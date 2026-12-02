@@ -10,10 +10,7 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 use js_sys::Uint8Array;
 use nzb_unpack::WindowPool;
 use nzb_window::{FRAGMENT_BYTES, MAX_FRAGMENTS, MAX_WINDOW_BYTES, PAGE_BYTES};
-use worker::{
-    durable_object, DurableObject, Env, Method, ObjectNamespace, Request, RequestInit, Response,
-    Result, State, Stub,
-};
+use worker::{Env, Method, ObjectNamespace, Request, RequestInit, Response, Result, State, Stub};
 
 use crate::{bounded, error};
 
@@ -52,13 +49,14 @@ static WRITE_CHUNKS: LazyLock<String> = LazyLock::new(|| {
 
 /// Each object retains the last page batch in RAM. Its private SQLite spill
 /// survives idle eviction, which can occur while later volumes download.
-#[durable_object]
+#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
 pub struct DictionaryShard {
     state: State,
     hot: RefCell<Vec<(usize, Vec<u8>)>>,
 }
 
-impl DurableObject for DictionaryShard {
+#[cfg(not(feature = "articles-worker"))]
+impl worker::DurableObject for DictionaryShard {
     fn new(state: State, _: Env) -> Self {
         Self {
             state,

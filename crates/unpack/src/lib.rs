@@ -6,7 +6,7 @@ mod input;
 mod output_paths;
 mod window;
 
-use std::{collections::BTreeSet, io, pin::pin};
+use std::{collections::BTreeSet, io, ops::AsyncFnMut, pin::pin};
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::{
@@ -14,8 +14,8 @@ use futures_util::{
     stream, StreamExt,
 };
 use nzb_storage::{
-    CancellationToken, CleanupJournal, Destination, MultipartStore, RangeStore, StagedArtifact,
-    StagingJob, StagingStore, StorageError,
+    ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, RangeStore,
+    StagedArtifact, StagingJob, StagingStore, StorageError,
 };
 
 use bridge::Event;
@@ -127,12 +127,35 @@ pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJou
     cancel: &CancellationToken,
     pool: Option<&impl WindowPool>,
 ) -> Result<Vec<(String, StagedArtifact)>> {
+    decode_outputs(
+        store,
+        volumes,
+        prefix,
+        password,
+        cancel,
+        pool,
+        async |key: &str, size, output| stage_entry(job, key, size, output).await,
+    )
+    .await
+}
+
+/// Send each entry to a caller-selected sink. The stream ends successfully
+/// only after the decoder has checked that entry's checksum.
+pub async fn decode_outputs<T>(
+    store: &impl RangeStore,
+    volumes: &[&StagedArtifact],
+    prefix: &str,
+    password: impl FnOnce(Format) -> Option<String>,
+    cancel: &CancellationToken,
+    pool: Option<&impl WindowPool>,
+    sink: impl for<'a> AsyncFnMut(&'a str, u64, ByteStream<'a>) -> Result<T>,
+) -> Result<Vec<(String, T)>> {
     if !prefix.is_empty() {
         validate_path(prefix)?;
     }
     let mut volumes = volumes.to_vec();
     let events = archive_events(store, &mut volumes, password, cancel, pool).await?;
-    stage_output(job, events, prefix).await
+    write_output(events, prefix, sink).await
 }
 
 /// Check the decoded bytes and paths without writing any extracted objects.
@@ -234,6 +257,39 @@ async fn archive_events<'a, B: RangeStore, P: WindowPool>(
         cancel,
         pool,
     })
+}
+
+/// List ZIP member paths from its central directory without decoding entries.
+pub async fn zip_paths(
+    store: &impl RangeStore,
+    volumes: &[&StagedArtifact],
+    cancel: &CancellationToken,
+) -> Result<Vec<String>> {
+    let mut volumes = volumes.to_vec();
+    if identify(&mut volumes, store, cancel).await? != Format::Zip {
+        return Err(Error::Format);
+    }
+    let sizes = volumes
+        .iter()
+        .map(|volume| volume.bytes())
+        .collect::<Vec<_>>();
+    let (send, receive) = oneshot::channel();
+    let receiver = bridge::start(move |bridge| {
+        let _ = send.send(codecs::zip_paths(&sizes, &bridge));
+        Ok(())
+    })?;
+    let mut events = Events {
+        store,
+        volumes: volumes.as_slice(),
+        receiver,
+        cancel,
+        pool: None::<&()>,
+    };
+    let Event::Done(result) = events.next().await? else {
+        return Err(Error::Runtime);
+    };
+    result?;
+    receive.await.map_err(|_| Error::Runtime)?
 }
 
 fn signature_format(signature: &[u8]) -> Option<Format> {
@@ -402,14 +458,30 @@ pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal
         cancel,
         pool: Some(pool),
     };
-    stage_output(job, events, prefix).await
+    write_output(events, prefix, async |key: &str, size, output| {
+        stage_entry(job, key, size, output).await
+    })
+    .await
 }
 
-async fn stage_output<B: StagingStore + RangeStore, J: CleanupJournal>(
-    job: &mut StagingJob<'_, B, J>,
-    mut events: Events<'_, B, impl WindowPool, impl Volumes>,
+async fn stage_entry(
+    job: &mut StagingJob<'_, impl StagingStore, impl CleanupJournal>,
+    key: &str,
+    size: u64,
+    output: ByteStream<'_>,
+) -> Result<StagedArtifact> {
+    let artifact = job.stage(&format!("unpacked/{key}"), output).await?;
+    if artifact.bytes() != size {
+        return Err(Error::Invalid("decoded entry size mismatch"));
+    }
+    Ok(artifact)
+}
+
+async fn write_output<T>(
+    mut events: Events<'_, impl RangeStore, impl WindowPool, impl Volumes>,
     prefix: &str,
-) -> Result<Vec<(String, StagedArtifact)>> {
+    mut sink: impl for<'a> AsyncFnMut(&'a str, u64, ByteStream<'a>) -> Result<T>,
+) -> Result<Vec<(String, T)>> {
     let mut paths = BTreeSet::new();
     let mut staged = Vec::new();
 
@@ -455,16 +527,13 @@ async fn stage_output<B: StagingStore + RangeStore, J: CleanupJournal>(
                         }
                     },
                 );
-                match job.stage(&format!("unpacked/{key}"), output).await {
+                match sink(&key, size, Box::pin(output)).await {
                     Ok(artifact) => {
-                        if artifact.bytes() != size {
-                            return Err(Error::Invalid("decoded entry size mismatch"));
-                        }
                         staged.push((key, artifact));
                         let ack = end.ok_or(Error::Invalid("entry ended without verification"))?;
                         let _ = ack.send(Ok(()));
                     }
-                    Err(error) => return Err(decode_error.unwrap_or_else(|| error.into())),
+                    Err(error) => return Err(decode_error.unwrap_or(error)),
                 }
             }
             Event::Done(result) => {
