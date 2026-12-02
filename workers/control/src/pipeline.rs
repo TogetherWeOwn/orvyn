@@ -51,10 +51,12 @@ const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
 const MAX_DOWNLOAD_STEPS: usize = 22_000;
 const PARTS_PER_STEP: u16 = 3;
-/// Files downloaded at once by a grouped step, each in its own lane object.
-const DOWNLOAD_LANES: usize = 4;
-/// A lane downloads its whole file, up to the R2 multipart part limit.
-const LANE_PARTS: u16 = 10_000;
+/// Files downloaded at once by a grouped step, each in its own lane object. Lanes can share
+/// an isolate, so this also bounds their combined part and article buffers.
+const DOWNLOAD_LANES: usize = 3;
+/// Parts one lane call downloads before returning its file open. This keeps each lane
+/// invocation well inside its D1 query limit; the next step resumes the file.
+const LANE_PARTS: u16 = 64;
 /// Small files share download steps; this bounds the step's checkpoint size.
 const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
@@ -189,9 +191,9 @@ fn join_lanes(receipts: Vec<StepReceipt>) -> StepReceipt {
     for receipt in receipts {
         joined.missing += receipt.missing;
         joined.damaged |= receipt.damaged;
-        let unfinished = receipt.committed.is_empty() || receipt.open.is_some();
+        let unfinished = lane_unfinished(&receipt);
         joined.committed.extend(receipt.committed);
-        if unfinished || receipt.damaged {
+        if unfinished {
             joined.open = receipt.open;
             break;
         }
@@ -919,10 +921,16 @@ impl Pipeline {
                 commit.await?;
                 break;
             }
-            let (committed, next) =
-                futures_util::future::join(commit, download.part(more_parts(part + 1))).await;
-            committed?;
-            fetched = Some(next?);
+            // Lanes already run files side by side and may share an isolate, so only a serial
+            // step holds a second part in memory. A failed upload ends the prefetch at once.
+            fetched = Some(if share > 1 {
+                commit.await?;
+                download.part(more_parts(part + 1)).await?
+            } else {
+                futures_util::future::try_join(commit, download.part(more_parts(part + 1)))
+                    .await?
+                    .1
+            });
             part += 1;
         }
         Ok(receipt)
@@ -2583,12 +2591,9 @@ async fn download_batch(
         } else {
             1
         };
-        // Low limits and scheduled pauses can extend the wall time of a multipart step.
-        let name = if lanes > 1 {
-            format!("download lanes from file {first} part {part}")
-        } else {
-            format!("download from file {first} part {part}")
-        };
+        // Low limits and scheduled pauses can extend the wall time of a multipart step. The
+        // name is the same with lanes, so an instance started before them replays its steps.
+        let name = format!("download from file {first} part {part}");
         let lane_requests = (lanes > 1).then(|| request.lanes(lanes));
         let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
@@ -2694,15 +2699,19 @@ async fn download_batch(
 }
 
 impl Pipeline {
-    /// Lanes available to a grouped download step: one without the lane binding.
+    /// Lanes available to a grouped download step: one without the lane binding. The optional
+    /// `DOWNLOAD_LANES` var lowers the count; `1` turns lanes off without a code rollback.
     fn lane_count(&self) -> usize {
         let bound = worker::js_sys::Reflect::get(&self.env, &"LANES".into())
             .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null());
-        if bound {
-            DOWNLOAD_LANES
-        } else {
-            1
+        if !bound {
+            return 1;
         }
+        self.env
+            .var("DOWNLOAD_LANES")
+            .ok()
+            .and_then(|value| value.to_string().parse::<usize>().ok())
+            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, DOWNLOAD_LANES))
     }
 
     /// Downloads each request's file in its own lane object and joins the receipts. Lanes are
@@ -2719,57 +2728,98 @@ impl Pipeline {
         let allowance = requests
             .first()
             .map_or(0, |request| request.missing_allowance);
-        // Missing articles reported by the lanes that have finished so far.
-        let missing = std::cell::Cell::new(0usize);
-        let calls = requests.into_iter().enumerate().map(|(slot, request)| {
-            let (namespace, missing) = (&namespace, &missing);
-            async move {
-                let body = serde_json::to_string(&LaneRequest {
-                    job: self.id.clone(),
-                    request,
-                    download_only,
-                })?;
-                let name = format!("{}-{slot}", self.id);
-                let stub = match hint {
-                    Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
-                    None => namespace.get_by_name(&name)?,
-                };
-                let mut init = worker::RequestInit::new();
-                init.with_method(worker::Method::Post)
-                    .with_headers(nzb_core::observability::headers()?)
-                    .with_body(Some(body.into()));
-                let mut response = stub
-                    .fetch_with_request(worker::Request::new_with_init(
-                        "https://lane.internal/download",
-                        &init,
-                    )?)
-                    .await?;
-                if response.status_code() != 200 {
-                    return Err(error("download lane unavailable"));
-                }
-                let receipt = match response.json::<LaneReply>().await? {
-                    LaneReply::Done(receipt) => receipt,
-                    LaneReply::Failed(message) => return Err(error(message)),
-                };
-                // Direct Unpack and early publication may start on a file as soon as its lane
-                // commits it, while other lanes keep downloading. As in a serial step, no file
-                // is signalled once the step's missing articles pass the job's allowance.
-                if let Some(receipt) = &receipt {
-                    missing.set(missing.get() + receipt.missing);
-                    if missing.get() <= allowance {
-                        for file in &receipt.committed {
-                            ready.commit(file.index, &file.artifact);
+        let results: std::cell::RefCell<Vec<Option<Result<Option<StepReceipt>>>>> =
+            std::cell::RefCell::new((0..requests.len()).map(|_| None).collect());
+        // Lanes finished in file order so far, the missing articles they reported, and
+        // whether one of them stopped further signals.
+        let signalled = std::cell::Cell::new((0usize, 0usize, false));
+        // Direct Unpack and early publication may start on a file as soon as it and every
+        // file before it in the step have committed. As in a serial step, no file is signalled
+        // after an earlier one failed, stayed open or took the job past its missing articles.
+        let advance = || {
+            let results = results.borrow();
+            let (mut next, mut missing, mut stopped) = signalled.get();
+            while let Some(Some(result)) = results.get(next) {
+                match result {
+                    Ok(Some(receipt)) if !stopped => {
+                        missing += receipt.missing;
+                        if missing <= allowance && !lane_unfinished(receipt) {
+                            for file in &receipt.committed {
+                                ready.commit(file.index, &file.artifact);
+                            }
+                        } else {
+                            stopped = true;
                         }
                     }
+                    _ => stopped = true,
                 }
-                Ok(receipt)
+                next += 1;
+            }
+            signalled.set((next, missing, stopped));
+        };
+        let calls = requests.into_iter().enumerate().map(|(slot, request)| {
+            let (namespace, results, advance) = (&namespace, &results, &advance);
+            async move {
+                let result = async {
+                    // One object per file, so a retried step reaches the same lane and waits
+                    // for any earlier attempt on that file to finish.
+                    let file = request.files.first().map_or(slot, |file| file.0);
+                    let name = format!("{}-f{file}", self.id);
+                    let body = serde_json::to_string(&LaneRequest {
+                        job: self.id.clone(),
+                        request,
+                        download_only,
+                    })?;
+                    let stub = match hint {
+                        Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
+                        None => namespace.get_by_name(&name)?,
+                    };
+                    let mut init = worker::RequestInit::new();
+                    init.with_method(worker::Method::Post)
+                        .with_headers(nzb_core::observability::headers()?)
+                        .with_body(Some(body.into()));
+                    let mut response = stub
+                        .fetch_with_request(worker::Request::new_with_init(
+                            "https://lane.internal/download",
+                            &init,
+                        )?)
+                        .await?;
+                    if response.status_code() != 200 {
+                        return Err(error("download lane unavailable"));
+                    }
+                    match response.json::<LaneReply>().await? {
+                        LaneReply::Done(receipt) => Ok(receipt),
+                        LaneReply::Failed(message) => Err(error(message)),
+                    }
+                }
+                .await;
+                results.borrow_mut()[slot] = Some(result);
+                advance();
             }
         });
-        let receipts = futures_util::future::try_join_all(calls).await?;
-        // A cancelled job ends every lane without a receipt.
-        let receipts: Option<Vec<StepReceipt>> = receipts.into_iter().collect();
-        Ok(receipts.map(join_lanes))
+        // Every lane runs to its end before the step returns, so none outlives the step.
+        futures_util::future::join_all(calls).await;
+        // Results count in file order. A lane after an unfinished one is not reported, as in
+        // a serial step; its committed upload is adopted again when the job reaches it.
+        let mut receipts = Vec::new();
+        for result in results.into_inner().into_iter().flatten() {
+            let Some(receipt) = result? else {
+                // A cancelled job ends its lanes without a receipt.
+                return Ok(None);
+            };
+            let unfinished = lane_unfinished(&receipt);
+            receipts.push(receipt);
+            if unfinished {
+                break;
+            }
+        }
+        Ok(Some(join_lanes(receipts)))
     }
+}
+
+/// Whether a lane left its file uncommitted.
+fn lane_unfinished(receipt: &StepReceipt) -> bool {
+    receipt.committed.is_empty() || receipt.open.is_some() || receipt.damaged
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2786,16 +2836,21 @@ enum LaneReply {
 }
 
 /// Runs one file of a grouped download step in its own invocation. A lane holds no state;
-/// progress lives in the job's D1 checkpoints and staged uploads.
+/// progress lives in the job's D1 checkpoints and staged uploads. Each file has its own lane.
 #[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
 pub struct DownloadLane {
     env: Env,
+    /// One download at a time per file, so a retry never writes beside a stale attempt.
+    busy: futures_util::lock::Mutex<()>,
 }
 
 #[cfg(not(feature = "articles-worker"))]
 impl worker::DurableObject for DownloadLane {
     fn new(_state: worker::State, env: Env) -> Self {
-        Self { env }
+        Self {
+            env,
+            busy: futures_util::lock::Mutex::new(()),
+        }
     }
 
     async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
@@ -2806,6 +2861,7 @@ impl worker::DurableObject for DownloadLane {
                 .json()
                 .await
                 .map_err(|_| error("invalid download lane request"))?;
+            let _busy = self.busy.lock().await;
             let files = lane.request.files.iter().map(|file| file.0 + 1).max();
             let ready = direct::Ready::new(files.unwrap_or_default());
             let pipeline = Pipeline {

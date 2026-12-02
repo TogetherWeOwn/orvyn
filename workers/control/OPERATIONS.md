@@ -353,6 +353,15 @@ bookmark. Time Travel replaces data written after the bookmark, so reconcile
 that data before restoring. Recheck the queue, service bindings and API after
 recovery.
 
+Cloudflare does not roll a Worker back past a Durable Object migration. Control
+versions from migration `v3` onward define `PipelineLauncher` and
+`DownloadLane`, so an earlier control version cannot be restored that way. To
+return downloads to one file at a time, started from the queue object, deploy
+the serving control version again with `DOWNLOAD_LANES` set to `1` and
+`PLACEMENT_HINT` set to an empty string. The Articles Worker's
+`PLACEMENT_HINT` only places provider objects created later. Code that is older
+again ships as a new version that still exports both classes.
+
 ## Failure alerts
 
 The deploy and backup jobs POST a short JSON `text` message with the SHA and
@@ -448,23 +457,26 @@ seconds** on a provider to also keep them across longer gaps. Idle sessions
 count toward the provider's account cap. **Disconnect** closes idle and active
 sessions for the selected endpoint immediately.
 
-A job with several files downloads up to four of them at once. Each one runs in
+A job with several files downloads up to three of them at once. Each one runs in
 its own lane, which is a separate invocation that fetches articles, decodes them,
-hashes them and uploads its parts. Control sends article batches straight to the
+hashes them and uploads its parts. A lane call downloads up to 1 GiB of its file,
+and the next step resumes a larger file from its journal. Control sends article batches straight to the
 Articles Worker's provider session objects through its `PROVIDERS` binding.
 Without that binding, batches go through the `ARTICLES` service. The lanes
 share the provider's connection cap. When the cap is full, a batch waits up to 10 seconds for a free connection.
 While a global, scheduled or provider speed limit or a pause is in effect,
 files download one at a time so every wave keeps to the cap. If a limit starts
 while lanes are running, each lane paces itself to its share. Taken together,
-the lanes stay within the limit.
+the lanes stay within the limit. Set the control Worker's `DOWNLOAD_LANES` var
+to `1` to turn lanes off or `2` to run fewer.
 
 `PLACEMENT_HINT` names the Durable Object region of the deployment's D1
 database and R2 buckets, for example `weur`. A Workflow runs near the caller
 that creates it, and a Durable Object stays where it was first created. With
 the hint set, a launcher object in that region starts each pipeline. Download
-lanes and provider session objects are created there too, so article traffic,
-part uploads and journal writes stay inside one region. Leave the hint unset to
+lanes and newly created provider session objects are placed there too, so article
+traffic, part uploads and journal writes stay inside one region. A provider
+object that already exists keeps its location, sessions, cap and blocks. Leave the hint unset to
 create pipelines from the queue object as before. Set the same value on the
 control and Articles Workers.
 

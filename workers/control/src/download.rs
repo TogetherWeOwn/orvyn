@@ -370,13 +370,10 @@ async fn provider_object(
     body: String,
 ) -> Result<Response> {
     let namespace = env.durable_object("PROVIDERS")?;
-    // An object stays where it was first created. Naming it by region gives a hinted
-    // deployment one session owner beside its pipelines instead of reusing an older one.
+    // One object owns each provider's sessions, connection cap and blocks. The hint places
+    // only an object created now; an existing one keeps its location and state.
     let stub = match crate::runtime::placement_hint(env) {
-        Some(hint) => namespace.get_by_name_with_location_hint(
-            &format!("{}@{hint}", server.connection_group()),
-            hint,
-        )?,
+        Some(hint) => namespace.get_by_name_with_location_hint(&server.connection_group(), hint)?,
         None => namespace
             .id_from_name(&server.connection_group())?
             .get_stub()?,
@@ -554,6 +551,14 @@ impl ProviderConnections {
             }
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         };
+        // A block set while this batch waited applies before it opens a connection.
+        if keys
+            .active(&storage, &live.policy, worker::Date::now().as_millis())
+            .await?
+        {
+            self.close_idle(server);
+            return Response::error("Provider is cooling down", 503);
+        }
         let reservation = InFlight::new(self.in_flight.clone(), count);
         let session = self.session(server);
         // Sessions stay open between the back-to-back batches of a download. Providers that
@@ -2136,7 +2141,10 @@ impl<'a> FileStream<'a> {
             output: &settings.output,
             wave_limit: (usize::from(settings.download.article_cache_mib) * 1024 * 1024
                 / ARTICLE_BYTES)
-                .min(if !concurrent && settings.download.direct_decode {
+                .min(if share > 1 {
+                    // Lanes can share an isolate, so each holds fewer articles.
+                    MAX_WAVE / 4
+                } else if !concurrent && settings.download.direct_decode {
                     MAX_WAVE
                 } else {
                     MAX_WAVE / 2
