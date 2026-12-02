@@ -1,0 +1,58 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+#[path = "../src/failure.rs"]
+mod failure;
+
+use failure::{safe_failure, storage_limit};
+
+#[test]
+fn storage_limit_failures_stay_detectable_after_sanitising() {
+    for raw in [
+        "multipart upload exceeds 10000 parts",
+        "storage backend upload failed: multipart upload exceeds 10000 parts",
+        "S3 UploadPart returned HTTP 507",
+        "Error: S3 PutObject returned HTTP 507",
+        "cleanup failed ([S3Response(\"AbortMultipartUpload\")]) after operation error \
+         Some(S3Status { operation: \"UploadPart\", status: 507 })",
+        "cleanup failed ([]) after operation error Some(PartLimit(10000))",
+        "cleanup failed ([S3Status { operation: \"AbortMultipartUpload\", status: 507 }]) \
+         after operation error Some(S3Status { operation: \"UploadPart\", status: 500 })",
+    ] {
+        assert!(storage_limit(raw), "{raw}");
+        let safe = safe_failure(raw);
+        assert!(storage_limit(&safe), "{raw} -> {safe}");
+    }
+    assert!(!storage_limit(&safe_failure(
+        "S3 PutObject returned HTTP 500"
+    )));
+}
+
+#[test]
+fn provider_failures_keep_their_fixed_message() {
+    assert_eq!(
+        safe_failure(
+            "storage backend download articles failed: a required provider is unavailable"
+        ),
+        "a required provider is unavailable"
+    );
+    assert_eq!(
+        safe_failure("secret host nntp.example:563 refused"),
+        "Pipeline step failed"
+    );
+}
+
+#[test]
+fn file_names_cannot_fake_a_storage_limit() {
+    for raw in [
+        "missing part movie-PartLimit(10000).mp4.002",
+        "missing part movie-multipart upload exceeds 3 parts.mp4.002",
+        "invalid file S3 x returned HTTP 507.bin",
+        "missing part S3Status { operation: \"UploadPart\", status: 507 }.002",
+        "cleanup failed ([Backend { operation: \"x\", message: \"a) after operation error Some(PartLimit(1))\" }]) after operation error None",
+        "cleanup failed ([Backend { operation: \"x\", message: \"S3Status { operation: \\\"UploadPart\\\", status: 507 }\" }]) after operation error None",
+        "cleanup failed ([S3Status { operation: \"AbortMultipartUpload\", status: 5070 }]) after operation error None",
+    ] {
+        assert!(!storage_limit(raw), "{raw}");
+        assert!(!storage_limit(&safe_failure(raw)), "{raw}");
+    }
+}

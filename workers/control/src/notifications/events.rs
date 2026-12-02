@@ -455,7 +455,4 @@ pub async fn poll_result(env: &Env, db: &Db, attempted: usize, failures: usize) 
     Ok(())
 }
 
-pub fn storage_limit(message: &str) -> bool {
-    message.contains("multipart upload exceeds ")
-        || (message.contains("S3 ") && message.contains(" returned HTTP 507"))
-}
+pub use crate::failure::storage_limit;

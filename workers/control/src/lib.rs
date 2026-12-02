@@ -18,6 +18,7 @@ mod credentials;
 mod db;
 mod diagnostics;
 mod download;
+mod failure;
 mod history;
 mod inbox;
 mod indexers;
