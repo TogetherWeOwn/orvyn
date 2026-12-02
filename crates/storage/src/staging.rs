@@ -1,13 +1,16 @@
-use std::{collections::BTreeMap, ops::AsyncFnOnce};
+use std::{collections::BTreeMap, future::Future, ops::AsyncFnOnce};
 
-use futures_util::{Stream, StreamExt};
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 
 use crate::{
-    multipart::{check_cancel, transfer},
-    with_cleanup, CancellationToken, MultipartStore, Result, StagingStore, StorageError,
+    multipart::{check_cancel, transfer, MAX_PARTS},
+    with_cleanup, CancellationToken, MultipartStore, Part, Result, StagingStore, StorageError,
+    PART_SIZE,
 };
 
 const TEMP_PREFIX: &str = "_staging/";
+/// R2 and S3 reject smaller parts other than the last.
+const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 
 /// Durable cleanup records keyed by temporary object key. A record with no
 /// upload ID still owns the object key, which may already have been written.
@@ -183,6 +186,73 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         let upload_id = self.store.begin(&key).await?;
         self.record(&key, Some(&upload_id)).await?;
         let bytes = transfer(self.store, &key, &upload_id, input, None, self.cancel).await?;
+        self.record(&key, None).await?;
+        Ok(StagedArtifact { key, bytes })
+    }
+
+    /// Stage an object of known size whose parts are produced independently,
+    /// for example by other Workers bound to the same bucket. `upload` gets
+    /// the key, upload ID, part number, byte offset and part length, uploads
+    /// that part and returns its ETag. Parts are `part_size` except the last
+    /// and run `in_flight` at a time.
+    pub async fn stage_parts<E, F>(
+        &mut self,
+        artifact_name: &str,
+        bytes: u64,
+        part_size: usize,
+        in_flight: usize,
+        upload: impl Fn(&str, &str, u16, u64, usize) -> F,
+    ) -> std::result::Result<StagedArtifact, E>
+    where
+        E: From<StorageError>,
+        F: Future<Output = std::result::Result<String, E>>,
+    {
+        check_cancel(self.cancel)?;
+        let key = format!("{}{artifact_name}", self.prefix);
+        if artifact_name.is_empty() || key.len() > 1024 {
+            return Err(StorageError::InvalidKey.into());
+        }
+        if self.entries.contains_key(&key) {
+            return Err(StorageError::DuplicateKey.into());
+        }
+        if !(MIN_PART_SIZE..=PART_SIZE).contains(&part_size) {
+            return Err(StorageError::Configuration("staging part size").into());
+        }
+        let count = bytes.div_ceil(part_size as u64);
+        if count > MAX_PARTS as u64 {
+            return Err(StorageError::PartLimit(MAX_PARTS).into());
+        }
+
+        self.record(&key, None).await?;
+        check_cancel(self.cancel)?;
+        let upload_id = self.store.begin(&key).await?;
+        self.record(&key, Some(&upload_id)).await?;
+        let cancel = self.cancel;
+        let parts: Vec<_> = stream::iter(0..count)
+            .map(|index| {
+                let offset = index * part_size as u64;
+                let number = (index + 1) as u16;
+                let length = (bytes - offset).min(part_size as u64) as usize;
+                let part =
+                    check_cancel(cancel).map(|()| upload(&key, &upload_id, number, offset, length));
+                async move {
+                    Ok::<_, E>(Part {
+                        number,
+                        etag: part?.await?,
+                    })
+                }
+            })
+            .buffered(in_flight.max(1))
+            .try_collect()
+            .await?;
+        check_cancel(self.cancel)?;
+        if parts.is_empty() {
+            self.store.abort(&key, &upload_id).await?;
+            check_cancel(self.cancel)?;
+            self.store.put_empty(&key).await?;
+        } else {
+            self.store.complete(&key, &upload_id, &parts).await?;
+        }
         self.record(&key, None).await?;
         Ok(StagedArtifact { key, bytes })
     }

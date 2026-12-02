@@ -82,8 +82,10 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
             panic!("expected both repaired files");
         };
         // All three missing blocks share one read of each of two intact
-        // blocks and three parity blocks.
-        assert_eq!(ranges.reads.get(), 5);
+        // blocks and three parity blocks. Assembly then reads alpha's two
+        // intact blocks around its rebuilt one, and beta's adjacent rebuilt
+        // blocks as one range.
+        assert_eq!(ranges.reads.get(), 5 + 4);
         assert_eq!(
             storage.get(fixed_alpha.key()).unwrap(),
             b"12345678abcdefghZ"
@@ -125,6 +127,41 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
 struct CountingRanges<'a> {
     storage: &'a support::Memory,
     reads: Cell<usize>,
+}
+
+impl nzb_storage::MultipartStore for CountingRanges<'_> {
+    async fn begin(&self, key: &str) -> nzb_storage::Result<String> {
+        self.storage.begin(key).await
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: &[u8],
+    ) -> nzb_storage::Result<String> {
+        self.storage
+            .upload_part(key, upload_id, number, bytes)
+            .await
+    }
+
+    async fn complete(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[nzb_storage::Part],
+    ) -> nzb_storage::Result<()> {
+        self.storage.complete(key, upload_id, parts).await
+    }
+
+    async fn abort(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {
+        self.storage.abort(key, upload_id).await
+    }
+
+    async fn put_empty(&self, key: &str) -> nzb_storage::Result<()> {
+        self.storage.put_empty(key).await
+    }
 }
 
 impl RangeStore for CountingRanges<'_> {
@@ -300,7 +337,9 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
                 .unwrap();
             assert_eq!(storage.get(output[0].key()).unwrap(), first);
             assert_eq!(storage.get(output[1].key()).unwrap(), second);
-            assert_eq!(ranges.reads.get(), 10); // Two source reads for each of five stripes.
+            // Each block spans six 192 KiB stripes with two parity reads
+            // each. Assembly then reads each file's six interleaved stripes.
+            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6);
             Ok(())
         },
     ))
@@ -310,57 +349,126 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
 // Two one-block files with consecutive recovery rows. Row zero XORs the
 // blocks, and row one applies the first two PAR2 field bases (2 and 4).
 fn two_file_parity(block_size: usize, first: &[u8], second: &[u8]) -> Vec<u8> {
+    parity(block_size, &[(b"one!", first), (b"two!", second)], 2)
+}
+
+fn gf_mul(a: u16, b: u16) -> u16 {
+    let mut product = 0;
+    let mut a = u32::from(a);
+    for bit in 0..16 {
+        if b >> bit & 1 != 0 {
+            product ^= a;
+        }
+        a <<= 1;
+        if a & 0x10000 != 0 {
+            a ^= crate::gf::POLYNOMIAL;
+        }
+    }
+    product as u16
+}
+
+/// A PAR2 index for `files` with recovery rows `0..rows` over all blocks.
+fn parity(block_size: usize, files: &[(&[u8; 4], &[u8])], rows: u32) -> Vec<u8> {
     use md5::{Digest as _, Md5};
 
     let mut main = (block_size as u64).to_le_bytes().to_vec();
-    main.extend(2u32.to_le_bytes());
-    let mut files = Vec::new();
-    for (name, data) in [(b"one!", first), (b"two!", second)] {
+    main.extend((files.len() as u32).to_le_bytes());
+    let mut described = Vec::new();
+    let mut blocks = Vec::new();
+    for (name, data) in files {
         let mut identity = Md5::digest(&data[..data.len().min(16 * 1024)]).to_vec();
         identity.extend((data.len() as u64).to_le_bytes());
-        identity.extend(name);
+        identity.extend(*name);
         let id = Md5::digest(&identity);
         main.extend(id);
         let mut desc = id.to_vec();
         desc.extend(Md5::digest(data));
         desc.extend(identity);
-        let mut padded = data.to_vec();
-        padded.resize(block_size, 0);
         let mut checks = id.to_vec();
-        checks.extend(Md5::digest(&padded));
-        checks.extend(crc32fast::hash(&padded).to_le_bytes());
-        files.push((desc, checks, padded));
+        for block in data.chunks(block_size) {
+            let mut padded = block.to_vec();
+            padded.resize(block_size, 0);
+            checks.extend(Md5::digest(&padded));
+            checks.extend(crc32fast::hash(&padded).to_le_bytes());
+            blocks.push(padded);
+        }
+        described.push((desc, checks));
     }
 
     let set = Md5::digest(&main);
     let mut packets = Vec::new();
     append_packet(&mut packets, &set, b"PAR 2.0\0Main\0\0\0\0", &main);
-    for (desc, checks, _) in &files {
+    for (desc, checks) in &described {
         append_packet(&mut packets, &set, b"PAR 2.0\0FileDesc", desc);
         append_packet(&mut packets, &set, b"PAR 2.0\0IFSC\0\0\0\0", checks);
     }
-    for exponent in 0u32..=1 {
-        let mut body = exponent.to_le_bytes().to_vec();
-        for (a, b) in files[0]
-            .2
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(files[1].2.as_chunks::<2>().0)
-        {
-            let a = u16::from_le_bytes(*a);
-            let b = u16::from_le_bytes(*b);
-            let double = |word: u16| (word << 1) ^ if word & 0x8000 != 0 { 0x100b } else { 0 };
-            let word = if exponent == 0 {
-                a ^ b
-            } else {
-                double(a) ^ double(double(b))
-            };
-            body.extend(word.to_le_bytes());
+    // The PAR2 base for each block is two raised to the next logarithm that
+    // is coprime to the field order.
+    let mut logs = (1u32..).filter(|log| [3, 5, 17, 257].iter().all(|factor| log % factor != 0));
+    let bases: Vec<u16> = blocks
+        .iter()
+        .map(|_| {
+            let log = logs.next().unwrap();
+            (0..log).fold(1, |value, _| gf_mul(value, 2))
+        })
+        .collect();
+    for exponent in 0..rows {
+        let mut sum = crate::gf::Planes::zeroed(block_size);
+        for (block, &base) in blocks.iter().zip(&bases) {
+            let factor = (0..exponent).fold(1, |value, _| gf_mul(value, base));
+            sum.mul_add(&crate::gf::Planes::split(block), factor);
         }
+        let mut body = exponent.to_le_bytes().to_vec();
+        let start = body.len();
+        body.resize(start + block_size, 0);
+        sum.join(&mut body[start..]);
         append_packet(&mut packets, &set, b"PAR 2.0\0RecvSlic", &body);
     }
     packets
+}
+
+#[test]
+fn multi_part_repair_copies_intact_and_rebuilt_ranges_in_order() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let block_size = 4 * 1024 * 1024 + 4;
+    let original: Vec<u8> = (0..5 * block_size + 12_345)
+        .map(|index| (index * 7 + index / 4099) as u8)
+        .collect();
+    let index = parity(block_size, &[(b"big!", &original)], 3);
+    let mut damaged = original.clone();
+    damaged[2 * block_size + 9] ^= 0x40;
+    damaged.truncate(4 * block_size + 100);
+
+    futures_executor::block_on(run_job(&storage, &storage, "parts", &cancel, async |job| {
+        let index = job.stage("index", stream::iter([Ok(index)])).await?;
+        let source = job.stage("source", stream::iter([Ok(damaged)])).await?;
+        let volumes = [&index];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        let verified = set
+            .verify(&storage, |_| Some(&source), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(verified.missing_blocks(), 3);
+        let repaired = verified
+            .repair_plan()
+            .unwrap()
+            .stage_files(
+                &InlineExecutor(&storage),
+                &storage,
+                job,
+                &[(0, "big".into())],
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired[0].bytes(), original.len() as u64);
+        assert!(storage.get(repaired[0].key()).unwrap() == original);
+        Ok(())
+    }))
+    .unwrap();
 }
 
 fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
@@ -376,4 +484,137 @@ fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]
     packets.extend(set);
     packets.extend(kind);
     packets.extend(body);
+}
+
+/// Runs verification jobs in-process and counts whole-file hash requests.
+struct InlineVerifier<'a> {
+    storage: &'a support::Memory,
+    hashes: Cell<usize>,
+}
+
+impl VerificationExecutor for InlineVerifier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        if matches!(job, VerificationJob::Hash { .. }) {
+            self.hashes.set(self.hashes.get() + 1);
+        }
+        job.execute(self.storage, cancel).await
+    }
+}
+
+#[test]
+fn parallel_verification_skips_the_hash_chain_of_a_damaged_file() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(&storage, &storage, "quick", &cancel, async |job| {
+        let index = job
+            .stage("index", stream::iter([Ok(INDEX.to_vec())]))
+            .await?;
+        let damaged = job
+            .stage("damaged", stream::iter([Ok(b"12345678XXXXXXXxZ".to_vec())]))
+            .await?;
+        let intact = job
+            .stage("intact", stream::iter([Ok(b"12345678abcdefghZ".to_vec())]))
+            .await?;
+        let volumes = [&index];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        for (source, complete, hashes) in [(&damaged, false, 0), (&intact, true, 1)] {
+            let executor = InlineVerifier {
+                storage: &storage,
+                hashes: Cell::new(0),
+            };
+            let check = set
+                .verify_parallel(
+                    &executor,
+                    |name| (name == b"alpha.bin").then_some(source),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let local = set
+                .verify(
+                    &storage,
+                    |name| (name == b"alpha.bin").then_some(source),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let alpha = set
+                .files()
+                .iter()
+                .position(|file| file.name == b"alpha.bin")
+                .unwrap();
+            assert_eq!(check.files()[alpha].blocks, local.files()[alpha].blocks);
+            assert_eq!(check.files()[alpha].complete, complete);
+            assert_eq!(executor.hashes.get(), hashes);
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
+
+#[test]
+fn rebuilt_block_must_match_its_slice_checksum() {
+    use md5::{Digest as _, Md5};
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let first = b"one";
+    let second = b"two";
+    let mut parity = two_file_parity(8, first, second);
+    // Change the first IFSC slice digest and re-sign the packet, so the index
+    // stays valid but disagrees with the recovery data.
+    let kind = parity
+        .windows(16)
+        .position(|kind| kind == b"PAR 2.0\0IFSC\0\0\0\0")
+        .unwrap();
+    let start = kind - 48;
+    let length = u64::from_le_bytes(parity[start + 8..start + 16].try_into().unwrap()) as usize;
+    parity[kind + 16 + 16] ^= 1;
+    let digest = Md5::digest(&parity[start + 32..start + length]);
+    parity[start + 16..start + 32].copy_from_slice(&digest);
+
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "forged",
+        &cancel,
+        async |job| {
+            let artifact = job.stage("parity", stream::iter([Ok(parity)])).await?;
+            let intact = job
+                .stage("intact", stream::iter([Ok(second.to_vec())]))
+                .await?;
+            let volumes = [&artifact];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            let verified = set
+                .verify(
+                    &storage,
+                    |name| (name == b"two!").then_some(&intact),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let result = verified
+                .repair_plan()
+                .unwrap()
+                .stage_files(
+                    &InlineExecutor(&storage),
+                    &storage,
+                    job,
+                    &[(0, "repaired".into())],
+                    &cancel,
+                )
+                .await;
+            assert!(matches!(result, Err(Error::RepairChecksum)));
+            Ok(())
+        },
+    ))
+    .unwrap();
 }

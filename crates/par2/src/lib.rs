@@ -1,5 +1,6 @@
 //! PAR2 packet indexing, staged-file verification and independent repair stripes.
 
+mod gf;
 mod packets;
 mod repair;
 mod verify;
@@ -9,7 +10,7 @@ mod verify_stripes;
 pub mod workers;
 
 pub use packets::{probe_set_id, File, RecoverySet, SliceChecksum};
-pub use repair::{InlineExecutor, RepairPlan, StripeExecutor, StripeJob};
+pub use repair::{InlineExecutor, PartJob, RepairPlan, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
 pub use verify_stripes::{
     DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
