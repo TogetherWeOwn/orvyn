@@ -2586,7 +2586,9 @@ async fn download_batch(
             }
         }
         let part = request.open.as_ref().map_or(1, |file| file.next);
-        let lanes = if grouped && request.files.len() > 1 {
+        // After the first damaged file the job downloads serially, so each recovery capacity
+        // check runs before any later file starts, as early recovery expects.
+        let lanes = if grouped && request.files.len() > 1 && damaged_bytes == 0 {
             pipeline.lane_count()
         } else {
             1

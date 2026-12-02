@@ -465,8 +465,10 @@ and the next step resumes a larger file from its journal. Control sends article 
 Articles Worker's provider session objects through its `PROVIDERS` binding.
 Without that binding, batches go through the `ARTICLES` service. The lanes
 share the provider's connection cap. When the cap is full, a batch waits up to 10 seconds for a free connection.
-While a global, scheduled or provider speed limit or a pause is in effect,
-files download one at a time so every wave keeps to the cap. If a limit starts
+After a job finds its first damaged file, the rest of the job downloads one file
+at a time, so recovery capacity is checked before later files start. While a
+global, scheduled or provider speed limit or a pause is in effect, files
+download one at a time so every wave keeps to the cap. If a limit starts
 while lanes are running, each lane paces itself to its share. Taken together,
 the lanes stay within the limit. Set the control Worker's `DOWNLOAD_LANES` var
 to `1` to turn lanes off or `2` to run fewer.
