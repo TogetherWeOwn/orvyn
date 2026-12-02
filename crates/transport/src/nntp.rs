@@ -9,6 +9,10 @@ const MAX_COMMAND_BYTES: usize = 512;
 const MAX_STATUS_BYTES: usize = 512;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PIPELINE: usize = 16;
+/// Initial body capacity, about one typical article, so framing rarely reallocates.
+const ARTICLE_RESERVE: usize = 2 * 1024 * 1024;
+/// Socket read buffer. Larger reads let most article lines frame without awaiting.
+const READ_BUFFER: usize = 64 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
@@ -145,7 +149,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         credentials: Option<&Credentials>,
         limits: Limits,
     ) -> Result<Self, Error> {
-        let mut wire = Wire(BufReader::with_capacity(16 * 1024, stream));
+        let mut wire = Wire(BufReader::with_capacity(READ_BUFFER, stream));
         let greeting = wire.status().await?;
         if !matches!(greeting, 200 | 201) {
             return Err(Error::Rejected(greeting));
@@ -307,9 +311,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     async fn article(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
-        let mut article = Vec::new();
+        let mut article = Vec::with_capacity(limit.min(ARTICLE_RESERVE));
         let mut line = Vec::new();
         loop {
+            // Frame every complete line already buffered without another read. A line split
+            // across reads takes the general path below.
+            if let Some(done) = self.buffered_lines(&mut article, limit)? {
+                if done {
+                    return Ok(article);
+                }
+            }
             // CRLF and an optional dot-stuffing byte are part of the wire frame.
             let remaining = limit - article.len();
             if !self.read_line(&mut line, remaining + 3).await? {
@@ -329,6 +340,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             article.extend_from_slice(content);
             article.extend_from_slice(b"\r\n");
         }
+    }
+
+    /// Appends each complete buffered line of an article body, applying the same limits and
+    /// dot-stuffing rules as the line reader. Returns `Some(true)` at the terminating dot,
+    /// `Some(false)` after framing at least one line, and `None` when no line is complete.
+    fn buffered_lines(
+        &mut self,
+        article: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<Option<bool>, Error> {
+        let bytes = self.0.buffer();
+        let mut start = 0;
+        let mut done = false;
+        while let Some(end) = memchr::memchr(b'\n', &bytes[start..]) {
+            let wire = &bytes[start..start + end + 1];
+            let remaining = limit - article.len();
+            if wire.len() > remaining + 3 {
+                return Err(Error::ArticleTooLarge);
+            }
+            let Some(text) = wire.strip_suffix(b"\r\n") else {
+                return Err(Error::Framing("missing CRLF"));
+            };
+            start += wire.len();
+            let content = match text {
+                b"." => {
+                    done = true;
+                    break;
+                }
+                [b'.', b'.', ..] => &text[1..],
+                [b'.', ..] => return Err(Error::Framing("invalid dot-stuffing")),
+                _ => text,
+            };
+            if content.len() + 2 > remaining {
+                return Err(Error::ArticleTooLarge);
+            }
+            article.extend_from_slice(content);
+            article.extend_from_slice(b"\r\n");
+        }
+        if start == 0 {
+            return Ok(None);
+        }
+        self.0.consume(start);
+        Ok(Some(done))
     }
 
     /// Returns false when the wire line would exceed its limit.
@@ -492,6 +546,46 @@ mod tests {
         assert!(Credentials::new("user\nQUIT", "pass").is_err());
         assert!(Limits::new(0, 1).is_err());
         assert!(Limits::new(16, 32 * 1024 * 1024).is_err());
+    }
+
+    #[tokio::test]
+    async fn frames_buffered_and_split_lines_alike() {
+        let mut wire = b"222 body\r\n".to_vec();
+        let mut body = Vec::new();
+        for line in 0..3_000u32 {
+            let text = format!("{}{line:0>120}", if line % 97 == 0 { "." } else { "x" });
+            if text.starts_with('.') {
+                wire.push(b'.');
+            }
+            wire.extend_from_slice(text.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+            body.extend_from_slice(text.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b".\r\n");
+        for (capacity, limit, expected) in [
+            (64 * 1024, body.len(), Ok(Response::Body(body.clone()))),
+            (5, body.len(), Ok(Response::Body(body.clone()))),
+            (64 * 1024, body.len() - 1, Err(Error::ArticleTooLarge)),
+            (5, body.len() - 1, Err(Error::ArticleTooLarge)),
+        ] {
+            let (stream, mut peer) = duplex(capacity);
+            let reply = wire.clone();
+            let task = tokio::spawn(async move {
+                open(&mut peer).await;
+                expect(&mut peer, b"BODY <a>\r\n").await;
+                peer.write_all(&reply).await.unwrap();
+            });
+            let mut client = Client::connect(stream, None, Limits::new(1, limit).unwrap())
+                .await
+                .unwrap();
+            let result = client.pipeline(&[Request::Body("<a>")]).await;
+            match expected {
+                Ok(response) => assert_eq!(result, Ok(vec![Ok(response)])),
+                Err(error) => assert_eq!(result, Err(error)),
+            }
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

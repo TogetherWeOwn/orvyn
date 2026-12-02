@@ -627,9 +627,9 @@ const inputConfig = {
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
-const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadPipeline as Pipeline } from "./entry.mjs";
+const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
 export { default } from "./entry.mjs";
-export { QueueCoordinator, DictionaryShard };
+export { QueueCoordinator, DictionaryShard, DownloadLane };
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
 const scaled = (delay) => {
   const [, count, unit] = /^(\\d+) (millisecond|second|minute|hour|day)s?$/.exec(delay) ?? [];
@@ -680,6 +680,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       durableObjects: {
         QUEUE: { className: "QueueCoordinator", useSQLite: true },
         DICTIONARIES: { className: "DictionaryShard", useSQLite: true },
+        LANES: { className: "DownloadLane", useSQLite: true },
       },
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
       serviceBindings: {

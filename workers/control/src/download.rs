@@ -40,6 +40,11 @@ const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
+/// How long a session waits for the next batch of a running download.
+const ACTIVE_SESSION_MS: u64 = 5_000;
+/// How long a batch waits for provider connections before reporting the provider busy.
+const CAPACITY_WAIT_MS: u64 = 10_000;
+const CAPACITY_POLL_MS: u64 = 20;
 /// How long a download trusts its last read of the pause state, speed limit and
 /// enabled servers before reading them again.
 const CONTROL_REFRESH_MS: u64 = 5_000;
@@ -364,10 +369,15 @@ async fn provider_object(
     route: &str,
     body: String,
 ) -> Result<Response> {
-    let stub = env
-        .durable_object("PROVIDERS")?
-        .id_from_name(&server.connection_group())?
-        .get_stub()?;
+    let namespace = env.durable_object("PROVIDERS")?;
+    // One object owns each provider's sessions, connection cap and blocks. The hint places
+    // only an object created now; an existing one keeps its location and state.
+    let stub = match crate::runtime::placement_hint(env) {
+        Some(hint) => namespace.get_by_name_with_location_hint(&server.connection_group(), hint)?,
+        None => namespace
+            .id_from_name(&server.connection_group())?
+            .get_stub()?,
+    };
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(observability::headers()?)
@@ -523,26 +533,85 @@ impl ProviderConnections {
         }
         // Bound aggregate response memory across unrelated callers of this object.
         let count = batch.ids.len();
-        if self.in_flight.get() + count > MAX_WAVE {
-            return Response::error("Provider is busy", 429);
-        }
-        let reservation = InFlight::new(self.in_flight.clone(), count);
-        let limit = self.connections.capped(cap);
-        let session = self.session(server);
-        let keep = saved.is_some_and(|live| {
-            live.policy.reuse_connections
-                && live
-                    .with_proxy(current.outbound_proxy.as_ref())
-                    .same_connection(server)
-        });
+        let mut limit = self.connections.capped(cap);
         // All lanes share this provider object's permits, including sockets
         // held by concurrent requests and idle sessions. One service call can
         // therefore fill the configured cap without duplicating live controls.
-        let active = limit.occupancy().saturating_sub(self.idle.borrow().len());
-        let lanes = limit.maximum().saturating_sub(active).min(count);
-        if lanes == 0 {
-            return Response::error("Provider is busy", 429);
+        // Concurrent download lanes queue briefly for capacity here instead of
+        // retrying the whole call later.
+        let free = |limit: &ConnectionLimit| {
+            let active = limit.occupancy().saturating_sub(self.idle.borrow().len());
+            limit.maximum().saturating_sub(active).min(count)
+        };
+        let patience = now + CAPACITY_WAIT_MS;
+        let mut waited = false;
+        let mut lanes = loop {
+            let lanes = free(&limit);
+            if lanes != 0 && self.in_flight.get() + count <= MAX_WAVE {
+                break lanes;
+            }
+            if worker::Date::now().as_millis() >= patience {
+                return Response::error("Provider is busy", 429);
+            }
+            waited = true;
+            Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
+        };
+        // Reserve before any further await, so concurrent batches cannot both pass the
+        // response-memory bound.
+        let reservation = InFlight::new(self.in_flight.clone(), count);
+        // Settings saved while this batch waited apply to the sockets it opens.
+        let fresh = if waited {
+            Some(config::ArticleSettings::current(&self.env, &db).await?)
+        } else {
+            None
+        };
+        let live = match &fresh {
+            Some(fresh) => fresh.saved_server(server).unwrap_or(server),
+            None => live,
+        };
+        if !live.enabled {
+            self.close_idle(server);
+            return Ok(Response::empty()?.with_status(204));
         }
+        if let Some(fresh) = &fresh {
+            let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
+            if u16::from(now_cap) < cap.get() {
+                let lowered = NonZeroU16::new(u16::from(now_cap))
+                    .ok_or_else(|| error("invalid provider cap"))?;
+                limit = self.connections.capped(lowered);
+                lanes = free(&limit);
+                if lanes == 0 {
+                    return Response::error("Provider is busy", 429);
+                }
+            }
+        }
+        // Quota used up, or a block set, while this batch waited applies before it opens a
+        // connection. The block is read last, just before the sockets open.
+        if live.policy.quota_bytes != 0
+            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
+        {
+            self.close_idle(server);
+            return Response::error("Provider transfer quota is reached", 423);
+        }
+        if keys
+            .active(&storage, &live.policy, worker::Date::now().as_millis())
+            .await?
+        {
+            self.close_idle(server);
+            return Response::error("Provider is cooling down", 503);
+        }
+        let session = self.session(server);
+        // Sessions stay open between the back-to-back batches of a download. Providers that
+        // allow reuse also keep them across short pauses.
+        let keep = saved.is_some_and(|live| {
+            live.with_proxy(current.outbound_proxy.as_ref())
+                .same_connection(server)
+        });
+        let hold_ms = if live.policy.reuse_connections {
+            IDLE_SESSION_MS
+        } else {
+            ACTIVE_SESSION_MS
+        };
         let charges = (0..lanes)
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
             .collect::<Vec<_>>();
@@ -641,7 +710,7 @@ impl ProviderConnections {
         keys.record(&storage, &live.policy, failure.as_ref())
             .await?;
         if !idle.is_empty() {
-            let expires = worker::Date::now().as_millis() + IDLE_SESSION_MS;
+            let expires = worker::Date::now().as_millis() + hold_ms;
             if self.schedule_idle_alarm(expires).await.is_ok() && !session.is_cancelled() {
                 self.idle
                     .borrow_mut()
@@ -1316,10 +1385,19 @@ async fn fetch_batch(
             .with_headers(observability::headers()?)
             .with_body(Some(body.as_str().into()));
         crate::meter::service_call();
-        let result = source
-            .service
-            .fetch("https://articles.internal/articles", Some(init))
-            .await?;
+        let result = if source.providers {
+            // The provider object resolves the server from the same snapshot itself.
+            let target = source
+                .servers
+                .get(server)
+                .ok_or_else(|| error("no such provider"))?;
+            provider_object(source.env, target, "articles", body.clone()).await?
+        } else {
+            source
+                .service
+                .fetch("https://articles.internal/articles", Some(init))
+                .await?
+        };
         if result.status_code() != 429 {
             break result;
         }
@@ -1482,6 +1560,34 @@ struct ArticleSource<'a> {
     snapshot: Option<String>,
     /// Controls read with the phase, used for the first check.
     seed: Option<crate::db::LiveControls>,
+    /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
+    /// its share so the job as a whole stays within the configured limits.
+    share: u32,
+    /// Batches go straight to the provider object instead of through the Articles Worker.
+    providers: bool,
+}
+
+/// Whether downloads are paused or held to a speed limit now. Paced jobs download one file
+/// at a time so each article wave keeps to the cap from its first batch.
+pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
+    let live = db.live_controls().await?;
+    let settings = config::decode_cached(env, "live", live.sealed)?;
+    let bandwidth = settings.bandwidth(live.speed_limit, worker::Date::now().as_millis());
+    Ok(bandwidth.paused
+        || bandwidth.bytes_per_second != 0
+        || settings
+            .servers
+            .iter()
+            .any(|server| server.bytes_per_second != 0))
+}
+
+/// A lane's part of a bytes-per-second cap. Zero stays unlimited.
+fn shared_limit(limit: u32, share: u32) -> u32 {
+    if limit == 0 {
+        0
+    } else {
+        (limit / share.max(1)).max(1)
+    }
 }
 
 impl ArticleSource<'_> {
@@ -1541,7 +1647,10 @@ impl ArticleSource<'_> {
                 _ => self.refresh_controls().await?,
             };
             if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
-                return Ok((state.bandwidth.bytes_per_second, state.available));
+                return Ok((
+                    shared_limit(state.bandwidth.bytes_per_second, self.share),
+                    state.available,
+                ));
             }
             self.wait(if state.quota_reached { 15_000 } else { 5_000 })
                 .await?;
@@ -1667,7 +1776,11 @@ impl ArticleSource<'_> {
                         }
                     }
                     let wire_bytes = response.bytes;
-                    let provider_delay = provider_delay(wire_bytes, server.bytes_per_second, start);
+                    let provider_delay = provider_delay(
+                        wire_bytes,
+                        shared_limit(server.bytes_per_second, self.share),
+                        start,
+                    );
                     self.throttle(wire_bytes, global_limit, provider_delay, start, progress)
                         .await?;
                     if response.unavailable && server.policy.required {
@@ -1770,7 +1883,11 @@ impl ArticleSource<'_> {
             let delay = peers
                 .iter()
                 .map(|(index, server)| {
-                    provider_delay(bytes[*index], server.bytes_per_second, start)
+                    provider_delay(
+                        bytes[*index],
+                        shared_limit(server.bytes_per_second, self.share),
+                        start,
+                    )
                 })
                 .max()
                 .unwrap_or(0);
@@ -1812,7 +1929,9 @@ impl ArticleSource<'_> {
             let delay = global_delay.max(deadline.saturating_sub(now));
             flush_stats(self.db, false).await;
             if wire_bytes != 0 && rate_sample_due(self.id, now) {
-                let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay);
+                // Lanes download at about the same rate, so one lane's sample scales to the job.
+                let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
+                    * u64::from(self.share);
                 self.db
                     .download_sample(self.id, progress, rate)
                     .await
@@ -2034,7 +2153,7 @@ impl<'a> FileStream<'a> {
         file: &'a nzb_index::NzbFile,
         settings: &'a config::Settings,
         (cursor, prior, digest): (Cursor, u64, Option<DigestCheckpoint>),
-        concurrent: bool,
+        (concurrent, share): (bool, u32),
     ) -> Result<Self> {
         if settings.servers.is_empty() {
             return Err(error("Configure a Usenet server before downloading"));
@@ -2045,7 +2164,10 @@ impl<'a> FileStream<'a> {
             None
         };
         Ok(Self {
-            source: ArticleSource::new(env, context, settings, file.date, false)?,
+            source: ArticleSource {
+                share: share.max(1),
+                ..ArticleSource::new(env, context, settings, file.date, false)?
+            },
             file,
             cursor,
             buffered: VecDeque::new(),
@@ -2059,7 +2181,10 @@ impl<'a> FileStream<'a> {
             output: &settings.output,
             wave_limit: (usize::from(settings.download.article_cache_mib) * 1024 * 1024
                 / ARTICLE_BYTES)
-                .min(if !concurrent && settings.download.direct_decode {
+                .min(if share > 1 {
+                    // Lanes can share an isolate, so each holds fewer articles.
+                    MAX_WAVE / 4
+                } else if !concurrent && settings.download.direct_decode {
                     MAX_WAVE
                 } else {
                     MAX_WAVE / 2
@@ -2090,6 +2215,9 @@ impl<'a> ArticleSource<'a> {
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             seed: context.take_live(),
+            share: 1,
+            providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())
+                .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null()),
         })
     }
 }
