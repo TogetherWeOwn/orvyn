@@ -159,6 +159,7 @@ impl Pipeline {
             .await?
                 || (settings.output.deobfuscate
                     && !archive_names_are_static(context, &settings.output, archive).await?)
+                || context.resumable_rar5(archive).await?.is_some()
             {
                 return Ok(None);
             }

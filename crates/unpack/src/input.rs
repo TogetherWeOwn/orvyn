@@ -98,7 +98,13 @@ impl Cache {
                 return Ok(0);
             }
         }
-        let (offset, length) = part_range(position, volume_size);
+        let (offset, length) = if self.catalog_budget.is_some() {
+            const CATALOG_RANGE: u64 = 64 * 1024;
+            let offset = position / CATALOG_RANGE * CATALOG_RANGE;
+            (offset, (volume_size - offset).min(CATALOG_RANGE) as usize)
+        } else {
+            part_range(position, volume_size)
+        };
         let bytes = bridge.call(|reply| Event::Read(volume, offset, length, reply))?;
         if bytes.len() != length {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -214,6 +220,25 @@ impl Reader {
                 .offsets
                 .partition_point(|&offset| offset <= self.start)
             - 1
+    }
+
+    /// Fetch the requested packed bytes without loading a multipart-aligned
+    /// range before the restart cursor.
+    pub(crate) fn read_volume_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let length = out.len();
+        if offset > self.size || length as u64 > self.size - offset {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let volume = self.volume_index();
+        let bytes = self
+            .input
+            .bridge
+            .call(|reply| Event::Read(volume, offset, length, reply))?;
+        if bytes.len() != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        out.copy_from_slice(&bytes);
+        Ok(())
     }
 
     pub(crate) fn set_stored_read_ahead(

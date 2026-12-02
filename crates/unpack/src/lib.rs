@@ -4,6 +4,7 @@ mod bridge;
 mod codecs;
 mod input;
 mod output_paths;
+mod rar5;
 mod window;
 
 use std::{collections::BTreeSet, io, ops::AsyncFnMut, pin::pin};
@@ -21,6 +22,7 @@ use nzb_storage::{
 use bridge::Event;
 
 pub use output_paths::publication_paths;
+pub use rar5::{decode_rar5_range, large_rar5_member, Rar5Member, Rar5Progress};
 pub use window::{VolumeSource, WindowPool};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -64,6 +66,8 @@ pub enum Error {
     Zip(#[source] zip::result::ZipError),
     #[error("archive decoder runtime failed")]
     Runtime,
+    #[error("large RAR5 member requires staged volumes")]
+    RequiresCheckpoint,
 }
 
 impl Error {

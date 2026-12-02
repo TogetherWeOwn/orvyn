@@ -1303,7 +1303,8 @@ impl QueueCoordinator {
         let journal = Journal { db, job_id: id };
         let uploads: Vec<Upload> = db
             .sql(
-                "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ? LIMIT ?",
+                "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ?
+                 ORDER BY object_key LIKE '%-rar5/manifest.json' DESC LIMIT ?",
                 &[id.into(), CLEANUP_PAGE.into()],
             )?
             .all()
@@ -1433,6 +1434,11 @@ impl QueueCoordinator {
             }
         } else {
             use futures_util::TryStreamExt;
+            // Ask the slice owner to drain in-flight writes before deleting
+            // its checkpoint or the staged member it was filling.
+            for entry in &uploads {
+                crate::pipeline::cleanup_rar5_dictionary(&self.env, id, &entry.object_key).await?;
+            }
             futures_util::stream::iter(uploads.into_iter().map(Ok::<_, worker::Error>))
                 .try_for_each_concurrent(CLEANUP_CONCURRENCY, |entry| {
                     let (store, journal) = (&store, &journal);

@@ -24,6 +24,8 @@ pub(crate) enum Event {
     WritePage(u32, usize, Vec<u8>, Reply<()>),
     WritePagePair(u32, [(usize, Vec<u8>); 2], Reply<()>),
     ReleaseWindow(u32),
+    Rar5Catalog(Option<crate::Rar5Member>),
+    Rar5Progress(crate::Rar5Progress),
     Begin(String, u64, Reply<()>),
     Write(Vec<u8>, Reply<()>),
     End(Reply<()>),
@@ -34,6 +36,10 @@ pub(crate) enum Event {
 pub(crate) struct Bridge(mpsc::UnboundedSender<Event>);
 
 impl Bridge {
+    pub(crate) fn emit(&self, event: Event) -> Result<()> {
+        self.0.unbounded_send(event).map_err(|_| Error::Runtime)
+    }
+
     pub(crate) fn release_window(&self, window: u32) {
         let _ = self.0.unbounded_send(Event::ReleaseWindow(window));
     }

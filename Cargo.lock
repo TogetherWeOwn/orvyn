@@ -1250,6 +1250,7 @@ dependencies = [
  "js-sys",
  "nzb-storage",
  "nzb-window",
+ "serde",
  "sevenz-rust2",
  "thiserror",
  "unrar-rs",

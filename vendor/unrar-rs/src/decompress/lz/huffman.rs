@@ -161,7 +161,11 @@ impl HuffmanTable {
             }
             let dist = bit_field.wrapping_sub(decode_len[bits - 1]) >> (16 - bits);
             let pos = (decode_pos[bits] + dist) as usize;
-            let symbol = if pos < num_symbols { decode_num[pos] } else { 0 };
+            let symbol = if pos < num_symbols {
+                decode_num[pos]
+            } else {
+                0
+            };
             *entry = (bits as u16) << QUICK_SYMBOL_BITS | symbol;
         }
 
@@ -335,7 +339,7 @@ pub(crate) fn total_symbols(extra_dist: bool) -> usize {
     HUFF_NC + if extra_dist { HUFF_DCX } else { HUFF_DCB } + HUFF_LDC + HUFF_RC
 }
 
-fn build_tables_from_combined_lengths(
+pub(super) fn build_tables_from_combined_lengths(
     all_lengths: &[u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {

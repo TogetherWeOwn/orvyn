@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{lock::Mutex, stream, StreamExt, TryStreamExt};
 use js_sys::Uint8Array;
 use nzb_core::observability;
 #[cfg(not(feature = "articles-worker"))]
@@ -24,6 +24,8 @@ const MAX_WRITE_PAGES: usize = 2;
 const SHARDS: usize = MAX_WINDOW_BYTES / PAGE_BYTES / PAGES_PER_SHARD;
 const FRAGMENTS_PER_SHARD: usize = PAGES_PER_SHARD * PAGE_BYTES / FRAGMENT_BYTES;
 const LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
+const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const CHECKPOINT_HEADER: &str = "x-dictionary-checkpoint";
 static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
     let fragments_per_page = PAGE_BYTES / FRAGMENT_BYTES;
     let fragments_per_chunk = SQL_CHUNK_BYTES / FRAGMENT_BYTES;
@@ -56,28 +58,54 @@ static WRITE_CHUNKS: LazyLock<String> = LazyLock::new(|| {
 pub struct DictionaryShard {
     state: State,
     hot: RefCell<Vec<(usize, Vec<u8>)>>,
+    env: Env,
+    continuation: Mutex<()>,
 }
 
 #[cfg(not(feature = "articles-worker"))]
 impl worker::DurableObject for DictionaryShard {
-    fn new(state: State, _: Env) -> Self {
+    fn new(state: State, env: Env) -> Self {
         Self {
             state,
             hot: RefCell::new(Vec::new()),
+            env,
+            continuation: Mutex::new(()),
         }
     }
 
     async fn fetch(&self, mut request: Request) -> Result<Response> {
         let path = request.path();
         let route = match path.as_str() {
+            "/extract-slice" => "/extract-slice",
+            "/extract-cleanup" => "/extract-cleanup",
             "/window" => "/window",
             "/fragments" => "/fragments",
             path if path.starts_with("/pages/") => "/pages/:id",
             path if path.starts_with("/chunked-pages/") => "/chunked-pages/:id",
             _ => "unknown",
         };
-        let context = Observation::request("dictionary_shard", route, &request, true);
-        observability::http(context, self.serve(&mut request)).await
+        let extract = matches!(route, "/extract-slice" | "/extract-cleanup");
+        let component = if extract {
+            "rar5_extractor"
+        } else {
+            "dictionary_shard"
+        };
+        let context = Observation::request(component, route, &request, true);
+        observability::http(context, async {
+            if extract && request.method() == Method::Post {
+                let _guard = self.continuation.lock().await;
+                let body = bounded(request.stream()?, 1024).await?;
+                return crate::pipeline::extract_rar5_slice(
+                    &self.env,
+                    &self.state,
+                    &body,
+                    route == "/extract-cleanup",
+                )
+                .await;
+            }
+            self.serve(&mut request).await
+        })
+        .await
     }
 
     async fn alarm(&self) -> Result<Response> {
@@ -175,7 +203,12 @@ impl DictionaryShard {
                 }
                 if self.hot.borrow().is_empty() {
                     if storage.get_alarm().await?.is_none() {
-                        storage.set_alarm(LIFETIME).await?;
+                        let lifetime = if request.headers().has(CHECKPOINT_HEADER)? {
+                            CHECKPOINT_LIFETIME
+                        } else {
+                            LIFETIME
+                        };
+                        storage.set_alarm(lifetime).await?;
                     }
                     sql.exec(
                         "CREATE TABLE IF NOT EXISTS pages (
@@ -280,6 +313,10 @@ impl DictionaryPool {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| error("could not initialize dictionary pool"))?;
         let attempt = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self::named(env, attempt, direct)
+    }
+
+    fn named(env: &Env, attempt: String, direct: bool) -> Result<Self> {
         Ok(Self {
             namespace: env.durable_object("DICTIONARIES")?,
             attempt,
@@ -291,6 +328,14 @@ impl DictionaryPool {
     fn stub(&self, window: u32, shard: usize) -> Result<Stub> {
         self.namespace
             .get_by_name(&format!("{}-{window}-{shard}", self.attempt))
+    }
+
+    fn write_headers(&self) -> Result<worker::Headers> {
+        let headers = observability::headers()?;
+        if self.attempt.starts_with("rar5-pages-") {
+            headers.set(CHECKPOINT_HEADER, "1")?;
+        }
+        Ok(headers)
     }
 
     async fn request(
@@ -306,7 +351,7 @@ impl DictionaryPool {
         }
         let mut init = RequestInit::new();
         init.with_method(method.clone())
-            .with_headers(observability::headers()?);
+            .with_headers(self.write_headers()?);
         let path = if let Some(body) = body {
             self.live.borrow_mut().insert((window, shard));
             init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
@@ -379,6 +424,113 @@ impl DictionaryPool {
             let _ = self.discard(window, shard).await;
         }
     }
+}
+
+/// Each page has two durable slots. A slice writes the opposite of the
+/// committed slot, so a failed callback can retry from the same checkpoint.
+pub(crate) struct CheckpointPool {
+    pool: DictionaryPool,
+    committed: Vec<u8>,
+    slots: RefCell<Vec<u8>>,
+}
+
+impl CheckpointPool {
+    pub(crate) fn new(env: &Env, scope: &str, slots: Option<Vec<u8>>) -> Result<Self> {
+        let slots = slots.unwrap_or_else(|| vec![0; SHARDS * PAGES_PER_SHARD]);
+        if slots.len() != SHARDS * PAGES_PER_SHARD || slots.iter().any(|&slot| slot > 1) {
+            return Err(error("invalid dictionary checkpoint slots"));
+        }
+        Ok(Self {
+            pool: DictionaryPool::named(env, format!("rar5-pages-{scope}"), false)?,
+            committed: slots.clone(),
+            slots: RefCell::new(slots),
+        })
+    }
+
+    pub(crate) fn slots(self) -> Vec<u8> {
+        self.slots.into_inner()
+    }
+
+    pub(crate) async fn discard_all(env: &Env, scope: &str) -> Result<()> {
+        let pool = DictionaryPool::named(env, format!("rar5-pages-{scope}"), false)?;
+        // A slice can be interrupted before its slot changes are journaled.
+        // Delete both slots for every shard in the job-owned namespace.
+        stream::iter((0..=1).flat_map(|slot| (0..SHARDS).map(move |shard| (slot, shard))))
+            .map(|(slot, shard)| pool.discard(slot, shard))
+            .buffer_unordered(4)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
+    }
+
+    fn slot(&self, page: usize, write: bool) -> io::Result<u32> {
+        let slot = if write {
+            self.committed.get(page).map(|&slot| slot ^ 1)
+        } else {
+            self.slots.borrow().get(page).copied()
+        };
+        slot.map(u32::from)
+            .ok_or_else(|| io::Error::other("dictionary page exceeds window"))
+    }
+}
+
+impl WindowPool for CheckpointPool {
+    fn batches_reads(&self) -> bool {
+        true
+    }
+
+    async fn read(&self, _: u32, page: usize) -> io::Result<Vec<u8>> {
+        self.pool.read(self.slot(page, false)?, page).await
+    }
+
+    async fn read_fragments(&self, _: u32, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+        let mut batches = [Vec::new(), Vec::new()];
+        for (position, &index) in indices.iter().enumerate() {
+            let slot = self.slot(index / (PAGE_BYTES / FRAGMENT_BYTES), false)?;
+            batches[slot as usize].push((position, index));
+        }
+        let mut output = vec![Vec::new(); indices.len()];
+        for (slot, batch) in batches.into_iter().enumerate() {
+            if !batch.is_empty() {
+                let indices = batch.iter().map(|&(_, index)| index).collect::<Vec<_>>();
+                let data = self.pool.read_fragments(slot as u32, &indices).await?;
+                for ((position, _), fragment) in batch.into_iter().zip(data) {
+                    output[position] = fragment;
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+        let slot = self.slot(page, true)?;
+        self.pool.write(slot, page, bytes).await?;
+        self.slots.borrow_mut()[page] = slot as u8;
+        Ok(())
+    }
+
+    async fn write_pair(&self, _: u32, pages: [(usize, Vec<u8>); 2]) -> io::Result<()> {
+        let first = pages[0].0;
+        let second = pages[1].0;
+        let slot = self.slot(first, true)?;
+        if slot == self.slot(second, true)? {
+            self.pool.write_pair(slot, pages).await?;
+            let mut slots = self.slots.borrow_mut();
+            slots[first] = slot as u8;
+            slots[second] = slot as u8;
+        } else {
+            let [(first, first_bytes), (second, second_bytes)] = pages;
+            let (left, right) = futures_util::future::join(
+                self.write(0, first, first_bytes),
+                self.write(0, second, second_bytes),
+            )
+            .await;
+            left.and(right)?;
+        }
+        Ok(())
+    }
+
+    async fn release(&self, _: u32) {}
 }
 
 fn pool_error(_: worker::Error) -> io::Error {
@@ -480,7 +632,7 @@ impl WindowPool for DictionaryPool {
         self.live.borrow_mut().insert((window, shard));
         let mut init = RequestInit::new();
         init.with_method(Method::Put)
-            .with_headers(observability::headers().map_err(pool_error)?)
+            .with_headers(self.write_headers().map_err(pool_error)?)
             .with_body(Some(bytes.into()));
         let url = format!(
             "https://dictionary.internal/chunked-pages/{},{}",

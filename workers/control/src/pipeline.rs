@@ -34,10 +34,14 @@ mod failed;
 mod join;
 mod nested;
 mod publication;
+mod rar5;
 
 pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};
 pub(crate) use publication::root_path;
+pub(crate) use rar5::cleanup_rar5_dictionary;
+#[cfg(not(feature = "articles-worker"))]
+pub(crate) use rar5::extract_rar5_slice;
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
@@ -1289,6 +1293,18 @@ impl Pipeline {
                     }
                     Unpack::Rar(plan, _) => &plan.archive.prefix,
                 };
+                if direct
+                    && matches!(archive, Unpack::Ready(archive) if archive.format == "rar")
+                    && nzb_unpack::large_rar5_member(
+                        &context.store,
+                        &volumes.iter().collect::<Vec<_>>(),
+                        &context.cancel,
+                    )
+                    .await
+                    .is_ok_and(|member| member.is_some())
+                {
+                    return Ok(false);
+                }
                 let index = context.index().await?;
                 let settings = context.settings()?;
                 let password = context.db.archive_password(&self.env, &self.id).await?;
@@ -1363,6 +1379,7 @@ impl Pipeline {
                     pool.close().await;
                     match entries {
                         Ok(entries) => break entries,
+                        Err(nzb_unpack::Error::RequiresCheckpoint) if direct => return Ok(false),
                         Err(err) if err.is_password_error() => {
                             if candidates.peek().is_none() {
                                 if matches!(archive, Unpack::Verify(_)) {
@@ -1961,8 +1978,44 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 .flat_map(|archive| archive.volumes.iter().cloned()),
         );
     }
-    let mut stream_destination =
-        direct_destination && !verify_only && !archives.is_empty() && singles.is_empty();
+    let mut resumed_rar5 = BTreeSet::new();
+    if !verify_only {
+        for (position, archive) in archives.iter().enumerate() {
+            if archive.format != "rar"
+                || extracted.iter().any(|(candidate, _)| candidate == archive)
+                || published
+                    .iter()
+                    .any(|early| same_archive(archive, &early.archive))
+            {
+                continue;
+            }
+            let scope = format!("{}-unpack{position}", pipeline.id);
+            let Some(supported) = step(workflow, &format!("catalog RAR5 {position}"), {
+                let (pipeline, archive) = (pipeline.clone(), archive.clone());
+                move || {
+                    let (pipeline, archive, scope) =
+                        (pipeline.clone(), archive.clone(), scope.clone());
+                    async move {
+                        pipeline
+                            .catalog_rar5(&scope, &archive, output_planning)
+                            .await
+                    }
+                }
+            })
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            if supported {
+                resumed_rar5.insert(position);
+            }
+        }
+    }
+    let mut stream_destination = resumed_rar5.is_empty()
+        && direct_destination
+        && !verify_only
+        && !archives.is_empty()
+        && singles.is_empty();
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
         if archives.iter().all(publication::has_path_catalog) {
@@ -2091,6 +2144,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             continue;
         }
         let scope = format!("{}-unpack{position}", pipeline.id);
+        if resumed_rar5.contains(&position) {
+            let Some(true) = pipeline.run_rar5(workflow, position, &scope).await? else {
+                return Ok(cancelled);
+            };
+            scopes.push(scope);
+            scope_landed.push(landed);
+            continue;
+        }
         let Some(unpacked) = step_with_timeout(
             workflow,
             &format!("extract archive {position}"),

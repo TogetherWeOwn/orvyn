@@ -25,6 +25,84 @@ const SPLIT_RAR5: &[&[u8]] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn resumes_rar5_member_with_dictionary_and_checksum() {
+    use std::{cell::RefCell, collections::BTreeMap, io};
+
+    #[derive(Default)]
+    struct Pages(RefCell<BTreeMap<usize, Vec<u8>>>);
+
+    impl WindowPool for Pages {
+        async fn read(&self, _: u32, page: usize) -> io::Result<Vec<u8>> {
+            self.0
+                .borrow()
+                .get(&page)
+                .cloned()
+                .ok_or(io::ErrorKind::NotFound.into())
+        }
+
+        async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+            self.0.borrow_mut().insert(page, bytes);
+            Ok(())
+        }
+
+        async fn release(&self, _: u32) {}
+    }
+
+    futures_executor::block_on(async {
+        let storage = support::Memory::default();
+        let pages = Pages::default();
+        let cancel = CancellationToken::new();
+        run_job(&storage, &storage, "resumable-rar5", &cancel, async |job| {
+            let input = include_bytes!("../fixtures/history-128.rar");
+            let artifact = job
+                .stage("archive", stream::iter([Ok(input.to_vec())]))
+                .await?;
+            let volumes = [&artifact];
+            let member = crate::rar5::catalog_member(&storage, &volumes, &cancel, 0)
+                .await
+                .unwrap()
+                .expect("checkpointable member");
+            let mut crc = crc32fast::Hasher::new();
+            let first = decode_rar5_range(
+                &storage,
+                &cancel,
+                &pages,
+                member.clone(),
+                None,
+                async |bytes| {
+                    crc.update(&bytes);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!first.finished());
+            assert!((64 * 1024 * 1024..64 * 1024 * 1024 + 0x1004).contains(&first.output_bytes));
+            let result = decode_rar5_range(
+                &storage,
+                &cancel,
+                &pages,
+                member,
+                Some(first),
+                async |bytes| {
+                    crc.update(&bytes);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.finished());
+            assert_eq!(result.output_bytes, 64 * 1024 * 1024 + 16_384);
+            assert_eq!(crc.finalize(), 0xB737_EB85);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn lists_unencrypted_seven_zip_paths_and_rejects_encrypted_entries() {
     futures_executor::block_on(async {
         let store = support::Memory::default();
