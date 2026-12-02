@@ -270,8 +270,9 @@ impl ArticleService {
                 Err(_) => Response::error("Article batch unavailable", 502),
             }?;
             let status = response.status_code();
-            // The caller handles capacity (429), disconnects (409), and quota (423) normally.
-            if status >= 500 {
+            // The caller handles capacity (429), disconnects (409), quota (423) and
+            // provider cooldown (503) normally.
+            if status >= 500 && status != 503 {
                 crate::analytics::record_failure(&env, "articles", status);
             }
             Ok(response)

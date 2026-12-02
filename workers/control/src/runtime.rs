@@ -1,7 +1,7 @@
 //! JavaScript ABI for the platform Workflow binding and durable step callback.
 use std::{future::Future, time::Duration};
 
-use nzb_core::observability::{self, split_failure, Observation};
+use nzb_core::observability::{self, Observation};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
 use worker::{
@@ -11,6 +11,7 @@ use worker::{
 };
 
 use crate::error;
+pub use crate::failure::safe_failure;
 
 /// Divides background poll intervals by the optional `POLL_DIVISOR` var.
 /// Deployments leave it unset; the workerd smoke sets it to shorten its waits.
@@ -219,62 +220,4 @@ pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
 fn traced_failure(context: &Observation, message: &str) -> worker::Error {
     context.failure("workflow_step_failed");
     error(context.reference().failure(&safe_failure(message)))
-}
-
-/// Platform Workflow exceptions can be collected by Workers Logs. Only send
-/// fixed messages, with numeric substitutions where the shape is known.
-pub fn safe_failure(message: &str) -> String {
-    let message = message.strip_prefix("Error: ").unwrap_or(message);
-    let (_, message) = split_failure(message);
-    let message = message
-        .strip_prefix("storage backend download articles failed: ")
-        .unwrap_or(message);
-    match message {
-        "job unavailable"
-        | "waiting for the job to regain the queue slot"
-        | "NZB exceeds the workflow step budget"
-        | "Too many missing articles to meet the completion threshold"
-        | "provider errors prevented confirming whether some articles are missing"
-        | "Download has missing or damaged articles and recovery is disabled"
-        | "Download has missing or damaged files and no PAR2 recovery data"
-        | "download has missing or damaged files or invalid filenames"
-        | "download has missing or damaged files without usable recovery data"
-        | "PAR2 found damage outside its recoverable files"
-        | "extracted PAR2 found damage outside its recoverable files"
-        | "No supplied archive password worked"
-        | "A nested NZB could not be queued because it duplicates another job"
-        | "output contains an unwanted file extension"
-        | "file exceeds the R2 multipart part limit"
-        | "too many nested archives"
-        | "too many files from nested archives"
-        | "no files remain after output filtering"
-        | "output filenames collide"
-        | "repaired file checksum did not match"
-        | "invalid archive or checksum"
-        | "Archive read failed"
-        | "ZIP extraction or checksum verification failed"
-        | "Pipeline step failed" => message.into(),
-        "archive I/O failed: Invalid checksum" | "Archive checksum mismatch" => {
-            "Archive checksum mismatch".into()
-        }
-        message if message.starts_with("SFV checksum mismatch") => "SFV checksum mismatch".into(),
-        message if message.starts_with("invalid archive:") => "invalid archive or checksum".into(),
-        message if message.starts_with("archive I/O failed:") => "Archive read failed".into(),
-        message if message.starts_with("ZIP extraction failed:") => {
-            "ZIP extraction or checksum verification failed".into()
-        }
-        message if message.starts_with("PAR2 repair needs ") => {
-            "PAR2 repair needs more recovery data".into()
-        }
-        _ => recovery_counts(message).unwrap_or_else(|| "Pipeline step failed".into()),
-    }
-}
-
-fn recovery_counts(message: &str) -> Option<String> {
-    let (missing, available) = message
-        .strip_prefix("Insufficient PAR2 recovery: ")?
-        .strip_suffix(" recovery blocks available")?
-        .split_once(" missing or damaged blocks, ")?;
-    let (missing, available) = (missing.parse::<u32>().ok()?, available.parse::<u32>().ok()?);
-    Some(format!("Insufficient PAR2 recovery: {missing} missing or damaged blocks, {available} recovery blocks available"))
 }

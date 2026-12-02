@@ -232,7 +232,8 @@ pub async fn http(
 ) -> Result<Response> {
     let mut response = match scope(Some(context.clone()), future).await {
         Ok(response) => response,
-        Err(_) => Response::error("Internal service unavailable", 503)?,
+        // Not 503: internal callers read 503 as a provider cooldown.
+        Err(_) => Response::error("Internal service unavailable", 500)?,
     };
     let status = response.status_code();
     context.finish(status);

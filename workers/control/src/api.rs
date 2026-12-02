@@ -2470,7 +2470,7 @@ async fn register_indexes(
         }
         return error_outcome(result, if success { 200 } else { 400 }, "upload_rejected");
     }
-    Response::from_json(&result)
+    Ok(Response::from_json(&result)?.with_status(if success { 200 } else { 400 }))
 }
 
 async fn register_single_index(
