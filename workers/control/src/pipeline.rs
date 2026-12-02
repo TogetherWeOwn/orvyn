@@ -1673,7 +1673,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             archive_enabled(&policy, &plan.archive)
                 && (early_publication
                     || !(direct_destination
-                        && (!policy.deobfuscate || plan.archive.format == "zip")))
+                        && (!policy.deobfuscate || publication::has_path_catalog(&plan.archive))))
         })
         .collect::<Vec<_>>();
     let plans_empty = plans.is_empty();
@@ -1965,8 +1965,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         direct_destination && !verify_only && !archives.is_empty() && singles.is_empty();
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
-        if archives.iter().all(|archive| archive.format == "zip") {
-            let Some(static_names) = step(workflow, "check ZIP publication paths", {
+        if archives.iter().all(publication::has_path_catalog) {
+            let step_name = if archives.iter().all(|archive| archive.format == "zip") {
+                "check ZIP publication paths"
+            } else {
+                "check archive publication paths"
+            };
+            let Some(static_names) = step(workflow, step_name, {
                 let (pipeline, archives) = (pipeline.clone(), archives.clone());
                 move || {
                     let (pipeline, archives) = (pipeline.clone(), archives.clone());
@@ -2319,7 +2324,7 @@ fn early_publication(
         && single_rar < 2
         && plans.iter().all(|plan| {
             archive_enabled(policy, &plan.archive)
-                && (!policy.deobfuscate || plan.archive.format == "zip")
+                && (!policy.deobfuscate || publication::has_path_catalog(&plan.archive))
         })
         && (0..sizes.len())
             .all(|index| planned.contains(&index) || parity_name(&sizes[index].hint).is_some())

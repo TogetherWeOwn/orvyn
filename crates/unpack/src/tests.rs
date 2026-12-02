@@ -25,6 +25,34 @@ const SPLIT_RAR5: &[&[u8]] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn lists_unencrypted_seven_zip_paths_and_rejects_encrypted_entries() {
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(&store, &store, "catalog", &cancel, async |job| {
+            let plain = job
+                .stage(
+                    "plain",
+                    stream::iter([Ok(include_bytes!("../fixtures/dictionary.7z").to_vec())]),
+                )
+                .await?;
+            let encrypted = job
+                .stage("encrypted", stream::iter([Ok(SEVEN_ZIP.to_vec())]))
+                .await?;
+            assert_eq!(
+                catalog_paths(&store, &[&plain], &cancel).await.unwrap(),
+                ["payload.txt"]
+            );
+            assert!(catalog_paths(&store, &[&encrypted], &cancel).await.is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn discovers_reversed_opaque_rar_volumes_without_filenames() {
     futures_executor::block_on(async {
         let storage = support::Memory::default();

@@ -57,6 +57,10 @@ pub(super) fn streamable(policy: &Policy) -> bool {
         && matches!(policy.password_action, output::PasswordAction::Fail)
 }
 
+pub(super) fn has_path_catalog(archive: &Archive) -> bool {
+    matches!(archive.format.as_str(), "zip" | "7z")
+}
+
 #[derive(Deserialize, Serialize)]
 struct DestinationManifest {
     names: Vec<String>,
@@ -122,7 +126,7 @@ impl Pipeline {
         self.phase("Preparing output", async |context| {
             let settings = context.settings()?;
             for archive in archives {
-                if !zip_names_are_static(context, &settings.output, archive).await? {
+                if !archive_names_are_static(context, &settings.output, archive).await? {
                     return Ok(false);
                 }
             }
@@ -154,7 +158,7 @@ impl Pipeline {
             )
             .await?
                 || (settings.output.deobfuscate
-                    && !zip_names_are_static(context, &settings.output, archive).await?)
+                    && !archive_names_are_static(context, &settings.output, archive).await?)
             {
                 return Ok(None);
             }
@@ -717,7 +721,7 @@ async fn rename(
     Ok(())
 }
 
-async fn zip_names_are_static(
+async fn archive_names_are_static(
     context: &Phase<'_>,
     policy: &Policy,
     archive: &Archive,
@@ -727,7 +731,8 @@ async fn zip_names_are_static(
         volumes.push(context.open(artifact).await?);
     }
     let volumes = volumes.iter().collect::<Vec<_>>();
-    let Ok(paths) = nzb_unpack::zip_paths(&context.store, &volumes, &context.cancel).await else {
+    let Ok(paths) = nzb_unpack::catalog_paths(&context.store, &volumes, &context.cancel).await
+    else {
         return Ok(false);
     };
     Ok(!paths
