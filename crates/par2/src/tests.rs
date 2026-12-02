@@ -714,3 +714,101 @@ fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
     ))
     .unwrap();
 }
+
+#[test]
+fn a_mismatched_download_digest_skips_the_hash_chain() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "digest",
+        &cancel,
+        async |job| {
+            let index = job
+                .stage("index", stream::iter([Ok(INDEX.to_vec())]))
+                .await?;
+            let damaged = job
+                .stage("damaged", stream::iter([Ok(b"12345678XXXXXXXxZ".to_vec())]))
+                .await?;
+            let volumes = [&index];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            let digest = DownloadDigest {
+                full: [7; 16],
+                prefix: [7; 16],
+            };
+            let executor = InlineVerifier {
+                storage: &storage,
+                hashes: Cell::new(0),
+            };
+            let check = set
+                .verify_parallel_with_digests(
+                    &executor,
+                    |name| (name == b"alpha.bin").then_some((&damaged, Some(&digest))),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let alpha = set
+                .files()
+                .iter()
+                .position(|file| file.name == b"alpha.bin")
+                .unwrap();
+            assert!(!check.files()[alpha].complete);
+            assert_eq!(check.files()[alpha].blocks[1], BlockStatus::Damaged);
+            assert_eq!(executor.hashes.get(), 0);
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
+fn verification_reads_ahead_in_order_across_block_and_chunk_edges() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let block_size = 3 * 1024 * 1024 + 4;
+    let original: Vec<u8> = (0..3 * block_size - 99).map(|i| (i % 251) as u8).collect();
+    let index = parity(block_size, &[(b"wide", &original)], 1);
+    let mut damaged = original.clone();
+    damaged[block_size + 5] ^= 1;
+    damaged.truncate(2 * block_size + 10);
+    futures_executor::block_on(run_job(&storage, &storage, "ahead", &cancel, async |job| {
+        let index = job.stage("index", stream::iter([Ok(index)])).await?;
+        let intact = job
+            .stage("intact", stream::iter([Ok(original.clone())]))
+            .await?;
+        let damaged = job.stage("damaged", stream::iter([Ok(damaged)])).await?;
+        let volumes = [&index];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        let executor = InlineVerifier {
+            storage: &storage,
+            hashes: Cell::new(0),
+        };
+        for (source, blocks, complete) in [
+            (&intact, [BlockStatus::Verified; 3], true),
+            (
+                &damaged,
+                [
+                    BlockStatus::Verified,
+                    BlockStatus::Damaged,
+                    BlockStatus::Damaged,
+                ],
+                false,
+            ),
+        ] {
+            let check = set
+                .verify_parallel(&executor, |_| Some(source), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(check.files()[0].blocks, blocks);
+            assert_eq!(check.files()[0].complete, complete);
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
