@@ -666,3 +666,51 @@ fn file_digests_decide_completeness_despite_a_stale_slice_checksum() {
     }))
     .unwrap();
 }
+
+#[test]
+fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
+    use crate::repair::{Span, MAX_PART_RANGES};
+    use nzb_storage::MultipartStore;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let count = MAX_PART_RANGES + 1;
+    let source: Vec<u8> = (0..count * 4).map(|index| index as u8).collect();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "ranges",
+        &cancel,
+        async |job| {
+            let staged = job
+                .stage("source", stream::iter([Ok(source.clone())]))
+                .await?;
+            let key = "_staging/ranges/copy";
+            let upload = storage.begin(key).await?;
+            // Every other 2-byte range, so none can merge.
+            let part = PartJob {
+                key: key.into(),
+                upload_id: upload.clone(),
+                number: 1,
+                ranges: (0..count)
+                    .map(|index| Span {
+                        key: staged.key().into(),
+                        offset: index as u64 * 4,
+                        length: 2,
+                    })
+                    .collect(),
+            };
+            let etag = part.execute(&storage, &cancel).await.unwrap();
+            storage
+                .complete(key, &upload, &[nzb_storage::Part { number: 1, etag }])
+                .await?;
+            let expected: Vec<u8> = source
+                .chunks(4)
+                .flat_map(|chunk| chunk[..2].to_vec())
+                .collect();
+            assert!(storage.get(key).unwrap() == expected);
+            Ok(())
+        },
+    ))
+    .unwrap();
+}

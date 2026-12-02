@@ -1,4 +1,9 @@
-use futures_util::{future::join, stream, StreamExt, TryStreamExt};
+use std::pin::pin;
+
+use futures_util::{
+    future::{select, Either},
+    stream, StreamExt, TryStreamExt,
+};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_storage::{part_range, CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
@@ -307,9 +312,11 @@ impl RecoverySet<'_> {
                         && verify_hash(executor, source, file, cancel).await?,
                 )
             };
-            let (blocks, complete) = join(blocks, hash).await;
-            let blocks: Vec<_> = blocks?;
-            let complete = complete?;
+            // A block error wins and stops the chain; otherwise the hash decides.
+            let (blocks, complete): (Vec<_>, _) = match select(pin!(blocks), pin!(hash)).await {
+                Either::Left((blocks, hash)) => (blocks?, hash.await?),
+                Either::Right((complete, blocks)) => (blocks.await?, complete?),
+            };
             statuses.push(FileStatus {
                 artifact: Some(source),
                 complete,

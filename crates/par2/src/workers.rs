@@ -6,8 +6,9 @@ use nzb_storage::{workers::R2Store, CancellationToken, RangeStore, StorageError}
 use worker::{Method, Request, RequestInit, Response};
 
 use crate::{
-    repair::MAX_RESPONSE_BYTES, Error, PartJob, Result, StripeExecutor, StripeJob,
-    VerificationExecutor, VerificationJob, VerificationReply,
+    repair::{MAX_PART_RANGES, MAX_RESPONSE_BYTES},
+    Error, PartJob, Result, StripeExecutor, StripeJob, VerificationExecutor, VerificationJob,
+    VerificationReply,
 };
 
 const STRIPE_PATH: &str = "/stripe";
@@ -177,6 +178,10 @@ pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Resp
 /// range reads instead of the whole part.
 async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
     let total = job.validate()?;
+    // The coordinator uploads layouts with more ranges itself.
+    if job.ranges.len() > MAX_PART_RANGES {
+        return Err(Error::Invalid("repair part layout"));
+    }
     let bucket = store.0.clone();
     let reader = R2Store(store.0.clone());
     let body = futures_util::stream::iter(job.ranges)

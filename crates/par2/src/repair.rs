@@ -30,7 +30,7 @@ const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 /// Parts with more or longer ranges are uploaded by the coordinator itself.
 const MAX_PART_REQUEST: usize = 512 * 1024;
-const MAX_PART_RANGES: usize = 2048;
+pub(crate) const MAX_PART_RANGES: usize = 2048;
 const ZEROES: [u8; 8192] = [0; 8192];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,7 +205,6 @@ impl PartJob {
                 staged(&self.key)
                     && (1..=MAX_PARTS).contains(&u64::from(self.number))
                     && !self.upload_id.is_empty()
-                    && self.ranges.len() <= MAX_PART_RANGES
             })
             .ok_or(Error::Invalid("repair part layout"))
     }
@@ -912,6 +911,10 @@ mod tests {
         };
         let valid = part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES)]);
         assert_eq!(valid.validate().unwrap(), MAX_STRIPE_BYTES);
+        // Only the service route limits the range count; the coordinator
+        // copies layouts with more ranges itself.
+        let many = part(1, vec![span("_staging/job/a", 0, 2); MAX_PART_RANGES + 1]);
+        assert_eq!(many.validate().unwrap(), 2 * (MAX_PART_RANGES + 1));
         for invalid in [
             part(0, vec![span("_staging/job/a", 0, 1)]),
             part(10_001, vec![span("_staging/job/a", 0, 1)]),
@@ -919,7 +922,6 @@ mod tests {
             part(1, vec![span("other/a", 0, 1)]),
             part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES + 2)]),
             part(1, vec![span("_staging/job/a", 1 << 53, 2)]),
-            part(1, vec![span("_staging/job/a", 0, 2); MAX_PART_RANGES + 1]),
             part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES); 17]),
         ] {
             assert!(matches!(invalid.validate(), Err(Error::Invalid(_))));
