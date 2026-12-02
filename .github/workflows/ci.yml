@@ -88,6 +88,7 @@ jobs:
           export PATH="$RUNNER_TEMP/$archive:$PATH"
           cargo +stable test -p nzb-transport --lib --target wasm32-unknown-unknown --locked
           cargo +stable test -p nzb-storage --lib --target wasm32-unknown-unknown --locked
+          cargo +stable test -p nzb-par2 --lib --target wasm32-unknown-unknown --locked
           cargo +stable test -p nzb-unpack --lib --target wasm32-unknown-unknown --locked
       - name: Build workerd fixtures
         env:

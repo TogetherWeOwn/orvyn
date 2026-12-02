@@ -1,4 +1,9 @@
-use futures_util::{stream, StreamExt, TryStreamExt};
+use std::pin::pin;
+
+use futures_util::{
+    future::{select, Either},
+    stream, StreamExt, TryStreamExt,
+};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_storage::{part_range, CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
@@ -11,7 +16,8 @@ const STRIPE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
-const IN_FLIGHT: usize = 4;
+/// Block checks in flight beside the whole-file hash chain.
+const IN_FLIGHT: usize = 5;
 const ZEROES: [u8; 8192] = [0; 8192];
 
 /// A bounded R2 verification request. Whole-file MD5 checkpoints preserve
@@ -277,7 +283,7 @@ impl RecoverySet<'_> {
                 continue;
             }
             let batch = ((STRIPE_BYTES / self.block_size()) as usize).clamp(1, MAX_CHECKSUMS);
-            let results: Vec<_> = stream::iter(checksums.chunks(batch).enumerate())
+            let blocks = stream::iter(checksums.chunks(batch).enumerate())
                 .map(|(index, checksums)| async move {
                     let job = VerificationJob::Blocks {
                         key: source.key().into(),
@@ -295,11 +301,22 @@ impl RecoverySet<'_> {
                     }
                 })
                 .buffered(IN_FLIGHT)
-                .try_collect()
-                .await?;
-            let blocks: Vec<_> = results.into_iter().flatten().collect();
-            let complete = source.bytes() == file.length
-                && verify_hash(executor, source, file, cancel).await?;
+                .try_concat();
+            // The ordered whole-file hash runs beside the block checks. As in
+            // local verification, the file digests alone decide completeness;
+            // block results only plan repair. Results are read in a fixed
+            // order, whichever request finishes first.
+            let hash = async {
+                Ok::<_, Error>(
+                    source.bytes() == file.length
+                        && verify_hash(executor, source, file, cancel).await?,
+                )
+            };
+            // A block error wins and stops the chain; otherwise the hash decides.
+            let (blocks, complete): (Vec<_>, _) = match select(pin!(blocks), pin!(hash)).await {
+                Either::Left((blocks, hash)) => (blocks?, hash.await?),
+                Either::Right((complete, blocks)) => (blocks.await?, complete?),
+            };
             statuses.push(FileStatus {
                 artifact: Some(source),
                 complete,
@@ -313,7 +330,7 @@ impl RecoverySet<'_> {
     }
 }
 
-async fn verify_hash(
+pub(crate) async fn verify_hash(
     executor: &impl VerificationExecutor,
     source: &StagedArtifact,
     file: &crate::File,

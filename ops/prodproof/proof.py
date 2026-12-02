@@ -339,6 +339,11 @@ class Run:
                 return row if row and row["state"] in TERMINAL and not row["cleanup"] else None
             row = wait(done, remaining, interval=10)
             entry["audit"] = phases(self.target.audit(job))
+            # The stage receipt is removed with history, so keep it with the proof.
+            try:
+                entry["stage_receipt"] = self.target.json(f"/api/receipts/{job}")
+            except Exception as error:  # noqa: BLE001 - measurement is best effort
+                entry["stage_receipt"] = {"error": str(error)[:200]}
             check(row, "terminal", f"{label} {job} not terminal after {self.timeout}s")
             entry.update(state=row["state"], done_bytes=row["done_bytes"], finished=row["finished"],
                          seconds=(row["finished"] or int(time.time())) - entry["submitted"])
