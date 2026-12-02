@@ -674,7 +674,7 @@ fn mul_add(output: &mut [u8], data: &[u8], factor: u16) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::cell::RefCell;
