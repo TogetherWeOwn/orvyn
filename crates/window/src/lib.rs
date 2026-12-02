@@ -177,9 +177,10 @@ impl PagedWindow {
             None
         };
         // Cached fragments describe the page as it was last spilled. Once it
-        // is resident again it can change.
-        self.invalidate(index);
+        // is resident again it can change. A partial page keeps them for its
+        // stored tail until the head reaches the end or the tail is read.
         if let Some(page) = queued {
+            self.invalidate(index);
             self.cache.insert(0, page);
             return Ok(());
         }
@@ -193,6 +194,9 @@ impl PagedWindow {
             fresh = end;
         } else {
             self.store.read(index, &mut bytes)?;
+        }
+        if fresh == PAGE_BYTES {
+            self.invalidate(index);
         }
         self.cache.insert(
             0,
@@ -554,25 +558,16 @@ impl PagedWindow {
         }
 
         let history = self.history.as_ref().expect("batched history");
-        let full = |history: &History| {
-            history.reads.len() + fragments.len() > MAX_FRAGMENTS
-                || history.pinned.len() + fragments.len() > MAX_FRAGMENTS
-        };
-        if full(history) {
-            let mut reads = 0;
-            let mut pinned = 0;
-            for index in fragments.clone() {
-                match self.source(index) {
-                    Source::Fetch if !history.reads.contains(&index) => reads += 1,
-                    Source::Cached | Source::Copy if !history.pinned.contains(&index) => {
-                        pinned += 1
-                    }
-                    _ => {}
-                }
-            }
-            if history.reads.len() + reads > MAX_FRAGMENTS
-                || history.pinned.len() + pinned > MAX_FRAGMENTS
-            {
+        // Every fragment this copy adds ends up either read or pinned. Keep
+        // their sum within one request, because copying a resident fragment
+        // can recycle the cache slot of one counted as cached.
+        if history.reads.len() + history.pinned.len() + fragments.len() > MAX_FRAGMENTS {
+            let added = fragments
+                .clone()
+                .filter(|index| !history.reads.contains(index) && !history.pinned.contains(index))
+                .filter(|&index| !matches!(self.source(index), Source::Resident))
+                .count();
+            if history.reads.len() + history.pinned.len() + added > MAX_FRAGMENTS {
                 self.flush_history();
             }
         }
@@ -872,6 +867,7 @@ mod tests {
         }
 
         fn read_fragments(&mut self, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+            assert!(indices.len() <= MAX_FRAGMENTS);
             self.fragment_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(indices
@@ -1024,6 +1020,34 @@ mod tests {
             assert!(out == flat, "batched={batched}");
             assert!(window.status().is_ok());
         }
+    }
+
+    #[test]
+    fn wrapping_keeps_fragments_of_the_old_tail() {
+        use std::sync::atomic::Ordering;
+
+        let store = FullPages::default();
+        let batches = store.fragment_reads.clone();
+        let pages = CACHE_PAGES * 2;
+        let len = pages * PAGE_BYTES;
+        let mut window = PagedWindow::new(len, Box::new(store))
+            .unwrap()
+            .with_batched_history();
+        lap(&mut window, pages, 1);
+        window.checkpoint().unwrap();
+        // Queue a write that wraps into page 0, then a match from the old
+        // tail of page 0.
+        // A match from another resident page starts the batch.
+        window.copy_forward(len - 3 * PAGE_BYTES, len - 16, 8);
+        window.write(len - 8, &[7; 8]);
+        window.write(0, &[9; 8]);
+        window.copy_forward(PAGE_BYTES - 100, 8, 50);
+        let mut out = [0; 58];
+        window.read(0, &mut out);
+        assert_eq!(out[..8], [9; 8]);
+        assert_eq!(out[8..], [1; 50]);
+        assert_eq!(batches.load(Ordering::Relaxed), 1);
+        assert!(window.status().is_ok());
     }
 
     #[test]
