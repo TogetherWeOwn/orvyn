@@ -57,6 +57,8 @@ const DOWNLOAD_LANES: usize = 3;
 /// Parts one lane call downloads before returning its file open. This keeps each lane
 /// invocation well inside its D1 query limit; the next step resumes the file.
 const LANE_PARTS: u16 = 64;
+/// Deadline for a lane called without one, as by a step from an older version.
+const LANE_DEADLINE_MS: u64 = 15 * 60 * 1000;
 /// Small files share download steps; this bounds the step's checkpoint size.
 const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
@@ -2731,6 +2733,7 @@ impl Pipeline {
     ) -> Result<Option<StepReceipt>> {
         let namespace = self.env.durable_object("LANES")?;
         let hint = crate::runtime::placement_hint(&self.env);
+        let deadline = crate::meter::deadline();
         let allowance = requests
             .first()
             .map_or(0, |request| request.missing_allowance);
@@ -2779,6 +2782,7 @@ impl Pipeline {
                         job: self.id.clone(),
                         request,
                         download_only,
+                        deadline,
                     })?;
                     let stub = match hint {
                         Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
@@ -2852,6 +2856,9 @@ struct LaneRequest {
     job: String,
     request: StepRequest,
     download_only: bool,
+    /// The calling Workflow step's deadline, so the lane records its stage receipt.
+    #[serde(default)]
+    deadline: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2894,9 +2901,16 @@ impl worker::DurableObject for DownloadLane {
                 id: lane.job,
             };
             // The step reports its failure message, as the same step would without lanes.
-            let reply = match pipeline
-                .download_step(&lane.request, &ready, (true, lane.download_only))
-                .await
+            // The lane runs under its step's deadline, which also lets it record the fetch
+            // stage receipt the step would have written.
+            let deadline = lane
+                .deadline
+                .unwrap_or_else(|| crate::meter::now() + LANE_DEADLINE_MS);
+            let reply = match crate::meter::deadline_scope(
+                deadline,
+                pipeline.download_step(&lane.request, &ready, (true, lane.download_only)),
+            )
+            .await
             {
                 Ok(receipt) => LaneReply::Done(receipt),
                 Err(err) => LaneReply::Failed(err.to_string()),
