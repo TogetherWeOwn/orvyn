@@ -161,14 +161,17 @@ struct StepRequest {
 
 impl StepRequest {
     /// Splits a grouped step into whole-file requests for its first `lanes` files. Each lane
-    /// keeps the step's limits and paces to its share of the bandwidth caps.
+    /// keeps the step's limits and paces to its share of the bandwidth caps. Lanes report job
+    /// progress from the step's starting offset, so concurrent files never count the bytes
+    /// of files still downloading before them.
     fn lanes(&self, lanes: usize) -> Vec<StepRequest> {
+        let start = self.files.first().map_or(0, |file| file.1);
         self.files
             .iter()
             .take(lanes)
-            .map(|&file| StepRequest {
-                files: vec![file],
-                open: self.open.clone().filter(|open| open.index == file.0),
+            .map(|&(index, _, bytes)| StepRequest {
+                files: vec![(index, start, bytes)],
+                open: self.open.clone().filter(|open| open.index == index),
                 stop_after: self.stop_after.clone(),
                 parts: LANE_PARTS,
                 damage_check: self.damage_check,
