@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nzb_par2::{RecoverySet, StripeExecutor};
+use nzb_par2::{RecoverySet, StripeExecutor, VerificationExecutor};
 use nzb_storage::{
     CancellationToken, CleanupJournal, Destination, MultipartStore, RangeStore, StagedArtifact,
     StagingJob, StagingStore,
@@ -39,7 +39,7 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
     store: &B,
     job: &mut StagingJob<'_, B, J>,
     group: &ArchiveGroup<'_>,
-    executor: &impl StripeExecutor,
+    executor: &(impl StripeExecutor + VerificationExecutor),
     destination: &Destination<'_, impl MultipartStore, impl MultipartStore>,
     password: impl FnOnce(Format) -> Option<String>,
     cancel: &CancellationToken,

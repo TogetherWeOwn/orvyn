@@ -11,7 +11,7 @@ use nzb_storage::{
 #[derive(Default)]
 pub struct Memory {
     objects: RefCell<BTreeMap<String, Vec<u8>>>,
-    uploads: RefCell<BTreeMap<String, Vec<u8>>>,
+    uploads: RefCell<BTreeMap<String, BTreeMap<u16, Vec<u8>>>>,
     records: RefCell<BTreeMap<String, Option<String>>>,
 }
 
@@ -23,7 +23,9 @@ impl Memory {
 
 impl MultipartStore for Memory {
     async fn begin(&self, key: &str) -> Result<String> {
-        self.uploads.borrow_mut().insert(key.to_owned(), Vec::new());
+        self.uploads
+            .borrow_mut()
+            .insert(key.to_owned(), BTreeMap::new());
         Ok(key.to_owned())
     }
 
@@ -32,15 +34,27 @@ impl MultipartStore for Memory {
             .borrow_mut()
             .get_mut(key)
             .unwrap()
-            .extend_from_slice(bytes);
-        Ok(number.to_string())
+            .insert(number, bytes.to_vec());
+        Ok(format!("etag-{number}"))
     }
 
-    async fn complete(&self, key: &str, _: &str, _: &[Part]) -> Result<()> {
-        self.objects.borrow_mut().insert(
-            key.to_owned(),
-            self.uploads.borrow_mut().remove(key).unwrap(),
-        );
+    /// Assemble the listed parts as R2 does: numbered, with equal sizes of
+    /// at least 5 MiB except the last.
+    async fn complete(&self, key: &str, _: &str, parts: &[Part]) -> Result<()> {
+        let mut uploaded = self.uploads.borrow_mut().remove(key).unwrap();
+        assert_eq!(parts.len(), uploaded.len(), "every uploaded part is listed");
+        let size = uploaded.values().next().map_or(0, Vec::len);
+        let mut object = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            assert_eq!(usize::from(part.number), index + 1);
+            assert_eq!(part.etag, format!("etag-{}", part.number));
+            let bytes = uploaded.remove(&part.number).unwrap();
+            if index + 1 < parts.len() {
+                assert!(size >= 5 * 1024 * 1024 && bytes.len() == size);
+            }
+            object.extend(bytes);
+        }
+        self.objects.borrow_mut().insert(key.to_owned(), object);
         Ok(())
     }
 

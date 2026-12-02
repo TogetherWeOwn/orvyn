@@ -1,24 +1,37 @@
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{future::Either, stream, Stream, StreamExt};
 use md5::{Digest, Md5};
 use nzb_storage::{
-    CancellationToken, CleanupJournal, RangeStore, StagedArtifact, StagingJob, StagingStore,
-    StorageError,
+    CancellationToken, CleanupJournal, MultipartStore, RangeStore, StagedArtifact, StagingJob,
+    StagingStore, StorageError, PART_SIZE,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockStatus, Error, Result, Verification};
+use crate::gf::{Planes, POLYNOMIAL};
+use crate::{
+    verify_stripes::verify_hash, BlockStatus, Error, Result, SliceChecksum, Verification,
+    VerificationExecutor, VerificationJob, VerificationReply,
+};
 
 const FIELD_ORDER: u32 = 65_535;
-const POLYNOMIAL: u32 = 0x1100b;
 const MAX_MISSING: usize = 1024;
 const TERMS_PER_JOB: usize = 128;
-const ASSEMBLY_READS: usize = 4;
-const STRIPES_IN_FLIGHT: usize = 2;
-const RPCS_PER_STRIPE: usize = 2;
+/// Requests one invocation keeps open, below the runtime's six connections.
+/// Concurrent repair requests can share one 128 MB isolate, so each request
+/// stays near 20 MiB: at most 4 MiB of stripe output or an 8 MiB part, plus
+/// its reads in flight.
+const IN_FLIGHT: usize = 4;
 const OUTPUTS_PER_JOB: usize = 32;
-const STRIPE_BYTES: usize = 256 * 1024;
+const MIN_STRIPE_BYTES: usize = 64 * 1024;
 const MAX_STRIPE_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_RESPONSE_BYTES: usize = STRIPE_BYTES * OUTPUTS_PER_JOB;
+const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Earlier coordinators asked for up to 8 MiB per stripe.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
+const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PARTS: u64 = 10_000;
+/// Parts with more or longer ranges are uploaded by the coordinator itself.
+const MAX_PART_REQUEST: usize = 512 * 1024;
+pub(crate) const MAX_PART_RANGES: usize = 2048;
+const ZEROES: [u8; 8192] = [0; 8192];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Term {
@@ -105,10 +118,12 @@ impl StripeJob {
             }
         }
 
-        let mut output = vec![0; self.length * self.outputs];
+        // A stripe can cover hundreds of consecutive small PAR2 blocks, so
+        // adjacent inputs share one read. Reads overlap with each other and
+        // with the field arithmetic; addition order does not matter.
+        let mut batches = Vec::new();
         let mut terms = self.terms.as_slice();
         while let Some((first, rest)) = terms.split_first() {
-            // A stripe can cover hundreds of consecutive small PAR2 blocks.
             let mut range = first.range();
             let mut count = 1;
             for term in rest {
@@ -117,34 +132,141 @@ impl StripeJob {
                 }
                 count += 1;
             }
-            let data = range.read(store, cancel).await?;
             let (batch, remaining) = terms.split_at(count);
+            batches.push((range, batch));
+            terms = remaining;
+        }
+        let mut sums: Vec<_> = (0..self.outputs)
+            .map(|_| Planes::zeroed(self.length))
+            .collect();
+        let reads = stream::iter(batches)
+            .map(|(range, batch)| async move {
+                Ok::<_, Error>((range.read(store, cancel).await?, batch))
+            })
+            .buffer_unordered(IN_FLIGHT);
+        let mut reads = std::pin::pin!(reads);
+        while let Some(read) = reads.next().await {
+            let (data, batch) = read?;
             let mut data = data.as_slice();
             for term in batch {
                 let (input, rest) = data.split_at(term.bytes);
-                for (part, &factor) in output.chunks_exact_mut(self.length).zip(&term.factors) {
-                    if factor != 0 {
-                        mul_add(part, input, factor);
-                    }
+                let input = Planes::split(input);
+                for (sum, &factor) in sums.iter_mut().zip(&term.factors) {
+                    sum.mul_add(&input, factor);
                 }
                 data = rest;
             }
-            terms = remaining;
+        }
+        let mut output = vec![0; self.length * self.outputs];
+        for (part, sum) in output.chunks_exact_mut(self.length).zip(&sums) {
+            sum.join(part);
         }
         Ok(output)
+    }
+}
+
+/// One part of a multipart staging upload, concatenated from staged ranges.
+/// Any Worker bound to the same bucket can upload it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartJob {
+    pub(crate) key: String,
+    pub(crate) upload_id: String,
+    pub(crate) number: u16,
+    pub(crate) ranges: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Span {
+    pub(crate) key: String,
+    pub(crate) offset: u64,
+    pub(crate) length: usize,
+}
+
+impl PartJob {
+    /// Check every key and length and return the part size.
+    pub(crate) fn validate(&self) -> Result<usize> {
+        let staged = |key: &str| key.starts_with("_staging/") && key.len() <= 1024;
+        let total = self
+            .ranges
+            .iter()
+            .try_fold(0usize, |total, span| {
+                (staged(&span.key)
+                    && (1..=MAX_STRIPE_BYTES).contains(&span.length)
+                    && span
+                        .offset
+                        .checked_add(span.length as u64)
+                        .is_some_and(|end| end < 1 << 53))
+                .then(|| total.checked_add(span.length))
+                .flatten()
+            })
+            .filter(|total| (1..=PART_SIZE).contains(total));
+        total
+            .filter(|_| {
+                staged(&self.key)
+                    && (1..=MAX_PARTS).contains(&u64::from(self.number))
+                    && !self.upload_id.is_empty()
+            })
+            .ok_or(Error::Invalid("repair part layout"))
+    }
+
+    /// Read the ranges, upload them as the part and return its ETag.
+    pub async fn execute(
+        &self,
+        store: &(impl RangeStore + MultipartStore),
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let total = self.validate()?;
+        let mut bytes = Vec::with_capacity(total);
+        let chunks = stream::iter(&self.ranges)
+            .map(|span| {
+                ReadRange {
+                    key: &span.key,
+                    offset: span.offset,
+                    length: span.length,
+                }
+                .read(store, cancel)
+            })
+            .buffered(IN_FLIGHT);
+        let mut chunks = std::pin::pin!(chunks);
+        while let Some(chunk) = chunks.next().await {
+            bytes.extend_from_slice(&chunk?);
+        }
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        Ok(store
+            .upload_part(&self.key, &self.upload_id, self.number, &bytes)
+            .await?)
     }
 }
 
 #[allow(async_fn_in_trait, reason = "Worker RPC futures are isolate-local")]
 pub trait StripeExecutor {
     async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>>;
+
+    /// Upload one part and return its ETag.
+    async fn copy_part(&self, job: PartJob, cancel: &CancellationToken) -> Result<String>;
 }
 
 /// Execute stripes against a local staging binding, useful for small repair jobs.
 pub struct InlineExecutor<'a, S>(pub &'a S);
 
-impl<S: RangeStore> StripeExecutor for InlineExecutor<'_, S> {
+impl<S: RangeStore> VerificationExecutor for InlineExecutor<'_, S> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        job.execute(self.0, cancel).await
+    }
+}
+
+impl<S: RangeStore + MultipartStore> StripeExecutor for InlineExecutor<'_, S> {
     async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        job.execute(self.0, cancel).await
+    }
+
+    async fn copy_part(&self, job: PartJob, cancel: &CancellationToken) -> Result<String> {
         job.execute(self.0, cancel).await
     }
 }
@@ -283,6 +405,7 @@ impl<'a> Verification<'a> {
 struct Scratch {
     artifact: StagedArtifact,
     block_bytes: u64,
+    width: usize,
     outputs: usize,
 }
 
@@ -290,18 +413,22 @@ impl Scratch {
     // The upload is stripe-major. All complete stripes together contain
     // one byte per output for each preceding byte in the block.
     fn offset(&self, slot: usize, offset: u64) -> u64 {
-        let width = (self.block_bytes - offset).min(STRIPE_BYTES as u64);
+        let width = (self.block_bytes - offset).min(self.width as u64);
         offset * self.outputs as u64 + width * slot as u64
     }
 }
 
+/// A block to rebuild: its row in the inverse matrix, its length in the file
+/// and the PAR2 checksum of the zero-padded block.
+type Missing<'a> = (usize, u64, &'a SliceChecksum);
+
 type Factors<'a> = (Source<'a>, Vec<u16>);
 
 impl<'a> RepairPlan<'a> {
-    fn repair_terms(&self, missing: &[(usize, u64)]) -> Vec<Factors<'a>> {
+    fn repair_terms(&self, missing: &[Missing<'_>]) -> Vec<Factors<'a>> {
         let weights: Vec<_> = missing
             .iter()
-            .map(|&(index, _)| &self.inverse[index])
+            .map(|&(index, _, _)| &self.inverse[index])
             .collect();
         let mut terms = Vec::with_capacity(self.blocks.len());
         for (row, &(_, source)) in self.recovery.iter().enumerate() {
@@ -359,16 +486,18 @@ impl<'a> RepairPlan<'a> {
                 Ok((source, vec![self.field.power(block.base_log, exponent)]))
             })
             .collect::<Result<Vec<_>>>()?;
-        stripe(executor, &terms, 1, offset, length, cancel).await
+        stripe(executor, &terms, 1, offset, length, 1, cancel).await
     }
 
     /// Reconstruct the requested files together. Recovery stripes for a
     /// batch of missing blocks share their source reads and are spooled to
-    /// job-owned R2 multipart objects. Assemble files in their original
-    /// order and check both file hashes before committing each upload.
+    /// job-owned R2 multipart objects. Each rebuilt block must match its PAR2
+    /// slice checksum. Verified blocks already did, so the executor then
+    /// copies each file's parts from both in parallel. The ordered
+    /// whole-file digests are checked last, on the assembled object.
     pub async fn stage_files<B: StagingStore + RangeStore, J: CleanupJournal>(
         &self,
-        executor: &impl StripeExecutor,
+        executor: &(impl StripeExecutor + VerificationExecutor),
         store: &B,
         job: &mut StagingJob<'_, B, J>,
         requested: &[(usize, String)],
@@ -391,12 +520,12 @@ impl<'a> RepairPlan<'a> {
             {
                 if let Some(missing_index) = block.missing {
                     let size = (file.length - number as u64 * block_size).min(block_size);
-                    missing.push((missing_index, size));
+                    missing.push((missing_index, size, &file.slices[number]));
                 }
             }
         }
-        missing.sort_unstable();
-        missing.dedup();
+        missing.sort_unstable_by_key(|&(index, _, _)| index);
+        missing.dedup_by_key(|&mut (index, _, _)| index);
 
         let mut scratch = Vec::new();
         let mut locations = vec![None; self.inverse.len()];
@@ -404,7 +533,7 @@ impl<'a> RepairPlan<'a> {
             let count = group.len();
             let block_bytes = group
                 .iter()
-                .map(|&(_, size)| size)
+                .map(|&(_, size, _)| size)
                 .max()
                 .unwrap()
                 .checked_next_multiple_of(2)
@@ -413,17 +542,55 @@ impl<'a> RepairPlan<'a> {
                 .checked_mul(count as u64)
                 .ok_or(Error::Limit("repair scratch size"))?;
             let terms = self.repair_terms(group);
-            let input = stream::iter(stripe_ranges(block_bytes, STRIPE_BYTES))
-                .map(|(offset, length)| stripe(executor, &terms, count, offset, length, cancel))
-                .buffered(STRIPES_IN_FLIGHT);
+            let width = stripe_width(block_bytes, count);
+            let rpcs = terms.len().div_ceil(TERMS_PER_JOB).clamp(1, IN_FLIGHT);
+            let mut checks: Vec<_> = group
+                .iter()
+                .map(|_| (Md5::new(), crc32fast::Hasher::new()))
+                .collect();
+            let input = stream::iter(stripe_ranges(block_bytes, width))
+                .map(|(offset, length)| {
+                    let terms = &terms;
+                    async move {
+                        let bytes =
+                            stripe(executor, terms, count, offset, length, rpcs, cancel).await?;
+                        Ok::<_, Error>((offset, length, bytes))
+                    }
+                })
+                .buffered((IN_FLIGHT / rpcs).max(1))
+                .map(|stripe| {
+                    let (offset, length, bytes) = stripe?;
+                    for ((part, check), &(_, size, _)) in
+                        bytes.chunks_exact(length).zip(&mut checks).zip(group)
+                    {
+                        let real = size.saturating_sub(offset).min(length as u64) as usize;
+                        check.0.update(&part[..real]);
+                        check.1.update(&part[..real]);
+                    }
+                    Ok(bytes)
+                });
             let name = format!("{scratch_prefix}/stripes/{}", scratch.len());
             let artifact = stage_stream(job, &name, input).await?;
-            for (slot, &(index, _)) in group.iter().enumerate() {
+            for ((md5, mut crc), &(_, size, expected)) in checks.into_iter().zip(group) {
+                let mut md5 = md5;
+                let mut padding = block_size - size;
+                while padding > 0 {
+                    let count = padding.min(ZEROES.len() as u64) as usize;
+                    md5.update(&ZEROES[..count]);
+                    crc.update(&ZEROES[..count]);
+                    padding -= count as u64;
+                }
+                if md5.finalize()[..] != expected.md5 || crc.finalize() != expected.crc32 {
+                    return Err(Error::RepairChecksum);
+                }
+            }
+            for (slot, &(index, _, _)) in group.iter().enumerate() {
                 locations[index] = Some((scratch.len(), slot));
             }
             scratch.push(Scratch {
                 artifact,
                 block_bytes,
+                width,
                 outputs: count,
             });
         }
@@ -432,65 +599,105 @@ impl<'a> RepairPlan<'a> {
         for (file_index, name) in requested {
             let file = &self.verification.set.files()[*file_index];
             let start = self.file_block_offsets[*file_index];
-            let mut full = Md5::new();
-            let mut prefix = Md5::new();
-            let mut verified_bytes = 0u64;
-            let mut ranges = (0..file.slices.len())
-                .flat_map(|index| {
-                    let size = (file.length - index as u64 * block_size).min(block_size);
-                    let block = &self.blocks[start + index];
-                    let (width, source) = if let Some(source) = block.source {
-                        (
-                            MAX_STRIPE_BYTES,
-                            (source.artifact.key(), source.offset, None),
-                        )
-                    } else {
-                        let (artifact, slot) = locations[block.missing.unwrap()].unwrap();
-                        let scratch = &scratch[artifact];
-                        (
-                            STRIPE_BYTES,
-                            (scratch.artifact.key(), 0, Some((scratch, slot))),
-                        )
-                    };
-                    stripe_ranges(size, width).map(move |(offset, length)| {
-                        let position = source.2.map_or(source.1 + offset, |(scratch, slot)| {
-                            scratch.offset(slot, offset)
-                        });
-                        ReadRange {
-                            key: source.0,
-                            offset: position,
-                            length,
-                        }
-                    })
+            let ranges = (0..file.slices.len()).flat_map(|index| {
+                let size = (file.length - index as u64 * block_size).min(block_size);
+                let block = &self.blocks[start + index];
+                let (width, source) = if let Some(source) = block.source {
+                    (
+                        MAX_STRIPE_BYTES,
+                        (source.artifact.key(), source.offset, None),
+                    )
+                } else {
+                    let (artifact, slot) = locations[block.missing.unwrap()].unwrap();
+                    let scratch = &scratch[artifact];
+                    (
+                        scratch.width,
+                        (scratch.artifact.key(), 0, Some((scratch, slot))),
+                    )
+                };
+                stripe_ranges(size, width).map(move |(offset, length)| {
+                    let position = source.2.map_or(source.1 + offset, |(scratch, slot)| {
+                        scratch.offset(slot, offset)
+                    });
+                    ReadRange {
+                        key: source.0,
+                        offset: position,
+                        length,
+                    }
                 })
-                .peekable();
-            let merged = std::iter::from_fn(|| {
+            });
+            let mut ranges = ranges.peekable();
+            let merged: Vec<_> = std::iter::from_fn(|| {
                 let mut range = ranges.next()?;
                 while ranges.next_if(|next| range.extend(*next)).is_some() {}
                 Some(range)
-            });
-            let input = stream::iter(merged)
-                .map(|range| range.read(store, cancel))
-                .buffered(ASSEMBLY_READS)
-                .chain(stream::once(async { Ok(Vec::new()) }))
-                .map(|chunk| {
-                    let bytes = chunk?;
-                    let prefix_count = (16_u64 * 1024)
-                        .saturating_sub(verified_bytes)
-                        .min(bytes.len() as u64);
-                    full.update(&bytes);
-                    prefix.update(&bytes[..prefix_count as usize]);
-                    verified_bytes += bytes.len() as u64;
-                    if bytes.is_empty()
-                        && (verified_bytes != file.length
-                            || full.finalize_reset()[..] != file.md5
-                            || prefix.finalize_reset()[..] != file.first_16k_md5)
-                    {
-                        return Err(Error::RepairChecksum);
-                    }
-                    Ok(bytes)
-                });
-            files.push(stage_stream(job, name, input).await?);
+            })
+            .collect();
+            if merged.iter().map(|range| range.length as u64).sum::<u64>() != file.length {
+                return Err(Error::RepairChecksum);
+            }
+            // File positions where each merged range starts.
+            let starts: Vec<u64> = merged
+                .iter()
+                .scan(0, |position, range| {
+                    let start = *position;
+                    *position += range.length as u64;
+                    Some(start)
+                })
+                .collect();
+            let part_bytes = file
+                .length
+                .div_ceil(MAX_PARTS)
+                .next_multiple_of(1024 * 1024)
+                .max(REPAIR_PART_BYTES);
+            if part_bytes > PART_SIZE as u64 {
+                return Err(Error::Limit("repaired file size"));
+            }
+            let artifact = job
+                .stage_parts(
+                    name,
+                    file.length,
+                    part_bytes as usize,
+                    IN_FLIGHT,
+                    |key, upload_id, number, offset, length| {
+                        let end = offset + length as u64;
+                        let first = starts.partition_point(|&start| start <= offset) - 1;
+                        let ranges = merged[first..]
+                            .iter()
+                            .zip(&starts[first..])
+                            .take_while(|&(_, &start)| start < end)
+                            .map(|(range, &start)| {
+                                let skip = offset.saturating_sub(start);
+                                let stop = (start + range.length as u64).min(end);
+                                Span {
+                                    key: range.key.to_owned(),
+                                    offset: range.offset + skip,
+                                    length: (stop - start - skip) as usize,
+                                }
+                            })
+                            .collect();
+                        let part = PartJob {
+                            key: key.to_owned(),
+                            upload_id: upload_id.to_owned(),
+                            number,
+                            ranges,
+                        };
+                        let request: usize =
+                            part.ranges.iter().map(|span| span.key.len() + 64).sum();
+                        if request > MAX_PART_REQUEST || part.ranges.len() > MAX_PART_RANGES {
+                            Either::Left(async move { part.execute(store, cancel).await })
+                        } else {
+                            Either::Right(executor.copy_part(part, cancel))
+                        }
+                    },
+                )
+                .await?;
+            // Slice checksums and file digests can come from different
+            // revisions of a file with the same PAR2 ID.
+            if !verify_hash(executor, &artifact, file, cancel).await? {
+                return Err(Error::RepairChecksum);
+            }
+            files.push(artifact);
         }
         Ok(files)
     }
@@ -518,6 +725,20 @@ async fn stage_stream(
     }
 }
 
+/// Spread a block over enough stripes to keep every request slot busy.
+/// Blocks that fit whole stay whole, so adjacent blocks share their reads.
+fn stripe_width(block_bytes: u64, outputs: usize) -> usize {
+    let limit =
+        (STRIPE_OUTPUT_BYTES / outputs).min(MAX_STRIPE_BYTES) / MIN_STRIPE_BYTES * MIN_STRIPE_BYTES;
+    if block_bytes <= limit as u64 {
+        return block_bytes as usize;
+    }
+    block_bytes
+        .div_ceil(2 * IN_FLIGHT as u64)
+        .next_multiple_of(MIN_STRIPE_BYTES as u64)
+        .min(limit as u64) as usize
+}
+
 fn stripe_ranges(size: u64, limit: usize) -> impl Iterator<Item = (u64, usize)> {
     (0..size.div_ceil(limit as u64)).map(move |index| {
         let offset = index * limit as u64;
@@ -532,6 +753,7 @@ async fn stripe(
     outputs: usize,
     offset: u64,
     length: usize,
+    rpcs: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     if length == 0 || length > MAX_STRIPE_BYTES || length * outputs > MAX_RESPONSE_BYTES {
@@ -562,14 +784,23 @@ async fn stripe(
             })
         })
         .map(|job| executor.execute(job, cancel))
-        .buffer_unordered(RPCS_PER_STRIPE);
+        .buffer_unordered(rpcs);
     let mut parts = std::pin::pin!(parts);
     while let Some(part) = parts.next().await {
         let part = part?;
         if part.len() != output.len() {
             return Err(Error::Invalid("short repair worker response"));
         }
-        for (out, byte) in output.iter_mut().zip(part) {
+        for (out, byte) in output
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(part.as_chunks::<8>().0)
+        {
+            *out = (u64::from_ne_bytes(*out) ^ u64::from_ne_bytes(*byte)).to_ne_bytes();
+        }
+        let tail = output.len() / 8 * 8;
+        for (out, byte) in output[tail..].iter_mut().zip(&part[tail..]) {
             *out ^= byte;
         }
     }
@@ -642,38 +873,6 @@ impl Field {
     }
 }
 
-fn mul_add(output: &mut [u8], data: &[u8], factor: u16) {
-    if factor == 1 {
-        for (out, &byte) in output.iter_mut().zip(data) {
-            *out ^= byte;
-        }
-        return;
-    }
-    let mut basis = [0; 16];
-    let mut value = factor as u32;
-    for slot in &mut basis {
-        *slot = value as u16;
-        value <<= 1;
-        if value > FIELD_ORDER {
-            value ^= POLYNOMIAL;
-        }
-    }
-    let mut low = [0; 256];
-    let mut high = [0; 256];
-    for index in 1usize..256 {
-        let bit = index.trailing_zeros() as usize;
-        let prior = index & (index - 1);
-        low[index] = low[prior] ^ basis[bit];
-        high[index] = high[prior] ^ basis[bit + 8];
-    }
-    for (out, input) in output.as_chunks_mut::<2>().0.iter_mut().zip(data.chunks(2)) {
-        let result = low[input[0] as usize] ^ high[input.get(1).copied().unwrap_or(0) as usize];
-        let [lo, hi] = result.to_le_bytes();
-        out[0] ^= lo;
-        out[1] ^= hi;
-    }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -694,6 +893,38 @@ mod tests {
             self.reads.borrow_mut().push((offset, length));
             let start = offset as usize;
             Ok(self.data[start..start + length].to_vec())
+        }
+    }
+
+    #[test]
+    fn part_jobs_reject_layouts_the_coordinator_never_sends() {
+        let span = |key: &str, offset, length| Span {
+            key: key.into(),
+            offset,
+            length,
+        };
+        let part = |number, ranges| PartJob {
+            key: "_staging/job/file".into(),
+            upload_id: "upload".into(),
+            number,
+            ranges,
+        };
+        let valid = part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES)]);
+        assert_eq!(valid.validate().unwrap(), MAX_STRIPE_BYTES);
+        // Only the service route limits the range count; the coordinator
+        // copies layouts with more ranges itself.
+        let many = part(1, vec![span("_staging/job/a", 0, 2); MAX_PART_RANGES + 1]);
+        assert_eq!(many.validate().unwrap(), 2 * (MAX_PART_RANGES + 1));
+        for invalid in [
+            part(0, vec![span("_staging/job/a", 0, 1)]),
+            part(10_001, vec![span("_staging/job/a", 0, 1)]),
+            part(1, vec![]),
+            part(1, vec![span("other/a", 0, 1)]),
+            part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES + 2)]),
+            part(1, vec![span("_staging/job/a", 1 << 53, 2)]),
+            part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES); 17]),
+        ] {
+            assert!(matches!(invalid.validate(), Err(Error::Invalid(_))));
         }
     }
 

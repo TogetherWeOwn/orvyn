@@ -314,6 +314,9 @@ class FakeWorld:
         self.config = config
 
     def json(self, path):
+        if path.startswith("/api/receipts/"):
+            job = path.rsplit("/", 1)[1]
+            return {"schema": "job-receipt/v1", "job_id": job, "stages": {"verify": {"wall_ms": 5}}}
         return {"post_processing_paused": False}
 
     def mode(self, mode, method="GET", **params):
@@ -400,6 +403,8 @@ class RunTest(unittest.TestCase):
                          ["lock", "preflight", "fixtures", "publish", "configure", "submit", "terminal", "readback",
                           "remove", "cleanup_audit", "restore"])
         self.assertEqual(receipt["sha256"], {"matched": 2, "expected": 2})
+        for entry in receipt["jobs"].values():
+            self.assertEqual(entry["stage_receipt"]["stages"]["verify"], {"wall_ms": 5})
         self.assertEqual(world.settings()[0], baseline)
         self.assertEqual(world.s3.objects, {})
         self.assertEqual(FakeLease.retired, before + 1)
