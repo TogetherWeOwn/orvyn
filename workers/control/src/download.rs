@@ -1522,6 +1522,20 @@ struct ArticleSource<'a> {
     providers: bool,
 }
 
+/// Whether downloads are paused or held to a speed limit now. Paced jobs download one file
+/// at a time so each article wave keeps to the cap from its first batch.
+pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
+    let live = db.live_controls().await?;
+    let settings = config::decode_cached(env, "live", live.sealed)?;
+    let bandwidth = settings.bandwidth(live.speed_limit, worker::Date::now().as_millis());
+    Ok(bandwidth.paused
+        || bandwidth.bytes_per_second != 0
+        || settings
+            .servers
+            .iter()
+            .any(|server| server.bytes_per_second != 0))
+}
+
 /// A lane's part of a bytes-per-second cap. Zero stays unlimited.
 fn shared_limit(limit: u32, share: u32) -> u32 {
     if limit == 0 {

@@ -454,8 +454,10 @@ hashes them and uploads its parts. Control sends article batches straight to the
 Articles Worker's provider session objects through its `PROVIDERS` binding.
 Without that binding, batches go through the `ARTICLES` service. The lanes
 share the provider's connection cap. When the cap is full, a batch waits up to 10 seconds for a free connection.
-Each lane paces itself to its share of the global and provider speed limits.
-Taken together, the lanes stay within the configured limits.
+While a global, scheduled or provider speed limit or a pause is in effect,
+files download one at a time so every wave keeps to the cap. If a limit starts
+while lanes are running, each lane paces itself to its share. Taken together,
+the lanes stay within the limit.
 
 `PLACEMENT_HINT` names the Durable Object region of the deployment's D1
 database and R2 buckets, for example `weur`. A Workflow runs near the caller

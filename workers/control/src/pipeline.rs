@@ -2596,13 +2596,18 @@ async fn download_batch(
                 let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
                 let lane_requests = lane_requests.clone();
                 async move {
+                    // A speed limit or pause keeps the step serial, so waves stay paced.
+                    let paced = match &lane_requests {
+                        Some(_) => download::paced(&pipeline.env, &Db::new(&pipeline.env)?).await?,
+                        None => true,
+                    };
                     match lane_requests {
-                        Some(requests) => {
+                        Some(requests) if !paced => {
                             pipeline
                                 .download_lanes(requests, &ready, abort_download_only)
                                 .await
                         }
-                        None => {
+                        _ => {
                             pipeline
                                 .download_step(&request, &ready, (concurrent, abort_download_only))
                                 .await
