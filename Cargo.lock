@@ -1251,6 +1251,7 @@ dependencies = [
  "nzb-storage",
  "nzb-window",
  "serde",
+ "serde_json",
  "sevenz-rust2",
  "thiserror",
  "unrar-rs",

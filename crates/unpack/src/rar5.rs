@@ -96,7 +96,19 @@ pub async fn large_rar5_member<B: RangeStore>(
     volumes: &[&StagedArtifact],
     cancel: &CancellationToken,
 ) -> Result<Option<Rar5Member>> {
-    catalog_member(store, volumes, cancel, MIN_MEMBER_BYTES).await
+    match catalog_member(store, volumes, cancel, MIN_MEMBER_BYTES).await {
+        // The regular extractor retains its existing archive and password rules.
+        Err(Error::Rar(unrar_rs::RarError::Io(error))) => Err(Error::Io(error)),
+        Err(
+            Error::Format
+            | Error::Invalid(_)
+            | Error::PasswordRequired
+            | Error::PasswordRejected
+            | Error::DictionaryTooLarge { .. }
+            | Error::Rar(_),
+        ) => Ok(None),
+        result => result,
+    }
 }
 
 pub(crate) async fn catalog_member<B: RangeStore>(
@@ -223,15 +235,34 @@ pub async fn decode_rar5_range<B: RangeStore>(
     store: &B,
     cancel: &CancellationToken,
     pool: &impl WindowPool,
+    member: Rar5Member,
+    progress: Option<Rar5Progress>,
+    write: impl AsyncFnMut(Vec<u8>) -> Result<()>,
+) -> Result<Rar5Progress> {
+    decode_rar5_range_with_budget(store, cancel, pool, member, progress, SLICE_BYTES, write).await
+}
+
+pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
+    store: &B,
+    cancel: &CancellationToken,
+    pool: &impl WindowPool,
     mut member: Rar5Member,
     progress: Option<Rar5Progress>,
+    output_budget: u64,
     mut write: impl AsyncFnMut(Vec<u8>) -> Result<()>,
 ) -> Result<Rar5Progress> {
     let volumes = std::mem::take(&mut member.volumes);
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes).collect();
     let batches = pool.batches_reads();
     let receiver = bridge::start(move |bridge| {
-        let progress = decode(bridge.clone(), &sizes, member, progress, batches)?;
+        let progress = decode(
+            bridge.clone(),
+            &sizes,
+            member,
+            progress,
+            output_budget,
+            batches,
+        )?;
         bridge.emit(Event::Rar5Progress(progress))
     })?;
     let mut events = Events {
@@ -259,6 +290,7 @@ fn decode(
     sizes: &[u64],
     member: Rar5Member,
     progress: Option<Rar5Progress>,
+    output_budget: u64,
     batches: bool,
 ) -> Result<Rar5Progress> {
     let Rar5Progress {
@@ -303,7 +335,7 @@ fn decode(
         // Stop just after a multipart boundary when the decoder reaches its
         // output budget. A match can cross the boundary, and a pending filter
         // or the input budget can still leave a larger tail for the caller.
-        output_budget: SLICE_BYTES - output_bytes % PART_SIZE as u64,
+        output_budget: output_budget.saturating_sub(output_bytes % PART_SIZE as u64),
     };
     let slice = decode_rar5_slice(&mut input, &mut output, options, &limits, decoder)
         .map_err(Error::Rar)?;

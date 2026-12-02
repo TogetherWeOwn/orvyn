@@ -25,23 +25,39 @@ const SPLIT_RAR5: &[&[u8]] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn resumes_rar5_member_with_dictionary_and_checksum() {
+fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
     use std::{cell::RefCell, collections::BTreeMap, io};
 
-    #[derive(Default)]
-    struct Pages(RefCell<BTreeMap<usize, Vec<u8>>>);
+    type Slots = BTreeMap<usize, bool>;
+    type Pages = RefCell<BTreeMap<(usize, bool), Vec<u8>>>;
 
-    impl WindowPool for Pages {
+    struct Slice<'a> {
+        pages: &'a Pages,
+        committed: &'a Slots,
+        slots: RefCell<Slots>,
+        fail_on_rewrite: bool,
+    }
+
+    impl WindowPool for Slice<'_> {
         async fn read(&self, _: u32, page: usize) -> io::Result<Vec<u8>> {
-            self.0
+            let slot = self.slots.borrow()[&page];
+            self.pages
                 .borrow()
-                .get(&page)
+                .get(&(page, slot))
                 .cloned()
                 .ok_or(io::ErrorKind::NotFound.into())
         }
 
         async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
-            self.0.borrow_mut().insert(page, bytes);
+            let previous = self.committed.get(&page).copied();
+            let slot = !previous.unwrap_or(false);
+            self.pages.borrow_mut().insert((page, slot), bytes);
+            if self.fail_on_rewrite && previous.is_some() {
+                return Err(io::Error::other(
+                    "interrupted after writing a dictionary page",
+                ));
+            }
+            self.slots.borrow_mut().insert(page, slot);
             Ok(())
         }
 
@@ -63,12 +79,21 @@ fn resumes_rar5_member_with_dictionary_and_checksum() {
                 .unwrap()
                 .expect("checkpointable member");
             let mut crc = crc32fast::Hasher::new();
-            let first = decode_rar5_range(
+            let first_slice = Slice {
+                pages: &pages,
+                committed: &Slots::new(),
+                slots: RefCell::default(),
+                fail_on_rewrite: false,
+            };
+            // End inside a page so the next slice rewrites a committed page.
+            let budget = nzb_storage::PART_SIZE as u64 + 1;
+            let first = crate::rar5::decode_rar5_range_with_budget(
                 &storage,
                 &cancel,
-                &pages,
+                &first_slice,
                 member.clone(),
                 None,
+                budget,
                 async |bytes| {
                     crc.update(&bytes);
                     Ok(())
@@ -77,13 +102,42 @@ fn resumes_rar5_member_with_dictionary_and_checksum() {
             .await
             .unwrap();
             assert!(!first.finished());
-            assert!((64 * 1024 * 1024..64 * 1024 * 1024 + 0x1004).contains(&first.output_bytes));
+            assert!((budget..budget + 0x1004).contains(&first.output_bytes));
+            let checkpoint = serde_json::to_vec(&first).unwrap();
+            let committed = first_slice.slots.into_inner();
+            let page = (first.output_bytes as usize - 1) / nzb_window::PAGE_BYTES;
+            let slot = committed[&page];
+            let original = pages.borrow()[&(page, slot)].clone();
+            let interrupted = Slice {
+                pages: &pages,
+                committed: &committed,
+                slots: RefCell::new(committed.clone()),
+                fail_on_rewrite: true,
+            };
+            let failure = decode_rar5_range(
+                &storage,
+                &cancel,
+                &interrupted,
+                member.clone(),
+                Some(serde_json::from_slice(&checkpoint).unwrap()),
+                async |_| Ok(()),
+            )
+            .await;
+            assert!(failure.is_err());
+            assert_eq!(pages.borrow()[&(page, slot)], original);
+            assert_ne!(pages.borrow()[&(page, !slot)], original);
+
+            let retry = Slice {
+                fail_on_rewrite: false,
+                slots: RefCell::new(committed.clone()),
+                ..interrupted
+            };
             let result = decode_rar5_range(
                 &storage,
                 &cancel,
-                &pages,
+                &retry,
                 member,
-                Some(first),
+                Some(serde_json::from_slice(&checkpoint).unwrap()),
                 async |bytes| {
                     crc.update(&bytes);
                     Ok(())
@@ -96,6 +150,41 @@ fn resumes_rar5_member_with_dictionary_and_checksum() {
             assert_eq!(crc.finalize(), 0xB737_EB85);
             Ok(())
         })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rar5_catalog_preserves_storage_errors() {
+    struct Unavailable;
+
+    impl nzb_storage::RangeStore for Unavailable {
+        async fn read_range(&self, _: &str, _: u64, _: usize) -> nzb_storage::Result<Vec<u8>> {
+            Err(nzb_storage::StorageError::MissingObject)
+        }
+    }
+
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(
+            &store,
+            &store,
+            "catalog-storage-error",
+            &cancel,
+            async |job| {
+                let artifact = job
+                    .stage("archive", stream::iter([Ok(SPLIT_RAR5[0].to_vec())]))
+                    .await?;
+                assert!(matches!(
+                    large_rar5_member(&Unavailable, &[&artifact], &cancel).await,
+                    Err(Error::Storage(nzb_storage::StorageError::MissingObject))
+                ));
+                Ok(())
+            },
+        )
         .await
         .unwrap();
     });

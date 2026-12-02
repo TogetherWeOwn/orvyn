@@ -1301,7 +1301,8 @@ impl Pipeline {
                         &context.cancel,
                     )
                     .await
-                    .is_ok_and(|member| member.is_some())
+                    .map_err(|err| error(err.to_string()))?
+                    .is_some()
                 {
                     return Ok(false);
                 }

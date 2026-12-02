@@ -83,12 +83,9 @@ impl Phase<'_> {
         }
         let volumes = self.open_archive(archive).await?;
         let volumes = volumes.iter().collect::<Vec<_>>();
-        match nzb_unpack::large_rar5_member(&self.store, &volumes, &self.cancel).await {
-            Ok(member) => Ok(member),
-            // Passwords, unsupported metadata and damaged inputs still go through
-            // the established error and retry policy of the regular extractor.
-            Err(_) => Ok(None),
-        }
+        nzb_unpack::large_rar5_member(&self.store, &volumes, &self.cancel)
+            .await
+            .map_err(|err| error(err.to_string()))
     }
 
     async fn open_archive(&self, archive: &Archive) -> Result<Vec<nzb_storage::StagedArtifact>> {
