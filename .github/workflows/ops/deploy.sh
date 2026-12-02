@@ -10,6 +10,7 @@ wrangler=(npm exec --offline --yes --package=wrangler@4.169.0 -- wrangler)
 control=workers/control/wrangler.toml
 configs=(workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+authorization="$(dirname "$0")/production-authorization.sh"
 
 printf '## Production deployment\n\nRevision %s · attempt %s\n\n' \
   "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
@@ -25,22 +26,18 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$GITHUB_STEP_SUMMARY"
 
-# A job rerun can reuse the release job's output after authorization was cleared.
-# RELEASE_SHA is the value when this job started; the workflow token cannot read
-# repository variables, so revoking a running deploy means cancelling the run.
-if [[ ${RELEASE_SHA:-} != "$GITHUB_SHA" ]]; then
-  echo "::error::The revision is no longer authorized for production"
-  exit 1
-fi
-if [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) != "$GITHUB_SHA" ]]; then
+if ! main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) ||
+   [[ $main_sha != "$GITHUB_SHA" ]]; then
   echo "::error::The approved revision is no longer main"
   exit 1
 fi
+bash "$authorization"
 "${wrangler[@]}" d1 migrations apply DB --config "$control" --remote
 printf -- '- D1 migrations applied or already current\n' >> "$GITHUB_STEP_SUMMARY"
 
 # Update both service bindings before the public control Worker.
 for config in "${configs[@]}"; do
+  bash "$authorization"
   "${wrangler[@]}" deploy --config "$config" --keep-vars --tag "$GITHUB_SHA" --message "$run_url"
   version=$("${wrangler[@]}" deployments status --config "$config" --json |
     jq -er '.versions[] | select(.percentage == 100) | .version_id')

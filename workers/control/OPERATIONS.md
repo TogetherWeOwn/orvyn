@@ -226,18 +226,36 @@ Keep the production gate closed for feature SHAs until the final cut.
 
 The GitHub `production` environment restricts deployments to `main` and
 disables administrator bypass. The CI release gate requires two repository
-variables: `PRODUCTION_RELEASE_SHA`, the full reviewed SHA, and
-`PRODUCTION_RELEASE_DIGEST`, the SHA-256 digest of the staged Worker bundle.
-After applying the release gate, set both and rerun the **Check production
-release SHA** job and its dependents in the original push run. That rerun keeps
-the Rust job's outputs, so it deploys the staged bundle. The deploy job
-rechecks both variables before migrations. A rerun of the Rust job uploads a
-new bundle whose digest no longer matches, so it is held. Clear both variables
-after the release. A deploy job reads both variables when it starts and
-cannot re-read them later (the workflow token has no access to repository
-variables), so clearing them only stops jobs that have not started. To revoke
-an in-progress release, clear both variables and cancel the run; cancelling is
-what stops a deploy job that is already running. If the seven-day artifact has expired, clear authorization, rerun all
+variables set by a repository administrator: `PRODUCTION_RELEASE_SHA`, the full
+reviewed SHA, and `PRODUCTION_RELEASE_DIGEST`, the SHA-256 digest of the staged
+Worker bundle. It also requires a live annotated tag `production-authorized`
+pointing directly at that commit, with the single-line message `sha256:<digest>`.
+Keep the **Production release authorization tag** ruleset active. It must
+restrict creation, updates, and deletion of `refs/tags/production-authorized`,
+with only organization administrators allowed to bypass it. A writer could
+otherwise recreate the tag after revocation while a deploy still holds its
+original variables. After the release review approves, an organization
+administrator sets both variables and publishes the tag:
+
+```bash
+git tag --annotate --no-sign --message "sha256:${DIGEST#sha256:}" production-authorized "$SHA"
+git push origin refs/tags/production-authorized
+```
+
+Rerun the **Check production release SHA** job and its dependents in the
+original push run. That rerun keeps the Rust job's outputs and deploys the
+staged bundle. A rerun of the Rust job that uploads bytes with a different
+digest requires fresh staging and authorization.
+
+To revoke authorization, delete the remote tag first with
+`git push origin --delete production-authorized` and clear both variables.
+A running job reads the tag immediately before invoking each production
+command and stops on a missing, unreadable, or mismatched tag. A command
+whose check already passed can still reach Cloudflare.
+Cancel the run as well, then check whether any write completed and follow the
+rollback plan if needed. After a successful release, delete the remote tag and
+clear both variables. Delete your local copy of the tag before creating a new
+one. If the seven-day artifact has expired, revoke authorization, rerun all
 jobs, and repeat staging and release verification using the rebuilt artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
@@ -245,9 +263,10 @@ Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
 
-**Deploy production** waits for Rust checks and the matching release SHA.
-It rechecks authorization and the tip of `main` before applying changes.
-The job records the current
+**Deploy production** waits for Rust checks and release authorization. It
+rechecks the tag while verifying the tested bundle, checks the tip of `main`
+before migrations, and checks the tag again immediately before applying
+migrations and before each Worker deploy. The job records the current
 versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
 articles, PAR2, and control in that order. The workflow summary records the
 revision, attempt, and verified serving version of each Worker. Each Worker

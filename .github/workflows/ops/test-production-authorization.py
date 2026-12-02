@@ -1,0 +1,138 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+OPS = Path(__file__).resolve().parent
+SHA = "a" * 40
+TAG_SHA = "b" * 40
+DIGEST = "c" * 64
+REF = "refs/tags/production-authorized"
+WRITES = [
+    "migration", "workers/control/wrangler.articles.toml",
+    "workers/par2-repair/wrangler.toml", "workers/control/wrangler.toml",
+]
+
+
+def mock_command(command, args):
+    state = Path(os.environ["MOCK_STATE"])
+    if command == "git":
+        assert args == ["rev-parse", "HEAD"]
+        print(SHA)
+    elif command == "gh":
+        endpoint = next(arg for arg in args if arg.startswith("repos/"))
+        if endpoint.endswith(f"/ref/{REF.removeprefix('refs/')}"):
+            mode = (state / "tag-mode").read_text()
+            if mode == "missing":
+                sys.exit(1)
+            print(json.dumps({
+                "ref": REF,
+                "object": {"type": "commit" if mode == "lightweight" else "tag", "sha": TAG_SHA},
+            }))
+            if mode == "read-error":
+                sys.exit(1)
+        elif endpoint.endswith(f"/tags/{TAG_SHA}"):
+            mode = (state / "tag-mode").read_text()
+            print(json.dumps({
+                "sha": TAG_SHA,
+                "tag": REF.removeprefix("refs/tags/"),
+                "object": {"type": "commit", "sha": "d" * 40 if mode == "sha" else SHA},
+                "message": f"sha256:{DIGEST}\n" + ("extra\n" if mode == "message" else ""),
+            }))
+            if mode == "delete-during-read":
+                (state / "tag-mode").write_text("missing")
+            if mode == "error-on-confirmation":
+                (state / "tag-mode").write_text("read-error")
+        elif endpoint.endswith("/ref/heads/main"):
+            print(SHA)
+        elif endpoint.endswith("/actions/artifacts/123"):
+            print(json.dumps({
+                "name": f"workers-{SHA}", "digest": f"sha256:{DIGEST}", "expired": False,
+                "workflow_run": {"id": 456, "head_sha": SHA},
+            }))
+        else:
+            raise AssertionError(args)
+    elif command == "npm":
+        args = args[args.index("wrangler") + 1:]
+        if args[:2] == ["deploy", "--config"] and "--dry-run" in args:
+            return
+        if args[:2] == ["deployments", "status"]:
+            print('{"versions":[{"version_id":"version","percentage":100}]}')
+        elif args[:2] == ["versions", "view"]:
+            print(json.dumps({"annotations": {"workers/tag": SHA}}))
+        elif args[:3] == ["d1", "time-travel", "info"]:
+            print('{"bookmark":"bookmark"}')
+            if os.environ.get("REVOKE_AFTER") == "0":
+                (state / "tag-mode").write_text("missing")
+        elif args[:3] == ["d1", "migrations", "apply"] or args[0] == "deploy":
+            write = "migration" if args[0] == "d1" else args[2]
+            with (state / "writes").open("a") as log:
+                log.write(write + "\n")
+            if os.environ.get("REVOKE_AFTER") == str(len((state / "writes").read_text().splitlines())):
+                (state / "tag-mode").write_text("missing")
+        else:
+            raise AssertionError(args)
+
+
+class ProductionAuthorization(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.env = os.environ | {
+            "PATH": f"{self.state}:{os.environ['PATH']}", "MOCK_STATE": str(self.state),
+            "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "456",
+            "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_STEP_SUMMARY": str(self.state / "summary"), "ARTIFACT_ID": "123",
+            "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
+            "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
+        }
+        for name in ("gh", "git", "npm"):
+            command = self.state / name
+            command.write_text(f"#!/usr/bin/env python3\nimport runpy, sys\n"
+                               f"runpy.run_path({__file__!r})['mock_command']({name!r}, sys.argv[1:])\n")
+            command.chmod(0o700)
+
+    def run_script(self, script, mode="valid", revoke_after=None, **variables):
+        (self.state / "tag-mode").write_text(mode)
+        (self.state / "writes").write_text("")
+        env = self.env | variables | {"REVOKE_AFTER": str(revoke_after)}
+        return subprocess.run(["bash", OPS / script], env=env, text=True, capture_output=True)
+
+    def test_exact_release_can_verify_bundle_and_deploy(self):
+        for script in ("production-authorization.sh", "tested-bundle.sh", "deploy.sh"):
+            with self.subTest(script=script):
+                result = self.run_script(script)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES)
+
+    def test_missing_or_mismatched_tag_holds_the_release(self):
+        for mode in ("missing", "lightweight", "sha", "message", "read-error",
+                     "delete-during-read", "error-on-confirmation"):
+            with self.subTest(mode=mode):
+                result = self.run_script("production-authorization.sh", mode=mode)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+        result = self.run_script("tested-bundle.sh", mode="missing")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_matching_tag_cannot_override_variables(self):
+        for variable in ("RELEASE_SHA", "RELEASE_DIGEST"):
+            with self.subTest(variable=variable):
+                result = self.run_script("production-authorization.sh", **{variable: ""})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_revocation_stops_before_each_production_write(self):
+        for completed in range(len(WRITES)):
+            with self.subTest(completed=completed):
+                result = self.run_script("deploy.sh", revoke_after=completed)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("production-authorized", result.stderr)
+                self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES[:completed])
+
+
+if __name__ == "__main__":
+    unittest.main()
