@@ -229,6 +229,8 @@ impl<'a> StripeReader<'a> {
 
     async fn at(&mut self, position: u64, end: u64) -> Result<&[u8]> {
         while position < self.position || position - self.position >= self.data.len() as u64 {
+            // Release the exhausted chunk before waiting for the next one.
+            self.data = Vec::new();
             let Some(chunk) = self.chunks.next().await else {
                 return Err(Error::Invalid("verification read past its stripe"));
             };
