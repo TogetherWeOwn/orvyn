@@ -1,9 +1,4 @@
-use std::pin::pin;
-
-use futures_util::{
-    future::{select, Either},
-    stream, StreamExt, TryStreamExt,
-};
+use futures_util::{future::join, stream, StreamExt, TryStreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_storage::{part_range, CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
@@ -302,30 +297,19 @@ impl RecoverySet<'_> {
                 })
                 .buffered(IN_FLIGHT)
                 .try_concat();
-            // The ordered whole-file hash runs beside the block checks. A file
-            // is complete only when every block and the whole-file digests
-            // match, so a damaged block makes the rest of the chain moot.
+            // The ordered whole-file hash runs beside the block checks. As in
+            // local verification, the file digests alone decide completeness;
+            // block results only plan repair. Results are read in a fixed
+            // order, whichever request finishes first.
             let hash = async {
                 Ok::<_, Error>(
                     source.bytes() == file.length
                         && verify_hash(executor, source, file, cancel).await?,
                 )
             };
-            let intact =
-                |blocks: &[BlockStatus]| blocks.iter().all(|b| *b == BlockStatus::Verified);
-            let (blocks, complete) = match select(pin!(blocks), pin!(hash)).await {
-                Either::Left((blocks, hash)) => {
-                    let blocks: Vec<_> = blocks?;
-                    let complete = intact(&blocks) && hash.await?;
-                    (blocks, complete)
-                }
-                Either::Right((complete, blocks)) => {
-                    let complete = complete?;
-                    let blocks: Vec<_> = blocks.await?;
-                    let complete = complete && intact(&blocks);
-                    (blocks, complete)
-                }
-            };
+            let (blocks, complete) = join(blocks, hash).await;
+            let blocks: Vec<_> = blocks?;
+            let complete = complete?;
             statuses.push(FileStatus {
                 artifact: Some(source),
                 complete,

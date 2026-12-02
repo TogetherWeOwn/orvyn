@@ -2,7 +2,7 @@ use futures_util::{future::Either, stream, Stream, StreamExt};
 use md5::{Digest, Md5};
 use nzb_storage::{
     CancellationToken, CleanupJournal, MultipartStore, RangeStore, StagedArtifact, StagingJob,
-    StagingStore, StorageError, MAX_RANGE_BYTES, PART_SIZE,
+    StagingStore, StorageError, PART_SIZE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +28,9 @@ const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
 const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
-/// Larger parts are uploaded by the coordinator to keep requests small.
+/// Parts with more or longer ranges are uploaded by the coordinator itself.
 const MAX_PART_REQUEST: usize = 512 * 1024;
+const MAX_PART_RANGES: usize = 2048;
 const ZEROES: [u8; 8192] = [0; 8192];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,13 +190,23 @@ impl PartJob {
             .ranges
             .iter()
             .try_fold(0usize, |total, span| {
-                (staged(&span.key) && (1..=MAX_RANGE_BYTES).contains(&span.length))
-                    .then(|| total.checked_add(span.length))
-                    .flatten()
+                (staged(&span.key)
+                    && (1..=MAX_STRIPE_BYTES).contains(&span.length)
+                    && span
+                        .offset
+                        .checked_add(span.length as u64)
+                        .is_some_and(|end| end < 1 << 53))
+                .then(|| total.checked_add(span.length))
+                .flatten()
             })
             .filter(|total| (1..=PART_SIZE).contains(total));
         total
-            .filter(|_| staged(&self.key) && self.number != 0 && !self.upload_id.is_empty())
+            .filter(|_| {
+                staged(&self.key)
+                    && (1..=MAX_PARTS).contains(&u64::from(self.number))
+                    && !self.upload_id.is_empty()
+                    && self.ranges.len() <= MAX_PART_RANGES
+            })
             .ok_or(Error::Invalid("repair part layout"))
     }
 
@@ -674,7 +685,7 @@ impl<'a> RepairPlan<'a> {
                         };
                         let request: usize =
                             part.ranges.iter().map(|span| span.key.len() + 64).sum();
-                        if request > MAX_PART_REQUEST {
+                        if request > MAX_PART_REQUEST || part.ranges.len() > MAX_PART_RANGES {
                             Either::Left(async move { part.execute(store, cancel).await })
                         } else {
                             Either::Right(executor.copy_part(part, cancel))
@@ -883,6 +894,35 @@ mod tests {
             self.reads.borrow_mut().push((offset, length));
             let start = offset as usize;
             Ok(self.data[start..start + length].to_vec())
+        }
+    }
+
+    #[test]
+    fn part_jobs_reject_layouts_the_coordinator_never_sends() {
+        let span = |key: &str, offset, length| Span {
+            key: key.into(),
+            offset,
+            length,
+        };
+        let part = |number, ranges| PartJob {
+            key: "_staging/job/file".into(),
+            upload_id: "upload".into(),
+            number,
+            ranges,
+        };
+        let valid = part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES)]);
+        assert_eq!(valid.validate().unwrap(), MAX_STRIPE_BYTES);
+        for invalid in [
+            part(0, vec![span("_staging/job/a", 0, 1)]),
+            part(10_001, vec![span("_staging/job/a", 0, 1)]),
+            part(1, vec![]),
+            part(1, vec![span("other/a", 0, 1)]),
+            part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES + 2)]),
+            part(1, vec![span("_staging/job/a", 1 << 53, 2)]),
+            part(1, vec![span("_staging/job/a", 0, 2); MAX_PART_RANGES + 1]),
+            part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES); 17]),
+        ] {
+            assert!(matches!(invalid.validate(), Err(Error::Invalid(_))));
         }
     }
 

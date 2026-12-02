@@ -507,7 +507,7 @@ impl VerificationExecutor for InlineVerifier<'_> {
 }
 
 #[test]
-fn parallel_verification_skips_the_hash_chain_of_a_damaged_file() {
+fn parallel_verification_matches_local_verification() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
     futures_executor::block_on(run_job(&storage, &storage, "quick", &cancel, async |job| {
@@ -524,7 +524,7 @@ fn parallel_verification_skips_the_hash_chain_of_a_damaged_file() {
         let set = RecoverySet::read(&storage, &volumes, &cancel)
             .await
             .unwrap();
-        for (source, complete, hashes) in [(&damaged, false, 0), (&intact, true, 1)] {
+        for (source, complete) in [(&damaged, false), (&intact, true)] {
             let executor = InlineVerifier {
                 storage: &storage,
                 hashes: Cell::new(0),
@@ -552,7 +552,8 @@ fn parallel_verification_skips_the_hash_chain_of_a_damaged_file() {
                 .unwrap();
             assert_eq!(check.files()[alpha].blocks, local.files()[alpha].blocks);
             assert_eq!(check.files()[alpha].complete, complete);
-            assert_eq!(executor.hashes.get(), hashes);
+            assert_eq!(check.files()[alpha].complete, local.files()[alpha].complete);
+            assert_eq!(executor.hashes.get(), 1);
         }
         Ok(())
     }))
@@ -621,5 +622,47 @@ fn rebuilt_file_rejects_forged_digest(packet: &[u8; 16]) {
             Ok(())
         },
     ))
+    .unwrap();
+}
+
+#[test]
+fn file_digests_decide_completeness_despite_a_stale_slice_checksum() {
+    use md5::{Digest as _, Md5};
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let mut parity = two_file_parity(8, b"one", b"two");
+    // Re-sign the first IFSC packet with a stale slice digest.
+    let kind = parity
+        .windows(16)
+        .position(|kind| kind == b"PAR 2.0\0IFSC\0\0\0\0")
+        .unwrap();
+    let start = kind - 48;
+    let length = u64::from_le_bytes(parity[start + 8..start + 16].try_into().unwrap()) as usize;
+    parity[kind + 32] ^= 1;
+    let digest = Md5::digest(&parity[start + 32..start + length]);
+    parity[start + 16..start + 32].copy_from_slice(&digest);
+
+    futures_executor::block_on(run_job(&storage, &storage, "stale", &cancel, async |job| {
+        let index = job.stage("index", stream::iter([Ok(parity)])).await?;
+        let one = job
+            .stage("one", stream::iter([Ok(b"one".to_vec())]))
+            .await?;
+        let volumes = [&index];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        let executor = InlineVerifier {
+            storage: &storage,
+            hashes: Cell::new(0),
+        };
+        let check = set
+            .verify_parallel(&executor, |name| (name == b"one!").then_some(&one), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(check.files()[0].blocks, [BlockStatus::Damaged]);
+        assert!(check.files()[0].complete);
+        Ok(())
+    }))
     .unwrap();
 }

@@ -183,14 +183,11 @@ async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
         .map(move |span| {
             let reader = R2Store(reader.0.clone());
             async move {
-                let bytes = reader
-                    .read_range(&span.key, span.offset, span.length)
-                    .await
-                    .map_err(|error| worker::Error::RustError(error.to_string()))?;
-                if bytes.len() != span.length {
-                    return Err(worker::Error::RustError("short repair part range".into()));
+                // Backend error text stays out of the JavaScript stream.
+                match reader.read_range(&span.key, span.offset, span.length).await {
+                    Ok(bytes) if bytes.len() == span.length => Ok(bytes),
+                    _ => Err(worker::Error::RustError("staging range read failed".into())),
                 }
-                Ok(bytes)
             }
         })
         .buffered(2);
