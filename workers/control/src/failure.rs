@@ -52,10 +52,10 @@ pub fn safe_failure(message: &str) -> String {
             "PAR2 repair needs more recovery data".into()
         }
         // Storage-limit notifications match these shapes after sanitising.
-        message if part_limit(message) => {
+        message if limit(message) == Some(Limit::Full) => "S3 destination returned HTTP 507".into(),
+        message if limit(message) == Some(Limit::Parts) => {
             "multipart upload exceeds the destination part limit".into()
         }
-        message if destination_full(message) => "S3 destination returned HTTP 507".into(),
         _ => recovery_counts(message).unwrap_or_else(|| "Pipeline step failed".into()),
     }
 }
@@ -69,18 +69,75 @@ fn recovery_counts(message: &str) -> Option<String> {
     Some(format!("Insufficient PAR2 recovery: {missing} missing or damaged blocks, {available} recovery blocks available"))
 }
 
-/// Failures that mean the destination ran out of space or parts. Also matches
-/// the fixed messages `safe_failure` keeps for them.
-/// A cleanup failure embeds the original error in its debug form.
+/// Failures that mean the destination ran out of space or parts, including the
+/// fixed messages `safe_failure` keeps for them. Only whole known shapes match,
+/// because other failures can quote file names.
 pub fn storage_limit(message: &str) -> bool {
-    part_limit(message) || destination_full(message)
+    limit(message).is_some()
+}
+
+#[derive(PartialEq)]
+enum Limit {
+    Parts,
+    Full,
+}
+
+fn limit(message: &str) -> Option<Limit> {
+    let message = message.strip_prefix("Error: ").unwrap_or(message);
+    let (_, message) = split_failure(message);
+    let message = message
+        .strip_prefix("storage backend ")
+        .and_then(|rest| rest.split_once(" failed: "))
+        .filter(|(operation, _)| words(operation))
+        .map_or(message, |(_, rest)| rest);
+    if part_limit(message) {
+        Some(Limit::Parts)
+    } else {
+        destination_full(message).then_some(Limit::Full)
+    }
 }
 
 fn part_limit(message: &str) -> bool {
-    message.contains("multipart upload exceeds ") || message.contains("PartLimit(")
+    message == "multipart upload exceeds the destination part limit"
+        || message
+            .strip_prefix("multipart upload exceeds ")
+            .and_then(|rest| rest.strip_suffix(" parts"))
+            .is_some_and(digits)
+        || cleanup_cause(message)
+            .and_then(|cause| cause.strip_prefix("PartLimit("))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(digits)
 }
 
 fn destination_full(message: &str) -> bool {
-    (message.contains("S3 ") && message.contains(" returned HTTP 507"))
-        || (message.contains("S3Status {") && message.contains("status: 507 }"))
+    message == "S3 destination returned HTTP 507"
+        || message
+            .strip_prefix("S3 ")
+            .and_then(|rest| rest.strip_suffix(" returned HTTP 507"))
+            .is_some_and(words)
+        || cleanup_cause(message)
+            .and_then(|cause| cause.strip_prefix("S3Status { operation: \""))
+            .and_then(|rest| rest.strip_suffix("\", status: 507 }"))
+            .is_some_and(words)
+}
+
+/// The debug form of the operation error a `StorageError::Cleanup` wraps. It is
+/// always printed last, so earlier cleanup failures cannot supply it.
+fn cleanup_cause(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("cleanup failed (")?
+        .rsplit_once(") after operation error Some(")?
+        .1
+        .strip_suffix(')')
+}
+
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn words(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b' ')
 }
