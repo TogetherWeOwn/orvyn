@@ -533,26 +533,54 @@ impl ProviderConnections {
         }
         // Bound aggregate response memory across unrelated callers of this object.
         let count = batch.ids.len();
-        let limit = self.connections.capped(cap);
+        let mut limit = self.connections.capped(cap);
         // All lanes share this provider object's permits, including sockets
         // held by concurrent requests and idle sessions. One service call can
         // therefore fill the configured cap without duplicating live controls.
         // Concurrent download lanes queue briefly for capacity here instead of
         // retrying the whole call later.
-        let patience = now + CAPACITY_WAIT_MS;
-        let lanes = loop {
+        let free = |limit: &ConnectionLimit| {
             let active = limit.occupancy().saturating_sub(self.idle.borrow().len());
-            let lanes = limit.maximum().saturating_sub(active).min(count);
+            limit.maximum().saturating_sub(active).min(count)
+        };
+        let patience = now + CAPACITY_WAIT_MS;
+        let mut waited = false;
+        let mut lanes = loop {
+            let lanes = free(&limit);
             if lanes != 0 && self.in_flight.get() + count <= MAX_WAVE {
                 break lanes;
             }
             if worker::Date::now().as_millis() >= patience {
                 return Response::error("Provider is busy", 429);
             }
+            waited = true;
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         };
-        // A block set, or quota used up, while this batch waited applies before it opens a
-        // connection.
+        // Reserve before any further await, so concurrent batches cannot both pass the
+        // response-memory bound.
+        let reservation = InFlight::new(self.in_flight.clone(), count);
+        if waited {
+            // A cap lowered while this batch waited applies to the sockets it opens.
+            let fresh = config::ArticleSettings::current(&self.env, &db).await?;
+            let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
+            if u16::from(now_cap) < cap.get() {
+                let lowered = NonZeroU16::new(u16::from(now_cap))
+                    .ok_or_else(|| error("invalid provider cap"))?;
+                limit = self.connections.capped(lowered);
+                lanes = free(&limit);
+                if lanes == 0 {
+                    return Response::error("Provider is busy", 429);
+                }
+            }
+        }
+        // Quota used up, or a block set, while this batch waited applies before it opens a
+        // connection. The block is read last, just before the sockets open.
+        if live.policy.quota_bytes != 0
+            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
+        {
+            self.close_idle(server);
+            return Response::error("Provider transfer quota is reached", 423);
+        }
         if keys
             .active(&storage, &live.policy, worker::Date::now().as_millis())
             .await?
@@ -560,13 +588,6 @@ impl ProviderConnections {
             self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
         }
-        if live.policy.quota_bytes != 0
-            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
-        {
-            self.close_idle(server);
-            return Response::error("Provider transfer quota is reached", 423);
-        }
-        let reservation = InFlight::new(self.in_flight.clone(), count);
         let session = self.session(server);
         // Sessions stay open between the back-to-back batches of a download. Providers that
         // allow reuse also keep them across short pauses.

@@ -2737,7 +2737,8 @@ impl Pipeline {
         let signalled = std::cell::Cell::new((0usize, 0usize, false));
         // Direct Unpack and early publication may start on a file as soon as it and every
         // file before it in the step have committed. As in a serial step, no file is signalled
-        // after an earlier one failed, stayed open or took the job past its missing articles.
+        // after an earlier one failed, stayed open, arrived damaged or took the job past its
+        // missing articles.
         let advance = || {
             let results = results.borrow();
             let (mut next, mut missing, mut stopped) = signalled.get();
@@ -2749,6 +2750,12 @@ impl Pipeline {
                             for file in &receipt.committed {
                                 ready.commit(file.index, &file.artifact);
                             }
+                            // A damaged file ends the signals, as it ends a serial step: its
+                            // recovery check runs before any later file can be published.
+                            stopped = receipt.committed.iter().any(|file| {
+                                !file.artifact.complete
+                                    && parity_name(&file.artifact.name).is_none()
+                            });
                         } else {
                             stopped = true;
                         }
