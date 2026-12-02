@@ -44,4 +44,4 @@ opt-level = "z"
 strip = "debuginfo"
 
 [profile.articles.package.nzb-transport]
-opt-level = "s"
+opt-level = 3

@@ -1,7 +1,13 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
-import worker, { QueueCoordinator, DictionaryShard, PipelineRunner } from "./build/index.js";
+import worker, {
+  QueueCoordinator,
+  DictionaryShard,
+  PipelineLauncher,
+  DownloadLane,
+  PipelineRunner,
+} from "./build/index.js";
 
-export { QueueCoordinator, DictionaryShard };
+export { QueueCoordinator, DictionaryShard, PipelineLauncher, DownloadLane };
 export default worker;
 
 export class DownloadPipeline extends WorkflowEntrypoint {

@@ -442,10 +442,29 @@ the private `_indexes/` prefix in the completed R2 bucket until a successful
 retry, cancellation, or removal from history. Previously retained NZBs remain
 available for retry and move when the queue next cleans up the job.
 
-Enable **Keep idle connections open for up to 30 seconds** on a provider to
-reuse its authenticated NNTP session between batches. Idle sessions count
-toward the provider's account cap. **Disconnect** closes idle and active
+A running download reuses each authenticated NNTP session for its next batch
+for up to 5 seconds. Enable **Keep idle connections open for up to 30
+seconds** on a provider to also keep them across longer gaps. Idle sessions
+count toward the provider's account cap. **Disconnect** closes idle and active
 sessions for the selected endpoint immediately.
+
+A job with several files downloads up to four of them at once. Each one runs in
+its own lane, which is a separate invocation that fetches articles, decodes them,
+hashes them and uploads its parts. Control sends article batches straight to the
+Articles Worker's provider session objects through its `PROVIDERS` binding.
+Without that binding, batches go through the `ARTICLES` service. The lanes
+share the provider's connection cap. When the cap is full, a batch waits up to 10 seconds for a free connection.
+Each lane paces itself to its share of the global and provider speed limits.
+Taken together, the lanes stay within the configured limits.
+
+`PLACEMENT_HINT` names the Durable Object region of the deployment's D1
+database and R2 buckets, for example `weur`. A Workflow runs near the caller
+that creates it, and a Durable Object stays where it was first created. With
+the hint set, a launcher object in that region starts each pipeline. Download
+lanes and provider session objects are created there too, so article traffic,
+part uploads and journal writes stay inside one region. Leave the hint unset to
+create pipelines from the queue object as before. Set the same value on the
+control and Articles Workers.
 
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
 repair), `2` (verify, repair, and extract while retaining the archives), and

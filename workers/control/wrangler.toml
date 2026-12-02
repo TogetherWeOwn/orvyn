@@ -26,6 +26,8 @@ BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2"
 BENCHMARK_STAGING_BUCKET = "nzb-staging"
 BENCHMARK_COMPLETED_BUCKET = "nzb-completed"
 APP_BASE_PATH = "/downloads"
+# D1 and both R2 buckets are in Western Europe; pipelines start there.
+PLACEMENT_HINT = "weur"
 [triggers]
 crons = ["*/15 * * * *"]
 
@@ -60,6 +62,20 @@ class_name = "QueueCoordinator"
 name = "DICTIONARIES"
 class_name = "DictionaryShard"
 
+[[durable_objects.bindings]]
+name = "LAUNCHER"
+class_name = "PipelineLauncher"
+
+[[durable_objects.bindings]]
+name = "LANES"
+class_name = "DownloadLane"
+
+# Article batches go straight to the provider sessions owned by the Articles Worker.
+[[durable_objects.bindings]]
+name = "PROVIDERS"
+class_name = "ProviderConnections"
+script_name = "nzb-articles"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["QueueCoordinator"]
@@ -67,6 +83,10 @@ new_sqlite_classes = ["QueueCoordinator"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["DictionaryShard"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["PipelineLauncher", "DownloadLane"]
 
 [[workflows]]
 binding = "PIPELINE"
@@ -99,6 +119,7 @@ BENCHMARK_WORKER_SCRIPTS = "nzb-control-staging,nzb-articles-staging,nzb-par2-st
 BENCHMARK_STAGING_BUCKET = "nzb-stage-input"
 BENCHMARK_COMPLETED_BUCKET = "nzb-stage-output"
 APP_BASE_PATH = "/downloads"
+PLACEMENT_HINT = "weur"
 [env.staging.triggers]
 crons = []
 
@@ -122,6 +143,19 @@ class_name = "QueueCoordinator"
 [[env.staging.durable_objects.bindings]]
 name = "DICTIONARIES"
 class_name = "DictionaryShard"
+
+[[env.staging.durable_objects.bindings]]
+name = "LAUNCHER"
+class_name = "PipelineLauncher"
+
+[[env.staging.durable_objects.bindings]]
+name = "LANES"
+class_name = "DownloadLane"
+
+[[env.staging.durable_objects.bindings]]
+name = "PROVIDERS"
+class_name = "ProviderConnections"
+script_name = "nzb-articles-staging"
 
 [[env.staging.workflows]]
 binding = "PIPELINE"

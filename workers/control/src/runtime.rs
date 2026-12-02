@@ -23,6 +23,56 @@ pub fn poll_interval(env: &Env, base: Duration) -> Duration {
         .map_or(base, |divisor| base / divisor)
 }
 
+/// Durable Object location hints accepted by the platform.
+const LOCATION_HINTS: [&str; 10] = [
+    "wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr",
+];
+
+/// The region named by the optional `PLACEMENT_HINT` var, normally where the deployment's D1
+/// primary and R2 buckets live. Pipelines and provider sessions are created there.
+pub fn placement_hint(env: &Env) -> Option<&'static str> {
+    let value = env.var("PLACEMENT_HINT").ok()?.to_string();
+    let hint = LOCATION_HINTS.into_iter().find(|hint| *hint == value);
+    if hint.is_none() && !value.is_empty() {
+        observability::note("placement_hint_invalid");
+    }
+    hint
+}
+
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    id: String,
+    job: String,
+}
+
+/// Creates Workflow instances from its own location. One object exists per placement hint.
+#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
+pub struct PipelineLauncher {
+    env: Env,
+}
+
+#[cfg(not(feature = "articles-worker"))]
+impl worker::DurableObject for PipelineLauncher {
+    fn new(_state: worker::State, env: Env) -> Self {
+        Self { env }
+    }
+
+    async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
+        let context = Observation::request("launcher", "/start", &request, true);
+        observability::http(context, async {
+            let launch: Launch = request
+                .json()
+                .await
+                .map_err(|_| error("invalid pipeline launch"))?;
+            Workflow::new(&self.env)?
+                .ensure_started(&launch.id, &launch.job)
+                .await?;
+            worker::Response::empty()
+        })
+        .await
+    }
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[derive(Clone)]
@@ -85,6 +135,36 @@ impl Workflow {
 
     pub async fn instance(&self, id: &str) -> Result<Instance> {
         Ok(await_call(self.0.get(id)).await?.unchecked_into())
+    }
+
+    /// Starts the job's pipeline next to the deployment's data. A Workflow instance runs near
+    /// the caller that creates it, so with `PLACEMENT_HINT` set the instance is created by a
+    /// launcher object placed in that region rather than wherever the queue object lives.
+    pub async fn start(&self, env: &Env, id: &str, job_id: &str) -> Result<Instance> {
+        let Some(hint) = placement_hint(env) else {
+            return self.ensure_started(id, job_id).await;
+        };
+        let body = serde_json::to_string(&Launch {
+            id: id.into(),
+            job: job_id.into(),
+        })
+        .map_err(|_| error("invalid pipeline launch"))?;
+        let mut init = worker::RequestInit::new();
+        init.with_method(worker::Method::Post)
+            .with_headers(observability::headers()?)
+            .with_body(Some(body.into()));
+        let response = env
+            .durable_object("LAUNCHER")?
+            .get_by_name_with_location_hint(&format!("pipeline-{hint}"), hint)?
+            .fetch_with_request(worker::Request::new_with_init(
+                "https://launcher.internal/start",
+                &init,
+            )?)
+            .await?;
+        if response.status_code() != 200 {
+            return Err(error("workflow creation unavailable"));
+        }
+        self.instance(id).await
     }
 
     pub async fn ensure_started(&self, id: &str, job_id: &str) -> Result<Instance> {

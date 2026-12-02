@@ -1117,7 +1117,7 @@ impl QueueCoordinator {
         let instance_id = instance_id(&job);
         let instance = if job.started == 0 {
             // Deterministic instance ID makes a retry after an ambiguous create response safe.
-            let instance = workflow.ensure_started(&instance_id, &job.id).await?;
+            let instance = workflow.start(&self.env, &instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
                 &[job.id.as_str().into()],

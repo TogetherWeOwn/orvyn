@@ -45,6 +45,10 @@ new_sqlite_classes = ["ProviderConnections"]
 binding = "METRICS"
 dataset = "nzb_control_metrics"
 
+[vars]
+# Provider sessions open beside the pipelines, which start near D1 and R2.
+PLACEMENT_HINT = "weur"
+
 [env.staging]
 name = "nzb-articles-staging"
 workers_dev = false
@@ -61,3 +65,6 @@ class_name = "ProviderConnections"
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics_staging"
+
+[env.staging.vars]
+PLACEMENT_HINT = "weur"
