@@ -847,8 +847,8 @@ try {
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
   const shard = dictionary.get(dictionary.idFromName("fragment-order"));
   const dictionaryUrl = "https://dictionary.internal";
-  const fragmentBytes = 8 * 1024;
-  const fragmentsPerPage = 256;
+  const fragmentBytes = 4 * 1024;
+  const fragmentsPerPage = 512;
   function fragmentValue(index) {
     return (index + Math.floor(index / fragmentsPerPage) * 17) % 251;
   }
@@ -876,7 +876,7 @@ try {
         method: "PUT", body: dictionaryPage(page),
       })).status, 200);
     }
-    const fragments = [512, 128, 255, 383, 127, 128, 640];
+    const fragments = [1024, 256, 511, 767, 255, 256, 1280];
     const response = await shard.fetch(`${dictionaryUrl}/fragments`, {
       method: "POST", body: JSON.stringify(fragments),
     });
@@ -893,9 +893,9 @@ try {
     assert.equal(reloaded.status, 200);
     const page = Buffer.from(await reloaded.arrayBuffer());
     assert.equal(page.length, fragmentBytes * fragmentsPerPage);
-    assert.equal(page[(383 % fragmentsPerPage) * fragmentBytes], fragmentValue(383));
+    assert.equal(page[(767 % fragmentsPerPage) * fragmentBytes], fragmentValue(767));
     assert.equal((await shard.fetch(`${dictionaryUrl}/fragments`, {
-      method: "POST", body: JSON.stringify([128, 1280]),
+      method: "POST", body: JSON.stringify([256, 2560]),
     })).status, 410);
   } finally {
     assert.equal((await shard.fetch(`${dictionaryUrl}/window`, { method: "DELETE" })).status, 200);
