@@ -383,7 +383,7 @@ pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response>
         } else {
             "Could not read indexer capabilities"
         };
-        return Response::from_json(&json!({"result": online, "message": message}));
+        return crate::api::application_outcome(online, message, "indexer_unavailable");
     }
     if !settings.enable_nzbsearch {
         return failure("Indexer search is disabled", 409);

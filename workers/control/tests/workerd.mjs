@@ -249,6 +249,7 @@ async function articles(request) {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
   const { ids, server, stat } = await request.json();
+  if (ids.includes("<missing-preflight>")) preflightReferences.add(request.headers.get("x-request-id"));
   if (server === 1 && ids.includes("<policy-cooldown-0>")) {
     // Admission rejects the entire batch before any article reaches NNTP.
     rejectedCooldownBatches += 1;
@@ -343,6 +344,7 @@ async function articles(request) {
 }
 
 const par2Requests = [];
+const preflightReferences = new Set();
 const uploads = new Map();
 const final = new Map();
 const feedRequests = [];
@@ -606,7 +608,18 @@ const controlModules = [
   { type: "ESModule", path: fileURLToPath(new URL("smoke-entry.mjs", root)), contents: retryEntry },
   ...await modules(root, "entry.mjs"),
 ];
+const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
+const logCanaries = [
+  syntheticSecret, key, configKey, validAssertion, analyticsToken,
+  inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
+];
+const observations = [];
+let secretLogged = false;
 const mf = new Miniflare(convertV4MiniflareOptions({
+  handleStructuredLogs({ message }) {
+    secretLogged ||= logCanaries.some((secret) => message.includes(secret));
+    if (/\bref: '[\da-f-]/i.test(message) || /\bref: '[jr]-/.test(message)) observations.push(message);
+  },
   workers: [
     {
       name: "control", compatibilityDate: "2026-04-01",
@@ -628,6 +641,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         ARTICLES: articles,
         PAR2: async (request) => {
           par2Requests.push(new URL(request.url).pathname);
+          assert.match(request.headers.get("x-request-id"), /^j-[a-f\d]{20}$/);
           return (await mf.getWorker("repair")).fetch(request);
         },
       },
@@ -739,6 +753,50 @@ async function finished(id) {
   }
 }
 
+async function assertRequestReferences() {
+  const ray = "8a123456789abcde-SEA";
+  const errorResponse = await request(`/api?mode=${syntheticSecret}&apikey=${syntheticSecret}`, {
+    headers: { "cf-ray": ray, "x-request-id": "r-0123456789abcdef0123", "x-fixture-token": syntheticSecret },
+  });
+  assert.equal(errorResponse.status, 401);
+  assert.equal(errorResponse.headers.get("x-request-id"), ray);
+  assert.equal((await errorResponse.json()).ref, ray);
+  const apiLog = await until(() => observations.find((line) => line.includes(ray)));
+  assert.deepEqual(
+    [...apiLog.matchAll(/[{,]\s*(\w+):/g)].map(([, field]) => field),
+    ["ref", "service", "route", "version", ...(apiLog.includes("commit:") ? ["commit"] : []),
+      "duration_ms", "error_class", "status"],
+  );
+  assert.match(apiLog, /route: '\/api\?mode=other'/);
+  assert.match(apiLog, /duration_ms: \d+/);
+  assert.match(apiLog, /error_class: 'unauthorized'/);
+  assert.match(apiLog, /status: 401/);
+
+  const errorPage = await request("/fixture/downloads/missing", {
+    headers: { accept: "text/html", "cf-ray": "8a123456789abcdf-SEA" },
+  });
+  assert.equal(errorPage.status, 404);
+  assert.match(errorPage.headers.get("content-type"), /^text\/html/);
+  assert.match(errorPage.headers.get("content-security-policy"), /script-src 'sha256-/);
+  assert.match(await errorPage.text(), /<code id="reference">8a123456789abcdf-SEA<\/code>[\s\S]*Copy reference/);
+
+  const fresh = await request("/api");
+  assert.match((await fresh.json()).ref, /^r-[a-f\d]{20}$/);
+
+  for (const [worker, path, status, service] of [
+    ["provider-controls", "/articles", 502, "articles"],
+    ["repair", "/verify", 400, "par2"],
+  ]) {
+    const response = await (await mf.getWorker(worker)).fetch(`https://fixture.internal${path}`, {
+      method: "POST", body: syntheticSecret, headers: { "x-request-id": ray },
+    });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("x-request-id"), ray);
+    await until(() => observations.some((line) => line.includes(ray) && line.includes(`service: '${service}'`)));
+  }
+  assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
+}
+
 try {
   // Check the production shard route with a mix of cached and spilled reads.
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
@@ -821,6 +879,7 @@ try {
   }
   const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
   await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  await assertRequestReferences();
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
   assert.equal((await development.fetch("http://fixture.example/")).status, 401);
@@ -1950,6 +2009,14 @@ try {
   const failedPreflight = await finished(missingPreflight);
   assert.equal(failedPreflight.status, "Failed");
   assert.match(failedPreflight.fail_message, /completion threshold/);
+  assert.match(failedPreflight.failure_ref, /^j-[a-f\d]{20}$/);
+  assert.ok(preflightReferences.has(failedPreflight.failure_ref));
+  await until(() => observations.some((line) => line.includes(failedPreflight.failure_ref)
+    && line.includes("error_class: 'workflow_step_failed'")));
+  const dashboardFailure = (await api("/api/jobs")).history.find((job) => job.id === missingPreflight);
+  assert.equal(dashboardFailure.failure_ref, failedPreflight.failure_ref);
+  assert.equal(dashboardFailure.failure, failedPreflight.fail_message);
+  assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   assert.deepEqual(statCalls.filter(([id]) => id === "<missing-preflight>"), [
     ["<missing-preflight>", 1], ["<missing-preflight>", 0],
   ]);
@@ -3110,6 +3177,7 @@ try {
   })).nzo_ids[0];
   assert.match((await finished(quotaWave)).fail_message, /provider errors prevented confirming/);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(restoreTransfer) });
+  assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   process.stdout.write("Provider quota, counters, TLS and same-tier routing fixtures passed\n");
   process.stdout.write("workerd smoke passed\n");
 } finally {

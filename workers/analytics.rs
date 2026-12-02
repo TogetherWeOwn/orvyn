@@ -18,6 +18,6 @@ pub(crate) fn record_failure(env: &Env, operation: &'static str, status: u16) {
         .write_to(&metrics)
         .is_err()
     {
-        worker::console_warn!("Could not record Worker failure count");
+        nzb_core::observability::note("worker_failure_count_write_failed");
     }
 }

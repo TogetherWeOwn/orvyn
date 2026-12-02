@@ -11,6 +11,7 @@ use futures_util::{
     future::{join_all, select, Either},
     stream, StreamExt,
 };
+use nzb_core::observability::{self, Observation};
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -87,7 +88,7 @@ pub(crate) async fn flush_stats(db: &Db, force: bool) {
         return;
     }
     if db.add_server_stats(&servers).await.is_err() {
-        worker::console_warn!("Could not update per-server download counters");
+        observability::note("server_counters_write_failed");
         // Keep the counts for the next write.
         PENDING_STATS.with_borrow_mut(|pending| {
             for (key, totals) in servers {
@@ -262,16 +263,29 @@ impl ArticleService {
         env: Env,
     ) -> std::result::Result<worker::web_sys::Response, JsValue> {
         let mut request = Request::from(request);
-        let response = match route_batch(&mut request, &env).await {
-            Ok(response) => response,
-            Err(_) => Response::error("Article batch unavailable", 502)?,
-        };
-        let status = response.status_code();
-        // The caller handles capacity (429), disconnects (409), and quota (423) normally.
-        if status >= 500 {
-            crate::analytics::record_failure(&env, "articles", status);
-        }
+        let context = Observation::request("articles", article_route(&request), &request, true);
+        let response = observability::http(context, async {
+            let response = match route_batch(&mut request, &env).await {
+                Ok(response) => Ok(response),
+                Err(_) => Response::error("Article batch unavailable", 502),
+            }?;
+            let status = response.status_code();
+            // The caller handles capacity (429), disconnects (409), and quota (423) normally.
+            if status >= 500 {
+                crate::analytics::record_failure(&env, "articles", status);
+            }
+            Ok(response)
+        })
+        .await?;
         Ok(response.into())
+    }
+}
+
+fn article_route(request: &Request) -> &'static str {
+    match request.path().as_str() {
+        "/articles" => "/articles",
+        "/provider" => "/provider",
+        _ => "unknown",
     }
 }
 
@@ -339,7 +353,7 @@ async fn decode_batch(
 
 async fn record_stats(db: &Db, server: &config::Server, counters: &ServerCounters) {
     if db.record_server_stats(server, counters).await.is_err() {
-        worker::console_warn!("Could not update per-server download counters");
+        observability::note("server_counters_write_failed");
     }
 }
 
@@ -354,7 +368,9 @@ async fn provider_object(
         .id_from_name(&server.connection_group())?
         .get_stub()?;
     let mut init = RequestInit::new();
-    init.with_method(Method::Post).with_body(Some(body.into()));
+    init.with_method(Method::Post)
+        .with_headers(observability::headers()?)
+        .with_body(Some(body.into()));
     stub.fetch_with_request(Request::new_with_init(
         &format!("https://provider.internal/{route}"),
         &init,
@@ -374,11 +390,22 @@ pub async fn provider_command(
     };
     let body = serde_json::to_string(&command).map_err(|_| error("invalid provider control"))?;
     let mut init = RequestInit::new();
-    init.with_method(Method::Post).with_body(Some(body.into()));
-    let response = env
+    init.with_method(Method::Post)
+        .with_headers(observability::headers()?)
+        .with_body(Some(body.into()));
+    let mut response = env
         .service("ARTICLES")?
         .fetch("https://articles.internal/provider", Some(init))
         .await?;
+    let status = response.status_code();
+    if status >= 400 {
+        let body = response.json::<serde_json::Value>().await.ok();
+        let message = body
+            .as_ref()
+            .and_then(|body| body["error"].as_str())
+            .unwrap_or("Provider operation failed");
+        return crate::api::failure(message, status);
+    }
     // Service binding responses have immutable headers. The public Worker adds
     // its security headers before returning this response.
     let headers = response.headers().entries().collect();
@@ -431,6 +458,23 @@ impl DurableObject for ProviderConnections {
     }
 
     async fn fetch(&self, mut request: Request) -> Result<Response> {
+        let context = Observation::request(
+            "provider_connections",
+            article_route(&request),
+            &request,
+            true,
+        );
+        observability::http(context, self.serve(&mut request)).await
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let context = Observation::background("provider_connections", "idle connections");
+        observability::background(context, self.expire_idle()).await
+    }
+}
+
+impl ProviderConnections {
+    async fn serve(&self, request: &mut Request) -> Result<Response> {
         if request.method() == Method::Post && request.path() == "/provider" {
             let bytes = bounded(request.stream()?, 1024).await?;
             let command =
@@ -553,11 +597,11 @@ impl DurableObject for ProviderConnections {
             if live.policy.quota_bytes != 0 {
                 record.await?;
             } else {
-                self.state.wait_until(async move {
+                self.state.wait_until(observability::capture(async move {
                     if record.await.is_err() {
-                        worker::console_warn!("Could not record provider transfer usage");
+                        observability::note("provider_usage_write_failed");
                     }
-                });
+                }));
             }
         }
         let Some(result) = result else {
@@ -643,7 +687,7 @@ impl DurableObject for ProviderConnections {
         encode_batch(&envelope, decoded, reservation)
     }
 
-    async fn alarm(&self) -> Result<Response> {
+    async fn expire_idle(&self) -> Result<Response> {
         let now = worker::Date::now().as_millis();
         let next = {
             let mut idle = self.idle.borrow_mut();
@@ -655,9 +699,6 @@ impl DurableObject for ProviderConnections {
         }
         Response::empty()
     }
-}
-
-impl ProviderConnections {
     fn close_idle(&self, server: &config::Server) {
         self.idle
             .borrow_mut()
@@ -904,13 +945,7 @@ impl ProviderConnections {
         };
         if peak > *previous {
             *previous = peak;
-            worker::console_log!(
-                "NNTP connection peak job={} server={} peak={} cap={}",
-                batch.job,
-                batch.server,
-                peak,
-                cap,
-            );
+            observability::connection_peak(batch.server, peak, cap.get());
         }
     }
 }
@@ -1277,6 +1312,7 @@ async fn fetch_batch(
     let mut result = loop {
         let mut init = RequestInit::new();
         init.with_method(Method::Post)
+            .with_headers(observability::headers()?)
             .with_body(Some(body.as_str().into()));
         crate::meter::service_call();
         let result = source

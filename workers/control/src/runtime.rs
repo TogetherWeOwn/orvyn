@@ -1,6 +1,7 @@
 //! JavaScript ABI for the platform Workflow binding and durable step callback.
 use std::{future::Future, time::Duration};
 
+use nzb_core::observability::{self, split_failure, Observation};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
 use worker::{
@@ -170,15 +171,26 @@ where
     Fut: Future<Output = Result<T>> + 'static,
 {
     let timeout_ms = duration_ms(timeout);
+    let parent = observability::current().expect("Workflow observation");
+    let callback_parent = parent.clone();
+    let step_name = name.to_owned();
     let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
+        let context = callback_parent.step(&step_name);
         let future =
             crate::meter::deadline_scope(crate::meter::now().saturating_add(timeout_ms), action());
         future_to_promise(async move {
-            match future.await {
-                Ok(result) => serde_wasm_bindgen::to_value(&result).map_err(|_| {
-                    js_sys::Error::new("Could not serialize workflow checkpoint").into()
-                }),
-                Err(err) => Err(js_sys::Error::new(&err.to_string()).into()),
+            let result = observability::scope(Some(context.clone()), future)
+                .await
+                .and_then(|value| Ok(serde_wasm_bindgen::to_value(&value)?));
+            match result {
+                Ok(value) => {
+                    context.finish(200);
+                    Ok(value)
+                }
+                Err(err) => {
+                    context.failure("workflow_attempt_failed");
+                    Err(js_sys::Error::new(&safe_failure(&err.to_string())).into())
+                }
             }
         })
     });
@@ -189,7 +201,80 @@ where
     Reflect::set(&retries, &"backoff".into(), &"exponential".into())?;
     Reflect::set(&options, &"retries".into(), &retries)?;
     Reflect::set(&options, &"timeout".into(), &timeout.into())?;
-    let value =
-        await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await?;
-    Ok(serde_wasm_bindgen::from_value(value)?)
+    let context = parent.step(name);
+    let result = await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref()))
+        .await
+        .and_then(|value| Ok(serde_wasm_bindgen::from_value(value)?));
+    result.map_err(|err| traced_failure(&context, &err.to_string()))
+}
+
+/// Attach failures detected after reading a checkpoint to the step that produced it.
+pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
+    let context = observability::current()
+        .expect("Workflow observation")
+        .step(name);
+    traced_failure(&context, &err.to_string())
+}
+
+fn traced_failure(context: &Observation, message: &str) -> worker::Error {
+    context.failure("workflow_step_failed");
+    error(context.reference().failure(&safe_failure(message)))
+}
+
+/// Platform Workflow exceptions can be collected by Workers Logs. Only send
+/// fixed messages, with numeric substitutions where the shape is known.
+pub fn safe_failure(message: &str) -> String {
+    let message = message.strip_prefix("Error: ").unwrap_or(message);
+    let (_, message) = split_failure(message);
+    let message = message
+        .strip_prefix("storage backend download articles failed: ")
+        .unwrap_or(message);
+    match message {
+        "job unavailable"
+        | "waiting for the job to regain the queue slot"
+        | "NZB exceeds the workflow step budget"
+        | "Too many missing articles to meet the completion threshold"
+        | "provider errors prevented confirming whether some articles are missing"
+        | "Download has missing or damaged articles and recovery is disabled"
+        | "Download has missing or damaged files and no PAR2 recovery data"
+        | "download has missing or damaged files or invalid filenames"
+        | "download has missing or damaged files without usable recovery data"
+        | "PAR2 found damage outside its recoverable files"
+        | "extracted PAR2 found damage outside its recoverable files"
+        | "No supplied archive password worked"
+        | "A nested NZB could not be queued because it duplicates another job"
+        | "output contains an unwanted file extension"
+        | "file exceeds the R2 multipart part limit"
+        | "too many nested archives"
+        | "too many files from nested archives"
+        | "no files remain after output filtering"
+        | "output filenames collide"
+        | "repaired file checksum did not match"
+        | "invalid archive or checksum"
+        | "Archive read failed"
+        | "ZIP extraction or checksum verification failed"
+        | "Pipeline step failed" => message.into(),
+        "archive I/O failed: Invalid checksum" | "Archive checksum mismatch" => {
+            "Archive checksum mismatch".into()
+        }
+        message if message.starts_with("SFV checksum mismatch") => "SFV checksum mismatch".into(),
+        message if message.starts_with("invalid archive:") => "invalid archive or checksum".into(),
+        message if message.starts_with("archive I/O failed:") => "Archive read failed".into(),
+        message if message.starts_with("ZIP extraction failed:") => {
+            "ZIP extraction or checksum verification failed".into()
+        }
+        message if message.starts_with("PAR2 repair needs ") => {
+            "PAR2 repair needs more recovery data".into()
+        }
+        _ => recovery_counts(message).unwrap_or_else(|| "Pipeline step failed".into()),
+    }
+}
+
+fn recovery_counts(message: &str) -> Option<String> {
+    let (missing, available) = message
+        .strip_prefix("Insufficient PAR2 recovery: ")?
+        .strip_suffix(" recovery blocks available")?
+        .split_once(" missing or damaged blocks, ")?;
+    let (missing, available) = (missing.parse::<u32>().ok()?, available.parse::<u32>().ok()?);
+    Some(format!("Insufficient PAR2 recovery: {missing} missing or damaged blocks, {available} recovery blocks available"))
 }

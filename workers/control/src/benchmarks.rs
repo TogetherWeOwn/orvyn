@@ -130,6 +130,9 @@ pub async fn run(env: &Env, db: &Db) -> Result<Response> {
     let mut report = result?;
     if let Some(address) = egress {
         report["network_selftest"] = json!({"status": address.is_some(), "address": address});
+        if address.is_none() {
+            return crate::api::error_outcome(report, 200, "network_selftest_failed");
+        }
     }
     Response::from_json(&report)
 }

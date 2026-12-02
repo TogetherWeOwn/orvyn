@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use serde_json::json;
 use worker::{D1PreparedStatement, Env, Method, Request, Response, Result};
 
 use crate::{
@@ -120,7 +119,7 @@ pub async fn record_login(env: Env, login_id: String) {
     }
     .await;
     if result.is_err() {
-        worker::console_error!("Could not record the new login event");
+        nzb_core::observability::note("login_event_write_failed");
     }
 }
 
@@ -186,7 +185,7 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
         let attempts = next.attempts + 1;
         let finished = success || attempts >= MAX_ATTEMPTS;
         if finished && !success {
-            worker::console_error!("Service notification delivery attempts exhausted");
+            nzb_core::observability::note("service_notification_exhausted");
         }
         db.sql(
             "UPDATE service_notifications SET attempts = ?3, next_attempt = unixepoch() + ?4,
@@ -379,7 +378,7 @@ pub async fn compatibility_test(
     } else {
         "Notification could not be delivered"
     };
-    Response::from_json(&json!({"result": delivered, "message": message}))
+    crate::api::application_outcome(delivered, message, "notification_delivery_failed")
 }
 
 pub async fn serve(mut request: Request, env: &Env, db: &Db, path: &str) -> Result<Response> {

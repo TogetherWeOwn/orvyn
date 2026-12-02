@@ -134,6 +134,8 @@ button:disabled { cursor: wait; opacity: .55; }
 button.neutral { background: var(--surface-bright); border-color: var(--border); color: var(--text); }
 button.compact { min-block-size: 2.4rem; padding: .35rem .58rem; font-size: .86rem; }
 .notice:not(:empty) { margin-block-end: 1rem; padding: .65rem .85rem; border-inline-start: 3px solid currentColor; color: var(--accent); background: var(--surface); }
+.error-reference { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-block: .35rem; }
+.error-reference button { min-inline-size: 24px; }
 .help { font-size: .9rem; }
 .context-help { margin-block-end: 1rem; font-size: .9rem; }
 .context-help summary { color: var(--accent); cursor: pointer; min-block-size: 1.5rem; }

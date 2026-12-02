@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nzb_core::observability::{split_failure, Reference};
 use nzb_storage::{CleanupJournal, PublicationJournal, StorageError};
 use serde::{Deserialize, Serialize};
 use worker::{wasm_bindgen::JsValue, D1Database, D1PreparedStatement, Env, Result};
@@ -16,6 +17,7 @@ pub struct Job {
     pub bytes: u64,
     pub done_bytes: u64,
     pub phase: String,
+    #[serde(serialize_with = "serialize_failure")]
     pub failure: Option<String>,
     pub output: Option<String>,
     #[serde(default)]
@@ -45,9 +47,45 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn failure_message(&self) -> Option<&str> {
+        self.failure
+            .as_deref()
+            .map(|message| split_failure(message).1)
+    }
+
+    pub fn failure_ref(&self) -> Option<Reference> {
+        failure_ref(&self.id, &self.state, &self.phase, self.failure.as_deref())
+    }
+
     pub fn duration_ms(&self, finished_ms: u64) -> u64 {
         finished_ms.saturating_sub(self.started_at_ms.unwrap_or(self.created * 1_000))
     }
+}
+
+pub fn failure_ref(id: &str, state: &str, phase: &str, failure: Option<&str>) -> Option<Reference> {
+    if state != "failed" {
+        return None;
+    }
+    let step = if phase == "Grab failed" {
+        "grab NZB"
+    } else {
+        "download pipeline"
+    };
+    Some(
+        failure
+            .and_then(Reference::from_failure)
+            .unwrap_or_else(|| Reference::job(id).step(step)),
+    )
+}
+
+fn serialize_failure<S: serde::Serializer>(
+    message: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    message
+        .as_deref()
+        .map(|message| split_failure(message).1)
+        .serialize(serializer)
 }
 
 #[derive(Deserialize, Serialize)]

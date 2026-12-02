@@ -784,10 +784,20 @@ Worker is active. Keep the additive D1 migration in place.
 
 ## NNTP connection diagnostics
 
-The article Worker's live logs report rising `NNTP connection peak` values
-for each job and server slot. The count measures shared socket permits, including
-connections that are dialing or closing. Compare the highest reported `peak`
-with `cap` and use the server counters to confirm successful article retrieval.
+Provider connection logs report rising `connection_peak` values by job and `server_slot`.
+The count measures shared socket permits, including connections that are
+dialing or closing. Compare it with `connection_limit` and use server counters
+to confirm successful article retrieval.
+
+## Look up an error reference
+
+The dashboard offers **Copy reference** on request and job errors. API errors
+return the same reference in `ref` and `X-Request-ID`. Failed history entries
+return `failure_ref`. Search for the reference as the `ref` field in Workers
+Logs. The same field follows a request or step through its service bindings.
+For a failed download, expand the search to the event's `job_ref` to see other
+steps and the correlated queue submission. Check `route` or `step`, `service`,
+`version`, `duration_ms`, `error_class` and `status` on each event.
 
 ## Search indexers
 

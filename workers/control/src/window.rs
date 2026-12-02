@@ -8,6 +8,9 @@ use std::{
 
 use futures_util::{stream, StreamExt, TryStreamExt};
 use js_sys::Uint8Array;
+use nzb_core::observability;
+#[cfg(not(feature = "articles-worker"))]
+use nzb_core::observability::Observation;
 use nzb_unpack::WindowPool;
 use nzb_window::{FRAGMENT_BYTES, MAX_FRAGMENTS, MAX_WINDOW_BYTES, PAGE_BYTES};
 use worker::{Env, Method, ObjectNamespace, Request, RequestInit, Response, Result, State, Stub};
@@ -65,6 +68,31 @@ impl worker::DurableObject for DictionaryShard {
     }
 
     async fn fetch(&self, mut request: Request) -> Result<Response> {
+        let path = request.path();
+        let route = match path.as_str() {
+            "/window" => "/window",
+            "/fragments" => "/fragments",
+            path if path.starts_with("/pages/") => "/pages/:id",
+            path if path.starts_with("/chunked-pages/") => "/chunked-pages/:id",
+            _ => "unknown",
+        };
+        let context = Observation::request("dictionary_shard", route, &request, true);
+        observability::http(context, self.serve(&mut request)).await
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let context = Observation::background("dictionary_shard", "expire dictionary");
+        observability::background(context, async {
+            self.hot.take();
+            self.state.storage().delete_all().await?;
+            Response::empty()
+        })
+        .await
+    }
+}
+
+impl DictionaryShard {
+    async fn serve(&self, request: &mut Request) -> Result<Response> {
         let storage = self.state.storage();
         if request.path() == "/window" && request.method() == Method::Delete {
             self.hot.take();
@@ -181,14 +209,6 @@ impl worker::DurableObject for DictionaryShard {
         }
     }
 
-    async fn alarm(&self) -> Result<Response> {
-        self.hot.take();
-        self.state.storage().delete_all().await?;
-        Response::empty()
-    }
-}
-
-impl DictionaryShard {
     fn remember(&self, page: usize, bytes: Vec<u8>) {
         let mut hot = self.hot.borrow_mut();
         if let Some(position) = hot.iter().position(|(index, _)| *index == page) {
@@ -285,7 +305,8 @@ impl DictionaryPool {
             return Err(error("dictionary page exceeds the window limit"));
         }
         let mut init = RequestInit::new();
-        init.with_method(method.clone());
+        init.with_method(method.clone())
+            .with_headers(observability::headers()?);
         let path = if let Some(body) = body {
             self.live.borrow_mut().insert((window, shard));
             init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
@@ -304,7 +325,8 @@ impl DictionaryPool {
 
     async fn discard(&self, window: u32, shard: usize) -> Result<()> {
         let mut init = RequestInit::new();
-        init.with_method(Method::Delete);
+        init.with_method(Method::Delete)
+            .with_headers(observability::headers()?);
         let request = Request::new_with_init("https://dictionary.internal/window", &init)?;
         let response = self
             .stub(window, shard)?
@@ -327,7 +349,9 @@ impl DictionaryPool {
         let body =
             serde_json::to_string(&local).map_err(|_| error("invalid dictionary fragments"))?;
         let mut init = RequestInit::new();
-        init.with_method(Method::Post).with_body(Some(body.into()));
+        init.with_method(Method::Post)
+            .with_headers(observability::headers()?)
+            .with_body(Some(body.into()));
         let request = Request::new_with_init("https://dictionary.internal/fragments", &init)?;
         let mut response = self
             .stub(window, shard)?
@@ -455,7 +479,9 @@ impl WindowPool for DictionaryPool {
             .copy_from(&second_bytes);
         self.live.borrow_mut().insert((window, shard));
         let mut init = RequestInit::new();
-        init.with_method(Method::Put).with_body(Some(bytes.into()));
+        init.with_method(Method::Put)
+            .with_headers(observability::headers().map_err(pool_error)?)
+            .with_body(Some(bytes.into()));
         let url = format!(
             "https://dictionary.internal/chunked-pages/{},{}",
             first % PAGES_PER_SHARD,

@@ -1,0 +1,260 @@
+use std::{
+    future::{poll_fn, Future},
+    pin::pin,
+    rc::Rc,
+};
+
+use worker::{Date, Headers, Request, Response, Result};
+
+use super::{error_class, Event, Reference, HEADER};
+
+const JOB_HEADER: &str = "x-job-reference";
+
+pub type Context = Rc<Observation>;
+
+pub struct Observation {
+    reference: Reference,
+    job_ref: Option<Reference>,
+    service: &'static str,
+    route: Option<String>,
+    step: Option<String>,
+    started: u64,
+}
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<Context>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Observation {
+    pub fn request(
+        service: &'static str,
+        route: impl Into<String>,
+        request: &Request,
+        internal: bool,
+    ) -> Context {
+        let inherited = |name| {
+            request
+                .headers()
+                .get(name)
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(Reference::internal)
+        };
+        let upstream = internal.then(|| inherited(HEADER)).flatten();
+        let job_ref = upstream
+            .as_ref()
+            .and_then(|_| inherited(JOB_HEADER))
+            .filter(|reference| reference.as_str().starts_with("j-"));
+        let reference = upstream
+            .or_else(|| {
+                request
+                    .headers()
+                    .get("cf-ray")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(Reference::ray)
+            })
+            .unwrap_or_else(random);
+        Rc::new(Self {
+            reference,
+            job_ref,
+            service,
+            route: Some(route.into()),
+            step: None,
+            started: now(),
+        })
+    }
+
+    pub fn background(service: &'static str, step: &str) -> Context {
+        Self::background_with(service, step, random(), None)
+    }
+
+    pub fn job(service: &'static str, id: &str, step: &str) -> Context {
+        let job = Reference::job(id);
+        Self::background_with(service, step, job.step(step), Some(job))
+    }
+
+    pub fn job_outcome(
+        service: &'static str,
+        id: &str,
+        step: &str,
+        reference: Option<Reference>,
+    ) -> Context {
+        let job = Reference::job(id);
+        let reference = reference.unwrap_or_else(|| job.step("download pipeline"));
+        Self::background_with(service, step, reference, Some(job))
+    }
+
+    pub fn step(&self, name: &str) -> Context {
+        let job = self.job_ref.as_ref().unwrap_or(&self.reference);
+        Self::background_with(self.service, name, job.step(name), self.job_ref.clone())
+    }
+
+    fn background_with(
+        service: &'static str,
+        step: &str,
+        reference: Reference,
+        job_ref: Option<Reference>,
+    ) -> Context {
+        Rc::new(Self {
+            reference,
+            job_ref,
+            service,
+            route: None,
+            step: Some(step.into()),
+            started: now(),
+        })
+    }
+
+    pub fn reference(&self) -> &Reference {
+        &self.reference
+    }
+
+    pub fn started_ms(&self) -> u64 {
+        self.started
+    }
+
+    pub fn finish(&self, status: u16) {
+        self.emit(status, error_class(status), self.job_ref.as_ref(), None);
+    }
+
+    pub fn finish_job(&self, id: &str, status: u16) {
+        self.emit(status, error_class(status), Some(&Reference::job(id)), None);
+    }
+
+    pub fn failure(&self, class: &'static str) {
+        self.failure_status(500, class);
+    }
+
+    pub fn failure_status(&self, status: u16, class: &'static str) {
+        self.emit(status, Some(class), self.job_ref.as_ref(), None);
+    }
+
+    fn emit(
+        &self,
+        status: u16,
+        error_class: Option<&'static str>,
+        job_ref: Option<&Reference>,
+        connections: Option<(usize, usize, u16)>,
+    ) {
+        let event = Event {
+            reference: &self.reference,
+            job_ref,
+            service: self.service,
+            route: self.route.as_deref(),
+            step: self.step.as_deref(),
+            version: env!("CARGO_PKG_VERSION"),
+            commit: option_env!("GITHUB_SHA").filter(|sha| super::hex(sha, 40)),
+            duration_ms: now().saturating_sub(self.started),
+            error_class,
+            status,
+            connection_peak: connections.map(|(_, peak, _)| peak),
+            server_slot: connections.map(|(slot, _, _)| slot),
+            connection_limit: connections.map(|(_, _, limit)| limit),
+        };
+        let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
+        if let Ok(value) = serde::Serialize::serialize(&event, &serializer) {
+            if error_class.is_some() {
+                web_sys::console::error_1(&value);
+            } else {
+                web_sys::console::log_1(&value);
+            }
+        }
+    }
+}
+
+fn now() -> u64 {
+    Date::now().as_millis()
+}
+
+fn random() -> Reference {
+    let mut bytes = [0; 10];
+    getrandom::fill(&mut bytes).expect("Worker cryptographic randomness");
+    Reference::encode("r-", &bytes)
+}
+
+pub fn current() -> Option<Context> {
+    CURRENT.with_borrow(Clone::clone)
+}
+
+/// Restore the enclosing context after each poll, including when unrelated
+/// invocations and concurrently executing Workflow steps share an isolate.
+pub async fn scope<T>(context: Option<Context>, future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        let previous = CURRENT.replace(context.clone());
+        let result = future.as_mut().poll(cx);
+        CURRENT.replace(previous);
+        result
+    })
+    .await
+}
+
+pub fn capture<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
+    scope(current(), future)
+}
+
+pub fn headers() -> Result<Headers> {
+    let headers = Headers::new();
+    if let Some(context) = current() {
+        headers.set(HEADER, context.reference.as_str())?;
+        if let Some(job) = &context.job_ref {
+            headers.set(JOB_HEADER, job.as_str())?;
+        }
+    }
+    Ok(headers)
+}
+
+pub fn note(class: &'static str) {
+    if let Some(context) = current() {
+        context.failure(class);
+    }
+}
+
+pub fn connection_peak(server_slot: usize, peak: usize, limit: u16) {
+    if let Some(context) = current() {
+        context.emit(
+            200,
+            None,
+            context.job_ref.as_ref(),
+            Some((server_slot, peak, limit)),
+        );
+    }
+}
+
+/// Complete a private HTTP invocation without letting raw Worker errors reach
+/// the runtime's exception logs.
+pub async fn http(
+    context: Context,
+    future: impl Future<Output = Result<Response>>,
+) -> Result<Response> {
+    let mut response = match scope(Some(context.clone()), future).await {
+        Ok(response) => response,
+        Err(_) => Response::error("Internal service unavailable", 503)?,
+    };
+    let status = response.status_code();
+    context.finish(status);
+    if status >= 400 {
+        let headers = response.headers().clone();
+        headers.set(HEADER, context.reference.as_str())?;
+        response = response.with_headers(headers);
+    }
+    Ok(response)
+}
+
+pub async fn background<T>(context: Context, future: impl Future<Output = Result<T>>) -> Result<T> {
+    match scope(Some(context.clone()), future).await {
+        Ok(value) => {
+            context.finish(200);
+            Ok(value)
+        }
+        Err(_) => {
+            context.failure("background_failed");
+            Err(worker::Error::RustError(
+                "Background operation failed".into(),
+            ))
+        }
+    }
+}

@@ -1,6 +1,7 @@
 use std::{collections::HashMap, io::Read};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use nzb_core::observability::{self, Reference, HEADER};
 use nzb_core::AppBranding;
 use nzb_index::NzbDocument;
 use percent_encoding::percent_decode_str;
@@ -34,7 +35,39 @@ pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) type Params = HashMap<String, String>;
 
 pub fn failure(message: &str, status: u16) -> Result<Response> {
-    Ok(Response::from_json(&json!({"status": false, "error": message}))?.with_status(status))
+    error_outcome(
+        json!({"status": false, "error": message}),
+        status,
+        "request_failed",
+    )
+}
+
+pub fn application_outcome(success: bool, message: &str, class: &'static str) -> Result<Response> {
+    let result = json!({"result": success, "message": message});
+    if success {
+        Response::from_json(&result)
+    } else {
+        error_outcome(result, 200, class)
+    }
+}
+
+pub(crate) fn error_outcome(
+    mut result: Value,
+    status: u16,
+    class: &'static str,
+) -> Result<Response> {
+    let Some(context) = observability::current() else {
+        return Ok(Response::from_json(&result)?.with_status(status));
+    };
+    result["ref"] = json!(context.reference());
+    let mut response = Response::from_json(&result)?.with_status(status);
+    response
+        .headers_mut()
+        .set(HEADER, context.reference().as_str())?;
+    if status < 400 {
+        context.failure_status(status, class);
+    }
+    Ok(response)
 }
 
 pub(crate) fn success() -> Result<Response> {
@@ -49,6 +82,55 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+pub fn accepts_error_page(env: &Env, request: &Request) -> bool {
+    if request.method() != Method::Get
+        || !request
+            .headers()
+            .get("accept")
+            .ok()
+            .flatten()
+            .is_some_and(|accept| {
+                accept.split(',').any(|value| {
+                    value
+                        .split(';')
+                        .next()
+                        .is_some_and(|kind| kind.trim() == "text/html")
+                })
+            })
+    {
+        return false;
+    }
+    let path = request.path();
+    let mount = base_path(env).unwrap_or_default();
+    let path = &path[mounted_base(&path, &mount).len()..];
+    path != "/api" && !path.starts_with("/api/")
+}
+
+pub async fn error_page(mut response: Response, reference: &Reference) -> Result<Response> {
+    let status = response.status_code();
+    let message = response
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|value| value["error"].as_str().map(escape))
+        .unwrap_or_else(|| "Request could not be processed".into());
+    let page = include_str!("../ui/error.html")
+        .replace("{{reference}}", reference.as_str())
+        .replace("{{message}}", &message);
+    let mut response = Response::from_html(page)?.with_status(status);
+    response.headers_mut().set(
+        "content-security-policy",
+        concat!(
+            "default-src 'none'; script-src 'sha256-",
+            env!("ERROR_INLINE_SCRIPT_SHA256"),
+            "' https://static.cloudflareinsights.com/beacon.min.js \
+             https://static.cloudflareinsights.com/beacon.min.js/; connect-src 'self'; \
+             object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        ),
+    )?;
+    Ok(response)
 }
 
 pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result<Response> {
@@ -77,9 +159,11 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         match path {
             "" => {
                 if let Some(login_id) = access.login_id() {
-                    context.wait_until(crate::notifications::events::record_login(
-                        env.clone(),
-                        login_id.to_owned(),
+                    context.wait_until(observability::capture(
+                        crate::notifications::events::record_login(
+                            env.clone(),
+                            login_id.to_owned(),
+                        ),
                     ));
                 }
                 return dashboard(&req, env);
@@ -113,12 +197,12 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             .flatten()
     });
     let invalid_key = || {
-        context.wait_until(diagnostics::record(
+        context.wait_until(observability::capture(diagnostics::record(
             env.clone(),
             diagnostics::Activity::Auth,
             401,
             started,
-        ));
+        )));
         failure("API key required or invalid", 401)
     };
     if supplied.is_none_or(str::is_empty) && !(path == "/api" && arg(&params, "mode") == "auth") {
@@ -179,10 +263,15 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         (result, _) => result,
     };
     let status = result.as_ref().map_or(503, Response::status_code);
-    context.wait_until(diagnostics::record(env.clone(), activity, status, started));
+    context.wait_until(observability::capture(diagnostics::record(
+        env.clone(),
+        activity,
+        status,
+        started,
+    )));
     if let Some(entry) = entry {
         if entry.finish(env, &db, status).await.is_err() {
-            worker::console_warn!("Could not sign administrative action outcome");
+            observability::note("audit_outcome_failed");
         }
     }
     result
@@ -1587,7 +1676,18 @@ async fn handle_jobs(
 
 async fn mutate(env: &Env, value: &str, command: impl Fn(String) -> Command) -> Result<Response> {
     match handle_jobs(env, value, command).await? {
-        Some(ids) => Response::from_json(&json!({"status": true, "nzo_ids": ids})),
+        Some(ids) => {
+            let requested = value
+                .split(',')
+                .map(str::trim)
+                .collect::<std::collections::BTreeSet<_>>();
+            let result = json!({"status": true, "nzo_ids": ids});
+            if ids.len() < requested.len() {
+                error_outcome(result, 200, "job_operation_rejected")
+            } else {
+                Response::from_json(&result)
+            }
+        }
         None => failure("Invalid job ID", 400),
     }
 }
@@ -1889,6 +1989,20 @@ async fn jobs(
         view.history_total,
     );
     let (recent_completed, pause_until) = (view.recent_completed, view.pause_until);
+    #[derive(Serialize)]
+    struct HistoryJob<'a> {
+        #[serde(flatten)]
+        job: &'a Job,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_ref: Option<Reference>,
+    }
+    let history: Vec<_> = history
+        .iter()
+        .map(|job| HistoryJob {
+            job,
+            failure_ref: job.failure_ref(),
+        })
+        .collect();
     Response::from_json(&json!({
         "app_name": brand(env), "version": API_VERSION, "access": access.status(),
         "paused": manual_pause, "effective_pause": paused, "bandwidth": bandwidth,
@@ -2150,7 +2264,7 @@ fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
 }
 
 fn history_slot(job: &Job) -> Value {
-    let failure = job.failure.as_deref().unwrap_or("");
+    let failure = job.failure_message().unwrap_or("");
     let stages = job
         .history_stages
         .as_deref()
@@ -2160,6 +2274,7 @@ fn history_slot(job: &Job) -> Value {
         "nzo_id": job.id, "name": job.name, "nzb_name": format!("{}.nzb", job.name), "category": category(job),
         "status": if job.state == "completed" { "Completed" } else { "Failed" },
         "bytes": job.bytes, "storage": job.output.as_deref().unwrap_or(""), "fail_message": failure,
+        "failure_ref": job.failure_ref(),
         "script_line": "", "action_line": job.phase,
         "stage_log": stages,
         "completed": job.finished, "download_time": job.duration_ms(job.finished.unwrap_or(job.created) * 1_000) / 1_000
@@ -2176,12 +2291,13 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
         {
             #[derive(Deserialize)]
             struct AddOptions {
+                name: Option<String>,
                 #[serde(default)]
                 password: String,
                 #[serde(default)]
                 nzbname: String,
             }
-            let Ok(bytes) = bounded(req.stream()?, 4096).await else {
+            let Ok(bytes) = bounded(req.stream()?, 16 * 1024).await else {
                 return failure("Add request exceeds the size limit", 413);
             };
             let Ok(options) = serde_json::from_slice::<AddOptions>(&bytes) else {
@@ -2189,6 +2305,9 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
             };
             params.entry("password".into()).or_insert(options.password);
             params.entry("nzbname".into()).or_insert(options.nzbname);
+            if let Some(name) = options.name {
+                params.entry("name".into()).or_insert(name);
+            }
         }
         return enqueue_grab(env, &params).await;
     }
@@ -2336,11 +2455,22 @@ async fn register_indexes(
         }
     }
     let success = !ids.is_empty();
-    let response = Response::from_json(&json!({
+    let mut result = json!({
         "status": success, "nzo_ids": ids, "errors": errors,
         "error": if success { Value::Null } else { json!("No NZBs were queued") },
-    }))?;
-    Ok(response.with_status(if success { 200 } else { 400 }))
+    });
+    let errors = result["errors"]
+        .as_array_mut()
+        .expect("upload errors array");
+    if !errors.is_empty() {
+        if let Some(context) = observability::current() {
+            for error in errors {
+                error["ref"] = json!(context.reference());
+            }
+        }
+        return error_outcome(result, if success { 200 } else { 400 }, "upload_rejected");
+    }
+    Response::from_json(&result)
 }
 
 async fn register_single_index(

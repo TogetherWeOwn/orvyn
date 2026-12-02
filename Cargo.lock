@@ -1161,6 +1161,15 @@ dependencies = [
 [[package]]
 name = "nzb-core"
 version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "sha2",
+ "web-sys",
+ "worker",
+]
 
 [[package]]
 name = "nzb-index"
@@ -1185,6 +1194,7 @@ dependencies = [
  "futures-util",
  "md-5",
  "memchr",
+ "nzb-core",
  "nzb-storage",
  "serde",
  "serde_json",
@@ -1296,6 +1306,7 @@ dependencies = [
 name = "par2-repair-worker"
 version = "0.1.0"
 dependencies = [
+ "nzb-core",
  "nzb-par2",
  "nzb-storage",
  "worker",

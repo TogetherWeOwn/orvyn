@@ -91,7 +91,7 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
             Ok::<(), worker::Error>(())
         }.await;
         if result.is_err() {
-            worker::console_error!("Could not remove completed output");
+            nzb_core::observability::note("completed_output_cleanup_failed");
             db.sql(
                 "UPDATE jobs SET remove_output_after = unixepoch() + 300 WHERE id = ?
                  AND remove_output_after IS NOT NULL",
