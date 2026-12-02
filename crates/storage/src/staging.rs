@@ -57,9 +57,6 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
         cancel: &CancellationToken,
         journal: &impl PublicationJournal,
     ) -> Result<()> {
-        if key.is_empty() || key.len() > 1024 || key.starts_with(TEMP_PREFIX) {
-            return Err(StorageError::InvalidKey);
-        }
         match self {
             Self::R2(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
             Self::ExternalS3(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
@@ -274,11 +271,7 @@ async fn publish_to(
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
 ) -> Result<()> {
-    check_cancel(cancel)?;
-    if let Some(previous) = journal.reserve(key).await? {
-        store.abort(key, &previous).await?;
-    }
-    check_cancel(cancel)?;
+    reserve_publication(store, key, cancel, journal).await?;
     if bytes == 0 {
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
@@ -292,12 +285,40 @@ async fn publish_to(
         }
         return store.put_empty(key).await;
     }
+    publish_multipart(store, key, journal, async |upload_id| {
+        transfer(store, key, upload_id, body, Some(bytes), cancel)
+            .await
+            .map(|_| ())
+    })
+    .await
+}
+
+pub(crate) async fn reserve_publication(
+    store: &impl MultipartStore,
+    key: &str,
+    cancel: &CancellationToken,
+    journal: &impl PublicationJournal,
+) -> Result<()> {
+    if key.is_empty() || key.len() > 1024 || key.starts_with(TEMP_PREFIX) {
+        return Err(StorageError::InvalidKey);
+    }
+    check_cancel(cancel)?;
+    if let Some(previous) = journal.reserve(key).await? {
+        store.abort(key, &previous).await?;
+    }
+    check_cancel(cancel)
+}
+
+pub(crate) async fn publish_multipart(
+    store: &impl MultipartStore,
+    key: &str,
+    journal: &impl PublicationJournal,
+    transfer: impl AsyncFnOnce(&str) -> Result<()>,
+) -> Result<()> {
     let upload_id = store.begin(key).await?;
     let result = async {
         journal.record_upload(key, &upload_id).await?;
-        transfer(store, key, &upload_id, body, Some(bytes), cancel)
-            .await
-            .map(|_| ())
+        transfer(&upload_id).await
     }
     .await;
     if result.is_err() {

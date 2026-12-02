@@ -6,7 +6,7 @@ use crate::{CancellationToken, Result, StorageError};
 
 /// All parts except the final remainder have the same size, as R2 requires.
 pub const PART_SIZE: usize = 16 * 1024 * 1024;
-const MAX_PARTS: usize = 10_000;
+pub(crate) const MAX_PARTS: usize = 10_000;
 
 pub type ByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Vec<u8>>> + 'a>>;
 

@@ -14,6 +14,7 @@ use crate::{error, window::CheckpointPool};
 // covers a full R2 multipart object, including bookkeeping for its final part.
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
+pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
 
 #[derive(Deserialize, Serialize)]
 struct Catalog {
@@ -240,13 +241,23 @@ async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<boo
         format!("{}/{}", catalog.prefix, catalog.member.path)
     };
     let key = format!("unpacked/{path}");
-    let object = format!("_staging/{scope}/{key}");
+    let output_scope = format!("{scope}{RAR5_OUTPUT_SUFFIX}");
+    let object = format!("_staging/{output_scope}/{key}");
     if object.len() > 1024 {
         return Err(error("RAR5 output path exceeds the storage limit"));
     }
 
     if state.progress.as_ref().is_some_and(Rar5Progress::finished) {
-        finish_member(context, scope, &object, key, path, &catalog, &state).await?;
+        let output = Artifact {
+            scope: output_scope,
+            key,
+            name: path,
+            bytes: catalog.member.size,
+            complete: true,
+            digest: None,
+            landed_ms: None,
+        };
+        finish_member(context, scope, &object, output, &catalog, &state).await?;
         state.finished = true;
     } else {
         let upload = match &state.upload {
@@ -254,7 +265,7 @@ async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<boo
             None => {
                 let journal = context.journal();
                 if let Some(Some(previous)) = journal
-                    .pending(&format!("_staging/{scope}/"))
+                    .pending(&format!("_staging/{output_scope}/"))
                     .await
                     .map_err(storage_error)?
                     .get(&object)
@@ -378,8 +389,7 @@ async fn finish_member(
     context: &Phase<'_>,
     scope: &str,
     object: &str,
-    key: String,
-    path: String,
+    output: Artifact,
     catalog: &Catalog,
     state: &Checkpoint,
 ) -> Result<()> {
@@ -416,15 +426,7 @@ async fn finish_member(
         .track(object, None)
         .await
         .map_err(storage_error)?;
-    let mut artifacts = [Artifact {
-        scope: scope.to_owned(),
-        key,
-        name: path,
-        bytes: size,
-        complete: true,
-        digest: None,
-        landed_ms: None,
-    }];
+    let mut artifacts = [output];
     crate::meter::processed(size);
     if !catalog.output_planning {
         normalize_archive_outputs(context, &mut artifacts, &catalog.prefix).await?;

@@ -1557,10 +1557,27 @@ impl Pipeline {
                     .artifact(&artifact.key, artifact.bytes)
                     .map_err(storage_error)?;
                 let key = format!("{root}/{}", artifact.name);
-                stage
-                    .publish_journaled(&staged, &key, &destination, &final_journal)
-                    .await
-                    .map_err(storage_error)?;
+                match &destination {
+                    Destination::R2(bucket)
+                        if artifact.scope.ends_with(rar5::RAR5_OUTPUT_SUFFIX) =>
+                    {
+                        bucket
+                            .publish_ranges(
+                                &context.store,
+                                &staged,
+                                &key,
+                                &context.cancel,
+                                &final_journal,
+                            )
+                            .await
+                    }
+                    _ => {
+                        stage
+                            .publish_journaled(&staged, &key, &destination, &final_journal)
+                            .await
+                    }
+                }
+                .map_err(storage_error)?;
                 crate::meter::output(artifact.bytes);
             }
             Ok(format!(
