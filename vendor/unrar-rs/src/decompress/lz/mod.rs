@@ -22,12 +22,15 @@ mod adaptive;
 pub(super) mod batch_plan;
 pub mod bitstream;
 pub(super) mod block_reader;
+mod checkpoint;
 pub mod filter;
 pub mod huffman;
 mod parallel;
 pub(super) mod phase_diagnostics;
 pub(super) mod staged_input;
 pub mod window;
+
+pub use checkpoint::{Rar5Checkpoint, Rar5Slice, Rar5SliceOptions, decode_rar5_slice};
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -791,10 +794,22 @@ impl LzDecoder {
     fn decode_block<R: BitRead, W: Write + ?Sized>(
         &mut self,
         reader: &mut R,
-        mut decode_limit: u64,
+        decode_limit: u64,
         output_size: &mut u64,
         writer: &mut W,
     ) -> RarResult<()> {
+        self.decode_block_until(reader, decode_limit, u64::MAX, output_size, writer)
+    }
+
+    fn decode_block_until<R: BitRead, W: Write + ?Sized>(
+        &mut self,
+        reader: &mut R,
+        mut decode_limit: u64,
+        stop_at: u64,
+        output_size: &mut u64,
+        writer: &mut W,
+    ) -> RarResult<()> {
+        decode_limit = decode_limit.min(stop_at);
         // Precompute the bitstream position at which this block ends.
         // This replaces per-symbol block_bits_remaining decrement with a
         // single comparison per iteration.
@@ -883,7 +898,7 @@ impl LzDecoder {
                 // block is written whole or not at all, so the bound has to
                 // cover it. Refreshed here rather than per symbol: only this arm
                 // can move it.
-                decode_limit = self.decode_limit();
+                decode_limit = self.decode_limit().min(stop_at);
             } else if sym == 257 {
                 // Repeat previous match.
                 if self.last_length != 0 {

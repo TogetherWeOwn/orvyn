@@ -4,17 +4,80 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use worker::{js_sys::Reflect, Bucket, Headers, Method, Response};
+use worker::{js_sys::Reflect, Bucket, Headers, Method, Range, Response, ResponseBody};
 
 use crate::{
+    multipart::{check_cancel, MAX_PARTS},
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
-    ByteStream, CleanupJournal, Destination, MultipartStore, Part, RangeStore, Result,
-    StagingStore, StorageError,
+    staging::{publish_multipart, reserve_publication},
+    ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, Part,
+    PublicationJournal, RangeStore, Result, StagedArtifact, StagingStore, StorageError, PART_SIZE,
 };
 
 pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<H>>>;
 
 pub struct R2Store(pub Bucket);
+
+impl R2Store {
+    /// Publish an immutable staged artifact using native R2 streams. Parts stay
+    /// in the runtime and use the same journal and part size as other outputs.
+    pub async fn publish_ranges(
+        &self,
+        staging: &Self,
+        artifact: &StagedArtifact,
+        key: &str,
+        cancel: &CancellationToken,
+        journal: &impl PublicationJournal,
+    ) -> Result<()> {
+        let bytes = artifact.bytes();
+        let count = bytes.div_ceil(PART_SIZE as u64);
+        if count == 0 || count > MAX_PARTS as u64 {
+            return Err(StorageError::PartLimit(MAX_PARTS));
+        }
+        reserve_publication(self, key, cancel, journal).await?;
+        publish_multipart(self, key, journal, async |id| {
+            let error = backend("publish staged R2 ranges");
+            let upload = self.0.resume_multipart_upload(key, id).map_err(error)?;
+            let mut parts = Vec::with_capacity(count as usize);
+            for (index, offset) in (0..bytes).step_by(PART_SIZE).enumerate() {
+                check_cancel(cancel)?;
+                let length = (bytes - offset).min(PART_SIZE as u64);
+                let object = staging
+                    .0
+                    .get(artifact.key())
+                    .range(Range::OffsetWithLength { offset, length })
+                    .execute()
+                    .await
+                    .map_err(error)?
+                    .ok_or(StorageError::MissingObject)?;
+                if object.size() != bytes {
+                    return Err(StorageError::SizeMismatch {
+                        expected: bytes,
+                        actual: object.size(),
+                    });
+                }
+                let ResponseBody::Stream(body) = object
+                    .body()
+                    .ok_or(StorageError::MissingObject)?
+                    .response_body()
+                    .map_err(error)?
+                else {
+                    return Err(StorageError::MissingObject);
+                };
+                parts.push(
+                    upload
+                        .upload_part((index + 1) as u16, body)
+                        .await
+                        .map_err(error)?,
+                );
+            }
+            check_cancel(cancel)?;
+            upload.complete(parts).await.map_err(error)?;
+            Ok(())
+        })
+        .await
+    }
+}
 
 impl MultipartStore for R2Store {
     async fn begin(&self, key: &str) -> Result<String> {

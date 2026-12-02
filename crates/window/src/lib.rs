@@ -83,6 +83,33 @@ impl PagedWindow {
         }
     }
 
+    /// Persist the dirty tail before recording a decoder's progress. The page
+    /// store must preserve this version until the next checkpoint commits.
+    pub fn checkpoint(&mut self) -> io::Result<Vec<bool>> {
+        self.flush_history();
+        self.status()?;
+        for page in self.pending_spill.iter_mut().chain(&mut self.cache) {
+            if page.dirty {
+                self.store.write(page.index, &page.bytes)?;
+                self.written[page.index] = true;
+                page.dirty = false;
+            }
+        }
+        Ok(self.written.clone())
+    }
+
+    /// Reopen a fresh cache over the pages named by a committed checkpoint.
+    pub fn restore(&mut self, written: Vec<bool>) -> io::Result<()> {
+        if written.len() != self.written.len() || !self.cache.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid dictionary checkpoint",
+            ));
+        }
+        self.written = written;
+        Ok(())
+    }
+
     fn load(&mut self, index: usize) -> io::Result<()> {
         if self.cache.first().is_some_and(|page| page.index == index) {
             return Ok(());

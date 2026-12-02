@@ -7,7 +7,7 @@
 use memchr::{memchr, memchr2};
 
 /// RAR5 filter types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum FilterType {
     Delta,
     E8,
@@ -36,7 +36,7 @@ impl FilterType {
 }
 
 /// A filter that is pending application to a range of output bytes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct PendingFilter {
     /// The type of filter to apply.
     pub filter_type: FilterType,

@@ -315,6 +315,7 @@
 //! [rarpar benchmarks](https://github.com/scryer-media/rarpar/blob/main/docs/benchmark.md).
 
 pub mod archive;
+pub use decompress::lz::{Rar5Checkpoint, Rar5Slice, Rar5SliceOptions, decode_rar5_slice};
 pub mod container;
 pub(crate) mod crc;
 #[cfg(any(feature = "crypto-host", feature = "crc-host"))]

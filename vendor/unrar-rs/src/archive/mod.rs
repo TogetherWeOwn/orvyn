@@ -147,6 +147,13 @@ pub struct DataSegment {
 }
 
 impl DataSegment {
+    /// Outer optionality records whether a plain CRC is sufficient to verify
+    /// this segment. An inner `None` means the archive supplies no checksum.
+    pub fn plain_packed_crc32(&self) -> Option<Option<u32>> {
+        (!self.packed_hash_uses_mac && self.packed_hashes.blake2sp.is_none())
+            .then_some(self.packed_hashes.crc32)
+    }
+
     pub(super) fn new(volume_index: usize, data_offset: u64, data_size: u64) -> Self {
         Self {
             volume_index,

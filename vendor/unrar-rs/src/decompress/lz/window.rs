@@ -548,7 +548,64 @@ pub struct Window {
     invisible_pending: u64,
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(super) struct WindowCheckpoint {
+    pub(super) written: u64,
+    flushed: u64,
+    invisible_ranges: Vec<(u64, u64)>,
+    pages: Vec<bool>,
+}
+
 impl Window {
+    pub(super) fn checkpoint(&mut self) -> RarResult<WindowCheckpoint> {
+        let window = self
+            .buf
+            .paged_mut()
+            .ok_or_else(|| std::io::Error::other("RAR5 checkpoints require a paged dictionary"))?;
+        Ok(WindowCheckpoint {
+            written: self.total_written,
+            flushed: self.total_flushed,
+            invisible_ranges: self.invisible_ranges.clone(),
+            pages: window.checkpoint()?,
+        })
+    }
+
+    pub(super) fn restore(&mut self, checkpoint: WindowCheckpoint) -> RarResult<()> {
+        let WindowCheckpoint {
+            written,
+            flushed,
+            invisible_ranges,
+            pages,
+        } = checkpoint;
+        if flushed > written
+            || written - flushed > self.dict_size as u64
+            || invisible_ranges
+                .iter()
+                .any(|&(from, to)| from < flushed || to <= from || to > written)
+            || invisible_ranges
+                .windows(2)
+                .any(|ranges| ranges[0].1 > ranges[1].0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid RAR5 window checkpoint",
+            )
+            .into());
+        }
+        let window = self
+            .buf
+            .paged_mut()
+            .ok_or_else(|| std::io::Error::other("RAR5 checkpoints require a paged dictionary"))?;
+        window.restore(pages)?;
+        self.pos = (written % self.dict_size as u64) as usize;
+        self.first_win_done = written >= self.dict_size as u64;
+        self.total_written = written;
+        self.total_flushed = flushed;
+        self.invisible_pending = invisible_ranges.iter().map(|&(from, to)| to - from).sum();
+        self.invisible_ranges = invisible_ranges;
+        Ok(())
+    }
+
     /// Create a new window with the given dictionary size.
     ///
     /// The dictionary size determines the maximum lookback distance for

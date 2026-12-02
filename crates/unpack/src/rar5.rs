@@ -1,0 +1,469 @@
+use std::{
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
+
+use crc32fast::Hasher;
+use serde::{Deserialize, Serialize};
+use unrar_rs::{
+    crypto::KdfCache, decode_rar5_slice, ArchiveFormat, CompressionMethod, Limits, Rar5Checkpoint,
+    Rar5SliceOptions, RarArchive,
+};
+
+use crate::{
+    bridge::{self, Bridge, Event},
+    codecs,
+    input::Reader,
+    validate_path, window, Error, Events, Result, Volumes, WindowPool, MAX_VOLUMES, OUTPUT_CHUNK,
+};
+use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, PART_SIZE};
+
+const SLICE_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Rar5Member {
+    pub path: String,
+    pub size: u64,
+    dictionary: usize,
+    version: u8,
+    crc32: u32,
+    packed: Vec<Segment>,
+    volumes: Vec<Volume>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Volume {
+    key: String,
+    bytes: u64,
+}
+
+impl Volumes for &[Volume] {
+    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+        let volume = self
+            .get(index)
+            .ok_or(Error::Invalid("missing packed volume"))?;
+        Ok((&volume.key, volume.bytes))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Segment {
+    start: u64,
+    end: u64,
+    volume: usize,
+    offset: u64,
+    crc32: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Rar5Progress {
+    pub output_bytes: u64,
+    crc32: u32,
+    verified_input: u64,
+    input_crc32: u32,
+    decoder: Option<Rar5Checkpoint>,
+}
+
+impl Rar5Progress {
+    pub fn finished(&self) -> bool {
+        self.decoder.is_none()
+    }
+}
+
+pub(crate) fn may_slice(archive: &RarArchive) -> bool {
+    eligible(archive, MIN_MEMBER_BYTES)
+}
+
+fn eligible(archive: &RarArchive, minimum: u64) -> bool {
+    archive.format() == ArchiveFormat::Rar5
+        && archive.len() == 1
+        && archive.member_info(0).is_some_and(|info| {
+            info.unpacked_size.is_some_and(|size| size >= minimum)
+                && !info.is_directory
+                && !info.is_encrypted
+                && !info.compression.solid
+                && info.compression.method != CompressionMethod::Store
+                && info.compression.dict_size > crate::MAX_DICTIONARY_BYTES
+                && info.compression.dict_size <= nzb_window::MAX_WINDOW_BYTES as u64
+        })
+}
+
+/// Catalog an independently decodable, checksummed member. Other archives
+/// continue through the existing extractor with their existing checksum rules.
+pub async fn large_rar5_member<B: RangeStore>(
+    store: &B,
+    volumes: &[&StagedArtifact],
+    cancel: &CancellationToken,
+) -> Result<Option<Rar5Member>> {
+    match catalog_member(store, volumes, cancel, MIN_MEMBER_BYTES).await {
+        // The regular extractor retains its existing archive and password rules.
+        Err(Error::Rar(unrar_rs::RarError::Io(error))) => Err(Error::Io(error)),
+        Err(
+            Error::Format
+            | Error::Invalid(_)
+            | Error::PasswordRequired
+            | Error::PasswordRejected
+            | Error::DictionaryTooLarge { .. }
+            | Error::Rar(_),
+        ) => Ok(None),
+        result => result,
+    }
+}
+
+pub(crate) async fn catalog_member<B: RangeStore>(
+    store: &B,
+    volumes: &[&StagedArtifact],
+    cancel: &CancellationToken,
+    minimum: u64,
+) -> Result<Option<Rar5Member>> {
+    if volumes.is_empty() || volumes.len() > MAX_VOLUMES {
+        return Err(Error::Invalid("invalid RAR volume count"));
+    }
+    let sources = volumes
+        .iter()
+        .map(|volume| Volume {
+            key: volume.key().into(),
+            bytes: volume.bytes(),
+        })
+        .collect::<Vec<_>>();
+    let receiver = bridge::start(move |bridge| {
+        let sizes = sources
+            .iter()
+            .map(|volume| volume.bytes)
+            .collect::<Vec<_>>();
+        let catalog = catalog(Reader::new(bridge.clone(), &sizes)?, minimum, sources)?;
+        bridge.emit(Event::Rar5Catalog(catalog))
+    })?;
+    let mut events = Events {
+        store,
+        volumes,
+        receiver,
+        cancel,
+        pool: None::<&()>,
+    };
+    match events.next().await? {
+        Event::Rar5Catalog(catalog) => Ok(catalog),
+        Event::Done(Err(error)) => Err(error),
+        _ => Err(Error::Runtime),
+    }
+}
+
+fn catalog(reader: Reader, minimum: u64, sources: Vec<Volume>) -> Result<Option<Rar5Member>> {
+    reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
+    let mut volumes = reader.volumes().collect::<Vec<_>>();
+    let cache = Arc::new(KdfCache::new());
+    if volumes.len() > 1 {
+        codecs::order_rar_volumes(&mut volumes, None, &cache)?;
+    }
+    let order = volumes.iter().map(Reader::volume_index).collect::<Vec<_>>();
+    let mut volumes = volumes.into_iter();
+    let first = volumes
+        .next()
+        .ok_or(Error::Invalid("missing first RAR volume"))?;
+    let mut archive = codecs::rar_open(first, None, None, cache, crate::MAX_DICTIONARY_BYTES)?;
+    if archive.format() != ArchiveFormat::Rar5 || archive.len() != 1 {
+        return Ok(None);
+    }
+    for (index, volume) in volumes.enumerate() {
+        archive
+            .add_volume(index + 1, Box::new(volume))
+            .map_err(Error::Rar)?;
+        if archive.len() != 1 {
+            return Ok(None);
+        }
+    }
+    if archive.more_volumes() || !archive.is_index_extractable(0) {
+        return Err(Error::Invalid("missing RAR volumes"));
+    }
+    let info = archive
+        .member_info(0)
+        .ok_or(Error::Invalid("missing RAR member"))?;
+    let (Some(size), Some(crc32)) = (info.unpacked_size, info.crc32) else {
+        return Ok(None);
+    };
+    if !eligible(&archive, minimum) || info.hash.is_some() || info.data_hash_uses_mac {
+        return Ok(None);
+    }
+    if info.is_symlink || info.is_hardlink || info.is_file_copy {
+        return Err(Error::Invalid("RAR link entry"));
+    }
+    let path = info.raw_name.replace('\\', "/");
+    validate_path(&path)?;
+    let mut packed = Vec::new();
+    let mut start = 0u64;
+    for segment in archive
+        .member_segments(0)
+        .ok_or(Error::Invalid("missing packed member"))?
+    {
+        let Some(crc32) = segment.plain_packed_crc32() else {
+            return Ok(None);
+        };
+        let end = start
+            .checked_add(segment.data_size)
+            .ok_or(Error::Invalid("packed member size"))?;
+        let volume = *order
+            .get(segment.volume_index)
+            .ok_or(Error::Invalid("packed member volume"))?;
+        if start != end {
+            packed.push(Segment {
+                start,
+                end,
+                volume,
+                offset: segment.data_offset,
+                crc32,
+            });
+        } else if crc32.is_some_and(|crc| crc != 0) {
+            return Err(Error::Invalid("packed segment checksum mismatch"));
+        }
+        start = end;
+    }
+    Ok(Some(Rar5Member {
+        path,
+        size,
+        dictionary: info.compression.dict_size as usize,
+        version: info.compression.version,
+        crc32,
+        packed,
+        volumes: sources,
+    }))
+}
+
+/// A separate invocation reopens the input and dictionary from a committed
+/// checkpoint. The sink owns commit and cleanup of the output parts.
+pub async fn decode_rar5_range<B: RangeStore>(
+    store: &B,
+    cancel: &CancellationToken,
+    pool: &impl WindowPool,
+    member: Rar5Member,
+    progress: Option<Rar5Progress>,
+    write: impl AsyncFnMut(Vec<u8>) -> Result<()>,
+) -> Result<Rar5Progress> {
+    decode_rar5_range_with_budget(store, cancel, pool, member, progress, SLICE_BYTES, write).await
+}
+
+pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
+    store: &B,
+    cancel: &CancellationToken,
+    pool: &impl WindowPool,
+    mut member: Rar5Member,
+    progress: Option<Rar5Progress>,
+    output_budget: u64,
+    mut write: impl AsyncFnMut(Vec<u8>) -> Result<()>,
+) -> Result<Rar5Progress> {
+    let volumes = std::mem::take(&mut member.volumes);
+    let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes).collect();
+    let batches = pool.batches_reads();
+    let receiver = bridge::start(move |bridge| {
+        let progress = decode(
+            bridge.clone(),
+            &sizes,
+            member,
+            progress,
+            output_budget,
+            batches,
+        )?;
+        bridge.emit(Event::Rar5Progress(progress))
+    })?;
+    let mut events = Events {
+        store,
+        volumes: volumes.as_slice(),
+        receiver,
+        cancel,
+        pool: Some(pool),
+    };
+    loop {
+        match events.next().await? {
+            Event::Write(bytes, ack) => {
+                write(bytes).await?;
+                let _ = ack.send(Ok(()));
+            }
+            Event::Rar5Progress(progress) => return Ok(progress),
+            Event::Done(Err(error)) => return Err(error),
+            _ => return Err(Error::Runtime),
+        }
+    }
+}
+
+fn decode(
+    bridge: Bridge,
+    sizes: &[u64],
+    member: Rar5Member,
+    progress: Option<Rar5Progress>,
+    output_budget: u64,
+    batches: bool,
+) -> Result<Rar5Progress> {
+    let Rar5Progress {
+        output_bytes,
+        crc32,
+        verified_input,
+        input_crc32,
+        decoder,
+    } = progress.unwrap_or(Rar5Progress {
+        output_bytes: 0,
+        crc32: 0,
+        verified_input: 0,
+        input_crc32: 0,
+        decoder: None,
+    });
+    let reader = Reader::new(bridge.clone(), sizes)?;
+    let mut input = Packed {
+        volumes: reader.volumes().collect(),
+        segments: member.packed,
+        offset: 0,
+        verified: verified_input,
+        crc: Hasher::new_with_initial(input_crc32),
+    };
+    let allocator = window::RarAllocator(window::factory(bridge.clone(), batches));
+    let mut limits = Limits::default();
+    limits.max_dict_size = 0;
+    let limits = limits
+        .with_window_allocator(Arc::new(allocator))
+        .with_max_allocated_dict_size(nzb_window::MAX_WINDOW_BYTES as u64);
+    let mut output = Output {
+        bridge,
+        bytes: Vec::with_capacity(OUTPUT_CHUNK),
+        crc: Hasher::new_with_initial(crc32),
+        written: output_bytes,
+        limit: member.size,
+    };
+    let options = Rar5SliceOptions {
+        dictionary: member.dictionary,
+        version: member.version,
+        unpacked: member.size,
+        input_budget: SLICE_BYTES,
+        // Stop just after a multipart boundary when the decoder reaches its
+        // output budget. A match can cross the boundary, and a pending filter
+        // or the input budget can still leave a larger tail for the caller.
+        output_budget: output_budget.saturating_sub(output_bytes % PART_SIZE as u64),
+    };
+    let slice = decode_rar5_slice(&mut input, &mut output, options, &limits, decoder)
+        .map_err(Error::Rar)?;
+    output.flush()?;
+    let crc32 = output.crc.finalize();
+    if slice.emitted != output.written {
+        return Err(Error::Invalid("RAR5 output length differs from checkpoint"));
+    }
+    if slice.checkpoint.is_none()
+        && (crc32 != member.crc32
+            || input
+                .segments
+                .iter()
+                .any(|segment| segment.end > input.verified && segment.crc32.is_some()))
+    {
+        return Err(Error::Invalid("RAR5 member checksum mismatch"));
+    }
+    Ok(Rar5Progress {
+        output_bytes: slice.emitted,
+        crc32,
+        verified_input: input.verified,
+        input_crc32: input.crc.finalize(),
+        decoder: slice.checkpoint,
+    })
+}
+
+struct Packed {
+    volumes: Vec<Reader>,
+    segments: Vec<Segment>,
+    offset: u64,
+    // The compressed decoder can read ahead of its checkpoint cursor. Skip
+    // the already-verified prefix when the next slice fetches it again.
+    verified: u64,
+    crc: Hasher,
+}
+
+impl Packed {
+    fn len(&self) -> u64 {
+        self.segments.last().map_or(0, |segment| segment.end)
+    }
+}
+
+impl Read for Packed {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.end <= self.offset);
+        let Some(segment) = self.segments.get(index) else {
+            return Ok(0);
+        };
+        let volume = self
+            .volumes
+            .get(segment.volume)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let start = segment
+            .offset
+            .checked_add(self.offset - segment.start)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let read = (segment.end - self.offset).min(out.len() as u64) as usize;
+        if read == 0 {
+            return Ok(0);
+        }
+        volume.read_volume_at(start, &mut out[..read])?;
+        let end = self.offset + read as u64;
+        if end > self.verified {
+            let unread = self
+                .verified
+                .checked_sub(self.offset)
+                .ok_or(io::ErrorKind::InvalidData)? as usize;
+            if let Some(expected) = segment.crc32 {
+                self.crc.update(&out[unread..read]);
+                if end == segment.end && std::mem::take(&mut self.crc).finalize() != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packed segment checksum mismatch",
+                    ));
+                }
+            }
+            self.verified = end;
+        }
+        self.offset = end;
+        Ok(read)
+    }
+}
+
+impl Seek for Packed {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.offset.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.len().checked_add_signed(delta),
+        }
+        .filter(|&position| position <= self.verified && position <= self.len())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.offset = position;
+        Ok(position)
+    }
+}
+
+struct Output {
+    bridge: Bridge,
+    bytes: Vec<u8>,
+    crc: Hasher,
+    written: u64,
+    limit: u64,
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len().min(OUTPUT_CHUNK - self.bytes.len());
+        self.written = self
+            .written
+            .checked_add(count as u64)
+            .filter(|&size| size <= self.limit)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.crc.update(&bytes[..count]);
+        self.bytes.extend_from_slice(&bytes[..count]);
+        if self.bytes.len() == OUTPUT_CHUNK {
+            self.flush()?;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.bytes.is_empty() {
+            let bytes = std::mem::replace(&mut self.bytes, Vec::with_capacity(OUTPUT_CHUNK));
+            self.bridge.call(|ack| Event::Write(bytes, ack))?;
+        }
+        Ok(())
+    }
+}

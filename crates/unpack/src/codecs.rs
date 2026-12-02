@@ -86,7 +86,7 @@ fn rar(
     Ok(())
 }
 
-fn order_rar_volumes(
+pub(crate) fn order_rar_volumes(
     volumes: &mut [Reader],
     password: Option<&str>,
     cache: &Arc<KdfCache>,
@@ -260,6 +260,9 @@ pub(crate) fn decode_streaming_rar(
             return Err(Error::Invalid("RAR volumes are out of order"));
         }
         check_rar_entries(&archive)?;
+        if crate::rar5::may_slice(&archive) {
+            return Err(Error::RequiresCheckpoint);
+        }
         // Keep the solid decoder in order. A split member is ready once its
         // final segment is registered in a committed volume.
         while decoded < archive.len() && archive.is_index_extractable(decoded) {
@@ -280,7 +283,7 @@ fn check_rar_entries(archive: &RarArchive) -> Result<()> {
     Ok(())
 }
 
-fn rar_open(
+pub(crate) fn rar_open(
     first: Reader,
     password: Option<&str>,
     pool: Option<(usize, WindowFactory)>,
