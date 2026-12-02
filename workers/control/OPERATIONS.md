@@ -26,8 +26,8 @@ hyphens. The dashboard is at `/downloads/` and the compatibility API is at
 `/downloads/api`. Root routes remain available to existing clients. The
 Cloudflare Access application must cover both paths.
 
-For the deterministic workerd smoke, build the control and repair Workers with
-`RUSTFLAGS='-C target-feature=+simd128' worker-build <crate-directory> --release --no-opt`.
+For the deterministic workerd smoke, build control with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --release`
+and repair with `worker-build workers/par2-repair --release --no-opt`.
 Run `workers/control/tests/workerd.mjs` using the command in its header. The
 smoke exercises Direct Unpack before a later RAR volume commits, PAR2
 recovery of damaged and obfuscated volumes, 128 MiB RAR and 1 GiB 7z

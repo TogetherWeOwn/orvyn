@@ -30,6 +30,13 @@ pub trait WindowPool {
         ))
     }
     async fn write(&self, window: u32, page: usize, bytes: Vec<u8>) -> io::Result<()>;
+    async fn write_pair(&self, window: u32, pages: [(usize, Vec<u8>); 2]) -> io::Result<()> {
+        for (page, bytes) in pages {
+            self.write(window, page, bytes).await?;
+        }
+        Ok(())
+    }
+
     async fn release(&self, window: u32);
 }
 
@@ -95,6 +102,16 @@ impl PageStore for Remote {
     fn write(&mut self, page: usize, bytes: &[u8]) -> io::Result<()> {
         self.bridge
             .call(|reply| Event::WritePage(self.window, page, bytes.to_vec(), reply))
+    }
+
+    fn write_pair(&mut self, first: (usize, &[u8]), second: (usize, &[u8])) -> io::Result<()> {
+        self.bridge.call(|reply| {
+            Event::WritePagePair(
+                self.window,
+                [first, second].map(|(page, bytes)| (page, bytes.to_vec())),
+                reply,
+            )
+        })
     }
 
     fn read_fragments(&mut self, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {

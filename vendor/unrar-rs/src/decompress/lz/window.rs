@@ -421,18 +421,8 @@ impl WindowStorage {
         len: usize,
         writer: &mut W,
     ) -> std::io::Result<()> {
-        if self.is_paged() {
-            let mut buffer = [0; 16 * 1024];
-            for offset in (0..len).step_by(buffer.len()) {
-                let count = buffer.len().min(len - offset);
-                {
-                    let mut window = self.paged().expect("paged window");
-                    window.read(start + offset, &mut buffer[..count]);
-                    window.status()?;
-                }
-                writer.write_all(&buffer[..count])?;
-            }
-            return Ok(());
+        if let Some(mut window) = self.paged() {
+            return window.write_to(start, len, writer);
         }
         writer.write_all(&self.as_slice()[start..start + len])
     }
@@ -981,8 +971,14 @@ impl Window {
             while remaining != 0 {
                 let count = remaining.min(dict_size - src).min(dict_size - dst);
                 window.copy_forward(src, dst, count);
-                src = (src + count) % dict_size;
-                dst = (dst + count) % dict_size;
+                src += count;
+                dst += count;
+                if src == dict_size {
+                    src = 0;
+                }
+                if dst == dict_size {
+                    dst = 0;
+                }
                 remaining -= count;
             }
             self.pos = dst;

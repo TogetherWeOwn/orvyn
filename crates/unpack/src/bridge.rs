@@ -8,12 +8,21 @@ use crate::{Error, Result};
 
 pub(crate) type Reply<T> = oneshot::Sender<io::Result<T>>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadRange {
+    pub volume: usize,
+    pub offset: u64,
+    pub length: usize,
+}
+
 pub(crate) enum Event {
     VolumeSize(usize, Reply<u64>),
     Read(usize, u64, usize, Reply<Vec<u8>>),
+    ReadAhead(ReadRange, ReadRange, Reply<(Vec<u8>, Option<Vec<u8>>)>),
     ReadPage(u32, usize, Reply<Vec<u8>>),
     ReadFragments(u32, Vec<usize>, Reply<Vec<Vec<u8>>>),
     WritePage(u32, usize, Vec<u8>, Reply<()>),
+    WritePagePair(u32, [(usize, Vec<u8>); 2], Reply<()>),
     ReleaseWindow(u32),
     Begin(String, u64, Reply<()>),
     Write(Vec<u8>, Reply<()>),

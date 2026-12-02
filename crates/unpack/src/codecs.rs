@@ -4,8 +4,8 @@ use nzb_window::{WindowFactory, CACHE_BYTES, MAX_WINDOW_BYTES};
 
 use sevenz_rust2::{Archive, ArchiveReader, EncoderMethod, Password};
 use unrar_rs::{
-    crypto::KdfCache, probe_volume, ArchiveFormat, DecodeMode, LimitKind, Limits, RarArchive,
-    RarError, VolumeProbe,
+    crypto::KdfCache, probe_volume, ArchiveFormat, CompressionMethod, DecodeMode, LimitKind,
+    Limits, RarArchive, RarError, VolumeProbe,
 };
 use zip::{result::ZipError, ZipArchive};
 
@@ -56,6 +56,7 @@ fn rar(
         order_rar_volumes(&mut volumes, password, &cache)?;
     }
     reader.set_catalog_budget(budget)?;
+    let order: Vec<_> = volumes.iter().map(Reader::volume_index).collect();
     let mut volumes = volumes.into_iter();
     let first = volumes
         .next()
@@ -78,7 +79,9 @@ fn rar(
         if !archive.is_index_extractable(index) {
             return Err(Error::Invalid("missing RAR volumes"));
         }
-        rar_entry(&mut archive, index, bridge)?;
+        rar_entry(&mut archive, index, bridge, &reader, |volume| {
+            order.get(volume).copied()
+        })?;
     }
     Ok(())
 }
@@ -260,7 +263,7 @@ pub(crate) fn decode_streaming_rar(
         // Keep the solid decoder in order. A split member is ready once its
         // final segment is registered in a committed volume.
         while decoded < archive.len() && archive.is_index_extractable(decoded) {
-            rar_entry(&mut archive, decoded, &bridge)?;
+            rar_entry(&mut archive, decoded, &bridge, &reader, Some)?;
             decoded += 1;
         }
     }
@@ -309,7 +312,22 @@ fn rar_open(
     Ok(archive)
 }
 
-fn rar_entry(archive: &mut RarArchive, index: usize, bridge: &Bridge) -> Result<()> {
+fn rar_entry(
+    archive: &mut RarArchive,
+    index: usize,
+    bridge: &Bridge,
+    reader: &Reader,
+    volume_index: impl Fn(usize) -> Option<usize>,
+) -> Result<()> {
+    let stored = archive
+        .member_segments(index)
+        .filter(|segments| {
+            segments.len() > 1
+                && archive.member_compression(index) == Some(CompressionMethod::Store)
+                && !archive.member_is_encrypted(index)
+        })
+        .unwrap_or_default();
+    reader.set_stored_read_ahead(stored, volume_index)?;
     let entry = archive.by_index(index).map_err(rar_error)?;
     let metadata = entry.info();
     if metadata.is_directory {

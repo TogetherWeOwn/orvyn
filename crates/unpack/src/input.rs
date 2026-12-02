@@ -6,15 +6,98 @@ use std::{
 use nzb_storage::MAX_RANGE_BYTES;
 
 use crate::{
-    bridge::{Bridge, Event},
+    bridge::{Bridge, Event, ReadRange},
     Error, Result,
 };
 
-struct Cache {
+struct CachedRange {
     volume: usize,
     offset: u64,
     bytes: Vec<u8>,
+}
+
+impl CachedRange {
+    fn start(&self, volume: usize, offset: u64) -> Option<usize> {
+        if self.volume != volume {
+            return None;
+        }
+        offset
+            .checked_sub(self.offset)
+            .filter(|&offset| offset < self.bytes.len() as u64)
+            .map(|offset| offset as usize)
+    }
+
+    fn new(range: ReadRange, bytes: Vec<u8>) -> Self {
+        Self {
+            volume: range.volume,
+            offset: range.offset,
+            bytes,
+        }
+    }
+}
+
+struct StoredPart {
+    volume: usize,
+    start: u64,
+    end: u64,
+}
+
+impl StoredPart {
+    fn range(&self, offset: u64) -> ReadRange {
+        // Bound speculative memory independently from downloader range sizes.
+        const READ_AHEAD_BYTES: u64 = 1024 * 1024;
+        ReadRange {
+            volume: self.volume,
+            offset,
+            length: (self.end - offset).min(READ_AHEAD_BYTES) as usize,
+        }
+    }
+}
+
+struct Cache {
+    current: CachedRange,
+    ahead: Option<CachedRange>,
+    stored: Vec<StoredPart>,
     catalog_budget: Option<(usize, usize)>,
+}
+
+impl Cache {
+    fn refill(&mut self, bridge: &Bridge, range: ReadRange) -> io::Result<()> {
+        self.ahead = None;
+        let part = self.stored.iter().position(|part| {
+            part.volume == range.volume && (part.start..part.end).contains(&range.offset)
+        });
+        if let Some(index) = part {
+            let part = &self.stored[index];
+            let first = part.range(range.offset);
+            let next_offset = first.offset + first.length as u64;
+            let second = if next_offset < part.end {
+                Some(part.range(next_offset))
+            } else {
+                self.stored
+                    .get(index + 1)
+                    .map(|next| next.range(next.start))
+            };
+            if let Some(second) = second {
+                let (bytes, ahead) = bridge.call(|reply| Event::ReadAhead(first, second, reply))?;
+                if bytes.len() != first.length {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                self.current = CachedRange::new(first, bytes);
+                self.ahead = ahead
+                    .filter(|bytes| bytes.len() == second.length)
+                    .map(|bytes| CachedRange::new(second, bytes));
+                return Ok(());
+            }
+        }
+        let bytes =
+            bridge.call(|reply| Event::Read(range.volume, range.offset, range.length, reply))?;
+        if bytes.len() != range.length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.current = CachedRange::new(range, bytes);
+        Ok(())
+    }
 }
 
 struct Input {
@@ -49,9 +132,13 @@ impl Reader {
                 offsets,
                 volume_base: 0,
                 cache: Arc::new(Mutex::new(Cache {
-                    volume: usize::MAX,
-                    offset: 0,
-                    bytes: Vec::new(),
+                    current: CachedRange {
+                        volume: usize::MAX,
+                        offset: 0,
+                        bytes: Vec::new(),
+                    },
+                    ahead: None,
+                    stored: Vec::new(),
                     catalog_budget: None,
                 })),
             }),
@@ -104,6 +191,40 @@ impl Reader {
     pub(crate) fn volume_offsets(&self) -> &[u64] {
         &self.input.offsets
     }
+
+    pub(crate) fn volume_index(&self) -> usize {
+        self.input.volume_base
+            + self
+                .input
+                .offsets
+                .partition_point(|&offset| offset <= self.start)
+            - 1
+    }
+
+    pub(crate) fn set_stored_read_ahead(
+        &self,
+        segments: &[unrar_rs::DataSegment],
+        volume_index: impl Fn(usize) -> Option<usize>,
+    ) -> io::Result<()> {
+        let mut cache = self
+            .input
+            .cache
+            .lock()
+            .map_err(|_| io::Error::other("archive range cache poisoned"))?;
+        cache.ahead = None;
+        cache.stored.clear();
+        for segment in segments.iter().filter(|segment| segment.data_size != 0) {
+            cache.stored.push(StoredPart {
+                volume: volume_index(segment.volume_index).ok_or(io::ErrorKind::InvalidData)?,
+                start: segment.data_offset,
+                end: segment
+                    .data_offset
+                    .checked_add(segment.data_size)
+                    .ok_or(io::ErrorKind::InvalidData)?,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Read for Reader {
@@ -129,36 +250,37 @@ impl Read for Reader {
                 return Err(catalog_limit());
             }
         }
-        let cached_offset = relative
-            .checked_sub(cache.offset)
-            .filter(|&offset| offset < cache.bytes.len() as u64);
         let volume_id = self.input.volume_base + volume;
-        let start = match (cache.volume == volume_id, cached_offset) {
-            (true, Some(offset)) => offset as usize,
-            _ => {
-                let length = (self.input.offsets[volume + 1] - absolute).min(MAX_RANGE_BYTES as u64)
-                    as usize;
-                // Only the decoder uses this cache. Storage replies never acquire the lock.
-                let bytes = self
-                    .input
-                    .bridge
-                    .call(|reply| Event::Read(volume_id, relative, length, reply))?;
-                if bytes.len() != length {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                cache.volume = volume_id;
-                cache.offset = relative;
-                cache.bytes = bytes;
-                0
-            }
+        let start = if let Some(start) = cache.current.start(volume_id, relative) {
+            start
+        } else if let Some(start) = cache
+            .ahead
+            .as_ref()
+            .and_then(|ahead| ahead.start(volume_id, relative))
+        {
+            cache.current = cache.ahead.take().expect("prefetched range");
+            start
+        } else {
+            let length =
+                (self.input.offsets[volume + 1] - absolute).min(MAX_RANGE_BYTES as u64) as usize;
+            // Only the decoder uses this cache. Storage replies never acquire the lock.
+            cache.refill(
+                &self.input.bridge,
+                ReadRange {
+                    volume: volume_id,
+                    offset: relative,
+                    length,
+                },
+            )?;
+            0
         };
         let count = (self.size - self.position)
             .min(out.len() as u64)
-            .min((cache.bytes.len() - start) as u64) as usize;
+            .min((cache.current.bytes.len() - start) as u64) as usize;
         if let Some((_, budget)) = &mut cache.catalog_budget {
             *budget = budget.checked_sub(count).ok_or_else(catalog_limit)?;
         }
-        out[..count].copy_from_slice(&cache.bytes[start..start + count]);
+        out[..count].copy_from_slice(&cache.current.bytes[start..start + count]);
         self.position += count as u64;
         Ok(count)
     }

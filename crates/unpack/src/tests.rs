@@ -58,6 +58,71 @@ fn discovers_reversed_opaque_rar_volumes_without_filenames() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn reads_stored_rar_volumes_concurrently_and_verifies_in_archive_order() {
+    use std::{cell::RefCell, future::poll_fn, task::Poll};
+
+    struct TrackedRanges<'a> {
+        storage: &'a support::Memory,
+        pending: RefCell<Vec<String>>,
+        overlapped: std::cell::Cell<bool>,
+    }
+
+    impl RangeStore for TrackedRanges<'_> {
+        async fn read_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            let mut first_poll = true;
+            poll_fn(|cx| {
+                let mut pending = self.pending.borrow_mut();
+                if std::mem::take(&mut first_poll) {
+                    if pending.iter().any(|other| other != key) {
+                        self.overlapped.set(true);
+                    }
+                    pending.push(key.to_owned());
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                pending.retain(|other| other != key);
+                Poll::Ready(())
+            })
+            .await;
+            self.storage.read_range(key, offset, len).await
+        }
+    }
+
+    futures_executor::block_on(async {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(&storage, &storage, "read-ahead", &cancel, async |job| {
+            let mut staged = Vec::new();
+            for (index, volume) in SPLIT_RAR5.iter().rev().enumerate() {
+                staged.push(
+                    job.stage(&index.to_string(), stream::iter([Ok(volume.to_vec())]))
+                        .await?,
+                );
+            }
+            let store = TrackedRanges {
+                storage: &storage,
+                pending: Default::default(),
+                overlapped: Default::default(),
+            };
+            let volumes = staged.iter().collect::<Vec<_>>();
+            verify_archive(&store, &volumes, |_| None, &cancel, None::<&()>)
+                .await
+                .unwrap();
+            assert!(store.overlapped.get());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn encrypted_archives_extract_via_ranges() {
     futures_executor::block_on(extract_encrypted_archives());
 }
