@@ -689,7 +689,15 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
         if offset > size || length as u64 > size - offset {
             return Err(Error::Invalid("range exceeds archive volume"));
         }
-        Ok(self.store.read_range(key, offset, length).await?)
+        match select(
+            pin!(self.cancel.cancelled()),
+            pin!(self.store.read_range(key, offset, length)),
+        )
+        .await
+        {
+            Either::Left(_) => Err(StorageError::Cancelled.into()),
+            Either::Right((bytes, _)) => Ok(bytes?),
+        }
     }
 
     async fn next(&mut self) -> Result<Event> {

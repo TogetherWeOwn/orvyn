@@ -234,12 +234,12 @@ impl DictionaryShard {
                     )?;
                 }
                 for (page, data) in pages.into_iter().zip(bytes.as_chunks::<PAGE_BYTES>().0) {
+                    // Replace every row so a page never mixes row sizes.
+                    sql.exec(
+                        "DELETE FROM pages WHERE page = ?",
+                        vec![(page as i32).into()],
+                    )?;
                     if chunked {
-                        // Replace every row so a page never mixes row sizes.
-                        sql.exec(
-                            "DELETE FROM pages WHERE page = ?",
-                            vec![(page as i32).into()],
-                        )?;
                         for (statement, rows) in WRITE_ROWS.iter().zip(
                             data.as_chunks::<{ ROWS_PER_STATEMENT * SQL_CHUNK_BYTES }>()
                                 .0,
@@ -264,7 +264,7 @@ impl DictionaryShard {
                             )
                             .collect::<Vec<worker::SqlStorageValue>>();
                         sql.exec(
-                            "INSERT OR REPLACE INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
+                            "INSERT INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
                             parameters,
                         )?;
                     }

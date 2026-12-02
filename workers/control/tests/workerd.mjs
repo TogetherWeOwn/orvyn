@@ -897,6 +897,15 @@ try {
     assert.equal((await shard.fetch(`${dictionaryUrl}/fragments`, {
       method: "POST", body: JSON.stringify([256, 2560]),
     })).status, 410);
+    // A legacy write replaces every row of a page written in the current layout.
+    for (const path of ["chunked-pages/5", "pages/5", "chunked-pages/6", "chunked-pages/7"]) {
+      assert.equal((await shard.fetch(`${dictionaryUrl}/${path}`, {
+        method: "PUT", body: dictionaryPage(Number(path.split("/")[1])),
+      })).status, 200);
+    }
+    const legacy = await shard.fetch(`${dictionaryUrl}/pages/5`);
+    assert.equal(legacy.status, 200);
+    assert.deepEqual(Buffer.from(await legacy.arrayBuffer()), dictionaryPage(5));
   } finally {
     assert.equal((await shard.fetch(`${dictionaryUrl}/window`, { method: "DELETE" })).status, 200);
   }
