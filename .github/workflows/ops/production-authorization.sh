@@ -11,6 +11,7 @@ if [[ ! $sha =~ ^[0-9a-f]{40}$ || $RELEASE_SHA != "$sha" ||
   exit 1
 fi
 
+# The repository's tag ruleset reserves changes to this ref for org admins.
 ref=refs/tags/production-authorized
 repo="repos/$GITHUB_REPOSITORY/git"
 read_tag_ref() {

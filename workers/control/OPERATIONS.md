@@ -230,7 +230,12 @@ variables set by a repository administrator: `PRODUCTION_RELEASE_SHA`, the full
 reviewed SHA, and `PRODUCTION_RELEASE_DIGEST`, the SHA-256 digest of the staged
 Worker bundle. It also requires a live annotated tag `production-authorized`
 pointing directly at that commit, with the single-line message `sha256:<digest>`.
-After the release review approves, set both variables and publish the tag:
+Keep the **Production release authorization tag** ruleset active. It must
+restrict creation, updates, and deletion of `refs/tags/production-authorized`,
+with only organization administrators allowed to bypass it. A writer could
+otherwise recreate the tag after revocation while a deploy still holds its
+original variables. After the release review approves, an organization
+administrator sets both variables and publishes the tag:
 
 ```bash
 git tag --annotate --no-sign --message "sha256:${DIGEST#sha256:}" production-authorized "$SHA"
@@ -242,10 +247,11 @@ original push run. That rerun keeps the Rust job's outputs and deploys the
 staged bundle. A rerun of the Rust job that uploads bytes with a different
 digest requires fresh staging and authorization.
 
-To revoke authorization, delete the remote tag first (`git push origin
---delete production-authorized`) and clear both variables. A running job reads
-the tag immediately before each write and stops on a missing, unreadable, or
-mismatched tag. A write already submitted to Cloudflare can still finish.
+To revoke authorization, delete the remote tag first with
+`git push origin --delete production-authorized` and clear both variables.
+A running job reads the tag immediately before invoking each production
+command and stops on a missing, unreadable, or mismatched tag. A command
+whose check already passed can still reach Cloudflare.
 Cancel the run as well, then check whether any write completed and follow the
 rollback plan if needed. After a successful release, delete the remote tag and
 clear both variables. Delete your local copy of the tag before creating a new
