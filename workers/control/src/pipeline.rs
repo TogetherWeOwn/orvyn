@@ -2756,10 +2756,7 @@ impl Pipeline {
                             }
                             // A damaged file ends the signals, as it ends a serial step: its
                             // recovery check runs before any later file can be published.
-                            stopped = receipt.committed.iter().any(|file| {
-                                !file.artifact.complete
-                                    && parity_name(&file.artifact.name).is_none()
-                            });
+                            stopped = lane_damaged(receipt);
                         } else {
                             stopped = true;
                         }
@@ -2824,7 +2821,10 @@ impl Pipeline {
                 return Ok(None);
             };
             missing += receipt.missing;
-            let unfinished = lane_unfinished(&receipt) || missing > allowance;
+            // A damaged file ends the step, as in a serial step, so its recovery check runs
+            // before any later file in this group is signalled or published.
+            let unfinished =
+                lane_unfinished(&receipt) || missing > allowance || lane_damaged(&receipt);
             receipts.push(receipt);
             if unfinished {
                 break;
@@ -2832,6 +2832,14 @@ impl Pipeline {
         }
         Ok(Some(join_lanes(receipts)))
     }
+}
+
+/// Whether a lane committed a damaged file other than parity.
+fn lane_damaged(receipt: &StepReceipt) -> bool {
+    receipt
+        .committed
+        .iter()
+        .any(|file| !file.artifact.complete && parity_name(&file.artifact.name).is_none())
 }
 
 /// Whether a lane left its file uncommitted.

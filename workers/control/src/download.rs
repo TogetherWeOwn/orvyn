@@ -559,9 +559,21 @@ impl ProviderConnections {
         // Reserve before any further await, so concurrent batches cannot both pass the
         // response-memory bound.
         let reservation = InFlight::new(self.in_flight.clone(), count);
-        if waited {
-            // A cap lowered while this batch waited applies to the sockets it opens.
-            let fresh = config::ArticleSettings::current(&self.env, &db).await?;
+        // Settings saved while this batch waited apply to the sockets it opens.
+        let fresh = if waited {
+            Some(config::ArticleSettings::current(&self.env, &db).await?)
+        } else {
+            None
+        };
+        let live = match &fresh {
+            Some(fresh) => fresh.saved_server(server).unwrap_or(server),
+            None => live,
+        };
+        if !live.enabled {
+            self.close_idle(server);
+            return Ok(Response::empty()?.with_status(204));
+        }
+        if let Some(fresh) = &fresh {
             let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
             if u16::from(now_cap) < cap.get() {
                 let lowered = NonZeroU16::new(u16::from(now_cap))
