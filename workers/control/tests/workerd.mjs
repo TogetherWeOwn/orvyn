@@ -49,6 +49,11 @@ parts.set("<rar-recovery>", ["2d52092be0024b789f4bd12f", await read(root, "tests
 parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures/history-1024.7z")]);
 parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed.rar")]);
 parts.set("<feed>", ["feed.txt", empty]);
+const earlyZips = [["first.zip", storedZip([["first.txt", Buffer.from("published early")]])],
+  ["second.zip", storedZip([["second.txt", Buffer.from("published after verification")]])]];
+parts.set("<early-first>", earlyZips[0]);
+parts.set("<early-second>", earlyZips[1]);
+parts.set("<early-par2>", ["early.par2", par2Index(earlyZips)]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
 parts.set("<zip-list>", parts.get("<zip>"));
@@ -104,6 +109,36 @@ function storedZip(files) {
   end.writeUInt32LE(directory.reduce((sum, record) => sum + record.length, 0), 12);
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...local, ...directory, end]);
+}
+
+// A PAR2 index (main, file description and slice checksum packets) for whole files.
+function par2Index(files, blockSize = 4096) {
+  const md5 = (...parts) => createHash("md5").update(Buffer.concat(parts)).digest();
+  const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
+  const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
+  const described = files.map(([name, body]) => {
+    const head = md5(body.subarray(0, 16 * 1024));
+    const label = Buffer.from(name);
+    const id = md5(head, u64(body.length), label);
+    const slices = [];
+    for (let at = 0; at < body.length; at += blockSize) {
+      const slice = Buffer.alloc(blockSize);
+      body.copy(slice, 0, at, Math.min(at + blockSize, body.length));
+      slices.push(md5(slice), u32(crc32(slice)));
+    }
+    const padding = Buffer.alloc((4 - (label.length % 4)) % 4);
+    return { id, description: Buffer.concat([id, md5(body), head, u64(body.length), label, padding]),
+      checksums: Buffer.concat([id, ...slices]) };
+  });
+  const main = Buffer.concat([u64(blockSize), u32(files.length),
+    ...described.map(({ id }) => id).sort(Buffer.compare)]);
+  const set = md5(main);
+  const packet = (type, body) => {
+    const tail = Buffer.concat([set, Buffer.from(type, "latin1"), body]);
+    return Buffer.concat([Buffer.from("PAR2\0PKT", "latin1"), u64(64 + body.length), md5(tail), tail]);
+  };
+  return Buffer.concat([packet("PAR 2.0\0Main\0\0\0\0", main), ...described.flatMap(({ description, checksums }) =>
+    [packet("PAR 2.0\0FileDesc", description), packet("PAR 2.0\0IFSC\0\0\0\0", checksums)])]);
 }
 
 function storedTar(name, data, type = 48, end = true) {
@@ -212,6 +247,7 @@ let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
 let releaseRarVolume;
+let earlyPublishedFirst;
 let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
@@ -301,6 +337,15 @@ async function articles(request) {
     lastPauseManifests = (await bucket.list()).objects.filter(({ key }) => /-direct[01]\/manifest\.json$/.test(key));
   }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
+  if (ids.includes("<early-second>") && earlyPublishedFirst === undefined) {
+    // Hold the second archive until the first one is published, or give up after 20 s.
+    const bucket = await mf.getR2Bucket("COMPLETED", "control");
+    const published = async () => (await bucket.list({ prefix: "tv/Early publication-" })).objects
+      .some(({ key }) => key.endsWith("/first/first.txt"));
+    const deadline = Date.now() + 20_000;
+    while (!(await published()) && Date.now() < deadline) await setTimeout(50);
+    earlyPublishedFirst = await published();
+  }
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
   }
@@ -873,6 +918,7 @@ try {
     "0018_history_deletion.sql",
     "0019_stage_receipts.sql",
     "0020_download_checkpoint.sql",
+    "0021_first_file_lag.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -2462,6 +2508,22 @@ try {
   assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}/direct/message.txt`)).text(), empty.toString());
   assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
+  const early = await add("Early publication", ["early-par2", "early-first", "early-second"], 0, "", { pp: "3" });
+  const earlyResult = await finished(early);
+  assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);
+  assert.equal(earlyPublishedFirst, true, "the first verified archive is published while the job downloads");
+  assert.equal(await (await bucket.get(`tv/Early publication-${early}/first/first.txt`)).text(), "published early");
+  assert.equal(await (await bucket.get(`tv/Early publication-${early}/second/second.txt`)).text(),
+    "published after verification");
+  assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
+  assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
+  const earlyReceipt = await api(`/api/receipts/${early}`);
+  assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
+  assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));
+  // The pipeline announces its exit, so the job finishes without waiting for a queue tick.
+  const lastStage = Math.max(...Object.values(earlyReceipt.stages).map(({ last_ms }) => last_ms));
+  assert.ok(earlyReceipt.finished_ms - lastStage < 1_000, JSON.stringify(earlyReceipt));
   settings.passwords = savedPasswords;
   settings.output = { ...defaults, direct_unpack_concurrency: 2, pause_download_during_processing: true, resubmit_nzb_only: true };
   await saveSettings();

@@ -231,6 +231,7 @@ impl Pipeline {
                             bytes: artifact.bytes(),
                             complete: true,
                             digest: None,
+                            landed_ms: None,
                         },
                     );
                 }
@@ -326,4 +327,136 @@ pub(super) async fn verify_sfv(
         }
     }
     Ok(())
+}
+
+/// PAR2 index candidates read per archive, and their largest size, before early
+/// publication gives up and leaves the archive to the regular path.
+const MAX_EARLY_INDEXES: usize = 8;
+const MAX_EARLY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// True when one PAR2 index from the job verifies `archive` exactly. The archive's volumes have
+/// distinct names, the index names each of them exactly once and no other volume of the same
+/// archive, every file the index describes belongs to the job, and every volume verifies as
+/// complete: by download digest under quick verification, otherwise by reading its slices.
+pub(super) async fn volumes_match_parity(
+    pipeline: &Pipeline,
+    context: &Phase<'_>,
+    policy: &output::Policy,
+    archive: &super::Archive,
+    parity: &[Artifact],
+    job_files: &BTreeSet<String>,
+) -> Result<bool> {
+    let lower = |name: &str| name.to_ascii_lowercase();
+    let volume_names = archive
+        .volumes
+        .iter()
+        .map(|volume| lower(&volume.name))
+        .collect::<BTreeSet<_>>();
+    if archive.volumes.is_empty()
+        || volume_names.len() != archive.volumes.len()
+        || archive.volumes.iter().any(|volume| !volume.complete)
+    {
+        return Ok(false);
+    }
+    let mut inputs = BTreeMap::new();
+    for volume in &archive.volumes {
+        let digest = volume
+            .digest
+            .clone()
+            .filter(|_| policy.quick_verify && !policy.quick_verify_ignored(&volume.name));
+        inputs.insert(
+            volume.name.as_bytes(),
+            (context.open(volume).await?, digest),
+        );
+    }
+    let candidates = parity
+        .iter()
+        .filter(|artifact| artifact.complete && artifact.bytes <= MAX_EARLY_INDEX_BYTES)
+        .take(MAX_EARLY_INDEXES);
+    for artifact in candidates {
+        let staged = context.open(artifact).await?;
+        let volumes = [&staged];
+        let Ok(set) = RecoverySet::read(&context.store, &volumes, &context.cancel).await else {
+            continue;
+        };
+        let Some(described) = set
+            .files()
+            .iter()
+            .map(|file| std::str::from_utf8(&file.name).ok().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(false);
+        };
+        if !archive
+            .volumes
+            .iter()
+            .any(|volume| described.contains(&volume.name))
+        {
+            continue;
+        }
+        // This index covers the archive: it must agree with the job and name each volume once.
+        let folded = described
+            .iter()
+            .map(|name| lower(name))
+            .collect::<BTreeSet<_>>();
+        if folded.len() != described.len()
+            || !folded.iter().all(|name| job_files.contains(name))
+            || archive.volumes.iter().any(|volume| {
+                described
+                    .iter()
+                    .filter(|name| **name == volume.name)
+                    .count()
+                    != 1
+            })
+        {
+            return Ok(false);
+        }
+        let (groups, _) = super::group_archives(
+            described
+                .iter()
+                .map(|name| Artifact {
+                    scope: String::new(),
+                    key: String::new(),
+                    name: name.clone(),
+                    bytes: 0,
+                    complete: false,
+                    digest: None,
+                    landed_ms: None,
+                })
+                .collect(),
+        );
+        if !groups.iter().any(|group| {
+            group.format == archive.format
+                && group
+                    .volumes
+                    .iter()
+                    .map(|volume| lower(&volume.name))
+                    .collect::<BTreeSet<_>>()
+                    == volume_names
+        }) {
+            return Ok(false);
+        }
+        let executor = ServiceExecutor(pipeline.env.service("PAR2")?, crate::meter::service_call);
+        let verified = set
+            .verify_parallel_with_digests(
+                &executor,
+                |name| {
+                    inputs
+                        .get(name)
+                        .map(|(artifact, digest)| (artifact, digest.as_ref()))
+                },
+                &context.cancel,
+            )
+            .await
+            .map_err(|err| error(err.to_string()))?;
+        let complete = set
+            .files()
+            .iter()
+            .zip(verified.files())
+            .filter(|(file, _)| inputs.contains_key(file.name.as_slice()))
+            .filter(|(_, status)| status.complete)
+            .count();
+        return Ok(complete == archive.volumes.len());
+    }
+    Ok(false)
 }

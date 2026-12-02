@@ -47,6 +47,22 @@ const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
 const MAX_DOWNLOAD_STEPS: usize = 22_000;
 const PARTS_PER_STEP: u16 = 3;
+/// Small files share download steps; this bounds the step's checkpoint size.
+const MAX_FILES_PER_STEP: usize = 64;
+/// D1 queries after which a download step ends at the next file boundary. Workers allow
+/// 1,000 per invocation; speed-limit polling and progress writes count against it.
+const STEP_D1_BUDGET: u32 = 400;
+/// Archives a job may publish early; each one reads the job's PAR2 indexes again.
+const MAX_EARLY_ARCHIVES: usize = 32;
+/// Pages of journaled outputs one withdrawal step deletes, kept within the D1 query limit.
+const WITHDRAW_PAGES: usize = 12;
+/// Post-processing can still be cancelled while early output is withdrawn.
+const WITHDRAW_PHASE: &str = "Withdrawing early output";
+
+#[derive(Deserialize)]
+struct StagedKey {
+    object_key: String,
+}
 const PREFLIGHT_WINDOW: usize = 256;
 
 fn download_key(scope: &str) -> String {
@@ -71,7 +87,77 @@ struct DownloadCheckpoint<'a> {
     receipt: PartReceipt,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl DownloadCheckpoint<'_> {
+    fn into_owned(self) -> DownloadCheckpoint<'static> {
+        DownloadCheckpoint {
+            upload: self.upload.into_owned().into(),
+            first: self.first,
+            receipt: self.receipt,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StoredFile {
+    checkpoint: Option<DownloadCheckpoint<'static>>,
+    /// Recorded when the file was committed.
+    committed: Option<Adopted>,
+}
+
+struct Adopted {
+    name: String,
+    complete: bool,
+    /// Bytes received from the provider, as recorded by the download progress.
+    received: u64,
+}
+
+/// A file whose download continues in the next step.
+#[derive(Clone, Serialize, Deserialize)]
+struct OpenFile {
+    index: usize,
+    upload: String,
+    cursor: download::Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<checks::DigestCheckpoint>,
+    /// Committed multipart part numbers and their ETags.
+    parts: Vec<(u16, String)>,
+    next: u16,
+}
+
+/// Input of one download step: files in download order with their progress offset and size.
+#[derive(Clone)]
+struct StepRequest {
+    files: Vec<(usize, u64, u64)>,
+    open: Option<OpenFile>,
+    /// Files after which the step must end, such as scheduled processing pauses.
+    stop_after: BTreeSet<usize>,
+    /// Byte budget of the step, in multipart parts.
+    parts: u16,
+    /// Damaged bytes after which the step must end so recovery capacity is checked first.
+    damage_check: Option<u64>,
+    /// Missing articles the job may still tolerate. Past it the step stops before committing
+    /// or signalling another file, so nothing is published from a job that has failed.
+    missing_allowance: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Committed {
+    index: usize,
+    artifact: Artifact,
+    received: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct StepReceipt {
+    committed: Vec<Committed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<OpenFile>,
+    missing: usize,
+    #[serde(default)]
+    damaged: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Artifact {
     scope: String,
     key: String,
@@ -80,7 +166,33 @@ struct Artifact {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
+    /// When the downloaded file was committed to staging. A retried commit records a new
+    /// time, so it is not part of the artifact's identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landed_ms: Option<u64>,
 }
+
+impl PartialEq for Artifact {
+    fn eq(&self, other: &Self) -> bool {
+        (
+            &self.scope,
+            &self.key,
+            &self.name,
+            self.bytes,
+            self.complete,
+            &self.digest,
+        ) == (
+            &other.scope,
+            &other.key,
+            &other.name,
+            other.bytes,
+            other.complete,
+            &other.digest,
+        )
+    }
+}
+
+impl Eq for Artifact {}
 
 #[derive(Serialize, Deserialize)]
 struct FilePlan {
@@ -110,7 +222,7 @@ enum Unpack<'a> {
     Verify(&'a Archive),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Outcome {
     pub output: Option<String>,
     #[serde(default)]
@@ -412,181 +524,415 @@ impl Pipeline {
         .await
     }
 
-    async fn start_file(&self, scope: &str) -> Result<Option<String>> {
-        self.phase("Downloading", async |context| {
-            let key = download_key(scope);
-            let journal = context.journal();
-            let tracked = context.db.sql(
-                "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
-                &[self.id.as_str().into(), key.as_str().into()],
-            )?.first::<String>(Some("upload_id")).await?;
-            if let Some(upload) = tracked {
-                return Ok(upload);
-            }
-            journal.track(&key, None).await.map_err(storage_error)?;
-            let upload = context.store.begin(&key).await.map_err(storage_error)?;
-            journal
-                .track(&key, Some(&upload))
-                .await
-                .map_err(storage_error)?;
-            Ok(upload)
-        })
-        .await
-    }
-
-    async fn download_parts(
+    /// Downloads files in order until the step's byte budget is spent, committing each file
+    /// that finishes. Opening and committing a file share the step that downloads it.
+    async fn download_step(
         &self,
-        number: usize,
-        parts: std::ops::Range<u16>,
-        multipart: (&str, &str),
-        (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
-        concurrent: bool,
-        download_only: bool,
-    ) -> Result<Option<PartReceipt>> {
-        let (scope, upload) = multipart;
+        request: &StepRequest,
+        ready: &direct::Ready,
+        (concurrent, download_only): (bool, bool),
+    ) -> Result<Option<StepReceipt>> {
         self.phase("Downloading", async |context| {
-            let index = context.index().await?;
-            let file = index
-                .files()
-                .get(number)
-                .ok_or_else(|| error("missing indexed file"))?;
+            let budget = u64::from(request.parts) * nzb_storage::PART_SIZE as u64;
+            let nzb = context.index().await?;
             let settings = context.settings()?;
-            let file_id = context.file_id(number);
-            let stored: Option<String> = context.db.sql(
-                "SELECT download_checkpoint FROM job_file_progress
-                 JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
-                 WHERE job_id = ?1 AND file_id = ?2 AND download_checkpoint IS NOT NULL",
-                &[self.id.as_str().into(), (file_id as u32).into()],
-            )?.first(Some("download_checkpoint")).await?;
-            let stored = stored.as_deref().map(serde_json::from_str::<DownloadCheckpoint<'_>>).transpose()?
-                .filter(|stored| stored.upload == upload && stored.first == parts.start);
-            let (mut part, mut receipt) = if let Some(stored) = stored {
-                let part = parts.start + 1 + stored.receipt.next_etags.len() as u16;
-                if part >= parts.end || stored.receipt.done {
-                    return Ok(stored.receipt);
-                }
-                (part, stored.receipt)
-            } else {
-                (parts.start, PartReceipt { cursor, etag: None, next_etags: Vec::new(), done: false, digest })
-            };
-            let mut download = download::FileStream::new(
-                &self.env,
-                context,
-                file,
-                &settings,
-                (receipt.cursor.clone(), prior, receipt.digest.clone()),
-                concurrent,
-            )?;
-            let name: String = subject_filename(&file.subject).unwrap_or(&file.subject).chars().take(240).collect();
-            let key = download_key(scope);
-            while part < parts.end {
-                // Commit the first part before prefetching articles belonging to
-                // later parts. A retry of a later part resumes from its journal.
-                let more_parts = if part == 1 { 0 } else { usize::from(parts.end - part - 1) };
-                let (body, eof) = download.part(more_parts).await?;
-                let damaged = download_only && download.cursor.partial;
-                let etag = if body.is_empty() || damaged {
-                    None
-                } else if context.cancel.is_cancelled() {
-                    return Err(storage_error(nzb_storage::StorageError::Cancelled));
-                } else {
-                    let etag = context
-                        .store
-                        .upload_part(&key, upload, part, &body)
-                        .await
-                        .map_err(storage_error)?;
-                    crate::meter::processed(body.len() as u64);
-                    Some(etag)
-                };
-                if part == parts.start {
-                    receipt.etag = etag;
-                } else {
-                    receipt.next_etags.push(etag);
-                }
-                (receipt.cursor, receipt.digest) = download.checkpoint();
-                receipt.done = eof || damaged;
-                let progress = crate::queue_files::FileProgress {
-                    file_id,
-                    position: number,
-                    name: name.clone(),
-                    posted_at: file.date,
-                    bytes: file.total_bytes(),
-                    done_bytes: receipt.cursor.received,
-                    complete: damaged.then_some(0),
-                };
-                let next = DownloadCheckpoint { upload: upload.into(), first: parts.start, receipt };
-                context.db.file_progress(&self.id, &progress, prior + next.receipt.cursor.received, &serde_json::to_string(&next)?).await?;
-                receipt = next.receipt;
-                if receipt.done {
+            let mut used = 0u64;
+            let mut damaged = 0u64;
+            let mut receipt = StepReceipt::default();
+            let mut open = request.open.clone();
+            let part_size = nzb_storage::PART_SIZE as u64;
+            for &(index, prior, bytes) in &request.files {
+                let remaining = budget.saturating_sub(used);
+                if used > 0 && remaining < part_size {
+                    // A file's size is only known once decoded, so another file starts only
+                    // while a whole part still fits in the budget.
                     break;
                 }
-                part += 1;
+                let scope = format!("{}-d{index}", self.id);
+                let stored = self.stored_checkpoint(context, index).await?;
+                if open.as_ref().is_none_or(|file| file.index != index) {
+                    if let Some((artifact, received)) =
+                        self.adopt_committed(context, &scope, &stored).await?
+                    {
+                        ready.commit(index, &artifact);
+                        receipt.committed.push(Committed {
+                            index,
+                            received,
+                            artifact,
+                        });
+                        if request.stop_after.contains(&index) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let stored = stored.checkpoint;
+                let mut file = match open.take() {
+                    Some(file) if file.index == index => file,
+                    Some(_) => return Err(error("download step resumed out of order")),
+                    None => OpenFile {
+                        index,
+                        // A retried step reuses the upload of a file it already finished.
+                        upload: match &stored {
+                            Some(stored) if stored.first == 1 => stored.upload.to_string(),
+                            _ => self.open_upload(context, &scope).await?,
+                        },
+                        cursor: download::Cursor::default(),
+                        digest: None,
+                        parts: Vec::new(),
+                        next: 1,
+                    },
+                };
+                let start = file.cursor.clone();
+                let allowed = if used == 0 {
+                    u64::from(request.parts)
+                } else {
+                    remaining / part_size
+                } as u16;
+                let end = file.next.saturating_add(allowed).min(10_001);
+                let part = self
+                    .download_range(
+                        context,
+                        (&nzb, &settings),
+                        index,
+                        file.next..end,
+                        (&scope, &file.upload),
+                        (file.cursor.clone(), prior, file.digest.clone()),
+                        (concurrent, download_only),
+                        stored,
+                    )
+                    .await?;
+                used = used.saturating_add(part.cursor.offset.saturating_sub(start.offset));
+                receipt.missing += part
+                    .cursor
+                    .missing_articles
+                    .saturating_sub(start.missing_articles);
+                for etag in std::iter::once(part.etag).chain(part.next_etags) {
+                    if let Some(etag) = etag {
+                        file.parts.push((file.next, etag));
+                    }
+                    file.next += 1;
+                }
+                file.cursor = part.cursor;
+                file.digest = part.digest;
+                if receipt.missing > request.missing_allowance {
+                    return Ok(receipt);
+                }
+                if download_only && file.cursor.partial {
+                    receipt.damaged = true;
+                    return Ok(receipt);
+                }
+                if !part.done {
+                    if file.next > 10_000 {
+                        return Err(error("file exceeds the R2 multipart part limit"));
+                    }
+                    receipt.open = Some(file);
+                    return Ok(receipt);
+                }
+                let received = file.cursor.received;
+                let artifact = self
+                    .commit_download(context, &nzb, index, scope, &file, prior + bytes)
+                    .await?;
+                // Direct Unpack and early publication may start on this file while the step
+                // continues. A replayed step signals the same file again from its receipt.
+                ready.commit(index, &artifact);
+                if !artifact.complete && parity_name(&artifact.name).is_none() {
+                    damaged = damaged.saturating_add(artifact.bytes.max(bytes).max(1));
+                }
+                receipt.committed.push(Committed {
+                    index,
+                    artifact,
+                    received,
+                });
+                if request.stop_after.contains(&index)
+                    || used >= budget
+                    || crate::meter::d1_queries() >= STEP_D1_BUDGET
+                    || request
+                        .damage_check
+                        .is_some_and(|due| damaged >= due.max(1))
+                {
+                    break;
+                }
             }
             Ok(receipt)
         })
         .await
     }
 
-    async fn commit_file(
+    /// Reads the file's progress row for this attempt: its download checkpoint and, once the
+    /// file is committed, its name and completeness.
+    async fn stored_checkpoint(&self, context: &Phase<'_>, number: usize) -> Result<StoredFile> {
+        #[derive(Deserialize)]
+        struct Row {
+            download_checkpoint: Option<String>,
+            name: Option<String>,
+            complete: Option<u8>,
+            done_bytes: Option<u64>,
+        }
+        let row: Option<Row> = context.db.sql(
+            "SELECT job_file_progress.download_checkpoint, job_file_progress.name,
+               job_file_progress.complete, job_file_progress.done_bytes
+             FROM job_file_progress
+             JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
+             WHERE job_id = ?1 AND file_id = ?2",
+            &[self.id.as_str().into(), (context.file_id(number) as u32).into()],
+        )?.first(None).await?;
+        let Some(row) = row else {
+            return Ok(StoredFile::default());
+        };
+        Ok(StoredFile {
+            checkpoint: row
+                .download_checkpoint
+                .as_deref()
+                .map(serde_json::from_str::<DownloadCheckpoint<'_>>)
+                .transpose()?
+                .map(DownloadCheckpoint::into_owned),
+            committed: row.complete.map(|complete| Adopted {
+                name: row.name.unwrap_or_default(),
+                complete: complete == 1,
+                received: row.done_bytes.unwrap_or_default(),
+            }),
+        })
+    }
+
+    /// A file committed by an earlier pipeline version, which cleared its checkpoint at commit.
+    /// Its staged object is adopted instead of opening a second upload for it.
+    async fn adopt_committed(
         &self,
+        context: &Phase<'_>,
+        scope: &str,
+        stored: &StoredFile,
+    ) -> Result<Option<(Artifact, u64)>> {
+        let (None, Some(adopted)) = (&stored.checkpoint, &stored.committed) else {
+            return Ok(None);
+        };
+        let Some(object) = context.store.0.head(download_key(scope)).await? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Artifact {
+                scope: scope.into(),
+                key: "file".into(),
+                name: adopted.name.clone(),
+                bytes: object.size(),
+                complete: adopted.complete,
+                digest: None,
+                landed_ms: Some(object.uploaded().as_millis()),
+            },
+            adopted.received,
+        )))
+    }
+
+    async fn open_upload(&self, context: &Phase<'_>, scope: &str) -> Result<String> {
+        let key = download_key(scope);
+        let journal = context.journal();
+        let tracked = context.db.sql(
+            "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
+            &[self.id.as_str().into(), key.as_str().into()],
+        )?.first::<String>(Some("upload_id")).await?;
+        if let Some(upload) = tracked {
+            return Ok(upload);
+        }
+        journal.track(&key, None).await.map_err(storage_error)?;
+        let upload = context.store.begin(&key).await.map_err(storage_error)?;
+        journal
+            .track(&key, Some(&upload))
+            .await
+            .map_err(storage_error)?;
+        Ok(upload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_range(
+        &self,
+        context: &Phase<'_>,
+        (index, settings): (&NzbDocument, &config::Settings),
         number: usize,
-        scope: String,
-        upload: &str,
-        progress: u64,
-        (cursor, digest): (download::Cursor, Option<checks::DigestCheckpoint>),
-        parts: &[Part],
-    ) -> Result<Option<Artifact>> {
-        self.phase("Downloading", async |context| {
-            let key = download_key(&scope);
-            let existing = context.store.0.head(&key).await?;
-            if let Some(object) = existing {
-                if object.size() != cursor.offset {
-                    return Err(error("staged file size does not match its checkpoint"));
-                }
-            } else if parts.is_empty() {
-                context
-                    .store
-                    .abort(&key, upload)
-                    .await
-                    .map_err(storage_error)?;
-                context.store.put_empty(&key).await.map_err(storage_error)?;
-            } else {
-                context
-                    .store
-                    .complete(&key, upload, parts)
-                    .await
-                    .map_err(storage_error)?;
+        parts: std::ops::Range<u16>,
+        multipart: (&str, &str),
+        (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
+        (concurrent, download_only): (bool, bool),
+        stored: Option<DownloadCheckpoint<'static>>,
+    ) -> Result<PartReceipt> {
+        let (scope, upload) = multipart;
+        let file = index
+            .files()
+            .get(number)
+            .ok_or_else(|| error("missing indexed file"))?;
+        let file_id = context.file_id(number);
+        let stored = stored.filter(|stored| stored.upload == upload && stored.first == parts.start);
+        let (mut part, mut receipt) = if let Some(stored) = stored {
+            let part = parts.start + 1 + stored.receipt.next_etags.len() as u16;
+            if part >= parts.end || stored.receipt.done {
+                return Ok(stored.receipt);
             }
-            let journal = context.journal();
-            journal.track(&key, None).await.map_err(storage_error)?;
-            let complete = cursor.meta.is_some() && !cursor.partial;
-            let name = cursor.meta.map(|meta| meta.name).unwrap_or_default();
-            let name = if name.is_empty() || !name.contains('.') {
-                let index = context.index().await?;
-                output_name(
-                    &name,
-                    index.files().get(number).map(|file| file.subject.as_str()),
-                )
-                .to_owned()
+            (part, stored.receipt)
+        } else {
+            (
+                parts.start,
+                PartReceipt {
+                    cursor,
+                    etag: None,
+                    next_etags: Vec::new(),
+                    done: false,
+                    digest,
+                },
+            )
+        };
+        let mut download = download::FileStream::new(
+            &self.env,
+            context,
+            file,
+            settings,
+            (receipt.cursor.clone(), prior, receipt.digest.clone()),
+            concurrent,
+        )?;
+        let name: String = subject_filename(&file.subject)
+            .unwrap_or(&file.subject)
+            .chars()
+            .take(240)
+            .collect();
+        let key = download_key(scope);
+        while part < parts.end {
+            // Commit the first part before prefetching articles belonging to
+            // later parts. A retry of a later part resumes from its journal.
+            let more_parts = if part == 1 {
+                0
             } else {
-                name
+                usize::from(parts.end - part - 1)
+            };
+            let (body, eof) = download.part(more_parts).await?;
+            let damaged = download_only && download.cursor.partial;
+            let etag = if body.is_empty() || damaged {
+                None
+            } else if context.cancel.is_cancelled() {
+                return Err(storage_error(nzb_storage::StorageError::Cancelled));
+            } else {
+                let etag = context
+                    .store
+                    .upload_part(&key, upload, part, &body)
+                    .await
+                    .map_err(storage_error)?;
+                crate::meter::processed(body.len() as u64);
+                Some(etag)
+            };
+            if part == parts.start {
+                receipt.etag = etag;
+            } else {
+                receipt.next_etags.push(etag);
+            }
+            (receipt.cursor, receipt.digest) = download.checkpoint();
+            receipt.done = eof || damaged;
+            let progress = crate::queue_files::FileProgress {
+                file_id,
+                position: number,
+                name: name.clone(),
+                posted_at: file.date,
+                bytes: file.total_bytes(),
+                done_bytes: receipt.cursor.received,
+                complete: damaged.then_some(0),
+            };
+            let next = DownloadCheckpoint {
+                upload: upload.into(),
+                first: parts.start,
+                receipt,
             };
             context
                 .db
-                .file_committed(&self.id, context.file_id(number), &name, complete, progress)
+                .file_progress(
+                    &self.id,
+                    &progress,
+                    prior + next.receipt.cursor.received,
+                    &serde_json::to_string(&next)?,
+                )
                 .await?;
-            Ok(Artifact {
-                scope,
-                key: "file".into(),
-                name,
-                bytes: cursor.offset,
-                complete,
-                digest: digest
-                    .filter(|_| complete)
-                    .map(checks::DigestCheckpoint::finish),
-            })
+            receipt = next.receipt;
+            if receipt.done {
+                break;
+            }
+            part += 1;
+        }
+        Ok(receipt)
+    }
+
+    /// Completes the staged upload. Safe to repeat: a finished upload is only checked. The
+    /// download checkpoint stays, so a retried step can find the finished upload again.
+    async fn commit_download(
+        &self,
+        context: &Phase<'_>,
+        index: &NzbDocument,
+        number: usize,
+        scope: String,
+        file: &OpenFile,
+        progress: u64,
+    ) -> Result<Artifact> {
+        let cursor = &file.cursor;
+        let key = download_key(&scope);
+        let existing = context.store.0.head(&key).await?;
+        // A retried commit keeps the time the file first landed.
+        let mut landed = None;
+        if let Some(object) = existing {
+            if object.size() != cursor.offset {
+                return Err(error("staged file size does not match its checkpoint"));
+            }
+            landed = Some(object.uploaded().as_millis());
+        } else if file.parts.is_empty() {
+            context
+                .store
+                .abort(&key, &file.upload)
+                .await
+                .map_err(storage_error)?;
+            context.store.put_empty(&key).await.map_err(storage_error)?;
+        } else {
+            let parts = file
+                .parts
+                .iter()
+                .map(|(number, etag)| Part {
+                    number: *number,
+                    etag: etag.clone(),
+                })
+                .collect::<Vec<_>>();
+            context
+                .store
+                .complete(&key, &file.upload, &parts)
+                .await
+                .map_err(storage_error)?;
+        }
+        let landed = landed.unwrap_or_else(crate::meter::now);
+        let journal = context.journal();
+        journal.track(&key, None).await.map_err(storage_error)?;
+        let complete = cursor.meta.is_some() && !cursor.partial;
+        let name = cursor
+            .meta
+            .as_ref()
+            .map(|meta| meta.name.clone())
+            .unwrap_or_default();
+        let name = if name.is_empty() || !name.contains('.') {
+            output_name(
+                &name,
+                index.files().get(number).map(|file| file.subject.as_str()),
+            )
+            .to_owned()
+        } else {
+            name
+        };
+        context
+            .db
+            .file_committed(&self.id, context.file_id(number), &name, complete, progress)
+            .await?;
+        Ok(Artifact {
+            scope,
+            key: "file".into(),
+            name,
+            bytes: cursor.offset,
+            complete,
+            digest: file
+                .digest
+                .clone()
+                .filter(|_| complete)
+                .map(checks::DigestCheckpoint::finish),
+            landed_ms: Some(landed),
         })
-        .await
     }
 
     async fn unrecoverable(
@@ -836,6 +1182,7 @@ impl Pipeline {
                                 bytes: result.bytes(),
                                 complete: true,
                                 digest: None,
+                                landed_ms: None,
                             },
                         );
                     }
@@ -1048,6 +1395,7 @@ impl Pipeline {
                         bytes: artifact.bytes(),
                         complete: true,
                         digest: None,
+                        landed_ms: None,
                     })
                     .collect();
                 crate::meter::processed(artifacts.iter().map(|artifact| artifact.bytes).sum());
@@ -1061,7 +1409,59 @@ impl Pipeline {
         .await
     }
 
-    async fn output(&self, scope: Option<&str>, singles: Vec<Artifact>) -> Result<Option<String>> {
+    /// Deletes every final object this job has published so far.
+    /// Deletes up to `WITHDRAW_PAGES` pages of this job's published objects. Once none remain,
+    /// it also removes the early-publication markers and the provisional output root, so the
+    /// regular path starts as if nothing had been published. Returns true when done.
+    async fn withdraw_published(&self) -> Result<Option<bool>> {
+        self.phase(WITHDRAW_PHASE, async |context| {
+            for _ in 0..WITHDRAW_PAGES {
+                if context.cancel.is_cancelled() {
+                    return Err(error("withdrawal cancelled"));
+                }
+                if !crate::coordinator::clean_outputs(context.env, context.db, context.id).await? {
+                    continue;
+                }
+                let prefix = format!("_staging/{}-verified", self.id);
+                let markers: Vec<String> = context
+                    .db
+                    .sql(
+                        "SELECT object_key FROM staging_uploads WHERE job_id = ?1
+                         AND substr(object_key, 1, length(?2)) = ?2",
+                        &[self.id.as_str().into(), prefix.as_str().into()],
+                    )?
+                    .all()
+                    .await?
+                    .results::<StagedKey>()?
+                    .into_iter()
+                    .map(|row| row.object_key)
+                    .collect();
+                let journal = context.journal();
+                for key in markers {
+                    context.store.0.delete(&key).await?;
+                    journal.forget(&key).await.map_err(storage_error)?;
+                }
+                context
+                    .db
+                    .sql(
+                        "UPDATE jobs SET output_prefix = NULL WHERE id = ?",
+                        &[self.id.as_str().into()],
+                    )?
+                    .run()
+                    .await?;
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .await
+    }
+
+    async fn output(
+        &self,
+        scope: Option<&str>,
+        singles: Vec<Artifact>,
+        landed: Option<u64>,
+    ) -> Result<Option<String>> {
         self.phase("Publishing", async |context| {
             let job = context
                 .db
@@ -1120,6 +1520,8 @@ impl Pipeline {
             let mut current_scope = String::new();
             let mut stage = None;
             for artifact in artifacts {
+                // A downloaded file is its own input; extracted files share their archive's.
+                crate::meter::inputs_landed(artifact.landed_ms.or(landed));
                 if current_scope != artifact.scope {
                     stage = Some(
                         StagingJob::resume(
@@ -1173,10 +1575,17 @@ impl PipelineRunner {
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
         let context = Observation::job("control", &id, "download pipeline");
-        let outcome =
-            observability::scope(Some(context.clone()), run(Pipeline { env, id }, &workflow))
-                .await
-                .and_then(|outcome| Ok(serde_wasm_bindgen::to_value(&outcome)?));
+        let pipeline = Pipeline {
+            env: env.clone(),
+            id: id.clone(),
+        };
+        let outcome = observability::scope(Some(context.clone()), async {
+            let outcome = run(pipeline, &workflow).await;
+            settle(&env, id.clone()).await;
+            outcome
+        })
+        .await
+        .and_then(|outcome| Ok(serde_wasm_bindgen::to_value(&outcome)?));
         match outcome {
             Ok(value) => {
                 context.finish(200);
@@ -1195,6 +1604,18 @@ impl PipelineRunner {
                 Err(worker::js_sys::Error::new(&message).into())
             }
         }
+    }
+}
+
+/// Tells the queue that this pipeline is returning, so its terminal status is picked up at once.
+/// Best effort: the regular queue tick still collects it if this is lost or slow.
+async fn settle(env: &Env, id: String) {
+    let notify = crate::coordinator::command(env, crate::coordinator::Command::Settle { id });
+    if !matches!(
+        select(pin!(notify), Delay::from(Duration::from_secs(2))).await,
+        Either::Left((Ok(_), _))
+    ) {
+        worker::console_warn!("Could not announce the pipeline exit");
     }
 }
 
@@ -1228,23 +1649,35 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let direct_destination = pp == 3 && sizes.first().is_some_and(|file| file.direct_destination);
     let settings = config::snapshot(&pipeline.env, &db, &pipeline.id).await?;
     let policy = settings.output;
-    let mut plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
+    let keep_parity = output_planning && policy.keep_parity;
+    let all_plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
         direct::plan(&sizes)
-            .into_iter()
-            .filter(|plan| {
-                archive_enabled(&policy, &plan.archive)
-                    && !(direct_destination
-                        && (!policy.deobfuscate || plan.archive.format == "zip"))
-            })
-            .collect()
     } else {
         Vec::new()
     };
-    let plans_empty = plans.is_empty();
-    let ready = Rc::new(direct::Ready::new(sizes.len()));
     let (mut primary, mut deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
         pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
     });
+    let verified_parity = primary
+        .iter()
+        .copied()
+        .filter(|&index| parity_name(&sizes[index].hint).is_some())
+        .collect::<Vec<_>>();
+    let early_publication = direct_destination
+        && !keep_parity
+        && !verified_parity.is_empty()
+        && early_publication(&sizes, &all_plans, &policy);
+    let mut plans = all_plans
+        .into_iter()
+        .filter(|plan| {
+            archive_enabled(&policy, &plan.archive)
+                && (early_publication
+                    || !(direct_destination
+                        && (!policy.deobfuscate || plan.archive.format == "zip")))
+        })
+        .collect::<Vec<_>>();
+    let plans_empty = plans.is_empty();
+    let ready = Rc::new(direct::Ready::new(sizes.len()));
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
@@ -1311,19 +1744,43 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         db.download_sample(&pipeline.id, 0, 0).await?;
         result
     };
-    let direct_unpack = direct::run(
-        &pipeline,
-        workflow,
-        ready.clone(),
-        plans,
-        output_planning,
-        policy.direct_unpack_concurrency,
-    );
-    let (downloaded, extracted) = futures_util::future::join(downloads, direct_unpack).await;
+    let direct_unpack = async {
+        if early_publication {
+            (
+                Vec::new(),
+                direct::publish_verified(
+                    &pipeline,
+                    workflow,
+                    ready.clone(),
+                    plans,
+                    verified_parity,
+                    sizes
+                        .iter()
+                        .map(|file| file.hint.to_ascii_lowercase())
+                        .collect(),
+                )
+                .await,
+            )
+        } else {
+            (
+                direct::run(
+                    &pipeline,
+                    workflow,
+                    ready.clone(),
+                    plans,
+                    output_planning,
+                    policy.direct_unpack_concurrency,
+                )
+                .await,
+                (Vec::new(), false),
+            )
+        }
+    };
+    let (downloaded, (extracted, (mut published, early_incomplete))) =
+        futures_util::future::join(downloads, direct_unpack).await;
     if !downloaded? {
         return Ok(cancelled);
     }
-    let keep_parity = output_planning && policy.keep_parity;
 
     let (files, verify_only) = if pp == 0 {
         let mut names = BTreeSet::new();
@@ -1523,10 +1980,57 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             stream_destination = static_names;
         }
     }
+    if early_incomplete
+        || !published.is_empty()
+            && !(stream_destination
+                && published.iter().all(|early| {
+                    archives
+                        .iter()
+                        .any(|archive| same_archive(archive, &early.archive))
+                }))
+    {
+        // Early publication stopped part way, or the verified download no longer matches what
+        // was published early: withdraw it all and publish through the regular path.
+        // Each step removes a bounded number of pages; every output fits in the rounds.
+        // Each step removes a bounded number of pages; these rounds cover every output, with
+        // one more to observe that none remain.
+        let rounds = publication::MAX_OUTPUTS.div_ceil(24 * WITHDRAW_PAGES) + 1;
+        let mut withdrawn = false;
+        for round in 0..rounds {
+            let Some(done) = step(workflow, &format!("withdraw early publication {round}"), {
+                let pipeline = pipeline.clone();
+                move || {
+                    let pipeline = pipeline.clone();
+                    async move { pipeline.withdraw_published().await }
+                }
+            })
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            if done {
+                withdrawn = true;
+                break;
+            }
+        }
+        if !withdrawn {
+            return Err(error("early publication could not be withdrawn"));
+        }
+        published.clear();
+    }
     if stream_destination {
-        let mut completed = Vec::new();
-        let mut output = None;
+        let mut completed = published
+            .iter()
+            .map(|early| early.scope.clone())
+            .collect::<Vec<_>>();
+        let mut output = published.last().map(|early| early.path.clone());
         for (position, archive) in archives.into_iter().enumerate() {
+            if published
+                .iter()
+                .any(|early| same_archive(&archive, &early.archive))
+            {
+                continue;
+            }
             let scope = format!("{}-destination{position}", pipeline.id);
             let Some(path) = step_with_timeout(
                 workflow,
@@ -1564,12 +2068,21 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         });
     }
     let mut scopes = Vec::with_capacity(archives.len());
+    // When each extracted archive's last volume landed, for the first-file lag.
+    let mut scope_landed = Vec::with_capacity(archives.len());
     for (position, archive) in archives.into_iter().enumerate() {
+        let landed = archive
+            .volumes
+            .iter()
+            .map(|volume| volume.landed_ms)
+            .max()
+            .flatten();
         if let Some((_, scope)) = extracted
             .iter()
             .find(|(candidate, _)| candidate == &archive)
         {
             scopes.push(scope.clone());
+            scope_landed.push(landed);
             continue;
         }
         let scope = format!("{}-unpack{position}", pipeline.id);
@@ -1599,6 +2112,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         };
         if unpacked && !verify_only {
             scopes.push(scope);
+            scope_landed.push(landed);
         } else if !unpacked
             && matches!(policy.password_action, crate::output::PasswordAction::Pause)
         {
@@ -1689,34 +2203,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         else {
             return Ok(cancelled);
         };
-        match prepared {
-            publication::Publication::Ready => {}
-            publication::Publication::Cancelled => return Ok(cancelled),
-            publication::Publication::NestedRejected => {
-                return Err(crate::runtime::checkpoint_failure(
-                    "prepare publication",
-                    error("A nested NZB could not be queued because it duplicates another job"),
-                ))
-            }
-            publication::Publication::Resubmitted(nested_jobs) => {
-                return Ok(Outcome {
-                    nested_jobs,
-                    download_bytes: Some(state.bytes),
-                    ..cancelled
-                });
-            }
-            publication::Publication::Hold(hold) => {
-                return Ok(Outcome {
-                    hold: Some(hold),
-                    ..cancelled
-                })
-            }
-            publication::Publication::Abort => {
-                return Ok(Outcome {
-                    discard: true,
-                    ..cancelled
-                })
-            }
+        if let Some(outcome) = prepared_outcome(prepared, state.bytes)? {
+            return Ok(outcome);
         }
     }
     let Some(mut output) = step_with_timeout(workflow, "publish standalone files", "7 days", {
@@ -1726,9 +2214,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             async move {
                 if output_planning {
                     let scope = publication::scope(&pipeline.id, 0);
-                    pipeline.output(Some(&scope), Vec::new()).await
+                    pipeline.output(Some(&scope), Vec::new(), None).await
                 } else {
-                    pipeline.output(None, singles).await
+                    pipeline.output(None, singles, None).await
                 }
             }
         }
@@ -1737,7 +2225,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     else {
         return Ok(cancelled);
     };
-    for (position, scope) in scopes.into_iter().enumerate() {
+    for (position, (scope, landed)) in scopes.into_iter().zip(scope_landed).enumerate() {
         let Some(path) = step_with_timeout(
             workflow,
             &format!("publish archive {position}"),
@@ -1752,7 +2240,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         } else {
                             scope
                         };
-                        pipeline.output(Some(&scope), Vec::new()).await
+                        pipeline.output(Some(&scope), Vec::new(), landed).await
                     }
                 }
             },
@@ -1771,6 +2259,70 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         nested_jobs: 0,
         repair_failure: None,
     })
+}
+
+/// Maps a publication plan that stops before publishing to the job outcome. `None` means the
+/// plan is ready to publish.
+fn prepared_outcome(
+    prepared: publication::Publication,
+    download_bytes: u64,
+) -> Result<Option<Outcome>> {
+    let cancelled = Outcome::default();
+    Ok(Some(match prepared {
+        publication::Publication::Ready => return Ok(None),
+        publication::Publication::Cancelled => cancelled,
+        publication::Publication::NestedRejected => {
+            return Err(crate::runtime::checkpoint_failure(
+                "prepare publication",
+                error("A nested NZB could not be queued because it duplicates another job"),
+            ))
+        }
+        publication::Publication::Resubmitted(nested_jobs) => Outcome {
+            nested_jobs,
+            download_bytes: Some(download_bytes),
+            ..cancelled
+        },
+        publication::Publication::Hold(hold) => Outcome {
+            hold: Some(hold),
+            ..cancelled
+        },
+        publication::Publication::Abort => Outcome {
+            discard: true,
+            ..cancelled
+        },
+    }))
+}
+
+/// An early publication stands only for the identical archive: same prefix, format and staged
+/// volumes in order. A repaired or regrouped archive differs.
+fn same_archive(left: &Archive, right: &Archive) -> bool {
+    left == right
+}
+
+/// Early publication needs a job whose files are all PAR2 files or volumes of planned
+/// archives, so the verified file set cannot add standalone files or regroup volumes.
+fn early_publication(
+    sizes: &[FilePlan],
+    plans: &[direct::PlannedArchive],
+    policy: &crate::output::Policy,
+) -> bool {
+    let planned = plans
+        .iter()
+        .flat_map(|plan| plan.indices.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let single_rar = plans
+        .iter()
+        .filter(|plan| plan.archive.format == "rar" && plan.indices.len() == 1)
+        .count();
+    !plans.is_empty()
+        && plans.len() <= MAX_EARLY_ARCHIVES
+        && single_rar < 2
+        && plans.iter().all(|plan| {
+            archive_enabled(policy, &plan.archive)
+                && (!policy.deobfuscate || plan.archive.format == "zip")
+        })
+        && (0..sizes.len())
+            .all(|index| planned.contains(&index) || parity_name(&sizes[index].hint).is_some())
 }
 
 #[derive(Default)]
@@ -1808,6 +2360,10 @@ impl Completion {
         }
     }
 
+    fn remaining(&self) -> usize {
+        self.allowed_missing.saturating_sub(self.missing)
+    }
+
     fn record(&mut self, missing: usize) -> Result<()> {
         self.missing += missing;
         if self.missing > self.allowed_missing {
@@ -1823,7 +2379,7 @@ async fn download_batch(
     pipeline: &Pipeline,
     workflow: &WorkflowStep,
     files: &[FilePlan],
-    ready: &direct::Ready,
+    ready: &Rc<direct::Ready>,
     state: &mut DownloadState,
     batch: Batch<'_>,
 ) -> Result<bool> {
@@ -1837,118 +2393,46 @@ async fn download_batch(
         completion,
         mut pause_after,
     } = batch;
-    for (position, &index) in order.iter().enumerate() {
-        let file = &files[index];
-        let offset = state.offset;
-        let scope = format!("{}-d{index}", pipeline.id);
-        let Some(upload) = step(workflow, &format!("open file {index}"), {
-            let (pipeline, scope) = (pipeline.clone(), scope.clone());
-            move || {
-                let (pipeline, scope) = (pipeline.clone(), scope.clone());
-                async move { pipeline.start_file(&scope).await }
-            }
-        })
-        .await?
-        else {
-            return Ok(false);
+    let mut position = 0;
+    let mut open: Option<OpenFile> = None;
+    while position < order.len() {
+        if state.steps >= MAX_DOWNLOAD_STEPS {
+            return Err(error("NZB exceeds the workflow step budget"));
+        }
+        let first = order[position];
+        let grouped = files[first].grouped_download;
+        let mut request = StepRequest {
+            files: Vec::new(),
+            open: open.take(),
+            stop_after: pause_after.keys().copied().collect(),
+            parts: if grouped { PARTS_PER_STEP } else { 1 },
+            damage_check: (early_recovery && !abort_download_only)
+                .then(|| check_after.saturating_sub(damaged_bytes)),
+            missing_allowance: completion.remaining(),
         };
-        let mut cursor = download::Cursor::default();
-        let mut digest = None;
-        let mut parts = Vec::new();
-        let mut part = 1u16;
-        let width = if file.grouped_download {
-            PARTS_PER_STEP
-        } else {
-            1
-        };
-        loop {
-            let budget = MAX_DOWNLOAD_STEPS.saturating_sub(state.steps);
-            if budget == 0 {
-                return Err(error("NZB exceeds the workflow step budget"));
-            }
-            let end = part + (10_001 - part).min(width).min(budget as u16);
-            let name = if file.grouped_download {
-                format!("download file {index} parts from {part}")
-            } else {
-                format!("download file {index} part {part}")
-            };
-            // Low limits and scheduled pauses can extend the wall time of a multipart step.
-            let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
-                let (pipeline, scope, upload, cursor, digest) = (
-                    pipeline.clone(),
-                    scope.clone(),
-                    upload.clone(),
-                    cursor.clone(),
-                    digest.clone(),
-                );
-                move || {
-                    let (pipeline, scope, upload, cursor, digest) = (
-                        pipeline.clone(),
-                        scope.clone(),
-                        upload.clone(),
-                        cursor.clone(),
-                        digest.clone(),
-                    );
-                    async move {
-                        pipeline
-                            .download_parts(
-                                index,
-                                part..end,
-                                (&scope, &upload),
-                                (cursor, offset, digest),
-                                concurrent,
-                                abort_download_only,
-                            )
-                            .await
-                    }
-                }
-            })
-            .await?
-            else {
-                return Ok(false);
-            };
-            completion
-                .record(receipt.cursor.missing_articles - cursor.missing_articles)
-                .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
-            cursor = receipt.cursor;
-            digest = receipt.digest;
-            if abort_download_only && cursor.partial {
-                return Err(crate::runtime::checkpoint_failure(
-                    &name,
-                    error("Download has missing or damaged articles and recovery is disabled"),
-                ));
-            }
-            for etag in std::iter::once(receipt.etag).chain(receipt.next_etags) {
-                if let Some(etag) = etag {
-                    parts.push(Part { number: part, etag });
-                }
-                part += 1;
-                state.steps += 1;
-            }
-            if receipt.done {
+        let mut offset = state.offset;
+        for &index in &order[position..] {
+            if request.files.len() == if grouped { MAX_FILES_PER_STEP } else { 1 }
+                || (index != first && !files[index].grouped_download)
+            {
                 break;
             }
-            if part > 10_000 {
-                return Err(error("file exceeds the R2 multipart part limit"));
+            request.files.push((index, offset, files[index].bytes));
+            offset += files[index].bytes;
+            if pause_after.contains_key(&index) {
+                break;
             }
         }
-        state.bytes = state.bytes.saturating_add(cursor.received);
-        let offset = offset + file.bytes;
-        state.offset = offset;
-        let Some(artifact) = step(workflow, &format!("commit file {index}"), {
-            let pipeline = pipeline.clone();
+        let part = request.open.as_ref().map_or(1, |file| file.next);
+        // Low limits and scheduled pauses can extend the wall time of a multipart step.
+        let name = format!("download from file {first} part {part}");
+        let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
+            let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
             move || {
-                let (pipeline, scope, upload, cursor, digest, parts) = (
-                    pipeline.clone(),
-                    scope.clone(),
-                    upload.clone(),
-                    cursor.clone(),
-                    digest.clone(),
-                    parts.clone(),
-                );
+                let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
                 async move {
                     pipeline
-                        .commit_file(index, scope, &upload, offset, (cursor, digest), &parts)
+                        .download_step(&request, &ready, (concurrent, abort_download_only))
                         .await
                 }
             }
@@ -1957,22 +2441,51 @@ async fn download_batch(
         else {
             return Ok(false);
         };
-        ready.commit(index, &artifact);
-        let incomplete = !artifact.complete && parity_name(&artifact.name).is_none();
-        if incomplete {
-            damaged_bytes = damaged_bytes.saturating_add(artifact.bytes.max(file.bytes).max(1));
+        state.steps += 1;
+        completion
+            .record(receipt.missing)
+            .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
+        if receipt.damaged {
+            return Err(crate::runtime::checkpoint_failure(
+                &name,
+                error("Download has missing or damaged articles and recovery is disabled"),
+            ));
         }
-        state.artifacts.push(artifact);
-        if early_recovery && !abort_download_only && incomplete && damaged_bytes >= check_after {
-            // Check the first damaged file, then wait for the damaged byte count to
-            // double so rereading previous files stays linear in downloaded bytes.
-            check_after = damaged_bytes.saturating_mul(2);
+        let mut check = None;
+        let mut resume = None;
+        for Committed {
+            index,
+            artifact,
+            received,
+        } in receipt.committed
+        {
+            state.bytes = state.bytes.saturating_add(received);
+            state.offset += files[index].bytes;
+            ready.commit(index, &artifact);
+            let incomplete = !artifact.complete && parity_name(&artifact.name).is_none();
+            if incomplete {
+                damaged_bytes =
+                    damaged_bytes.saturating_add(artifact.bytes.max(files[index].bytes).max(1));
+                if early_recovery && !abort_download_only && damaged_bytes >= check_after {
+                    // Check the first damaged file, then wait for the damaged byte count to
+                    // double so rereading previous files stays linear in downloaded bytes.
+                    check_after = damaged_bytes.saturating_mul(2);
+                    check = Some(index);
+                }
+            }
+            state.artifacts.push(artifact);
+            position += 1;
+            resume = pause_after.remove(&index);
+        }
+        open = receipt.open;
+        if let Some(index) = check {
+            let offset = state.offset;
             let name = format!("check recovery after file {index}");
             let failure = step(workflow, &name, {
                 let (pipeline, downloads, remaining) = (
                     pipeline.clone(),
                     state.artifacts.clone(),
-                    order[position + 1..].to_vec(),
+                    order[position..].to_vec(),
                 );
                 move || {
                     let (pipeline, downloads, remaining) =
@@ -1993,7 +2506,7 @@ async fn download_batch(
                 return Err(crate::runtime::checkpoint_failure(&name, error(failure)));
             }
         }
-        if let Some(resume) = pause_after.remove(&index) {
+        if let Some(resume) = resume {
             let _ = resume.await;
         }
     }

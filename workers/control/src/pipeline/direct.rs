@@ -58,7 +58,7 @@ impl Ready {
 
 pub(super) struct PlannedArchive {
     pub(super) archive: Archive,
-    indices: Vec<usize>,
+    pub(super) indices: Vec<usize>,
     resume_download: Option<oneshot::Sender<()>>,
 }
 
@@ -74,6 +74,7 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
             bytes: 0,
             complete: false,
             digest: None,
+            landed_ms: None,
         })
     });
     let (archives, _) = group_archives(hints.collect());
@@ -237,4 +238,109 @@ pub(super) async fn run(
         .filter_map(std::future::ready)
         .collect()
         .await
+}
+
+/// An archive published to the final destination while the job was still downloading.
+pub(super) struct Published {
+    pub(super) archive: Archive,
+    pub(super) scope: String,
+    pub(super) path: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+enum Early {
+    Published(String),
+    /// Not provably intact yet; nothing was written.
+    Skipped,
+    /// Publication started but did not finish, so the destination may hold part of it.
+    Incomplete,
+}
+
+/// Streams each planned archive to the final destination as soon as all of its volumes have
+/// landed and match the job's PAR2 descriptions. Archives are published in plan order so name
+/// collisions are checked against every earlier archive. An archive that is not provably
+/// intact is left to the regular path after PAR2 verification and repair. Returns the
+/// published archives and whether any publication stopped part way; the caller then withdraws
+/// everything published early.
+pub(super) async fn publish_verified(
+    pipeline: &Pipeline,
+    workflow: &WorkflowStep,
+    files: Rc<Ready>,
+    plans: Vec<PlannedArchive>,
+    parity: Vec<usize>,
+    job_files: std::collections::BTreeSet<String>,
+) -> (Vec<Published>, bool) {
+    let parity = Rc::new(parity);
+    let job_files = Rc::new(job_files);
+    let mut published: Vec<Published> = Vec::new();
+    for (number, plan) in plans.into_iter().enumerate() {
+        let plan = Rc::new(plan);
+        let scope = format!("{}-verified{number}", pipeline.id);
+        let completed = published
+            .iter()
+            .map(|entry| entry.scope.clone())
+            .collect::<Vec<_>>();
+        let early = step(workflow, &format!("publish verified archive {number}"), {
+            let (pipeline, files, plan, parity, scope, job_files) = (
+                pipeline.clone(),
+                files.clone(),
+                plan.clone(),
+                parity.clone(),
+                scope.clone(),
+                job_files.clone(),
+            );
+            move || {
+                let (pipeline, files, plan, parity, scope, completed, job_files) = (
+                    pipeline.clone(),
+                    files.clone(),
+                    plan.clone(),
+                    parity.clone(),
+                    scope.clone(),
+                    completed.clone(),
+                    job_files.clone(),
+                );
+                async move {
+                    let Some(archive) = plan.ready_archive(&files).await else {
+                        return Ok(Early::Skipped);
+                    };
+                    let mut indexes = Vec::new();
+                    for &index in parity.iter() {
+                        indexes.extend(files.wait(index).await);
+                    }
+                    // Early publication never fails a job the regular path could finish.
+                    Ok(
+                        match pipeline
+                            .publish_verified(&scope, &archive, &indexes, &completed, &job_files)
+                            .await
+                        {
+                            Ok(Some(Some(path))) => Early::Published(path),
+                            Ok(Some(None)) => Early::Skipped,
+                            // Cancelled or failed after the checks: output may be partial.
+                            Ok(None) | Err(_) => {
+                                worker::console_warn!(
+                                    "Could not finish publishing a verified archive early"
+                                );
+                                Early::Incomplete
+                            }
+                        },
+                    )
+                }
+            }
+        })
+        .await
+        .unwrap_or(Early::Incomplete);
+        match early {
+            Early::Skipped => {}
+            Early::Published(path) => match plan.ready_archive(&files).await {
+                Some(archive) => published.push(Published {
+                    archive,
+                    scope,
+                    path,
+                }),
+                None => return (published, true),
+            },
+            Early::Incomplete => return (published, true),
+        }
+    }
+    (published, false)
 }

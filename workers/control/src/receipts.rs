@@ -45,10 +45,14 @@ pub async fn record_step(
         Db::new(env)?
             .sql(
                 "INSERT INTO job_stage_receipts (job_id, attempt, stage, steps, failed_steps, bytes, wall_ms,
-                   d1_queries, service_calls, wire_bytes, wire_ms, first_ms, last_ms, first_output_ms)
-                 SELECT id, attempt, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM jobs
+                   d1_queries, service_calls, wire_bytes, wire_ms, first_ms, last_ms, first_output_ms,
+                   first_output_lag_ms)
+                 SELECT id, attempt, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?14 FROM jobs
                  WHERE id = ?1 AND attempt = ?13
                  ON CONFLICT (job_id, attempt, stage) DO UPDATE SET
+                   first_output_lag_ms = CASE WHEN excluded.first_output_ms IS NOT NULL
+                     AND (first_output_ms IS NULL OR excluded.first_output_ms < first_output_ms)
+                     THEN excluded.first_output_lag_ms ELSE first_output_lag_ms END,
                    steps = steps + 1, failed_steps = failed_steps + excluded.failed_steps,
                    bytes = bytes + excluded.bytes, wall_ms = wall_ms + excluded.wall_ms,
                    d1_queries = d1_queries + excluded.d1_queries,
@@ -75,6 +79,10 @@ pub async fn record_step(
                         .get()
                         .map_or(JsValue::NULL, |at| (at as f64).into()),
                     meter.attempt.get().into(),
+                    meter
+                        .first_output_lag_ms
+                        .get()
+                        .map_or(JsValue::NULL, |lag| (lag as f64).into()),
                 ],
             )?
             .run()
@@ -178,6 +186,7 @@ pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64
                 number(&receipt["totals"]["steps"]),
                 number(&receipt["totals"]["failed_steps"]),
                 f64::from(job.attempt),
+                receipt["first_file_lag_ms"].as_f64().unwrap_or(-1.0),
             ])
             .write_to(&metrics)
     };

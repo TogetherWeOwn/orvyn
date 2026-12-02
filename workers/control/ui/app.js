@@ -827,8 +827,11 @@ function jobRow(job, history, paused, columns) {
         }
       }
       actions.append(jobAction("Cancel", "delete", job, false));
-      if (job.running && job.post_processing > 0 && !job.output_prefix && [
+      // Early publication sets the output root before post-processing; final publication
+      // fixes it while the job prepares output.
+      if (job.running && job.post_processing > 0 && (!job.output_prefix || job.phase !== "Preparing output") && [
         "Waiting for post-processing", "Verifying and repairing", "Extracting archives", "Preparing output",
+        "Withdrawing early output",
       ].includes(job.phase)) {
         actions.append(jobAction("Cancel post-processing", "cancel_pp", job, false));
       }

@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 use worker::Result;
 
 use super::{
-    manifest_key, storage_error, Archive, Artifact, Hold, Phase, Pipeline, MAX_INDEX, MAX_MANIFEST,
+    checks, manifest_key, storage_error, Archive, Artifact, Hold, Phase, Pipeline, MAX_INDEX,
+    MAX_MANIFEST,
 };
 use crate::{
     api::{self, Params},
@@ -121,23 +122,53 @@ impl Pipeline {
         self.phase("Preparing output", async |context| {
             let settings = context.settings()?;
             for archive in archives {
-                let mut volumes = Vec::new();
-                for artifact in &archive.volumes {
-                    volumes.push(context.open(artifact).await?);
-                }
-                let volumes = volumes.iter().collect::<Vec<_>>();
-                let Ok(paths) =
-                    nzb_unpack::zip_paths(&context.store, &volumes, &context.cancel).await
-                else {
-                    return Ok(false);
-                };
-                if paths.iter().any(|path| {
-                    !settings.output.rename_ignored(path) && opaque(output::stem_ext(path).0)
-                }) {
+                if !zip_names_are_static(context, &settings.output, archive).await? {
                     return Ok(false);
                 }
             }
             Ok(true)
+        })
+        .await
+    }
+
+    /// Publishes an archive whose volumes all match the job's PAR2 descriptions before the
+    /// rest of the job has downloaded. Returns `None` inside the option when the archive is not
+    /// provably intact or its final names are not known yet; the regular path then handles it.
+    pub(super) async fn publish_verified(
+        &self,
+        scope: &str,
+        archive: &Archive,
+        parity: &[Artifact],
+        completed: &[String],
+        job_files: &BTreeSet<String>,
+    ) -> Result<Option<Option<String>>> {
+        self.phase("Publishing", async |context| {
+            let settings = context.settings()?;
+            if !checks::volumes_match_parity(
+                self,
+                context,
+                &settings.output,
+                archive,
+                parity,
+                job_files,
+            )
+            .await?
+                || (settings.output.deobfuscate
+                    && !zip_names_are_static(context, &settings.output, archive).await?)
+            {
+                return Ok(None);
+            }
+            // Journal the scope before any destination write: it marks the job as publishing
+            // early, which keeps post-processing cancellation available, and its manifest key
+            // is removed with the rest of staging.
+            context
+                .journal()
+                .track(&manifest_key(scope), None)
+                .await
+                .map_err(storage_error)?;
+            self.destination_sink(context, &settings, scope, archive, completed)
+                .await
+                .map(Some)
         })
         .await
     }
@@ -149,12 +180,35 @@ impl Pipeline {
         completed: &[String],
     ) -> Result<Option<String>> {
         self.phase("Publishing", async |context| {
+            let settings = context.settings()?;
+            self.destination_sink(context, &settings, scope, archive, completed)
+                .await
+        })
+        .await
+    }
+
+    async fn destination_sink(
+        &self,
+        context: &Phase<'_>,
+        settings: &config::Settings,
+        scope: &str,
+        archive: &Archive,
+        completed: &[String],
+    ) -> Result<String> {
+        crate::meter::inputs_landed(
+            archive
+                .volumes
+                .iter()
+                .map(|volume| volume.landed_ms)
+                .max()
+                .flatten(),
+        );
+        {
             let job = context
                 .db
                 .job(context.id)
                 .await?
                 .ok_or_else(|| error("missing job"))?;
-            let settings = context.settings()?;
             let policy = &settings.output;
             let root = job.output_prefix.unwrap_or_else(|| {
                 root_path(
@@ -287,8 +341,7 @@ impl Pipeline {
                 "{}/{root}",
                 settings.completed_path.trim_end_matches('/')
             ))
-        })
-        .await
+        }
     }
 
     pub(super) async fn prepare_output(
@@ -662,6 +715,24 @@ async fn rename(
         artifact.name = policy.file_path(folder, companion.as_deref().unwrap_or(stem), ext);
     }
     Ok(())
+}
+
+async fn zip_names_are_static(
+    context: &Phase<'_>,
+    policy: &Policy,
+    archive: &Archive,
+) -> Result<bool> {
+    let mut volumes = Vec::new();
+    for artifact in &archive.volumes {
+        volumes.push(context.open(artifact).await?);
+    }
+    let volumes = volumes.iter().collect::<Vec<_>>();
+    let Ok(paths) = nzb_unpack::zip_paths(&context.store, &volumes, &context.cancel).await else {
+        return Ok(false);
+    };
+    Ok(!paths
+        .iter()
+        .any(|path| !policy.rename_ignored(path) && opaque(output::stem_ext(path).0)))
 }
 
 fn opaque(stem: &str) -> bool {
