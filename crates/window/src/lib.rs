@@ -10,7 +10,7 @@ pub use history::{FRAGMENT_BYTES, MAX_FRAGMENTS};
 
 pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WINDOW_BYTES: usize = 1024 * 1024 * 1024;
-const CACHE_PAGES: usize = 8;
+const CACHE_PAGES: usize = 4;
 pub const CACHE_BYTES: usize = CACHE_PAGES * PAGE_BYTES;
 // History deferred before one batched fragment read.
 const BATCH_BYTES: usize = 2 * PAGE_BYTES;
@@ -71,6 +71,7 @@ pub struct PagedWindow {
     store: Box<dyn PageStore>,
     // The most recently accessed page stays at index zero.
     cache: Vec<Page>,
+    capacity: usize,
     pending_spill: Option<Page>,
     written: Vec<bool>,
     failure: Option<io::Error>,
@@ -89,11 +90,19 @@ impl PagedWindow {
             len,
             store,
             cache: Vec::with_capacity(CACHE_PAGES),
+            capacity: CACHE_PAGES,
             pending_spill: None,
             written: vec![false; len.div_ceil(PAGE_BYTES)],
             failure: None,
             history: None,
         })
+    }
+
+    /// Keep `pages` resident pages instead of `CACHE_BYTES`. Callers that
+    /// budget several windows in one isolate keep the default.
+    pub fn with_cache_pages(mut self, pages: usize) -> Self {
+        self.capacity = pages.max(1);
+        self
     }
 
     pub fn with_batched_history(mut self) -> Self {
@@ -166,7 +175,7 @@ impl PagedWindow {
             return Ok(());
         }
         let queued = self.pending_spill.take_if(|page| page.index == index);
-        let spare = if self.cache.len() == CACHE_PAGES {
+        let spare = if self.cache.len() >= self.capacity {
             let page = self.cache.pop().expect("full page cache");
             if page.dirty {
                 self.spill(page)?
@@ -613,7 +622,7 @@ impl PagedWindow {
     fn source(&self, index: usize) -> Source {
         let page = index * FRAGMENT_BYTES / PAGE_BYTES;
         let within = index * FRAGMENT_BYTES % PAGE_BYTES;
-        let evicted = (self.cache.len() + BATCH_PAGES).saturating_sub(CACHE_PAGES);
+        let evicted = (self.cache.len() + BATCH_PAGES).saturating_sub(self.capacity);
         let safe = &self.cache[..self.cache.len() - evicted.min(self.cache.len())];
         if safe
             .iter()
@@ -734,7 +743,16 @@ impl PagedWindow {
                 done += count;
                 continue;
             }
-            if let Err(error) = self.fetch_fragments(&[index]) {
+            // Fetch the rest of a cold read in the same request.
+            let last = (offset + out.len()).div_ceil(FRAGMENT_BYTES);
+            let indices: Vec<_> = std::iter::once(index)
+                .chain(
+                    (index + 1..last)
+                        .filter(|&next| matches!(self.source(next), Source::Fetch))
+                        .take(MAX_FRAGMENTS - 1),
+                )
+                .collect();
+            if let Err(error) = self.fetch_fragments(&indices) {
                 self.failure = Some(error);
                 return;
             }
@@ -959,7 +977,9 @@ mod tests {
         let pages = CACHE_PAGES * 2 + 3;
         let len = pages * PAGE_BYTES;
         for (seed, batched) in [(1, true), (2, true), (3, true), (4, false)] {
-            let mut window = PagedWindow::new(len, Box::<FullPages>::default()).unwrap();
+            let mut window = PagedWindow::new(len, Box::<FullPages>::default())
+                .unwrap()
+                .with_cache_pages(CACHE_PAGES * (1 + seed as usize % 2));
             if batched {
                 window = window.with_batched_history();
             }
@@ -1046,6 +1066,25 @@ mod tests {
         window.read(0, &mut out);
         assert_eq!(out[..8], [9; 8]);
         assert_eq!(out[8..], [1; 50]);
+        assert_eq!(batches.load(Ordering::Relaxed), 1);
+        assert!(window.status().is_ok());
+    }
+
+    #[test]
+    fn a_cold_read_fetches_its_fragments_together() {
+        use std::sync::atomic::Ordering;
+
+        let store = FullPages::default();
+        let batches = store.fragment_reads.clone();
+        let pages = CACHE_PAGES * 3;
+        let mut window = PagedWindow::new(PAGE_BYTES * pages, Box::new(store))
+            .unwrap()
+            .with_batched_history();
+        lap(&mut window, pages, 1);
+        window.checkpoint().unwrap();
+        let mut out = vec![0; 1024 * 1024];
+        window.read(PAGE_BYTES / 2, &mut out);
+        assert!(out.iter().all(|&byte| byte == 1));
         assert_eq!(batches.load(Ordering::Relaxed), 1);
         assert!(window.status().is_ok());
     }

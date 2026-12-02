@@ -7,6 +7,7 @@ pub const MAX_FRAGMENTS: usize = 1024;
 const FRAGMENTS_PER_PAGE: usize = PAGE_BYTES / FRAGMENT_BYTES;
 const CACHE_FRAGMENTS: usize = 16 * 1024 * 1024 / FRAGMENT_BYTES;
 const NO_SLOT: u16 = u16::MAX;
+const FREED: usize = usize::MAX;
 
 pub(crate) enum Operation {
     Literals {
@@ -109,10 +110,12 @@ impl History {
             generation,
             bytes,
         };
+        // A refreshed fragment moves to the newest slot, so the rest of a
+        // batch cannot recycle it.
         let current = self.slots[index];
         if current != NO_SLOT {
-            self.fragments[current as usize] = fragment;
-            return;
+            self.fragments[current as usize].index = FREED;
+            self.slots[index] = NO_SLOT;
         }
         let mut slot = self.next_slot;
         // At most MAX_FRAGMENTS are pinned and CACHE_FRAGMENTS is larger.
@@ -122,7 +125,10 @@ impl History {
         if slot == self.fragments.len() {
             self.fragments.push(fragment);
         } else {
-            self.slots[self.fragments[slot].index] = NO_SLOT;
+            let evicted = self.fragments[slot].index;
+            if evicted != FREED {
+                self.slots[evicted] = NO_SLOT;
+            }
             self.fragments[slot] = fragment;
         }
         self.slots[index] = slot as u16;

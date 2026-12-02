@@ -19,6 +19,7 @@ use crate::{
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, PART_SIZE};
 
 const SLICE_BYTES: u64 = 64 * 1024 * 1024;
+const SLICE_CACHE_PAGES: usize = 8;
 // Each chunk suspends the decoder once to hand output to the multipart writer.
 const OUTPUT_CHUNK: usize = 1024 * 1024;
 const MIN_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
@@ -320,7 +321,13 @@ fn decode(
         verified: verified_input,
         crc: Hasher::new_with_initial(input_crc32),
     };
-    let allocator = window::RarAllocator(window::factory(bridge.clone(), batches));
+    // The resumable extractor decodes a single member, so its one window can
+    // use a larger page cache than the per-coder default.
+    let allocator = window::RarAllocator(window::factory_with_pages(
+        bridge.clone(),
+        batches,
+        Some(SLICE_CACHE_PAGES),
+    ));
     let mut limits = Limits::default();
     limits.max_dict_size = 0;
     let limits = limits
