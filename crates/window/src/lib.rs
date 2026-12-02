@@ -54,6 +54,9 @@ struct Page {
     // writes history sequentially, so a page it wraps into need not be read
     // until something asks for its older tail.
     fresh: usize,
+    // Batched history copied fragments from this resident page, so a later
+    // write must invalidate them.
+    shared: bool,
     bytes: Vec<u8>,
 }
 
@@ -157,6 +160,9 @@ impl PagedWindow {
             } else if !page.holds(end) {
                 self.complete(0)?;
             }
+            if write {
+                self.modify();
+            }
             return Ok(());
         }
         let queued = self.pending_spill.take_if(|page| page.index == index);
@@ -195,6 +201,7 @@ impl PagedWindow {
                 bytes,
                 dirty: false,
                 fresh,
+                shared: false,
             },
         );
         Ok(())
@@ -214,6 +221,15 @@ impl PagedWindow {
         let index = page.index;
         self.invalidate(index);
         Ok(())
+    }
+
+    /// Invalidate fragments copied from the active page before it changes.
+    fn modify(&mut self) {
+        let page = &mut self.cache[0];
+        if std::mem::take(&mut page.shared) {
+            let index = page.index;
+            self.invalidate(index);
+        }
     }
 
     /// Extend the rewritten prefix of the active page.
@@ -314,6 +330,7 @@ impl PagedWindow {
             .first()
             .is_some_and(|cached| cached.index == page && offset % PAGE_BYTES < cached.fresh)
         {
+            self.modify();
             self.cache[0].bytes[offset % PAGE_BYTES] = byte;
             self.cache[0].dirty = true;
         } else {
@@ -476,6 +493,7 @@ impl PagedWindow {
             return false;
         }
         self.grow(dest + len);
+        self.modify();
         let page = &mut self.cache[0];
         page.bytes.copy_within(source..source + first, dest);
         if first == 1 && len > 1 {
@@ -572,14 +590,14 @@ impl PagedWindow {
                 Source::Copy => {
                     let start = index * FRAGMENT_BYTES % PAGE_BYTES;
                     let page = index * FRAGMENT_BYTES / PAGE_BYTES;
-                    let bytes = self
+                    let resident = self
                         .cache
-                        .iter()
-                        .chain(self.pending_spill.iter())
+                        .iter_mut()
+                        .chain(self.pending_spill.iter_mut())
                         .find(|resident| resident.index == page)
-                        .expect("resident page")
-                        .bytes[start..start + FRAGMENT_BYTES]
-                        .to_vec();
+                        .expect("resident page");
+                    resident.shared = true;
+                    let bytes = resident.bytes[start..start + FRAGMENT_BYTES].to_vec();
                     let history = self.history.as_mut().expect("batched history");
                     history.remember(index, bytes);
                     history.pinned.insert(index);
@@ -993,12 +1011,39 @@ mod tests {
                 if next(512) == 0 {
                     window.checkpoint().unwrap();
                 }
+                // Rewrite older history too, which a decoder never does.
+                if next(32) == 0 {
+                    let at = next(total.min(len));
+                    let byte = next(256) as u8;
+                    window.put(at, byte);
+                    flat[at] = byte;
+                }
             }
             let mut out = vec![0; len];
             window.read(0, &mut out);
             assert!(out == flat, "batched={batched}");
             assert!(window.status().is_ok());
         }
+    }
+
+    #[test]
+    fn rewriting_a_page_drops_fragments_copied_from_it() {
+        let pages = CACHE_PAGES * 3;
+        let mut window = PagedWindow::new(PAGE_BYTES * pages, Box::<FullPages>::default())
+            .unwrap()
+            .with_batched_history();
+        lap(&mut window, CACHE_PAGES, 1);
+        window.checkpoint().unwrap();
+        // The batch copies a fragment from the least recently used page.
+        let dest = (CACHE_PAGES - 1) * PAGE_BYTES + 12;
+        window.copy_forward(7, dest, 1);
+        assert_eq!(window.byte(dest), 1);
+        window.put(7, 99);
+        for page in CACHE_PAGES..pages {
+            window.put(page * PAGE_BYTES, 0xAA);
+        }
+        assert_eq!(window.byte(7), 99);
+        assert!(window.status().is_ok());
     }
 
     #[test]
