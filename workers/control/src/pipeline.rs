@@ -2595,7 +2595,9 @@ async fn download_batch(
                 async move {
                     match lane_requests {
                         Some(requests) => {
-                            pipeline.download_lanes(requests, abort_download_only).await
+                            pipeline
+                                .download_lanes(requests, &ready, abort_download_only)
+                                .await
                         }
                         None => {
                             pipeline
@@ -2701,12 +2703,18 @@ impl Pipeline {
     async fn download_lanes(
         &self,
         requests: Vec<StepRequest>,
+        ready: &direct::Ready,
         download_only: bool,
     ) -> Result<Option<StepReceipt>> {
         let namespace = self.env.durable_object("LANES")?;
         let hint = crate::runtime::placement_hint(&self.env);
+        let allowance = requests
+            .first()
+            .map_or(0, |request| request.missing_allowance);
+        // Missing articles reported by the lanes that have finished so far.
+        let missing = std::cell::Cell::new(0usize);
         let calls = requests.into_iter().enumerate().map(|(slot, request)| {
-            let namespace = &namespace;
+            let (namespace, missing) = (&namespace, &missing);
             async move {
                 let body = serde_json::to_string(&LaneRequest {
                     job: self.id.clone(),
@@ -2731,10 +2739,22 @@ impl Pipeline {
                 if response.status_code() != 200 {
                     return Err(error("download lane unavailable"));
                 }
-                match response.json::<LaneReply>().await? {
-                    LaneReply::Done(receipt) => Ok(receipt),
-                    LaneReply::Failed(message) => Err(error(message)),
+                let receipt = match response.json::<LaneReply>().await? {
+                    LaneReply::Done(receipt) => receipt,
+                    LaneReply::Failed(message) => return Err(error(message)),
+                };
+                // Direct Unpack and early publication may start on a file as soon as its lane
+                // commits it, while other lanes keep downloading. As in a serial step, no file
+                // is signalled once the step's missing articles pass the job's allowance.
+                if let Some(receipt) = &receipt {
+                    missing.set(missing.get() + receipt.missing);
+                    if missing.get() <= allowance {
+                        for file in &receipt.committed {
+                            ready.commit(file.index, &file.artifact);
+                        }
+                    }
                 }
+                Ok(receipt)
             }
         });
         let receipts = futures_util::future::try_join_all(calls).await?;
