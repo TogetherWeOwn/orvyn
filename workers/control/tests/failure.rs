@@ -15,6 +15,8 @@ fn storage_limit_failures_stay_detectable_after_sanitising() {
         "cleanup failed ([S3Response(\"AbortMultipartUpload\")]) after operation error \
          Some(S3Status { operation: \"UploadPart\", status: 507 })",
         "cleanup failed ([]) after operation error Some(PartLimit(10000))",
+        "cleanup failed ([S3Status { operation: \"AbortMultipartUpload\", status: 507 }]) \
+         after operation error Some(S3Status { operation: \"UploadPart\", status: 500 })",
     ] {
         assert!(storage_limit(raw), "{raw}");
         let safe = safe_failure(raw);
@@ -47,6 +49,8 @@ fn file_names_cannot_fake_a_storage_limit() {
         "invalid file S3 x returned HTTP 507.bin",
         "missing part S3Status { operation: \"UploadPart\", status: 507 }.002",
         "cleanup failed ([Backend { operation: \"x\", message: \"a) after operation error Some(PartLimit(1))\" }]) after operation error None",
+        "cleanup failed ([Backend { operation: \"x\", message: \"S3Status { operation: \\\"UploadPart\\\", status: 507 }\" }]) after operation error None",
+        "cleanup failed ([S3Status { operation: \"AbortMultipartUpload\", status: 5070 }]) after operation error None",
     ] {
         assert!(!storage_limit(raw), "{raw}");
         assert!(!storage_limit(&safe_failure(raw)), "{raw}");

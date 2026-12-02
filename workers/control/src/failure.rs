@@ -119,6 +119,28 @@ fn destination_full(message: &str) -> bool {
             .and_then(|cause| cause.strip_prefix("S3Status { operation: \""))
             .and_then(|rest| rest.strip_suffix("\", status: 507 }"))
             .is_some_and(words)
+        || cleanup_failures(message).is_some_and(|failures| {
+            // Debug output escapes quotes inside strings, so an unescaped
+            // `operation: "` here is a real `S3Status`, not a quoted name.
+            failures
+                .split("S3Status { operation: \"")
+                .skip(1)
+                .any(|rest| {
+                    rest.split_once("\", status: ")
+                        .is_some_and(|(operation, status)| {
+                            words(operation) && status.starts_with("507 }")
+                        })
+                })
+        })
+}
+
+/// The debug list of cleanup steps that also failed, such as an abort that
+/// answered 507 after the upload itself failed differently.
+fn cleanup_failures(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("cleanup failed (")?
+        .rsplit_once(") after operation error ")
+        .map(|(failures, _)| failures)
 }
 
 /// The debug form of the operation error a `StorageError::Cleanup` wraps. It is
