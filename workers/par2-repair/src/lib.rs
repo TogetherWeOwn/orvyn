@@ -15,6 +15,7 @@ async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response> {
     let route = match request.path().as_str() {
         "/stripe" => "/stripe",
         "/verify" => "/verify",
+        "/part" => "/part",
         _ => "unknown",
     };
     observability::http(Observation::request("par2", route, &request, true), async {

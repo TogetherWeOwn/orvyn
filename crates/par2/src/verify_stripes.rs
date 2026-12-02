@@ -302,25 +302,28 @@ impl RecoverySet<'_> {
                 })
                 .buffered(IN_FLIGHT)
                 .try_concat();
-            // The ordered whole-file hash runs beside the block checks. A
-            // damaged or missing block already decides the file is incomplete,
-            // so the rest of the hash chain is then skipped.
+            // The ordered whole-file hash runs beside the block checks. A file
+            // is complete only when every block and the whole-file digests
+            // match, so a damaged block makes the rest of the chain moot.
             let hash = async {
                 Ok::<_, Error>(
                     source.bytes() == file.length
                         && verify_hash(executor, source, file, cancel).await?,
                 )
             };
+            let intact =
+                |blocks: &[BlockStatus]| blocks.iter().all(|b| *b == BlockStatus::Verified);
             let (blocks, complete) = match select(pin!(blocks), pin!(hash)).await {
                 Either::Left((blocks, hash)) => {
                     let blocks: Vec<_> = blocks?;
-                    let intact = blocks.iter().all(|block| *block == BlockStatus::Verified);
-                    let complete = intact && hash.await?;
+                    let complete = intact(&blocks) && hash.await?;
                     (blocks, complete)
                 }
                 Either::Right((complete, blocks)) => {
                     let complete = complete?;
-                    (blocks.await?, complete)
+                    let blocks: Vec<_> = blocks.await?;
+                    let complete = complete && intact(&blocks);
+                    (blocks, complete)
                 }
             };
             statuses.push(FileStatus {
@@ -336,7 +339,7 @@ impl RecoverySet<'_> {
     }
 }
 
-async fn verify_hash(
+pub(crate) async fn verify_hash(
     executor: &impl VerificationExecutor,
     source: &StagedArtifact,
     file: &crate::File,

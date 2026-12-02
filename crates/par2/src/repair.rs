@@ -7,7 +7,10 @@ use nzb_storage::{
 use serde::{Deserialize, Serialize};
 
 use crate::gf::{Planes, POLYNOMIAL};
-use crate::{BlockStatus, Error, Result, SliceChecksum, Verification};
+use crate::{
+    verify_stripes::verify_hash, BlockStatus, Error, Result, SliceChecksum, Verification,
+    VerificationExecutor, VerificationJob, VerificationReply,
+};
 
 const FIELD_ORDER: u32 = 65_535;
 const MAX_MISSING: usize = 1024;
@@ -165,26 +168,22 @@ impl StripeJob {
 /// Any Worker bound to the same bucket can upload it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartJob {
-    key: String,
-    upload_id: String,
-    number: u16,
-    ranges: Vec<Span>,
+    pub(crate) key: String,
+    pub(crate) upload_id: String,
+    pub(crate) number: u16,
+    pub(crate) ranges: Vec<Span>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Span {
-    key: String,
-    offset: u64,
-    length: usize,
+pub(crate) struct Span {
+    pub(crate) key: String,
+    pub(crate) offset: u64,
+    pub(crate) length: usize,
 }
 
 impl PartJob {
-    /// Read the ranges, upload them as the part and return its ETag.
-    pub async fn execute(
-        &self,
-        store: &(impl RangeStore + MultipartStore),
-        cancel: &CancellationToken,
-    ) -> Result<String> {
+    /// Check every key and length and return the part size.
+    pub(crate) fn validate(&self) -> Result<usize> {
         let staged = |key: &str| key.starts_with("_staging/") && key.len() <= 1024;
         let total = self
             .ranges
@@ -195,11 +194,18 @@ impl PartJob {
                     .flatten()
             })
             .filter(|total| (1..=PART_SIZE).contains(total));
-        let Some(total) =
-            total.filter(|_| staged(&self.key) && self.number != 0 && !self.upload_id.is_empty())
-        else {
-            return Err(Error::Invalid("repair part layout"));
-        };
+        total
+            .filter(|_| staged(&self.key) && self.number != 0 && !self.upload_id.is_empty())
+            .ok_or(Error::Invalid("repair part layout"))
+    }
+
+    /// Read the ranges, upload them as the part and return its ETag.
+    pub async fn execute(
+        &self,
+        store: &(impl RangeStore + MultipartStore),
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let total = self.validate()?;
         let mut bytes = Vec::with_capacity(total);
         let chunks = stream::iter(&self.ranges)
             .map(|span| {
@@ -234,6 +240,16 @@ pub trait StripeExecutor {
 
 /// Execute stripes against a local staging binding, useful for small repair jobs.
 pub struct InlineExecutor<'a, S>(pub &'a S);
+
+impl<S: RangeStore> VerificationExecutor for InlineExecutor<'_, S> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        job.execute(self.0, cancel).await
+    }
+}
 
 impl<S: RangeStore + MultipartStore> StripeExecutor for InlineExecutor<'_, S> {
     async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
@@ -467,10 +483,11 @@ impl<'a> RepairPlan<'a> {
     /// batch of missing blocks share their source reads and are spooled to
     /// job-owned R2 multipart objects. Each rebuilt block must match its PAR2
     /// slice checksum. Verified blocks already did, so the executor then
-    /// copies each file's parts from both in parallel without hashing again.
+    /// copies each file's parts from both in parallel. The ordered
+    /// whole-file digests are checked last, on the assembled object.
     pub async fn stage_files<B: StagingStore + RangeStore, J: CleanupJournal>(
         &self,
-        executor: &impl StripeExecutor,
+        executor: &(impl StripeExecutor + VerificationExecutor),
         store: &B,
         job: &mut StagingJob<'_, B, J>,
         requested: &[(usize, String)],
@@ -665,6 +682,11 @@ impl<'a> RepairPlan<'a> {
                     },
                 )
                 .await?;
+            // Slice checksums and file digests can come from different
+            // revisions of a file with the same PAR2 ID.
+            if !verify_hash(executor, &artifact, file, cancel).await? {
+                return Err(Error::RepairChecksum);
+            }
             files.push(artifact);
         }
         Ok(files)

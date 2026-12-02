@@ -84,8 +84,8 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
         // All three missing blocks share one read of each of two intact
         // blocks and three parity blocks. Assembly then reads alpha's two
         // intact blocks around its rebuilt one, and beta's adjacent rebuilt
-        // blocks as one range.
-        assert_eq!(ranges.reads.get(), 5 + 4);
+        // blocks as one range. Each file's digests take one more read.
+        assert_eq!(ranges.reads.get(), 5 + 4 + 2);
         assert_eq!(
             storage.get(fixed_alpha.key()).unwrap(),
             b"12345678abcdefghZ"
@@ -338,8 +338,9 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
             assert_eq!(storage.get(output[0].key()).unwrap(), first);
             assert_eq!(storage.get(output[1].key()).unwrap(), second);
             // Each block spans six 192 KiB stripes with two parity reads
-            // each. Assembly then reads each file's six interleaved stripes.
-            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6);
+            // each. Assembly then reads each file's six interleaved stripes,
+            // and each file's digests take one more read.
+            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6 + 2);
             Ok(())
         },
     ))
@@ -559,7 +560,13 @@ fn parallel_verification_skips_the_hash_chain_of_a_damaged_file() {
 }
 
 #[test]
-fn rebuilt_block_must_match_its_slice_checksum() {
+fn rebuilt_file_must_match_its_slice_checksum_and_file_digest() {
+    for kind in [*b"PAR 2.0\0IFSC\0\0\0\0", *b"PAR 2.0\0FileDesc"] {
+        rebuilt_file_rejects_forged_digest(&kind);
+    }
+}
+
+fn rebuilt_file_rejects_forged_digest(packet: &[u8; 16]) {
     use md5::{Digest as _, Md5};
 
     let storage = support::Memory::default();
@@ -567,12 +574,10 @@ fn rebuilt_block_must_match_its_slice_checksum() {
     let first = b"one";
     let second = b"two";
     let mut parity = two_file_parity(8, first, second);
-    // Change the first IFSC slice digest and re-sign the packet, so the index
-    // stays valid but disagrees with the recovery data.
-    let kind = parity
-        .windows(16)
-        .position(|kind| kind == b"PAR 2.0\0IFSC\0\0\0\0")
-        .unwrap();
+    // Change the first file's slice digest or whole-file digest and re-sign
+    // the packet, so the index stays valid but disagrees with the recovery
+    // data. Both digests follow the 16-byte file ID.
+    let kind = parity.windows(16).position(|kind| kind == packet).unwrap();
     let start = kind - 48;
     let length = u64::from_le_bytes(parity[start + 8..start + 16].try_into().unwrap()) as usize;
     parity[kind + 16 + 16] ^= 1;

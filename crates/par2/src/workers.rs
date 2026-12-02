@@ -2,7 +2,7 @@
 
 use futures_util::StreamExt;
 use nzb_core::observability;
-use nzb_storage::{workers::R2Store, CancellationToken, StorageError};
+use nzb_storage::{workers::R2Store, CancellationToken, RangeStore, StorageError};
 use worker::{Method, Request, RequestInit, Response};
 
 use crate::{
@@ -157,7 +157,7 @@ pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Resp
         let Ok(job) = serde_json::from_slice::<PartJob>(&body) else {
             return Response::error("invalid part request", 400);
         };
-        return match job.execute(store, &CancellationToken::new()).await {
+        return match stream_part(job, store).await {
             Ok(etag) => Response::from_json(&PartReply { etag }),
             Err(Error::Invalid(_)) => Response::error("invalid part", 400),
             Err(_) => Response::error("part upload failed", 502),
@@ -171,4 +171,38 @@ pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Resp
         Err(Error::Invalid(_)) => Response::error("invalid stripe", 400),
         Err(_) => Response::error("stripe execution failed", 502),
     }
+}
+
+/// Upload a part while its ranges stream in, so a request holds about two
+/// range reads instead of the whole part.
+async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
+    let total = job.validate()?;
+    let bucket = store.0.clone();
+    let reader = R2Store(store.0.clone());
+    let body = futures_util::stream::iter(job.ranges)
+        .map(move |span| {
+            let reader = R2Store(reader.0.clone());
+            async move {
+                let bytes = reader
+                    .read_range(&span.key, span.offset, span.length)
+                    .await
+                    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+                if bytes.len() != span.length {
+                    return Err(worker::Error::RustError("short repair part range".into()));
+                }
+                Ok(bytes)
+            }
+        })
+        .buffered(2);
+    let upload = bucket
+        .resume_multipart_upload(&job.key, &job.upload_id)
+        .map_err(worker_error)?;
+    let part = upload
+        .upload_part(
+            job.number,
+            worker::FixedLengthStream::wrap(body, total as u64),
+        )
+        .await
+        .map_err(worker_error)?;
+    Ok(part.etag())
 }
