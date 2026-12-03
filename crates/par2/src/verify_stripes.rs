@@ -119,6 +119,7 @@ impl VerificationJob {
                 ..
             } => {
                 if !(1..=MAX_BLOCK_BYTES).contains(block_size)
+                    || *length >= 1 << 53
                     || checksums.is_empty()
                     || checksums.len() > MAX_CHECKSUMS
                     || (checksums.len() > 1
@@ -192,6 +193,7 @@ impl VerificationJob {
             } => {
                 let span = bytes.unwrap_or(STRIPE_BYTES);
                 if *offset > *length
+                    || *length >= 1 << 53
                     || !offset.is_multiple_of(STRIPE_BYTES)
                     || !(STRIPE_BYTES..=HASH_BYTES).contains(&span)
                     || !span.is_multiple_of(STRIPE_BYTES)
@@ -219,7 +221,10 @@ impl VerificationJob {
                         (span.key.starts_with("_staging/")
                             && span.key.len() <= 1024
                             && span.length != 0
-                            && span.offset.checked_add(span.length as u64).is_some())
+                            && span
+                                .offset
+                                .checked_add(span.length as u64)
+                                .is_some_and(|end| end < 1 << 53))
                         .then(|| total.checked_add(span.length as u64))
                         .flatten()
                     });

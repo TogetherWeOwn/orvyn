@@ -1,6 +1,9 @@
 use std::cell::RefCell;
 
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{
+    future::{select, Either},
+    stream, Stream, StreamExt,
+};
 use md5::{Digest, Md5};
 use nzb_storage::{
     CancellationToken, CleanupJournal, MultipartStore, RangeStore, StagedArtifact, StagingJob,
@@ -768,9 +771,16 @@ impl<'a> RepairPlan<'a> {
                 },
             );
             // Let the copy finish even when the hash fails first, so its
-            // upload is registered for cleanup before this step returns.
-            let (hashed, artifact) = futures_util::future::join(hash, copy).await;
-            let artifact = artifact?;
+            // upload is registered for cleanup before this step returns. A
+            // failed copy needs no digest, so it drops the read-only hash.
+            let (hash, copy) = (std::pin::pin!(hash), std::pin::pin!(copy));
+            let (hashed, artifact) = match select(hash, copy).await {
+                Either::Left((hashed, copy)) => (hashed, copy.await?),
+                Either::Right((artifact, hash)) => {
+                    let artifact = artifact?;
+                    (hash.await, artifact)
+                }
+            };
             // A source hash that failed, for example on a service that
             // ignores spans and reads past a short source, falls back to
             // hashing the committed object.
@@ -791,7 +801,7 @@ impl<'a> RepairPlan<'a> {
                 Some(HashChain {
                     matches: true,
                     crc32: Some(source),
-                }) => match uploaded_crc(copied.into_inner(), file.length) {
+                }) => match uploaded_crc(copied.take(), file.length) {
                     Some(uploaded) if uploaded == source => true,
                     Some(_) => return Err(Error::RepairChecksum),
                     None => false,

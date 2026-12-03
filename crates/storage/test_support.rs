@@ -19,6 +19,12 @@ impl Memory {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.objects.borrow().get(key).cloned()
     }
+
+    /// Multipart uploads still open and cleanup journal records still held.
+    #[allow(dead_code, reason = "only the PAR2 tests check cleanup")]
+    pub fn pending(&self) -> (usize, usize) {
+        (self.uploads.borrow().len(), self.records.borrow().len())
+    }
 }
 
 impl MultipartStore for Memory {

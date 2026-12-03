@@ -600,6 +600,159 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
     }
 }
 
+fn named(id: u8, name: &str) -> File {
+    described(id, 0, name)
+}
+
+fn described(id: u8, md5: u8, name: &str) -> File {
+    File {
+        id: [id; 16],
+        name: name.into(),
+        length: 1,
+        md5: [md5; 16],
+        first_16k_md5: [0; 16],
+        slices: Vec::new(),
+    }
+}
+
+#[test]
+fn file_names_describe_one_file_across_sets() {
+    let mut names = FileNames::default();
+    assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")]));
+    // Another set describing the same file is fine.
+    assert!(names.claim(&[named(1, "a.bin")]));
+    // A different file under a claimed name, in a later set or the same one.
+    assert!(!names.claim(&[named(3, "a.bin")]));
+    assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")]));
+    // The same ID with other contents past the first 16 KiB.
+    let mut names = FileNames::default();
+    assert!(names.claim(&[described(1, 1, "a.bin")]));
+    assert!(!names.claim(&[described(1, 2, "a.bin")]));
+    // Distinct files that differ only in case keep distinct outputs.
+    let mut names = FileNames::default();
+    assert!(names.claim(&[described(1, 1, "Notes.txt"), described(2, 2, "notes.txt")]));
+}
+
+/// `index` with one file's whole-file MD5 replaced. Its file ID, set ID and
+/// slice checksums are unchanged: the ID covers only the name, length and
+/// first 16 KiB.
+fn with_file_md5(index: &[u8], name: &[u8], md5: [u8; 16]) -> Vec<u8> {
+    use md5::{Digest as _, Md5};
+
+    let mut index = index.to_vec();
+    let mut at = 0;
+    while at + 64 <= index.len() {
+        assert_eq!(&index[at..at + 8], b"PAR2\0PKT");
+        let length = u64::from_le_bytes(index[at + 8..at + 16].try_into().unwrap()) as usize;
+        let body = at + 64..at + length;
+        let padded = index.get(body.start + 56..body.end).unwrap_or_default();
+        if &index[at + 48..at + 64] == b"PAR 2.0\0FileDesc"
+            && padded.starts_with(name)
+            && padded[name.len()..].iter().all(|byte| *byte == 0)
+        {
+            index[body.start + 16..body.start + 32].copy_from_slice(&md5);
+            let digest = Md5::digest(&index[at + 32..body.end]);
+            index[at + 16..at + 32].copy_from_slice(&digest);
+        }
+        at = body.end;
+    }
+    index
+}
+
+/// Fails every part copy and counts hash hops that ran on after one failed.
+struct FailingCopier<'a> {
+    storage: &'a support::Memory,
+    failed: Cell<bool>,
+    late_hops: Cell<usize>,
+}
+
+impl VerificationExecutor for FailingCopier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        // Each hop yields once, so the copies run while it is in flight.
+        let mut yielded = false;
+        std::future::poll_fn(|context| {
+            if std::mem::replace(&mut yielded, true) {
+                std::task::Poll::Ready(())
+            } else {
+                context.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        if self.failed.get() {
+            self.late_hops.set(self.late_hops.get() + 1);
+        }
+        job.execute(self.storage, cancel).await
+    }
+}
+
+impl StripeExecutor for FailingCopier<'_> {
+    async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        job.execute(self.storage, cancel).await
+    }
+
+    async fn copy_part(&self, _: PartJob, _: &CancellationToken) -> Result<(String, Option<u32>)> {
+        self.failed.set(true);
+        Err(Error::Invalid("part copy"))
+    }
+}
+
+#[test]
+fn a_failed_copy_stops_the_source_hash() {
+    let block_size = 1024 * 1024 + 4;
+    let original: Vec<u8> = (0..9 * block_size + 777)
+        .map(|index| (index * 7 + index / 4099) as u8)
+        .collect();
+    let index = parity(block_size, &[(b"big!", &original)], 2);
+    let mut damaged = original.clone();
+    damaged[3 * block_size + 5] ^= 0x10;
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let executor = FailingCopier {
+        storage: &storage,
+        failed: Cell::new(false),
+        late_hops: Cell::new(0),
+    };
+    let result = futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "failed-copy",
+        &cancel,
+        async |job| {
+            let index = job
+                .stage("index", stream::iter([Ok(index.clone())]))
+                .await?;
+            let source = job
+                .stage("source", stream::iter([Ok(damaged.clone())]))
+                .await?;
+            let volumes = [&index];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            let verified = set
+                .verify(&storage, |_| Some(&source), &cancel)
+                .await
+                .unwrap();
+            Ok(verified
+                .repair_plan()
+                .unwrap()
+                .stage_files(&executor, &storage, job, &[(0, "big".into())], &cancel)
+                .await
+                .map(|_| ()))
+        },
+    ))
+    .unwrap();
+    assert!(matches!(result, Err(Error::Invalid("part copy"))));
+    assert!(executor.failed.get());
+    assert_eq!(executor.late_hops.get(), 0);
+    // The failed upload was aborted and its journal cleared.
+    assert_eq!(storage.pending(), (0, 0));
+}
+
 fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
     use md5::{Digest as _, Md5};
 
@@ -754,6 +907,42 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
             assert_eq!(again.files()[alpha].complete, complete);
             assert_eq!(again.files()[alpha].blocks, first.files()[alpha].blocks);
 
+            // A result for the same key and length under another PAR2
+            // description is checked again.
+            let mut changed = serde_json::to_value(&checked).unwrap();
+            for file in changed.as_array_mut().unwrap() {
+                let first = &mut file["description"][0];
+                *first = (first.as_u64().unwrap() ^ 1).into();
+            }
+            let changed: Vec<CheckedFile> = serde_json::from_value(changed).unwrap();
+            let described = set
+                .verify_parallel_reusing(&executor, input, &changed, &cancel)
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            assert_eq!(described.files()[alpha].complete, complete);
+            executor.jobs.set(0);
+
+            // Another index that differs only in the whole-file MD5 gives
+            // another description, so the same staged object is checked
+            // again and no longer matches.
+            let edited = with_file_md5(INDEX, b"alpha.bin", [0x5a; 16]);
+            let edited_index = job
+                .stage(&format!("edited-{complete}"), stream::iter([Ok(edited)]))
+                .await?;
+            let edited_volumes = [&edited_index];
+            let edited_set = RecoverySet::read(&storage, &edited_volumes, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(edited_set.files()[alpha].id, set.files()[alpha].id);
+            let fresh = edited_set
+                .verify_parallel_reusing(&executor, input, &checked, &cancel)
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            assert!(!fresh.files()[alpha].complete);
+            executor.jobs.set(0);
+
             // Other staged bytes are checked again.
             let other = set
                 .verify_parallel_reusing(
@@ -818,6 +1007,30 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
         // Spans must lay out exactly the hashed range.
         let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
         assert!(job(short).execute(&storage, &cancel).await.is_err());
+        // An object length past the range bound is refused before any read.
+        let implicit = VerificationJob::Hash {
+            key: head.key().into(),
+            length: 1 << 53,
+            offset: 0,
+            state: None,
+            bytes: None,
+            spans: Vec::new(),
+        };
+        assert!(matches!(
+            implicit.execute(&storage, &cancel).await,
+            Err(Error::Invalid("verification hash checkpoint"))
+        ));
+        // Spans ending at or past the range bound are refused before any read.
+        for start in [(1 << 53) - 1, (1 << 53) - (data.len() - split) as u64] {
+            let far = vec![
+                span(head.key(), 0, split),
+                span(tail.key(), start, data.len() - split),
+            ];
+            assert!(matches!(
+                job(far).execute(&storage, &cancel).await,
+                Err(Error::Invalid("verification hash spans"))
+            ));
+        }
         Ok(())
     }))
     .unwrap();

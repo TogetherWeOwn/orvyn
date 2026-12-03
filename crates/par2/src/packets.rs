@@ -46,6 +46,25 @@ pub struct File {
     pub slices: Vec<SliceChecksum>,
 }
 
+/// The file each filename describes across the recovery sets of one job.
+/// Verified and repaired files are kept by name, so two descriptions sharing
+/// a name would let one output replace the other.
+#[derive(Debug, Default)]
+pub struct FileNames(BTreeMap<Vec<u8>, (Digest, Digest)>);
+
+impl FileNames {
+    /// Records each file's ID and whole-file MD5 under its name; false when a
+    /// name already describes other contents, in this set or an earlier one.
+    /// The ID covers only the name, length and first 16 KiB, so sets can
+    /// share an ID for files that differ after that.
+    pub fn claim(&mut self, files: &[File]) -> bool {
+        files.iter().all(|file| {
+            let described = (file.id, file.md5);
+            *self.0.entry(file.name.clone()).or_insert(described) == described
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Main {
     block_size: u64,
