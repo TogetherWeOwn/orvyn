@@ -483,10 +483,8 @@ at a time, so recovery capacity is checked before later files start. While a
 global, scheduled or provider speed limit or a pause is in effect, files
 download one at a time so every wave keeps to the cap. If a limit starts
 while lanes are running, each lane paces itself to its share. Taken together,
-the lanes stay within the limit. Grouped steps run 3 lanes. Set the control
-Worker's `DOWNLOAD_LANES` var to `1` to turn lanes off, or to any count up to 6.
-More lanes queue more batches for each provider object. They never open more
-connections than the provider's cap.
+the lanes stay within the limit. Set the control Worker's `DOWNLOAD_LANES` var
+to `1` to turn lanes off or `2` to run fewer.
 
 `BYOB_READS = "1"` makes provider sockets and article batch bodies use BYOB
 reads. Without it, the runtime's default reader returns at most 4 KiB per read,

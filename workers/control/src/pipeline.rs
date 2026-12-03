@@ -58,9 +58,6 @@ const PARTS_PER_STEP: u16 = 3;
 /// Files downloaded at once by a grouped step, each in its own lane object. Lanes can share
 /// an isolate, so this also bounds their combined part and article buffers.
 const DOWNLOAD_LANES: usize = 3;
-/// Most lanes the `DOWNLOAD_LANES` var can select. Provider objects still cap each
-/// provider's connections, so more lanes only queue more article batches for them.
-const MAX_DOWNLOAD_LANES: usize = 6;
 /// Parts one lane call downloads before returning its file open. This keeps each lane
 /// invocation well inside its D1 query limit; the next step resumes the file.
 const LANE_PARTS: u16 = 64;
@@ -2914,8 +2911,7 @@ async fn download_batch(
 
 impl Pipeline {
     /// Lanes available to a grouped download step: one without the lane binding. The optional
-    /// `DOWNLOAD_LANES` var sets the count up to `MAX_DOWNLOAD_LANES`; `1` turns lanes off
-    /// without a code rollback.
+    /// `DOWNLOAD_LANES` var lowers the count; `1` turns lanes off without a code rollback.
     fn lane_count(&self) -> usize {
         let bound = worker::js_sys::Reflect::get(&self.env, &"LANES".into())
             .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null());
@@ -2926,7 +2922,7 @@ impl Pipeline {
             .var("DOWNLOAD_LANES")
             .ok()
             .and_then(|value| value.to_string().parse::<usize>().ok())
-            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, MAX_DOWNLOAD_LANES))
+            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, DOWNLOAD_LANES))
     }
 
     /// Downloads each request's file in its own lane object and joins the receipts. Lanes are
