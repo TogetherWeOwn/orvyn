@@ -629,7 +629,13 @@ fn file_names_describe_one_file_across_sets() {
     assert!(names.claim(&[described(1, 1, "a.bin")]));
     assert!(!names.claim(&[described(1, 2, "a.bin")]));
     assert!(names.contains(b"a.bin"));
+    assert!(names.contains(b"A.BIN"));
     assert!(!names.contains(b"b.bin"));
+    // Names that differ only in case group as one archive.
+    let mut names = FileNames::default();
+    assert!(names.claim(&[described(1, 1, "Pack.7z")]));
+    assert!(names.claim(&[described(1, 1, "Pack.7z")]));
+    assert!(!names.claim(&[described(2, 2, "pack.7z")]));
 }
 
 /// Fails every part copy and counts hash hops that ran on after one failed.
@@ -944,6 +950,19 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
         // Spans must lay out exactly the hashed range.
         let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
         assert!(job(short).execute(&storage, &cancel).await.is_err());
+        // An object length past the range bound is refused before any read.
+        let implicit = VerificationJob::Hash {
+            key: head.key().into(),
+            length: 1 << 53,
+            offset: 0,
+            state: None,
+            bytes: None,
+            spans: Vec::new(),
+        };
+        assert!(matches!(
+            implicit.execute(&storage, &cancel).await,
+            Err(Error::Invalid("verification hash checkpoint"))
+        ));
         // Spans ending at or past the range bound are refused before any read.
         for start in [(1 << 53) - 1, (1 << 53) - (data.len() - split) as u64] {
             let far = vec![

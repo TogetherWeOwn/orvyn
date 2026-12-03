@@ -119,6 +119,7 @@ impl VerificationJob {
                 ..
             } => {
                 if !(1..=MAX_BLOCK_BYTES).contains(block_size)
+                    || *length >= 1 << 53
                     || checksums.is_empty()
                     || checksums.len() > MAX_CHECKSUMS
                     || (checksums.len() > 1
@@ -192,6 +193,7 @@ impl VerificationJob {
             } => {
                 let span = bytes.unwrap_or(STRIPE_BYTES);
                 if *offset > *length
+                    || *length >= 1 << 53
                     || !offset.is_multiple_of(STRIPE_BYTES)
                     || !(STRIPE_BYTES..=HASH_BYTES).contains(&span)
                     || !span.is_multiple_of(STRIPE_BYTES)
