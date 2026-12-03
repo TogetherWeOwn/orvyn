@@ -12,7 +12,7 @@ use crate::{
     BlockStatus, Digest, Error, FileStatus, RecoverySet, Result, SliceChecksum, Verification,
 };
 
-const STRIPE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const STRIPE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
@@ -21,6 +21,11 @@ const IN_FLIGHT: usize = 5;
 /// Reads ahead per verification request: 8 MiB in flight.
 const READ_BYTES: u64 = 2 * 1024 * 1024;
 const READS_IN_FLIGHT: usize = 4;
+/// Whole-file MD5 bytes per chained request. Each hop is a serial round trip,
+/// so the chain takes few long hops with deeper read-ahead: 12 MiB in flight,
+/// up to the runtime's six open connections per invocation.
+const HASH_BYTES: u64 = 4 * STRIPE_BYTES;
+const HASH_READS_IN_FLIGHT: usize = 6;
 const ZEROES: [u8; 8192] = [0; 8192];
 
 /// A bounded R2 verification request. Whole-file MD5 checkpoints preserve
@@ -40,6 +45,10 @@ pub enum VerificationJob {
         length: u64,
         offset: u64,
         state: Option<Vec<u8>>,
+        /// Bytes to hash, a multiple of the stripe size. Older services ignore
+        /// it and hash one stripe; the reply's `end` tells the caller which.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
     },
 }
 
@@ -50,6 +59,10 @@ pub enum VerificationReply {
         state: Vec<u8>,
         digest: Digest,
         prefix: Option<Digest>,
+        /// Where the next checkpoint starts; absent from older services, which
+        /// always hash one stripe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u64>,
     },
 }
 
@@ -109,7 +122,7 @@ impl VerificationJob {
                     })
                     .max()
                     .unwrap_or(start);
-                let mut reader = StripeReader::new(store, key, start, stop);
+                let mut reader = StripeReader::new(store, key, start, stop, READS_IN_FLIGHT);
                 for (index, expected) in checksums.iter().enumerate() {
                     let offset = first
                         .checked_add(index as u64)
@@ -157,10 +170,14 @@ impl VerificationJob {
                 length,
                 offset,
                 state,
+                bytes,
                 ..
             } => {
+                let span = bytes.unwrap_or(STRIPE_BYTES);
                 if *offset > *length
                     || !offset.is_multiple_of(STRIPE_BYTES)
+                    || !(STRIPE_BYTES..=HASH_BYTES).contains(&span)
+                    || !span.is_multiple_of(STRIPE_BYTES)
                     || state.is_none() != (*offset == 0)
                 {
                     return Err(Error::Invalid("verification hash checkpoint"));
@@ -176,8 +193,9 @@ impl VerificationJob {
                     Md5::new()
                 };
                 let mut prefix = Md5::new();
-                let end = offset.saturating_add(STRIPE_BYTES).min(*length);
-                let mut reader = StripeReader::new(store, key, *offset, end);
+                let end = offset.saturating_add(span).min(*length);
+                let mut reader =
+                    StripeReader::new(store, key, *offset, end, HASH_READS_IN_FLIGHT);
                 let mut position = *offset;
                 while position < end {
                     check_cancel(cancel)?;
@@ -192,6 +210,7 @@ impl VerificationJob {
                     state: hash.serialize().to_vec(),
                     digest: hash.finalize().into(),
                     prefix: (*offset == 0).then(|| prefix.finalize().into()),
+                    end: Some(end),
                 })
             }
         }
@@ -209,7 +228,13 @@ struct StripeReader<'a> {
 }
 
 impl<'a> StripeReader<'a> {
-    fn new<S: RangeStore>(store: &'a S, key: &'a str, start: u64, stop: u64) -> Self {
+    fn new<S: RangeStore>(
+        store: &'a S,
+        key: &'a str,
+        start: u64,
+        stop: u64,
+        in_flight: usize,
+    ) -> Self {
         let chunks = stream::iter((start..stop).step_by(READ_BYTES as usize))
             .map(move |offset| async move {
                 let length = (stop - offset).min(READ_BYTES) as usize;
@@ -219,7 +244,7 @@ impl<'a> StripeReader<'a> {
                 }
                 Ok((offset, bytes))
             })
-            .buffered(READS_IN_FLIGHT);
+            .buffered(in_flight);
         Self {
             chunks: Box::pin(chunks),
             position: start,
@@ -372,11 +397,13 @@ pub(crate) async fn verify_hash(
             length: file.length,
             offset,
             state,
+            bytes: Some(HASH_BYTES),
         };
         let VerificationReply::Hash {
             state: next,
             digest,
             prefix,
+            end,
         } = executor.verify(job, cancel).await?
         else {
             return Err(Error::Invalid("verification hash response"));
@@ -384,7 +411,19 @@ pub(crate) async fn verify_hash(
         if offset == 0 && prefix != Some(file.first_16k_md5) {
             return Ok(false);
         }
-        offset += STRIPE_BYTES;
+        // A service from before multi-stripe hops hashes one stripe and
+        // reports no end.
+        offset = match end {
+            None => offset + STRIPE_BYTES,
+            Some(end)
+                if end > offset
+                    && end <= offset + HASH_BYTES
+                    && (end == file.length || end.is_multiple_of(STRIPE_BYTES)) =>
+            {
+                end
+            }
+            Some(_) => return Err(Error::Invalid("verification hash checkpoint")),
+        };
         if offset >= file.length {
             return Ok(digest == file.md5);
         }
@@ -420,19 +459,25 @@ mod tests {
                 length,
                 offset: 0,
                 state: None,
+                bytes: None,
             }
             .execute(&Fixture, &cancel)
             .await
             .unwrap();
-            let VerificationReply::Hash { state, prefix, .. } = result else {
+            let VerificationReply::Hash {
+                state, prefix, end, ..
+            } = result
+            else {
                 panic!("expected an MD5 checkpoint");
             };
+            assert_eq!(end, Some(STRIPE_BYTES));
             assert_eq!(prefix, Some(Md5::digest([0; FIRST_BYTES as usize]).into()));
             let result = VerificationJob::Hash {
                 key,
                 length,
                 offset: STRIPE_BYTES,
                 state: Some(state),
+                bytes: None,
             }
             .execute(&Fixture, &cancel)
             .await

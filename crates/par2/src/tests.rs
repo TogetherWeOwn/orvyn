@@ -560,6 +560,81 @@ fn parallel_verification_matches_local_verification() {
     .unwrap();
 }
 
+/// Runs whole-file hash hops in-process. `legacy` answers like a service from
+/// before multi-stripe hops: it ignores the requested length and reports no end.
+struct HashHops<'a> {
+    storage: &'a support::Memory,
+    legacy: bool,
+    hops: Cell<usize>,
+}
+
+impl VerificationExecutor for HashHops<'_> {
+    async fn verify(
+        &self,
+        mut job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        self.hops.set(self.hops.get() + 1);
+        if let (true, VerificationJob::Hash { bytes, .. }) = (self.legacy, &mut job) {
+            *bytes = None;
+        }
+        Ok(match job.execute(self.storage, cancel).await? {
+            VerificationReply::Hash {
+                state,
+                digest,
+                prefix,
+                ..
+            } if self.legacy => VerificationReply::Hash {
+                state,
+                digest,
+                prefix,
+                end: None,
+            },
+            reply => reply,
+        })
+    }
+}
+
+#[test]
+fn whole_file_hash_takes_long_hops_and_still_follows_older_services() {
+    use md5::{Digest as _, Md5};
+    use verify_stripes::STRIPE_BYTES;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let data: Vec<u8> = (0..2 * STRIPE_BYTES + 11).map(|i| (i % 251) as u8).collect();
+    let mut damaged = data.clone();
+    damaged[STRIPE_BYTES as usize + 7] ^= 1;
+    futures_executor::block_on(run_job(&storage, &storage, "hops", &cancel, async |job| {
+        let file = crate::File {
+            id: [0; 16],
+            name: b"long.bin".to_vec(),
+            length: data.len() as u64,
+            md5: Md5::digest(&data).into(),
+            first_16k_md5: Md5::digest(&data[..16 * 1024]).into(),
+            slices: Vec::new(),
+        };
+        let intact = job.stage("intact", stream::iter([Ok(data.clone())])).await?;
+        let broken = job.stage("broken", stream::iter([Ok(damaged)])).await?;
+        for (legacy, hops) in [(false, 1), (true, 3)] {
+            for (artifact, complete) in [(&intact, true), (&broken, false)] {
+                let executor = HashHops {
+                    storage: &storage,
+                    legacy,
+                    hops: Cell::new(0),
+                };
+                let result = verify_stripes::verify_hash(&executor, artifact, &file, &cancel)
+                    .await
+                    .unwrap();
+                assert_eq!(result, complete);
+                assert_eq!(executor.hops.get(), hops);
+            }
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
+
 #[test]
 fn rebuilt_file_must_match_its_slice_checksum_and_file_digest() {
     for kind in [*b"PAR 2.0\0IFSC\0\0\0\0", *b"PAR 2.0\0FileDesc"] {
