@@ -66,6 +66,9 @@ const MAX_FILES_PER_STEP: usize = 64;
 const STEP_D1_BUDGET: u32 = 400;
 /// Archives a job may publish early; each one reads the job's PAR2 indexes again.
 const MAX_EARLY_ARCHIVES: usize = 32;
+/// Volumes of a lone archive whose paths are checked in its publication step, which bounds
+/// the catalog's D1 queries added to that step.
+const MAX_CHECKED_VOLUMES: usize = 8;
 /// Pages of journaled outputs one withdrawal step deletes, kept within the D1 query limit.
 const WITHDRAW_PAGES: usize = 12;
 /// Post-processing can still be cancelled while early output is withdrawn.
@@ -636,9 +639,10 @@ impl Pipeline {
                     None => OpenFile {
                         index,
                         // A retried step reuses the upload of a file it already finished.
+                        // Otherwise the upload opens once the first part needs one.
                         upload: match &stored {
                             Some(stored) if stored.first == 1 => stored.upload.to_string(),
-                            _ => self.open_upload(context, &scope).await?,
+                            _ => String::new(),
                         },
                         cursor: download::Cursor::default(),
                         digest: None,
@@ -659,7 +663,7 @@ impl Pipeline {
                         (&nzb, &settings),
                         index,
                         file.next..end,
-                        (&scope, &file.upload),
+                        (&scope, &mut file.upload),
                         (file.cursor.clone(), prior, file.digest.clone()),
                         (concurrent, download_only, request.share),
                         stored,
@@ -805,6 +809,31 @@ impl Pipeline {
         Ok(upload)
     }
 
+    /// Journals a staged object written without a multipart upload. An upload an earlier
+    /// attempt opened for the key is aborted first, so the row records the object alone.
+    async fn stage_object(&self, context: &Phase<'_>, key: &str) -> Result<()> {
+        let stale = context
+            .db
+            .sql(
+                "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
+                &[self.id.as_str().into(), key.into()],
+            )?
+            .first::<String>(Some("upload_id"))
+            .await?;
+        if let Some(upload) = stale {
+            context
+                .store
+                .abort(key, &upload)
+                .await
+                .map_err(storage_error)?;
+        }
+        context
+            .journal()
+            .track(key, None)
+            .await
+            .map_err(storage_error)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn download_range(
         &self,
@@ -812,7 +841,7 @@ impl Pipeline {
         (index, settings): (&NzbDocument, &config::Settings),
         number: usize,
         parts: std::ops::Range<u16>,
-        multipart: (&str, &str),
+        multipart: (&str, &mut String),
         (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
         (concurrent, download_only, share): (bool, bool, u32),
         stored: Option<DownloadCheckpoint<'static>>,
@@ -823,7 +852,8 @@ impl Pipeline {
             .get(number)
             .ok_or_else(|| error("missing indexed file"))?;
         let file_id = context.file_id(number);
-        let stored = stored.filter(|stored| stored.upload == upload && stored.first == parts.start);
+        let stored =
+            stored.filter(|stored| stored.upload == upload.as_str() && stored.first == parts.start);
         let (mut part, mut receipt) = if let Some(stored) = stored {
             let part = parts.start + 1 + stored.receipt.next_etags.len() as u16;
             if part >= parts.end || stored.receipt.done {
@@ -868,21 +898,46 @@ impl Pipeline {
         if part >= parts.end {
             return Ok(receipt);
         }
-        let mut fetched = Some(download.part(more_parts(part)).await?);
+        let first = download.part(more_parts(part));
+        let mut fetched = Some(if upload.is_empty() && part == 1 {
+            // The staged object is journaled while its first articles download, so a file that
+            // ends in this part is written by one put as soon as they arrive.
+            let (tracked, first) =
+                futures_util::future::join(self.stage_object(context, &key), first).await;
+            tracked?;
+            first?
+        } else {
+            first.await?
+        });
         while let Some((body, eof)) = fetched.take() {
             let damaged = download_only && download.cursor.partial;
             let (cursor, digest) = download.checkpoint();
             let done = eof || damaged;
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
-                let etag = if body.is_empty() || damaged {
+                let etag = if upload.is_empty() && part == 1 && done {
+                    if context.cancel.is_cancelled() {
+                        return Err(storage_error(nzb_storage::StorageError::Cancelled));
+                    }
+                    // A file that ends in its first part is staged with one put, even when
+                    // empty, so the object always matches this attempt's checkpoint. It needs
+                    // no multipart upload, so none is opened before its articles arrive.
+                    let body = if damaged { Vec::new() } else { body };
+                    let bytes = body.len() as u64;
+                    context.store.put(&key, body).await.map_err(storage_error)?;
+                    crate::meter::processed(bytes);
+                    None
+                } else if body.is_empty() || damaged {
                     None
                 } else if context.cancel.is_cancelled() {
                     return Err(storage_error(nzb_storage::StorageError::Cancelled));
                 } else {
+                    if upload.is_empty() {
+                        *upload = self.open_upload(context, scope).await?;
+                    }
                     let etag = context
                         .store
-                        .upload_part(&key, upload, part, &body)
+                        .upload_part(&key, upload.as_str(), part, &body)
                         .await
                         .map_err(storage_error)?;
                     crate::meter::processed(body.len() as u64);
@@ -905,7 +960,7 @@ impl Pipeline {
                     complete: damaged.then_some(0),
                 };
                 let journal = serde_json::to_string(&CheckpointRef {
-                    upload,
+                    upload: upload.as_str(),
                     first: parts.start,
                     receipt: &receipt,
                 })?;
@@ -955,21 +1010,40 @@ impl Pipeline {
     ) -> Result<Artifact> {
         let cursor = &file.cursor;
         let key = download_key(&scope);
-        let existing = context.store.0.head(&key).await?;
+        let journal = context.journal();
+        // A file staged with a single put never opened a multipart upload, and its object is
+        // already journaled.
+        let single = file.upload.is_empty();
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
-        if let Some(object) = existing {
-            if object.size() != cursor.offset {
-                return Err(error("staged file size does not match its checkpoint"));
+        if single {
+            match context.store.0.head(&key).await? {
+                Some(object) if object.size() == cursor.offset => {
+                    landed = Some(object.uploaded().as_millis());
+                }
+                Some(_) => return Err(error("staged file size does not match its checkpoint")),
+                // A single put always leaves an object, even for an empty file, so a missing
+                // object with checkpointed bytes cannot be committed as complete.
+                None if cursor.offset != 0 => return Err(error("staged file is missing")),
+                None => {
+                    self.stage_object(context, &key).await?;
+                    context.store.put_empty(&key).await.map_err(storage_error)?;
+                }
             }
-            landed = Some(object.uploaded().as_millis());
         } else if file.parts.is_empty() {
-            context
-                .store
-                .abort(&key, &file.upload)
-                .await
-                .map_err(storage_error)?;
-            context.store.put_empty(&key).await.map_err(storage_error)?;
+            match context.store.0.head(&key).await? {
+                Some(object) if object.size() == 0 && cursor.offset == 0 => {
+                    landed = Some(object.uploaded().as_millis());
+                }
+                _ => {
+                    context
+                        .store
+                        .abort(&key, &file.upload)
+                        .await
+                        .map_err(storage_error)?;
+                    context.store.put_empty(&key).await.map_err(storage_error)?;
+                }
+            }
         } else {
             let parts = file
                 .parts
@@ -979,15 +1053,27 @@ impl Pipeline {
                     etag: etag.clone(),
                 })
                 .collect::<Vec<_>>();
-            context
+            // Completing first replaces any object an earlier attempt's single put left at the
+            // key, even one of the same size. Only an upload this job already completed fails,
+            // and its object must then match the checkpoint.
+            let completed = context
                 .store
-                .complete(&key, &file.upload, &parts)
+                .complete_if_open(&key, &file.upload, &parts)
                 .await
                 .map_err(storage_error)?;
+            if !completed {
+                match context.store.0.head(&key).await? {
+                    Some(object) if object.size() == cursor.offset => {
+                        landed = Some(object.uploaded().as_millis());
+                    }
+                    _ => return Err(error("staged file size does not match its checkpoint")),
+                }
+            }
         }
         let landed = landed.unwrap_or_else(crate::meter::now);
-        let journal = context.journal();
-        journal.track(&key, None).await.map_err(storage_error)?;
+        if !single {
+            journal.track(&key, None).await.map_err(storage_error)?;
+        }
         let complete = cursor.meta.is_some() && !cursor.partial;
         let name = cursor
             .meta
@@ -2117,9 +2203,20 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && !verify_only
         && !archives.is_empty()
         && singles.is_empty();
+    // With nothing published early, a lone archive with few volumes checks its paths in its
+    // publication step, which saves a separate step for small jobs.
+    let mut check_in_publication = false;
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
-        if archives.iter().all(publication::has_path_catalog) {
+        if archives.iter().all(publication::has_path_catalog)
+            && published.is_empty()
+            && !early_incomplete
+            && archives.len() == 1
+            && archives[0].volumes.len() <= MAX_CHECKED_VOLUMES
+        {
+            stream_destination = true;
+            check_in_publication = true;
+        } else if archives.iter().all(publication::has_path_catalog) {
             let step_name = if archives.iter().all(|archive| archive.format == "zip") {
                 "check ZIP publication paths"
             } else {
@@ -2177,16 +2274,53 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
         published.clear();
     }
+    let mut checked = None;
+    if check_in_publication {
+        let scope = format!("{}-destination0", pipeline.id);
+        let Some(publication) = step_with_timeout(
+            workflow,
+            "check paths and extract to destination 0",
+            "7 days",
+            {
+                let (pipeline, archives, scope) =
+                    (pipeline.clone(), archives.clone(), scope.clone());
+                move || {
+                    let (pipeline, archives, scope) =
+                        (pipeline.clone(), archives.clone(), scope.clone());
+                    async move {
+                        pipeline
+                            .extract_checked_to_destination(&scope, &archives)
+                            .await
+                    }
+                }
+            },
+        )
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        match publication {
+            publication::CheckedPublication::Published(path) => checked = Some((scope, path)),
+            publication::CheckedPublication::Deferred => {}
+            publication::CheckedPublication::Staged => stream_destination = false,
+        }
+    }
     if stream_destination {
         let mut completed = published
             .iter()
             .map(|early| early.scope.clone())
             .collect::<Vec<_>>();
         let mut output = published.last().map(|early| early.path.clone());
+        let first_checked = checked.is_some();
+        if let Some((scope, path)) = checked {
+            output = Some(path);
+            completed.push(scope);
+        }
         for (position, archive) in archives.into_iter().enumerate() {
-            if published
-                .iter()
-                .any(|early| same_archive(&archive, &early.archive))
+            if (first_checked && position == 0)
+                || published
+                    .iter()
+                    .any(|early| same_archive(&archive, &early.archive))
             {
                 continue;
             }

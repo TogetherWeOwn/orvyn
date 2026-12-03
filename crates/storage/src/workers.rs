@@ -19,6 +19,39 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
+    /// Writes a whole object in one request, for data that fits in a single part.
+    pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        self.0
+            .put(key, bytes)
+            .execute()
+            .await
+            .map_err(backend("put R2 object"))?;
+        Ok(())
+    }
+
+    /// Completes a multipart upload. Returns `false` when the upload no longer exists, as after
+    /// an earlier completion of it.
+    pub async fn complete_if_open(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[Part],
+    ) -> Result<bool> {
+        let error = backend("complete R2 multipart upload");
+        let upload = self
+            .0
+            .resume_multipart_upload(key, upload_id)
+            .map_err(error)?;
+        let parts = parts
+            .iter()
+            .map(|part| worker::UploadedPart::new(part.number, part.etag.clone()));
+        match upload.complete(parts).await {
+            Ok(_) => Ok(true),
+            Err(err) if missing_r2_upload(&err, "completeMultipartUpload: ") => Ok(false),
+            Err(err) => Err(error(err)),
+        }
+    }
+
     /// Publish an immutable staged artifact using native R2 streams. Parts stay
     /// in the runtime and use the same journal and part size as other outputs.
     pub async fn publish_ranges(
@@ -142,31 +175,31 @@ impl MultipartStore for R2Store {
 }
 
 fn accept_missing_r2_upload(result: worker::Result<()>) -> worker::Result<()> {
-    const NO_SUCH_UPLOAD_CODE: f64 = 10024.0;
-    let Err(error) = result else {
-        return Ok(());
-    };
+    match result {
+        Err(error) if !missing_r2_upload(&error, "abortMultipartUpload: ") => Err(error),
+        _ => Ok(()),
+    }
+}
 
-    let message = match &error {
+/// Whether an R2 multipart call failed because the upload no longer exists.
+fn missing_r2_upload(error: &worker::Error, operation: &str) -> bool {
+    const NO_SUCH_UPLOAD_CODE: f64 = 10024.0;
+    let message = match error {
         worker::Error::UnknownJsError { message, .. } | worker::Error::JsError(message) => {
             message.as_str()
         }
         _ => "",
     };
     // R2's generic binding errors include the numeric code in the message.
-    if message.starts_with("abortMultipartUpload: ") && message.ends_with(" (10024)") {
-        return Ok(());
+    if message.starts_with(operation) && message.ends_with(" (10024)") {
+        return true;
     }
     // Keep the original JS object so a structured numeric code is also recognized.
     let raw = error.to_js_value();
     let code = Reflect::get(&raw, &"code".into()).ok();
-    if code.is_some_and(|code| {
+    code.is_some_and(|code| {
         code.as_f64() == Some(NO_SUCH_UPLOAD_CODE) || code.as_string().as_deref() == Some("10024")
-    }) {
-        Ok(())
-    } else {
-        Err(error)
-    }
+    })
 }
 
 impl StagingStore for R2Store {
