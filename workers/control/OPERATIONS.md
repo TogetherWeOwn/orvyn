@@ -310,7 +310,9 @@ certificate for `*.<label>.<zone>` that every run shares. The certificate is
 kept under the config's `acme_path` (default `~/.local/state/prodproof/acme`)
 and requested only when it is missing, does not match its key, or has less than
 14 days left, because the CA limits new certificates per registered domain each
-week.
+week. `<label>.<zone>` and every name under it are reserved for prodproof: no
+other ACME client may request certificates for them, because a run removes the
+challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`.
 
 Then it pauses ordinary dispatch and points only the provider list at that
 origin. It submits each case at Force priority, so real jobs wait and never
