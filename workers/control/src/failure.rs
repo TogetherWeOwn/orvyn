@@ -31,6 +31,7 @@ pub fn safe_failure(message: &str) -> String {
         | "too many files from nested archives"
         | "no files remain after output filtering"
         | "output filenames collide"
+        | "two files claim the same archive volume"
         | "repaired file checksum did not match"
         | "invalid archive or checksum"
         | "Archive read failed"

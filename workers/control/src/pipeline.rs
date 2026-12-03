@@ -39,6 +39,9 @@ mod nested;
 mod publication;
 mod rar5;
 mod stored;
+mod volumes;
+
+use volumes::archive_volume;
 
 pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};
@@ -812,10 +815,11 @@ impl Pipeline {
         }
         journal.track(&key, None).await.map_err(storage_error)?;
         let upload = context.store.begin(&key).await.map_err(storage_error)?;
-        journal
-            .track(&key, Some(&upload))
-            .await
-            .map_err(storage_error)?;
+        if let Err(err) = journal.track(&key, Some(&upload)).await {
+            // Cleanup reads the journal, which lacks this ID.
+            let _ = context.store.abort(&key, &upload).await;
+            return Err(storage_error(err));
+        }
         Ok(upload)
     }
 
@@ -2183,7 +2187,33 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         files
     };
     let (mut archives, mut singles) = if pp >= 2 || verify_only {
-        group_archives(files)
+        let (archives, mut singles, ambiguous) = group_volumes(files);
+        let mut unordered = false;
+        for (format, volumes) in ambiguous {
+            // A format the policy leaves packed passes through as files, as on any group.
+            if format_enabled(&policy, format) {
+                unordered = true;
+            } else {
+                singles.extend(volumes);
+            }
+        }
+        if unordered {
+            // Neither extraction nor the archive check can order these volumes.
+            let repair_failure = failed::unrepairable(
+                "two files claim the same archive volume",
+                policy.retain_failed_output,
+            )?;
+            return pipeline
+                .retain_failed(
+                    workflow,
+                    state.artifacts,
+                    repair_failure,
+                    "group archive volumes",
+                    cancelled,
+                )
+                .await;
+        }
+        (archives, singles)
     } else {
         (Vec::new(), files)
     };
@@ -3186,7 +3216,11 @@ fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
 }
 
 fn archive_enabled(policy: &crate::output::Policy, archive: &Archive) -> bool {
-    match archive.format.as_str() {
+    format_enabled(policy, &archive.format)
+}
+
+fn format_enabled(policy: &crate::output::Policy, format: &str) -> bool {
+    match format {
         "rar" => policy.unpack_rar,
         "7z" => policy.unpack_7z,
         "tar" => policy.unpack_tar,
@@ -3201,83 +3235,29 @@ struct Archive {
     volumes: Vec<Artifact>,
 }
 
+/// Groups archive volumes. Files that claim another file's volume stay single.
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
-    let mut groups = BTreeMap::<(String, &str), Vec<(u32, Artifact)>>::new();
-    let mut singles = Vec::new();
-    for file in files {
-        let lower = file.name.to_ascii_lowercase();
-        let Some((base, format, number)) = archive_volume(&lower) else {
-            singles.push(file);
-            continue;
-        };
-        groups
-            .entry((base.into(), format))
-            .or_default()
-            .push((number, file));
-    }
-    let mut prefixes = BTreeSet::new();
-    let mut archives = Vec::new();
-    for ((base, format), mut volumes) in groups {
-        volumes.sort_by_key(|entry| entry.0);
-        let mut prefix = base;
-        if prefix.is_empty()
-            || prefix == "."
-            || prefix == ".."
-            || !prefixes.insert(prefix.clone())
-            || singles
-                .iter()
-                .any(|file| file.name.eq_ignore_ascii_case(&prefix))
-        {
-            let index = archives.len();
-            prefix = format!("archive-{index}-{format}");
-            while !prefixes.insert(prefix.clone())
-                || singles
-                    .iter()
-                    .any(|file| file.name.eq_ignore_ascii_case(&prefix))
-            {
-                prefix.push('_');
-            }
-        }
-        archives.push(Archive {
-            prefix,
-            format: format.into(),
-            volumes: volumes.into_iter().map(|entry| entry.1).collect(),
-        });
-    }
+    let (archives, mut singles, ambiguous) = group_volumes(files);
+    singles.extend(ambiguous.into_iter().flat_map(|(_, volumes)| volumes));
     (archives, singles)
 }
 
-fn archive_volume(name: &str) -> Option<(&str, &'static str, u32)> {
-    let (base, extension) = name.rsplit_once('.')?;
-    match extension {
-        "rar" => {
-            if let Some((stem, part)) = base.rsplit_once(".part") {
-                if let Ok(number) = part.parse() {
-                    return Some((stem, "rar", number));
-                }
-            }
-            Some((base, "rar", 0))
-        }
-        "7z" => Some((base, "7z", 0)),
-        "zip" => Some((base, "zip", u32::MAX)),
-        "tar" => Some((base, "tar", 0)),
-        other if other.len() == 3 => {
-            let (prefix, tail) = other.split_at_checked(1)?;
-            match prefix {
-                "r" => Some((base, "rar", tail.parse::<u32>().ok()? + 1)),
-                "z" => Some((base, "zip", tail.parse().ok()?)),
-                _ => {
-                    let number = other.parse().ok()?;
-                    if let Some(stem) = base.strip_suffix(".7z") {
-                        Some((stem, "7z", number))
-                    } else {
-                        base.strip_suffix(".zip").map(|stem| (stem, "zip", number))
-                    }
-                }
-            }
-        }
-        _ => None,
-    }
+/// Format and files of each group in which two files claim one volume.
+type Unordered = Vec<(&'static str, Vec<Artifact>)>;
+
+/// Groups archive volumes and returns files that claim another file's volume separately.
+fn group_volumes(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>, Unordered) {
+    let grouped = volumes::group(files, |file| file.name.as_str());
+    let archives = grouped
+        .groups
+        .into_iter()
+        .map(|group| Archive {
+            prefix: group.prefix,
+            format: group.format.into(),
+            volumes: group.volumes,
+        })
+        .collect();
+    (archives, grouped.singles, grouped.ambiguous)
 }
 
 fn subject_filename(subject: &str) -> Option<&str> {

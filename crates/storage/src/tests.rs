@@ -384,6 +384,31 @@ fn aborts_known_upload_when_journal_update_fails() {
 }
 
 #[test]
+fn durable_stage_aborts_upload_whose_id_was_not_saved() {
+    let store = MockStore::default();
+    let journal = Journal {
+        fail_record_id: true,
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let result = block_on(async {
+        let mut job = StagingJob::resume(&store, &journal, "durable-error", &cancel).await?;
+        job.stage("file", stream::iter([Ok(vec![1, 2, 3])])).await
+    });
+    assert!(matches!(
+        result,
+        Err(StorageError::Backend {
+            operation: "save upload ID",
+            ..
+        })
+    ));
+    // The coordinator's cleanup reads only the journal, so the upload must already be gone.
+    assert!(store.state.borrow().uploads.is_empty());
+    block_on(cleanup_job(&store, &journal, "durable-error")).unwrap();
+    assert_clean(&store, &journal);
+}
+
+#[test]
 fn deletes_object_when_complete_response_is_lost() {
     let store = MockStore::default();
     let journal = Journal::default();

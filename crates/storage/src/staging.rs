@@ -184,7 +184,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         self.record(&key, None).await?;
         check_cancel(self.cancel)?;
         let upload_id = self.store.begin(&key).await?;
-        self.record(&key, Some(&upload_id)).await?;
+        if let Err(error) = self.record(&key, Some(&upload_id)).await {
+            // Cleanup may only see the durable journal, which lacks this ID.
+            let _ = self.store.abort(&key, &upload_id).await;
+            return Err(error);
+        }
         let bytes = transfer(self.store, &key, &upload_id, input, None, self.cancel).await?;
         self.record(&key, None).await?;
         Ok(StagedArtifact { key, bytes })

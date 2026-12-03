@@ -51,6 +51,13 @@ parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed
 parts.set("<feed>", ["feed.txt", empty]);
 const earlyZips = [["first.zip", storedZip([["first.txt", Buffer.from("published early")]])],
   ["second.zip", storedZip([["second.txt", Buffer.from("published after verification")]])]];
+// swap.par2 describes film.bin. The obfuscated download arrived whole but differs after 16 KiB.
+const film = Buffer.from(Array.from({ length: 20000 }, (_, i) => (i * 31 + 7) % 251));
+const corruptCopy = Buffer.from(film);
+corruptCopy[18000] ^= 0xff;
+parts.set("<corrupt-copy>", ["5c0e8a2f9d4b4f71a3e6b2d8", corruptCopy]);
+parts.set("<swap-par2>", ["swap.par2", await read(root, "tests/fixtures/swap.par2")]);
+parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtures/swap.vol0+2.par2")]);
 parts.set("<early-first>", earlyZips[0]);
 parts.set("<early-second>", earlyZips[1]);
 parts.set("<early-par2>", ["early.par2", par2Index(earlyZips)]);
@@ -1890,6 +1897,18 @@ try {
   assert.equal(await (await bucket.get(`${repairRoot}/unmanaged.txt`)).text(), "neighbor");
   await bucket.delete(`${repairRoot}/unmanaged.txt`);
   assert.equal((await arr("history", { archive: 1, nzo_ids: repairOnly })).history.noofslots, 0);
+  // A whole download PAR2 matches by length and first 16 KiB is repaired under the described name.
+  const copyJob = await add("Corrupt copy", ["corrupt-copy", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
+  const copyResult = await finished(copyJob);
+  assert.equal(copyResult.status, "Completed", copyResult.fail_message);
+  const copyRoot = `tv/Corrupt copy-${copyJob}`;
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${copyRoot}/film.bin`)).arrayBuffer()), film);
+  assert.deepEqual((await bucket.list({ prefix: `${copyRoot}/` })).objects.map(({ key }) => key),
+    [`${copyRoot}/film.bin`]);
+  assert.deepEqual((await arr("history", {
+    name: "delete", value: copyJob, del_files: 1,
+  })).nzo_ids, [copyJob]);
+  await until(async () => (await bucket.list({ prefix: `${copyRoot}/` })).objects.length === 0);
   const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
@@ -2542,6 +2561,34 @@ try {
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
+  // Two files that claim one volume cannot be ordered, so neither extraction nor the
+  // archive check runs on them: names that differ only in case, or two names for a volume.
+  parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
+  parts.set("<case-lower>", ["pack.zip", storedZip([["lower.txt", "lower"]])]);
+  parts.set("<alias-first>", ["bundle.7z", Buffer.from("first volume")]);
+  parts.set("<alias-zero>", ["bundle.7z.000", Buffer.from("volume zero")]);
+  for (const [title, ids, pp] of [
+    ["Case volume", ["case-upper", "case-lower"], "3"],
+    ["Same volume", ["alias-first", "alias-zero"], "3"],
+    ["Same volume verified", ["alias-first", "alias-zero"], "1"],
+  ]) {
+    const job = await add(title, ids, 0, "", { pp });
+    const result = await finished(job);
+    assert.equal(result.status, "Failed", title);
+    assert.match(result.fail_message, /two files claim the same archive volume/, title);
+    assert.equal((await bucket.list({ prefix: `tv/${title}-${job}/` })).objects.length, 0, title);
+    assert.equal((await staging.list({ prefix: `_staging/${job}-` })).objects.length, 0, title);
+  }
+  // A format the policy leaves packed passes through as files, whatever their names.
+  settings.output = { ...settings.output, unpack_7z: false };
+  await saveSettings();
+  const packedVolume = await add("Same volume packed", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
+  const packedResult = await finished(packedVolume);
+  assert.equal(packedResult.status, "Completed", packedResult.fail_message);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume packed-${packedVolume}/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Same volume packed-${packedVolume}/bundle.7z`, `tv/Same volume packed-${packedVolume}/bundle.7z.000`]);
+  settings.output = { ...settings.output, unpack_7z: true };
+  await saveSettings();
   const earlyReceipt = await api(`/api/receipts/${early}`);
   assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
   assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));

@@ -275,10 +275,11 @@ async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<boo
                 }
                 journal.track(&object, None).await.map_err(storage_error)?;
                 let upload = context.store.begin(&object).await.map_err(storage_error)?;
-                journal
-                    .track(&object, Some(&upload))
-                    .await
-                    .map_err(storage_error)?;
+                if let Err(err) = journal.track(&object, Some(&upload)).await {
+                    // Cleanup reads the journal, which lacks this ID.
+                    let _ = context.store.abort(&object, &upload).await;
+                    return Err(storage_error(err));
+                }
                 state.upload = Some(upload.clone());
                 context.write_checkpoint(&state_scope, &state).await?;
                 upload
