@@ -486,6 +486,14 @@ while lanes are running, each lane paces itself to its share. Taken together,
 the lanes stay within the limit. Set the control Worker's `DOWNLOAD_LANES` var
 to `1` to turn lanes off or `2` to run fewer.
 
+`BYOB_READS = "1"` makes provider sockets and article batch bodies use BYOB
+reads. Without it, the runtime's default reader returns at most 4 KiB per read,
+so every MiB costs hundreds of reads and copies in the provider object and the
+lane. With it, a socket read returns up to 64 KiB and a body read up to 2 MiB.
+Set the var on both the Articles Worker, for socket reads, and the control
+Worker, for batch bodies. It is off by default. Remove the var to go back to the
+default reader.
+
 `PLACEMENT_HINT` names the Durable Object region of the deployment's D1
 database and R2 buckets, for example `weur`. A Workflow runs near the caller
 that creates it, and a Durable Object stays where it was first created. With

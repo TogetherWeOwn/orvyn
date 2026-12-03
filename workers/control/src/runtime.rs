@@ -39,6 +39,14 @@ pub fn placement_hint(env: &Env) -> Option<&'static str> {
     hint
 }
 
+/// Whether the optional `BYOB_READS` var is `1`. Provider sockets and article batch bodies
+/// then read through a BYOB reader, which returns every buffered byte per read where the
+/// default reader returns at most 4 KiB.
+pub fn byob_reads(env: &Env) -> bool {
+    env.var("BYOB_READS")
+        .is_ok_and(|value| value.to_string() == "1")
+}
+
 #[derive(Serialize, Deserialize)]
 struct Launch {
     id: String,

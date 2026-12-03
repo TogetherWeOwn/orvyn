@@ -674,6 +674,8 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         APP_BASE_PATH: "/fixture/downloads",
         RELEASE_AVAILABLE_VERSION: "9.0.0", POLL_DIVISOR: String(pollDivisor),
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
+        // Article batch bodies arrive through BYOB reads, which production enables by var.
+        BYOB_READS: "1",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
       },
       d1Databases: { DB: "smoke-db" }, r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
