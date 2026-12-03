@@ -5,7 +5,7 @@
 //! only its unaligned ends, parts that cross a volume boundary and volumes
 //! without part CRCs are read.
 //!
-//! Off unless the `PUBLISH_COMPOSE` Worker secret is `on` and the R2 account
+//! Off unless the `PUBLISH_COMPOSE` Worker variable is `on` and the R2 account
 //! and S3 credentials are set. Otherwise, or when the S3 API does not show the
 //! bound staging objects or refuses to open a final upload, `stored` copies
 //! the ranges.

@@ -580,13 +580,17 @@ each final object from the staged volumes with R2's S3 `UploadPartCopy`, so R2
 copies the bytes without the Workers reading them. Downloads record the CRC-32
 of every 16 MiB part, and the member's checksum is combined from those values;
 only its unaligned ends, parts that cross a volume boundary and repaired
-volumes are read. To turn it on, create an R2 API token with Object Read and
-Write on exactly the staging and completed buckets, then set these control
-Worker secrets: `R2_S3_ACCOUNT_ID` (requests go only to that account's
-`r2.cloudflarestorage.com` origin), `R2_S3_ACCESS_KEY_ID`,
-`R2_S3_SECRET_ACCESS_KEY` and `PUBLISH_COMPOSE=on`. The
-`BENCHMARK_STAGING_BUCKET` and `BENCHMARK_COMPLETED_BUCKET` variables name the
-buckets. Delete `PUBLISH_COMPOSE` to turn it off. Before copying, control
+volumes are read. The `PUBLISH_COMPOSE = "on"` variable in the Wrangler
+configuration turns it on; release a change to it like any other. It needs an
+R2 API token with Object Read and Write on exactly the staging and completed
+buckets. Store its access key ID and secret access key as the
+`R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets of the `production`
+GitHub environment. The production deploy adds them, with the account ID as
+`R2_S3_ACCOUNT_ID` (requests go only to that account's
+`r2.cloudflarestorage.com` origin), to the control Worker's version as secrets;
+it stops before any change when either is missing. Without these secrets the
+switch stays off. The `BENCHMARK_STAGING_BUCKET` and
+`BENCHMARK_COMPLETED_BUCKET` variables name the buckets. Before copying, control
 checks that the S3 API reports each staged volume with the binding's ETag and
 with the ETag its part CRCs were recorded for, writes a probe under
 `_staging/compose-probe/` through the completed binding that the S3 API must

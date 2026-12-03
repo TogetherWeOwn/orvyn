@@ -29,6 +29,8 @@ APP_BASE_PATH = "/downloads"
 # D1 and both R2 buckets are in Western Europe; pipelines start there.
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
+# Stored ZIP members are composed in R2 with the R2_S3_* secrets the release adds.
+PUBLISH_COMPOSE = "on"
 [triggers]
 crons = ["*/15 * * * *"]
 
@@ -122,6 +124,7 @@ BENCHMARK_COMPLETED_BUCKET = "nzb-stage-output"
 APP_BASE_PATH = "/downloads"
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
+PUBLISH_COMPOSE = "on"
 [env.staging.triggers]
 crons = []
 

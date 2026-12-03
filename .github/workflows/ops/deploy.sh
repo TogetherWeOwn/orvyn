@@ -3,6 +3,8 @@ set -euo pipefail
 
 : "${CLOUDFLARE_ACCOUNT_ID:?Configure the production Cloudflare account ID}"
 : "${CLOUDFLARE_API_TOKEN:?Configure the production Cloudflare API token}"
+: "${R2_S3_ACCESS_KEY_ID:?Configure the R2 S3 access key for composed publication}"
+: "${R2_S3_SECRET_ACCESS_KEY:?Configure the R2 S3 secret key for composed publication}"
 export WRANGLER_SEND_METRICS=false
 export WRANGLER_BUILD_PREBUILT=1
 
@@ -11,6 +13,12 @@ control=workers/control/wrangler.toml
 configs=(workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 authorization="$(dirname "$0")/production-authorization.sh"
+# Composed publication's R2 S3 credentials are added to control's version as secrets.
+secrets=$(umask 077 && mktemp)
+trap 'rm -f -- "$secrets"' EXIT
+jq -n --arg account "$CLOUDFLARE_ACCOUNT_ID" --arg key "$R2_S3_ACCESS_KEY_ID" \
+  --arg secret "$R2_S3_SECRET_ACCESS_KEY" \
+  '{R2_S3_ACCOUNT_ID: $account, R2_S3_ACCESS_KEY_ID: $key, R2_S3_SECRET_ACCESS_KEY: $secret}' > "$secrets"
 
 printf '## Production deployment\n\nRevision %s · attempt %s\n\n' \
   "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
@@ -37,8 +45,12 @@ printf -- '- D1 migrations applied or already current\n' >> "$GITHUB_STEP_SUMMAR
 
 # Update both service bindings before the public control Worker.
 for config in "${configs[@]}"; do
+  extra=()
+  if [[ $config == "$control" ]]; then
+    extra=(--secrets-file "$secrets")
+  fi
   bash "$authorization"
-  "${wrangler[@]}" deploy --config "$config" --keep-vars --tag "$GITHUB_SHA" --message "$run_url"
+  "${wrangler[@]}" deploy --config "$config" --keep-vars "${extra[@]}" --tag "$GITHUB_SHA" --message "$run_url"
   version=$("${wrangler[@]}" deployments status --config "$config" --json |
     jq -er '.versions[] | select(.percentage == 100) | .version_id')
   "${wrangler[@]}" versions view "$version" --config "$config" --json |
