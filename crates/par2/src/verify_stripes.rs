@@ -1,11 +1,11 @@
-use std::pin::pin;
+use std::pin::{pin, Pin};
 
 use futures_util::{
     future::{select, Either},
-    stream, StreamExt, TryStreamExt,
+    stream, Stream, StreamExt, TryStreamExt,
 };
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
-use nzb_storage::{part_range, CancellationToken, RangeStore, StagedArtifact, StorageError};
+use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,6 +18,9 @@ const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
 /// Block checks in flight beside the whole-file hash chain.
 const IN_FLIGHT: usize = 5;
+/// Reads ahead per verification request: 8 MiB in flight.
+const READ_BYTES: u64 = 2 * 1024 * 1024;
+const READS_IN_FLIGHT: usize = 4;
 const ZEROES: [u8; 8192] = [0; 8192];
 
 /// A bounded R2 verification request. Whole-file MD5 checkpoints preserve
@@ -96,13 +99,17 @@ impl VerificationJob {
                     return Err(Error::Invalid("verification stripe layout"));
                 }
                 let mut result = Vec::with_capacity(checksums.len());
-                let mut reader = StripeReader {
-                    store,
-                    key,
-                    length: (*available).min(*length),
-                    position: 0,
-                    data: Vec::new(),
-                };
+                // Read ahead through the blocks that are fully staged.
+                let start = first.saturating_mul(*block_size);
+                let stop = (0..checksums.len() as u64)
+                    .filter_map(|index| {
+                        let offset = first.checked_add(index)?.checked_mul(*block_size)?;
+                        let end = offset.saturating_add(*block_size).min(*length);
+                        (offset < *length && end <= *available).then_some(end)
+                    })
+                    .max()
+                    .unwrap_or(start);
+                let mut reader = StripeReader::new(store, key, start, stop);
                 for (index, expected) in checksums.iter().enumerate() {
                     let offset = first
                         .checked_add(index as u64)
@@ -169,14 +176,8 @@ impl VerificationJob {
                     Md5::new()
                 };
                 let mut prefix = Md5::new();
-                let mut reader = StripeReader {
-                    store,
-                    key,
-                    length: *length,
-                    position: 0,
-                    data: Vec::new(),
-                };
                 let end = offset.saturating_add(STRIPE_BYTES).min(*length);
+                let mut reader = StripeReader::new(store, key, *offset, end);
                 let mut position = *offset;
                 while position < end {
                     check_cancel(cancel)?;
@@ -197,24 +198,47 @@ impl VerificationJob {
     }
 }
 
-struct StripeReader<'a, S> {
-    store: &'a S,
-    key: &'a str,
-    length: u64,
+type Chunks<'a> = Pin<Box<dyn Stream<Item = Result<(u64, Vec<u8>)>> + 'a>>;
+
+/// Ordered reads of `[start, stop)` with several ranges in flight, so hashing
+/// overlaps the next reads. Positions must be requested in increasing order.
+struct StripeReader<'a> {
+    chunks: Chunks<'a>,
     position: u64,
     data: Vec<u8>,
 }
 
-impl<S: RangeStore> StripeReader<'_, S> {
+impl<'a> StripeReader<'a> {
+    fn new<S: RangeStore>(store: &'a S, key: &'a str, start: u64, stop: u64) -> Self {
+        let chunks = stream::iter((start..stop).step_by(READ_BYTES as usize))
+            .map(move |offset| async move {
+                let length = (stop - offset).min(READ_BYTES) as usize;
+                let bytes = store.read_range(key, offset, length).await?;
+                if bytes.len() != length {
+                    return Err(Error::Invalid("short verification stripe range"));
+                }
+                Ok((offset, bytes))
+            })
+            .buffered(READS_IN_FLIGHT);
+        Self {
+            chunks: Box::pin(chunks),
+            position: start,
+            data: Vec::new(),
+        }
+    }
+
     async fn at(&mut self, position: u64, end: u64) -> Result<&[u8]> {
-        if position < self.position || position - self.position >= self.data.len() as u64 {
-            let (offset, bytes) = part_range(position, self.length);
+        while position < self.position || position - self.position >= self.data.len() as u64 {
+            // Release the exhausted chunk before waiting for the next one.
             self.data = Vec::new();
-            self.data = self.store.read_range(self.key, offset, bytes).await?;
-            if self.data.len() != bytes {
-                return Err(Error::Invalid("short verification stripe range"));
+            let Some(chunk) = self.chunks.next().await else {
+                return Err(Error::Invalid("verification read past its stripe"));
+            };
+            let (offset, data) = chunk?;
+            if position < offset {
+                return Err(Error::Invalid("verification read out of order"));
             }
-            self.position = offset;
+            (self.position, self.data) = (offset, data);
         }
         let start = (position - self.position) as usize;
         let count = (end - position).min((self.data.len() - start) as u64) as usize;
@@ -306,9 +330,12 @@ impl RecoverySet<'_> {
             // local verification, the file digests alone decide completeness;
             // block results only plan repair. Results are read in a fixed
             // order, whichever request finishes first.
+            // A download digest is the MD5 of these staged bytes. It did not
+            // match above, so the file is already known to be incomplete.
             let hash = async {
                 Ok::<_, Error>(
                     source.bytes() == file.length
+                        && digest.is_none()
                         && verify_hash(executor, source, file, cancel).await?,
                 )
             };

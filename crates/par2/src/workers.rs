@@ -174,8 +174,8 @@ pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Resp
     }
 }
 
-/// Upload a part while its ranges stream in, so a request holds about two
-/// range reads instead of the whole part.
+/// Upload a part while its ranges stream in, so a request holds at most four
+/// 1 MiB range reads instead of the whole part.
 async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
     let total = job.validate()?;
     // The coordinator uploads layouts with more ranges itself.
@@ -195,7 +195,7 @@ async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
                 }
             }
         })
-        .buffered(2);
+        .buffered(4);
     let upload = bucket
         .resume_multipart_upload(&job.key, &job.upload_id)
         .map_err(worker_error)?;
