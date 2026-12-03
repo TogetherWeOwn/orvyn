@@ -719,7 +719,10 @@ impl<'a> RepairPlan<'a> {
                 }
             }
             let long_starts = range_starts(&long);
-            let laid_out = !long.is_empty() && long.len() <= MAX_PART_RANGES;
+            // Each hop's request stays within what a part request may carry.
+            let laid_out = !long.is_empty()
+                && long.len() <= MAX_PART_RANGES
+                && long.iter().map(|range| range.0.len() + 64).sum::<usize>() <= MAX_PART_REQUEST;
             let hash = async {
                 if !laid_out {
                     return Ok(None);
@@ -767,7 +770,16 @@ impl<'a> RepairPlan<'a> {
             // Let the copy finish even when the hash fails first, so its
             // upload is registered for cleanup before this step returns.
             let (hashed, artifact) = futures_util::future::join(hash, copy).await;
-            let (hashed, artifact) = (hashed?, artifact?);
+            let artifact = artifact?;
+            // A source hash that failed, for example on a service that
+            // ignores spans and reads past a short source, falls back to
+            // hashing the committed object.
+            let hashed = match hashed {
+                Err(Error::Storage(StorageError::Cancelled)) => {
+                    return Err(StorageError::Cancelled.into())
+                }
+                hashed => hashed.ok().flatten(),
+            };
             // Slice checksums and file digests can come from different
             // revisions of a file with the same PAR2 ID.
             let verified = match hashed {

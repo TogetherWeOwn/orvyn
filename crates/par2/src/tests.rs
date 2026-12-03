@@ -542,6 +542,8 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
     let index = parity(block_size, &[(b"big!", &original)], 2);
     let mut damaged = original.clone();
     damaged[3 * block_size + 5] ^= 0x10;
+    // A short source makes a service that ignores spans read past its end.
+    damaged.truncate(damaged.len() - 1);
     for (tamper, quiet, legacy) in [
         (false, false, false),
         (false, true, false),

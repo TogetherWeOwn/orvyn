@@ -86,7 +86,13 @@ impl RangeStore for Memory {
         assert!(length <= MAX_RANGE_BYTES);
         let objects = self.objects.borrow();
         let data = objects.get(key).ok_or(StorageError::MissingObject)?;
-        Ok(data[offset as usize..offset as usize + length].to_vec())
+        // Like R2, a range past the end of an object fails.
+        data.get(offset as usize..offset as usize + length)
+            .map(<[u8]>::to_vec)
+            .ok_or(StorageError::SizeMismatch {
+                expected: length as u64,
+                actual: data.len().saturating_sub(offset as usize) as u64,
+            })
     }
 }
 
