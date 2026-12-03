@@ -10,7 +10,10 @@
 //! bound staging objects or refuses to open a final upload, `stored` copies
 //! the ranges.
 
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use nzb_storage::{
     publish_parts,
@@ -19,12 +22,21 @@ use nzb_storage::{
     CancellationToken, MultipartStore, Part, PublicationJournal, RangeStore, StorageError,
 };
 use nzb_unpack::{StoredMember, StoredZip};
+use serde::{Deserialize, Serialize};
 use worker::{Env, Headers, Method, Response};
+
+/// CRC-32 of each `PART_SIZE` slice of a committed download and the ETag of
+/// that staged object, so the checksums are only used for those exact bytes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct PartCrcs {
+    pub etag: String,
+    pub parts: Vec<u32>,
+}
 
 /// Copies in flight per member, the runtime's limit of simultaneous connections.
 const PARTS_IN_FLIGHT: usize = 6;
 /// S3 accepts a ranged `UploadPartCopy` only from a source larger than 5 MB; parts
-/// of smaller volumes are read and uploaded instead.
+/// of volumes this size or smaller are read and uploaded instead.
 const MIN_COPY_SOURCE: u64 = 5 * 1024 * 1024;
 
 pub(super) struct Composer {
@@ -110,13 +122,15 @@ pub(super) async fn publish(
     staging: &R2Store,
     completed: &R2Store,
     layout: &StoredZip,
-    crcs: &HashMap<String, Vec<u32>>,
+    crcs: &HashMap<String, PartCrcs>,
     outputs: &[(&StoredMember, String)],
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
 ) -> nzb_unpack::Result<usize> {
-    // The S3 API must name the very objects the binding staged: the CRCs describe those
-    // bytes, and the copies read them by bucket name. A multipart ETag covers every part.
+    // The S3 API must name the very objects the binding staged, and recorded CRCs must
+    // describe them: the copies read them by bucket name. A multipart ETag covers every part.
+    let mut etags = Vec::with_capacity(layout.volumes.len());
+    let mut trusted = HashMap::new();
     for (key, _) in &layout.volumes {
         let bound = staging
             .0
@@ -128,7 +142,13 @@ pub(super) async fn publish(
             })?
             .map(|object| object.etag());
         match composer.source.head(key).await {
-            Ok(Some(etag)) if bound.as_deref() == Some(etag.as_str()) => {}
+            Ok(Some(etag)) if bound.as_deref() == Some(etag.as_str()) => {
+                // CRCs recorded for another generation of the object are not used.
+                if let Some(recorded) = crcs.get(key).filter(|recorded| recorded.etag == etag) {
+                    trusted.insert(key.as_str(), recorded.parts.as_slice());
+                }
+                etags.push(etag);
+            }
             _ => {
                 worker::console_warn!("R2 S3 staging does not match the binding; copying");
                 return Ok(0);
@@ -141,14 +161,17 @@ pub(super) async fn publish(
     }
     let target = Opening {
         store: &composer.store,
+        source: &composer.source,
         refused: Cell::new(false),
+        began: Cell::new(false),
+        sources: RefCell::new(Vec::new()),
     };
     for (published, (member, key)) in outputs.iter().enumerate() {
         let crc = nzb_unpack::stored_member_crc(
             staging,
             layout,
             member,
-            |volume| crcs.get(volume).map(Vec::as_slice),
+            |volume| trusted.get(volume).copied(),
             cancel,
         )
         .await?;
@@ -156,6 +179,11 @@ pub(super) async fn publish(
             // Reported like a decoder checksum failure, before anything is written.
             return Err(nzb_unpack::Error::Invalid("ZIP member checksum mismatch"));
         }
+        *target.sources.borrow_mut() = layout
+            .pieces(member.offset, member.size)
+            .into_iter()
+            .map(|(volume, _, _)| (layout.volumes[volume].0.clone(), etags[volume].clone()))
+            .collect();
         match publish_member(
             composer, &target, staging, layout, member, key, cancel, journal,
         )
@@ -207,18 +235,24 @@ async fn same_completed_bucket(composer: &Composer, completed: &R2Store) -> bool
     matches!((written, seen), (Some(written), Ok(Some(etag))) if written.etag() == etag)
 }
 
-/// Notes whether R2 refused to open the final object, or to abort an upload
-/// the journal holds. Then nothing composed was completed, and copying the
-/// member instead aborts journaled uploads through the binding.
+/// Notes whether R2 refused to open the final object, or to abort an upload an
+/// earlier attempt journaled. Then nothing of this member was written, and
+/// copying it instead aborts journaled uploads through the binding. Before
+/// completing, the member's source volumes must still have the ETags their
+/// checksums were matched to, as R2 cannot make a copy conditional on them.
 struct Opening<'a> {
     store: &'a S3Store<WorkerHttp<Direct>>,
+    source: &'a S3Store<WorkerHttp<Direct>>,
     refused: Cell<bool>,
+    began: Cell<bool>,
+    sources: RefCell<Vec<(String, String)>>,
 }
 
 impl MultipartStore for Opening<'_> {
     async fn begin(&self, key: &str) -> nzb_storage::Result<String> {
         let result = self.store.begin(key).await;
         self.refused.set(refused(&result));
+        self.began.set(result.is_ok());
         result
     }
 
@@ -238,12 +272,23 @@ impl MultipartStore for Opening<'_> {
         upload_id: &str,
         parts: &[Part],
     ) -> nzb_storage::Result<()> {
+        let sources = self.sources.borrow().clone();
+        for (source, etag) in sources {
+            if self.source.head(&source).await?.as_deref() != Some(etag.as_str()) {
+                return Err(StorageError::Backend {
+                    operation: "check composed sources",
+                    message: "a staged volume changed while it was copied".into(),
+                });
+            }
+        }
         self.store.complete(key, upload_id, parts).await
     }
 
     async fn abort(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {
         let result = self.store.abort(key, upload_id).await;
-        if result.is_err() {
+        // Only an upload an earlier attempt journaled can be aborted through the binding
+        // instead; this attempt's own upload keeps its error.
+        if result.is_err() && !self.began.get() {
             self.refused.set(true);
         }
         result
@@ -283,6 +328,7 @@ async fn publish_member(
     let reading = futures_util::lock::Mutex::new(());
     let reading = &reading;
     target.refused.set(false);
+    target.began.set(false);
     publish_parts(
         target,
         key,
@@ -297,7 +343,7 @@ async fn publish_member(
                 let etag = match pieces.as_slice() {
                     [(volume, start, copied)]
                         if *copied == length as u64
-                            && layout.volumes[*volume].1 >= MIN_COPY_SOURCE =>
+                            && layout.volumes[*volume].1 > MIN_COPY_SOURCE =>
                     {
                         composer
                             .store

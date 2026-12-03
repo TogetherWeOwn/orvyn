@@ -580,8 +580,13 @@ Worker secrets: `R2_S3_ACCOUNT_ID` (requests go only to that account's
 `R2_S3_SECRET_ACCESS_KEY` and `PUBLISH_COMPOSE=on`. The
 `BENCHMARK_STAGING_BUCKET` and `BENCHMARK_COMPLETED_BUCKET` variables name the
 buckets. Delete `PUBLISH_COMPOSE` to turn it off. Before copying, control
-checks that the S3 API reports each staged volume with the binding's ETag, and
-after each member that the bound completed bucket holds it. If the volumes do
+checks that the S3 API reports each staged volume with the binding's ETag and
+with the ETag its part CRCs were recorded for, writes a probe under
+`_staging/compose-probe/` through the completed binding that the S3 API must
+see, and rechecks the volumes' ETags before completing each member. After each
+member, the bound completed bucket must hold it. Add an R2 lifecycle rule on
+the completed bucket that deletes `_staging/compose-probe/` objects after one
+day, for probes an interrupted invocation could not delete. If the volumes do
 not match, or R2 rejects the credentials, the remaining members are copied the
 old way. External S3 destinations always use the decoder.
 

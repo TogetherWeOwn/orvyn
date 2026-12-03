@@ -250,10 +250,11 @@ struct Artifact {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
-    /// CRC-32 of each `PART_SIZE` slice of a complete download, so stored archive members can
-    /// be checked without reading them back. Absent for repaired or adopted files.
+    /// CRC-32 of each `PART_SIZE` slice of a complete download and the ETag of the object
+    /// they describe, so stored archive members can be checked without reading them back.
+    /// Absent for repaired or adopted files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    crcs: Option<Vec<u32>>,
+    crcs: Option<compose::PartCrcs>,
     /// When the downloaded file was committed to staging. A retried commit records a new
     /// time, so it is not part of the artifact's identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1056,10 +1057,13 @@ impl Pipeline {
         let single = file.upload.is_empty();
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
+        // The committed object's ETag, which ties the part CRCs to these exact bytes.
+        let mut etag = None;
         if single {
             match context.store.0.head(&key).await? {
                 Some(object) if object.size() == cursor.offset => {
                     landed = Some(object.uploaded().as_millis());
+                    etag = Some(object.etag());
                 }
                 Some(_) => return Err(error("staged file size does not match its checkpoint")),
                 // A single put always leaves an object, even for an empty file, so a missing
@@ -1096,15 +1100,16 @@ impl Pipeline {
             // Completing first replaces any object an earlier attempt's single put left at the
             // key, even one of the same size. Only an upload this job already completed fails,
             // and its object must then match the checkpoint.
-            let completed = context
+            etag = context
                 .store
                 .complete_if_open(&key, &file.upload, &parts)
                 .await
                 .map_err(storage_error)?;
-            if !completed {
+            if etag.is_none() {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
+                        etag = Some(object.etag());
                     }
                     _ => return Err(error("staged file size does not match its checkpoint")),
                 }
@@ -1144,10 +1149,14 @@ impl Pipeline {
                 .clone()
                 .filter(|_| complete)
                 .map(checks::DigestCheckpoint::finish),
-            crcs: file.crcs.clone().filter(|crcs| {
-                complete
-                    && crcs.len() as u64 == cursor.offset.div_ceil(nzb_storage::PART_SIZE as u64)
-            }),
+            crcs: etag
+                .zip(file.crcs.clone())
+                .filter(|(_, parts)| {
+                    complete
+                        && parts.len() as u64
+                            == cursor.offset.div_ceil(nzb_storage::PART_SIZE as u64)
+                })
+                .map(|(etag, parts)| compose::PartCrcs { etag, parts }),
             landed_ms: Some(landed),
         })
     }
