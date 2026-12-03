@@ -51,6 +51,13 @@ parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed
 parts.set("<feed>", ["feed.txt", empty]);
 const earlyZips = [["first.zip", storedZip([["first.txt", Buffer.from("published early")]])],
   ["second.zip", storedZip([["second.txt", Buffer.from("published after verification")]])]];
+// swap.par2 describes film.bin. other.bin has its length and first 16 KiB but is another file.
+const film = Buffer.from(Array.from({ length: 20000 }, (_, i) => (i * 31 + 7) % 251));
+const lookalike = Buffer.from(film);
+lookalike[18000] ^= 0xff;
+parts.set("<lookalike>", ["other.bin", lookalike]);
+parts.set("<swap-par2>", ["swap.par2", await read(root, "tests/fixtures/swap.par2")]);
+parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtures/swap.vol0+2.par2")]);
 parts.set("<early-first>", earlyZips[0]);
 parts.set("<early-second>", earlyZips[1]);
 parts.set("<early-par2>", ["early.par2", par2Index(earlyZips)]);
@@ -1888,6 +1895,17 @@ try {
   assert.equal(await (await bucket.get(`${repairRoot}/unmanaged.txt`)).text(), "neighbor");
   await bucket.delete(`${repairRoot}/unmanaged.txt`);
   assert.equal((await arr("history", { archive: 1, nzo_ids: repairOnly })).history.noofslots, 0);
+  // A whole download that only looks like the missing file keeps its name next to the repaired file.
+  const lookalikeJob = await add("Lookalike download", ["lookalike", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
+  const lookalikeResult = await finished(lookalikeJob);
+  assert.equal(lookalikeResult.status, "Completed", lookalikeResult.fail_message);
+  const lookalikeRoot = `tv/Lookalike download-${lookalikeJob}`;
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${lookalikeRoot}/film.bin`)).arrayBuffer()), film);
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${lookalikeRoot}/other.bin`)).arrayBuffer()), lookalike);
+  assert.deepEqual((await arr("history", {
+    name: "delete", value: lookalikeJob, del_files: 1,
+  })).nzo_ids, [lookalikeJob]);
+  await until(async () => (await bucket.list({ prefix: `${lookalikeRoot}/` })).objects.length === 0);
   const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
@@ -2540,6 +2558,23 @@ try {
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
+  // Two files that claim one volume are never extracted together. Names that differ only in
+  // case fail on the output collision; two names for one volume are published as downloaded.
+  parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
+  parts.set("<case-lower>", ["pack.zip", storedZip([["lower.txt", "lower"]])]);
+  const caseVolume = await add("Case volume", ["case-upper", "case-lower"], 0, "", { pp: "3" });
+  const caseResult = await finished(caseVolume);
+  assert.equal(caseResult.status, "Failed");
+  assert.match(caseResult.fail_message, /output filenames collide/);
+  assert.equal((await bucket.list({ prefix: `tv/Case volume-${caseVolume}/` })).objects.length, 0);
+  parts.set("<alias-first>", ["bundle.7z", Buffer.from("first volume")]);
+  parts.set("<alias-zero>", ["bundle.7z.000", Buffer.from("volume zero")]);
+  const sameVolume = await add("Same volume", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
+  const sameVolumeResult = await finished(sameVolume);
+  assert.equal(sameVolumeResult.status, "Completed", sameVolumeResult.fail_message);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume-${sameVolume}/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Same volume-${sameVolume}/bundle.7z`, `tv/Same volume-${sameVolume}/bundle.7z.000`]);
+  assert.equal((await staging.list({ prefix: `_staging/${sameVolume}-` })).objects.length, 0);
   const earlyReceipt = await api(`/api/receipts/${early}`);
   assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
   assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));

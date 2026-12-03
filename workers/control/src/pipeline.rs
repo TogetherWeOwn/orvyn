@@ -39,6 +39,9 @@ mod nested;
 mod publication;
 mod rar5;
 mod stored;
+mod volumes;
+
+use volumes::archive_volume;
 
 pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};
@@ -812,10 +815,11 @@ impl Pipeline {
         }
         journal.track(&key, None).await.map_err(storage_error)?;
         let upload = context.store.begin(&key).await.map_err(storage_error)?;
-        journal
-            .track(&key, Some(&upload))
-            .await
-            .map_err(storage_error)?;
+        if let Err(err) = journal.track(&key, Some(&upload)).await {
+            // Cleanup reads the journal, which lacks this ID.
+            let _ = context.store.abort(&key, &upload).await;
+            return Err(storage_error(err));
+        }
         Ok(upload)
     }
 
@@ -1302,7 +1306,7 @@ impl Pipeline {
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
                 verified_groups.extend(parity_group.names.iter().cloned());
-                match_parity_names(context, &set, &mut files, &mut unknown).await?;
+                let renamed = match_parity_names(context, &set, &mut files, &mut unknown).await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -1401,6 +1405,7 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
+                        restore_renamed(&mut files, &renamed, &name);
                         files.insert(
                             name.clone(),
                             Artifact {
@@ -3202,82 +3207,16 @@ struct Archive {
 }
 
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
-    let mut groups = BTreeMap::<(String, &str), Vec<(u32, Artifact)>>::new();
-    let mut singles = Vec::new();
-    for file in files {
-        let lower = file.name.to_ascii_lowercase();
-        let Some((base, format, number)) = archive_volume(&lower) else {
-            singles.push(file);
-            continue;
-        };
-        groups
-            .entry((base.into(), format))
-            .or_default()
-            .push((number, file));
-    }
-    let mut prefixes = BTreeSet::new();
-    let mut archives = Vec::new();
-    for ((base, format), mut volumes) in groups {
-        volumes.sort_by_key(|entry| entry.0);
-        let mut prefix = base;
-        if prefix.is_empty()
-            || prefix == "."
-            || prefix == ".."
-            || !prefixes.insert(prefix.clone())
-            || singles
-                .iter()
-                .any(|file| file.name.eq_ignore_ascii_case(&prefix))
-        {
-            let index = archives.len();
-            prefix = format!("archive-{index}-{format}");
-            while !prefixes.insert(prefix.clone())
-                || singles
-                    .iter()
-                    .any(|file| file.name.eq_ignore_ascii_case(&prefix))
-            {
-                prefix.push('_');
-            }
-        }
-        archives.push(Archive {
-            prefix,
-            format: format.into(),
-            volumes: volumes.into_iter().map(|entry| entry.1).collect(),
-        });
-    }
+    let (groups, singles) = volumes::group(files, |file| file.name.as_str());
+    let archives = groups
+        .into_iter()
+        .map(|group| Archive {
+            prefix: group.prefix,
+            format: group.format.into(),
+            volumes: group.volumes,
+        })
+        .collect();
     (archives, singles)
-}
-
-fn archive_volume(name: &str) -> Option<(&str, &'static str, u32)> {
-    let (base, extension) = name.rsplit_once('.')?;
-    match extension {
-        "rar" => {
-            if let Some((stem, part)) = base.rsplit_once(".part") {
-                if let Ok(number) = part.parse() {
-                    return Some((stem, "rar", number));
-                }
-            }
-            Some((base, "rar", 0))
-        }
-        "7z" => Some((base, "7z", 0)),
-        "zip" => Some((base, "zip", u32::MAX)),
-        "tar" => Some((base, "tar", 0)),
-        other if other.len() == 3 => {
-            let (prefix, tail) = other.split_at_checked(1)?;
-            match prefix {
-                "r" => Some((base, "rar", tail.parse::<u32>().ok()? + 1)),
-                "z" => Some((base, "zip", tail.parse().ok()?)),
-                _ => {
-                    let number = other.parse().ok()?;
-                    if let Some(stem) = base.strip_suffix(".7z") {
-                        Some((stem, "7z", number))
-                    } else {
-                        base.strip_suffix(".zip").map(|stem| (stem, "zip", number))
-                    }
-                }
-            }
-        }
-        _ => None,
-    }
 }
 
 fn subject_filename(subject: &str) -> Option<&str> {
@@ -3327,12 +3266,15 @@ fn reusable(checked: &[CheckedFile]) -> usize {
         .count()
 }
 
+/// Gives a download outside the set the name of a missing set file whose length and first
+/// 16 KiB match. Returns each new name with the download's old one, so a download that
+/// still needs repair can be given back if it turns out to be a different file.
 async fn match_parity_names(
     context: &Phase<'_>,
     set: &RecoverySet<'_>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
@@ -3369,6 +3311,7 @@ async fn match_parity_names(
             matches.entry(*target).or_default().push(name.clone());
         }
     }
+    let mut renamed = BTreeMap::new();
     for (target, names) in matches {
         if let [old] = names.as_slice() {
             let mut artifact = files.remove(old).expect("matched file exists");
@@ -3377,9 +3320,29 @@ async fn match_parity_names(
             }
             artifact.name = target.into();
             files.insert(artifact.name.clone(), artifact);
+            renamed.insert(target.to_owned(), old.clone());
         }
     }
-    Ok(())
+    Ok(renamed)
+}
+
+/// Undoes a rename once PAR2 shows the download differs from the file it was named for.
+/// A download that arrived whole is another file, so it keeps its own name and output;
+/// a damaged or unnamed one is only repair input.
+fn restore_renamed(
+    files: &mut BTreeMap<String, Artifact>,
+    renamed: &BTreeMap<String, String>,
+    target: &str,
+) {
+    let (Some(old), Some(artifact)) = (renamed.get(target), files.get(target)) else {
+        return;
+    };
+    if !artifact.complete || old == &format!("unknown-{}", artifact.scope) {
+        return;
+    }
+    let mut artifact = files.remove(target).expect("renamed file exists");
+    artifact.name = old.clone();
+    files.insert(old.clone(), artifact);
 }
 
 async fn normalize_archive_outputs(
