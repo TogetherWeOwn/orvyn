@@ -2559,23 +2559,24 @@ try {
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
-  // Two files that claim one volume are never extracted together. Names that differ only in
-  // case fail on the output collision; two names for one volume are published as downloaded.
+  // Two files that claim one volume cannot be ordered, so neither extraction nor the
+  // archive check runs on them: names that differ only in case, or two names for a volume.
   parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
   parts.set("<case-lower>", ["pack.zip", storedZip([["lower.txt", "lower"]])]);
-  const caseVolume = await add("Case volume", ["case-upper", "case-lower"], 0, "", { pp: "3" });
-  const caseResult = await finished(caseVolume);
-  assert.equal(caseResult.status, "Failed");
-  assert.match(caseResult.fail_message, /output filenames collide/);
-  assert.equal((await bucket.list({ prefix: `tv/Case volume-${caseVolume}/` })).objects.length, 0);
   parts.set("<alias-first>", ["bundle.7z", Buffer.from("first volume")]);
   parts.set("<alias-zero>", ["bundle.7z.000", Buffer.from("volume zero")]);
-  const sameVolume = await add("Same volume", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
-  const sameVolumeResult = await finished(sameVolume);
-  assert.equal(sameVolumeResult.status, "Completed", sameVolumeResult.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume-${sameVolume}/` })).objects.map(({ key }) => key).sort(),
-    [`tv/Same volume-${sameVolume}/bundle.7z`, `tv/Same volume-${sameVolume}/bundle.7z.000`]);
-  assert.equal((await staging.list({ prefix: `_staging/${sameVolume}-` })).objects.length, 0);
+  for (const [title, ids, pp] of [
+    ["Case volume", ["case-upper", "case-lower"], "3"],
+    ["Same volume", ["alias-first", "alias-zero"], "3"],
+    ["Same volume verified", ["alias-first", "alias-zero"], "1"],
+  ]) {
+    const job = await add(title, ids, 0, "", { pp });
+    const result = await finished(job);
+    assert.equal(result.status, "Failed", title);
+    assert.match(result.fail_message, /two files claim the same archive volume/, title);
+    assert.equal((await bucket.list({ prefix: `tv/${title}-${job}/` })).objects.length, 0, title);
+    assert.equal((await staging.list({ prefix: `_staging/${job}-` })).objects.length, 0, title);
+  }
   const earlyReceipt = await api(`/api/receipts/${early}`);
   assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
   assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));

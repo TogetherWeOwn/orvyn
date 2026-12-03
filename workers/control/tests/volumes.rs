@@ -3,25 +3,30 @@
 #[path = "../src/pipeline/volumes.rs"]
 mod volumes;
 
-fn group(
-    names: &[&'static str],
-) -> (
-    Vec<(String, &'static str, Vec<&'static str>)>,
-    Vec<&'static str>,
-) {
-    let (groups, singles) = volumes::group(names.to_vec(), |name: &&str| *name);
-    (
-        groups
+type Archive = (String, &'static str, Vec<&'static str>);
+
+struct Grouped {
+    groups: Vec<Archive>,
+    singles: Vec<&'static str>,
+    ambiguous: Vec<&'static str>,
+}
+
+fn group(names: &[&'static str]) -> Grouped {
+    let grouped = volumes::group(names.to_vec(), |name: &&str| *name);
+    Grouped {
+        groups: grouped
+            .groups
             .into_iter()
             .map(|group| (group.prefix, group.format, group.volumes))
             .collect(),
-        singles,
-    )
+        singles: grouped.singles,
+        ambiguous: grouped.ambiguous,
+    }
 }
 
 #[test]
 fn orders_volumes_across_case_and_naming_schemes() {
-    let (groups, singles) = group(&[
+    let grouped = group(&[
         "Show.part02.rar",
         "show.part01.rar",
         "notes.txt",
@@ -31,7 +36,7 @@ fn orders_volumes_across_case_and_naming_schemes() {
         "old.rar",
     ]);
     assert_eq!(
-        groups,
+        grouped.groups,
         [
             ("old".into(), "rar", vec!["old.rar", "old.r00"]),
             ("pack".into(), "7z", vec!["pack.7z.001", "pack.7z.002"]),
@@ -42,11 +47,12 @@ fn orders_volumes_across_case_and_naming_schemes() {
             ),
         ]
     );
-    assert_eq!(singles, ["notes.txt"]);
+    assert_eq!(grouped.singles, ["notes.txt"]);
+    assert!(grouped.ambiguous.is_empty());
 }
 
 #[test]
-fn leaves_files_single_when_two_claim_one_volume() {
+fn reports_groups_where_two_files_claim_one_volume() {
     for names in [
         // Names that differ only in case.
         &["Pack.part01.rar", "pack.part01.rar", "pack.part02.rar"][..],
@@ -57,38 +63,40 @@ fn leaves_files_single_when_two_claim_one_volume() {
         &["pack.part01.rar", "pack.part001.rar"],
         &["pack.z01", "pack.zip.001", "pack.zip"],
     ] {
-        let (groups, singles) = group(names);
-        assert!(groups.is_empty(), "{names:?}");
-        let mut singles = singles;
-        singles.sort_unstable();
+        let grouped = group(names);
+        assert!(grouped.groups.is_empty(), "{names:?}");
+        assert!(grouped.singles.is_empty(), "{names:?}");
+        let mut ambiguous = grouped.ambiguous;
+        ambiguous.sort_unstable();
         let mut expected = names.to_vec();
         expected.sort_unstable();
-        assert_eq!(singles, expected);
+        assert_eq!(ambiguous, expected);
     }
 }
 
 #[test]
-fn refused_group_does_not_affect_other_archives() {
-    let (groups, singles) = group(&["a.rar", "A.rar", "b.part1.rar", "b.part2.rar"]);
+fn ambiguous_group_does_not_affect_other_archives() {
+    let grouped = group(&["a.rar", "A.rar", "b.part1.rar", "b.part2.rar", "c.txt"]);
     assert_eq!(
-        groups,
+        grouped.groups,
         [("b".into(), "rar", vec!["b.part1.rar", "b.part2.rar"])]
     );
-    assert_eq!(singles, ["a.rar", "A.rar"]);
+    assert_eq!(grouped.singles, ["c.txt"]);
+    assert_eq!(grouped.ambiguous, ["a.rar", "A.rar"]);
 }
 
 #[test]
-fn prefixes_avoid_files_of_a_refused_group() {
-    // The refused group's files are published under their own names, so an archive
+fn prefixes_avoid_ambiguous_files() {
+    // Nested extraction publishes ambiguous files under their own names, so an archive
     // whose prefix matches one of them extracts elsewhere.
-    let (groups, singles) = group(&["x.rar", "X.rar", "x.rar.part1.rar", "x.rar.part2.rar"]);
+    let grouped = group(&["x.rar", "X.rar", "x.rar.part1.rar", "x.rar.part2.rar"]);
     assert_eq!(
-        groups,
+        grouped.groups,
         [(
             "archive-0-rar".into(),
             "rar",
             vec!["x.rar.part1.rar", "x.rar.part2.rar"]
         )]
     );
-    assert_eq!(singles, ["x.rar", "X.rar"]);
+    assert_eq!(grouped.ambiguous, ["x.rar", "X.rar"]);
 }

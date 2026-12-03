@@ -2187,7 +2187,24 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         files
     };
     let (mut archives, mut singles) = if pp >= 2 || verify_only {
-        group_archives(files)
+        let (archives, singles, ambiguous) = group_volumes(files);
+        if !ambiguous.is_empty() {
+            // Neither extraction nor the archive check can order these volumes.
+            let repair_failure = failed::unrepairable(
+                "two files claim the same archive volume",
+                policy.retain_failed_output,
+            )?;
+            return pipeline
+                .retain_failed(
+                    workflow,
+                    state.artifacts,
+                    repair_failure,
+                    "group archive volumes",
+                    cancelled,
+                )
+                .await;
+        }
+        (archives, singles)
     } else {
         (Vec::new(), files)
     };
@@ -3205,9 +3222,18 @@ struct Archive {
     volumes: Vec<Artifact>,
 }
 
+/// Groups archive volumes. Files that claim another file's volume stay single.
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
-    let (groups, singles) = volumes::group(files, |file| file.name.as_str());
-    let archives = groups
+    let (archives, mut singles, ambiguous) = group_volumes(files);
+    singles.extend(ambiguous);
+    (archives, singles)
+}
+
+/// Groups archive volumes and returns files that claim another file's volume separately.
+fn group_volumes(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>, Vec<Artifact>) {
+    let grouped = volumes::group(files, |file| file.name.as_str());
+    let archives = grouped
+        .groups
         .into_iter()
         .map(|group| Archive {
             prefix: group.prefix,
@@ -3215,7 +3241,7 @@ fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
             volumes: group.volumes,
         })
         .collect();
-    (archives, singles)
+    (archives, grouped.singles, grouped.ambiguous)
 }
 
 fn subject_filename(subject: &str) -> Option<&str> {

@@ -8,11 +8,18 @@ pub struct Group<T> {
     pub volumes: Vec<T>,
 }
 
+pub struct Grouped<T> {
+    pub groups: Vec<Group<T>>,
+    pub singles: Vec<T>,
+    /// Files of groups in which two files claim one volume: names that differ only in case,
+    /// or two numbering schemes for the same volume. Their order is unknown, so they are
+    /// neither grouped nor single.
+    pub ambiguous: Vec<T>,
+}
+
 /// Groups archive volumes by base name and format, ignoring ASCII case, and orders each
-/// group by volume number. When two files claim one volume (names that differ only in
-/// case, or two numbering schemes for the same volume) the order is unknown, so every file
-/// of that group stays single instead of being extracted.
-pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> (Vec<Group<T>>, Vec<T>) {
+/// group by volume number.
+pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     let mut found = BTreeMap::<(String, &'static str), Vec<(u32, T)>>::new();
     let mut singles = Vec::new();
     for file in files {
@@ -27,18 +34,21 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> (Vec<Group<T>>, Vec
             .push((number, file));
     }
     let mut ordered = Vec::new();
+    let mut ambiguous = Vec::new();
     for (key, mut volumes) in found {
         volumes.sort_by_key(|entry| entry.0);
         if volumes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            singles.extend(volumes.into_iter().map(|entry| entry.1));
+            ambiguous.extend(volumes.into_iter().map(|entry| entry.1));
         } else {
             ordered.push((key, volumes));
         }
     }
+    // Callers may publish ambiguous files as singles, so prefixes avoid them too.
     let taken = |prefixes: &BTreeSet<String>, singles: &[T], prefix: &str| {
         prefixes.contains(prefix)
             || singles
                 .iter()
+                .chain(&ambiguous)
                 .any(|file| name(file).eq_ignore_ascii_case(prefix))
     };
     let mut prefixes = BTreeSet::new();
@@ -62,7 +72,11 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> (Vec<Group<T>>, Vec
             volumes: volumes.into_iter().map(|entry| entry.1).collect(),
         });
     }
-    (groups, singles)
+    Grouped {
+        groups,
+        singles,
+        ambiguous,
+    }
 }
 
 /// Base name, format and volume number of a lowercase archive volume name.
