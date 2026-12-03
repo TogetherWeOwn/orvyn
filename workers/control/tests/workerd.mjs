@@ -300,11 +300,11 @@ const spannedVolumes = (() => {
 })();
 let spannedFailures = 0;
 
-function spannedIndex() {
+function spannedIndex(prefix = "spanned") {
   const files = spannedVolumes.map(([name, data], volume) => {
     const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
       const length = Math.min(segmentBytes, data.length - i * segmentBytes);
-      return `<segment bytes="${length}" number="${i + 1}">spanned-${volume}-${i}</segment>`;
+      return `<segment bytes="${length}" number="${i + 1}">${prefix}-${volume}-${i}</segment>`;
     });
     return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file>`;
   });
@@ -312,8 +312,9 @@ function spannedIndex() {
 }
 
 function segment(id) {
-  if (id.startsWith("<spanned-")) {
-    const [volume, index] = id.slice(9, -1).split("-").map(Number);
+  const spannedId = /^<spanned[a-z]*-(\d+)-(\d+)>$/.exec(id);
+  if (spannedId) {
+    const [volume, index] = spannedId.slice(1).map(Number);
     const [name, data] = spannedVolumes[volume];
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
@@ -2700,7 +2701,7 @@ try {
   composeAvailable = false;
   const refusedStart = composeCalls.length;
   const refusedPar2 = par2Requests.length;
-  const refused = await addIndex("Refused composition", spannedIndex(), 0, { pp: "3" });
+  const refused = await addIndex("Refused composition", spannedIndex("spannedrefused"), 0, { pp: "3" });
   const refusedResult = await finished(refused);
   composeAvailable = true;
   assert.equal(refusedResult.status, "Completed", refusedResult.fail_message);
