@@ -2299,9 +2299,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         else {
             return Ok(cancelled);
         };
-        match publication.path {
-            Some(path) => checked = Some((scope, path)),
-            None => stream_destination = false,
+        match publication {
+            publication::CheckedPublication::Published(path) => checked = Some((scope, path)),
+            publication::CheckedPublication::Deferred => {}
+            publication::CheckedPublication::Staged => stream_destination = false,
         }
     }
     if stream_destination {

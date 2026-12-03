@@ -26,11 +26,20 @@ use crate::{
 pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
 
-/// The result of a publication step that checked the archives' paths first. No path means a
-/// path depends on content and nothing was published.
+/// Paths of an archive published in the step that checks them, which bounds that step's D1
+/// queries for its outputs.
+const MAX_CHECKED_PATHS: usize = 64;
+
+/// The result of a publication step that checked the archives' paths first.
 #[derive(Deserialize, Serialize)]
-pub(super) struct CheckedPublication {
-    pub path: Option<String>,
+pub(super) enum CheckedPublication {
+    /// The first archive was published to this path.
+    Published(String),
+    /// The paths are known, but the archive publishes in its own step: it has many outputs or
+    /// post-processing was paused.
+    Deferred,
+    /// A path depends on content, or the job was cancelled; nothing was published.
+    Staged,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -199,8 +208,9 @@ impl Pipeline {
             let Some(first) = archives.first() else {
                 return Err(error("no archive to publish"));
             };
+            let mut first_paths = 0;
             for archive in archives {
-                if !archive_names_are_static(context, &settings.output, archive).await? {
+                let Some(paths) = static_paths(context, &settings.output, archive).await? else {
                     // An earlier attempt of this step that set the output prefix may have
                     // written to the destination, so the step keeps its route and retries.
                     let started = context
@@ -211,17 +221,26 @@ impl Pipeline {
                     if started {
                         return Err(error("archive paths could not be read"));
                     }
-                    return Ok(CheckedPublication { path: None });
+                    return Ok(CheckedPublication::Staged);
+                };
+                if first_paths == 0 {
+                    first_paths = paths.max(1);
                 }
+            }
+            // The separate step waits for a pause on entry, as publication did before.
+            if first_paths > MAX_CHECKED_PATHS
+                || crate::scheduler::post_processing_paused(context.db).await?
+            {
+                return Ok(CheckedPublication::Deferred);
             }
             if !context.db.begin_publication(context.id).await? {
                 // Cancelled while the paths were read: the staged route's next step stops.
-                return Ok(CheckedPublication { path: None });
+                return Ok(CheckedPublication::Staged);
             }
             let path = self
                 .destination_sink(context, &settings, scope, first, &[])
                 .await?;
-            Ok(CheckedPublication { path: Some(path) })
+            Ok(CheckedPublication::Published(path))
         })
         .await
     }
@@ -775,6 +794,15 @@ async fn archive_names_are_static(
     policy: &Policy,
     archive: &Archive,
 ) -> Result<bool> {
+    Ok(static_paths(context, policy, archive).await?.is_some())
+}
+
+/// The number of paths in the archive's catalog when none of them depends on content.
+async fn static_paths(
+    context: &Phase<'_>,
+    policy: &Policy,
+    archive: &Archive,
+) -> Result<Option<usize>> {
     let mut volumes = Vec::new();
     for artifact in &archive.volumes {
         volumes.push(context.open(artifact).await?);
@@ -782,11 +810,12 @@ async fn archive_names_are_static(
     let volumes = volumes.iter().collect::<Vec<_>>();
     let Ok(paths) = nzb_unpack::catalog_paths(&context.store, &volumes, &context.cancel).await
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(!paths
+    Ok((!paths
         .iter()
         .any(|path| !policy.rename_ignored(path) && opaque(output::stem_ext(path).0)))
+    .then_some(paths.len()))
 }
 
 fn opaque(stem: &str) -> bool {
