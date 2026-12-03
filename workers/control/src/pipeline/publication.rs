@@ -193,15 +193,30 @@ impl Pipeline {
         scope: &str,
         archives: &[Archive],
     ) -> Result<Option<CheckedPublication>> {
-        self.phase("Publishing", async |context| {
+        // Post-processing stays cancellable while the paths are read.
+        self.phase("Preparing output", async |context| {
             let settings = context.settings()?;
             let Some(first) = archives.first() else {
                 return Err(error("no archive to publish"));
             };
             for archive in archives {
                 if !archive_names_are_static(context, &settings.output, archive).await? {
+                    // An earlier attempt of this step that set the output prefix may have
+                    // written to the destination, so the step keeps its route and retries.
+                    let started = context
+                        .db
+                        .job(context.id)
+                        .await?
+                        .is_some_and(|job| job.output_prefix.is_some());
+                    if started {
+                        return Err(error("archive paths could not be read"));
+                    }
                     return Ok(CheckedPublication { path: None });
                 }
+            }
+            if !context.db.begin_publication(context.id).await? {
+                // Cancelled while the paths were read: the staged route's next step stops.
+                return Ok(CheckedPublication { path: None });
             }
             let path = self
                 .destination_sink(context, &settings, scope, first, &[])

@@ -806,6 +806,31 @@ impl Pipeline {
         Ok(upload)
     }
 
+    /// Journals a staged object written without a multipart upload. An upload an earlier
+    /// attempt opened for the key is aborted first, so the row records the object alone.
+    async fn stage_object(&self, context: &Phase<'_>, key: &str) -> Result<()> {
+        let stale = context
+            .db
+            .sql(
+                "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
+                &[self.id.as_str().into(), key.into()],
+            )?
+            .first::<String>(Some("upload_id"))
+            .await?;
+        if let Some(upload) = stale {
+            context
+                .store
+                .abort(key, &upload)
+                .await
+                .map_err(storage_error)?;
+        }
+        context
+            .journal()
+            .track(key, None)
+            .await
+            .map_err(storage_error)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn download_range(
         &self,
@@ -874,10 +899,9 @@ impl Pipeline {
         let mut fetched = Some(if upload.is_empty() && part == 1 {
             // The staged object is journaled while its first articles download, so a file that
             // ends in this part is written by one put as soon as they arrive.
-            let journal = context.journal();
             let (tracked, first) =
-                futures_util::future::join(journal.track_object(&key), first).await;
-            tracked.map_err(storage_error)?;
+                futures_util::future::join(self.stage_object(context, &key), first).await;
+            tracked?;
             first?
         } else {
             first.await?
@@ -888,17 +912,22 @@ impl Pipeline {
             let done = eof || damaged;
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
-                let etag = if body.is_empty() || damaged {
-                    None
-                } else if context.cancel.is_cancelled() {
-                    return Err(storage_error(nzb_storage::StorageError::Cancelled));
-                } else if upload.is_empty() && part == 1 && done {
-                    // A file that ends in its first part is staged with one put. It needs no
-                    // multipart upload, so none is opened before its articles arrive.
+                let etag = if upload.is_empty() && part == 1 && done {
+                    if context.cancel.is_cancelled() {
+                        return Err(storage_error(nzb_storage::StorageError::Cancelled));
+                    }
+                    // A file that ends in its first part is staged with one put, even when
+                    // empty, so the object always matches this attempt's checkpoint. It needs
+                    // no multipart upload, so none is opened before its articles arrive.
+                    let body = if damaged { Vec::new() } else { body };
                     let bytes = body.len() as u64;
                     context.store.put(&key, body).await.map_err(storage_error)?;
                     crate::meter::processed(bytes);
                     None
+                } else if body.is_empty() || damaged {
+                    None
+                } else if context.cancel.is_cancelled() {
+                    return Err(storage_error(nzb_storage::StorageError::Cancelled));
                 } else {
                     if upload.is_empty() {
                         *upload = self.open_upload(context, scope).await?;
@@ -992,7 +1021,7 @@ impl Pipeline {
             landed = Some(object.uploaded().as_millis());
         } else if file.parts.is_empty() {
             if single {
-                journal.track_object(&key).await.map_err(storage_error)?;
+                self.stage_object(context, &key).await?;
             } else {
                 context
                     .store

@@ -1312,7 +1312,12 @@ impl QueueCoordinator {
             .results()?;
         if !uploads.is_empty() {
             use futures_util::TryStreamExt;
-            let last_page = uploads.len() < CLEANUP_PAGE as usize;
+            // A RAR5 slice drained below may journal one more upload, so a page with a RAR5
+            // manifest is rechecked on the next tick.
+            let last_page = uploads.len() < CLEANUP_PAGE as usize
+                && !uploads
+                    .iter()
+                    .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
             // Ask the slice owner to drain in-flight writes before deleting
             // its checkpoint or the staged member it was filling.
             for entry in &uploads {
