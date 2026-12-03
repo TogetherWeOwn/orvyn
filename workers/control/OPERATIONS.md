@@ -305,7 +305,11 @@ changes anything:
 It builds deterministic SHAKE-256 fixtures. `repair` ships a damaged ZIP with
 PAR2 recovery, and `--case DIR` accepts any directory with an `expected.json`.
 It publishes the fixtures from a temporary authenticated NNTP/TLS origin, with
-a DNS-only name, a CA certificate, and one firewall rule.
+a DNS-only name under `<label>.<zone>`, one firewall rule, and a CA wildcard
+certificate for `*.<label>.<zone>` that every run shares. The certificate is
+kept under the config's `acme_path` and requested only when it is missing or has
+less than 14 days left, because the CA limits new certificates per registered
+domain each week.
 
 Then it pauses ordinary dispatch and points only the provider list at that
 origin. It submits each case at Force priority, so real jobs wait and never

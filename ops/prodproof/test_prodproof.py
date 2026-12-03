@@ -150,6 +150,66 @@ class OriginTest(unittest.TestCase):
             self.assertIn(b"t.0.1@fixture.invalid", nzb.read_bytes())
 
 
+class SharedCertificateTest(unittest.TestCase):
+    """The wildcard certificate is requested once and reused until it nears expiry."""
+
+    LEGO = """#!/bin/sh
+echo "$@" >> "$(dirname "$0")/calls"
+path=$4; name=$6; base=$path/certificates/$8
+mkdir -p "$path/certificates"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$name" \\
+    -days "$(cat "$(dirname "$0")/days")" -keyout "$base.key" -out "$base.crt" 2>/dev/null
+"""
+
+    class Cloud:
+        def __init__(self):
+            self.tokens = []
+
+        def call(self, path, method="GET", body=None, account=True, retry=None):
+            self.tokens.append(body["name"])
+            return {"value": "scoped"}
+
+        def revoke_tokens(self, name, user=False):
+            self.tokens.remove(name)
+
+    def lease(self, root, run):
+        lease = origin.Lease(self.cloud, {"lego": str(root / "lego"), "acme_path": str(root / "acme")}, root / run)
+        lease._save(host=f"{run}.proof.example.test", token_name=f"proof DNS {run}",
+                    wildcard="*.proof.example.test")
+        return lease
+
+    def test_runs_share_one_certificate_and_renew_it_near_expiry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lego").write_text(self.LEGO)
+            (root / "lego").chmod(0o700)
+            (root / "days").write_text("90")
+            self.cloud = self.Cloud()
+            first = self.lease(root, "a")._certificate("zone")
+            second = self.lease(root, "b")._certificate("zone")
+            self.assertEqual(first, second)
+            self.assertEqual(first[0].name, "_.proof.example.test.crt")
+            calls = (root / "lego").with_name("calls").read_text().splitlines()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--domains *.proof.example.test", calls[0])
+            self.assertNotIn("--renew-force", calls[0])
+            self.assertEqual(self.cloud.tokens, [])
+            # A certificate inside the renewal margin is renewed, not reissued from scratch.
+            (root / "days").write_text("10")
+            self.lease(root, "c")._request("zone", "*.proof.example.test", "_.proof.example.test", renew=True)
+            (root / "days").write_text("90")
+            self.lease(root, "d")._certificate("zone")
+            calls = (root / "lego").with_name("calls").read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            self.assertIn("--renew-force", calls[2])
+            # A request that leaves no usable certificate fails the run instead of serving it.
+            (root / "days").write_text("1")
+            first[0].unlink()
+            with self.assertRaises(RuntimeError):
+                self.lease(root, "e")._certificate("zone")
+            self.assertEqual(self.cloud.tokens, [])
+
+
 class TriageTest(unittest.TestCase):
     def test_rules(self):
         cases = {
