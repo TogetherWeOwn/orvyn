@@ -313,6 +313,11 @@ and requested only when it is missing, does not match its key, or has less than
 week. `<label>.<zone>` and every name under it are reserved for prodproof: no
 other ACME client may request certificates for them, because a run removes the
 challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`.
+`--transport socks5` also starts an authenticated SOCKS5 relay on the config's
+`socks_port` (default origin port + 1), opens a second firewall rule for it, and
+points the fixture provider at the origin through that relay. The relay accepts
+only a CONNECT to the run's own hostname and port, so a proof can cover the
+SOCKS5 + end-to-end TLS transport.
 
 Then it pauses ordinary dispatch and points only the provider list at that
 origin. It submits each case at Force priority, so real jobs wait and never
@@ -491,9 +496,10 @@ reads. Without it, the runtime's default reader returns at most 4 KiB per read,
 so every MiB costs hundreds of reads and copies in the provider object and the
 lane. With it, a socket read returns up to 64 KiB and a body read up to 2 MiB.
 Both Wrangler files set it for production and staging: the Articles Worker
-uses it for socket reads and the control Worker for batch bodies. Remove the
-var from both files and release to go back to the default reader, or roll the
-two Workers back to their previous versions.
+uses it for socket reads and the control Worker for batch bodies. To go back to
+the default reader, set it to `"0"` in both files and release, or roll the two
+Workers back to versions that have it off. Deleting the line is not enough:
+deploys keep existing vars, so the old value would stay.
 
 `PLACEMENT_HINT` names the Durable Object region of the deployment's D1
 database and R2 buckets, for example `weur`. A Workflow runs near the caller

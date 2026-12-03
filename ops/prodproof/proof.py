@@ -100,13 +100,16 @@ def owned_restored(settings, baseline, fixture):
 
 
 class Run:
-    def __init__(self, cloud, target, deployment, operator, sha, cases, directory, timeout=1800, state=None):
+    def __init__(self, cloud, target, deployment, operator, sha, cases, directory, timeout=1800, state=None,
+                 transport="direct_tls"):
         self.cloud, self.target, self.deployment = cloud, target, deployment
         self.operator, self.sha, self.cases = operator, sha, cases
         self.directory = Path(directory)
         self.timeout = timeout
+        self.transport = transport
         self.database = deployment.database_id or cloud.database_id(deployment.database)
-        self.receipt = {"target": target.name, "sha": sha, "steps": [], "jobs": {}, "cleanup_errors": []}
+        self.receipt = {"target": target.name, "sha": sha, "transport": transport, "steps": [], "jobs": {},
+                        "cleanup_errors": []}
         self.load(state or {"target": target.name, "sha": sha, "tag": "proof-" + secrets.token_hex(4),
                             "control": deployment.control, "database": self.database,
                             "host": urllib.parse.urlsplit(target.url).hostname, "jobs": {}, "prefixes": {}})
@@ -285,6 +288,12 @@ class Run:
     def configure(self, endpoint):
         cfg = self.operator["origin"]
         fixture = f"{endpoint['host']}:{endpoint['port']}"
+        transport = {"mode": "direct_tls"}
+        if self.transport == "socks5":
+            proxy = endpoint["proxy"]
+            transport = {"mode": "socks5", "proxy": {
+                "host": endpoint["host"], "port": endpoint["socks_port"],
+                "login": {"username": proxy["user"], "password": proxy["password"]}}}
 
         def edit(config):
             problems = self.unsafe(config)
@@ -296,7 +305,7 @@ class Run:
                 provider["enabled"] = False
             config["servers"].append({
                 "host": endpoint["host"], "port": endpoint["port"], "connections": cfg.get("connections", 4),
-                "tier": 0, "enabled": True, "transport": {"mode": "direct_tls"},
+                "tier": 0, "enabled": True, "transport": transport,
                 "login": {"username": endpoint["credentials"]["user"],
                           "password": endpoint["credentials"]["password"]},
             })
@@ -593,8 +602,11 @@ class Run:
                             s3 = stack.enter_context(self.cloud.r2_grant(
                                 (self.deployment.staging_bucket, self.deployment.completed_bucket),
                                 f"proof {self.tag}"))
-                            self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4))
+                            self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4),
+                                                       socks5=self.transport == "socks5")
                             register_secret(self.endpoint["credentials"]["password"])
+                            if self.transport == "socks5":
+                                register_secret(self.endpoint["proxy"]["password"])
                             self.step("publish", host=self.endpoint["host"], port=self.endpoint["port"])
                             steps = (("configure", self.hold_queue),
                                      ("configure", lambda: self.configure(self.endpoint)),

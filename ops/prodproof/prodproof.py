@@ -129,7 +129,8 @@ def cmd_run(args):
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty")
     receipt = {"schema": SCHEMA, "command": "run", "target": args.target, "sha": args.sha, "started": stamp()}
-    run = proof.Run(client, tgt, plan, operator, args.sha, args.case or ["zip"], out / "proof", args.timeout)
+    run = proof.Run(client, tgt, plan, operator, args.sha, args.case or ["zip"], out / "proof", args.timeout,
+                    transport=args.transport)
     receipt["proof"] = run.execute()
     receipt["ok"] = receipt["proof"]["ok"]
     receipt["failure"] = receipt["proof"].get("failure")
@@ -226,6 +227,8 @@ def parser():
                      help=f"built-in case ({', '.join(fixtures.CASES)}) or a fixture directory; repeatable")
     run.add_argument("--watch", type=int, default=0, metavar="MINUTES", help="probe watch after a passing proof")
     run.add_argument("--timeout", type=int, default=1800, help="seconds for every job to finish")
+    run.add_argument("--transport", choices=("direct_tls", "socks5"), default="direct_tls",
+                     help="reach the fixture origin directly or through an authenticated SOCKS5 relay")
     run.set_defaults(func=cmd_run)
     watched = targeted("watch", False)
     watched.add_argument("--minutes", type=int, default=30)
