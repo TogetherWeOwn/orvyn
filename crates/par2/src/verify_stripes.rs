@@ -219,7 +219,10 @@ impl VerificationJob {
                         (span.key.starts_with("_staging/")
                             && span.key.len() <= 1024
                             && span.length != 0
-                            && span.offset.checked_add(span.length as u64).is_some())
+                            && span
+                                .offset
+                                .checked_add(span.length as u64)
+                                .is_some_and(|end| end < 1 << 53))
                         .then(|| total.checked_add(span.length as u64))
                         .flatten()
                     });

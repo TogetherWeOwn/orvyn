@@ -600,6 +600,120 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
     }
 }
 
+fn named(id: u8, name: &str) -> File {
+    File {
+        id: [id; 16],
+        name: name.into(),
+        length: 1,
+        md5: [0; 16],
+        first_16k_md5: [0; 16],
+        slices: Vec::new(),
+    }
+}
+
+#[test]
+fn file_names_belong_to_one_id_across_sets() {
+    let mut names = FileNames::default();
+    assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")]));
+    // Another set describing the same file is fine.
+    assert!(names.claim(&[named(1, "a.bin")]));
+    // A different file under a claimed name, in a later set or the same one.
+    assert!(!names.claim(&[named(3, "a.bin")]));
+    assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")]));
+}
+
+/// Fails every part copy and counts hash hops that ran on after one failed.
+struct FailingCopier<'a> {
+    storage: &'a support::Memory,
+    failed: Cell<bool>,
+    late_hops: Cell<usize>,
+}
+
+impl VerificationExecutor for FailingCopier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        // Each hop yields once, so the copies run while it is in flight.
+        let mut yielded = false;
+        std::future::poll_fn(|context| {
+            if std::mem::replace(&mut yielded, true) {
+                std::task::Poll::Ready(())
+            } else {
+                context.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        if self.failed.get() {
+            self.late_hops.set(self.late_hops.get() + 1);
+        }
+        job.execute(self.storage, cancel).await
+    }
+}
+
+impl StripeExecutor for FailingCopier<'_> {
+    async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        job.execute(self.storage, cancel).await
+    }
+
+    async fn copy_part(&self, _: PartJob, _: &CancellationToken) -> Result<(String, Option<u32>)> {
+        self.failed.set(true);
+        Err(Error::Invalid("part copy"))
+    }
+}
+
+#[test]
+fn a_failed_copy_stops_the_source_hash() {
+    let block_size = 1024 * 1024 + 4;
+    let original: Vec<u8> = (0..9 * block_size + 777)
+        .map(|index| (index * 7 + index / 4099) as u8)
+        .collect();
+    let index = parity(block_size, &[(b"big!", &original)], 2);
+    let mut damaged = original.clone();
+    damaged[3 * block_size + 5] ^= 0x10;
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let executor = FailingCopier {
+        storage: &storage,
+        failed: Cell::new(false),
+        late_hops: Cell::new(0),
+    };
+    let result = futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "failed-copy",
+        &cancel,
+        async |job| {
+            let index = job
+                .stage("index", stream::iter([Ok(index.clone())]))
+                .await?;
+            let source = job
+                .stage("source", stream::iter([Ok(damaged.clone())]))
+                .await?;
+            let volumes = [&index];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            let verified = set
+                .verify(&storage, |_| Some(&source), &cancel)
+                .await
+                .unwrap();
+            Ok(verified
+                .repair_plan()
+                .unwrap()
+                .stage_files(&executor, &storage, job, &[(0, "big".into())], &cancel)
+                .await
+                .map(|_| ()))
+        },
+    ))
+    .unwrap();
+    assert!(matches!(result, Err(Error::Invalid("part copy"))));
+    assert!(executor.failed.get());
+    assert_eq!(executor.late_hops.get(), 0);
+}
+
 fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
     use md5::{Digest as _, Md5};
 
@@ -818,6 +932,15 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
         // Spans must lay out exactly the hashed range.
         let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
         assert!(job(short).execute(&storage, &cancel).await.is_err());
+        // Spans past the range bound are refused before any read.
+        let far = vec![
+            span(head.key(), 0, split),
+            span(tail.key(), (1 << 53) - 1, data.len() - split),
+        ];
+        assert!(matches!(
+            job(far).execute(&storage, &cancel).await,
+            Err(Error::Invalid("verification hash spans"))
+        ));
         Ok(())
     }))
     .unwrap();

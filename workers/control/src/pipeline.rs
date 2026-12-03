@@ -11,7 +11,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_index::NzbDocument;
-use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, RecoverySet};
+use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, FileNames, RecoverySet};
 use nzb_storage::{
     cleanup_job,
     s3::S3Store,
@@ -1279,6 +1279,8 @@ impl Pipeline {
             let journal = context.journal();
             let mut job = context.fresh(&journal, &scope).await?;
             let mut group = 0;
+            // Filenames across every set of this pass.
+            let mut claimed = FileNames::default();
             for parity_group in parity.values() {
                 let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
@@ -1286,6 +1288,13 @@ impl Pipeline {
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
                     Err(err) => return Err(error(err.to_string())),
                 };
+                if !claimed.claim(set.files()) {
+                    return failed::unrepairable(
+                        "PAR2 names two different files the same",
+                        policy.retain_failed_output,
+                    )
+                    .map(|repair_failure| Verified::Unrepairable { repair_failure });
+                }
                 verified_groups.extend(parity_group.names.iter().cloned());
                 match_parity_names(context, &set, &mut files, &mut unknown).await?;
                 let mut inputs = BTreeMap::new();
