@@ -2665,12 +2665,9 @@ try {
   await saveSettings();
   parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
   const publishStart = par2Requests.length;
-  // When R2 refuses a composed upload, stored members are copied part by part instead.
-  composeAvailable = false;
+  // Volumes too small to copy ranges from are copied part by part without composing.
   const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });
   const destinationResult = await finished(directDestination);
-  composeAvailable = true;
-  assert.ok(composeCalls.includes("create"), "composition is tried first");
   assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
   assert.ok(destinationResult.stage_log.some(({ name }) => name === "Publishing"));
   assert.ok(destinationResult.stage_log.every(({ name }) => name !== "Extracting archives" && name !== "Direct Unpack"));
@@ -2678,7 +2675,7 @@ try {
   assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
-  assert.ok(!composeCalls.includes("copy"));
+  assert.deepEqual(composeCalls, []);
   // A split stored ZIP is composed in place: whole parts are copied by R2, and the member's
   // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;
@@ -2698,6 +2695,20 @@ try {
   assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
   assert.equal(composeUploads.size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${composed}-` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
+  // When R2 refuses a composed upload, the stored members are copied part by part instead.
+  composeAvailable = false;
+  const refusedStart = composeCalls.length;
+  const refusedPar2 = par2Requests.length;
+  const refused = await addIndex("Refused composition", spannedIndex(), 0, { pp: "3" });
+  const refusedResult = await finished(refused);
+  composeAvailable = true;
+  assert.equal(refusedResult.status, "Completed", refusedResult.fail_message);
+  assert.ok(composeCalls.slice(refusedStart).includes("create"), "composition is tried first");
+  assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
+  assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;
   parts.set("<direct-damaged>", ["damaged-direct.zip", damagedDirect]);

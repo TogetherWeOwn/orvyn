@@ -50,7 +50,7 @@ impl Composer {
     /// Returns `None` while the switch is off or the S3 settings are missing or invalid.
     pub(super) fn from_env(env: &Env) -> Option<Self> {
         let value = |name: &str| env.var(name).ok().map(|value| value.to_string());
-        if value("PUBLISH_COMPOSE")?.trim() != "on" {
+        if !switched_on(env) {
             return None;
         }
         // Signed requests only ever go to the account's own R2 S3 origin.
@@ -92,6 +92,12 @@ impl Composer {
     }
 }
 
+/// Whether the `PUBLISH_COMPOSE` switch is on. Downloads record part CRCs only then.
+pub(super) fn switched_on(env: &Env) -> bool {
+    env.var("PUBLISH_COMPOSE")
+        .is_ok_and(|value| value.to_string().trim() == "on")
+}
+
 /// Fetches R2's S3 endpoint directly; it is not a user-configured destination.
 pub(super) struct Direct;
 
@@ -127,6 +133,14 @@ pub(super) async fn publish(
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
 ) -> nzb_unpack::Result<usize> {
+    // Composition only pays off when some part can be copied server-side.
+    if layout
+        .volumes
+        .iter()
+        .all(|(_, size)| *size <= MIN_COPY_SOURCE)
+    {
+        return Ok(0);
+    }
     // The S3 API must name the very objects the binding staged, and recorded CRCs must
     // describe them: the copies read them by bucket name. A multipart ETag covers every part.
     let mut etags = Vec::with_capacity(layout.volumes.len());
@@ -227,12 +241,14 @@ async fn same_completed_bucket(composer: &Composer, completed: &R2Store) -> bool
     // The reserved staging prefix never holds a published output.
     let nonce_text: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
     let probe = format!("_staging/compose-probe/{nonce_text}");
-    let Ok(written) = completed.0.put(&probe, nonce.to_vec()).execute().await else {
-        return false;
+    let written = completed.0.put(&probe, nonce.to_vec()).execute().await;
+    let seen = match &written {
+        Ok(_) => composer.store.head(&probe).await.ok().flatten(),
+        Err(_) => None,
     };
-    let seen = composer.store.head(&probe).await;
+    // Deleted even after a failed put, whose write may have committed.
     let _ = completed.0.delete(&probe).await;
-    matches!((written, seen), (Some(written), Ok(Some(etag))) if written.etag() == etag)
+    matches!((written, seen), (Ok(Some(written)), Some(etag)) if written.etag() == etag)
 }
 
 /// Notes whether R2 refused to open the final object, or to abort an upload an

@@ -886,6 +886,8 @@ impl Pipeline {
             .get(number)
             .ok_or_else(|| error("missing indexed file"))?;
         let file_id = context.file_id(number);
+        // Part CRCs serve only composed publication, so they cost nothing while it is off.
+        let record_crcs = compose::switched_on(&self.env);
         let stored =
             stored.filter(|stored| stored.upload == upload.as_str() && stored.first == parts.start);
         let (mut part, mut receipt) = if let Some(stored) = stored {
@@ -903,7 +905,7 @@ impl Pipeline {
                     next_etags: Vec::new(),
                     done: false,
                     digest,
-                    crcs: Some(Vec::new()),
+                    crcs: record_crcs.then(Vec::new),
                 },
             )
         };
@@ -950,7 +952,7 @@ impl Pipeline {
             let done = eof || damaged;
             // Hashed while the bytes are in memory, so a stored archive member spanning this
             // part can later be checked without reading it back.
-            let crc = (!body.is_empty()).then(|| crc32fast::hash(&body));
+            let crc = (record_crcs && !body.is_empty()).then(|| crc32fast::hash(&body));
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
