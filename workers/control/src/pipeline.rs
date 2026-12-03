@@ -1306,7 +1306,7 @@ impl Pipeline {
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
                 verified_groups.extend(parity_group.names.iter().cloned());
-                let renamed = match_parity_names(context, &set, &mut files, &mut unknown).await?;
+                match_parity_names(context, &set, &mut files, &mut unknown).await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -1405,7 +1405,6 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
-                        restore_renamed(&mut files, &renamed, &name);
                         files.insert(
                             name.clone(),
                             Artifact {
@@ -3266,15 +3265,12 @@ fn reusable(checked: &[CheckedFile]) -> usize {
         .count()
 }
 
-/// Gives a download outside the set the name of a missing set file whose length and first
-/// 16 KiB match. Returns each new name with the download's old one, so a download that
-/// still needs repair can be given back if it turns out to be a different file.
 async fn match_parity_names(
     context: &Phase<'_>,
     set: &RecoverySet<'_>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<()> {
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
@@ -3311,7 +3307,6 @@ async fn match_parity_names(
             matches.entry(*target).or_default().push(name.clone());
         }
     }
-    let mut renamed = BTreeMap::new();
     for (target, names) in matches {
         if let [old] = names.as_slice() {
             let mut artifact = files.remove(old).expect("matched file exists");
@@ -3320,29 +3315,9 @@ async fn match_parity_names(
             }
             artifact.name = target.into();
             files.insert(artifact.name.clone(), artifact);
-            renamed.insert(target.to_owned(), old.clone());
         }
     }
-    Ok(renamed)
-}
-
-/// Undoes a rename once PAR2 shows the download differs from the file it was named for.
-/// A download that arrived whole is another file, so it keeps its own name and output;
-/// a damaged or unnamed one is only repair input.
-fn restore_renamed(
-    files: &mut BTreeMap<String, Artifact>,
-    renamed: &BTreeMap<String, String>,
-    target: &str,
-) {
-    let (Some(old), Some(artifact)) = (renamed.get(target), files.get(target)) else {
-        return;
-    };
-    if !artifact.complete || old == &format!("unknown-{}", artifact.scope) {
-        return;
-    }
-    let mut artifact = files.remove(target).expect("renamed file exists");
-    artifact.name = old.clone();
-    files.insert(old.clone(), artifact);
+    Ok(())
 }
 
 async fn normalize_archive_outputs(

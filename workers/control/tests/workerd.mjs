@@ -51,11 +51,11 @@ parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed
 parts.set("<feed>", ["feed.txt", empty]);
 const earlyZips = [["first.zip", storedZip([["first.txt", Buffer.from("published early")]])],
   ["second.zip", storedZip([["second.txt", Buffer.from("published after verification")]])]];
-// swap.par2 describes film.bin. other.bin has its length and first 16 KiB but is another file.
+// swap.par2 describes film.bin. The obfuscated download arrived whole but differs after 16 KiB.
 const film = Buffer.from(Array.from({ length: 20000 }, (_, i) => (i * 31 + 7) % 251));
-const lookalike = Buffer.from(film);
-lookalike[18000] ^= 0xff;
-parts.set("<lookalike>", ["other.bin", lookalike]);
+const corruptCopy = Buffer.from(film);
+corruptCopy[18000] ^= 0xff;
+parts.set("<corrupt-copy>", ["5c0e8a2f9d4b4f71a3e6b2d8", corruptCopy]);
 parts.set("<swap-par2>", ["swap.par2", await read(root, "tests/fixtures/swap.par2")]);
 parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtures/swap.vol0+2.par2")]);
 parts.set("<early-first>", earlyZips[0]);
@@ -1895,17 +1895,18 @@ try {
   assert.equal(await (await bucket.get(`${repairRoot}/unmanaged.txt`)).text(), "neighbor");
   await bucket.delete(`${repairRoot}/unmanaged.txt`);
   assert.equal((await arr("history", { archive: 1, nzo_ids: repairOnly })).history.noofslots, 0);
-  // A whole download that only looks like the missing file keeps its name next to the repaired file.
-  const lookalikeJob = await add("Lookalike download", ["lookalike", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
-  const lookalikeResult = await finished(lookalikeJob);
-  assert.equal(lookalikeResult.status, "Completed", lookalikeResult.fail_message);
-  const lookalikeRoot = `tv/Lookalike download-${lookalikeJob}`;
-  assert.deepEqual(Buffer.from(await (await bucket.get(`${lookalikeRoot}/film.bin`)).arrayBuffer()), film);
-  assert.deepEqual(Buffer.from(await (await bucket.get(`${lookalikeRoot}/other.bin`)).arrayBuffer()), lookalike);
+  // A whole download PAR2 matches by length and first 16 KiB is repaired under the described name.
+  const copyJob = await add("Corrupt copy", ["corrupt-copy", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
+  const copyResult = await finished(copyJob);
+  assert.equal(copyResult.status, "Completed", copyResult.fail_message);
+  const copyRoot = `tv/Corrupt copy-${copyJob}`;
+  assert.deepEqual(Buffer.from(await (await bucket.get(`${copyRoot}/film.bin`)).arrayBuffer()), film);
+  assert.deepEqual((await bucket.list({ prefix: `${copyRoot}/` })).objects.map(({ key }) => key),
+    [`${copyRoot}/film.bin`]);
   assert.deepEqual((await arr("history", {
-    name: "delete", value: lookalikeJob, del_files: 1,
-  })).nzo_ids, [lookalikeJob]);
-  await until(async () => (await bucket.list({ prefix: `${lookalikeRoot}/` })).objects.length === 0);
+    name: "delete", value: copyJob, del_files: 1,
+  })).nzo_ids, [copyJob]);
+  await until(async () => (await bucket.list({ prefix: `${copyRoot}/` })).objects.length === 0);
   const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
