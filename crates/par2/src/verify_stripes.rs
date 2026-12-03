@@ -22,9 +22,11 @@ const IN_FLIGHT: usize = 5;
 const READ_BYTES: u64 = 2 * 1024 * 1024;
 const READS_IN_FLIGHT: usize = 4;
 /// Whole-file MD5 bytes per chained request. Each hop is a serial round trip,
-/// so the chain takes few long hops with deeper read-ahead: 12 MiB in flight,
-/// up to the runtime's six open connections per invocation.
+/// so the chain takes few long hops. Each 2 MiB read spends most of its time
+/// waiting for its first byte, so hops read larger ranges, up to the
+/// runtime's six open connections per invocation: 24 MiB in flight.
 const HASH_BYTES: u64 = 4 * STRIPE_BYTES;
+const HASH_READ_BYTES: u64 = 4 * 1024 * 1024;
 const HASH_READS_IN_FLIGHT: usize = 6;
 const ZEROES: [u8; 8192] = [0; 8192];
 
@@ -122,7 +124,8 @@ impl VerificationJob {
                     })
                     .max()
                     .unwrap_or(start);
-                let mut reader = StripeReader::new(store, key, start, stop, READS_IN_FLIGHT);
+                let mut reader =
+                    StripeReader::new(store, key, start, stop, (READ_BYTES, READS_IN_FLIGHT));
                 for (index, expected) in checksums.iter().enumerate() {
                     let offset = first
                         .checked_add(index as u64)
@@ -194,8 +197,13 @@ impl VerificationJob {
                 };
                 let mut prefix = Md5::new();
                 let end = offset.saturating_add(span).min(*length);
-                let mut reader =
-                    StripeReader::new(store, key, *offset, end, HASH_READS_IN_FLIGHT);
+                let mut reader = StripeReader::new(
+                    store,
+                    key,
+                    *offset,
+                    end,
+                    (HASH_READ_BYTES, HASH_READS_IN_FLIGHT),
+                );
                 let mut position = *offset;
                 while position < end {
                     check_cancel(cancel)?;
@@ -233,11 +241,11 @@ impl<'a> StripeReader<'a> {
         key: &'a str,
         start: u64,
         stop: u64,
-        in_flight: usize,
+        (read_bytes, in_flight): (u64, usize),
     ) -> Self {
-        let chunks = stream::iter((start..stop).step_by(READ_BYTES as usize))
+        let chunks = stream::iter((start..stop).step_by(read_bytes as usize))
             .map(move |offset| async move {
-                let length = (stop - offset).min(READ_BYTES) as usize;
+                let length = (stop - offset).min(read_bytes) as usize;
                 let bytes = store.read_range(key, offset, length).await?;
                 if bytes.len() != length {
                     return Err(Error::Invalid("short verification stripe range"));
