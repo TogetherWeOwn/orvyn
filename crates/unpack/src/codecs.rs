@@ -10,7 +10,8 @@ use unrar_rs::{
 use zip::{result::ZipError, ZipArchive};
 
 use crate::{
-    bridge::Bridge, input::Reader, Error, Format, Output, Result, MAX_DICTIONARY_BYTES, MAX_ENTRIES,
+    bridge::Bridge, input::Reader, Error, Format, Output, Result, StoredMember,
+    MAX_DICTIONARY_BYTES, MAX_ENTRIES,
 };
 
 mod split_zip;
@@ -554,6 +555,41 @@ fn zip_paths(reader: Reader) -> Result<Vec<String>> {
         }
     }
     Ok(paths)
+}
+
+/// Locate every member's body when all members are stored without encryption.
+/// Offsets are positions in the logical concatenation of the volumes.
+pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<StoredMember>>> {
+    let reader = Reader::new(bridge.clone(), sizes)?;
+    let mut archive = open_zip(reader)?;
+    let mut members = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index_data(index).map_err(zip_error)?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.is_symlink()
+            || entry.encrypted()
+            || entry.compression() != zip::CompressionMethod::Stored
+            || entry.compressed_size() != entry.size()
+        {
+            return Ok(None);
+        }
+        let path = entry.name().map_err(zip_error)?.into_owned();
+        let (size, crc32) = (entry.size(), entry.crc32());
+        let offset = archive
+            .by_index_raw(index)
+            .map_err(zip_error)?
+            .data_start()
+            .ok_or(Error::Invalid("ZIP member offset"))?;
+        members.push(StoredMember {
+            path,
+            offset,
+            size,
+            crc32,
+        });
+    }
+    Ok(Some(members))
 }
 
 fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {

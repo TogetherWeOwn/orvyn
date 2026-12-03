@@ -35,6 +35,7 @@ mod join;
 mod nested;
 mod publication;
 mod rar5;
+mod stored;
 
 pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};

@@ -367,6 +367,60 @@ async fn publish_to(
     .await
 }
 
+/// Publish a final object from `PART_SIZE` parts that `upload` copies
+/// elsewhere, `in_flight` at a time. `upload` receives the upload ID, part
+/// number, byte offset and part length and returns the part's ETag with a
+/// per-part result. `accept` sees those results in part order and must
+/// succeed before the upload is completed; otherwise it is aborted.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the journal, copier and acceptance check are independent"
+)]
+pub async fn publish_parts<T, F>(
+    store: &impl MultipartStore,
+    key: &str,
+    bytes: u64,
+    in_flight: usize,
+    cancel: &CancellationToken,
+    journal: &impl PublicationJournal,
+    upload: impl Fn(&str, u16, u64, usize) -> F,
+    accept: impl FnOnce(Vec<T>) -> Result<()>,
+) -> Result<()>
+where
+    F: Future<Output = Result<(String, T)>>,
+{
+    let count = bytes.div_ceil(PART_SIZE as u64);
+    if count > MAX_PARTS as u64 {
+        return Err(StorageError::PartLimit(MAX_PARTS));
+    }
+    reserve_publication(store, key, cancel, journal).await?;
+    if bytes == 0 {
+        accept(Vec::new())?;
+        return store.put_empty(key).await;
+    }
+    publish_multipart(store, key, journal, async |upload_id| {
+        let uploaded: Vec<(Part, T)> = stream::iter(0..count)
+            .map(|index| {
+                let offset = index * PART_SIZE as u64;
+                let number = (index + 1) as u16;
+                let length = (bytes - offset).min(PART_SIZE as u64) as usize;
+                let part = check_cancel(cancel).map(|()| upload(upload_id, number, offset, length));
+                async move {
+                    let (etag, result) = part?.await?;
+                    Ok::<_, StorageError>((Part { number, etag }, result))
+                }
+            })
+            .buffered(in_flight.max(1))
+            .try_collect()
+            .await?;
+        let (parts, results): (Vec<_>, Vec<_>) = uploaded.into_iter().unzip();
+        accept(results)?;
+        check_cancel(cancel)?;
+        store.complete(key, upload_id, &parts).await
+    })
+    .await
+}
+
 pub(crate) async fn reserve_publication(
     store: &impl MultipartStore,
     key: &str,

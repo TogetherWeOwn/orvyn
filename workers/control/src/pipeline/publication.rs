@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use nzb_par2::workers::ServiceExecutor;
 use nzb_storage::{
     s3::S3Store,
     workers::{R2Store, WorkerDestination, WorkerHttp},
@@ -276,53 +277,96 @@ impl Pipeline {
                 volumes.push(context.open(artifact).await?);
             }
             let volumes = volumes.iter().collect::<Vec<_>>();
-            let password = context.db.archive_password(context.env, context.id).await?;
-            let pool = crate::window::DictionaryPool::new(context.env, false)?;
-            let result = nzb_unpack::decode_outputs(
-                &context.store,
-                &volumes,
-                &archive.prefix,
-                |_| password,
-                &context.cancel,
-                Some(&pool),
-                async |path: &str, size, bytes| {
-                    let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
-                    let (stem, extension) = output::stem_ext(leaf);
-                    let name = if policy.rename_ignored(leaf) {
-                        policy.relative_path(folder, leaf)
-                    } else {
-                        policy.file_path(folder, stem, extension)
-                    };
-                    if !output::safe_path(&name) || root.len() + name.len() + 1 > MAX_KEY_BYTES {
-                        return Err(nzb_unpack::Error::Invalid(
-                            "invalid or oversized output path",
-                        ));
-                    }
-                    let canonical = name.to_lowercase();
-                    if !used.insert(canonical.clone()) {
-                        return Err(nzb_unpack::Error::Invalid("output filenames collide"));
-                    }
-                    metadata_bytes += "unpacked/".len() + 2 * path.len();
-                    if used.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
-                        return Err(nzb_unpack::Error::Invalid(
-                            "output exceeds the publication metadata limit",
-                        ));
-                    }
-                    destination
-                        .upload(
-                            &format!("{root}/{name}"),
-                            bytes,
-                            size,
-                            &context.cancel,
-                            &final_journal,
-                        )
-                        .await?;
-                    crate::meter::output(size);
-                    Ok(canonical)
-                },
-            )
-            .await;
-            pool.close().await;
+            let mut claim = |path: &str| {
+                let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+                let (stem, extension) = output::stem_ext(leaf);
+                let name = if policy.rename_ignored(leaf) {
+                    policy.relative_path(folder, leaf)
+                } else {
+                    policy.file_path(folder, stem, extension)
+                };
+                if !output::safe_path(&name) || root.len() + name.len() + 1 > MAX_KEY_BYTES {
+                    return Err(nzb_unpack::Error::Invalid(
+                        "invalid or oversized output path",
+                    ));
+                }
+                let canonical = name.to_lowercase();
+                if !used.insert(canonical.clone()) {
+                    return Err(nzb_unpack::Error::Invalid("output filenames collide"));
+                }
+                metadata_bytes += "unpacked/".len() + 2 * path.len();
+                if used.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
+                    return Err(nzb_unpack::Error::Invalid(
+                        "output exceeds the publication metadata limit",
+                    ));
+                }
+                Ok((format!("{root}/{name}"), canonical))
+            };
+            // Stored ZIP members are copied range by range; anything else, or
+            // a catalog that cannot be read here, goes through the decoder.
+            let stored = match (&destination, archive.format.as_str()) {
+                (Destination::R2(_), "zip") => nzb_unpack::stored_zip(
+                    &context.store,
+                    &volumes,
+                    &archive.prefix,
+                    &context.cancel,
+                )
+                .await
+                .ok()
+                .flatten(),
+                _ => None,
+            };
+            let mut pool = None;
+            let result = if let (Some(layout), Destination::R2(bucket)) = (&stored, &destination) {
+                let executor =
+                    ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
+                let mut outputs = Vec::with_capacity(layout.members.len());
+                let mut entries = Vec::with_capacity(layout.members.len());
+                let claimed = layout.members.iter().try_for_each(|member| {
+                    let (key, canonical) = claim(&member.path)?;
+                    outputs.push((member, key));
+                    entries.push((member.path.clone(), canonical));
+                    Ok::<_, nzb_unpack::Error>(())
+                });
+                match claimed {
+                    Ok(()) => super::stored::publish(
+                        bucket,
+                        &executor,
+                        layout,
+                        &outputs,
+                        &context.cancel,
+                        &final_journal,
+                    )
+                    .await
+                    .map(|()| entries)
+                    .map_err(nzb_unpack::Error::from),
+                    Err(error) => Err(error),
+                }
+            } else {
+                let password = context.db.archive_password(context.env, context.id).await?;
+                let dictionaries =
+                    pool.insert(crate::window::DictionaryPool::new(context.env, false)?);
+                nzb_unpack::decode_outputs(
+                    &context.store,
+                    &volumes,
+                    &archive.prefix,
+                    |_| password,
+                    &context.cancel,
+                    Some(&*dictionaries),
+                    async |path: &str, size, bytes| {
+                        let (key, canonical) = claim(path)?;
+                        destination
+                            .upload(&key, bytes, size, &context.cancel, &final_journal)
+                            .await?;
+                        crate::meter::output(size);
+                        Ok(canonical)
+                    },
+                )
+                .await
+            };
+            if let Some(pool) = pool {
+                pool.close().await;
+            }
             let entries = result.map_err(|err| {
                 if err.is_password_error() {
                     error("No supplied archive password worked")
