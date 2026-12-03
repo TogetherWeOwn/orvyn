@@ -1021,6 +1021,11 @@ impl Pipeline {
             landed = Some(object.uploaded().as_millis());
         } else if file.parts.is_empty() {
             if single {
+                // A single put always leaves an object, even for an empty file, so a missing
+                // object with checkpointed bytes cannot be committed as complete.
+                if cursor.offset != 0 {
+                    return Err(error("staged file is missing"));
+                }
                 self.stage_object(context, &key).await?;
             } else {
                 context
