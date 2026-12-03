@@ -29,14 +29,14 @@ impl R2Store {
         Ok(())
     }
 
-    /// Completes a multipart upload. Returns `false` when the upload no longer exists, as after
-    /// an earlier completion of it.
+    /// Completes a multipart upload and returns the object's ETag, or `None` when the upload
+    /// no longer exists, as after an earlier completion of it.
     pub async fn complete_if_open(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[Part],
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let error = backend("complete R2 multipart upload");
         let upload = self
             .0
@@ -46,8 +46,8 @@ impl R2Store {
             .iter()
             .map(|part| worker::UploadedPart::new(part.number, part.etag.clone()));
         match upload.complete(parts).await {
-            Ok(_) => Ok(true),
-            Err(err) if missing_r2_upload(&err, "completeMultipartUpload: ") => Ok(false),
+            Ok(object) => Ok(Some(object.etag())),
+            Err(err) if missing_r2_upload(&err, "completeMultipartUpload: ") => Ok(None),
             Err(err) => Err(error(err)),
         }
     }
@@ -344,8 +344,12 @@ impl<H: WorkerFetch> S3Http for WorkerHttp<H> {
         headers
             .set("x-amz-content-sha256", &request.payload_hash)
             .map_err(error)?;
+        for (name, value) in &request.headers {
+            headers.set(name, value).map_err(error)?;
+        }
 
         let method = match request.method {
+            s3::Method::Head => worker::Method::Head,
             s3::Method::Put => worker::Method::Put,
             s3::Method::Post => worker::Method::Post,
             s3::Method::Delete => worker::Method::Delete,

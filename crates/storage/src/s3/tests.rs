@@ -22,7 +22,7 @@ fn path_style_signature_matches_botocore_s3_reference() {
             Method::Put,
             "dir/a b+%/雪//data",
             &[("uploadId", "u+/="), ("partNumber", "2")],
-            b"data",
+            (Vec::new(), b"data"),
             time(),
         )
         .unwrap();
@@ -53,7 +53,13 @@ fn virtual_hosted_signature_matches_botocore_s3_reference() {
     )
     .unwrap();
     let request = config
-        .sign(Method::Post, "a+b", &[("uploads", "")], b"", time())
+        .sign(
+            Method::Post,
+            "a+b",
+            &[("uploads", "")],
+            (Vec::new(), b""),
+            time(),
+        )
         .unwrap();
     assert_eq!(
         request.url,
@@ -77,7 +83,7 @@ fn preserves_escaped_base_paths_keys_and_sorted_query_values() {
             Method::Delete,
             "/%2e%2e/thing #",
             &[("x", "A"), ("x", " "), ("+/=", "a&b")],
-            b"",
+            (Vec::new(), b""),
             time(),
         )
         .unwrap();
@@ -88,7 +94,7 @@ fn preserves_escaped_base_paths_keys_and_sorted_query_values() {
     assert_eq!(Url::parse(&request.url).unwrap().as_str(), request.url);
     for key in ["", ".", "prefix/../key", "./test"] {
         assert!(matches!(
-            config.sign(Method::Put, key, &[], b"", time()),
+            config.sign(Method::Put, key, &[], (Vec::new(), b""), time()),
             Err(StorageError::InvalidKey)
         ));
     }
@@ -123,4 +129,131 @@ fn validates_runtime_settings() {
         )
         .is_err());
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Sent = (String, String, Vec<(&'static str, String)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CopyHttp {
+    reply: std::cell::RefCell<Option<S3Reply>>,
+    sent: std::cell::RefCell<Vec<Sent>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl S3Http for &CopyHttp {
+    fn now(&self) -> DateTime<Utc> {
+        time()
+    }
+
+    async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
+        assert_eq!(request.method, Method::Put);
+        assert!(request.body.is_empty());
+        self.sent
+            .borrow_mut()
+            .push((request.url, request.authorization, request.headers));
+        Ok(self.reply.borrow_mut().take().expect("one request"))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy(reply: S3Reply) -> (Result<String>, CopyHttp) {
+    let http = CopyHttp {
+        reply: std::cell::RefCell::new(Some(reply)),
+        sent: Default::default(),
+    };
+    let store = S3Store::new(
+        config("http://object.example:9000", AddressingStyle::Path).unwrap(),
+        &http,
+    );
+    let etag = futures_executor::block_on(store.upload_part_copy(
+        "final/a b.bin",
+        "u1",
+        3,
+        "staging-bucket",
+        "job-1/d0 x",
+        7,
+        16 * 1024 * 1024,
+    ));
+    (etag, http)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn part_copy_signs_its_source_headers_like_botocore() {
+    let (etag, http) = copy(S3Reply {
+        status: 200,
+        etag: None,
+        body: r#"<CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LastModified>2025-03-04T05:06:07.000Z</LastModified><ETag>"part"</ETag></CopyPartResult>"#.into(),
+    });
+    assert_eq!(etag.unwrap(), "\"part\"");
+    let sent = http.sent.borrow();
+    let (url, authorization, headers) = &sent[0];
+    assert_eq!(
+        url,
+        "http://object.example:9000/test-bucket/final/a%20b.bin?partNumber=3&uploadId=u1"
+    );
+    assert_eq!(
+        headers,
+        &[
+            (
+                "x-amz-copy-source",
+                "/staging-bucket/job-1/d0%20x".to_owned()
+            ),
+            ("x-amz-copy-source-range", "bytes=7-16777222".to_owned()),
+        ]
+    );
+    assert_eq!(
+        authorization,
+        "AWS4-HMAC-SHA256 Credential=test-access/20250304/eu-west-2/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-copy-source-range;x-amz-date, Signature=532e7a26d2eefb7c1cae35e0d77ab9d0758e61f3323f92757b00f9997a72bc2f"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn part_copy_rejects_error_documents_and_failed_statuses() {
+    let error = r#"<Error><Code>NoSuchKey</Code></Error>"#;
+    for (status, body) in [(200, error), (404, error), (200, "")] {
+        let (etag, _) = copy(S3Reply {
+            status,
+            etag: Some("\"ignored\"".into()),
+            body: body.into(),
+        });
+        assert!(etag.is_err());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn head_returns_unquoted_etags_and_none_for_missing_objects() {
+    struct HeadHttp(std::cell::RefCell<Vec<S3Reply>>);
+    impl S3Http for &HeadHttp {
+        fn now(&self) -> DateTime<Utc> {
+            time()
+        }
+        async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
+            assert_eq!(request.method, Method::Head);
+            Ok(self.0.borrow_mut().remove(0))
+        }
+    }
+    let reply = |status, etag: Option<&str>| S3Reply {
+        status,
+        etag: etag.map(str::to_owned),
+        body: String::new(),
+    };
+    let http = HeadHttp(std::cell::RefCell::new(vec![
+        reply(200, Some("\"abc-3\"")),
+        reply(404, None),
+        reply(403, None),
+        reply(200, None),
+    ]));
+    let store = S3Store::new(
+        config("https://object.example", AddressingStyle::Path).unwrap(),
+        &http,
+    );
+    let head = || futures_executor::block_on(store.head("staged/key"));
+    assert_eq!(head().unwrap().as_deref(), Some("abc-3"));
+    assert_eq!(head().unwrap(), None);
+    assert!(head().is_err());
+    assert!(head().is_err());
 }

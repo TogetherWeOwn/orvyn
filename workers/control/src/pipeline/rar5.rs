@@ -252,6 +252,7 @@ async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<boo
             bytes: catalog.member.size,
             complete: true,
             digest: None,
+            crcs: None,
             landed_ms: None,
         };
         finish_member(context, scope, &object, output, &catalog, &state).await?;

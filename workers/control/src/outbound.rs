@@ -115,7 +115,12 @@ impl nzb_storage::workers::WorkerFetch for Client<'_> {
     }
 }
 
-async fn direct(value: &str, method: Method, headers: Headers, body: &[u8]) -> Result<Response> {
+pub(crate) async fn direct(
+    value: &str,
+    method: Method,
+    headers: Headers,
+    body: &[u8],
+) -> Result<Response> {
     let mut init = RequestInit::new();
     init.with_method(method)
         .with_headers(headers)

@@ -231,6 +231,7 @@ impl Pipeline {
                             bytes: artifact.bytes(),
                             complete: true,
                             digest: None,
+                            crcs: None,
                             landed_ms: None,
                         },
                     );
@@ -421,6 +422,7 @@ pub(super) async fn volumes_match_parity(
                     bytes: 0,
                     complete: false,
                     digest: None,
+                    crcs: None,
                     landed_ms: None,
                 })
                 .collect(),
