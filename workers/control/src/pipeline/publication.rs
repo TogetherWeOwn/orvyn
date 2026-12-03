@@ -26,6 +26,13 @@ use crate::{
 pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
 
+/// The result of a publication step that checked the archives' paths first. No path means a
+/// path depends on content and nothing was published.
+#[derive(Deserialize, Serialize)]
+pub(super) struct CheckedPublication {
+    pub path: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) enum Publication {
     Ready,
@@ -174,6 +181,32 @@ impl Pipeline {
             self.destination_sink(context, &settings, scope, archive, completed)
                 .await
                 .map(Some)
+        })
+        .await
+    }
+
+    /// Checks that every archive publishes under paths known before extraction, then streams
+    /// the first archive to the destination in the same step. A path that depends on content
+    /// returns no path, and the archives take the staged route instead.
+    pub(super) async fn extract_checked_to_destination(
+        &self,
+        scope: &str,
+        archives: &[Archive],
+    ) -> Result<Option<CheckedPublication>> {
+        self.phase("Publishing", async |context| {
+            let settings = context.settings()?;
+            let Some(first) = archives.first() else {
+                return Err(error("no archive to publish"));
+            };
+            for archive in archives {
+                if !archive_names_are_static(context, &settings.output, archive).await? {
+                    return Ok(CheckedPublication { path: None });
+                }
+            }
+            let path = self
+                .destination_sink(context, &settings, scope, first, &[])
+                .await?;
+            Ok(CheckedPublication { path: Some(path) })
         })
         .await
     }

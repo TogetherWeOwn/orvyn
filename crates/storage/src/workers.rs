@@ -19,6 +19,16 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
+    /// Writes a whole object in one request, for data that fits in a single part.
+    pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        self.0
+            .put(key, bytes)
+            .execute()
+            .await
+            .map_err(backend("put R2 object"))?;
+        Ok(())
+    }
+
     /// Publish an immutable staged artifact using native R2 streams. Parts stay
     /// in the runtime and use the same journal and part size as other outputs.
     pub async fn publish_ranges(

@@ -944,6 +944,23 @@ pub struct Journal<'a> {
     pub job_id: &'a str,
 }
 
+impl Journal<'_> {
+    /// Journals an object written without a multipart upload. An upload an earlier attempt
+    /// opened for the same key stays recorded, so cleanup still aborts it.
+    pub async fn track_object(&self, key: &str) -> nzb_storage::Result<()> {
+        self.db
+            .sql(
+                "INSERT INTO staging_uploads VALUES (?, ?, NULL) ON CONFLICT(job_id, object_key) DO NOTHING",
+                &[self.job_id.into(), key.into()],
+            )
+            .map_err(journal_error)?
+            .run()
+            .await
+            .map_err(journal_error)?;
+        Ok(())
+    }
+}
+
 fn journal_error(_: worker::Error) -> StorageError {
     StorageError::Backend {
         operation: "access staging journal",
