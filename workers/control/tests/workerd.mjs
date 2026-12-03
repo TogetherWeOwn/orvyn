@@ -281,7 +281,43 @@ function largeIndex() {
   return `<nzb><file poster="fixture" date="1" subject="Multipart fixture"><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`;
 }
 
+// A split stored ZIP whose first volume holds two whole 16 MiB slices and a short one, so its
+// composed member copies whole parts, combines recorded slice CRCs and reads one spanning part.
+const spannedMember = randomBytes(34 * 1024 * 1024);
+const spannedVolumes = (() => {
+  const whole = storedZip([["spanned.bin", spannedMember], ["after.txt", empty]]);
+  const split = 33 * 1024 * 1024 + 5;
+  const directory = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), 41 + spannedMember.length);
+  const second = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), directory + 4);
+  const eocd = whole.lastIndexOf(Buffer.from("PK\x05\x06", "latin1"));
+  // Disk 0 ends inside spanned.bin; after.txt and the directory are on disk 1.
+  whole.writeUInt16LE(1, second + 34);
+  whole.writeUInt32LE(whole.readUInt32LE(second + 42) - split, second + 42);
+  whole.writeUInt16LE(1, eocd + 4);
+  whole.writeUInt16LE(1, eocd + 6);
+  whole.writeUInt32LE(directory - split, eocd + 16);
+  return [["spanned.z01", whole.subarray(0, split)], ["spanned.zip", whole.subarray(split)]];
+})();
+let spannedFailures = 0;
+
+function spannedIndex() {
+  const files = spannedVolumes.map(([name, data], volume) => {
+    const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+      const length = Math.min(segmentBytes, data.length - i * segmentBytes);
+      return `<segment bytes="${length}" number="${i + 1}">spanned-${volume}-${i}</segment>`;
+    });
+    return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file>`;
+  });
+  return `<nzb>${files.join("")}</nzb>`;
+}
+
 function segment(id) {
+  if (id.startsWith("<spanned-")) {
+    const [volume, index] = id.slice(9, -1).split("-").map(Number);
+    const [name, data] = spannedVolumes[volume];
+    const offset = index * segmentBytes;
+    return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
+  }
   if (!id.startsWith("<large-")) return parts.get(id);
   const offset = Number(id.slice(7, -1)) * segmentBytes;
   return ["large.bin", filler.subarray(0, Math.min(segmentBytes, largeBytes - offset)), offset, largeBytes];
@@ -362,6 +398,11 @@ async function articles(request) {
     await new Promise((resolve) => { releaseRecovery = resolve; });
   }
   if (ids.includes("<large-0>")) firstSegmentCalls += 1;
+  // Fail inside the second staged part so the step resumes from the journaled first part.
+  if (ids.includes("<spanned-0-30>") && spannedFailures < 2) {
+    spannedFailures += 1;
+    return new Response("temporary fixture failure", { status: 502 });
+  }
   if (ids.includes("<large-23>") && simulatedFailures < 2) {
     simulatedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
@@ -420,9 +461,18 @@ const composeSecret = randomBytes(18).toString("base64url");
 async function compose(request, url) {
   const authorization = request.headers.get("authorization");
   assert.match(authorization, /^AWS4-HMAC-SHA256 Credential=fixture-compose\/\d{8}\/auto\/s3\/aws4_request, /);
+  assert.equal(url.protocol, "https:");
   const [, bucketName, ...segments] = url.pathname.split("/");
-  assert.equal(bucketName, "fixture-completed");
   const objectKey = segments.map(decodeURIComponent).join("/");
+  if (request.method === "HEAD") {
+    // Both buckets are matched to the bindings' objects before anything is copied.
+    const binding = { "fixture-staging": "STAGING", "fixture-completed": "COMPLETED" }[bucketName];
+    assert.ok(binding);
+    composeCalls.push("head");
+    const staged = await (await mf.getR2Bucket(binding, "control")).head(objectKey);
+    return staged ? new Response(null, { headers: { etag: `"${staged.etag}"` } }) : new Response(null, { status: 404 });
+  }
+  assert.equal(bucketName, "fixture-completed");
   const completed = await mf.getR2Bucket("COMPLETED", "control");
   const uploadId = url.searchParams.get("uploadId");
   if (request.method === "POST" && url.searchParams.has("uploads")) {
@@ -454,9 +504,11 @@ async function compose(request, url) {
       const [, sourceBucket, ...sourceSegments] = source.split("/");
       assert.equal(sourceBucket, "fixture-staging");
       const [, first, last] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("x-amz-copy-source-range"));
-      const staged = await (await mf.getR2Bucket("STAGING", "control"))
-        .get(sourceSegments.map(decodeURIComponent).join("/"),
-          { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
+      const stagedBucket = await mf.getR2Bucket("STAGING", "control");
+      const sourceKey = sourceSegments.map(decodeURIComponent).join("/");
+      assert.ok((await stagedBucket.head(sourceKey)).size > 5 * 1024 * 1024, "ranged copies need a source over 5 MB");
+      const staged = await stagedBucket.get(sourceKey,
+        { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
       bytes = Buffer.from(await staged.arrayBuffer());
       composeCalls.push("copy");
     } else {
@@ -484,7 +536,7 @@ async function compose(request, url) {
 
 async function outbound(request) {
   const url = new URL(request.url);
-  if (url.hostname === "compose.r2.example.net") return compose(request, url);
+  if (url.hostname === `${"b".repeat(32)}.r2.cloudflarestorage.com`) return compose(request, url);
   if (url.hostname === "cloudflare-dns.com" && url.searchParams.get("name") === "network-selftest.example.net") {
     const type = url.searchParams.get("type");
     selftestDnsQueries.push(type);
@@ -693,7 +745,7 @@ const benchmarkBindings = {
   BENCHMARK_STAGING_BUCKET: "fixture-staging", BENCHMARK_COMPLETED_BUCKET: "fixture-completed",
 };
 const composeBindings = {
-  PUBLISH_COMPOSE: "on", R2_S3_ENDPOINT: "https://compose.r2.example.net",
+  PUBLISH_COMPOSE: "on", R2_S3_ACCOUNT_ID: "b".repeat(32),
   R2_S3_ACCESS_KEY_ID: "fixture-compose", R2_S3_SECRET_ACCESS_KEY: composeSecret,
 };
 const inputConfig = {
@@ -844,8 +896,11 @@ async function arr(mode, params, options) {
 }
 
 async function add(name, ids, priority, password, fields = {}) {
+  return addIndex(name, index(ids, password), priority, fields);
+}
+async function addIndex(name, nzb, priority, fields = {}) {
   const payload = new FormData();
-  payload.set("name", new File([index(ids, password)], `${name}.nzb`, { type: "application/x-nzb" }));
+  payload.set("name", new File([nzb], `${name}.nzb`, { type: "application/x-nzb" }));
   for (const [key, value] of Object.entries(fields)) payload.set(key, value);
   const upload = new Request("https://fixture/", { method: "POST", body: payload });
   const result = await arr("addfile", { cat: "tv", priority }, {
@@ -2625,31 +2680,21 @@ try {
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
   assert.ok(!composeCalls.includes("copy"));
   // A split stored ZIP is composed in place: whole parts are copied by R2, and the member's
-  // CRC-32 comes from the parts recorded while downloading.
-  const spanned = Buffer.from(Array.from({ length: 4096 }, (_, at) => (at * 31 + 7) & 0xff));
-  const whole = storedZip([["spanned.bin", spanned], ["after.txt", empty]]);
-  // Disk 0 ends inside spanned.bin; after.txt and the directory are on disk 1.
-  const split = 1000;
-  const directory = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"));
-  const second = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), directory + 4);
-  const eocd = whole.lastIndexOf(Buffer.from("PK\x05\x06", "latin1"));
-  whole.writeUInt16LE(1, second + 34);
-  whole.writeUInt32LE(whole.readUInt32LE(second + 42) - split, second + 42);
-  whole.writeUInt16LE(1, eocd + 4);
-  whole.writeUInt16LE(1, eocd + 6);
-  whole.writeUInt32LE(directory - split, eocd + 16);
-  parts.set("<compose-z01>", ["spanned.z01", whole.subarray(0, split)]);
-  parts.set("<compose-zip>", ["spanned.zip", whole.subarray(split)]);
+  // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
-  const composed = await add("Composed archive", ["compose-z01", "compose-zip"], 0, "", { pp: "3" });
+  const composed = await addIndex("Composed archive", spannedIndex(), 0, { pp: "3" });
   const composedResult = await finished(composed);
+  assert.equal(spannedFailures, 2, "the composed archive's download resumed after a failure");
   assert.equal(composedResult.status, "Completed", composedResult.fail_message);
-  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/Composed archive-${composed}/spanned/spanned.bin`)).arrayBuffer()), spanned);
-  assert.equal(await (await bucket.get(`tv/Composed archive-${composed}/spanned/after.txt`)).text(), empty.toString());
+  const composedRoot = `tv/Composed archive-${composed}/spanned/spanned.bin`;
+  assert.ok(Buffer.from(await (await bucket.get(composedRoot)).arrayBuffer()).equals(spannedMember));
+  assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
-  assert.ok(composedCalls.includes("copy"), "a part inside one volume is copied by R2");
-  assert.ok(composedCalls.includes("upload"), "a part spanning volumes is read and uploaded");
+  assert.ok(composedCalls.includes("head"), "staged volumes are matched before copying");
+  assert.equal(composedCalls.filter((call) => call === "copy").length, 2, "parts inside one volume are copied by R2");
+  // The part spanning volumes, and after.txt from a volume too small to copy ranges from.
+  assert.equal(composedCalls.filter((call) => call === "upload").length, 2);
   assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
   assert.equal(composeUploads.size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${composed}-` })).objects.length, 0);

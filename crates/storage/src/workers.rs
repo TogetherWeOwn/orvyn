@@ -349,6 +349,7 @@ impl<H: WorkerFetch> S3Http for WorkerHttp<H> {
         }
 
         let method = match request.method {
+            s3::Method::Head => worker::Method::Head,
             s3::Method::Put => worker::Method::Put,
             s3::Method::Post => worker::Method::Post,
             s3::Method::Delete => worker::Method::Delete,

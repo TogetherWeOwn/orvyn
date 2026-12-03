@@ -5,9 +5,10 @@
 //! only its unaligned ends, parts that cross a volume boundary and volumes
 //! without part CRCs are read.
 //!
-//! Off unless the `PUBLISH_COMPOSE` Worker secret is `on` and the R2 S3
-//! endpoint and credentials are set; otherwise, or when R2 refuses to open a
-//! final upload, `stored` copies the ranges.
+//! Off unless the `PUBLISH_COMPOSE` Worker secret is `on` and the R2 account
+//! and S3 credentials are set. Otherwise, or when the S3 API does not show the
+//! bound staging objects or refuses to open a final upload, `stored` copies
+//! the ranges.
 
 use std::{cell::Cell, collections::HashMap};
 
@@ -22,9 +23,14 @@ use worker::{Env, Headers, Method, Response};
 
 /// Copies in flight per member, the runtime's limit of simultaneous connections.
 const PARTS_IN_FLIGHT: usize = 6;
+/// S3 accepts a ranged `UploadPartCopy` only from a source larger than 5 MB; parts
+/// of smaller volumes are read and uploaded instead.
+const MIN_COPY_SOURCE: u64 = 5 * 1024 * 1024;
 
 pub(super) struct Composer {
     store: S3Store<WorkerHttp<Direct>>,
+    /// The staging bucket through the S3 API, to match its objects to the binding's.
+    source: S3Store<WorkerHttp<Direct>>,
     staging_bucket: String,
 }
 
@@ -35,20 +41,35 @@ impl Composer {
         if value("PUBLISH_COMPOSE")?.trim() != "on" {
             return None;
         }
-        let config = S3Config::new(
-            value("R2_S3_ENDPOINT")?.trim(),
-            "auto",
-            value("BENCHMARK_COMPLETED_BUCKET")?.trim(),
-            AddressingStyle::Path,
-            Credentials::new(
-                value("R2_S3_ACCESS_KEY_ID")?.trim(),
-                value("R2_S3_SECRET_ACCESS_KEY")?.trim(),
-            ),
+        // Signed requests only ever go to the account's own R2 S3 origin.
+        let account = value("R2_S3_ACCOUNT_ID")?.trim().to_owned();
+        let valid = account.len() == 32
+            && account
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        let endpoint = format!("https://{account}.r2.cloudflarestorage.com");
+        let (access, secret) = (
+            value("R2_S3_ACCESS_KEY_ID")?,
+            value("R2_S3_SECRET_ACCESS_KEY")?,
         );
+        let config = |bucket: &str| {
+            S3Config::new(
+                &endpoint,
+                "auto",
+                bucket,
+                AddressingStyle::Path,
+                Credentials::new(access.trim(), secret.trim()),
+            )
+        };
         let staging_bucket = value("BENCHMARK_STAGING_BUCKET")?.trim().to_owned();
-        match config {
-            Ok(config) if !staging_bucket.is_empty() => Some(Self {
-                store: S3Store::new(config, WorkerHttp(Direct)),
+        match (
+            valid,
+            config(value("BENCHMARK_COMPLETED_BUCKET")?.trim()),
+            config(&staging_bucket),
+        ) {
+            (true, Ok(completed), Ok(staging)) => Some(Self {
+                store: S3Store::new(completed, WorkerHttp(Direct)),
+                source: S3Store::new(staging, WorkerHttp(Direct)),
                 staging_bucket,
             }),
             _ => {
@@ -76,18 +97,48 @@ impl WorkerFetch for Direct {
 
 /// Publish each member to its final key once its CRC-32 matches the catalog.
 /// `crcs` maps staged volume keys to the CRC-32 of each `PART_SIZE` slice.
-/// Returns how many members were published: fewer than all when R2 refused
-/// to open a final object, before anything of it was written, so the caller
-/// copies the rest instead.
+/// Returns how many members were published: fewer than all when the S3 API
+/// cannot be trusted to copy the bound staging objects or R2 refused to open
+/// a final object, before anything of it was written, so the caller copies
+/// the rest instead.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the buckets, layout, checksums and journal are independent"
+)]
 pub(super) async fn publish(
     composer: &Composer,
     staging: &R2Store,
+    completed: &R2Store,
     layout: &StoredZip,
     crcs: &HashMap<String, Vec<u32>>,
     outputs: &[(&StoredMember, String)],
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
 ) -> nzb_unpack::Result<usize> {
+    // The S3 API must name the very objects the binding staged: the CRCs describe those
+    // bytes, and the copies read them by bucket name. A multipart ETag covers every part.
+    for (key, _) in &layout.volumes {
+        let bound = staging
+            .0
+            .head(key)
+            .await
+            .map_err(|error| StorageError::Backend {
+                operation: "head staged volume",
+                message: error.to_string(),
+            })?
+            .map(|object| object.etag());
+        match composer.source.head(key).await {
+            Ok(Some(etag)) if bound.as_deref() == Some(etag.as_str()) => {}
+            _ => {
+                worker::console_warn!("R2 S3 staging does not match the binding; copying");
+                return Ok(0);
+            }
+        }
+    }
+    if !same_completed_bucket(composer, completed).await {
+        worker::console_warn!("R2 S3 completed bucket does not match the binding; copying");
+        return Ok(0);
+    }
     let target = Opening {
         store: &composer.store,
         refused: Cell::new(false),
@@ -116,13 +167,49 @@ pub(super) async fn publish(
             }
             result => result?,
         }
+        // The composed object must be in the bound completed bucket, where cleanup finds it.
+        let published =
+            completed
+                .0
+                .head(key.as_str())
+                .await
+                .map_err(|error| StorageError::Backend {
+                    operation: "head composed object",
+                    message: error.to_string(),
+                })?;
+        if published.is_none_or(|object| object.size() != member.size) {
+            return Err(StorageError::Backend {
+                operation: "check composed object",
+                message: "the completed bucket does not hold the composed object".into(),
+            }
+            .into());
+        }
         crate::meter::output(member.size);
     }
     Ok(outputs.len())
 }
 
-/// Notes whether R2 refused to open the final object, the only failure that
-/// leaves nothing written and lets the member be copied instead.
+/// Whether the S3 API writes to the bound completed bucket, where readers and cleanup look:
+/// a random probe written through the binding must be visible there with the same ETag.
+async fn same_completed_bucket(composer: &Composer, completed: &R2Store) -> bool {
+    let mut nonce = [0u8; 16];
+    if getrandom::fill(&mut nonce).is_err() {
+        return false;
+    }
+    // The reserved staging prefix never holds a published output.
+    let nonce_text: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let probe = format!("_staging/compose-probe/{nonce_text}");
+    let Ok(written) = completed.0.put(&probe, nonce.to_vec()).execute().await else {
+        return false;
+    };
+    let seen = composer.store.head(&probe).await;
+    let _ = completed.0.delete(&probe).await;
+    matches!((written, seen), (Some(written), Ok(Some(etag))) if written.etag() == etag)
+}
+
+/// Notes whether R2 refused to open the final object, or to abort an upload
+/// the journal holds. Then nothing composed was completed, and copying the
+/// member instead aborts journaled uploads through the binding.
 struct Opening<'a> {
     store: &'a S3Store<WorkerHttp<Direct>>,
     refused: Cell<bool>,
@@ -131,7 +218,7 @@ struct Opening<'a> {
 impl MultipartStore for Opening<'_> {
     async fn begin(&self, key: &str) -> nzb_storage::Result<String> {
         let result = self.store.begin(key).await;
-        self.refused.set(result.is_err());
+        self.refused.set(refused(&result));
         result
     }
 
@@ -155,14 +242,24 @@ impl MultipartStore for Opening<'_> {
     }
 
     async fn abort(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {
-        self.store.abort(key, upload_id).await
+        let result = self.store.abort(key, upload_id).await;
+        if result.is_err() {
+            self.refused.set(true);
+        }
+        result
     }
 
     async fn put_empty(&self, key: &str) -> nzb_storage::Result<()> {
         let result = self.store.put_empty(key).await;
-        self.refused.set(result.is_err());
+        self.refused.set(refused(&result));
         result
     }
+}
+
+/// A definite rejection, as for revoked or under-scoped credentials. A failed
+/// transport or server error may have created the upload, so it is retried.
+fn refused<T>(result: &nzb_storage::Result<T>) -> bool {
+    matches!(result, Err(StorageError::S3Status { status, .. }) if (400..500).contains(status))
 }
 
 /// Members are published one at a time, so a failure never drops another
@@ -198,7 +295,10 @@ async fn publish_member(
             let pieces = layout.pieces(member.offset + offset, length as u64);
             async move {
                 let etag = match pieces.as_slice() {
-                    [(volume, start, copied)] if *copied == length as u64 => {
+                    [(volume, start, copied)]
+                        if *copied == length as u64
+                            && layout.volumes[*volume].1 >= MIN_COPY_SOURCE =>
+                    {
                         composer
                             .store
                             .upload_part_copy(

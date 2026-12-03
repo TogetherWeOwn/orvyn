@@ -152,7 +152,7 @@ impl S3Config {
         debug_assert!(headers.windows(2).all(|pair| pair[0].0 < pair[1].0));
         debug_assert!(headers
             .iter()
-            .all(|(name, _)| ("x-amz-content-sha256", *name) < (*name, "x-amz-date")));
+            .all(|(name, _)| "x-amz-content-sha256" < *name && *name < "x-amz-date"));
         let mut signed_headers = String::from("host;x-amz-content-sha256");
         let mut extra = String::new();
         for (name, value) in &headers {
@@ -231,6 +231,7 @@ fn mac(key: &[u8], message: &str) -> [u8; 32] {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
+    Head,
     Put,
     Post,
     Delete,
@@ -239,6 +240,7 @@ pub enum Method {
 impl std::fmt::Display for Method {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Head => "HEAD",
             Self::Put => "PUT",
             Self::Post => "POST",
             Self::Delete => "DELETE",
@@ -304,6 +306,22 @@ impl<H: S3Http> S3Store<H> {
             .config
             .sign(method, key, query, (Vec::new(), body), self.http.now())?;
         self.http.send(request).await
+    }
+
+    /// The ETag of an object, without quotes, or `None` when it does not exist.
+    pub async fn head(&self, key: &str) -> Result<Option<String>> {
+        let operation = "HeadObject";
+        let reply = self.request(Method::Head, key, &[], &[]).await?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        reply.check_status(operation)?;
+        reply
+            .etag
+            .map(|etag| etag.trim().trim_matches('"').to_owned())
+            .filter(|etag| !etag.is_empty())
+            .map(Some)
+            .ok_or(StorageError::S3Response(operation))
     }
 
     /// Copy `length` bytes at `offset` of `source_key` in `source_bucket` into a

@@ -409,6 +409,7 @@ impl Pipeline {
                         match super::compose::publish(
                             &composer,
                             &context.store,
+                            bucket,
                             layout,
                             &crcs,
                             &outputs,

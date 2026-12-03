@@ -222,3 +222,38 @@ fn part_copy_rejects_error_documents_and_failed_statuses() {
         assert!(etag.is_err());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn head_returns_unquoted_etags_and_none_for_missing_objects() {
+    struct HeadHttp(std::cell::RefCell<Vec<S3Reply>>);
+    impl S3Http for &HeadHttp {
+        fn now(&self) -> DateTime<Utc> {
+            time()
+        }
+        async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
+            assert_eq!(request.method, Method::Head);
+            Ok(self.0.borrow_mut().remove(0))
+        }
+    }
+    let reply = |status, etag: Option<&str>| S3Reply {
+        status,
+        etag: etag.map(str::to_owned),
+        body: String::new(),
+    };
+    let http = HeadHttp(std::cell::RefCell::new(vec![
+        reply(200, Some("\"abc-3\"")),
+        reply(404, None),
+        reply(403, None),
+        reply(200, None),
+    ]));
+    let store = S3Store::new(
+        config("https://object.example", AddressingStyle::Path).unwrap(),
+        &http,
+    );
+    let head = || futures_executor::block_on(store.head("staged/key"));
+    assert_eq!(head().unwrap().as_deref(), Some("abc-3"));
+    assert_eq!(head().unwrap(), None);
+    assert!(head().is_err());
+    assert!(head().is_err());
+}
