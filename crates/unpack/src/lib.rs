@@ -300,6 +300,130 @@ pub async fn catalog_paths(
     receive.await.map_err(|_| Error::Runtime)?
 }
 
+/// A ZIP member stored without compression or encryption. Its body is the
+/// byte range `offset..offset + size` of the archive's concatenated volumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMember {
+    pub path: String,
+    pub offset: u64,
+    pub size: u64,
+    pub crc32: u32,
+}
+
+/// The volumes of a ZIP archive whose members can be copied without decoding.
+#[derive(Debug)]
+pub struct StoredZip {
+    /// Staged volume keys and sizes in archive order.
+    pub volumes: Vec<(String, u64)>,
+    /// Members in catalog order, with the output prefix applied to each path.
+    pub members: Vec<StoredMember>,
+}
+
+impl StoredZip {
+    /// Split `length` bytes at logical `offset` of the concatenated volumes
+    /// into `(key, offset, length)` ranges of at most `limit` bytes that do
+    /// not cross a volume boundary.
+    pub fn ranges(&self, offset: u64, length: u64, limit: u64) -> Vec<(String, u64, usize)> {
+        let mut ranges = Vec::new();
+        let (mut position, end) = (offset, offset.saturating_add(length));
+        let mut start = 0;
+        for (key, size) in &self.volumes {
+            let stop = start + size;
+            while position < end && position < stop {
+                let length = (end.min(stop) - position).min(limit.max(1));
+                ranges.push((key.clone(), position - start, length as usize));
+                position += length;
+            }
+            if position == end {
+                break;
+            }
+            start = stop;
+        }
+        ranges
+    }
+}
+
+/// The CRC-32 of consecutive byte runs from each run's CRC-32 and length.
+pub fn combine_crc32(parts: &[(u32, u64)]) -> u32 {
+    let mut whole = crc32fast::Hasher::new();
+    for &(crc, length) in parts {
+        whole.combine(&crc32fast::Hasher::new_with_initial_len(crc, length));
+    }
+    whole.finalize()
+}
+
+/// Locate the member bodies of a ZIP archive whose members are all stored
+/// without compression or encryption. Returns `None` for any other archive.
+/// Callers copy the ranges and must check each member's CRC-32.
+pub async fn stored_zip(
+    store: &impl RangeStore,
+    volumes: &[&StagedArtifact],
+    prefix: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<StoredZip>> {
+    if !prefix.is_empty() {
+        validate_path(prefix)?;
+    }
+    let mut volumes = volumes.to_vec();
+    // The same volume list checks as the decoder.
+    if volumes.is_empty()
+        || volumes.len() > MAX_VOLUMES
+        || volumes.iter().any(|volume| volume.bytes() == 0)
+    {
+        return Err(Error::Invalid("invalid archive volume list"));
+    }
+    if identify(&mut volumes, store, cancel).await? != Format::Zip {
+        return Ok(None);
+    }
+    let sizes = volumes
+        .iter()
+        .map(|volume| volume.bytes())
+        .collect::<Vec<_>>();
+    let total = sizes.iter().sum::<u64>();
+    let (send, receive) = oneshot::channel();
+    let receiver = bridge::start(move |bridge| {
+        let _ = send.send(codecs::stored_zip(&sizes, &bridge));
+        Ok(())
+    })?;
+    let mut events = Events {
+        store,
+        volumes: volumes.as_slice(),
+        receiver,
+        cancel,
+        pool: None::<&()>,
+        ahead: None,
+        last_read: None,
+    };
+    let Event::Done(result) = events.next().await? else {
+        return Err(Error::Runtime);
+    };
+    result?;
+    let Some(mut members) = receive.await.map_err(|_| Error::Runtime)?? else {
+        return Ok(None);
+    };
+    let mut paths = BTreeSet::new();
+    for member in &mut members {
+        check_path(&mut paths, &member.path)?;
+        if member
+            .offset
+            .checked_add(member.size)
+            .is_none_or(|end| end > total)
+        {
+            return Err(Error::Invalid("ZIP member extends beyond input"));
+        }
+        if !prefix.is_empty() {
+            member.path = format!("{prefix}/{}", member.path);
+        }
+    }
+    Ok(Some(StoredZip {
+        volumes: volumes
+            .iter()
+            .map(|volume| (volume.key().to_owned(), volume.bytes()))
+            .collect(),
+        members,
+    }))
+}
+
 fn signature_format(signature: &[u8]) -> Option<Format> {
     match signature {
         [b'R', b'a', b'r', b'!', 0x1a, 7, 0 | 1, ..] => Some(Format::Rar),
@@ -668,6 +792,11 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
         };
         if sequential {
             let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+            // Only whole staging parts prefetch the next one; bounded catalog
+            // probes read smaller ranges and must not fetch ahead.
+            if part_range(offset, size) != (offset, length) {
+                return Ok(bytes);
+            }
             let next = offset + length as u64;
             let (start, length) = part_range(next, size);
             if start == next && length > 0 {

@@ -14,6 +14,7 @@ use crate::{
 const STRIPE_PATH: &str = "/stripe";
 const VERIFY_PATH: &str = "/verify";
 const PART_PATH: &str = "/part";
+const PUBLISH_PATH: &str = "/publish";
 const MAX_REQUEST: usize = 1024 * 1024;
 
 /// The callback runs once per service request so callers can attribute usage.
@@ -67,9 +68,28 @@ impl StripeExecutor for ServiceExecutor {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PartReply {
     etag: String,
+    #[serde(default)]
+    crc32: Option<u32>,
 }
 
 impl ServiceExecutor {
+    /// Upload one part of a final object in the completed bucket from staged
+    /// ranges. Returns its ETag and the CRC-32 of the bytes it uploaded.
+    pub async fn publish_part(
+        &self,
+        job: PartJob,
+        cancel: &CancellationToken,
+    ) -> Result<(String, u32)> {
+        let body = self
+            .call(PUBLISH_PATH, serde_json::to_string(&job), cancel)
+            .await?;
+        let reply: PartReply = serde_json::from_slice(&body).map_err(worker_error)?;
+        let crc32 = reply
+            .crc32
+            .ok_or(Error::Invalid("part reply without a checksum"))?;
+        Ok((reply.etag, crc32))
+    }
+
     /// POST a JSON job and return a small response body.
     async fn call(
         &self,
@@ -127,11 +147,19 @@ fn worker_error(error: impl std::fmt::Display) -> Error {
 }
 
 /// Expose this handler through a private service binding only. Both Workers
-/// must use the same job staging bucket.
-pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Response> {
+/// must use the same job staging bucket and, for `/publish`, the same R2
+/// completed bucket.
+pub async fn serve(
+    mut request: Request,
+    store: &R2Store,
+    completed: Option<&R2Store>,
+) -> worker::Result<Response> {
     let path = request.path();
     if request.method() != Method::Post
-        || !matches!(path.as_str(), STRIPE_PATH | VERIFY_PATH | PART_PATH)
+        || !matches!(
+            path.as_str(),
+            STRIPE_PATH | VERIFY_PATH | PART_PATH | PUBLISH_PATH
+        )
     {
         return Response::error("route not found", 404);
     }
@@ -154,12 +182,27 @@ pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Resp
             Err(_) => Response::error("verification execution failed", 502),
         };
     }
-    if path == PART_PATH {
+    if path == PART_PATH || path == PUBLISH_PATH {
         let Ok(job) = serde_json::from_slice::<PartJob>(&body) else {
             return Response::error("invalid part request", 400);
         };
-        return match stream_part(job, store).await {
-            Ok(etag) => Response::from_json(&PartReply { etag }),
+        let target = if path == PART_PATH {
+            job.validate().map(|total| (total, store))
+        } else {
+            match completed {
+                Some(completed) => job.validate_published().map(|total| (total, completed)),
+                None => return Response::error("completed bucket unavailable", 503),
+            }
+        };
+        let result = match target {
+            Ok((total, target)) => stream_part(job, total, store, target).await,
+            Err(error) => Err(error),
+        };
+        return match result {
+            Ok((etag, crc32)) => Response::from_json(&PartReply {
+                etag,
+                crc32: Some(crc32),
+            }),
             Err(Error::Invalid(_)) => Response::error("invalid part", 400),
             Err(_) => Response::error("part upload failed", 502),
         };
@@ -174,16 +217,21 @@ pub async fn serve(mut request: Request, store: &R2Store) -> worker::Result<Resp
     }
 }
 
-/// Upload a part while its ranges stream in, so a request holds at most four
-/// 1 MiB range reads instead of the whole part.
-async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
-    let total = job.validate()?;
+/// Upload a part of `target` while its ranges stream in from staging, so a
+/// request holds at most four 1 MiB range reads instead of the whole part.
+/// Returns the part's ETag and the CRC-32 of the bytes it uploaded.
+async fn stream_part(
+    job: PartJob,
+    total: usize,
+    store: &R2Store,
+    target: &R2Store,
+) -> Result<(String, u32)> {
     // The coordinator uploads layouts with more ranges itself.
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
-    let bucket = store.0.clone();
     let reader = R2Store(store.0.clone());
+    let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
     let body = futures_util::stream::iter(job.ranges)
         .map(move |span| {
             let reader = R2Store(reader.0.clone());
@@ -195,8 +243,19 @@ async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
                 }
             }
         })
-        .buffered(4);
-    let upload = bucket
+        .buffered(4)
+        .inspect({
+            let crc = crc.clone();
+            move |chunk| {
+                if let Ok(bytes) = chunk {
+                    let mut hasher = crc.take();
+                    hasher.update(bytes);
+                    crc.set(hasher);
+                }
+            }
+        });
+    let upload = target
+        .0
         .resume_multipart_upload(&job.key, &job.upload_id)
         .map_err(worker_error)?;
     let part = upload
@@ -206,5 +265,5 @@ async fn stream_part(job: PartJob, store: &R2Store) -> Result<String> {
         )
         .await
         .map_err(worker_error)?;
-    Ok(part.etag())
+    Ok((part.etag(), crc.take().finalize()))
 }

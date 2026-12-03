@@ -175,6 +175,10 @@ pub struct PartJob {
     pub(crate) ranges: Vec<Span>,
 }
 
+fn staged_key(key: &str) -> bool {
+    key.starts_with("_staging/") && key.len() <= 1024
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Span {
     pub(crate) key: String,
@@ -183,9 +187,47 @@ pub(crate) struct Span {
 }
 
 impl PartJob {
+    /// A part concatenated from `(staged key, offset, length)` ranges of at
+    /// most 1 MiB each.
+    pub fn new(
+        key: String,
+        upload_id: String,
+        number: u16,
+        ranges: impl IntoIterator<Item = (String, u64, usize)>,
+    ) -> Self {
+        Self {
+            key,
+            upload_id,
+            number,
+            ranges: ranges
+                .into_iter()
+                .map(|(key, offset, length)| Span {
+                    key,
+                    offset,
+                    length,
+                })
+                .collect(),
+        }
+    }
+
     /// Check every key and length and return the part size.
     pub(crate) fn validate(&self) -> Result<usize> {
-        let staged = |key: &str| key.starts_with("_staging/") && key.len() <= 1024;
+        self.validate_target(staged_key)
+    }
+
+    /// As [Self::validate] for a part of a final object outside staging.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(dead_code, reason = "only the Worker route publishes parts")
+    )]
+    pub(crate) fn validate_published(&self) -> Result<usize> {
+        self.validate_target(|key| {
+            !key.is_empty() && !key.starts_with("_staging/") && key.len() <= 1024
+        })
+    }
+
+    fn validate_target(&self, target: impl Fn(&str) -> bool) -> Result<usize> {
+        let staged = staged_key;
         let total = self
             .ranges
             .iter()
@@ -202,7 +244,7 @@ impl PartJob {
             .filter(|total| (1..=PART_SIZE).contains(total));
         total
             .filter(|_| {
-                staged(&self.key)
+                target(&self.key)
                     && (1..=MAX_PARTS).contains(&u64::from(self.number))
                     && !self.upload_id.is_empty()
             })
@@ -925,6 +967,30 @@ mod tests {
             part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES); 17]),
         ] {
             assert!(matches!(invalid.validate(), Err(Error::Invalid(_))));
+        }
+
+        // Published parts target final keys and still read only staging.
+        let published = |key: &str, source: &str| {
+            PartJob::new(key.into(), "upload".into(), 1, [(source.into(), 0, 4)])
+        };
+        assert_eq!(
+            published("downloads/job/file", "_staging/job/a")
+                .validate_published()
+                .unwrap(),
+            4
+        );
+        assert!(published("downloads/job/file", "_staging/job/a")
+            .validate()
+            .is_err());
+        for (key, source) in [
+            ("_staging/job/file", "_staging/job/a"),
+            ("", "_staging/job/a"),
+            ("downloads/job/file", "downloads/job/a"),
+        ] {
+            assert!(matches!(
+                published(key, source).validate_published(),
+                Err(Error::Invalid(_))
+            ));
         }
     }
 

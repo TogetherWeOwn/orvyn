@@ -691,3 +691,85 @@ fn interrupted_publication_keeps_the_upload_id_for_cleanup() {
         ]
     );
 }
+
+#[test]
+fn publishes_externally_copied_parts_only_after_they_are_accepted() {
+    let store = MockStore::default();
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let bytes = 2 * PART_SIZE as u64 + 5;
+    let copy = |upload_id: &str, number: u16, offset: u64, length: usize| {
+        let (store, upload_id) = (&store, upload_id.to_owned());
+        async move {
+            let etag = store
+                .upload_part("out/file", &upload_id, number, &vec![number as u8; length])
+                .await?;
+            Ok((etag, (offset, length)))
+        }
+    };
+    let accepted = block_on(publish_parts(
+        &store,
+        "out/file",
+        bytes,
+        2,
+        &cancel,
+        &journal,
+        copy,
+        |parts| {
+            assert_eq!(
+                parts,
+                [
+                    (0, PART_SIZE),
+                    (PART_SIZE as u64, PART_SIZE),
+                    (2 * PART_SIZE as u64, 5)
+                ]
+            );
+            Ok(())
+        },
+    ));
+    assert!(accepted.is_ok());
+    assert_eq!(store.state.borrow().files["out/file"].len() as u64, bytes);
+    assert!(store.state.borrow().uploads.is_empty());
+
+    let rejected = block_on(publish_parts(
+        &store,
+        "out/other",
+        bytes,
+        2,
+        &cancel,
+        &journal,
+        copy,
+        |_| Err(failure("checksum")),
+    ));
+    assert!(matches!(
+        rejected,
+        Err(StorageError::Backend {
+            operation: "checksum",
+            ..
+        })
+    ));
+    let state = store.state.borrow();
+    assert!(!state.files.contains_key("out/other"));
+    assert!(state.uploads.is_empty());
+    assert!(matches!(state.calls.last(), Some(Call::Abort(key, _)) if key == "out/other"));
+    drop(state);
+
+    block_on(publish_parts(
+        &store,
+        "out/empty",
+        0,
+        2,
+        &cancel,
+        &journal,
+        copy,
+        |parts| {
+            assert!(parts.is_empty());
+            Ok(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        store.state.borrow().calls.last(),
+        Some(&Call::Empty("out/empty".into()))
+    );
+}

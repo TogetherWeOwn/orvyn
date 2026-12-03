@@ -381,6 +381,23 @@ fn prefetches_the_next_range_of_a_sequential_read() {
                 *store.started.borrow(),
                 [0, RANGE, 2 * RANGE, 3 * RANGE, 4 * RANGE].map(|offset| offset as u64)
             );
+
+            // Catalog probes read smaller ranges and never fetch the next part,
+            // even when sequential reads end on a part boundary.
+            const PROBE: usize = 64 * 1024;
+            store.started.borrow_mut().clear();
+            for offset in [RANGE - 2 * PROBE, RANGE - PROBE] {
+                let (reply, read) = futures_channel::oneshot::channel();
+                sender
+                    .unbounded_send(Event::Read(0, offset as u64, PROBE, reply))
+                    .unwrap();
+                assert!(events.next().now_or_never().is_none());
+                assert_eq!(read.await.unwrap().unwrap(), bytes[offset..offset + PROBE]);
+            }
+            assert_eq!(
+                *store.started.borrow(),
+                [RANGE - 2 * PROBE, RANGE - PROBE].map(|offset| offset as u64)
+            );
             Ok(())
         })
         .await
@@ -811,6 +828,239 @@ fn extracts_paged_rar_and_seven_zip_dictionaries() {
         ))
         .unwrap();
     }
+}
+
+/// A spanned ZIP whose stored members cross `disk` sized volumes. As
+/// spanning tools write it, offsets are disk relative and the final volume
+/// holds only the central directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn spanned_stored_zip(members: &[(&str, &[u8])], disk: usize) -> Vec<Vec<u8>> {
+    let mut data = b"PK\x07\x08".to_vec();
+    let mut central = Vec::new();
+    for (name, body) in members {
+        let (number, offset) = (data.len() / disk, data.len() % disk);
+        let crc = crc32fast::hash(body);
+        let mut header = b"PK\x03\x04".to_vec();
+        header.extend(10u16.to_le_bytes());
+        header.extend([0; 8]);
+        header.extend(crc.to_le_bytes());
+        header.extend((body.len() as u32).to_le_bytes());
+        header.extend((body.len() as u32).to_le_bytes());
+        header.extend((name.len() as u16).to_le_bytes());
+        header.extend(0u16.to_le_bytes());
+        central.extend(b"PK\x01\x02");
+        central.extend(10u16.to_le_bytes());
+        central.extend(&header[4..30]);
+        central.extend([0; 2]);
+        central.extend((number as u16).to_le_bytes());
+        central.extend([0; 6]);
+        central.extend((offset as u32).to_le_bytes());
+        central.extend(name.as_bytes());
+        header.extend(name.as_bytes());
+        data.extend(header);
+        data.extend(*body);
+    }
+    let mut volumes = data.chunks(disk).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let last = volumes.len() as u16;
+    let mut end = central.clone();
+    end.extend(b"PK\x05\x06");
+    end.extend(last.to_le_bytes());
+    end.extend(last.to_le_bytes());
+    end.extend((members.len() as u16).to_le_bytes());
+    end.extend((members.len() as u16).to_le_bytes());
+    end.extend((central.len() as u32).to_le_bytes());
+    end.extend(0u32.to_le_bytes());
+    end.extend(0u16.to_le_bytes());
+    volumes.push(end);
+    volumes
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn locates_stored_members_across_spanned_zip_volumes() {
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let first = (0..3000u32).map(|value| value as u8).collect::<Vec<_>>();
+        let second = TEXT.repeat(40);
+        let volumes = spanned_stored_zip(&[("a/first.bin", &first), ("second.txt", &second)], 1024);
+        assert!(volumes.len() > 4);
+        run_job(&store, &store, "stored", &cancel, async |job| {
+            let mut staged = Vec::new();
+            for (index, volume) in volumes.iter().enumerate() {
+                staged.push(
+                    job.stage(&format!("v{index}"), stream::iter([Ok(volume.clone())]))
+                        .await?,
+                );
+            }
+            let order = staged.iter().collect::<Vec<_>>();
+            let layout = stored_zip(&store, &order, "out", &cancel)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                layout.volumes,
+                staged
+                    .iter()
+                    .map(|volume| (volume.key().to_owned(), volume.bytes()))
+                    .collect::<Vec<_>>()
+            );
+            let joined = volumes.concat();
+            let found = layout
+                .members
+                .iter()
+                .map(|member| {
+                    let start = member.offset as usize;
+                    let body = &joined[start..start + member.size as usize];
+                    assert_eq!(crc32fast::hash(body), member.crc32);
+                    (member.path.as_str(), body.to_vec())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found,
+                [
+                    ("out/a/first.bin", first.clone()),
+                    ("out/second.txt", second.clone())
+                ]
+            );
+
+            // The decoder reads the same archive, and other archives are not stored layouts.
+            let decoded = stage_archive(&store, job, &order, "", |_| None, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(decoded.len(), 2);
+            let encrypted = job
+                .stage("encrypted", stream::iter([Ok(ZIP.to_vec())]))
+                .await?;
+            assert!(stored_zip(&store, &[&encrypted], "", &cancel)
+                .await
+                .unwrap()
+                .is_none());
+            let rar = job.stage("rar", stream::iter([Ok(RAR4.to_vec())])).await?;
+            assert!(stored_zip(&store, &[&rar], "", &cancel)
+                .await
+                .unwrap()
+                .is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_ranges_split_at_volumes_and_the_range_limit() {
+    const SPAN: u64 = 1024 * 1024;
+    let layout = StoredZip {
+        volumes: vec![("a".to_owned(), 3 * SPAN / 2), ("b".to_owned(), 2 * SPAN)],
+        members: Vec::new(),
+    };
+    let range = |key: &str, offset, length: u64| (key.to_owned(), offset, length as usize);
+    assert_eq!(
+        layout.ranges(SPAN / 2, 2 * SPAN, SPAN),
+        [range("a", SPAN / 2, SPAN), range("b", 0, SPAN)]
+    );
+    assert_eq!(
+        layout.ranges(10, SPAN + 20, SPAN),
+        [range("a", 10, SPAN), range("a", SPAN + 10, 20)]
+    );
+    assert_eq!(
+        layout.ranges(SPAN, SPAN, SPAN),
+        [range("a", SPAN, SPAN / 2), range("b", 0, SPAN / 2)]
+    );
+    assert!(layout.ranges(0, 0, SPAN).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn run_checksums_combine_into_the_whole_checksum() {
+    let data = (0..5_000_000u32)
+        .map(|value| value.wrapping_mul(2_654_435_761) as u8)
+        .collect::<Vec<_>>();
+    let runs = data
+        .chunks(1_234_567)
+        .map(|chunk| (crc32fast::hash(chunk), chunk.len() as u64))
+        .collect::<Vec<_>>();
+    assert_eq!(combine_crc32(&runs), crc32fast::hash(&data));
+    assert_eq!(combine_crc32(&[]), crc32fast::hash(&[]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_member_bodies_may_not_reach_the_directory() {
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let mut zip = zip_members(&["only.txt"]);
+        let central = zip
+            .windows(4)
+            .position(|signature| signature == b"PK\x01\x02")
+            .unwrap();
+        let grown = (TEXT.len() as u32 + 8).to_le_bytes();
+        zip[central + 20..central + 24].copy_from_slice(&grown);
+        zip[central + 24..central + 28].copy_from_slice(&grown);
+        run_job(&store, &store, "overlap", &cancel, async |job| {
+            let archive = job
+                .stage("archive", stream::iter([Ok(zip.clone())]))
+                .await?;
+            assert!(matches!(
+                stored_zip(&store, &[&archive], "", &cancel).await,
+                Err(Error::Invalid("ZIP member overlaps its directory"))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_layouts_need_ordered_members_and_nonempty_volumes() {
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let ordered = zip_members(&["a.txt", "b.txt"]);
+        // Swap the two equally sized central records so the catalog lists
+        // the second body first.
+        let mut swapped = ordered.clone();
+        let first = ordered
+            .windows(4)
+            .position(|signature| signature == b"PK\x01\x02")
+            .unwrap();
+        let second = first
+            + 4
+            + ordered[first + 4..]
+                .windows(4)
+                .position(|signature| signature == b"PK\x01\x02")
+                .unwrap();
+        let length = second - first;
+        swapped[first..second].copy_from_slice(&ordered[second..second + length]);
+        swapped[second..second + length].copy_from_slice(&ordered[first..second]);
+        run_job(&store, &store, "order", &cancel, async |job| {
+            let ordered = job
+                .stage("ordered", stream::iter([Ok(ordered.clone())]))
+                .await?;
+            let swapped = job
+                .stage("swapped", stream::iter([Ok(swapped.clone())]))
+                .await?;
+            let empty = job.stage("empty", stream::iter([Ok(Vec::new())])).await?;
+            let layout = stored_zip(&store, &[&ordered], "", &cancel).await.unwrap();
+            assert_eq!(layout.unwrap().members.len(), 2);
+            assert!(stored_zip(&store, &[&swapped], "", &cancel)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(matches!(
+                stored_zip(&store, &[&ordered, &empty], "", &cancel).await,
+                Err(Error::Invalid("invalid archive volume list"))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
 }
 
 /// Profile the resumable RAR5 path over local volumes:

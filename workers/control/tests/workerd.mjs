@@ -729,7 +729,8 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       d1Databases: { DB: "smoke-db" }, outboundService: outbound,
     },
     {
-      name: "repair", compatibilityDate: "2026-04-01", r2Buckets: { STAGING: "staging" },
+      name: "repair", compatibilityDate: "2026-04-01",
+      r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
       modules: await modules(repair, "build/index.js"),
     },
   ],
@@ -2510,6 +2511,7 @@ try {
   settings.output = { ...defaults, deobfuscate: true };
   await saveSettings();
   parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
+  const publishStart = par2Requests.length;
   const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });
   const destinationResult = await finished(directDestination);
   assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
@@ -2518,6 +2520,16 @@ try {
   assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}/direct/message.txt`)).text(), empty.toString());
   assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
+  assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
+  const damagedDirect = storedZip([["message.txt", empty]]);
+  damagedDirect[30 + "message.txt".length] ^= 1;
+  parts.set("<direct-damaged>", ["damaged-direct.zip", damagedDirect]);
+  const damagedDestination = await add("Damaged archive to destination", ["direct-damaged"], 0, "", { pp: "3" });
+  const damagedResult = await finished(damagedDestination);
+  assert.equal(damagedResult.status, "Failed");
+  assert.match(damagedResult.fail_message, /checksum/i);
+  assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}/` })).objects.length, 0);
+  assert.equal((await staging.list({ prefix: `_staging/${damagedDestination}-` })).objects.length, 0);
   const early = await add("Early publication", ["early-par2", "early-first", "early-second"], 0, "", { pp: "3" });
   const earlyResult = await finished(early);
   assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);

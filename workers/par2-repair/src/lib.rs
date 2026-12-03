@@ -1,4 +1,5 @@
-//! Deploy as a private service bound to the coordinator and job staging bucket.
+//! Deploy as a private service bound to the coordinator, the job staging
+//! bucket and the R2 completed bucket.
 
 #[cfg(target_arch = "wasm32")]
 #[path = "../../analytics.rs"]
@@ -16,12 +17,22 @@ async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response> {
         "/stripe" => "/stripe",
         "/verify" => "/verify",
         "/part" => "/part",
+        "/publish" => "/publish",
         _ => "unknown",
     };
     observability::http(Observation::request("par2", route, &request, true), async {
         let response = match env.bucket("STAGING") {
             Ok(bucket) => {
-                nzb_par2::workers::serve(request, &nzb_storage::workers::R2Store(bucket)).await
+                let completed = env
+                    .bucket("COMPLETED")
+                    .ok()
+                    .map(nzb_storage::workers::R2Store);
+                nzb_par2::workers::serve(
+                    request,
+                    &nzb_storage::workers::R2Store(bucket),
+                    completed.as_ref(),
+                )
+                .await
             }
             Err(error) => Err(error),
         };

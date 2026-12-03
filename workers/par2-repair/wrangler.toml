@@ -32,6 +32,10 @@ command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature
 binding = "STAGING"
 bucket_name = "nzb-staging"
 
+[[r2_buckets]]
+binding = "COMPLETED"
+bucket_name = "nzb-completed"
+
 [[analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics"
@@ -44,6 +48,10 @@ preview_urls = false
 [[env.staging.r2_buckets]]
 binding = "STAGING"
 bucket_name = "nzb-stage-input"
+
+[[env.staging.r2_buckets]]
+binding = "COMPLETED"
+bucket_name = "nzb-stage-output"
 
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"

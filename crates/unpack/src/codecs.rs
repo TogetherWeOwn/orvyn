@@ -10,7 +10,8 @@ use unrar_rs::{
 use zip::{result::ZipError, ZipArchive};
 
 use crate::{
-    bridge::Bridge, input::Reader, Error, Format, Output, Result, MAX_DICTIONARY_BYTES, MAX_ENTRIES,
+    bridge::Bridge, input::Reader, Error, Format, Output, Result, StoredMember,
+    MAX_DICTIONARY_BYTES, MAX_ENTRIES,
 };
 
 mod split_zip;
@@ -524,7 +525,10 @@ fn seven_zip_error(error: sevenz_rust2::Error) -> Error {
 }
 
 fn open_zip(reader: Reader) -> Result<ZipArchive<split_zip::Normalized>> {
-    let reader = split_zip::normalize(reader)?;
+    open_normalized(split_zip::normalize(reader)?)
+}
+
+fn open_normalized(reader: split_zip::Normalized) -> Result<ZipArchive<split_zip::Normalized>> {
     let archive = ZipArchive::new(reader).map_err(zip_error)?;
     if archive.len() > MAX_ENTRIES {
         return Err(Error::Invalid("too many ZIP entries"));
@@ -554,6 +558,64 @@ fn zip_paths(reader: Reader) -> Result<Vec<String>> {
         }
     }
     Ok(paths)
+}
+
+/// Locate every member's body when all members are stored without encryption.
+/// Offsets are positions in the logical concatenation of the volumes.
+pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<StoredMember>>> {
+    let reader = Reader::new(bridge.clone(), sizes)?;
+    // Probe with small ranges and a fixed budget; past it, the decoder decides.
+    reader.set_catalog_budget(Some((64 * 1024, 16 * 1024 * 1024)))?;
+    let reader = split_zip::normalize(reader)?;
+    let body_limit = reader.body_limit;
+    let mut archive = open_normalized(reader)?;
+    // The normaliser and the ZIP library locate the directory independently.
+    let body_limit = body_limit.min(archive.central_directory_start());
+    let mut members = Vec::new();
+    let mut previous_end = 0;
+    for index in 0..archive.len() {
+        let entry = archive.by_index_data(index).map_err(zip_error)?;
+        if entry.is_dir() {
+            continue;
+        }
+        // Members in archive order keep header probes moving forward, so
+        // each staged range is fetched at most once.
+        if entry.header_start() < previous_end {
+            return Ok(None);
+        }
+        if entry.is_symlink()
+            || entry.encrypted()
+            || entry.compression() != zip::CompressionMethod::Stored
+            || entry.compressed_size() != entry.size()
+        {
+            return Ok(None);
+        }
+        let path = entry.name().map_err(zip_error)?.into_owned();
+        let (size, crc32) = (entry.size(), entry.crc32());
+        // Apply the decoder's own entry checks, such as AES metadata on an
+        // entry without the encryption flag.
+        let Ok(opened) = archive.by_index(index) else {
+            return Ok(None);
+        };
+        drop(opened);
+        let offset = archive
+            .by_index_raw(index)
+            .map_err(zip_error)?
+            .data_start()
+            .ok_or(Error::Invalid("ZIP member offset"))?;
+        // The copy reads original bytes, so a body may not reach the directory.
+        if offset.checked_add(size).is_none_or(|end| end > body_limit) {
+            return Err(Error::Invalid("ZIP member overlaps its directory"));
+        }
+        previous_end = offset + size;
+        members.push(StoredMember {
+            path,
+            offset,
+            size,
+            crc32,
+        });
+    }
+    Ok(Some(members))
 }
 
 fn zip(reader: Reader, password: Option<&str>, bridge: &Bridge) -> Result<()> {
