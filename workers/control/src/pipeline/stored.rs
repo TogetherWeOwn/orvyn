@@ -2,7 +2,6 @@
 //! staged byte ranges into final multipart parts in parallel PAR2-service
 //! requests, instead of streaming every byte through one decoder.
 
-use futures_util::{stream, StreamExt, TryStreamExt};
 use nzb_par2::{workers::ServiceExecutor, PartJob};
 use nzb_storage::{
     publish_parts, workers::R2Store, CancellationToken, PublicationJournal, StorageError,
@@ -11,10 +10,10 @@ use nzb_unpack::{StoredMember, StoredZip};
 
 /// The service copies at most 1 MiB per range.
 const SPAN: u64 = 1024 * 1024;
-/// Members published at once, each with `PARTS_IN_FLIGHT` part requests, so
-/// the coordinator keeps at most six service requests open.
-const MEMBERS_IN_FLIGHT: usize = 2;
-const PARTS_IN_FLIGHT: usize = 3;
+/// Part requests in flight, within the coordinator's six open connections.
+/// Members are published one at a time, so a failure never drops another
+/// member's upload before its ID is journaled.
+const PARTS_IN_FLIGHT: usize = 6;
 
 /// Publish each member to its final key. Every member's CRC-32 is checked
 /// against the bytes the parts uploaded before its upload completes.
@@ -26,16 +25,11 @@ pub(super) async fn publish(
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
 ) -> nzb_unpack::Result<()> {
-    stream::iter(outputs)
-        .map(|(member, key)| async move {
-            publish_member(destination, executor, layout, member, key, cancel, journal).await?;
-            crate::meter::output(member.size);
-            Ok::<_, nzb_unpack::Error>(())
-        })
-        .buffered(MEMBERS_IN_FLIGHT)
-        .try_collect::<Vec<_>>()
-        .await
-        .map(|_| ())
+    for (member, key) in outputs {
+        publish_member(destination, executor, layout, member, key, cancel, journal).await?;
+        crate::meter::output(member.size);
+    }
+    Ok(())
 }
 
 async fn publish_member(

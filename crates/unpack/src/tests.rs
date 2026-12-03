@@ -896,3 +896,32 @@ fn run_checksums_combine_into_the_whole_checksum() {
     assert_eq!(combine_crc32(&runs), crc32fast::hash(&data));
     assert_eq!(combine_crc32(&[]), crc32fast::hash(&[]));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_member_bodies_may_not_reach_the_directory() {
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let mut zip = zip_members(&["only.txt"]);
+        let central = zip
+            .windows(4)
+            .position(|signature| signature == b"PK\x01\x02")
+            .unwrap();
+        let grown = (TEXT.len() as u32 + 8).to_le_bytes();
+        zip[central + 20..central + 24].copy_from_slice(&grown);
+        zip[central + 24..central + 28].copy_from_slice(&grown);
+        run_job(&store, &store, "overlap", &cancel, async |job| {
+            let archive = job
+                .stage("archive", stream::iter([Ok(zip.clone())]))
+                .await?;
+            assert!(matches!(
+                stored_zip(&store, &[&archive], "", &cancel).await,
+                Err(Error::Invalid("ZIP member overlaps its directory"))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}

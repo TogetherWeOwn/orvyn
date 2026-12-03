@@ -347,7 +347,10 @@ Workers AI decision model.
 For a failed or partial deployment, use the run summary and Cloudflare's
 Deployments tab to identify the services that changed. If the previous Worker
 versions support the current schema, use Cloudflare version rollback on the
-affected services and verify authenticated health. If a migration needs an
+affected services and verify authenticated health. Roll control back before
+the PAR2 service: control copies stored ZIP members through the PAR2 service's
+`/publish` route, so an older PAR2 version under a newer control fails those
+publications. If a migration needs an
 undo, pause writers and use the rehearsed recovery procedure and the recorded
 bookmark. Time Travel replaces data written after the bookmark, so reconcile
 that data before restoring. Recheck the queue, service bindings and API after

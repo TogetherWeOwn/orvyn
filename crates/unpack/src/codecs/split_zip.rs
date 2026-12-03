@@ -13,6 +13,8 @@ pub(super) struct Normalized {
     position: u64,
     directory_start: u64,
     directory: Vec<u8>,
+    /// Where the original central directory begins. Member bodies end before it.
+    pub(super) body_limit: u64,
 }
 
 struct Directory {
@@ -43,6 +45,7 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
             position: 0,
             directory_start: archive_size,
             directory: Vec::new(),
+            body_limit: end.offset,
         });
     }
     reader.seek(SeekFrom::Start(end.offset))?;
@@ -93,6 +96,7 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
         position: 0,
         directory_start: end.offset,
         directory,
+        body_limit: end.offset,
     })
 }
 
