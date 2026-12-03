@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::gf::{Planes, POLYNOMIAL};
 use crate::{
-    verify_stripes::verify_hash, BlockStatus, Error, Result, SliceChecksum, Verification,
-    VerificationExecutor, VerificationJob, VerificationReply,
+    verify_stripes::{hash_chain, verify_hash},
+    BlockStatus, Error, Result, SliceChecksum, Verification, VerificationExecutor, VerificationJob,
+    VerificationReply,
 };
 
 const FIELD_ORDER: u32 = 65_535;
@@ -180,7 +181,7 @@ fn staged_key(key: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Span {
+pub struct Span {
     pub(crate) key: String,
     pub(crate) offset: u64,
     pub(crate) length: usize,
@@ -678,15 +679,7 @@ impl<'a> RepairPlan<'a> {
             if merged.iter().map(|range| range.length as u64).sum::<u64>() != file.length {
                 return Err(Error::RepairChecksum);
             }
-            // File positions where each merged range starts.
-            let starts: Vec<u64> = merged
-                .iter()
-                .scan(0, |position, range| {
-                    let start = *position;
-                    *position += range.length as u64;
-                    Some(start)
-                })
-                .collect();
+            let starts = range_starts(&merged);
             let part_bytes = file
                 .length
                 .div_ceil(MAX_PARTS)
@@ -695,54 +688,104 @@ impl<'a> RepairPlan<'a> {
             if part_bytes > PART_SIZE as u64 {
                 return Err(Error::Limit("repaired file size"));
             }
-            let artifact = job
-                .stage_parts(
-                    name,
-                    file.length,
-                    part_bytes as usize,
-                    IN_FLIGHT,
-                    |key, upload_id, number, offset, length| {
-                        let end = offset + length as u64;
-                        let first = starts.partition_point(|&start| start <= offset) - 1;
-                        let ranges = merged[first..]
-                            .iter()
-                            .zip(&starts[first..])
-                            .take_while(|&(_, &start)| start < end)
-                            .map(|(range, &start)| {
-                                let skip = offset.saturating_sub(start);
-                                let stop = (start + range.length as u64).min(end);
-                                Span {
-                                    key: range.key.to_owned(),
-                                    offset: range.offset + skip,
-                                    length: (stop - start - skip) as usize,
-                                }
-                            })
-                            .collect();
-                        let part = PartJob {
-                            key: key.to_owned(),
-                            upload_id: upload_id.to_owned(),
-                            number,
-                            ranges,
-                        };
-                        let request: usize =
-                            part.ranges.iter().map(|span| span.key.len() + 64).sum();
-                        if request > MAX_PART_REQUEST || part.ranges.len() > MAX_PART_RANGES {
-                            Either::Left(async move { part.execute(store, cancel).await })
-                        } else {
-                            Either::Right(executor.copy_part(part, cancel))
-                        }
-                    },
-                )
-                .await?;
-            // Slice checksums and file digests can come from different
-            // revisions of a file with the same PAR2 ID.
-            if !verify_hash(executor, &artifact, file, cancel).await? {
+            // The whole-file hash reads the same ranges as the part copies,
+            // beside them, in long ranges of one object each.
+            let mut long: Vec<ReadRange<'_>> = Vec::new();
+            for range in &merged {
+                match long.last_mut() {
+                    Some(last)
+                        if last.key == range.key
+                            && last.offset.checked_add(last.length as u64)
+                                == Some(range.offset) =>
+                    {
+                        last.length += range.length;
+                    }
+                    _ => long.push(*range),
+                }
+            }
+            let long_starts = range_starts(&long);
+            let laid_out = !long.is_empty() && long.len() <= MAX_PART_RANGES;
+            let hash = async {
+                let hashed = if laid_out {
+                    hash_chain(
+                        executor,
+                        long[0].key,
+                        file,
+                        |offset, end| window(&long, &long_starts, offset, end),
+                        cancel,
+                    )
+                    .await?
+                } else {
+                    true
+                };
+                // Slice checksums and file digests can come from different
+                // revisions of a file with the same PAR2 ID.
+                if hashed {
+                    Ok(())
+                } else {
+                    Err(Error::RepairChecksum)
+                }
+            };
+            let copy = job.stage_parts(
+                name,
+                file.length,
+                part_bytes as usize,
+                IN_FLIGHT,
+                |key, upload_id, number, offset, length| {
+                    let ranges = window(&merged, &starts, offset, offset + length as u64);
+                    let part = PartJob {
+                        key: key.to_owned(),
+                        upload_id: upload_id.to_owned(),
+                        number,
+                        ranges,
+                    };
+                    let request: usize = part.ranges.iter().map(|span| span.key.len() + 64).sum();
+                    if request > MAX_PART_REQUEST || part.ranges.len() > MAX_PART_RANGES {
+                        Either::Left(async move { part.execute(store, cancel).await })
+                    } else {
+                        Either::Right(executor.copy_part(part, cancel))
+                    }
+                },
+            );
+            let ((), artifact) = futures_util::future::try_join(hash, copy).await?;
+            if !laid_out && !verify_hash(executor, &artifact, file, cancel).await? {
                 return Err(Error::RepairChecksum);
             }
             files.push(artifact);
         }
         Ok(files)
     }
+}
+
+/// File positions where each consecutive range starts.
+fn range_starts(ranges: &[ReadRange<'_>]) -> Vec<u64> {
+    ranges
+        .iter()
+        .scan(0, |position, range| {
+            let start = *position;
+            *position += range.length as u64;
+            Some(start)
+        })
+        .collect()
+}
+
+/// The staged ranges holding file bytes `[offset, end)`.
+fn window(ranges: &[ReadRange<'_>], starts: &[u64], offset: u64, end: u64) -> Vec<Span> {
+    let first = starts.partition_point(|&start| start <= offset) - 1;
+    ranges[first..]
+        .iter()
+        .zip(&starts[first..])
+        .take_while(|&(_, &start)| start < end)
+        .map(|(range, &start)| {
+            let skip = offset.saturating_sub(start);
+            let stop = (start + range.length as u64).min(end);
+            Span {
+                key: range.key.to_owned(),
+                offset: range.offset + skip,
+                length: (stop - start - skip) as usize,
+            }
+        })
+        .collect()
 }
 
 async fn stage_stream(

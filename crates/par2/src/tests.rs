@@ -84,8 +84,9 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
         // All three missing blocks share one read of each of two intact
         // blocks and three parity blocks. Assembly then reads alpha's two
         // intact blocks around its rebuilt one, and beta's adjacent rebuilt
-        // blocks as one range. Each file's digests take one more read.
-        assert_eq!(ranges.reads.get(), 5 + 4 + 2);
+        // blocks as one range. Each file's digest reads the same ranges
+        // beside the copies.
+        assert_eq!(ranges.reads.get(), 5 + 4 + 4);
         assert_eq!(
             storage.get(fixed_alpha.key()).unwrap(),
             b"12345678abcdefghZ"
@@ -339,8 +340,8 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
             assert_eq!(storage.get(output[1].key()).unwrap(), second);
             // Each block spans six 192 KiB stripes with two parity reads
             // each. Assembly then reads each file's six interleaved stripes,
-            // and each file's digests take one more read.
-            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6 + 2);
+            // and each file's digest reads them again beside the copies.
+            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6 + 2 * 6);
             Ok(())
         },
     ))
@@ -555,6 +556,141 @@ fn parallel_verification_matches_local_verification() {
             assert_eq!(check.files()[alpha].complete, local.files()[alpha].complete);
             assert_eq!(executor.hashes.get(), 1);
         }
+        Ok(())
+    }))
+    .unwrap();
+}
+
+/// Runs verification jobs in-process and counts every request.
+struct CountingVerifier<'a> {
+    storage: &'a support::Memory,
+    jobs: Cell<usize>,
+}
+
+impl VerificationExecutor for CountingVerifier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        self.jobs.set(self.jobs.get() + 1);
+        job.execute(self.storage, cancel).await
+    }
+}
+
+#[test]
+fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(&storage, &storage, "reuse", &cancel, async |job| {
+        let index = job
+            .stage("index", stream::iter([Ok(INDEX.to_vec())]))
+            .await?;
+        let damaged = job
+            .stage("damaged", stream::iter([Ok(b"12345678XXXXXXXxZ".to_vec())]))
+            .await?;
+        let intact = job
+            .stage("intact", stream::iter([Ok(b"12345678abcdefghZ".to_vec())]))
+            .await?;
+        let copy = job
+            .stage("copy", stream::iter([Ok(b"12345678abcdefghZ".to_vec())]))
+            .await?;
+        let volumes = [&index];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        let alpha = set
+            .files()
+            .iter()
+            .position(|file| file.name == b"alpha.bin")
+            .unwrap();
+        for (source, complete) in [(&damaged, false), (&intact, true)] {
+            let executor = CountingVerifier {
+                storage: &storage,
+                jobs: Cell::new(0),
+            };
+            let input = |name: &[u8]| (name == b"alpha.bin").then_some((source, None));
+            let first = set
+                .verify_parallel_reusing(&executor, input, &[], &cancel)
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            // Results cross a Workflow step as JSON.
+            let checked: Vec<CheckedFile> =
+                serde_json::from_str(&serde_json::to_string(&first.checked()).unwrap()).unwrap();
+            executor.jobs.set(0);
+            let again = set
+                .verify_parallel_reusing(&executor, input, &checked, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(executor.jobs.get(), 0);
+            assert_eq!(again.files()[alpha].complete, complete);
+            assert_eq!(again.files()[alpha].blocks, first.files()[alpha].blocks);
+
+            // Other staged bytes are checked again.
+            let other = set
+                .verify_parallel_reusing(
+                    &executor,
+                    |name| (name == b"alpha.bin").then_some((&copy, None)),
+                    &checked,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            assert!(other.files()[alpha].complete);
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
+
+#[test]
+fn whole_file_hash_reads_a_laid_out_file_across_objects() {
+    use md5::{Digest as _, Md5};
+    use verify_stripes::STRIPE_BYTES;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let data: Vec<u8> = (0..STRIPE_BYTES + 11).map(|i| (i % 251) as u8).collect();
+    let split = STRIPE_BYTES as usize - 5;
+    futures_executor::block_on(run_job(&storage, &storage, "spans", &cancel, async |job| {
+        let head = job
+            .stage("head", stream::iter([Ok(data[..split].to_vec())]))
+            .await?;
+        let tail = job
+            .stage(
+                "tail",
+                stream::iter([Ok([b"pad".as_slice(), &data[split..]].concat())]),
+            )
+            .await?;
+        let span = |key: &str, offset: u64, length: usize| Span {
+            key: key.into(),
+            offset,
+            length,
+        };
+        let job = |spans: Vec<Span>| VerificationJob::Hash {
+            key: head.key().into(),
+            length: data.len() as u64,
+            offset: 0,
+            state: None,
+            bytes: Some(2 * STRIPE_BYTES),
+            spans,
+        };
+        let whole = vec![
+            span(head.key(), 0, split),
+            span(tail.key(), 3, data.len() - split),
+        ];
+        let VerificationReply::Hash { digest, end, .. } =
+            job(whole).execute(&storage, &cancel).await.unwrap()
+        else {
+            panic!("expected a hash reply");
+        };
+        assert_eq!(digest, <[u8; 16]>::from(Md5::digest(&data)));
+        assert_eq!(end, Some(data.len() as u64));
+        // Spans must lay out exactly the hashed range.
+        let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
+        assert!(job(short).execute(&storage, &cancel).await.is_err());
         Ok(())
     }))
     .unwrap();

@@ -1,4 +1,7 @@
-use std::pin::{pin, Pin};
+use std::{
+    collections::BTreeMap,
+    pin::{pin, Pin},
+};
 
 use futures_util::{
     future::{select, Either},
@@ -9,6 +12,7 @@ use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    repair::{Span, MAX_PART_RANGES},
     BlockStatus, Digest, Error, FileStatus, RecoverySet, Result, SliceChecksum, Verification,
 };
 
@@ -51,6 +55,11 @@ pub enum VerificationJob {
         /// it and hash one stripe; the reply's `end` tells the caller which.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u64>,
+        /// Where the hashed bytes are staged, in file order from `offset`,
+        /// when they are not `key` itself: the ranges a repaired file is
+        /// assembled from.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spans: Vec<Span>,
     },
 }
 
@@ -170,11 +179,12 @@ impl VerificationJob {
                 Ok(VerificationReply::Blocks(result))
             }
             Self::Hash {
+                key,
                 length,
                 offset,
                 state,
                 bytes,
-                ..
+                spans,
             } => {
                 let span = bytes.unwrap_or(STRIPE_BYTES);
                 if *offset > *length
@@ -197,11 +207,29 @@ impl VerificationJob {
                 };
                 let mut prefix = Md5::new();
                 let end = offset.saturating_add(span).min(*length);
-                let mut reader = StripeReader::new(
+                let layout = if spans.is_empty() {
+                    vec![(key.as_str(), *offset, end - offset)]
+                } else {
+                    let staged = spans.iter().try_fold(0u64, |total, span| {
+                        (span.key.starts_with("_staging/")
+                            && span.key.len() <= 1024
+                            && span.length != 0
+                            && span.offset.checked_add(span.length as u64).is_some())
+                        .then(|| total.checked_add(span.length as u64))
+                        .flatten()
+                    });
+                    if spans.len() > MAX_PART_RANGES || staged != Some(end - offset) {
+                        return Err(Error::Invalid("verification hash spans"));
+                    }
+                    spans
+                        .iter()
+                        .map(|span| (span.key.as_str(), span.offset, span.length as u64))
+                        .collect()
+                };
+                let mut reader = StripeReader::over(
                     store,
-                    key,
                     *offset,
-                    end,
+                    layout,
                     (HASH_READ_BYTES, HASH_READS_IN_FLIGHT),
                 );
                 let mut position = *offset;
@@ -241,16 +269,37 @@ impl<'a> StripeReader<'a> {
         key: &'a str,
         start: u64,
         stop: u64,
+        reads: (u64, usize),
+    ) -> Self {
+        Self::over(store, start, vec![(key, start, stop - start)], reads)
+    }
+
+    /// Read consecutive file bytes from `start`, laid out as `(key, offset,
+    /// length)` ranges of staged objects.
+    fn over<S: RangeStore>(
+        store: &'a S,
+        start: u64,
+        layout: Vec<(&'a str, u64, u64)>,
         (read_bytes, in_flight): (u64, usize),
     ) -> Self {
-        let chunks = stream::iter((start..stop).step_by(read_bytes as usize))
-            .map(move |offset| async move {
-                let length = (stop - offset).min(read_bytes) as usize;
+        let reads = layout
+            .into_iter()
+            .scan(start, move |position, (key, offset, length)| {
+                let first = *position;
+                *position += length;
+                Some((0..length).step_by(read_bytes as usize).map(move |skip| {
+                    let bytes = (length - skip).min(read_bytes) as usize;
+                    (first + skip, key, offset + skip, bytes)
+                }))
+            })
+            .flatten();
+        let chunks = stream::iter(reads)
+            .map(move |(position, key, offset, length)| async move {
                 let bytes = store.read_range(key, offset, length).await?;
                 if bytes.len() != length {
                     return Err(Error::Invalid("short verification stripe range"));
                 }
-                Ok((offset, bytes))
+                Ok((position, bytes))
             })
             .buffered(in_flight);
         Self {
@@ -308,22 +357,37 @@ impl RecoverySet<'_> {
     pub async fn verify_parallel_with_digests<'a>(
         &'a self,
         executor: &impl VerificationExecutor,
-        mut input_for: impl FnMut(&[u8]) -> Option<(&'a StagedArtifact, Option<&'a DownloadDigest>)>,
+        input_for: impl FnMut(&[u8]) -> Option<(&'a StagedArtifact, Option<&'a DownloadDigest>)>,
         cancel: &CancellationToken,
     ) -> Result<Verification<'a>> {
+        self.verify_parallel_reusing(executor, input_for, &[], cancel)
+            .await
+    }
+
+    /// Like [Self::verify_parallel_with_digests], reusing the results of an
+    /// earlier pass, from [Verification::checked], for the same staged bytes
+    /// and the same PAR2 description.
+    pub async fn verify_parallel_reusing<'a>(
+        &'a self,
+        executor: &impl VerificationExecutor,
+        mut input_for: impl FnMut(&[u8]) -> Option<(&'a StagedArtifact, Option<&'a DownloadDigest>)>,
+        checked: &[CheckedFile],
+        cancel: &CancellationToken,
+    ) -> Result<Verification<'a>> {
+        let checked: BTreeMap<_, _> = checked
+            .iter()
+            .map(|file| ((file.key.as_str(), file.bytes, file.description), file))
+            .collect();
         let mut statuses = Vec::with_capacity(self.files().len());
         for (index, file) in self.files().iter().enumerate() {
             check_cancel(cancel)?;
-            let checksums = if index < self.recoverable_files() {
-                &file.slices[..]
-            } else {
-                &[]
-            };
+            let checksums = self.checksums(index);
             let Some((source, digest)) = input_for(&file.name) else {
                 statuses.push(FileStatus {
                     artifact: None,
                     complete: false,
                     blocks: vec![BlockStatus::Missing; checksums.len()],
+                    read: false,
                 });
                 continue;
             };
@@ -336,6 +400,20 @@ impl RecoverySet<'_> {
                     artifact: Some(source),
                     complete: true,
                     blocks: vec![BlockStatus::Verified; checksums.len()],
+                    read: false,
+                });
+                continue;
+            }
+            let description = self.description(index);
+            if let Some(known) = checked
+                .get(&(source.key(), source.bytes(), description))
+                .and_then(|known| known.blocks(checksums.len()))
+            {
+                statuses.push(FileStatus {
+                    artifact: Some(source),
+                    complete: known.0,
+                    blocks: known.1,
+                    read: true,
                 });
                 continue;
             }
@@ -381,6 +459,7 @@ impl RecoverySet<'_> {
                 artifact: Some(source),
                 complete,
                 blocks,
+                read: true,
             });
         }
         Ok(Verification {
@@ -390,22 +469,127 @@ impl RecoverySet<'_> {
     }
 }
 
+impl RecoverySet<'_> {
+    fn checksums(&self, index: usize) -> &[SliceChecksum] {
+        if index < self.recoverable_files() {
+            &self.files()[index].slices
+        } else {
+            &[]
+        }
+    }
+
+    /// Everything a verification result of file `index` depends on.
+    fn description(&self, index: usize) -> Digest {
+        let file = &self.files()[index];
+        let checksums = self.checksums(index);
+        let mut md5 = Md5::new();
+        md5.update(self.id());
+        md5.update(file.id);
+        md5.update((file.name.len() as u64).to_le_bytes());
+        md5.update(&file.name);
+        md5.update(file.length.to_le_bytes());
+        md5.update(file.md5);
+        md5.update(file.first_16k_md5);
+        md5.update(self.block_size().to_le_bytes());
+        md5.update((checksums.len() as u64).to_le_bytes());
+        for checksum in checksums {
+            md5.update(checksum.md5);
+            md5.update(checksum.crc32.to_le_bytes());
+        }
+        md5.finalize().into()
+    }
+}
+
+/// The verification result of one staged file. Staged objects are immutable,
+/// so a later pass over the same key, length and PAR2 description reuses it.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct CheckedFile {
+    key: String,
+    bytes: u64,
+    description: Digest,
+    complete: bool,
+    /// Blocks that did not verify; every other block did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failed: Vec<(u32, BlockStatus)>,
+}
+
+impl CheckedFile {
+    fn blocks(&self, count: usize) -> Option<(bool, Vec<BlockStatus>)> {
+        let mut blocks = vec![BlockStatus::Verified; count];
+        for &(index, status) in &self.failed {
+            let block = blocks.get_mut(index as usize)?;
+            if status == BlockStatus::Verified || *block != BlockStatus::Verified {
+                return None;
+            }
+            *block = status;
+        }
+        // A complete file has no failed blocks.
+        (!self.complete || self.failed.is_empty()).then_some((self.complete, blocks))
+    }
+}
+
+impl Verification<'_> {
+    /// Results to pass to [RecoverySet::verify_parallel_reusing] in a later
+    /// pass over the same staged files, for the files whose staged bytes
+    /// were read. Download digests settle the others without a read.
+    pub fn checked(&self) -> Vec<CheckedFile> {
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.read)
+            .filter_map(|(index, file)| {
+                let artifact = file.artifact?;
+                Some(CheckedFile {
+                    key: artifact.key().to_owned(),
+                    bytes: artifact.bytes(),
+                    description: self.set.description(index),
+                    complete: file.complete,
+                    failed: file
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &block)| block != BlockStatus::Verified)
+                        .map(|(index, &block)| (index as u32, block))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+}
+
 pub(crate) async fn verify_hash(
     executor: &impl VerificationExecutor,
     source: &StagedArtifact,
     file: &crate::File,
     cancel: &CancellationToken,
 ) -> Result<bool> {
+    hash_chain(executor, source.key(), file, |_, _| Vec::new(), cancel).await
+}
+
+/// Chain the whole-file MD5 of `file` through bounded requests. The bytes
+/// are `key` itself unless `spans_for(start, end)` lays out where each hop's
+/// file range `[start, end)` is staged.
+pub(crate) async fn hash_chain(
+    executor: &impl VerificationExecutor,
+    key: &str,
+    file: &crate::File,
+    spans_for: impl Fn(u64, u64) -> Vec<Span>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
     let mut state = None;
-    let mut offset = 0;
+    let mut offset = 0u64;
     loop {
         check_cancel(cancel)?;
+        let stop = offset.saturating_add(HASH_BYTES).min(file.length);
+        let spans = spans_for(offset, stop);
+        let layout = !spans.is_empty();
         let job = VerificationJob::Hash {
-            key: source.key().into(),
+            key: key.into(),
             length: file.length,
             offset,
             state,
             bytes: Some(HASH_BYTES),
+            spans,
         };
         let VerificationReply::Hash {
             state: next,
@@ -420,9 +604,13 @@ pub(crate) async fn verify_hash(
             return Ok(false);
         }
         // A service from before multi-stripe hops hashes one stripe and
-        // reports no end.
+        // reports no end. It also ignores spans, so laid-out hops need the
+        // end they asked for.
         offset = match end {
-            None => offset + STRIPE_BYTES,
+            None if !layout => offset + STRIPE_BYTES,
+            Some(end) if layout && end != stop => {
+                return Err(Error::Invalid("verification hash checkpoint"));
+            }
             Some(end)
                 if end > offset
                     && end <= offset + HASH_BYTES
@@ -430,7 +618,7 @@ pub(crate) async fn verify_hash(
             {
                 end
             }
-            Some(_) => return Err(Error::Invalid("verification hash checkpoint")),
+            _ => return Err(Error::Invalid("verification hash checkpoint")),
         };
         if offset >= file.length {
             return Ok(digest == file.md5);
@@ -468,6 +656,7 @@ mod tests {
                 offset: 0,
                 state: None,
                 bytes: None,
+                spans: Vec::new(),
             }
             .execute(&Fixture, &cancel)
             .await
@@ -486,6 +675,7 @@ mod tests {
                 offset: STRIPE_BYTES,
                 state: Some(state),
                 bytes: None,
+                spans: Vec::new(),
             }
             .execute(&Fixture, &cancel)
             .await

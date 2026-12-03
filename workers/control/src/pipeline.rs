@@ -11,7 +11,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_index::NzbDocument;
-use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
+use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, RecoverySet};
 use nzb_storage::{
     cleanup_job,
     s3::S3Store,
@@ -335,6 +335,9 @@ enum Verified {
     NeedRecovery {
         blocks: usize,
         group: Option<String>,
+        /// Block results the pass after recovery reuses.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checked: Vec<CheckedFile>,
     },
     Unrepairable {
         repair_failure: String,
@@ -1198,6 +1201,7 @@ impl Pipeline {
         deferred_groups: BTreeSet<String>,
         parity_hints: &BTreeMap<String, String>,
         keep_parity: bool,
+        reuse: &[CheckedFile],
     ) -> Result<Option<Verified>> {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
@@ -1208,6 +1212,7 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
+            let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             // A journal query and a range read per file dominate jobs with
             // many files when they run one at a time.
@@ -1293,17 +1298,20 @@ impl Pipeline {
                 let executor =
                     ServiceExecutor(self.env.service("PAR2")?, crate::meter::service_call);
                 let verified = set
-                    .verify_parallel_with_digests(
+                    .verify_parallel_reusing(
                         &executor,
                         |name| {
                             inputs
                                 .get(name)
                                 .map(|(artifact, digest)| (artifact, digest.as_ref()))
                         },
+                        reuse,
                         &context.cancel,
                     )
                     .await
                     .map_err(|e| error(e.to_string()))?;
+                checked.extend(verified.checked());
+                checked.truncate(reusable(&checked));
                 let mut missing = Vec::new();
                 for (position, file) in verified.files().iter().enumerate() {
                     if file.complete {
@@ -1336,6 +1344,7 @@ impl Pipeline {
                                     .intersection(&deferred_groups)
                                     .next()
                                     .cloned(),
+                                checked,
                             });
                         }
                         Err(err) => {
@@ -1387,6 +1396,7 @@ impl Pipeline {
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: Some(unverified.clone()),
+                    checked,
                 });
             }
             if !deferred_groups.is_empty()
@@ -1395,6 +1405,7 @@ impl Pipeline {
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: None,
+                    checked,
                 });
             }
             if unknown != 0
@@ -2028,6 +2039,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 .collect()
         });
         let mut round = 0;
+        let mut checked = Rc::new(Vec::new());
         loop {
             let groups = deferred
                 .iter()
@@ -2039,21 +2051,23 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 format!("PAR2 verification after recovery {round}")
             };
             let Some(verified) = step_with_timeout(workflow, &name, "7 days", {
-                let (pipeline, downloads, parity_hints) = (
+                let (pipeline, downloads, parity_hints, checked) = (
                     pipeline.clone(),
                     state.artifacts.clone(),
                     parity_hints.clone(),
+                    checked.clone(),
                 );
                 move || {
-                    let (pipeline, downloads, groups, parity_hints) = (
+                    let (pipeline, downloads, groups, parity_hints, checked) = (
                         pipeline.clone(),
                         downloads.clone(),
                         groups.clone(),
                         parity_hints.clone(),
+                        checked.clone(),
                     );
                     async move {
                         pipeline
-                            .verify(downloads, groups, &parity_hints, keep_parity)
+                            .verify(downloads, groups, &parity_hints, keep_parity, &checked)
                             .await
                     }
                 }
@@ -2065,7 +2079,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let (blocks, group) = match verified {
                 Verified::Files(files) => break (files, false),
                 Verified::Fallback { unchecked_archives } => break (unchecked_archives, pp == 1),
-                Verified::NeedRecovery { blocks, group } => (blocks, group),
+                Verified::NeedRecovery {
+                    blocks,
+                    group,
+                    checked: results,
+                } => {
+                    // Staged downloads are immutable, so the next pass reuses
+                    // these block results and only checks new volumes.
+                    checked = Rc::new(results);
+                    (blocks, group)
+                }
                 Verified::Unrepairable { repair_failure } => {
                     return pipeline
                         .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
@@ -3259,6 +3282,22 @@ fn signature_extension(bytes: &[u8]) -> Option<&'static str> {
 
 pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Block results carried to the next step stay well inside its output limit;
+/// files past the budget are checked again.
+const REUSE_BYTES: usize = 256 * 1024;
+
+fn reusable(checked: &[CheckedFile]) -> usize {
+    let mut total = 0;
+    checked
+        .iter()
+        .take_while(|file| {
+            total = serde_json::to_vec(file)
+                .map_or(usize::MAX, |bytes| total.saturating_add(bytes.len() + 1));
+            total <= REUSE_BYTES
+        })
+        .count()
 }
 
 async fn match_parity_names(

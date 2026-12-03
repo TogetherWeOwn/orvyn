@@ -19,6 +19,8 @@ pub struct FileStatus<'a> {
     /// Length, full MD5 and first-16-KiB MD5 all match.
     pub complete: bool,
     pub blocks: Vec<BlockStatus>,
+    /// The result came from reading the staged bytes.
+    pub(crate) read: bool,
 }
 
 #[derive(Debug)]
@@ -131,6 +133,7 @@ impl RecoverySet<'_> {
                 }
             }
             files.push(FileStatus {
+                read: artifact.is_some(),
                 artifact,
                 complete,
                 blocks,
