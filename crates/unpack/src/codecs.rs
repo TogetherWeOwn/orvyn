@@ -563,14 +563,23 @@ fn zip_paths(reader: Reader) -> Result<Vec<String>> {
 /// Locate every member's body when all members are stored without encryption.
 /// Offsets are positions in the logical concatenation of the volumes.
 pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<StoredMember>>> {
-    let reader = split_zip::normalize(Reader::new(bridge.clone(), sizes)?)?;
+    let reader = Reader::new(bridge.clone(), sizes)?;
+    // Probe with small ranges and a fixed budget; past it, the decoder decides.
+    reader.set_catalog_budget(Some((64 * 1024, 16 * 1024 * 1024)))?;
+    let reader = split_zip::normalize(reader)?;
     let body_limit = reader.body_limit;
     let mut archive = open_normalized(reader)?;
     let mut members = Vec::new();
+    let mut previous_end = 0;
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(zip_error)?;
         if entry.is_dir() {
             continue;
+        }
+        // Members in archive order keep header probes moving forward, so
+        // each staged range is fetched at most once.
+        if entry.header_start() < previous_end {
+            return Ok(None);
         }
         if entry.is_symlink()
             || entry.encrypted()
@@ -596,6 +605,7 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
         if offset.checked_add(size).is_none_or(|end| end > body_limit) {
             return Err(Error::Invalid("ZIP member overlaps its directory"));
         }
+        previous_end = offset + size;
         members.push(StoredMember {
             path,
             offset,

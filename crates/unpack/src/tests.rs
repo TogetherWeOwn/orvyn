@@ -925,3 +925,51 @@ fn stored_member_bodies_may_not_reach_the_directory() {
         .unwrap();
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_layouts_need_ordered_members_and_nonempty_volumes() {
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let ordered = zip_members(&["a.txt", "b.txt"]);
+        // Swap the two equally sized central records so the catalog lists
+        // the second body first.
+        let mut swapped = ordered.clone();
+        let first = ordered
+            .windows(4)
+            .position(|signature| signature == b"PK\x01\x02")
+            .unwrap();
+        let second = first
+            + 4
+            + ordered[first + 4..]
+                .windows(4)
+                .position(|signature| signature == b"PK\x01\x02")
+                .unwrap();
+        let length = second - first;
+        swapped[first..second].copy_from_slice(&ordered[second..second + length]);
+        swapped[second..second + length].copy_from_slice(&ordered[first..second]);
+        run_job(&store, &store, "order", &cancel, async |job| {
+            let ordered = job
+                .stage("ordered", stream::iter([Ok(ordered.clone())]))
+                .await?;
+            let swapped = job
+                .stage("swapped", stream::iter([Ok(swapped.clone())]))
+                .await?;
+            let empty = job.stage("empty", stream::iter([Ok(Vec::new())])).await?;
+            let layout = stored_zip(&store, &[&ordered], "", &cancel).await.unwrap();
+            assert_eq!(layout.unwrap().members.len(), 2);
+            assert!(stored_zip(&store, &[&swapped], "", &cancel)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(matches!(
+                stored_zip(&store, &[&ordered, &empty], "", &cancel).await,
+                Err(Error::Invalid("invalid archive volume list"))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}

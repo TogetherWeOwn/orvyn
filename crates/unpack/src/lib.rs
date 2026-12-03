@@ -359,8 +359,12 @@ pub async fn stored_zip(
         validate_path(prefix)?;
     }
     let mut volumes = volumes.to_vec();
-    if volumes.is_empty() || volumes.len() > MAX_VOLUMES {
-        return Err(Error::Invalid("invalid archive volume count"));
+    // The same volume list checks as the decoder.
+    if volumes.is_empty()
+        || volumes.len() > MAX_VOLUMES
+        || volumes.iter().any(|volume| volume.bytes() == 0)
+    {
+        return Err(Error::Invalid("invalid archive volume list"));
     }
     if identify(&mut volumes, store, cancel).await? != Format::Zip {
         return Ok(None);
