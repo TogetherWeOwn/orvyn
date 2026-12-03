@@ -1286,6 +1286,12 @@ impl Pipeline {
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
                     Ok(set) => set,
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
+                    // One file ID described two ways: the same conflict as
+                    // two descriptions under one name.
+                    Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
+                        return failed::unrepairable(err, policy.retain_failed_output)
+                            .map(|repair_failure| Verified::Unrepairable { repair_failure });
+                    }
                     Err(err) => return Err(error(err.to_string())),
                 };
                 if !claimed.claim(set.files()) {
@@ -1296,7 +1302,7 @@ impl Pipeline {
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
                 verified_groups.extend(parity_group.names.iter().cloned());
-                match_parity_names(context, &set, &mut files, &mut unknown).await?;
+                match_parity_names(context, &set, &claimed, &mut files, &mut unknown).await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -3324,6 +3330,7 @@ fn reusable(checked: &[CheckedFile]) -> usize {
 async fn match_parity_names(
     context: &Phase<'_>,
     set: &RecoverySet<'_>,
+    claimed: &FileNames,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
 ) -> Result<()> {
@@ -3331,10 +3338,8 @@ async fn match_parity_names(
     use nzb_storage::RangeStore;
 
     let mut expected = BTreeMap::<_, Vec<_>>::new();
-    let mut named = BTreeSet::new();
     for file in set.files() {
         if let Ok(name) = std::str::from_utf8(&file.name) {
-            named.insert(name);
             if safe_name(name) && !files.contains_key(name) && file.length != 0 {
                 expected
                     .entry(file.length)
@@ -3348,7 +3353,9 @@ async fn match_parity_names(
         let Some(wanted) = expected.get(&artifact.bytes) else {
             continue;
         };
-        if named.contains(name.as_str()) {
+        // A file named by this set or an earlier one keeps its name, so a
+        // later set cannot take an output an earlier set verified.
+        if claimed.contains(name.as_bytes()) {
             continue;
         }
         let staged = context.open(artifact).await?;

@@ -628,6 +628,8 @@ fn file_names_describe_one_file_across_sets() {
     let mut names = FileNames::default();
     assert!(names.claim(&[described(1, 1, "a.bin")]));
     assert!(!names.claim(&[described(1, 2, "a.bin")]));
+    assert!(names.contains(b"a.bin"));
+    assert!(!names.contains(b"b.bin"));
 }
 
 /// Fails every part copy and counts hash hops that ran on after one failed.
@@ -720,6 +722,8 @@ fn a_failed_copy_stops_the_source_hash() {
     assert!(matches!(result, Err(Error::Invalid("part copy"))));
     assert!(executor.failed.get());
     assert_eq!(executor.late_hops.get(), 0);
+    // The failed upload was aborted and its journal cleared.
+    assert_eq!(storage.pending(), (0, 0));
 }
 
 fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
@@ -940,15 +944,17 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
         // Spans must lay out exactly the hashed range.
         let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
         assert!(job(short).execute(&storage, &cancel).await.is_err());
-        // Spans past the range bound are refused before any read.
-        let far = vec![
-            span(head.key(), 0, split),
-            span(tail.key(), (1 << 53) - 1, data.len() - split),
-        ];
-        assert!(matches!(
-            job(far).execute(&storage, &cancel).await,
-            Err(Error::Invalid("verification hash spans"))
-        ));
+        // Spans ending at or past the range bound are refused before any read.
+        for start in [(1 << 53) - 1, (1 << 53) - (data.len() - split) as u64] {
+            let far = vec![
+                span(head.key(), 0, split),
+                span(tail.key(), start, data.len() - split),
+            ];
+            assert!(matches!(
+                job(far).execute(&storage, &cancel).await,
+                Err(Error::Invalid("verification hash spans"))
+            ));
+        }
         Ok(())
     }))
     .unwrap();

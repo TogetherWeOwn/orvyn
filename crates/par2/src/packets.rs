@@ -63,6 +63,11 @@ impl FileNames {
             *self.0.entry(file.name.clone()).or_insert(described) == described
         })
     }
+
+    /// Whether any set claimed so far names this file.
+    pub fn contains(&self, name: &[u8]) -> bool {
+        self.0.contains_key(name)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
