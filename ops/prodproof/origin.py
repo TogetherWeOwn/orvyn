@@ -37,6 +37,7 @@ DNS_EDIT = "4755a26eedb94da69e1066d98aa820be"
 ZONE_READ = "c8fed203ed3043cba015a93ad1616f1f"
 # Renew the shared certificate once it has less than this left, well before any run could outlast it.
 RENEW_BEFORE = timedelta(days=14)
+REQUEST_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -337,19 +338,24 @@ class Lease:
         return self.state
 
     def _certificate(self, zone):
-        """Return the shared wildcard certificate, issuing or renewing it only when needed.
+        """Return the shared wildcard certificate, requesting it only when needed.
 
         Every run serves one certificate for ``*.<label>.<zone>`` kept under ``acme_path``,
         because the CA caps new certificates per registered domain each week and one per
-        run exhausts that cap for the whole zone. The lock keeps concurrent runs from
+        run exhausts that cap for the whole zone. A request for the same name set counts
+        as a renewal, which that cap exempts. The lock keeps concurrent runs from
         requesting it twice.
         """
         name = self.state["wildcard"]
-        certificates = self.acme / "certificates"
-        files = tuple(certificates / (name.replace("*", "_") + suffix) for suffix in (".crt", ".key"))
+        stem = self.acme / "certificates" / name.replace("*", "_")
+        files = (stem.with_name(stem.name + ".crt"), stem.with_name(stem.name + ".key"))
         with self._lock():
             if not _valid_for(files, RENEW_BEFORE):
-                self._request(zone, name, files[0].stem, renew=files[0].exists())
+                # A damaged, mismatched or expiring entry can stop lego before it asks the CA,
+                # so the request always starts from an empty slot.
+                for suffix in (".crt", ".key", ".issuer.crt", ".json"):
+                    stem.with_name(stem.name + suffix).unlink(missing_ok=True)
+                self._request(zone, name, stem.name)
                 if not _valid_for(files, RENEW_BEFORE):
                     raise RuntimeError(f"certificate for {name} is missing or expiring after the request")
         return files
@@ -361,55 +367,81 @@ class Lease:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def _clear_challenge(self, zone):
-        """Remove the shared wildcard's ACME TXT records. Call only while holding the lock,
-        so no live request owns them."""
+    def _challenges(self, zone):
         name = "_acme-challenge." + self.state["wildcard"].removeprefix("*.")
         path = f"/zones/{zone}/dns_records"
-        query = path + "?" + urllib.parse.urlencode({"name": name, "type": "TXT"})
-        for record in self._zone_call(query):
-            if record["name"] == name and record["type"] == "TXT":
-                self._zone_call(f"{path}/{record['id']}", "DELETE")
-        if self._zone_call(query):
-            raise RuntimeError(f"DNS record {name} remains")
-        self._save(challenge=False)
+        records = self._zone_call(path + "?" + urllib.parse.urlencode({"name": name, "type": "TXT"}))
+        return path, [record for record in records if record["name"] == name and record["type"] == "TXT"]
 
-    def _request(self, zone, name, cert_name, renew):
-        # A request killed earlier can have left its TXT record behind.
-        self._save(challenge=True)
-        self._clear_challenge(zone)
-        self._save(challenge=True)
+    def _clear_challenge(self):
+        """Remove only the TXT records this run's request created.
+
+        A record is ours when it was absent before the request and created inside the
+        request's window, so records of other ACME clients for the same name stay.
+        """
+        journal = self.state.get("challenge")
+        if not journal:
+            return
+        start = journal["since"] - 60
+        end = journal["since"] + REQUEST_SECONDS + 60
+
+        def ours(record):
+            created = datetime.fromisoformat(record["created_on"].replace("Z", "+00:00")).timestamp()
+            return record["id"] not in journal["before"] and start <= created <= end
+
+        path, records = self._challenges(journal["zone"])
+        for record in filter(ours, records):
+            self._zone_call(f"{path}/{record['id']}", "DELETE")
+        if any(map(ours, self._challenges(journal["zone"])[1])):
+            raise RuntimeError("an ACME challenge record from this run remains")
+        self._save(challenge=None)
+
+    def _request(self, zone, name, cert_name):
+        _, before = self._challenges(zone)
+        self._save(challenge={"zone": zone, "before": [record["id"] for record in before], "since": time.time()})
         expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
         self._save(dns_token=True)
-        token = self._zone_call("/user/tokens", "POST", {
-            "name": self.state["token_name"],
-            "expires_on": expires.replace("+00:00", "Z"),
-            "policies": [{"effect": "allow",
-                          "permission_groups": [{"id": DNS_EDIT}, {"id": ZONE_READ}],
-                          "resources": {f"com.cloudflare.api.account.zone.{zone}": "*"}}],
-        })
+        done = False
         try:
+            token = self._zone_call("/user/tokens", "POST", {
+                "name": self.state["token_name"],
+                "expires_on": expires.replace("+00:00", "Z"),
+                "policies": [{"effect": "allow",
+                              "permission_groups": [{"id": DNS_EDIT}, {"id": ZONE_READ}],
+                              "resources": {f"com.cloudflare.api.account.zone.{zone}": "*"}}],
+            })
             env = {**os.environ, "CF_DNS_API_TOKEN": token["value"], "CF_ZONE_API_TOKEN": token["value"]}
             with (self.directory / "certificate.log").open("wb") as log:
                 child = subprocess.Popen([self.config["lego"], "run", "--accept-tos", "--path", str(self.acme),
                                           "--domains", name, "--cert.name", cert_name,
-                                          "--dns", "cloudflare", "--no-random-sleep",
-                                          *(["--renew-force"] if renew else [])],
+                                          "--dns", "cloudflare", "--no-random-sleep"],
                                          env=env, stdout=log, stderr=subprocess.STDOUT,
                                          preexec_fn=_die_with(os.getpid()))
-                self._save(lego_pid=child.pid, lego_started=_started(child.pid))
                 try:
-                    if child.wait(timeout=300):
+                    self._save(lego_pid=child.pid, lego_started=_started(child.pid))
+                    if child.wait(timeout=REQUEST_SECONDS):
                         raise subprocess.CalledProcessError(child.returncode, "lego run")
                 except BaseException:
                     child.kill()
                     child.wait()
                     raise
                 self._save(lego_pid=None)
+            done = True
         finally:
-            self.cloud.revoke_tokens(self.state["token_name"], user=True)
-            self._save(dns_token=False)
-            self._clear_challenge(zone)
+            # Each cleanup runs even if another fails; what is left stays journaled for retire,
+            # and a cleanup error never hides the request's own failure.
+            failures = []
+            try:
+                self.cloud.revoke_tokens(self.state["token_name"], user=True)
+                self._save(dns_token=False)
+            except Exception as error:  # noqa: BLE001
+                failures.append(error)
+            try:
+                self._clear_challenge()
+            except Exception as error:  # noqa: BLE001
+                failures.append(error)
+            if failures and done:
+                raise failures[0]
 
     def stats(self):
         return dict(self.server.stats) if self.server else {}
@@ -468,11 +500,11 @@ class Lease:
                         raise RuntimeError(f"DNS record {name} remains")
                 self._save(dns=False)
             steps.append(("dns", dns))
-        if self.state.get("challenge") and self.state.get("zone"):
+        if self.state.get("challenge"):
             def challenge():
-                # Under the lock no other run's request is live, so any record left is stale.
+                # The lock waits out any other run's request before records are judged.
                 with self._lock():
-                    self._clear_challenge(self.state["zone"])
+                    self._clear_challenge()
             steps.append(("challenge", challenge))
         if self.state.get("certificate"):
             # Only leases from before the shared certificate own a per-host certificate.

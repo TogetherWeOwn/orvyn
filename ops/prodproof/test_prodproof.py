@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -156,97 +157,119 @@ class SharedCertificateTest(unittest.TestCase):
     """The wildcard certificate is requested once and reused until it nears expiry."""
 
     LEGO = """#!/bin/sh
-echo "$@" >> "$(dirname "$0")/calls"
+here=$(dirname "$0")
+echo "$@" >> "$here/calls"
+[ -e "$here/fail" ] && exit 1
 path=$4; name=$6; base=$path/certificates/$8
 mkdir -p "$path/certificates"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$name" \\
-    -days "$(cat "$(dirname "$0")/days")" -keyout "$base.key" -out "$base.crt" 2>/dev/null
+    -days "$(cat "$here/days")" -keyout "$base.key" -out "$base.crt" 2>/dev/null
+echo '{}' > "$base.json"
 """
+    NAME = "_acme-challenge.proof.example.test"
 
     class Cloud:
         def __init__(self):
-            self.tokens, self.records = [], {}
+            self.tokens, self.records, self.broken = [], {}, False
 
         def call(self, path, method="GET", body=None, account=True, retry=None):
             if path == "/user/tokens":
                 self.tokens.append(body["name"])
+                # What the DNS-01 request publishes while it runs.
+                self.records[f"r{len(self.records)}"] = {
+                    "name": SharedCertificateTest.NAME, "type": "TXT",
+                    "created_on": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
                 return {"value": "scoped"}
             if method == "DELETE":
                 self.records.pop(path.rsplit("/", 1)[1])
                 return {}
-            name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["name"][0]
-            return [dict(record, id=key) for key, record in self.records.items() if record["name"] == name]
+            if self.broken:
+                raise OSError("DNS listing failed")
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            return [dict(record, id=key) for key, record in self.records.items()
+                    if record["name"] == query["name"][0] and record["type"] == query["type"][0]]
 
         def revoke_tokens(self, name, user=False):
             self.tokens.remove(name)
 
-    def lease(self, root, run):
-        lease = origin.Lease(self.cloud, {"lego": str(root / "lego"), "acme_path": str(root / "acme"), "port": 1},
-                             root / run)
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "lego").write_text(self.LEGO)
+        (self.root / "lego").chmod(0o700)
+        (self.root / "days").write_text("90")
+        self.cloud = self.Cloud()
+        # Another ACME client's record for the same name must survive every cleanup.
+        self.cloud.records["foreign"] = {"name": self.NAME, "type": "TXT", "created_on": "2026-01-01T00:00:00Z"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def lease(self, run):
+        config = {"lego": str(self.root / "lego"), "acme_path": str(self.root / "acme"), "port": 1}
+        lease = origin.Lease(self.cloud, config, self.root / run)
         lease._save(host=f"{run}.proof.example.test", token_name=f"proof DNS {run}",
                     wildcard="*.proof.example.test")
         return lease
 
-    def test_runs_share_one_certificate_and_renew_it_near_expiry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "lego").write_text(self.LEGO)
-            (root / "lego").chmod(0o700)
-            (root / "days").write_text("90")
-            self.cloud = self.Cloud()
-            first = self.lease(root, "a")._certificate("zone")
-            second = self.lease(root, "b")._certificate("zone")
-            self.assertEqual(first, second)
-            self.assertEqual(first[0].name, "_.proof.example.test.crt")
-            calls = (root / "lego").with_name("calls").read_text().splitlines()
-            self.assertEqual(len(calls), 1)
-            self.assertIn("--domains *.proof.example.test", calls[0])
-            self.assertNotIn("--renew-force", calls[0])
-            self.assertEqual(self.cloud.tokens, [])
-            # A certificate inside the renewal margin is renewed, not reissued from scratch.
-            (root / "days").write_text("10")
-            self.lease(root, "c")._request("zone", "*.proof.example.test", "_.proof.example.test", renew=True)
-            (root / "days").write_text("90")
-            self.lease(root, "d")._certificate("zone")
-            calls = (root / "lego").with_name("calls").read_text().splitlines()
-            self.assertEqual(len(calls), 3)
-            self.assertIn("--renew-force", calls[2])
-            # A request that leaves no usable certificate fails the run instead of serving it.
-            (root / "days").write_text("1")
-            first[0].unlink()
-            with self.assertRaises(RuntimeError):
-                self.lease(root, "e")._certificate("zone")
-            self.assertEqual(self.cloud.tokens, [])
+    def calls(self):
+        return (self.root / "calls").read_text().splitlines()
 
-    def test_a_mismatched_pair_or_stale_challenge_is_repaired(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "lego").write_text(self.LEGO)
-            (root / "lego").chmod(0o700)
-            (root / "days").write_text("90")
-            self.cloud = self.Cloud()
-            crt, key = self.lease(root, "a")._certificate("zone")
-            # A request killed between lego's two writes leaves a new certificate beside the old key.
-            self.lease(root, "b")._request("zone", "*.proof.example.test", "other", renew=False)
-            (crt.parent / "other.crt").replace(crt)
-            self.assertFalse(origin._valid_for((crt, key), origin.RENEW_BEFORE))
-            # A killed request also left its TXT record; the next request clears it first.
-            stale = {"name": "_acme-challenge.proof.example.test", "type": "TXT"}
-            self.cloud.records["old"] = stale
-            self.lease(root, "c")._certificate("zone")
-            self.assertTrue(origin._valid_for((crt, key), origin.RENEW_BEFORE))
-            self.assertEqual(self.cloud.records, {})
-            # Recovery of a lease that died mid-request clears it under the lock.
-            dead = self.lease(root, "d")
-            dead._save(zone="zone", challenge=True)
-            self.cloud.records["left"] = stale
-            self.assertEqual(origin.Lease(self.cloud, dead.config, root / "d").retire(), [])
-            self.assertEqual(self.cloud.records, {})
+    def test_runs_share_one_certificate_and_request_again_near_expiry(self):
+        first = self.lease("a")._certificate("zone")
+        self.assertEqual(self.lease("b")._certificate("zone"), first)
+        self.assertEqual(first[0].name, "_.proof.example.test.crt")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("--domains *.proof.example.test --cert.name _.proof.example.test", self.calls()[0])
+        # A request that leaves only a certificate inside the renewal margin fails the run.
+        (self.root / "days").write_text("10")
+        first[0].unlink()
+        with self.assertRaises(RuntimeError):
+            self.lease("c")._certificate("zone")
+        (self.root / "days").write_text("90")
+        self.lease("d")._certificate("zone")
+        self.assertEqual(len(self.calls()), 3)
+        self.assertTrue(origin._valid_for(first, origin.RENEW_BEFORE))
+        self.assertEqual(self.cloud.tokens, [])
+        self.assertEqual(list(self.cloud.records), ["foreign"])
+
+    def test_damaged_or_mismatched_entries_are_replaced(self):
+        crt, key = self.lease("a")._certificate("zone")
+        # A request killed between lego's writes leaves a certificate beside a key it does not match.
+        self.lease("b")._request("zone", "*.proof.example.test", "other")
+        (crt.parent / "other.crt").replace(crt)
+        self.assertFalse(origin._valid_for((crt, key), origin.RENEW_BEFORE))
+        self.lease("c")._certificate("zone")
+        self.assertTrue(origin._valid_for((crt, key), origin.RENEW_BEFORE))
+        # A truncated certificate with its metadata left behind is replaced too.
+        crt.write_text("")
+        self.lease("d")._certificate("zone")
+        self.assertTrue(origin._valid_for((crt, key), origin.RENEW_BEFORE))
+        self.assertEqual(list(self.cloud.records), ["foreign"])
+
+    def test_a_failed_request_reports_its_own_error_and_retire_clears_its_record(self):
+        (self.root / "fail").touch()
+        lease = self.lease("a")
+        # Token creation publishes the run's record; then the request fails and so does DNS cleanup.
+        original = self.cloud.revoke_tokens
+
+        def revoke(name, user=False):
+            original(name, user)
+            self.cloud.broken = True
+        self.cloud.revoke_tokens = revoke
+        with self.assertRaises(subprocess.CalledProcessError):
+            lease._certificate("zone")
+        self.assertEqual(len(self.cloud.records), 2)
+        self.assertTrue(lease.state["challenge"])
+        self.cloud.broken = False
+        self.assertEqual(origin.Lease(self.cloud, lease.config, self.root / "a").retire(), [])
+        self.assertEqual(list(self.cloud.records), ["foreign"])
+        self.assertEqual(self.cloud.tokens, [])
 
     def test_a_reused_pid_is_not_taken_for_the_request(self):
         started = origin._started(os.getpid())
         self.assertIsNotNone(started)
-        marker = Path(f"/proc/{os.getpid()}/cmdline").read_bytes().split(b"\0")[0].decode()
+        marker = Path(f"/proc/{os.getpid()}/cmdline").read_bytes().split(b"\\0")[0].decode()
         self.assertTrue(origin._alive(os.getpid(), marker, started))
         self.assertFalse(origin._alive(os.getpid(), marker, started + 1))
 
