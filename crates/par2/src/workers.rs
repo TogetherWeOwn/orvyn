@@ -218,8 +218,8 @@ pub async fn serve(
 }
 
 /// Upload a part of `target` while its ranges stream in from staging, so a
-/// request holds about two range reads instead of the whole part. Returns the
-/// part's ETag and the CRC-32 of the bytes it uploaded.
+/// request holds at most four 1 MiB range reads instead of the whole part.
+/// Returns the part's ETag and the CRC-32 of the bytes it uploaded.
 async fn stream_part(
     job: PartJob,
     total: usize,
@@ -243,7 +243,7 @@ async fn stream_part(
                 }
             }
         })
-        .buffered(2)
+        .buffered(4)
         .inspect({
             let crc = crc.clone();
             move |chunk| {

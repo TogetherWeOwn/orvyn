@@ -1301,143 +1301,33 @@ impl QueueCoordinator {
         }
         let store = R2Store(self.env.bucket("STAGING")?);
         let journal = Journal { db, job_id: id };
-        let uploads: Vec<Upload> = db
-            .sql(
+        let page = || async {
+            db.sql(
                 "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ?
                  ORDER BY object_key LIKE '%-rar5/manifest.json' DESC LIMIT ?",
                 &[id.into(), CLEANUP_PAGE.into()],
             )?
             .all()
             .await?
-            .results()?;
-        if uploads.is_empty() {
-            let held = job.state == "paused"
-                && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
-            let keep_index = held || job.state == "failed" && job.finished.is_none();
-            let settings =
-                if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
-                    let sealed = config::sealed_snapshot(db, id).await?;
-                    match config::decode(&self.env, sealed.clone()) {
-                        Ok(settings) => Some((sealed, settings)),
-                        Err(_) => {
-                            observability::note("terminal_job_settings_failed");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-            let backup_index = job.state == "completed"
-                && settings
-                    .as_ref()
-                    .is_some_and(|(_, settings)| settings.retain_completed_nzbs);
-            staging::finish(
-                &self.env,
-                &store.0,
-                id,
-                keep_index || backup_index,
-                job.grab_index_key.as_deref(),
-            )
-            .await?;
-            if !self.clean_outputs(db, id).await? {
-                self.soon.set(true);
-                return Ok(());
-            }
-            let mut statements = Vec::new();
-            let finished = worker::Date::now().as_millis();
-            if let Some((sealed, settings)) = settings {
-                let event = if job.state == "completed" {
-                    WebhookEvent::Completed
-                } else {
-                    WebhookEvent::Failed
-                };
-                if let Some(sealed) = &sealed {
-                    let mut kinds = Vec::new();
-                    if job.state == "completed" {
-                        kinds.push(Kind::Completed);
-                    } else {
-                        kinds.extend([Kind::Failed, Kind::Error]);
-                        if job.failure_message().is_some_and(events::storage_limit) {
-                            kinds.push(Kind::StorageLimit);
-                        }
-                    }
-                    for kind in kinds {
-                        let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
-                        let message = Message::new(kind, &job.category, &job.name);
-                        statements.extend(events::prepare(
-                            db,
-                            &settings,
-                            sealed,
-                            &id,
-                            &message,
-                            Guard::Always,
-                        )?);
-                    }
-                }
-                let payload = integrations::job_payload(&job, &settings, finished).to_string();
-                for hook in settings
-                    .webhooks
-                    .iter()
-                    .filter(|hook| hook.subscribes(event, &job.category))
-                {
-                    statements.push(db.sql(
-                        "INSERT OR IGNORE INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
-                         SELECT id, attempt, ?1, snapshot, ?2 FROM jobs WHERE id = ?3 AND cleanup = 1 AND snapshot IS NOT NULL",
-                        &[hook.name.as_str().into(), payload.as_str().into(), id.into()],
-                    )?);
-                }
-            }
-            // Download checkpoints hold upload IDs and ETags only a running pipeline needs.
-            statements.push(db.sql(
-                "UPDATE job_file_progress SET download_checkpoint = NULL
-                 WHERE job_id = ?1 AND download_checkpoint IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND cleanup = 1)",
-                &[id.into()],
-            )?);
-            statements.push(db.sql(
-                "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
-                 publication_destination = CASE WHEN state = 'completed' AND output IS NOT NULL
-                   THEN publication_destination END,
-                 failed_output = iif(state = 'failed' AND hidden = 0, failed_output, 0),
-                 finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
-                 quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
-                   THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
-                 sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
-                 phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
-                   WHEN 'paused' THEN phase ELSE
-                     CASE phase WHEN 'Intake failed' THEN phase ELSE 'Deleted' END END
-                 WHERE id = ?1 AND cleanup = 1",
-                &[
-                    id.into(),
-                    ((finished / 1_000) as f64).into(),
-                    u8::from(keep_index).into(),
-                    u8::from(held).into(),
-                ],
-            )?);
-            let results = db.0.batch(statements).await?;
-            let first_finish = results
-                .last()
-                .and_then(|result| result.meta().ok().flatten())
-                .and_then(|meta| meta.changes)
-                .is_some_and(|changes| changes > 0);
-            if first_finish {
-                // Let the next queued job start without waiting for the regular tick.
-                self.soon.set(true);
-            }
-            if first_finish && !held && job.started == 1 && job.finished.is_none() {
-                crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
-            }
-            if first_finish && job.state == "failed" && job.finished.is_none() {
-                let reference = job.failure.as_deref().and_then(Reference::from_failure);
-                Observation::job_outcome("queue", id, "finish job", reference)
-                    .failure("job_failed");
-            }
-        } else {
+            .results::<Upload>()
+        };
+        let mut uploads = page().await?;
+        if !uploads.is_empty() {
             use futures_util::TryStreamExt;
+            // A RAR5 slice drained below may journal one more upload, so a page with a RAR5
+            // manifest is rechecked on the next tick.
+            let rar5 = uploads
+                .iter()
+                .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
+            let last_page = uploads.len() < CLEANUP_PAGE as usize && !rar5;
             // Ask the slice owner to drain in-flight writes before deleting
             // its checkpoint or the staged member it was filling.
             for entry in &uploads {
                 crate::pipeline::cleanup_rar5_dictionary(&self.env, id, &entry.object_key).await?;
+            }
+            if rar5 {
+                // A drained slice may have recorded an upload ID for a row in this page.
+                uploads = page().await?;
             }
             futures_util::stream::iter(uploads.into_iter().map(Ok::<_, worker::Error>))
                 .try_for_each_concurrent(CLEANUP_CONCURRENCY, |entry| {
@@ -1457,7 +1347,132 @@ impl QueueCoordinator {
                     }
                 })
                 .await?;
+            // A short page was the last one, so the job finishes in this tick rather than
+            // waiting for the next one to find the journal empty.
+            if !last_page {
+                self.soon.set(true);
+                return Ok(());
+            }
+        }
+        let held = job.state == "paused"
+            && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
+        let keep_index = held || job.state == "failed" && job.finished.is_none();
+        let settings =
+            if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
+                let sealed = config::sealed_snapshot(db, id).await?;
+                match config::decode(&self.env, sealed.clone()) {
+                    Ok(settings) => Some((sealed, settings)),
+                    Err(_) => {
+                        observability::note("terminal_job_settings_failed");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        let backup_index = job.state == "completed"
+            && settings
+                .as_ref()
+                .is_some_and(|(_, settings)| settings.retain_completed_nzbs);
+        staging::finish(
+            &self.env,
+            &store.0,
+            id,
+            keep_index || backup_index,
+            job.grab_index_key.as_deref(),
+        )
+        .await?;
+        if !self.clean_outputs(db, id).await? {
             self.soon.set(true);
+            return Ok(());
+        }
+        let mut statements = Vec::new();
+        let finished = worker::Date::now().as_millis();
+        if let Some((sealed, settings)) = settings {
+            let event = if job.state == "completed" {
+                WebhookEvent::Completed
+            } else {
+                WebhookEvent::Failed
+            };
+            if let Some(sealed) = &sealed {
+                let mut kinds = Vec::new();
+                if job.state == "completed" {
+                    kinds.push(Kind::Completed);
+                } else {
+                    kinds.extend([Kind::Failed, Kind::Error]);
+                    if job.failure_message().is_some_and(events::storage_limit) {
+                        kinds.push(Kind::StorageLimit);
+                    }
+                }
+                for kind in kinds {
+                    let id = format!("{}-{}-{}", job.id, job.attempt, kind.key());
+                    let message = Message::new(kind, &job.category, &job.name);
+                    statements.extend(events::prepare(
+                        db,
+                        &settings,
+                        sealed,
+                        &id,
+                        &message,
+                        Guard::Always,
+                    )?);
+                }
+            }
+            let payload = integrations::job_payload(&job, &settings, finished).to_string();
+            for hook in settings
+                .webhooks
+                .iter()
+                .filter(|hook| hook.subscribes(event, &job.category))
+            {
+                statements.push(db.sql(
+                    "INSERT OR IGNORE INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
+                     SELECT id, attempt, ?1, snapshot, ?2 FROM jobs WHERE id = ?3 AND cleanup = 1 AND snapshot IS NOT NULL",
+                    &[hook.name.as_str().into(), payload.as_str().into(), id.into()],
+                )?);
+            }
+        }
+        // Download checkpoints hold upload IDs and ETags only a running pipeline needs.
+        statements.push(db.sql(
+            "UPDATE job_file_progress SET download_checkpoint = NULL
+             WHERE job_id = ?1 AND download_checkpoint IS NOT NULL
+             AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND cleanup = 1)",
+            &[id.into()],
+        )?);
+        statements.push(db.sql(
+            "UPDATE jobs SET running = 0, cleanup = 0, snapshot = NULL, grab_index_key = NULL,
+             publication_destination = CASE WHEN state = 'completed' AND output IS NOT NULL
+               THEN publication_destination END,
+             failed_output = iif(state = 'failed' AND hidden = 0, failed_output, 0),
+             finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
+             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
+               THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
+             sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
+             phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
+               WHEN 'paused' THEN phase ELSE
+                 CASE phase WHEN 'Intake failed' THEN phase ELSE 'Deleted' END END
+             WHERE id = ?1 AND cleanup = 1",
+            &[
+                id.into(),
+                ((finished / 1_000) as f64).into(),
+                u8::from(keep_index).into(),
+                u8::from(held).into(),
+            ],
+        )?);
+        let results = db.0.batch(statements).await?;
+        let first_finish = results
+            .last()
+            .and_then(|result| result.meta().ok().flatten())
+            .and_then(|meta| meta.changes)
+            .is_some_and(|changes| changes > 0);
+        if first_finish {
+            // Let the next queued job start without waiting for the regular tick.
+            self.soon.set(true);
+        }
+        if first_finish && !held && job.started == 1 && job.finished.is_none() {
+            crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
+        }
+        if first_finish && job.state == "failed" && job.finished.is_none() {
+            let reference = job.failure.as_deref().and_then(Reference::from_failure);
+            Observation::job_outcome("queue", id, "finish job", reference).failure("job_failed");
         }
         Ok(())
     }
