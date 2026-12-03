@@ -233,41 +233,21 @@ impl DictionaryShard {
                         None,
                     )?;
                 }
-                for (page, data) in pages.into_iter().zip(bytes.as_chunks::<PAGE_BYTES>().0) {
-                    // Replace every row so a page never mixes row sizes.
-                    sql.exec(
-                        "DELETE FROM pages WHERE page = ?",
-                        vec![(page as i32).into()],
-                    )?;
-                    if chunked {
-                        for (statement, rows) in WRITE_ROWS.iter().zip(
-                            data.as_chunks::<{ ROWS_PER_STATEMENT * SQL_CHUNK_BYTES }>()
-                                .0,
-                        ) {
-                            let parameters = std::iter::once((page as i32).into())
-                                .chain(
-                                    rows.as_chunks::<SQL_CHUNK_BYTES>()
-                                        .0
-                                        .iter()
-                                        .map(|row| row.to_vec().into()),
-                                )
-                                .collect::<Vec<worker::SqlStorageValue>>();
-                            sql.exec(statement, parameters)?;
-                        }
-                    } else {
-                        let parameters = std::iter::once((page as i32).into())
-                            .chain(
-                                data.as_chunks::<LEGACY_CHUNK_BYTES>()
-                                    .0
-                                    .iter()
-                                    .map(|chunk| chunk.to_vec().into()),
-                            )
-                            .collect::<Vec<worker::SqlStorageValue>>();
-                        sql.exec(
-                            "INSERT INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
-                            parameters,
-                        )?;
+                let bytes = std::rc::Rc::new(bytes);
+                let written = bytes.clone();
+                let replaced = pages.clone();
+                // Replace each page's rows atomically, so a page never mixes
+                // row sizes and a failed write keeps the previous version.
+                transaction(&self.state, move || {
+                    for (page, data) in replaced
+                        .into_iter()
+                        .zip(written.as_chunks::<PAGE_BYTES>().0)
+                    {
+                        write_page(&sql, page, data, chunked)?;
                     }
+                    Ok(())
+                })?;
+                for (page, data) in pages.into_iter().zip(bytes.as_chunks::<PAGE_BYTES>().0) {
                     self.remember(page, data.to_vec());
                 }
                 Response::empty()
@@ -565,6 +545,56 @@ impl WindowPool for CheckpointPool {
     }
 
     async fn release(&self, _: u32) {}
+}
+
+fn write_page(sql: &worker::SqlStorage, page: usize, data: &[u8], chunked: bool) -> Result<()> {
+    sql.exec(
+        "DELETE FROM pages WHERE page = ?",
+        vec![(page as i32).into()],
+    )?;
+    if chunked {
+        for (statement, rows) in WRITE_ROWS.iter().zip(
+            data.as_chunks::<{ ROWS_PER_STATEMENT * SQL_CHUNK_BYTES }>()
+                .0,
+        ) {
+            let parameters = std::iter::once((page as i32).into())
+                .chain(
+                    rows.as_chunks::<SQL_CHUNK_BYTES>()
+                        .0
+                        .iter()
+                        .map(|row| row.to_vec().into()),
+                )
+                .collect::<Vec<worker::SqlStorageValue>>();
+            sql.exec(statement, parameters)?;
+        }
+    } else {
+        let parameters = std::iter::once((page as i32).into())
+            .chain(
+                data.as_chunks::<LEGACY_CHUNK_BYTES>()
+                    .0
+                    .iter()
+                    .map(|chunk| chunk.to_vec().into()),
+            )
+            .collect::<Vec<worker::SqlStorageValue>>();
+        sql.exec(
+            "INSERT INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
+            parameters,
+        )?;
+    }
+    Ok(())
+}
+
+/// Run synchronous storage writes in `transactionSync`, which rolls all of
+/// them back if `body` fails.
+fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
+    let storage = Reflect::get(state.as_raw(), &"storage".into())?;
+    let run: Function = Reflect::get(&storage, &"transactionSync".into())?.dyn_into()?;
+    let callback =
+        wasm_bindgen::closure::Closure::once(move || -> std::result::Result<(), JsValue> {
+            body().map_err(|failure| JsValue::from_str(&failure.to_string()))
+        });
+    run.call1(&storage, callback.as_ref().unchecked_ref())?;
+    Ok(())
 }
 
 /// Read an internal Durable Object body with one copy into Wasm memory. A
