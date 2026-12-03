@@ -55,8 +55,6 @@ pub struct File {
 pub struct FileNames {
     /// Descriptions by name, lowercased where the caller folds case.
     described: BTreeMap<Vec<u8>, (Digest, Digest)>,
-    /// Names exactly as the sets spell them.
-    named: BTreeSet<Vec<u8>>,
 }
 
 impl FileNames {
@@ -67,7 +65,6 @@ impl FileNames {
     /// differ after that.
     pub fn claim(&mut self, files: &[File], folded: impl Fn(&[u8]) -> bool) -> bool {
         files.iter().all(|file| {
-            self.named.insert(file.name.clone());
             let key = if folded(&file.name) {
                 file.name.to_ascii_lowercase()
             } else {
@@ -76,12 +73,6 @@ impl FileNames {
             let described = (file.id, file.md5);
             *self.described.entry(key).or_insert(described) == described
         })
-    }
-
-    /// Whether any set claimed so far names this file with this exact
-    /// spelling. A download spelled differently is still a rename candidate.
-    pub fn contains(&self, name: &[u8]) -> bool {
-        self.named.contains(name)
     }
 }
 

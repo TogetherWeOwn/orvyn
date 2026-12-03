@@ -629,10 +629,6 @@ fn file_names_describe_one_file_across_sets() {
     let mut names = FileNames::default();
     assert!(names.claim(&[described(1, 1, "a.bin")], exact));
     assert!(!names.claim(&[described(1, 2, "a.bin")], exact));
-    assert!(names.contains(b"a.bin"));
-    // A download spelled in another case can still be matched to a set's name.
-    assert!(!names.contains(b"A.BIN"));
-    assert!(!names.contains(b"b.bin"));
     // Distinct files that differ only in case keep distinct outputs...
     let mut names = FileNames::default();
     assert!(names.claim(
@@ -894,6 +890,22 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
             assert_eq!(executor.jobs.get(), 0);
             assert_eq!(again.files()[alpha].complete, complete);
             assert_eq!(again.files()[alpha].blocks, first.files()[alpha].blocks);
+
+            // A result for the same key and length under another PAR2
+            // description is checked again.
+            let mut changed = serde_json::to_value(&checked).unwrap();
+            for file in changed.as_array_mut().unwrap() {
+                let first = &mut file["description"][0];
+                *first = (first.as_u64().unwrap() ^ 1).into();
+            }
+            let changed: Vec<CheckedFile> = serde_json::from_value(changed).unwrap();
+            let described = set
+                .verify_parallel_reusing(&executor, input, &changed, &cancel)
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            assert_eq!(described.files()[alpha].complete, complete);
+            executor.jobs.set(0);
 
             // Other staged bytes are checked again.
             let other = set
