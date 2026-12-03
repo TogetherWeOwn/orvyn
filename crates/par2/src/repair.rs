@@ -17,7 +17,7 @@ const MAX_MISSING: usize = 1024;
 const TERMS_PER_JOB: usize = 128;
 /// Requests one invocation keeps open, below the runtime's six connections.
 /// Concurrent repair requests can share one 128 MB isolate, so each request
-/// stays near 20 MiB: at most 4 MiB of stripe output or an 8 MiB part, plus
+/// stays near 20 MiB: at most 4 MiB of stripe output or a streamed part, plus
 /// its reads in flight.
 const IN_FLIGHT: usize = 4;
 const OUTPUTS_PER_JOB: usize = 32;
@@ -26,7 +26,8 @@ const MAX_STRIPE_BYTES: usize = 1024 * 1024;
 const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Earlier coordinators asked for up to 8 MiB per stripe.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
-const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
+/// Parts stream through the PAR2 service, so fewer, larger parts save round trips.
+const REPAIR_PART_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 /// Parts with more or longer ranges are uploaded by the coordinator itself.
 const MAX_PART_REQUEST: usize = 512 * 1024;

@@ -67,9 +67,10 @@ const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
-/// File probes in flight while verification sorts parity from data, below
-/// the runtime's six open connections per invocation.
-const PROBES_IN_FLIGHT: usize = 6;
+/// File probes in flight while verification sorts parity from data. Each is
+/// a D1 journal query and a 64-byte read; reads past the runtime's six open
+/// connections wait for a free one.
+const PROBES_IN_FLIGHT: usize = 16;
 /// Archives a job may publish early; each one reads the job's PAR2 indexes again.
 const MAX_EARLY_ARCHIVES: usize = 32;
 /// Volumes of a lone archive whose paths are checked in its publication step, which bounds
