@@ -11,10 +11,10 @@ pub struct Group<T> {
 pub struct Grouped<T> {
     pub groups: Vec<Group<T>>,
     pub singles: Vec<T>,
-    /// Files of groups in which two files claim one volume: names that differ only in case,
-    /// or two numbering schemes for the same volume. Their order is unknown, so they are
-    /// neither grouped nor single.
-    pub ambiguous: Vec<T>,
+    /// Format and files of each group in which two files claim one volume: names that
+    /// differ only in case, or two numbering schemes for the same volume. Their order is
+    /// unknown, so they are neither grouped nor single.
+    pub ambiguous: Vec<(&'static str, Vec<T>)>,
 }
 
 /// Groups archive volumes by base name and format, ignoring ASCII case, and orders each
@@ -38,7 +38,7 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     for (key, mut volumes) in found {
         volumes.sort_by_key(|entry| entry.0);
         if volumes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            ambiguous.extend(volumes.into_iter().map(|entry| entry.1));
+            ambiguous.push((key.1, volumes.into_iter().map(|entry| entry.1).collect()));
         } else {
             ordered.push((key, volumes));
         }
@@ -48,7 +48,7 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
         prefixes.contains(prefix)
             || singles
                 .iter()
-                .chain(&ambiguous)
+                .chain(ambiguous.iter().flat_map(|entry| &entry.1))
                 .any(|file| name(file).eq_ignore_ascii_case(prefix))
     };
     let mut prefixes = BTreeSet::new();

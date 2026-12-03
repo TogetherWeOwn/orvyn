@@ -2577,6 +2577,16 @@ try {
     assert.equal((await bucket.list({ prefix: `tv/${title}-${job}/` })).objects.length, 0, title);
     assert.equal((await staging.list({ prefix: `_staging/${job}-` })).objects.length, 0, title);
   }
+  // A format the policy leaves packed passes through as files, whatever their names.
+  settings.output = { ...settings.output, unpack_7z: false };
+  await saveSettings();
+  const packedVolume = await add("Same volume packed", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
+  const packedResult = await finished(packedVolume);
+  assert.equal(packedResult.status, "Completed", packedResult.fail_message);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume packed-${packedVolume}/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Same volume packed-${packedVolume}/bundle.7z`, `tv/Same volume packed-${packedVolume}/bundle.7z.000`]);
+  settings.output = { ...settings.output, unpack_7z: true };
+  await saveSettings();
   const earlyReceipt = await api(`/api/receipts/${early}`);
   assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
   assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));

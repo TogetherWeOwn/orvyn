@@ -20,7 +20,11 @@ fn group(names: &[&'static str]) -> Grouped {
             .map(|group| (group.prefix, group.format, group.volumes))
             .collect(),
         singles: grouped.singles,
-        ambiguous: grouped.ambiguous,
+        ambiguous: grouped
+            .ambiguous
+            .into_iter()
+            .flat_map(|(_, files)| files)
+            .collect(),
     }
 }
 

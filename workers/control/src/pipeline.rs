@@ -2187,8 +2187,17 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         files
     };
     let (mut archives, mut singles) = if pp >= 2 || verify_only {
-        let (archives, singles, ambiguous) = group_volumes(files);
-        if !ambiguous.is_empty() {
+        let (archives, mut singles, ambiguous) = group_volumes(files);
+        let mut unordered = false;
+        for (format, volumes) in ambiguous {
+            // A format the policy leaves packed passes through as files, as on any group.
+            if format_enabled(&policy, format) {
+                unordered = true;
+            } else {
+                singles.extend(volumes);
+            }
+        }
+        if unordered {
             // Neither extraction nor the archive check can order these volumes.
             let repair_failure = failed::unrepairable(
                 "two files claim the same archive volume",
@@ -3207,7 +3216,11 @@ fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
 }
 
 fn archive_enabled(policy: &crate::output::Policy, archive: &Archive) -> bool {
-    match archive.format.as_str() {
+    format_enabled(policy, &archive.format)
+}
+
+fn format_enabled(policy: &crate::output::Policy, format: &str) -> bool {
+    match format {
         "rar" => policy.unpack_rar,
         "7z" => policy.unpack_7z,
         "tar" => policy.unpack_tar,
@@ -3225,12 +3238,15 @@ struct Archive {
 /// Groups archive volumes. Files that claim another file's volume stay single.
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
     let (archives, mut singles, ambiguous) = group_volumes(files);
-    singles.extend(ambiguous);
+    singles.extend(ambiguous.into_iter().flat_map(|(_, volumes)| volumes));
     (archives, singles)
 }
 
+/// Format and files of each group in which two files claim one volume.
+type Unordered = Vec<(&'static str, Vec<Artifact>)>;
+
 /// Groups archive volumes and returns files that claim another file's volume separately.
-fn group_volumes(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>, Vec<Artifact>) {
+fn group_volumes(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>, Unordered) {
     let grouped = volumes::group(files, |file| file.name.as_str());
     let archives = grouped
         .groups
