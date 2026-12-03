@@ -66,6 +66,9 @@ const MAX_FILES_PER_STEP: usize = 64;
 const STEP_D1_BUDGET: u32 = 400;
 /// Archives a job may publish early; each one reads the job's PAR2 indexes again.
 const MAX_EARLY_ARCHIVES: usize = 32;
+/// Volumes of a lone archive whose paths are checked in its publication step, which bounds
+/// the catalog's D1 queries added to that step.
+const MAX_CHECKED_VOLUMES: usize = 8;
 /// Pages of journaled outputs one withdrawal step deletes, kept within the D1 query limit.
 const WITHDRAW_PAGES: usize = 12;
 /// Post-processing can still be cancelled while early output is withdrawn.
@@ -1014,6 +1017,9 @@ impl Pipeline {
         let existing = context.store.0.head(&key).await?;
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
+        // An object of another size left by an earlier attempt's single put is replaced by this
+        // attempt's upload; a single put of this attempt always matches its checkpoint.
+        let existing = existing.filter(|object| single || object.size() == cursor.offset);
         if let Some(object) = existing {
             if object.size() != cursor.offset {
                 return Err(error("staged file size does not match its checkpoint"));
@@ -2183,14 +2189,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && !verify_only
         && !archives.is_empty()
         && singles.is_empty();
-    // With nothing published early, the first archive's publication step checks the paths of
-    // every archive itself, which saves a separate step for small jobs.
+    // With nothing published early, a lone archive with few volumes checks its paths in its
+    // publication step, which saves a separate step for small jobs.
     let mut check_in_publication = false;
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
         if archives.iter().all(publication::has_path_catalog)
             && published.is_empty()
             && !early_incomplete
+            && archives.len() == 1
+            && archives[0].volumes.len() <= MAX_CHECKED_VOLUMES
         {
             stream_destination = true;
             check_in_publication = true;
