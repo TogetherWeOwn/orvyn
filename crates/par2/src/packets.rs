@@ -51,7 +51,12 @@ pub struct File {
 /// grouped by name without ASCII case, so two descriptions sharing a name in
 /// either sense would let one output replace or absorb the other.
 #[derive(Debug, Default)]
-pub struct FileNames(BTreeMap<Vec<u8>, (Digest, Digest)>);
+pub struct FileNames {
+    /// Descriptions by lowercased name.
+    described: BTreeMap<Vec<u8>, (Digest, Digest)>,
+    /// Names exactly as the sets spell them.
+    named: BTreeSet<Vec<u8>>,
+}
 
 impl FileNames {
     /// Records each file's ID and whole-file MD5 under its name; false when a
@@ -61,18 +66,20 @@ impl FileNames {
     /// share an ID for files that differ after that.
     pub fn claim(&mut self, files: &[File]) -> bool {
         files.iter().all(|file| {
+            self.named.insert(file.name.clone());
             let described = (file.id, file.md5);
             *self
-                .0
+                .described
                 .entry(file.name.to_ascii_lowercase())
                 .or_insert(described)
                 == described
         })
     }
 
-    /// Whether any set claimed so far names this file, ignoring ASCII case.
+    /// Whether any set claimed so far names this file with this exact
+    /// spelling. A download spelled differently is still a rename candidate.
     pub fn contains(&self, name: &[u8]) -> bool {
-        self.0.contains_key(&name.to_ascii_lowercase())
+        self.named.contains(name)
     }
 }
 

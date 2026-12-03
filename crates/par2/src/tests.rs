@@ -629,7 +629,8 @@ fn file_names_describe_one_file_across_sets() {
     assert!(names.claim(&[described(1, 1, "a.bin")]));
     assert!(!names.claim(&[described(1, 2, "a.bin")]));
     assert!(names.contains(b"a.bin"));
-    assert!(names.contains(b"A.BIN"));
+    // A download spelled in another case can still be matched to a set's name.
+    assert!(!names.contains(b"A.BIN"));
     assert!(!names.contains(b"b.bin"));
     // Names that differ only in case group as one archive.
     let mut names = FileNames::default();
