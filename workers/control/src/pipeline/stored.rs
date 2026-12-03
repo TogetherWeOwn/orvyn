@@ -10,10 +10,11 @@ use nzb_unpack::{StoredMember, StoredZip};
 
 /// The service copies at most 1 MiB per range.
 const SPAN: u64 = 1024 * 1024;
-/// Part requests in flight, within the coordinator's six open connections.
+/// Part requests in flight, as for repair part copies: below the runtime's
+/// six open connections, leaving headroom for the copier's own reads.
 /// Members are published one at a time, so a failure never drops another
 /// member's upload before its ID is journaled.
-const PARTS_IN_FLIGHT: usize = 6;
+const PARTS_IN_FLIGHT: usize = 4;
 
 /// Publish each member to its final key. Every member's CRC-32 is checked
 /// against the bytes the parts uploaded before its upload completes.
