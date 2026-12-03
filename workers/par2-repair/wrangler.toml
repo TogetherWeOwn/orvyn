@@ -56,3 +56,22 @@ bucket_name = "nzb-stage-output"
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics_staging"
+
+# Staging repeats production's proof runs. Sample its spans so the shared
+# observability allowance goes to production; invocation logs stay at 100%
+# because benchmark usage sums them.
+[env.staging.observability]
+enabled = true
+head_sampling_rate = 1.0
+redact_query_string = true
+
+[env.staging.observability.logs]
+enabled = true
+invocation_logs = true
+
+[env.staging.observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[env.staging.observability.issues]
+enabled = true
