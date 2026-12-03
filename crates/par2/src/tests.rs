@@ -601,18 +601,22 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
 }
 
 fn named(id: u8, name: &str) -> File {
+    described(id, 0, name)
+}
+
+fn described(id: u8, md5: u8, name: &str) -> File {
     File {
         id: [id; 16],
         name: name.into(),
         length: 1,
-        md5: [0; 16],
+        md5: [md5; 16],
         first_16k_md5: [0; 16],
         slices: Vec::new(),
     }
 }
 
 #[test]
-fn file_names_belong_to_one_id_across_sets() {
+fn file_names_describe_one_file_across_sets() {
     let mut names = FileNames::default();
     assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")]));
     // Another set describing the same file is fine.
@@ -620,6 +624,10 @@ fn file_names_belong_to_one_id_across_sets() {
     // A different file under a claimed name, in a later set or the same one.
     assert!(!names.claim(&[named(3, "a.bin")]));
     assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")]));
+    // The same ID with other contents past the first 16 KiB.
+    let mut names = FileNames::default();
+    assert!(names.claim(&[described(1, 1, "a.bin")]));
+    assert!(!names.claim(&[described(1, 2, "a.bin")]));
 }
 
 /// Fails every part copy and counts hash hops that ran on after one failed.
