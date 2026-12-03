@@ -1301,27 +1301,33 @@ impl QueueCoordinator {
         }
         let store = R2Store(self.env.bucket("STAGING")?);
         let journal = Journal { db, job_id: id };
-        let uploads: Vec<Upload> = db
-            .sql(
+        let page = || async {
+            db.sql(
                 "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ?
                  ORDER BY object_key LIKE '%-rar5/manifest.json' DESC LIMIT ?",
                 &[id.into(), CLEANUP_PAGE.into()],
             )?
             .all()
             .await?
-            .results()?;
+            .results::<Upload>()
+        };
+        let mut uploads = page().await?;
         if !uploads.is_empty() {
             use futures_util::TryStreamExt;
             // A RAR5 slice drained below may journal one more upload, so a page with a RAR5
             // manifest is rechecked on the next tick.
-            let last_page = uploads.len() < CLEANUP_PAGE as usize
-                && !uploads
-                    .iter()
-                    .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
+            let rar5 = uploads
+                .iter()
+                .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
+            let last_page = uploads.len() < CLEANUP_PAGE as usize && !rar5;
             // Ask the slice owner to drain in-flight writes before deleting
             // its checkpoint or the staged member it was filling.
             for entry in &uploads {
                 crate::pipeline::cleanup_rar5_dictionary(&self.env, id, &entry.object_key).await?;
+            }
+            if rar5 {
+                // A drained slice may have recorded an upload ID for a row in this page.
+                uploads = page().await?;
             }
             futures_util::stream::iter(uploads.into_iter().map(Ok::<_, worker::Error>))
                 .try_for_each_concurrent(CLEANUP_CONCURRENCY, |entry| {
