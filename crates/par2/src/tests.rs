@@ -473,6 +473,131 @@ fn multi_part_repair_copies_intact_and_rebuilt_ranges_in_order() {
     .unwrap();
 }
 
+/// Repairs through the inline executor. `tamper` uploads every part with
+/// its first byte flipped, `quiet` copies report no checksum, and `legacy`
+/// hashes like a service that ignores spans.
+struct Copier<'a> {
+    storage: &'a support::Memory,
+    tamper: bool,
+    quiet: bool,
+    legacy: bool,
+}
+
+impl VerificationExecutor for Copier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        HashHops {
+            storage: self.storage,
+            legacy: self.legacy,
+            hops: Cell::new(0),
+        }
+        .verify(job, cancel)
+        .await
+    }
+}
+
+impl StripeExecutor for Copier<'_> {
+    async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        job.execute(self.storage, cancel).await
+    }
+
+    async fn copy_part(
+        &self,
+        job: PartJob,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<u32>)> {
+        use nzb_storage::{MultipartStore, RangeStore};
+
+        let (etag, crc32) = if self.tamper {
+            let mut bytes = Vec::new();
+            for span in &job.ranges {
+                bytes.extend(
+                    self.storage
+                        .read_range(&span.key, span.offset, span.length)
+                        .await?,
+                );
+            }
+            bytes[0] ^= 1;
+            let etag = self
+                .storage
+                .upload_part(&job.key, &job.upload_id, job.number, &bytes)
+                .await?;
+            (etag, crc32fast::hash(&bytes))
+        } else {
+            job.execute(self.storage, cancel).await?
+        };
+        Ok((etag, (!self.quiet).then_some(crc32)))
+    }
+}
+
+#[test]
+fn repaired_parts_must_hold_the_hashed_bytes() {
+    let block_size = 1024 * 1024 + 4;
+    let original: Vec<u8> = (0..9 * block_size + 777)
+        .map(|index| (index * 13 + index / 5003) as u8)
+        .collect();
+    let index = parity(block_size, &[(b"big!", &original)], 2);
+    let mut damaged = original.clone();
+    damaged[3 * block_size + 5] ^= 0x10;
+    for (tamper, quiet, legacy) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let result = futures_executor::block_on(run_job(
+            &storage,
+            &storage,
+            "copies",
+            &cancel,
+            async |job| {
+                let index = job
+                    .stage("index", stream::iter([Ok(index.clone())]))
+                    .await?;
+                let source = job
+                    .stage("source", stream::iter([Ok(damaged.clone())]))
+                    .await?;
+                let volumes = [&index];
+                let set = RecoverySet::read(&storage, &volumes, &cancel)
+                    .await
+                    .unwrap();
+                let verified = set
+                    .verify(&storage, |_| Some(&source), &cancel)
+                    .await
+                    .unwrap();
+                let executor = Copier {
+                    storage: &storage,
+                    tamper,
+                    quiet,
+                    legacy,
+                };
+                let repaired = verified
+                    .repair_plan()
+                    .unwrap()
+                    .stage_files(&executor, &storage, job, &[(0, "big".into())], &cancel)
+                    .await;
+                Ok(repaired.map(|files| storage.get(files[0].key()).unwrap() == original))
+            },
+        ))
+        .unwrap();
+        if tamper {
+            assert!(
+                matches!(result, Err(Error::RepairChecksum)),
+                "tamper={tamper} quiet={quiet} legacy={legacy}"
+            );
+        } else {
+            assert!(result.unwrap(), "quiet={quiet} legacy={legacy}");
+        }
+    }
+}
+
 fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
     use md5::{Digest as _, Md5};
 
@@ -711,8 +836,9 @@ impl VerificationExecutor for HashHops<'_> {
         cancel: &CancellationToken,
     ) -> Result<VerificationReply> {
         self.hops.set(self.hops.get() + 1);
-        if let (true, VerificationJob::Hash { bytes, .. }) = (self.legacy, &mut job) {
+        if let (true, VerificationJob::Hash { bytes, spans, .. }) = (self.legacy, &mut job) {
             *bytes = None;
+            spans.clear();
         }
         Ok(match job.execute(self.storage, cancel).await? {
             VerificationReply::Hash {
@@ -725,6 +851,7 @@ impl VerificationExecutor for HashHops<'_> {
                 digest,
                 prefix,
                 end: None,
+                crc32: None,
             },
             reply => reply,
         })
@@ -915,7 +1042,7 @@ fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
                     })
                     .collect(),
             };
-            let etag = part.execute(&storage, &cancel).await.unwrap();
+            let (etag, _) = part.execute(&storage, &cancel).await.unwrap();
             storage
                 .complete(key, &upload, &[nzb_storage::Part { number: 1, etag }])
                 .await?;

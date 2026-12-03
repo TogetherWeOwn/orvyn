@@ -1,4 +1,6 @@
-use futures_util::{future::Either, stream, Stream, StreamExt};
+use std::cell::RefCell;
+
+use futures_util::{stream, Stream, StreamExt};
 use md5::{Digest, Md5};
 use nzb_storage::{
     CancellationToken, CleanupJournal, MultipartStore, RangeStore, StagedArtifact, StagingJob,
@@ -8,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gf::{Planes, POLYNOMIAL};
 use crate::{
-    verify_stripes::{hash_chain, verify_hash},
+    verify_stripes::{hash_chain, verify_hash, HashChain},
     BlockStatus, Error, Result, SliceChecksum, Verification, VerificationExecutor, VerificationJob,
     VerificationReply,
 };
@@ -252,12 +254,13 @@ impl PartJob {
             .ok_or(Error::Invalid("repair part layout"))
     }
 
-    /// Read the ranges, upload them as the part and return its ETag.
+    /// Read the ranges, upload them as the part and return its ETag and the
+    /// CRC-32 of its bytes.
     pub async fn execute(
         &self,
         store: &(impl RangeStore + MultipartStore),
         cancel: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<(String, u32)> {
         let total = self.validate()?;
         let mut bytes = Vec::with_capacity(total);
         let chunks = stream::iter(&self.ranges)
@@ -277,9 +280,11 @@ impl PartJob {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
         }
-        Ok(store
+        let crc32 = crc32fast::hash(&bytes);
+        let etag = store
             .upload_part(&self.key, &self.upload_id, self.number, &bytes)
-            .await?)
+            .await?;
+        Ok((etag, crc32))
     }
 }
 
@@ -287,8 +292,13 @@ impl PartJob {
 pub trait StripeExecutor {
     async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>>;
 
-    /// Upload one part and return its ETag.
-    async fn copy_part(&self, job: PartJob, cancel: &CancellationToken) -> Result<String>;
+    /// Upload one part. Returns its ETag and, from services that report it,
+    /// the CRC-32 of the bytes it uploaded.
+    async fn copy_part(
+        &self,
+        job: PartJob,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<u32>)>;
 }
 
 /// Execute stripes against a local staging binding, useful for small repair jobs.
@@ -309,8 +319,13 @@ impl<S: RangeStore + MultipartStore> StripeExecutor for InlineExecutor<'_, S> {
         job.execute(self.0, cancel).await
     }
 
-    async fn copy_part(&self, job: PartJob, cancel: &CancellationToken) -> Result<String> {
-        job.execute(self.0, cancel).await
+    async fn copy_part(
+        &self,
+        job: PartJob,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<u32>)> {
+        let (etag, crc32) = job.execute(self.0, cancel).await?;
+        Ok((etag, Some(crc32)))
     }
 }
 
@@ -679,6 +694,10 @@ impl<'a> RepairPlan<'a> {
             if merged.iter().map(|range| range.length as u64).sum::<u64>() != file.length {
                 return Err(Error::RepairChecksum);
             }
+            let merged: Vec<Layout<'_>> = merged
+                .iter()
+                .map(|range| (range.key, range.offset, range.length as u64))
+                .collect();
             let starts = range_starts(&merged);
             let part_bytes = file
                 .length
@@ -690,42 +709,33 @@ impl<'a> RepairPlan<'a> {
             }
             // The whole-file hash reads the same ranges as the part copies,
             // beside them, in long ranges of one object each.
-            let mut long: Vec<ReadRange<'_>> = Vec::new();
-            for range in &merged {
+            let mut long: Vec<Layout<'_>> = Vec::new();
+            for &(key, offset, length) in &merged {
                 match long.last_mut() {
-                    Some(last)
-                        if last.key == range.key
-                            && last.offset.checked_add(last.length as u64)
-                                == Some(range.offset) =>
-                    {
-                        last.length += range.length;
+                    Some(last) if last.0 == key && last.1.checked_add(last.2) == Some(offset) => {
+                        last.2 += length;
                     }
-                    _ => long.push(*range),
+                    _ => long.push((key, offset, length)),
                 }
             }
             let long_starts = range_starts(&long);
             let laid_out = !long.is_empty() && long.len() <= MAX_PART_RANGES;
             let hash = async {
-                let hashed = if laid_out {
-                    hash_chain(
-                        executor,
-                        long[0].key,
-                        file,
-                        |offset, end| window(&long, &long_starts, offset, end),
-                        cancel,
-                    )
-                    .await?
-                } else {
-                    true
-                };
-                // Slice checksums and file digests can come from different
-                // revisions of a file with the same PAR2 ID.
-                if hashed {
-                    Ok(())
-                } else {
-                    Err(Error::RepairChecksum)
+                if !laid_out {
+                    return Ok(None);
                 }
+                hash_chain(
+                    executor,
+                    long[0].0,
+                    file,
+                    |offset, end| window(&long, &long_starts, offset, end),
+                    cancel,
+                )
+                .await
+                .map(Some)
             };
+            // CRC-32 of the bytes each part copy uploaded, by part number.
+            let copied = RefCell::new(Vec::new());
             let copy = job.stage_parts(
                 name,
                 file.length,
@@ -740,15 +750,45 @@ impl<'a> RepairPlan<'a> {
                         ranges,
                     };
                     let request: usize = part.ranges.iter().map(|span| span.key.len() + 64).sum();
-                    if request > MAX_PART_REQUEST || part.ranges.len() > MAX_PART_RANGES {
-                        Either::Left(async move { part.execute(store, cancel).await })
-                    } else {
-                        Either::Right(executor.copy_part(part, cancel))
+                    let copied = &copied;
+                    async move {
+                        let (etag, crc32) =
+                            if request > MAX_PART_REQUEST || part.ranges.len() > MAX_PART_RANGES {
+                                let (etag, crc32) = part.execute(store, cancel).await?;
+                                (etag, Some(crc32))
+                            } else {
+                                executor.copy_part(part, cancel).await?
+                            };
+                        copied.borrow_mut().push((number, crc32, length as u64));
+                        Ok::<_, Error>(etag)
                     }
                 },
             );
-            let ((), artifact) = futures_util::future::try_join(hash, copy).await?;
-            if !laid_out && !verify_hash(executor, &artifact, file, cancel).await? {
+            // Let the copy finish even when the hash fails first, so its
+            // upload is registered for cleanup before this step returns.
+            let (hashed, artifact) = futures_util::future::join(hash, copy).await;
+            let (hashed, artifact) = (hashed?, artifact?);
+            // Slice checksums and file digests can come from different
+            // revisions of a file with the same PAR2 ID.
+            let verified = match hashed {
+                Some(HashChain {
+                    matches: false,
+                    crc32: Some(_),
+                }) => return Err(Error::RepairChecksum),
+                // The hashed source bytes must be the uploaded bytes.
+                Some(HashChain {
+                    matches: true,
+                    crc32: Some(source),
+                }) => match uploaded_crc(copied.into_inner(), file.length) {
+                    Some(uploaded) if uploaded == source => true,
+                    Some(_) => return Err(Error::RepairChecksum),
+                    None => false,
+                },
+                // A service without laid-out hashes, or a layout too long
+                // to send: hash the committed object.
+                _ => false,
+            };
+            if !verified && !verify_hash(executor, &artifact, file, cancel).await? {
                 return Err(Error::RepairChecksum);
             }
             files.push(artifact);
@@ -757,35 +797,55 @@ impl<'a> RepairPlan<'a> {
     }
 }
 
+/// A staged range of file bytes: key, offset and length.
+type Layout<'a> = (&'a str, u64, u64);
+
 /// File positions where each consecutive range starts.
-fn range_starts(ranges: &[ReadRange<'_>]) -> Vec<u64> {
+fn range_starts(ranges: &[Layout<'_>]) -> Vec<u64> {
     ranges
         .iter()
-        .scan(0, |position, range| {
+        .scan(0, |position, &(_, _, length)| {
             let start = *position;
-            *position += range.length as u64;
+            *position += length;
             Some(start)
         })
         .collect()
 }
 
-/// The staged ranges holding file bytes `[offset, end)`.
-fn window(ranges: &[ReadRange<'_>], starts: &[u64], offset: u64, end: u64) -> Vec<Span> {
+/// The staged ranges holding file bytes `[offset, end)`. Callers bound the
+/// window to a part or a hash hop, so each span fits in memory.
+fn window(ranges: &[Layout<'_>], starts: &[u64], offset: u64, end: u64) -> Vec<Span> {
     let first = starts.partition_point(|&start| start <= offset) - 1;
     ranges[first..]
         .iter()
         .zip(&starts[first..])
         .take_while(|&(_, &start)| start < end)
-        .map(|(range, &start)| {
+        .map(|(&(key, position, length), &start)| {
             let skip = offset.saturating_sub(start);
-            let stop = (start + range.length as u64).min(end);
+            let stop = (start + length).min(end);
             Span {
-                key: range.key.to_owned(),
-                offset: range.offset + skip,
+                key: key.to_owned(),
+                offset: position + skip,
                 length: (stop - start - skip) as usize,
             }
         })
         .collect()
+}
+
+/// The whole-file CRC-32 of the uploaded parts, if every part reported one
+/// and they cover the file.
+fn uploaded_crc(mut parts: Vec<(u16, Option<u32>, u64)>, length: u64) -> Option<u32> {
+    parts.sort_unstable_by_key(|&(number, _, _)| number);
+    let mut crc = crc32fast::Hasher::new();
+    let mut total = 0u64;
+    for (index, (number, part, bytes)) in parts.into_iter().enumerate() {
+        if usize::from(number) != index + 1 {
+            return None;
+        }
+        crc.combine(&crc32fast::Hasher::new_with_initial_len(part?, bytes));
+        total += bytes;
+    }
+    (total == length).then(|| crc.finalize())
 }
 
 async fn stage_stream(
@@ -962,6 +1022,57 @@ impl Field {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn layouts_past_four_gib_keep_exact_offsets() {
+        const GIB: u64 = 1 << 30;
+        let layout: Vec<Layout<'_>> = vec![
+            ("_staging/a", 0, 5 * GIB),
+            ("_staging/b", 64, 16 << 20),
+            ("_staging/a", 5 * GIB + (16 << 20), GIB),
+        ];
+        let starts = range_starts(&layout);
+        assert_eq!(starts, [0, 5 * GIB, 5 * GIB + (16 << 20)]);
+        let spans = window(&layout, &starts, 5 * GIB - 3, 5 * GIB + (16 << 20) + 2);
+        let spans: Vec<_> = spans
+            .iter()
+            .map(|span| (span.key.as_str(), span.offset, span.length))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("_staging/a", 5 * GIB - 3, 3),
+                ("_staging/b", 64, 16 << 20),
+                ("_staging/a", 5 * GIB + (16 << 20), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn uploaded_crc_needs_every_part_in_order() {
+        let data: Vec<u8> = (0..300u32).map(|value| value as u8).collect();
+        let part = |number: u16, range: std::ops::Range<usize>| {
+            (
+                number,
+                Some(crc32fast::hash(&data[range.clone()])),
+                range.len() as u64,
+            )
+        };
+        let whole = crc32fast::hash(&data);
+        assert_eq!(
+            uploaded_crc(vec![part(2, 100..300), part(1, 0..100)], 300),
+            Some(whole)
+        );
+        assert_eq!(uploaded_crc(vec![part(1, 0..100)], 300), None);
+        assert_eq!(
+            uploaded_crc(vec![part(1, 0..100), part(3, 100..300)], 300),
+            None
+        );
+        assert_eq!(
+            uploaded_crc(vec![part(1, 0..100), (2, None, 200)], 300),
+            None
+        );
+    }
 
     struct Ranges<'a> {
         data: &'a [u8],

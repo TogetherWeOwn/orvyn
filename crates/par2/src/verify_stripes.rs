@@ -74,6 +74,10 @@ pub enum VerificationReply {
         /// always hash one stripe.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<u64>,
+        /// CRC-32 of the bytes hashed by a request with spans; absent from
+        /// services that ignore spans.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crc32: Option<u32>,
     },
 }
 
@@ -206,6 +210,7 @@ impl VerificationJob {
                     Md5::new()
                 };
                 let mut prefix = Md5::new();
+                let mut crc = (!spans.is_empty()).then(crc32fast::Hasher::new);
                 let end = offset.saturating_add(span).min(*length);
                 let layout = if spans.is_empty() {
                     vec![(key.as_str(), *offset, end - offset)]
@@ -240,6 +245,9 @@ impl VerificationJob {
                         FIRST_BYTES.saturating_sub(position).min(bytes.len() as u64) as usize;
                     prefix.update(&bytes[..prefix_bytes]);
                     hash.update(bytes);
+                    if let Some(crc) = &mut crc {
+                        crc.update(bytes);
+                    }
                     position += bytes.len() as u64;
                 }
                 Ok(VerificationReply::Hash {
@@ -247,6 +255,7 @@ impl VerificationJob {
                     digest: hash.finalize().into(),
                     prefix: (*offset == 0).then(|| prefix.finalize().into()),
                     end: Some(end),
+                    crc32: crc.map(crc32fast::Hasher::finalize),
                 })
             }
         }
@@ -514,6 +523,11 @@ pub struct CheckedFile {
 }
 
 impl CheckedFile {
+    /// The staged object this result describes.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     fn blocks(&self, count: usize) -> Option<(bool, Vec<BlockStatus>)> {
         let mut blocks = vec![BlockStatus::Verified; count];
         for &(index, status) in &self.failed {
@@ -563,7 +577,19 @@ pub(crate) async fn verify_hash(
     file: &crate::File,
     cancel: &CancellationToken,
 ) -> Result<bool> {
-    hash_chain(executor, source.key(), file, |_, _| Vec::new(), cancel).await
+    Ok(
+        hash_chain(executor, source.key(), file, |_, _| Vec::new(), cancel)
+            .await?
+            .matches,
+    )
+}
+
+/// A whole-file hash: whether it matched the PAR2 file digests and, for a
+/// laid-out file, the CRC-32 of the bytes read. A service that ignores spans
+/// leaves the CRC absent, and then the match says nothing.
+pub(crate) struct HashChain {
+    pub(crate) matches: bool,
+    pub(crate) crc32: Option<u32>,
 }
 
 /// Chain the whole-file MD5 of `file` through bounded requests. The bytes
@@ -575,9 +601,17 @@ pub(crate) async fn hash_chain(
     file: &crate::File,
     spans_for: impl Fn(u64, u64) -> Vec<Span>,
     cancel: &CancellationToken,
-) -> Result<bool> {
+) -> Result<HashChain> {
+    if file.length == 0 {
+        let empty: Digest = Md5::new().finalize().into();
+        return Ok(HashChain {
+            matches: file.md5 == empty && file.first_16k_md5 == empty,
+            crc32: Some(0),
+        });
+    }
     let mut state = None;
     let mut offset = 0u64;
+    let mut total = crc32fast::Hasher::new();
     loop {
         check_cancel(cancel)?;
         let stop = offset.saturating_add(HASH_BYTES).min(file.length);
@@ -596,12 +630,29 @@ pub(crate) async fn hash_chain(
             digest,
             prefix,
             end,
+            crc32,
         } = executor.verify(job, cancel).await?
         else {
             return Err(Error::Invalid("verification hash response"));
         };
+        if layout {
+            let Some(crc32) = crc32 else {
+                return Ok(HashChain {
+                    matches: false,
+                    crc32: None,
+                });
+            };
+            total.combine(&crc32fast::Hasher::new_with_initial_len(
+                crc32,
+                stop - offset,
+            ));
+        }
+        let crc32 = layout.then(|| total.clone().finalize());
         if offset == 0 && prefix != Some(file.first_16k_md5) {
-            return Ok(false);
+            return Ok(HashChain {
+                matches: false,
+                crc32,
+            });
         }
         // A service from before multi-stripe hops hashes one stripe and
         // reports no end. It also ignores spans, so laid-out hops need the
@@ -621,7 +672,10 @@ pub(crate) async fn hash_chain(
             _ => return Err(Error::Invalid("verification hash checkpoint")),
         };
         if offset >= file.length {
-            return Ok(digest == file.md5);
+            return Ok(HashChain {
+                matches: digest == file.md5,
+                crc32,
+            });
         }
         state = Some(next);
     }
@@ -641,6 +695,43 @@ mod tests {
             length: usize,
         ) -> nzb_storage::Result<Vec<u8>> {
             Ok(vec![u8::from(offset >= STRIPE_BYTES); length])
+        }
+    }
+
+    struct Unreachable;
+
+    impl VerificationExecutor for Unreachable {
+        async fn verify(
+            &self,
+            _: VerificationJob,
+            _: &CancellationToken,
+        ) -> Result<VerificationReply> {
+            Err(Error::Invalid("unexpected request"))
+        }
+    }
+
+    #[test]
+    fn an_empty_file_hashes_without_a_request() {
+        let empty: Digest = Md5::new().finalize().into();
+        let file = |md5| crate::File {
+            id: [0; 16],
+            name: b"empty".to_vec(),
+            length: 0,
+            md5,
+            first_16k_md5: empty,
+            slices: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        for (md5, matches) in [(empty, true), ([1; 16], false)] {
+            let chain = futures_executor::block_on(hash_chain(
+                &Unreachable,
+                "_staging/fixture/empty",
+                &file(md5),
+                |_, _| Vec::new(),
+                &cancel,
+            ))
+            .unwrap();
+            assert_eq!(chain.matches, matches);
         }
     }
 

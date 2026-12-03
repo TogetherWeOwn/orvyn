@@ -1232,6 +1232,13 @@ impl Pipeline {
                 .buffered(PROBES_IN_FLIGHT)
                 .try_collect()
                 .await?;
+            // Downloads are written once. Repair outputs reuse keys across
+            // passes, so only download results carry to the next pass.
+            let downloaded: BTreeSet<String> = probes
+                .iter()
+                .flatten()
+                .map(|(staged, _)| staged.key().to_owned())
+                .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
@@ -1310,7 +1317,12 @@ impl Pipeline {
                     )
                     .await
                     .map_err(|e| error(e.to_string()))?;
-                checked.extend(verified.checked());
+                checked.extend(
+                    verified
+                        .checked()
+                        .into_iter()
+                        .filter(|file| downloaded.contains(file.key())),
+                );
                 checked.truncate(reusable(&checked));
                 let mut missing = Vec::new();
                 for (position, file) in verified.files().iter().enumerate() {
