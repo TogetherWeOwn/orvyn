@@ -381,6 +381,23 @@ fn prefetches_the_next_range_of_a_sequential_read() {
                 *store.started.borrow(),
                 [0, RANGE, 2 * RANGE, 3 * RANGE, 4 * RANGE].map(|offset| offset as u64)
             );
+
+            // Catalog probes read smaller ranges and never fetch the next part,
+            // even when sequential reads end on a part boundary.
+            const PROBE: usize = 64 * 1024;
+            store.started.borrow_mut().clear();
+            for offset in [RANGE - 2 * PROBE, RANGE - PROBE] {
+                let (reply, read) = futures_channel::oneshot::channel();
+                sender
+                    .unbounded_send(Event::Read(0, offset as u64, PROBE, reply))
+                    .unwrap();
+                assert!(events.next().now_or_never().is_none());
+                assert_eq!(read.await.unwrap().unwrap(), bytes[offset..offset + PROBE]);
+            }
+            assert_eq!(
+                *store.started.borrow(),
+                [RANGE - 2 * PROBE, RANGE - PROBE].map(|offset| offset as u64)
+            );
             Ok(())
         })
         .await

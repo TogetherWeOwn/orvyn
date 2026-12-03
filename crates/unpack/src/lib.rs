@@ -792,6 +792,11 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
         };
         if sequential {
             let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+            // Only whole staging parts prefetch the next one; bounded catalog
+            // probes read smaller ranges and must not fetch ahead.
+            if part_range(offset, size) != (offset, length) {
+                return Ok(bytes);
+            }
             let next = offset + length as u64;
             let (start, length) = part_range(next, size);
             if start == next && length > 0 {
