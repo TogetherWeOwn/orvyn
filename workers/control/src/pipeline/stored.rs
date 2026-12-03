@@ -25,12 +25,12 @@ pub(super) async fn publish(
     outputs: &[(&StoredMember, String)],
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
-) -> nzb_storage::Result<()> {
+) -> nzb_unpack::Result<()> {
     stream::iter(outputs)
         .map(|(member, key)| async move {
             publish_member(destination, executor, layout, member, key, cancel, journal).await?;
             crate::meter::output(member.size);
-            Ok::<_, StorageError>(())
+            Ok::<_, nzb_unpack::Error>(())
         })
         .buffered(MEMBERS_IN_FLIGHT)
         .try_collect::<Vec<_>>()
@@ -46,8 +46,9 @@ async fn publish_member(
     key: &str,
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
-) -> nzb_storage::Result<()> {
-    publish_parts(
+) -> nzb_unpack::Result<()> {
+    let damaged = std::cell::Cell::new(false);
+    let result = publish_parts(
         destination,
         key,
         member.size,
@@ -75,6 +76,7 @@ async fn publish_member(
             if nzb_unpack::combine_crc32(&parts) == member.crc32 {
                 Ok(())
             } else {
+                damaged.set(true);
                 Err(StorageError::Backend {
                     operation: "verify stored ZIP member",
                     message: "CRC-32 mismatch".into(),
@@ -82,5 +84,10 @@ async fn publish_member(
             }
         },
     )
-    .await
+    .await;
+    match result {
+        // Reported like a decoder checksum failure.
+        Err(_) if damaged.get() => Err(nzb_unpack::Error::Invalid("ZIP member checksum mismatch")),
+        result => Ok(result?),
+    }
 }

@@ -338,8 +338,7 @@ impl Pipeline {
                         &final_journal,
                     )
                     .await
-                    .map(|()| entries)
-                    .map_err(nzb_unpack::Error::from),
+                    .map(|()| entries),
                     Err(error) => Err(error),
                 }
             } else {
