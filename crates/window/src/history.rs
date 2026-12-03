@@ -2,11 +2,12 @@ use std::collections::BTreeSet;
 
 use crate::PAGE_BYTES;
 
-pub const FRAGMENT_BYTES: usize = 8 * 1024;
-pub const MAX_FRAGMENTS: usize = 512;
+pub const FRAGMENT_BYTES: usize = 4 * 1024;
+pub const MAX_FRAGMENTS: usize = 1024;
 const FRAGMENTS_PER_PAGE: usize = PAGE_BYTES / FRAGMENT_BYTES;
 const CACHE_FRAGMENTS: usize = 16 * 1024 * 1024 / FRAGMENT_BYTES;
 const NO_SLOT: u16 = u16::MAX;
+const FREED: usize = usize::MAX;
 
 pub(crate) enum Operation {
     Literals {
@@ -30,6 +31,8 @@ pub(crate) struct History {
     pub(crate) operations: Vec<Operation>,
     pub(crate) literals: Vec<u8>,
     pub(crate) reads: BTreeSet<usize>,
+    // Cached fragments that queued operations read.
+    pub(crate) pinned: BTreeSet<usize>,
     pub(crate) pending_bytes: usize,
     fragments: Vec<Fragment>,
     slots: Vec<u16>,
@@ -50,6 +53,7 @@ impl History {
             operations: Vec::new(),
             literals: Vec::new(),
             reads: BTreeSet::new(),
+            pinned: BTreeSet::new(),
             pending_bytes: 0,
             fragments: Vec::new(),
             slots: vec![NO_SLOT; pages * FRAGMENTS_PER_PAGE],
@@ -106,16 +110,25 @@ impl History {
             generation,
             bytes,
         };
+        // A refreshed fragment moves to the newest slot, so the rest of a
+        // batch cannot recycle it.
         let current = self.slots[index];
         if current != NO_SLOT {
-            self.fragments[current as usize] = fragment;
-            return;
+            self.fragments[current as usize].index = FREED;
+            self.slots[index] = NO_SLOT;
         }
-        let slot = self.next_slot;
+        let mut slot = self.next_slot;
+        // At most MAX_FRAGMENTS are pinned and CACHE_FRAGMENTS is larger.
+        while slot < self.fragments.len() && self.pinned.contains(&self.fragments[slot].index) {
+            slot = (slot + 1) % CACHE_FRAGMENTS;
+        }
         if slot == self.fragments.len() {
             self.fragments.push(fragment);
         } else {
-            self.slots[self.fragments[slot].index] = NO_SLOT;
+            let evicted = self.fragments[slot].index;
+            if evicted != FREED {
+                self.slots[evicted] = NO_SLOT;
+            }
             self.fragments[slot] = fragment;
         }
         self.slots[index] = slot as u16;
@@ -126,6 +139,7 @@ impl History {
         self.operations.clear();
         self.literals.clear();
         self.reads.clear();
+        self.pinned.clear();
         self.pending_bytes = 0;
         self.fragments.clear();
         self.slots.fill(NO_SLOT);

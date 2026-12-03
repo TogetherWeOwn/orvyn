@@ -61,6 +61,16 @@ impl WindowPool for () {
 }
 
 pub(crate) fn factory(bridge: Bridge, batch_reads: bool) -> WindowFactory {
+    factory_with_pages(bridge, batch_reads, None)
+}
+
+/// `pages` overrides the page cache for a decoder that owns the isolate's
+/// dictionary budget.
+pub(crate) fn factory_with_pages(
+    bridge: Bridge,
+    batch_reads: bool,
+    pages: Option<usize>,
+) -> WindowFactory {
     let next = AtomicU32::new(0);
     Arc::new(move |bytes| {
         let window = next.fetch_add(1, Ordering::Relaxed);
@@ -71,6 +81,10 @@ pub(crate) fn factory(bridge: Bridge, batch_reads: bool) -> WindowFactory {
                 window,
             }),
         )?;
+        let window = match pages {
+            Some(pages) => window.with_cache_pages(pages),
+            None => window,
+        };
         Ok(if batch_reads {
             window.with_batched_history()
         } else {

@@ -350,7 +350,10 @@ versions support the current schema, use Cloudflare version rollback on the
 affected services and verify authenticated health. Roll control back before
 the PAR2 service: control copies stored ZIP members through the PAR2 service's
 `/publish` route, so an older PAR2 version under a newer control fails those
-publications. If a migration needs an
+publications. Versions before the 4 KiB dictionary rows cannot read pages a
+newer version wrote. After rolling back past that change, a large RAR5
+extraction that is still in progress fails its next slice. Retry that job after
+the rollback. If a migration needs an
 undo, pause writers and use the rehearsed recovery procedure and the recorded
 bookmark. Time Travel replaces data written after the bookmark, so reconcile
 that data before restoring. Recheck the queue, service bindings and API after
