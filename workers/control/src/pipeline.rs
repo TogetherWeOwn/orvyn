@@ -1014,33 +1014,36 @@ impl Pipeline {
         // A file staged with a single put never opened a multipart upload, and its object is
         // already journaled.
         let single = file.upload.is_empty();
-        let existing = context.store.0.head(&key).await?;
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
-        // An object of another size left by an earlier attempt's single put is replaced by this
-        // attempt's upload; a single put of this attempt always matches its checkpoint.
-        let existing = existing.filter(|object| single || object.size() == cursor.offset);
-        if let Some(object) = existing {
-            if object.size() != cursor.offset {
-                return Err(error("staged file size does not match its checkpoint"));
-            }
-            landed = Some(object.uploaded().as_millis());
-        } else if file.parts.is_empty() {
-            if single {
+        if single {
+            match context.store.0.head(&key).await? {
+                Some(object) if object.size() == cursor.offset => {
+                    landed = Some(object.uploaded().as_millis());
+                }
+                Some(_) => return Err(error("staged file size does not match its checkpoint")),
                 // A single put always leaves an object, even for an empty file, so a missing
                 // object with checkpointed bytes cannot be committed as complete.
-                if cursor.offset != 0 {
-                    return Err(error("staged file is missing"));
+                None if cursor.offset != 0 => return Err(error("staged file is missing")),
+                None => {
+                    self.stage_object(context, &key).await?;
+                    context.store.put_empty(&key).await.map_err(storage_error)?;
                 }
-                self.stage_object(context, &key).await?;
-            } else {
-                context
-                    .store
-                    .abort(&key, &file.upload)
-                    .await
-                    .map_err(storage_error)?;
             }
-            context.store.put_empty(&key).await.map_err(storage_error)?;
+        } else if file.parts.is_empty() {
+            match context.store.0.head(&key).await? {
+                Some(object) if object.size() == 0 && cursor.offset == 0 => {
+                    landed = Some(object.uploaded().as_millis());
+                }
+                _ => {
+                    context
+                        .store
+                        .abort(&key, &file.upload)
+                        .await
+                        .map_err(storage_error)?;
+                    context.store.put_empty(&key).await.map_err(storage_error)?;
+                }
+            }
         } else {
             let parts = file
                 .parts
@@ -1050,11 +1053,22 @@ impl Pipeline {
                     etag: etag.clone(),
                 })
                 .collect::<Vec<_>>();
-            context
+            // Completing first replaces any object an earlier attempt's single put left at the
+            // key, even one of the same size. Only an upload this job already completed fails,
+            // and its object must then match the checkpoint.
+            let completed = context
                 .store
-                .complete(&key, &file.upload, &parts)
+                .complete_if_open(&key, &file.upload, &parts)
                 .await
                 .map_err(storage_error)?;
+            if !completed {
+                match context.store.0.head(&key).await? {
+                    Some(object) if object.size() == cursor.offset => {
+                        landed = Some(object.uploaded().as_millis());
+                    }
+                    _ => return Err(error("staged file size does not match its checkpoint")),
+                }
+            }
         }
         let landed = landed.unwrap_or_else(crate::meter::now);
         if !single {
