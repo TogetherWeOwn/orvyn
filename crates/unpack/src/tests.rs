@@ -1191,3 +1191,145 @@ fn rar5_probe() {
     }))
     .unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    const SLICE: usize = nzb_storage::PART_SIZE;
+
+    #[derive(Default)]
+    struct Volumes {
+        data: BTreeMap<String, Vec<u8>>,
+        reads: RefCell<Vec<(String, u64, usize)>>,
+    }
+
+    impl RangeStore for Volumes {
+        async fn read_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            assert!(length <= SLICE);
+            self.reads
+                .borrow_mut()
+                .push((key.to_owned(), offset, length));
+            Ok(self.data[key][offset as usize..offset as usize + length].to_vec())
+        }
+    }
+
+    let sizes = [("a", 2 * SLICE + 5), ("b", 2 * SLICE), ("c", SLICE / 3)];
+    let mut volumes = Volumes::default();
+    let mut joined = Vec::new();
+    for (index, (key, size)) in sizes.iter().enumerate() {
+        let bytes = (0..*size)
+            .map(|at| {
+                (at as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .rotate_left(index as u32) as u8
+            })
+            .collect::<Vec<_>>();
+        joined.extend_from_slice(&bytes);
+        volumes.data.insert((*key).to_owned(), bytes);
+    }
+    let crcs = volumes
+        .data
+        .iter()
+        .map(|(key, bytes)| {
+            (
+                key.clone(),
+                bytes.chunks(SLICE).map(crc32fast::hash).collect(),
+            )
+        })
+        .collect::<BTreeMap<String, Vec<u32>>>();
+    let layout = StoredZip {
+        volumes: sizes
+            .iter()
+            .map(|(key, size)| ((*key).to_owned(), *size as u64))
+            .collect(),
+        members: Vec::new(),
+    };
+    // Starts 7 bytes into the first slice of `a` and ends inside `c`.
+    let (offset, size) = (7u64, joined.len() as u64 - 7 - 100);
+    let member = StoredMember {
+        path: "member".into(),
+        offset,
+        size,
+        crc32: 0,
+    };
+    let expected = crc32fast::hash(&joined[offset as usize..(offset + size) as usize]);
+    let cancel = CancellationToken::new();
+    let crc = |known: &dyn Fn(&str) -> bool| {
+        volumes.reads.borrow_mut().clear();
+        let lookup = |key: &str| known(key).then(|| crcs[key].as_slice());
+        futures_executor::block_on(stored_member_crc(
+            &volumes, &layout, &member, lookup, &cancel,
+        ))
+        .unwrap()
+    };
+
+    assert_eq!(crc(&|_| true), expected);
+    // The unaligned head of `a` and the partial tail in `c`; every whole slice is combined.
+    assert_eq!(
+        *volumes.reads.borrow(),
+        [
+            ("a".to_owned(), 7, SLICE - 7),
+            ("c".to_owned(), 0, SLICE / 3 - 100)
+        ]
+    );
+
+    assert_eq!(crc(&|key| key != "b"), expected);
+    assert_eq!(
+        volumes
+            .reads
+            .borrow()
+            .iter()
+            .filter(|read| read.0 == "b")
+            .count(),
+        2
+    );
+
+    assert_eq!(crc(&|_| false), expected);
+    assert_eq!(volumes.reads.borrow().len(), 6);
+
+    // A checksum list that does not match the volume's slice count is ignored.
+    let short = vec![0u32; 1];
+    volumes.reads.borrow_mut().clear();
+    let lookup = |key: &str| {
+        Some(if key == "b" {
+            short.as_slice()
+        } else {
+            crcs[key].as_slice()
+        })
+    };
+    assert_eq!(
+        futures_executor::block_on(stored_member_crc(
+            &volumes, &layout, &member, lookup, &cancel
+        ))
+        .unwrap(),
+        expected
+    );
+
+    // A wrong slice checksum changes the result, so the caller's comparison fails.
+    let mut damaged = crcs.clone();
+    damaged.get_mut("b").unwrap()[1] ^= 1;
+    let lookup = |key: &str| Some(damaged[key].as_slice());
+    assert_ne!(
+        futures_executor::block_on(stored_member_crc(
+            &volumes, &layout, &member, lookup, &cancel
+        ))
+        .unwrap(),
+        expected
+    );
+
+    assert_eq!(
+        layout.pieces(offset, size),
+        [
+            (0, 7, 2 * SLICE as u64 - 2),
+            (1, 0, 2 * SLICE as u64),
+            (2, 0, SLICE as u64 / 3 - 100)
+        ]
+    );
+}

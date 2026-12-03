@@ -411,8 +411,80 @@ let disabledIndexerRequests = 0;
 let grabRequests = 0;
 let selftestRequests = 0;
 const selftestDnsQueries = [];
+// R2's S3 API for composed publication: UploadPartCopy reads the staging bucket and
+// CompleteMultipartUpload writes the completed bucket, as R2 does server-side.
+let composeAvailable = true;
+const composeCalls = [];
+const composeUploads = new Map();
+const composeSecret = randomBytes(18).toString("base64url");
+async function compose(request, url) {
+  const authorization = request.headers.get("authorization");
+  assert.match(authorization, /^AWS4-HMAC-SHA256 Credential=fixture-compose\/\d{8}\/auto\/s3\/aws4_request, /);
+  const [, bucketName, ...segments] = url.pathname.split("/");
+  assert.equal(bucketName, "fixture-completed");
+  const objectKey = segments.map(decodeURIComponent).join("/");
+  const completed = await mf.getR2Bucket("COMPLETED", "control");
+  const uploadId = url.searchParams.get("uploadId");
+  if (request.method === "POST" && url.searchParams.has("uploads")) {
+    composeCalls.push("create");
+    if (!composeAvailable) return new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 });
+    const id = `compose-${composeUploads.size}`;
+    composeUploads.set(id, { objectKey, parts: new Map() });
+    return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+  }
+  if (request.method === "PUT" && !uploadId) {
+    composeCalls.push("put");
+    if (!composeAvailable) return new Response(null, { status: 403 });
+    await completed.put(objectKey, new Uint8Array());
+    return new Response(null, { headers: { etag: '"empty"' } });
+  }
+  if (request.method === "DELETE") {
+    composeCalls.push("abort");
+    composeUploads.delete(uploadId);
+    return new Response(null, { status: 204 });
+  }
+  const upload = composeUploads.get(uploadId);
+  assert.equal(upload?.objectKey, objectKey);
+  if (request.method === "PUT") {
+    const number = Number(url.searchParams.get("partNumber"));
+    const source = request.headers.get("x-amz-copy-source");
+    let bytes;
+    if (source) {
+      assert.match(authorization, /SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-copy-source-range;x-amz-date,/);
+      const [, sourceBucket, ...sourceSegments] = source.split("/");
+      assert.equal(sourceBucket, "fixture-staging");
+      const [, first, last] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("x-amz-copy-source-range"));
+      const staged = await (await mf.getR2Bucket("STAGING", "control"))
+        .get(sourceSegments.map(decodeURIComponent).join("/"),
+          { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
+      bytes = Buffer.from(await staged.arrayBuffer());
+      composeCalls.push("copy");
+    } else {
+      bytes = Buffer.from(await request.arrayBuffer());
+      composeCalls.push("upload");
+    }
+    upload.parts.set(number, bytes);
+    const etag = `"${createHash("md5").update(bytes).digest("hex")}"`;
+    return source
+      ? new Response(`<CopyPartResult><ETag>${etag.replaceAll('"', "&quot;")}</ETag></CopyPartResult>`)
+      : new Response(null, { headers: { etag } });
+  }
+  if (request.method === "POST") {
+    composeCalls.push("complete");
+    const listed = [...(await request.text()).matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map(([, n]) => Number(n));
+    const sizes = listed.map((number) => upload.parts.get(number).length);
+    // R2 requires equal parts except the last.
+    assert.ok(sizes.slice(0, -1).every((size) => size === sizes[0]));
+    await completed.put(objectKey, Buffer.concat(listed.map((number) => upload.parts.get(number))));
+    composeUploads.delete(uploadId);
+    return new Response("<CompleteMultipartUploadResult><ETag>composed</ETag></CompleteMultipartUploadResult>");
+  }
+  throw new Error(`unexpected composed upload request ${request.method}`);
+}
+
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "compose.r2.example.net") return compose(request, url);
   if (url.hostname === "cloudflare-dns.com" && url.searchParams.get("name") === "network-selftest.example.net") {
     const type = url.searchParams.get("type");
     selftestDnsQueries.push(type);
@@ -620,6 +692,10 @@ const benchmarkBindings = {
   BENCHMARK_ACCOUNT_ID: "a".repeat(32), BENCHMARK_API_TOKEN: analyticsToken,
   BENCHMARK_STAGING_BUCKET: "fixture-staging", BENCHMARK_COMPLETED_BUCKET: "fixture-completed",
 };
+const composeBindings = {
+  PUBLISH_COMPOSE: "on", R2_S3_ENDPOINT: "https://compose.r2.example.net",
+  R2_S3_ACCESS_KEY_ID: "fixture-compose", R2_S3_SECRET_ACCESS_KEY: composeSecret,
+};
 const inputConfig = {
   servers: [
     { host: "backup.example.net", port: 563, tier: 3, connections: 1, transport: { mode: "direct_tls" } },
@@ -662,7 +738,7 @@ const controlModules = [
 ];
 const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
 const logCanaries = [
-  syntheticSecret, key, configKey, validAssertion, analyticsToken,
+  syntheticSecret, key, configKey, validAssertion, analyticsToken, composeSecret,
   inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
 ];
 const observations = [];
@@ -684,6 +760,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         // Article batch bodies arrive through BYOB reads, which production enables by var.
         BYOB_READS: "1",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
+        ...composeBindings,
       },
       d1Databases: { DB: "smoke-db" }, r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
       durableObjects: {
@@ -2533,8 +2610,12 @@ try {
   await saveSettings();
   parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
   const publishStart = par2Requests.length;
+  // When R2 refuses a composed upload, stored members are copied part by part instead.
+  composeAvailable = false;
   const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });
   const destinationResult = await finished(directDestination);
+  composeAvailable = true;
+  assert.ok(composeCalls.includes("create"), "composition is tried first");
   assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
   assert.ok(destinationResult.stage_log.some(({ name }) => name === "Publishing"));
   assert.ok(destinationResult.stage_log.every(({ name }) => name !== "Extracting archives" && name !== "Direct Unpack"));
@@ -2542,6 +2623,36 @@ try {
   assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
+  assert.ok(!composeCalls.includes("copy"));
+  // A split stored ZIP is composed in place: whole parts are copied by R2, and the member's
+  // CRC-32 comes from the parts recorded while downloading.
+  const spanned = Buffer.from(Array.from({ length: 4096 }, (_, at) => (at * 31 + 7) & 0xff));
+  const whole = storedZip([["spanned.bin", spanned], ["after.txt", empty]]);
+  // Disk 0 ends inside spanned.bin; after.txt and the directory are on disk 1.
+  const split = 1000;
+  const directory = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"));
+  const second = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), directory + 4);
+  const eocd = whole.lastIndexOf(Buffer.from("PK\x05\x06", "latin1"));
+  whole.writeUInt16LE(1, second + 34);
+  whole.writeUInt32LE(whole.readUInt32LE(second + 42) - split, second + 42);
+  whole.writeUInt16LE(1, eocd + 4);
+  whole.writeUInt16LE(1, eocd + 6);
+  whole.writeUInt32LE(directory - split, eocd + 16);
+  parts.set("<compose-z01>", ["spanned.z01", whole.subarray(0, split)]);
+  parts.set("<compose-zip>", ["spanned.zip", whole.subarray(split)]);
+  const composeStart = composeCalls.length;
+  const par2Before = par2Requests.length;
+  const composed = await add("Composed archive", ["compose-z01", "compose-zip"], 0, "", { pp: "3" });
+  const composedResult = await finished(composed);
+  assert.equal(composedResult.status, "Completed", composedResult.fail_message);
+  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/Composed archive-${composed}/spanned/spanned.bin`)).arrayBuffer()), spanned);
+  assert.equal(await (await bucket.get(`tv/Composed archive-${composed}/spanned/after.txt`)).text(), empty.toString());
+  const composedCalls = composeCalls.slice(composeStart);
+  assert.ok(composedCalls.includes("copy"), "a part inside one volume is copied by R2");
+  assert.ok(composedCalls.includes("upload"), "a part spanning volumes is read and uploaded");
+  assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
+  assert.equal(composeUploads.size, 0);
+  assert.equal((await staging.list({ prefix: `_staging/${composed}-` })).objects.length, 0);
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;
   parts.set("<direct-damaged>", ["damaged-direct.zip", damagedDirect]);

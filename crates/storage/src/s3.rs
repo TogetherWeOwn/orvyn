@@ -14,7 +14,6 @@ const AWS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
-const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressingStyle {
@@ -131,12 +130,14 @@ impl S3Config {
         })
     }
 
+    /// `headers` are extra `x-amz-` headers to sign, with lowercase names that sort
+    /// between `x-amz-content-sha256` and `x-amz-date`.
     fn sign<'a>(
         &self,
         method: Method,
         key: &str,
         query: &[(&str, &str)],
-        body: &'a [u8],
+        (headers, body): (Vec<(&'static str, String)>, &'a [u8]),
         time: DateTime<Utc>,
     ) -> Result<S3Request<'a>> {
         if key.is_empty() || key.len() > 1024 || key.split('/').any(|s| matches!(s, "." | "..")) {
@@ -148,8 +149,20 @@ impl S3Config {
         let payload_hash = hex::encode(Sha256::digest(body));
         let timestamp = time.format("%Y%m%dT%H%M%SZ").to_string();
         let day = time.format("%Y%m%d").to_string();
+        debug_assert!(headers.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        debug_assert!(headers
+            .iter()
+            .all(|(name, _)| ("x-amz-content-sha256", *name) < (*name, "x-amz-date")));
+        let mut signed_headers = String::from("host;x-amz-content-sha256");
+        let mut extra = String::new();
+        for (name, value) in &headers {
+            signed_headers.push(';');
+            signed_headers.push_str(name);
+            extra.push_str(&format!("{name}:{}\n", value.trim()));
+        }
+        signed_headers.push_str(";x-amz-date");
         let canonical_request = format!(
-            "{method}\n{path}\n{query}\nhost:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n\n{SIGNED_HEADERS}\n{payload_hash}",
+            "{method}\n{path}\n{query}\nhost:{}\nx-amz-content-sha256:{payload_hash}\n{extra}x-amz-date:{timestamp}\n\n{signed_headers}\n{payload_hash}",
             self.host,
         );
         let scope = format!("{day}/{}/s3/aws4_request", self.region);
@@ -162,7 +175,7 @@ impl S3Config {
         let signing_key = mac(&service_key, "aws4_request");
         let signature = hex::encode(mac(&signing_key, &string_to_sign));
         let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={SIGNED_HEADERS}, Signature={signature}",
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
             self.credentials.access_key,
         );
         let mut url = format!("{}://{}{path}", self.endpoint.scheme(), self.host);
@@ -177,6 +190,7 @@ impl S3Config {
             authorization,
             timestamp,
             payload_hash,
+            headers,
             body,
         })
     }
@@ -241,6 +255,8 @@ pub struct S3Request<'a> {
     pub authorization: String,
     pub timestamp: String,
     pub payload_hash: String,
+    /// Additional signed headers to send unchanged.
+    pub headers: Vec<(&'static str, String)>,
     pub body: &'a [u8],
 }
 
@@ -286,8 +302,65 @@ impl<H: S3Http> S3Store<H> {
     ) -> Result<S3Reply> {
         let request = self
             .config
-            .sign(method, key, query, body, self.http.now())?;
+            .sign(method, key, query, (Vec::new(), body), self.http.now())?;
         self.http.send(request).await
+    }
+
+    /// Copy `length` bytes at `offset` of `source_key` in `source_bucket` into a
+    /// part of a multipart upload without reading them (`UploadPartCopy`). The
+    /// source must be readable with this store's credentials.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the target part and the source range are independent"
+    )]
+    pub async fn upload_part_copy(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        source_bucket: &str,
+        source_key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<String> {
+        let operation = "UploadPartCopy";
+        let valid_bucket = valid_token(source_bucket, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+        });
+        if !valid_bucket
+            || source_key.is_empty()
+            || source_key.len() > 1024
+            || length == 0
+            || offset.checked_add(length).is_none()
+        {
+            return Err(StorageError::Configuration("invalid S3 copy source"));
+        }
+        let source = format!(
+            "/{source_bucket}/{}",
+            source_key
+                .split('/')
+                .map(encode)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let range = format!("bytes={offset}-{}", offset + length - 1);
+        let request = self.config.sign(
+            Method::Put,
+            key,
+            &[("partNumber", &number.to_string()), ("uploadId", upload_id)],
+            (
+                vec![
+                    ("x-amz-copy-source", source),
+                    ("x-amz-copy-source-range", range),
+                ],
+                &[],
+            ),
+            self.http.now(),
+        )?;
+        let reply = self.http.send(request).await?;
+        reply.check_status(operation)?;
+        // Like CompleteMultipartUpload, a 200 reply can carry an error document.
+        xml_field(&reply.body, "CopyPartResult", "ETag").ok_or(StorageError::S3Response(operation))
     }
 }
 

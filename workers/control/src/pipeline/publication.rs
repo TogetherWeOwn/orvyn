@@ -395,8 +395,42 @@ impl Pipeline {
                     entries.push((member.path.clone(), canonical));
                     Ok::<_, nzb_unpack::Error>(())
                 });
-                match claimed {
-                    Ok(()) => super::stored::publish(
+                let composer = super::compose::Composer::from_env(context.env);
+                match (claimed, composer) {
+                    (Ok(()), Some(composer)) => {
+                        let crcs = archive
+                            .volumes
+                            .iter()
+                            .zip(&volumes)
+                            .filter_map(|(artifact, staged)| {
+                                Some((staged.key().to_owned(), artifact.crcs.clone()?))
+                            })
+                            .collect();
+                        match super::compose::publish(
+                            &composer,
+                            &context.store,
+                            layout,
+                            &crcs,
+                            &outputs,
+                            &context.cancel,
+                            &final_journal,
+                        )
+                        .await
+                        {
+                            Ok(published) if published < outputs.len() => super::stored::publish(
+                                bucket,
+                                &executor,
+                                layout,
+                                &outputs[published..],
+                                &context.cancel,
+                                &final_journal,
+                            )
+                            .await
+                            .map(|()| entries),
+                            result => result.map(|_| entries),
+                        }
+                    }
+                    (Ok(()), None) => super::stored::publish(
                         bucket,
                         &executor,
                         layout,
@@ -406,7 +440,7 @@ impl Pipeline {
                     )
                     .await
                     .map(|()| entries),
-                    Err(error) => Err(error),
+                    (Err(error), _) => Err(error),
                 }
             } else {
                 let password = context.db.archive_password(context.env, context.id).await?;

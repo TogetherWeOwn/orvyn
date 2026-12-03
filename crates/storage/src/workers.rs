@@ -344,6 +344,9 @@ impl<H: WorkerFetch> S3Http for WorkerHttp<H> {
         headers
             .set("x-amz-content-sha256", &request.payload_hash)
             .map_err(error)?;
+        for (name, value) in &request.headers {
+            headers.set(name, value).map_err(error)?;
+        }
 
         let method = match request.method {
             s3::Method::Put => worker::Method::Put,

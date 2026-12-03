@@ -341,6 +341,79 @@ impl StoredZip {
         }
         ranges
     }
+
+    /// Split `length` bytes at logical `offset` of the concatenated volumes
+    /// into one `(volume index, offset, length)` piece per volume they touch.
+    pub fn pieces(&self, offset: u64, length: u64) -> Vec<(usize, u64, u64)> {
+        let mut pieces = Vec::new();
+        let (mut position, end) = (offset, offset.saturating_add(length));
+        let mut start = 0u64;
+        for (index, (_, size)) in self.volumes.iter().enumerate() {
+            let stop = start.saturating_add(*size);
+            if position < end && position < stop {
+                let next = end.min(stop);
+                pieces.push((index, position - start, next - position));
+                position = next;
+            }
+            if position == end {
+                break;
+            }
+            start = stop;
+        }
+        pieces
+    }
+}
+
+/// CRC-32 of a stored member's bytes. Where `part_crcs` knows the CRC-32 of
+/// every `PART_SIZE` slice of a volume, whole slices inside the member are
+/// combined without reading them; only the member's unaligned ends and
+/// volumes without such checksums are read.
+pub async fn stored_member_crc<'a>(
+    store: &impl RangeStore,
+    layout: &StoredZip,
+    member: &StoredMember,
+    part_crcs: impl Fn(&str) -> Option<&'a [u32]>,
+    cancel: &CancellationToken,
+) -> Result<u32> {
+    let slice = nzb_storage::PART_SIZE as u64;
+    let pieces = layout.pieces(member.offset, member.size);
+    if pieces.iter().map(|piece| piece.2).sum::<u64>() != member.size {
+        return Err(Error::Invalid("ZIP member extends past its volumes"));
+    }
+    let mut runs = Vec::new();
+    for (index, start, length) in pieces {
+        let (key, size) = &layout.volumes[index];
+        let crcs = part_crcs(key).filter(|crcs| crcs.len() as u64 == size.div_ceil(slice));
+        let (mut position, end) = (start, start + length);
+        while position < end {
+            if cancel.is_cancelled() {
+                return Err(StorageError::Cancelled.into());
+            }
+            let first = position / slice * slice;
+            let stop = (first + slice).min(*size);
+            match crcs {
+                Some(crcs) if position == first && stop <= end => {
+                    runs.push((crcs[(first / slice) as usize], stop - first));
+                    position = stop;
+                }
+                _ => {
+                    let until = stop.min(end);
+                    let length = (until - position) as usize;
+                    let bytes = store.read_range(key, position, length).await?;
+                    if bytes.len() != length {
+                        return Err(StorageError::SizeMismatch {
+                            expected: length as u64,
+                            actual: bytes.len() as u64,
+                        }
+                        .into());
+                    }
+                    runs.push((crc32fast::hash(&bytes), length as u64));
+                    position = until;
+                }
+            }
+        }
+    }
+    Ok(combine_crc32(&runs))
 }
 
 /// The CRC-32 of consecutive byte runs from each run's CRC-32 and length.

@@ -567,6 +567,21 @@ deleting, or marking the job complete removes the retained files. History
 limits and purge also remove them. Archiving hides the files until an
 administrator restores the history entry.
 
+Stored (uncompressed) ZIP members published to R2 are copied range by range
+through the PAR2 service. With composed publication on, control instead builds
+each final object from the staged volumes with R2's S3 `UploadPartCopy`, so R2
+copies the bytes without the Workers reading them. Downloads record the CRC-32
+of every 16 MiB part, and the member's checksum is combined from those values;
+only its unaligned ends, parts that cross a volume boundary and repaired
+volumes are read. To turn it on, create an R2 API token with Object Read and
+Write on the staging and completed buckets, then set these control Worker
+secrets: `R2_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`),
+`R2_S3_ACCESS_KEY_ID`, `R2_S3_SECRET_ACCESS_KEY` and `PUBLISH_COMPOSE=on`. The
+`BENCHMARK_STAGING_BUCKET` and `BENCHMARK_COMPLETED_BUCKET` variables name the
+buckets. Delete `PUBLISH_COMPOSE` to turn it off. If R2 refuses to open a
+final object, the remaining members are copied the old way. External S3
+destinations always use the decoder.
+
 When no password works, the job can fail, wait for a replacement password, or
 publish the encrypted archive. **Retry with password** submits a replacement
 through the request body. Password and extension holds release the queue slot
