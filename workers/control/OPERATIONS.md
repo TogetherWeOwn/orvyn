@@ -198,8 +198,11 @@ buckets named in those blocks. Staging uses its own Workflow, Durable Objects,
 and service bindings, with Cron disabled. For remote smoke tests, give
 staging control a separate Access-protected custom domain using
 `--domains "$STAGING_HOST"`. Configure the staging Access settings, a fresh
-API key, and a fresh shared control/articles encryption key. Use synthetic
-fixtures and keep external integrations disabled.
+API key, and a fresh shared control/articles encryption key. Composed
+publication is on in staging too: set staging control's `R2_S3_ACCOUNT_ID`,
+`R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2
+token scoped to exactly the staging buckets. Use synthetic fixtures and keep
+external integrations disabled.
 
 On a push to `main`, **Rust CI** runs checks and saves the tested build
 directories as the `workers-<SHA>` artifact. Every run runs the full checks;
@@ -221,6 +224,10 @@ wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/c
 
 From a staging Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
+Publish one stored ZIP to R2 and confirm the staging completed bucket shows
+`UploadPartCopy` operations in its R2 metrics for that minute and that
+control logged no `copying` warning; otherwise the job passed through the
+copy path without composing.
 Record the SHA, staging smoke, and release review before authorizing the SHA.
 Review any pending schema migration and rehearse its undo in isolation first.
 Keep the production gate closed for feature SHAs until the final cut.
@@ -581,7 +588,9 @@ copies the bytes without the Workers reading them. Downloads record the CRC-32
 of every 16 MiB part, and the member's checksum is combined from those values;
 only its unaligned ends, parts that cross a volume boundary and repaired
 volumes are read. The `PUBLISH_COMPOSE = "on"` variable in the Wrangler
-configuration turns it on; release a change to it like any other. It needs an
+configuration turns it on; release a change to it like any other. Deploys use
+`--keep-vars`, so an older build redeployed keeps the variable: set it to `off`
+to turn composition off. It needs an
 R2 API token with Object Read and Write on exactly the staging and completed
 buckets. Store its access key ID and secret access key as the
 `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets of the `production`

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Credentials are expanded below; never trace them.
+{ set +x; } 2>/dev/null
 
 : "${CLOUDFLARE_ACCOUNT_ID:?Configure the production Cloudflare account ID}"
 : "${CLOUDFLARE_API_TOKEN:?Configure the production Cloudflare API token}"
@@ -16,9 +18,9 @@ authorization="$(dirname "$0")/production-authorization.sh"
 # Composed publication's R2 S3 credentials are added to control's version as secrets.
 secrets=$(umask 077 && mktemp)
 trap 'rm -f -- "$secrets"' EXIT
-jq -n --arg account "$CLOUDFLARE_ACCOUNT_ID" --arg key "$R2_S3_ACCESS_KEY_ID" \
-  --arg secret "$R2_S3_SECRET_ACCESS_KEY" \
-  '{R2_S3_ACCOUNT_ID: $account, R2_S3_ACCESS_KEY_ID: $key, R2_S3_SECRET_ACCESS_KEY: $secret}' > "$secrets"
+# jq reads them from its environment, so they never appear in a process's arguments.
+jq -n '{R2_S3_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, R2_S3_ACCESS_KEY_ID: env.R2_S3_ACCESS_KEY_ID,
+  R2_S3_SECRET_ACCESS_KEY: env.R2_S3_SECRET_ACCESS_KEY}' > "$secrets"
 
 printf '## Production deployment\n\nRevision %s · attempt %s\n\n' \
   "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"

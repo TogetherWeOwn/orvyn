@@ -102,11 +102,12 @@ class ProductionAuthorization(unittest.TestCase):
                                f"runpy.run_path({__file__!r})['mock_command']({name!r}, sys.argv[1:])\n")
             command.chmod(0o700)
 
-    def run_script(self, script, mode="valid", revoke_after=None, **variables):
+    def run_script(self, script, mode="valid", revoke_after=None, trace=False, **variables):
         (self.state / "tag-mode").write_text(mode)
         (self.state / "writes").write_text("")
         env = self.env | variables | {"REVOKE_AFTER": str(revoke_after)}
-        return subprocess.run(["bash", OPS / script], env=env, text=True, capture_output=True)
+        return subprocess.run(["bash", *(["-x"] if trace else []), OPS / script], env=env, text=True,
+                              capture_output=True)
 
     def test_exact_release_can_verify_bundle_and_deploy(self):
         for script in ("production-authorization.sh", "tested-bundle.sh", "deploy.sh"):
@@ -124,6 +125,12 @@ class ProductionAuthorization(unittest.TestCase):
             "R2_S3_ACCOUNT_ID": "mock", "R2_S3_ACCESS_KEY_ID": "mock-key",
             "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
         })
+
+    def test_traced_deploy_does_not_print_the_credentials(self):
+        result = self.run_script("deploy.sh", trace=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for value in ("mock-key", "mock-secret"):
+            self.assertNotIn(value, result.stdout + result.stderr)
 
     def test_missing_composed_publication_credentials_stop_before_any_write(self):
         for variable in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY"):
