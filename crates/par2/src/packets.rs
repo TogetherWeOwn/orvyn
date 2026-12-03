@@ -47,12 +47,13 @@ pub struct File {
 }
 
 /// The file each filename describes across the recovery sets of one job.
-/// Verified and repaired files are kept by name, and archive volumes are
-/// grouped by name without ASCII case, so two descriptions sharing a name in
-/// either sense would let one output replace or absorb the other.
+/// Verified and repaired files are kept by name, so two descriptions sharing
+/// a name would let one output replace the other. Names the caller groups
+/// without ASCII case, such as archive volumes, also conflict when they
+/// differ only in case.
 #[derive(Debug, Default)]
 pub struct FileNames {
-    /// Descriptions by lowercased name.
+    /// Descriptions by name, lowercased where the caller folds case.
     described: BTreeMap<Vec<u8>, (Digest, Digest)>,
     /// Names exactly as the sets spell them.
     named: BTreeSet<Vec<u8>>,
@@ -60,19 +61,20 @@ pub struct FileNames {
 
 impl FileNames {
     /// Records each file's ID and whole-file MD5 under its name; false when a
-    /// name, ignoring ASCII case, already describes other contents, in this
-    /// set or an earlier one.
-    /// The ID covers only the name, length and first 16 KiB, so sets can
-    /// share an ID for files that differ after that.
-    pub fn claim(&mut self, files: &[File]) -> bool {
+    /// name already describes other contents, in this set or an earlier one.
+    /// `folded` names are compared without ASCII case. The ID covers only the
+    /// name, length and first 16 KiB, so sets can share an ID for files that
+    /// differ after that.
+    pub fn claim(&mut self, files: &[File], folded: impl Fn(&[u8]) -> bool) -> bool {
         files.iter().all(|file| {
             self.named.insert(file.name.clone());
+            let key = if folded(&file.name) {
+                file.name.to_ascii_lowercase()
+            } else {
+                file.name.clone()
+            };
             let described = (file.id, file.md5);
-            *self
-                .described
-                .entry(file.name.to_ascii_lowercase())
-                .or_insert(described)
-                == described
+            *self.described.entry(key).or_insert(described) == described
         })
     }
 

@@ -617,26 +617,34 @@ fn described(id: u8, md5: u8, name: &str) -> File {
 
 #[test]
 fn file_names_describe_one_file_across_sets() {
+    let exact = |_: &[u8]| false;
     let mut names = FileNames::default();
-    assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")]));
+    assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")], exact));
     // Another set describing the same file is fine.
-    assert!(names.claim(&[named(1, "a.bin")]));
+    assert!(names.claim(&[named(1, "a.bin")], exact));
     // A different file under a claimed name, in a later set or the same one.
-    assert!(!names.claim(&[named(3, "a.bin")]));
-    assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")]));
+    assert!(!names.claim(&[named(3, "a.bin")], exact));
+    assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")], exact));
     // The same ID with other contents past the first 16 KiB.
     let mut names = FileNames::default();
-    assert!(names.claim(&[described(1, 1, "a.bin")]));
-    assert!(!names.claim(&[described(1, 2, "a.bin")]));
+    assert!(names.claim(&[described(1, 1, "a.bin")], exact));
+    assert!(!names.claim(&[described(1, 2, "a.bin")], exact));
     assert!(names.contains(b"a.bin"));
     // A download spelled in another case can still be matched to a set's name.
     assert!(!names.contains(b"A.BIN"));
     assert!(!names.contains(b"b.bin"));
-    // Names that differ only in case group as one archive.
+    // Distinct files that differ only in case keep distinct outputs...
     let mut names = FileNames::default();
-    assert!(names.claim(&[described(1, 1, "Pack.7z")]));
-    assert!(names.claim(&[described(1, 1, "Pack.7z")]));
-    assert!(!names.claim(&[described(2, 2, "pack.7z")]));
+    assert!(names.claim(
+        &[described(1, 1, "Notes.txt"), described(2, 2, "notes.txt")],
+        exact
+    ));
+    // ...unless the caller groups those names without case.
+    let archive = |name: &[u8]| name.to_ascii_lowercase().ends_with(b".7z");
+    let mut names = FileNames::default();
+    assert!(names.claim(&[described(1, 1, "Pack.7z")], archive));
+    assert!(names.claim(&[described(1, 1, "Pack.7z")], archive));
+    assert!(!names.claim(&[described(2, 2, "pack.7z")], archive));
 }
 
 /// Fails every part copy and counts hash hops that ran on after one failed.
