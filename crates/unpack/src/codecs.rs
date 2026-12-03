@@ -569,6 +569,8 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
     let reader = split_zip::normalize(reader)?;
     let body_limit = reader.body_limit;
     let mut archive = open_normalized(reader)?;
+    // The normaliser and the ZIP library locate the directory independently.
+    let body_limit = body_limit.min(archive.central_directory_start());
     let mut members = Vec::new();
     let mut previous_end = 0;
     for index in 0..archive.len() {
