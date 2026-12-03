@@ -8,6 +8,7 @@ and records each resource in ``lease.json`` so ``retire`` can remove all of them
 after a crash.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -228,21 +229,40 @@ def _die_with(parent):
     return setup
 
 
-def _alive(pid, marker):
+def _started(pid):
+    """The process start time in clock ticks since boot, which tells a reused PID apart."""
     try:
-        return marker.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _alive(pid, marker, started=None):
+    try:
+        alive = marker.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
+    return alive and (started is None or _started(pid) == started)
 
 
 def _valid_for(files, margin):
-    """True when the certificate and key exist and the certificate is valid for at least ``margin``."""
+    """True when the certificate is valid for at least ``margin`` and belongs to the key.
+
+    lego writes the two files separately, so a request killed between the writes can leave
+    a new certificate beside the old key; such a pair is treated as missing.
+    """
     certificate, key = files
     if not (certificate.exists() and key.exists()):
         return False
     check = subprocess.run(["openssl", "x509", "-noout", "-checkend", str(int(margin.total_seconds())),
                             "-in", str(certificate)], capture_output=True, timeout=30)
-    return check.returncode == 0
+    if check.returncode != 0:
+        return False
+    try:
+        ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(certificate, key)
+    except (ssl.SSLError, OSError):
+        return False
+    return True
 
 
 def _sudo(*args):
@@ -263,7 +283,10 @@ class Lease:
         self.path = self.directory / "lease.json"
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.server = None
-        self.acme = Path(config["acme_path"]) if config.get("acme_path") else self.directory / "acme"
+        # The shared certificate needs one directory across runs; leases from before it
+        # kept their per-host certificate in the run directory.
+        self.acme = Path(config.get("acme_path") or Path.home() / ".local/state/prodproof/acme")
+        self.legacy_acme = Path(config["acme_path"]) if config.get("acme_path") else self.directory / "acme"
 
     def _save(self, **changes):
         self.state.update(changes)
@@ -324,16 +347,38 @@ class Lease:
         name = self.state["wildcard"]
         certificates = self.acme / "certificates"
         files = tuple(certificates / (name.replace("*", "_") + suffix) for suffix in (".crt", ".key"))
-        self.acme.mkdir(parents=True, exist_ok=True)
-        with (self.acme / "prodproof.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._lock():
             if not _valid_for(files, RENEW_BEFORE):
                 self._request(zone, name, files[0].stem, renew=files[0].exists())
                 if not _valid_for(files, RENEW_BEFORE):
                     raise RuntimeError(f"certificate for {name} is missing or expiring after the request")
         return files
 
+    @contextmanager
+    def _lock(self):
+        self.acme.mkdir(parents=True, exist_ok=True)
+        with (self.acme / "prodproof.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def _clear_challenge(self, zone):
+        """Remove the shared wildcard's ACME TXT records. Call only while holding the lock,
+        so no live request owns them."""
+        name = "_acme-challenge." + self.state["wildcard"].removeprefix("*.")
+        path = f"/zones/{zone}/dns_records"
+        query = path + "?" + urllib.parse.urlencode({"name": name, "type": "TXT"})
+        for record in self._zone_call(query):
+            if record["name"] == name and record["type"] == "TXT":
+                self._zone_call(f"{path}/{record['id']}", "DELETE")
+        if self._zone_call(query):
+            raise RuntimeError(f"DNS record {name} remains")
+        self._save(challenge=False)
+
     def _request(self, zone, name, cert_name, renew):
+        # A request killed earlier can have left its TXT record behind.
+        self._save(challenge=True)
+        self._clear_challenge(zone)
+        self._save(challenge=True)
         expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
         self._save(dns_token=True)
         token = self._zone_call("/user/tokens", "POST", {
@@ -352,7 +397,7 @@ class Lease:
                                           *(["--renew-force"] if renew else [])],
                                          env=env, stdout=log, stderr=subprocess.STDOUT,
                                          preexec_fn=_die_with(os.getpid()))
-                self._save(lego_pid=child.pid)
+                self._save(lego_pid=child.pid, lego_started=_started(child.pid))
                 try:
                     if child.wait(timeout=300):
                         raise subprocess.CalledProcessError(child.returncode, "lego run")
@@ -364,6 +409,7 @@ class Lease:
         finally:
             self.cloud.revoke_tokens(self.state["token_name"], user=True)
             self._save(dns_token=False)
+            self._clear_challenge(zone)
 
     def stats(self):
         return dict(self.server.stats) if self.server else {}
@@ -379,11 +425,11 @@ class Lease:
         if pid := self.state.get("lego_pid"):
             def provisioning():
                 # A certificate request still running would recreate what we are about to remove.
-                marker = self.state.get("wildcard", host)
-                if _alive(pid, marker):
+                marker, started = self.state.get("wildcard", host), self.state.get("lego_started")
+                if _alive(pid, marker, started):
                     os.kill(pid, signal.SIGKILL)
                 deadline = time.monotonic() + 10
-                while _alive(pid, marker):
+                while _alive(pid, marker, started):
                     if time.monotonic() > deadline:
                         raise RuntimeError("certificate request process did not stop")
                     time.sleep(0.5)
@@ -422,13 +468,19 @@ class Lease:
                         raise RuntimeError(f"DNS record {name} remains")
                 self._save(dns=False)
             steps.append(("dns", dns))
+        if self.state.get("challenge") and self.state.get("zone"):
+            def challenge():
+                # Under the lock no other run's request is live, so any record left is stale.
+                with self._lock():
+                    self._clear_challenge(self.state["zone"])
+            steps.append(("challenge", challenge))
         if self.state.get("certificate"):
             # Only leases from before the shared certificate own a per-host certificate.
             def certificate():
-                certificates = self.acme / "certificates"
+                certificates = self.legacy_acme / "certificates"
                 if (certificates / f"{host}.crt").exists():
                     with (self.directory / "revocation.log").open("wb") as log:
-                        subprocess.run([cfg["lego"], "certificates", "revoke", "--path", str(self.acme),
+                        subprocess.run([cfg["lego"], "certificates", "revoke", "--path", str(self.legacy_acme),
                                         "--cert.name", host, "--reason", "5"],
                                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
                 for suffix in (".key", ".crt", ".issuer.crt", ".json"):
@@ -438,7 +490,7 @@ class Lease:
         if self.state.get("credentials"):
             steps.append(("credentials", lambda: self._save(credentials=None)))
         for label, step in steps:
-            if label in ("dns", "certificate") and any(e.startswith("certificate request") for e in errors):
+            if label in ("dns", "challenge", "certificate") and any(e.startswith("certificate request") for e in errors):
                 errors.append(f"{label}: skipped while a certificate request may still be running")
                 continue
             try:

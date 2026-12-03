@@ -2,12 +2,14 @@
 
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import socket
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from zipfile import ZipFile
 
 import cloud
@@ -163,17 +165,24 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=
 
     class Cloud:
         def __init__(self):
-            self.tokens = []
+            self.tokens, self.records = [], {}
 
         def call(self, path, method="GET", body=None, account=True, retry=None):
-            self.tokens.append(body["name"])
-            return {"value": "scoped"}
+            if path == "/user/tokens":
+                self.tokens.append(body["name"])
+                return {"value": "scoped"}
+            if method == "DELETE":
+                self.records.pop(path.rsplit("/", 1)[1])
+                return {}
+            name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["name"][0]
+            return [dict(record, id=key) for key, record in self.records.items() if record["name"] == name]
 
         def revoke_tokens(self, name, user=False):
             self.tokens.remove(name)
 
     def lease(self, root, run):
-        lease = origin.Lease(self.cloud, {"lego": str(root / "lego"), "acme_path": str(root / "acme")}, root / run)
+        lease = origin.Lease(self.cloud, {"lego": str(root / "lego"), "acme_path": str(root / "acme"), "port": 1},
+                             root / run)
         lease._save(host=f"{run}.proof.example.test", token_name=f"proof DNS {run}",
                     wildcard="*.proof.example.test")
         return lease
@@ -208,6 +217,38 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=
             with self.assertRaises(RuntimeError):
                 self.lease(root, "e")._certificate("zone")
             self.assertEqual(self.cloud.tokens, [])
+
+    def test_a_mismatched_pair_or_stale_challenge_is_repaired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lego").write_text(self.LEGO)
+            (root / "lego").chmod(0o700)
+            (root / "days").write_text("90")
+            self.cloud = self.Cloud()
+            crt, key = self.lease(root, "a")._certificate("zone")
+            # A request killed between lego's two writes leaves a new certificate beside the old key.
+            self.lease(root, "b")._request("zone", "*.proof.example.test", "other", renew=False)
+            (crt.parent / "other.crt").replace(crt)
+            self.assertFalse(origin._valid_for((crt, key), origin.RENEW_BEFORE))
+            # A killed request also left its TXT record; the next request clears it first.
+            stale = {"name": "_acme-challenge.proof.example.test", "type": "TXT"}
+            self.cloud.records["old"] = stale
+            self.lease(root, "c")._certificate("zone")
+            self.assertTrue(origin._valid_for((crt, key), origin.RENEW_BEFORE))
+            self.assertEqual(self.cloud.records, {})
+            # Recovery of a lease that died mid-request clears it under the lock.
+            dead = self.lease(root, "d")
+            dead._save(zone="zone", challenge=True)
+            self.cloud.records["left"] = stale
+            self.assertEqual(origin.Lease(self.cloud, dead.config, root / "d").retire(), [])
+            self.assertEqual(self.cloud.records, {})
+
+    def test_a_reused_pid_is_not_taken_for_the_request(self):
+        started = origin._started(os.getpid())
+        self.assertIsNotNone(started)
+        marker = Path(f"/proc/{os.getpid()}/cmdline").read_bytes().split(b"\0")[0].decode()
+        self.assertTrue(origin._alive(os.getpid(), marker, started))
+        self.assertFalse(origin._alive(os.getpid(), marker, started + 1))
 
 
 class TriageTest(unittest.TestCase):
