@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use futures_util::future::{select, Either};
+use futures_util::{
+    future::{select, Either},
+    StreamExt, TryStreamExt,
+};
 use nzb_index::NzbDocument;
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
 use nzb_storage::{
@@ -64,6 +67,9 @@ const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
+/// File probes in flight while verification sorts parity from data, below
+/// the runtime's six open connections per invocation.
+const PROBES_IN_FLIGHT: usize = 6;
 /// Archives a job may publish early; each one reads the job's PAR2 indexes again.
 const MAX_EARLY_ARCHIVES: usize = 32;
 /// Volumes of a lone archive whose paths are checked in its publication step, which bounds
@@ -1202,17 +1208,29 @@ impl Pipeline {
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
-            for mut artifact in downloads {
-                if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
-                    continue;
-                }
-                if artifact.bytes != 0 {
-                    let staged = context.open(&artifact).await?;
+            // A journal query and a range read per file dominate jobs with
+            // many files when they run one at a time.
+            let probes: Vec<_> = futures_util::stream::iter(&downloads)
+                .map(async |artifact| {
+                    if artifact.bytes == 0 {
+                        return Ok(None);
+                    }
+                    let staged = context.open(artifact).await?;
                     let prefix = context
                         .store
                         .read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
                         .await
                         .map_err(storage_error)?;
+                    Ok::<_, worker::Error>(Some((staged, prefix)))
+                })
+                .buffered(PROBES_IN_FLIGHT)
+                .try_collect()
+                .await?;
+            for (mut artifact, probe) in downloads.into_iter().zip(probes) {
+                if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
+                    continue;
+                }
+                if let Some((staged, prefix)) = probe {
                     if let Some(key) = parity_key(&artifact.name, &prefix) {
                         let group = parity.entry(key).or_default();
                         group.volumes.push(staged);
