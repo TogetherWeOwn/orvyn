@@ -10,10 +10,10 @@ mod verify_stripes;
 pub mod workers;
 
 pub use packets::{probe_set_id, File, RecoverySet, SliceChecksum};
-pub use repair::{InlineExecutor, PartJob, RepairPlan, StripeExecutor, StripeJob};
+pub use repair::{InlineExecutor, PartJob, RepairPlan, Span, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
 pub use verify_stripes::{
-    DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
+    CheckedFile, DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
 };
 
 use nzb_storage::{part_range, RangeStore, StagedArtifact, StorageError};
@@ -48,11 +48,17 @@ const MAX_BLOCKS: usize = 32_768;
 const MAX_FILES: usize = 4_096;
 type Digest = [u8; 16];
 
+/// Reads per window range, in flight together; a lone range read mostly
+/// waits for its first byte. Small objects keep one read.
+const WINDOW_READS: u64 = 4;
+const MIN_WINDOW_READ: u64 = 1024 * 1024;
+
 struct Window<'a, S> {
     store: &'a S,
     artifact: &'a StagedArtifact,
+    /// Consecutive pieces of the current range, starting at `offset`.
     offset: u64,
-    buffer: Vec<u8>,
+    pieces: Vec<Vec<u8>>,
 }
 
 impl<'a, S: RangeStore> Window<'a, S> {
@@ -61,7 +67,7 @@ impl<'a, S: RangeStore> Window<'a, S> {
             store,
             artifact,
             offset: 0,
-            buffer: Vec::new(),
+            pieces: Vec::new(),
         }
     }
 
@@ -72,25 +78,39 @@ impl<'a, S: RangeStore> Window<'a, S> {
         if remaining == 0 {
             return Ok(&[]);
         }
-        if position < self.offset || position - self.offset >= self.buffer.len() as u64 {
+        let held: u64 = self.pieces.iter().map(|piece| piece.len() as u64).sum();
+        if position < self.offset || position - self.offset >= held {
             let (offset, length) = part_range(position, self.artifact.bytes());
-            self.buffer = Vec::new();
-            self.buffer = self
-                .store
-                .read_range(self.artifact.key(), offset, length)
+            self.pieces = Vec::new();
+            let piece = (length as u64).div_ceil(WINDOW_READS).max(MIN_WINDOW_READ);
+            let (store, key) = (self.store, self.artifact.key());
+            self.pieces =
+                futures_util::future::try_join_all((0..length as u64).step_by(piece as usize).map(
+                    |start| async move {
+                        let bytes = piece.min(length as u64 - start) as usize;
+                        let data = store.read_range(key, offset + start, bytes).await?;
+                        if data.len() != bytes {
+                            return Err(Error::from(StorageError::SizeMismatch {
+                                expected: bytes as u64,
+                                actual: data.len() as u64,
+                            }));
+                        }
+                        Ok(data)
+                    },
+                ))
                 .await?;
-            if self.buffer.len() != length {
-                return Err(StorageError::SizeMismatch {
-                    expected: length as u64,
-                    actual: self.buffer.len() as u64,
-                }
-                .into());
-            }
             self.offset = offset;
         }
-        let start = (position - self.offset) as usize;
-        let end = start + max.min(self.buffer.len() - start);
-        Ok(&self.buffer[start..end])
+        let mut start = position - self.offset;
+        for piece in &self.pieces {
+            if start < piece.len() as u64 {
+                let start = start as usize;
+                let end = start + max.min(piece.len() - start);
+                return Ok(&piece[start..end]);
+            }
+            start -= piece.len() as u64;
+        }
+        Err(Error::Invalid("object offset"))
     }
 
     async fn fill(&mut self, mut position: u64, mut out: &mut [u8]) -> Result<()> {

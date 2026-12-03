@@ -56,12 +56,16 @@ impl StripeExecutor for ServiceExecutor {
         Ok(bytes)
     }
 
-    async fn copy_part(&self, job: PartJob, cancel: &CancellationToken) -> Result<String> {
+    async fn copy_part(
+        &self,
+        job: PartJob,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<u32>)> {
         let body = self
             .call(PART_PATH, serde_json::to_string(&job), cancel)
             .await?;
         let reply: PartReply = serde_json::from_slice(&body).map_err(worker_error)?;
-        Ok(reply.etag)
+        Ok((reply.etag, reply.crc32))
     }
 }
 

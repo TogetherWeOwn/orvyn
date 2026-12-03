@@ -84,8 +84,9 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
         // All three missing blocks share one read of each of two intact
         // blocks and three parity blocks. Assembly then reads alpha's two
         // intact blocks around its rebuilt one, and beta's adjacent rebuilt
-        // blocks as one range. Each file's digests take one more read.
-        assert_eq!(ranges.reads.get(), 5 + 4 + 2);
+        // blocks as one range. Each file's digest reads the same ranges
+        // beside the copies.
+        assert_eq!(ranges.reads.get(), 5 + 4 + 4);
         assert_eq!(
             storage.get(fixed_alpha.key()).unwrap(),
             b"12345678abcdefghZ"
@@ -339,8 +340,8 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
             assert_eq!(storage.get(output[1].key()).unwrap(), second);
             // Each block spans six 192 KiB stripes with two parity reads
             // each. Assembly then reads each file's six interleaved stripes,
-            // and each file's digests take one more read.
-            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6 + 2);
+            // and each file's digest reads them again beside the copies.
+            assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6 + 2 * 6);
             Ok(())
         },
     ))
@@ -472,6 +473,133 @@ fn multi_part_repair_copies_intact_and_rebuilt_ranges_in_order() {
     .unwrap();
 }
 
+/// Repairs through the inline executor. `tamper` uploads every part with
+/// its first byte flipped, `quiet` copies report no checksum, and `legacy`
+/// hashes like a service that ignores spans.
+struct Copier<'a> {
+    storage: &'a support::Memory,
+    tamper: bool,
+    quiet: bool,
+    legacy: bool,
+}
+
+impl VerificationExecutor for Copier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        HashHops {
+            storage: self.storage,
+            legacy: self.legacy,
+            hops: Cell::new(0),
+        }
+        .verify(job, cancel)
+        .await
+    }
+}
+
+impl StripeExecutor for Copier<'_> {
+    async fn execute(&self, job: StripeJob, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        job.execute(self.storage, cancel).await
+    }
+
+    async fn copy_part(
+        &self,
+        job: PartJob,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<u32>)> {
+        use nzb_storage::{MultipartStore, RangeStore};
+
+        let (etag, crc32) = if self.tamper {
+            let mut bytes = Vec::new();
+            for span in &job.ranges {
+                bytes.extend(
+                    self.storage
+                        .read_range(&span.key, span.offset, span.length)
+                        .await?,
+                );
+            }
+            bytes[0] ^= 1;
+            let etag = self
+                .storage
+                .upload_part(&job.key, &job.upload_id, job.number, &bytes)
+                .await?;
+            (etag, crc32fast::hash(&bytes))
+        } else {
+            job.execute(self.storage, cancel).await?
+        };
+        Ok((etag, (!self.quiet).then_some(crc32)))
+    }
+}
+
+#[test]
+fn repaired_parts_must_hold_the_hashed_bytes() {
+    let block_size = 1024 * 1024 + 4;
+    let original: Vec<u8> = (0..9 * block_size + 777)
+        .map(|index| (index * 13 + index / 5003) as u8)
+        .collect();
+    let index = parity(block_size, &[(b"big!", &original)], 2);
+    let mut damaged = original.clone();
+    damaged[3 * block_size + 5] ^= 0x10;
+    // A short source makes a service that ignores spans read past its end.
+    damaged.truncate(damaged.len() - 1);
+    for (tamper, quiet, legacy) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let result = futures_executor::block_on(run_job(
+            &storage,
+            &storage,
+            "copies",
+            &cancel,
+            async |job| {
+                let index = job
+                    .stage("index", stream::iter([Ok(index.clone())]))
+                    .await?;
+                let source = job
+                    .stage("source", stream::iter([Ok(damaged.clone())]))
+                    .await?;
+                let volumes = [&index];
+                let set = RecoverySet::read(&storage, &volumes, &cancel)
+                    .await
+                    .unwrap();
+                let verified = set
+                    .verify(&storage, |_| Some(&source), &cancel)
+                    .await
+                    .unwrap();
+                let executor = Copier {
+                    storage: &storage,
+                    tamper,
+                    quiet,
+                    legacy,
+                };
+                let repaired = verified
+                    .repair_plan()
+                    .unwrap()
+                    .stage_files(&executor, &storage, job, &[(0, "big".into())], &cancel)
+                    .await;
+                Ok(repaired.map(|files| storage.get(files[0].key()).unwrap() == original))
+            },
+        ))
+        .unwrap();
+        if tamper {
+            assert!(
+                matches!(result, Err(Error::RepairChecksum)),
+                "tamper={tamper} quiet={quiet} legacy={legacy}"
+            );
+        } else {
+            assert!(result.unwrap(), "quiet={quiet} legacy={legacy}");
+        }
+    }
+}
+
 fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]) {
     use md5::{Digest as _, Md5};
 
@@ -554,6 +682,222 @@ fn parallel_verification_matches_local_verification() {
             assert_eq!(check.files()[alpha].complete, complete);
             assert_eq!(check.files()[alpha].complete, local.files()[alpha].complete);
             assert_eq!(executor.hashes.get(), 1);
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
+
+/// Runs verification jobs in-process and counts every request.
+struct CountingVerifier<'a> {
+    storage: &'a support::Memory,
+    jobs: Cell<usize>,
+}
+
+impl VerificationExecutor for CountingVerifier<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        self.jobs.set(self.jobs.get() + 1);
+        job.execute(self.storage, cancel).await
+    }
+}
+
+#[test]
+fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(&storage, &storage, "reuse", &cancel, async |job| {
+        let index = job
+            .stage("index", stream::iter([Ok(INDEX.to_vec())]))
+            .await?;
+        let damaged = job
+            .stage("damaged", stream::iter([Ok(b"12345678XXXXXXXxZ".to_vec())]))
+            .await?;
+        let intact = job
+            .stage("intact", stream::iter([Ok(b"12345678abcdefghZ".to_vec())]))
+            .await?;
+        let copy = job
+            .stage("copy", stream::iter([Ok(b"12345678abcdefghZ".to_vec())]))
+            .await?;
+        let volumes = [&index];
+        let set = RecoverySet::read(&storage, &volumes, &cancel)
+            .await
+            .unwrap();
+        let alpha = set
+            .files()
+            .iter()
+            .position(|file| file.name == b"alpha.bin")
+            .unwrap();
+        for (source, complete) in [(&damaged, false), (&intact, true)] {
+            let executor = CountingVerifier {
+                storage: &storage,
+                jobs: Cell::new(0),
+            };
+            let input = |name: &[u8]| (name == b"alpha.bin").then_some((source, None));
+            let first = set
+                .verify_parallel_reusing(&executor, input, &[], &cancel)
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            // Results cross a Workflow step as JSON.
+            let checked: Vec<CheckedFile> =
+                serde_json::from_str(&serde_json::to_string(&first.checked()).unwrap()).unwrap();
+            executor.jobs.set(0);
+            let again = set
+                .verify_parallel_reusing(&executor, input, &checked, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(executor.jobs.get(), 0);
+            assert_eq!(again.files()[alpha].complete, complete);
+            assert_eq!(again.files()[alpha].blocks, first.files()[alpha].blocks);
+
+            // Other staged bytes are checked again.
+            let other = set
+                .verify_parallel_reusing(
+                    &executor,
+                    |name| (name == b"alpha.bin").then_some((&copy, None)),
+                    &checked,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            assert!(other.files()[alpha].complete);
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
+
+#[test]
+fn whole_file_hash_reads_a_laid_out_file_across_objects() {
+    use md5::{Digest as _, Md5};
+    use verify_stripes::STRIPE_BYTES;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let data: Vec<u8> = (0..STRIPE_BYTES + 11).map(|i| (i % 251) as u8).collect();
+    let split = STRIPE_BYTES as usize - 5;
+    futures_executor::block_on(run_job(&storage, &storage, "spans", &cancel, async |job| {
+        let head = job
+            .stage("head", stream::iter([Ok(data[..split].to_vec())]))
+            .await?;
+        let tail = job
+            .stage(
+                "tail",
+                stream::iter([Ok([b"pad".as_slice(), &data[split..]].concat())]),
+            )
+            .await?;
+        let span = |key: &str, offset: u64, length: usize| Span {
+            key: key.into(),
+            offset,
+            length,
+        };
+        let job = |spans: Vec<Span>| VerificationJob::Hash {
+            key: head.key().into(),
+            length: data.len() as u64,
+            offset: 0,
+            state: None,
+            bytes: Some(2 * STRIPE_BYTES),
+            spans,
+        };
+        let whole = vec![
+            span(head.key(), 0, split),
+            span(tail.key(), 3, data.len() - split),
+        ];
+        let VerificationReply::Hash { digest, end, .. } =
+            job(whole).execute(&storage, &cancel).await.unwrap()
+        else {
+            panic!("expected a hash reply");
+        };
+        assert_eq!(digest, <[u8; 16]>::from(Md5::digest(&data)));
+        assert_eq!(end, Some(data.len() as u64));
+        // Spans must lay out exactly the hashed range.
+        let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
+        assert!(job(short).execute(&storage, &cancel).await.is_err());
+        Ok(())
+    }))
+    .unwrap();
+}
+
+/// Runs whole-file hash hops in-process. `legacy` answers like a service from
+/// before multi-stripe hops: it ignores the requested length and reports no end.
+struct HashHops<'a> {
+    storage: &'a support::Memory,
+    legacy: bool,
+    hops: Cell<usize>,
+}
+
+impl VerificationExecutor for HashHops<'_> {
+    async fn verify(
+        &self,
+        mut job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        self.hops.set(self.hops.get() + 1);
+        if let (true, VerificationJob::Hash { bytes, spans, .. }) = (self.legacy, &mut job) {
+            *bytes = None;
+            spans.clear();
+        }
+        Ok(match job.execute(self.storage, cancel).await? {
+            VerificationReply::Hash {
+                state,
+                digest,
+                prefix,
+                ..
+            } if self.legacy => VerificationReply::Hash {
+                state,
+                digest,
+                prefix,
+                end: None,
+                crc32: None,
+            },
+            reply => reply,
+        })
+    }
+}
+
+#[test]
+fn whole_file_hash_takes_long_hops_and_still_follows_older_services() {
+    use md5::{Digest as _, Md5};
+    use verify_stripes::STRIPE_BYTES;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let data: Vec<u8> = (0..2 * STRIPE_BYTES + 11)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let mut damaged = data.clone();
+    damaged[STRIPE_BYTES as usize + 7] ^= 1;
+    futures_executor::block_on(run_job(&storage, &storage, "hops", &cancel, async |job| {
+        let file = crate::File {
+            id: [0; 16],
+            name: b"long.bin".to_vec(),
+            length: data.len() as u64,
+            md5: Md5::digest(&data).into(),
+            first_16k_md5: Md5::digest(&data[..16 * 1024]).into(),
+            slices: Vec::new(),
+        };
+        let intact = job
+            .stage("intact", stream::iter([Ok(data.clone())]))
+            .await?;
+        let broken = job.stage("broken", stream::iter([Ok(damaged)])).await?;
+        for (legacy, hops) in [(false, 1), (true, 3)] {
+            for (artifact, complete) in [(&intact, true), (&broken, false)] {
+                let executor = HashHops {
+                    storage: &storage,
+                    legacy,
+                    hops: Cell::new(0),
+                };
+                let result = verify_stripes::verify_hash(&executor, artifact, &file, &cancel)
+                    .await
+                    .unwrap();
+                assert_eq!(result, complete);
+                assert_eq!(executor.hops.get(), hops);
+            }
         }
         Ok(())
     }))
@@ -700,7 +1044,7 @@ fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
                     })
                     .collect(),
             };
-            let etag = part.execute(&storage, &cancel).await.unwrap();
+            let (etag, _) = part.execute(&storage, &cancel).await.unwrap();
             storage
                 .complete(key, &upload, &[nzb_storage::Part { number: 1, etag }])
                 .await?;
