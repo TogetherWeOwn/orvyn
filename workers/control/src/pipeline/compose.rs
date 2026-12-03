@@ -176,6 +176,7 @@ pub(super) async fn publish(
     let target = Opening {
         store: &composer.store,
         source: &composer.source,
+        cancel,
         refused: Cell::new(false),
         began: Cell::new(false),
         sources: RefCell::new(Vec::new()),
@@ -259,6 +260,7 @@ async fn same_completed_bucket(composer: &Composer, completed: &R2Store) -> bool
 struct Opening<'a> {
     store: &'a S3Store<WorkerHttp<Direct>>,
     source: &'a S3Store<WorkerHttp<Direct>>,
+    cancel: &'a CancellationToken,
     refused: Cell<bool>,
     began: Cell<bool>,
     sources: RefCell<Vec<(String, String)>>,
@@ -290,12 +292,18 @@ impl MultipartStore for Opening<'_> {
     ) -> nzb_storage::Result<()> {
         let sources = self.sources.borrow().clone();
         for (source, etag) in sources {
+            if self.cancel.is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
             if self.source.head(&source).await?.as_deref() != Some(etag.as_str()) {
                 return Err(StorageError::Backend {
                     operation: "check composed sources",
                     message: "a staged volume changed while it was copied".into(),
                 });
             }
+        }
+        if self.cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
         }
         self.store.complete(key, upload_id, parts).await
     }

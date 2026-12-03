@@ -1059,13 +1059,13 @@ impl Pipeline {
         let single = file.upload.is_empty();
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
-        // The committed object's ETag, which ties the part CRCs to these exact bytes.
+        // The ETag returned by the completion that wrote these bytes, which ties the part CRCs
+        // to them. A file staged by a single put, or completed by an earlier attempt, has none.
         let mut etag = None;
         if single {
             match context.store.0.head(&key).await? {
                 Some(object) if object.size() == cursor.offset => {
                     landed = Some(object.uploaded().as_millis());
-                    etag = Some(object.etag());
                 }
                 Some(_) => return Err(error("staged file size does not match its checkpoint")),
                 // A single put always leaves an object, even for an empty file, so a missing
@@ -1111,7 +1111,6 @@ impl Pipeline {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
-                        etag = Some(object.etag());
                     }
                     _ => return Err(error("staged file size does not match its checkpoint")),
                 }
