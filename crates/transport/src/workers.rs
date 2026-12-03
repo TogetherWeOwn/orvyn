@@ -14,6 +14,9 @@ use futures_util::future::{select, Either};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use worker::js_sys::{self, ArrayBuffer, Reflect, Uint8Array};
+use worker::wasm_bindgen::{JsCast, JsValue};
+use worker::wasm_bindgen_futures::JsFuture;
 use worker::{Delay, SecureTransport, Socket};
 
 use crate::nntp::{self, Credentials, Limits, Request, Response};
@@ -88,6 +91,7 @@ pub struct ConnectionLimit {
     capacity: usize,
     cap: usize,
     peak: Cell<usize>,
+    byob_reads: bool,
 }
 
 impl ConnectionLimit {
@@ -98,7 +102,16 @@ impl ConnectionLimit {
             capacity,
             cap: capacity,
             peak: Cell::new(0),
+            byob_reads: false,
         }
+    }
+
+    /// Sockets opened under this limit read through a BYOB reader, which returns all
+    /// buffered bytes up to [`SOCKET_READ`] per read instead of 4 KiB chunks.
+    #[must_use]
+    pub fn with_byob_reads(mut self, enabled: bool) -> Self {
+        self.byob_reads = enabled;
+        self
     }
 
     /// Restrict this caller while sharing the same pool with other callers.
@@ -108,6 +121,7 @@ impl ConnectionLimit {
             capacity: self.capacity,
             cap: self.cap.min(usize::from(max.get())),
             peak: Cell::new(0),
+            byob_reads: self.byob_reads,
         }
     }
 
@@ -232,13 +246,27 @@ async fn open(
     limit: &ConnectionLimit,
 ) -> Result<OwnedSocket, Error> {
     let permit = limit.acquire()?;
-    let socket = Socket::builder()
-        .secure_transport(security)
-        .connect(endpoint.host.as_str(), endpoint.port)
-        .map_err(|_| Error::Socket)?;
-    let socket = OwnedSocket(Some((socket, permit)));
+    let (socket, reader) = if limit.byob_reads {
+        let raw = connect(endpoint, security).map_err(|_| Error::Socket)?;
+        // A stream without BYOB support keeps the socket's own reader.
+        let reader = raw
+            .readable()
+            .ok()
+            .and_then(|stream| ByobReader::new(&stream, SOCKET_READ).ok());
+        (Socket::from(raw), reader)
+    } else {
+        let socket = Socket::builder()
+            .secure_transport(security)
+            .connect(endpoint.host.as_str(), endpoint.port)
+            .map_err(|_| Error::Socket)?;
+        (socket, None)
+    };
+    let socket = OwnedSocket {
+        socket: Some((socket, permit)),
+        reader,
+    };
     socket
-        .0
+        .socket
         .as_ref()
         .unwrap()
         .0
@@ -246,6 +274,26 @@ async fn open(
         .await
         .map_err(|_| Error::Socket)?;
     Ok(socket)
+}
+
+/// Opens a TCP socket with the same options as `Socket::builder`, keeping the runtime
+/// object so the caller can lock its readable stream.
+fn connect(
+    endpoint: &Endpoint,
+    security: SecureTransport,
+) -> Result<worker::worker_sys::Socket, JsValue> {
+    let address = js_sys::Object::new();
+    Reflect::set(&address, &"hostname".into(), &endpoint.host.as_str().into())?;
+    Reflect::set(&address, &"port".into(), &endpoint.port.into())?;
+    let options = js_sys::Object::new();
+    Reflect::set(&options, &"allowHalfOpen".into(), &false.into())?;
+    let security = match security {
+        SecureTransport::On => "on",
+        SecureTransport::Off => "off",
+        SecureTransport::StartTls => "starttls",
+    };
+    Reflect::set(&options, &"secureTransport".into(), &security.into())?;
+    worker::worker_sys::connect(address.into(), options.into())
 }
 
 /// Tunnel to a caller-validated address and verify TLS against the original HTTPS host.
@@ -266,17 +314,21 @@ pub async fn proxied_https_stream(
 trait Stream: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
 
-struct OwnedSocket(Option<(Socket, OwnedSemaphorePermit)>);
+struct OwnedSocket {
+    socket: Option<(Socket, OwnedSemaphorePermit)>,
+    /// Reads the socket instead of its default reader when set.
+    reader: Option<ByobReader>,
+}
 
 impl OwnedSocket {
     fn io(&mut self) -> Pin<&mut Socket> {
-        Pin::new(&mut self.0.as_mut().unwrap().0)
+        Pin::new(&mut self.socket.as_mut().unwrap().0)
     }
 }
 
 impl Drop for OwnedSocket {
     fn drop(&mut self) {
-        if let Some((mut socket, permit)) = self.0.take() {
+        if let Some((mut socket, permit)) = self.socket.take() {
             worker::wasm_bindgen_futures::spawn_local(async move {
                 if socket.close().await.is_err() {
                     let _ = socket.closed().await;
@@ -293,7 +345,152 @@ impl AsyncRead for OwnedSocket {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.io().poll_read(cx, buf)
+        match &mut self.reader {
+            Some(reader) => Pin::new(reader).poll_read(cx, buf),
+            None => self.io().poll_read(cx, buf),
+        }
+    }
+}
+
+/// Largest read from a socket, matching the NNTP reader's buffer.
+pub const SOCKET_READ: u32 = 64 * 1024;
+
+/// Reads a byte stream through a BYOB reader into one reused buffer. The runtime's
+/// default reader returns at most 4 KiB per read, so a large body costs hundreds of
+/// promise round trips and copies per MiB. A BYOB read returns every byte already
+/// buffered, up to the requested length.
+pub struct ByobReader {
+    reader: web_sys::ReadableStreamByobReader,
+    chunk: u32,
+    /// The buffer returned by the last read, reused by the next one.
+    buffer: Option<ArrayBuffer>,
+    pending: Option<JsFuture>,
+    /// Bytes read but not yet returned, and how many of them were already returned.
+    filled: Option<(Uint8Array, u32)>,
+    done: bool,
+}
+
+impl ByobReader {
+    /// Locks `stream` for reads of at most `chunk` bytes. Fails without locking it when
+    /// the stream does not support BYOB reads.
+    pub fn new(stream: &web_sys::ReadableStream, chunk: u32) -> Result<Self, JsValue> {
+        let options = js_sys::Object::new();
+        Reflect::set(&options, &"mode".into(), &"byob".into())?;
+        let get_reader: js_sys::Function = Reflect::get(stream, &"getReader".into())?.dyn_into()?;
+        let reader = get_reader.call1(stream, &options)?.unchecked_into();
+        Ok(Self {
+            reader,
+            chunk: chunk.max(1),
+            buffer: None,
+            pending: None,
+            filled: None,
+            done: false,
+        })
+    }
+
+    /// Fills `output` completely, failing with `UnexpectedEof` if the stream ends first.
+    pub async fn read_exact(&mut self, output: &mut [u8]) -> io::Result<()> {
+        let mut buf = ReadBuf::new(output);
+        while buf.remaining() != 0 {
+            let before = buf.filled().len();
+            std::future::poll_fn(|cx| Pin::new(&mut *self).poll_read(cx, &mut buf)).await?;
+            if buf.filled().len() == before {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the stream has ended with no further bytes. Otherwise one byte is consumed.
+    pub async fn at_end(&mut self) -> io::Result<bool> {
+        let mut byte = [0];
+        let mut buf = ReadBuf::new(&mut byte);
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_read(cx, &mut buf)).await?;
+        Ok(buf.filled().is_empty())
+    }
+}
+
+fn js_error(error: JsValue) -> io::Error {
+    io::Error::other(error.dyn_ref::<js_sys::Error>().map_or_else(
+        || "stream read failed".to_owned(),
+        |error| String::from(error.message()),
+    ))
+}
+
+impl AsyncRead for ByobReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if let Some((view, start)) = this.filled.take() {
+                let room = u32::try_from(buf.remaining()).unwrap_or(u32::MAX);
+                let end = view.length().min(start.saturating_add(room));
+                let count = (end - start) as usize;
+                view.subarray(start, end)
+                    .copy_to(&mut buf.initialize_unfilled_to(count)[..count]);
+                buf.advance(count);
+                if end < view.length() {
+                    this.filled = Some((view, end));
+                } else {
+                    this.buffer = Some(view.buffer());
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.done || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let pending = match &mut this.pending {
+                Some(pending) => pending,
+                None => {
+                    let buffer = this
+                        .buffer
+                        .take()
+                        .unwrap_or_else(|| ArrayBuffer::new(this.chunk));
+                    let length = this
+                        .chunk
+                        .min(u32::try_from(buf.remaining()).unwrap_or(u32::MAX));
+                    let view = Uint8Array::new_with_byte_offset_and_length(&buffer, 0, length);
+                    this.pending.insert(JsFuture::from(
+                        this.reader.read_with_array_buffer_view(&view),
+                    ))
+                }
+            };
+            let result = match Pin::new(pending).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => result,
+            };
+            this.pending = None;
+            let result = result.map_err(js_error)?;
+            if Reflect::get(&result, &"done".into())
+                .map_err(js_error)?
+                .is_truthy()
+            {
+                this.done = true;
+                return Poll::Ready(Ok(()));
+            }
+            let view: Uint8Array = Reflect::get(&result, &"value".into())
+                .map_err(js_error)?
+                .dyn_into()
+                .map_err(js_error)?;
+            if view.length() == 0 {
+                this.buffer = Some(view.buffer());
+            } else {
+                this.filled = Some((view, 0));
+            }
+        }
+    }
+}
+
+impl Drop for ByobReader {
+    fn drop(&mut self) {
+        if !self.done {
+            // Tell the producer that no one will read the rest. The future handles the
+            // promise, whose rejection only means the stream already closed.
+            drop(JsFuture::from(self.reader.cancel()));
+        }
     }
 }
 
@@ -359,5 +556,98 @@ mod tests {
         assert!(one.acquire().is_ok());
         assert_eq!(one.peak(), 1);
         assert_eq!(another.peak(), 2);
+        assert!(
+            limit
+                .capped(NonZeroU16::MIN)
+                .with_byob_reads(true)
+                .byob_reads
+        );
+        let reading = limit.with_byob_reads(true);
+        assert!(reading.capped(NonZeroU16::MIN).byob_reads);
+    }
+
+    /// A stream that enqueues `chunks` of the given sizes, numbering bytes from zero, and
+    /// counts how often it was cancelled in `globalThis.cancelled`.
+    fn stream(kind: &str, chunks: &[u32]) -> web_sys::ReadableStream {
+        let body = format!(
+            "globalThis.cancelled = 0; let next = 0; const sizes = {chunks:?};
+            return new ReadableStream({{ {kind}
+                pull(controller) {{
+                    const size = sizes.shift();
+                    if (size === undefined) {{
+                        controller.close();
+                        // A pending BYOB read settles once its view is returned.
+                        return controller.byobRequest?.respond(0);
+                    }}
+                    controller.enqueue(Uint8Array.from({{ length: size }}, () => next++ & 255));
+                }},
+                cancel() {{ globalThis.cancelled++; }},
+            }});"
+        );
+        js_sys::Function::new_no_args(&body)
+            .call0(&JsValue::NULL)
+            .unwrap()
+            .unchecked_into()
+    }
+
+    fn cancelled() -> f64 {
+        Reflect::get(&js_sys::global(), &"cancelled".into())
+            .unwrap()
+            .as_f64()
+            .unwrap()
+    }
+
+    fn numbered(range: std::ops::Range<usize>) -> Vec<u8> {
+        range.map(|byte| byte as u8).collect()
+    }
+
+    #[wasm_bindgen_test]
+    async fn byob_reads_split_and_join_chunks() {
+        let mut reader = ByobReader::new(&stream("type: 'bytes',", &[7, 1, 300, 12]), 5).unwrap();
+        let mut first = [0; 3];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(first[..], numbered(0..3));
+        // Crosses chunk boundaries with reads no longer than the reader's chunk.
+        let mut middle = vec![0; 310];
+        reader.read_exact(&mut middle).await.unwrap();
+        assert_eq!(middle, numbered(3..313));
+        let mut rest = [0; 7];
+        reader.read_exact(&mut rest).await.unwrap();
+        assert_eq!(rest[..], numbered(313..320));
+        assert!(reader.at_end().await.unwrap());
+        assert!(reader.at_end().await.unwrap());
+        drop(reader);
+        assert_eq!(cancelled(), 0.0);
+    }
+
+    #[wasm_bindgen_test]
+    async fn byob_reads_report_truncation_and_extra_bytes() {
+        let mut reader = ByobReader::new(&stream("type: 'bytes',", &[4]), 64).unwrap();
+        let mut long = [0; 5];
+        assert_eq!(
+            reader.read_exact(&mut long).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let mut reader = ByobReader::new(&stream("type: 'bytes',", &[4, 4]), 64).unwrap();
+        let mut part = [0; 4];
+        reader.read_exact(&mut part).await.unwrap();
+        assert!(!reader.at_end().await.unwrap());
+    }
+
+    #[wasm_bindgen_test]
+    async fn byob_reader_cancels_an_unfinished_stream() {
+        let mut reader = ByobReader::new(&stream("type: 'bytes',", &[8, 8]), 64).unwrap();
+        let mut part = [0; 4];
+        reader.read_exact(&mut part).await.unwrap();
+        drop(reader);
+        assert_eq!(cancelled(), 1.0);
+    }
+
+    #[wasm_bindgen_test]
+    async fn streams_without_byob_support_stay_unlocked() {
+        let source = stream("", &[8]);
+        assert!(ByobReader::new(&source, 64).is_err());
+        assert!(!source.locked());
     }
 }

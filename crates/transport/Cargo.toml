@@ -21,6 +21,7 @@ webpki-roots = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 rustls-pki-types = { version = "1", features = ["web"], optional = true }
+web-sys = { version = "0.3", features = ["ReadableStream", "ReadableStreamByobReader"] }
 worker = "0.9"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

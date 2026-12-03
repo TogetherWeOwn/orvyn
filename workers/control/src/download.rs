@@ -459,8 +459,9 @@ impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
+            connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap())
+                .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
-            connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap()),
             in_flight: Rc::new(Cell::new(0)),
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
@@ -1251,26 +1252,55 @@ fn encode_batch(
 }
 
 struct BatchBody {
-    stream: worker::ByteStream,
+    stream: BodyStream,
     pending: Vec<u8>,
     offset: usize,
 }
 
+enum BodyStream {
+    Chunks(worker::ByteStream),
+    /// Reads each frame with as few runtime reads as the arriving bytes allow.
+    Byob(nzb_transport::workers::ByobReader),
+}
+
 impl BatchBody {
-    fn new(response: &mut Response) -> Result<Self> {
+    fn new(response: &mut Response, byob: bool) -> Result<Self> {
+        let reader = match response.body() {
+            worker::ResponseBody::Stream(stream) if byob => {
+                // A body without BYOB support falls back to its chunk stream.
+                nzb_transport::workers::ByobReader::new(stream, ARTICLE_BYTES as u32).ok()
+            }
+            _ => None,
+        };
+        let stream = match reader {
+            Some(reader) => BodyStream::Byob(reader),
+            None => BodyStream::Chunks(response.stream()?),
+        };
         Ok(Self {
-            stream: response.stream()?,
+            stream,
             pending: Vec::new(),
             offset: 0,
         })
     }
 
     async fn part(&mut self, length: usize) -> Result<Vec<u8>> {
+        let stream = match &mut self.stream {
+            BodyStream::Byob(reader) => {
+                let mut part = vec![0; length];
+                return match reader.read_exact(&mut part).await {
+                    Ok(()) => Ok(part),
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        Err(error("truncated article batch"))
+                    }
+                    Err(_) => Err(error("article batch read failed")),
+                };
+            }
+            BodyStream::Chunks(stream) => stream,
+        };
         let mut part = Vec::new();
         while part.len() < length {
             if self.offset == self.pending.len() {
-                self.pending = self
-                    .stream
+                self.pending = stream
                     .next()
                     .await
                     .ok_or_else(|| error("truncated article batch"))??;
@@ -1308,7 +1338,17 @@ impl BatchBody {
         if self.offset != self.pending.len() {
             return Err(error("unexpected article data"));
         }
-        while let Some(chunk) = self.stream.next().await {
+        let stream = match &mut self.stream {
+            BodyStream::Byob(reader) => {
+                return match reader.at_end().await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(error("unexpected article data")),
+                    Err(_) => Err(error("article batch read failed")),
+                };
+            }
+            BodyStream::Chunks(stream) => stream,
+        };
+        while let Some(chunk) = stream.next().await {
             if !chunk?.is_empty() {
                 return Err(error("unexpected article data"));
             }
@@ -1436,7 +1476,7 @@ async fn fetch_batch(
     if batch.stat && !raw {
         return Err(error("article availability response is missing"));
     }
-    let mut payload = BatchBody::new(&mut result)?;
+    let mut payload = BatchBody::new(&mut result, source.byob)?;
     let (envelope, mut bodies) = if raw {
         let (envelope, bodies, counters) = decode_batch(&mut payload, ids.len()).await?;
         if !batch.stat {
@@ -1565,6 +1605,8 @@ struct ArticleSource<'a> {
     share: u32,
     /// Batches go straight to the provider object instead of through the Articles Worker.
     providers: bool,
+    /// Batch bodies are read through a BYOB reader.
+    byob: bool,
 }
 
 /// Whether downloads are paused or held to a speed limit now. Paced jobs download one file
@@ -2218,6 +2260,7 @@ impl<'a> ArticleSource<'a> {
             share: 1,
             providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())
                 .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null()),
+            byob: crate::runtime::byob_reads(env),
         })
     }
 }
