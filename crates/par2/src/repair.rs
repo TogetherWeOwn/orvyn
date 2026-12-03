@@ -20,6 +20,9 @@ const TERMS_PER_JOB: usize = 128;
 /// stays near 20 MiB: at most 4 MiB of stripe output or an 8 MiB part, plus
 /// its reads in flight.
 const IN_FLIGHT: usize = 4;
+/// Part copies are I/O-bound and stream at most four 1 MiB ranges each, so
+/// assembly keeps more of them in flight than the compute-bound stripes.
+const PARTS_IN_FLIGHT: usize = 16;
 const OUTPUTS_PER_JOB: usize = 32;
 const MIN_STRIPE_BYTES: usize = 64 * 1024;
 const MAX_STRIPE_BYTES: usize = 1024 * 1024;
@@ -700,7 +703,7 @@ impl<'a> RepairPlan<'a> {
                     name,
                     file.length,
                     part_bytes as usize,
-                    IN_FLIGHT,
+                    PARTS_IN_FLIGHT,
                     |key, upload_id, number, offset, length| {
                         let end = offset + length as u64;
                         let first = starts.partition_point(|&start| start <= offset) - 1;
