@@ -48,30 +48,19 @@ pub struct File {
 
 /// The file each filename describes across the recovery sets of one job.
 /// Verified and repaired files are kept by name, so two descriptions sharing
-/// a name would let one output replace the other. Names the caller groups
-/// without ASCII case, such as archive volumes, also conflict when they
-/// differ only in case.
+/// a name would let one output replace the other.
 #[derive(Debug, Default)]
-pub struct FileNames {
-    /// Descriptions by name, lowercased where the caller folds case.
-    described: BTreeMap<Vec<u8>, (Digest, Digest)>,
-}
+pub struct FileNames(BTreeMap<Vec<u8>, (Digest, Digest)>);
 
 impl FileNames {
     /// Records each file's ID and whole-file MD5 under its name; false when a
     /// name already describes other contents, in this set or an earlier one.
-    /// `folded` names are compared without ASCII case. The ID covers only the
-    /// name, length and first 16 KiB, so sets can share an ID for files that
-    /// differ after that.
-    pub fn claim(&mut self, files: &[File], folded: impl Fn(&[u8]) -> bool) -> bool {
+    /// The ID covers only the name, length and first 16 KiB, so sets can
+    /// share an ID for files that differ after that.
+    pub fn claim(&mut self, files: &[File]) -> bool {
         files.iter().all(|file| {
-            let key = if folded(&file.name) {
-                file.name.to_ascii_lowercase()
-            } else {
-                file.name.clone()
-            };
             let described = (file.id, file.md5);
-            *self.described.entry(key).or_insert(described) == described
+            *self.0.entry(file.name.clone()).or_insert(described) == described
         })
     }
 }

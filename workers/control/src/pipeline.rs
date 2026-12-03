@@ -1294,12 +1294,7 @@ impl Pipeline {
                     }
                     Err(err) => return Err(error(err.to_string())),
                 };
-                // Archive volumes group without ASCII case.
-                let grouped = |name: &[u8]| {
-                    std::str::from_utf8(name)
-                        .is_ok_and(|name| archive_volume(&name.to_ascii_lowercase()).is_some())
-                };
-                if !claimed.claim(set.files(), grouped) {
+                if !claimed.claim(set.files()) {
                     return failed::unrepairable(
                         "PAR2 names two different files the same",
                         policy.retain_failed_output,

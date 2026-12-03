@@ -617,30 +617,46 @@ fn described(id: u8, md5: u8, name: &str) -> File {
 
 #[test]
 fn file_names_describe_one_file_across_sets() {
-    let exact = |_: &[u8]| false;
     let mut names = FileNames::default();
-    assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")], exact));
+    assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")]));
     // Another set describing the same file is fine.
-    assert!(names.claim(&[named(1, "a.bin")], exact));
+    assert!(names.claim(&[named(1, "a.bin")]));
     // A different file under a claimed name, in a later set or the same one.
-    assert!(!names.claim(&[named(3, "a.bin")], exact));
-    assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")], exact));
+    assert!(!names.claim(&[named(3, "a.bin")]));
+    assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")]));
     // The same ID with other contents past the first 16 KiB.
     let mut names = FileNames::default();
-    assert!(names.claim(&[described(1, 1, "a.bin")], exact));
-    assert!(!names.claim(&[described(1, 2, "a.bin")], exact));
-    // Distinct files that differ only in case keep distinct outputs...
+    assert!(names.claim(&[described(1, 1, "a.bin")]));
+    assert!(!names.claim(&[described(1, 2, "a.bin")]));
+    // Distinct files that differ only in case keep distinct outputs.
     let mut names = FileNames::default();
-    assert!(names.claim(
-        &[described(1, 1, "Notes.txt"), described(2, 2, "notes.txt")],
-        exact
-    ));
-    // ...unless the caller groups those names without case.
-    let archive = |name: &[u8]| name.to_ascii_lowercase().ends_with(b".7z");
-    let mut names = FileNames::default();
-    assert!(names.claim(&[described(1, 1, "Pack.7z")], archive));
-    assert!(names.claim(&[described(1, 1, "Pack.7z")], archive));
-    assert!(!names.claim(&[described(2, 2, "pack.7z")], archive));
+    assert!(names.claim(&[described(1, 1, "Notes.txt"), described(2, 2, "notes.txt")]));
+}
+
+/// `index` with one file's whole-file MD5 replaced. Its file ID, set ID and
+/// slice checksums are unchanged: the ID covers only the name, length and
+/// first 16 KiB.
+fn with_file_md5(index: &[u8], name: &[u8], md5: [u8; 16]) -> Vec<u8> {
+    use md5::{Digest as _, Md5};
+
+    let mut index = index.to_vec();
+    let mut at = 0;
+    while at + 64 <= index.len() {
+        assert_eq!(&index[at..at + 8], b"PAR2\0PKT");
+        let length = u64::from_le_bytes(index[at + 8..at + 16].try_into().unwrap()) as usize;
+        let body = at + 64..at + length;
+        let padded = index.get(body.start + 56..body.end).unwrap_or_default();
+        if &index[at + 48..at + 64] == b"PAR 2.0\0FileDesc"
+            && padded.starts_with(name)
+            && padded[name.len()..].iter().all(|byte| *byte == 0)
+        {
+            index[body.start + 16..body.start + 32].copy_from_slice(&md5);
+            let digest = Md5::digest(&index[at + 32..body.end]);
+            index[at + 16..at + 32].copy_from_slice(&digest);
+        }
+        at = body.end;
+    }
+    index
 }
 
 /// Fails every part copy and counts hash hops that ran on after one failed.
@@ -905,6 +921,26 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
                 .unwrap();
             assert!(executor.jobs.get() > 0);
             assert_eq!(described.files()[alpha].complete, complete);
+            executor.jobs.set(0);
+
+            // Another index that differs only in the whole-file MD5 gives
+            // another description, so the same staged object is checked
+            // again and no longer matches.
+            let edited = with_file_md5(INDEX, b"alpha.bin", [0x5a; 16]);
+            let edited_index = job
+                .stage(&format!("edited-{complete}"), stream::iter([Ok(edited)]))
+                .await?;
+            let edited_volumes = [&edited_index];
+            let edited_set = RecoverySet::read(&storage, &edited_volumes, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(edited_set.files()[alpha].id, set.files()[alpha].id);
+            let fresh = edited_set
+                .verify_parallel_reusing(&executor, input, &checked, &cancel)
+                .await
+                .unwrap();
+            assert!(executor.jobs.get() > 0);
+            assert!(!fresh.files()[alpha].complete);
             executor.jobs.set(0);
 
             // Other staged bytes are checked again.
