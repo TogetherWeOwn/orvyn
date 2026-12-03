@@ -7,7 +7,7 @@ mod output_paths;
 mod rar5;
 mod window;
 
-use std::{collections::BTreeSet, io, ops::AsyncFnMut, pin::pin};
+use std::{collections::BTreeSet, future::Future, io, ops::AsyncFnMut, pin::pin, pin::Pin};
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::{
@@ -15,8 +15,8 @@ use futures_util::{
     stream, StreamExt,
 };
 use nzb_storage::{
-    ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, RangeStore,
-    StagedArtifact, StagingJob, StagingStore, StorageError,
+    part_range, ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore,
+    RangeStore, StagedArtifact, StagingJob, StagingStore, StorageError,
 };
 
 use bridge::Event;
@@ -216,6 +216,8 @@ pub async fn opaque_rar_sets<B: RangeStore>(
         receiver,
         cancel,
         pool: None::<&()>,
+        ahead: None,
+        last_read: None,
     };
     let Event::Done(result) = events.next().await? else {
         return Err(Error::Runtime);
@@ -260,6 +262,8 @@ async fn archive_events<'a, B: RangeStore, P: WindowPool>(
         receiver,
         cancel,
         pool,
+        ahead: None,
+        last_read: None,
     })
 }
 
@@ -286,6 +290,8 @@ pub async fn catalog_paths(
         receiver,
         cancel,
         pool: None::<&()>,
+        ahead: None,
+        last_read: None,
     };
     let Event::Done(result) = events.next().await? else {
         return Err(Error::Runtime);
@@ -459,6 +465,8 @@ pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal
         receiver,
         cancel,
         pool: Some(pool),
+        ahead: None,
+        last_read: None,
     };
     write_output(events, prefix, async |key: &str, size, output| {
         stage_entry(job, key, size, output).await
@@ -594,26 +602,114 @@ struct Events<'a, S, P, V> {
     receiver: mpsc::UnboundedReceiver<Event>,
     cancel: &'a CancellationToken,
     pool: Option<&'a P>,
+    // The range after a sequential read, fetched while the codec decodes.
+    ahead: Option<Ahead<'a>>,
+    // Volume and end offset of the last plain read.
+    last_read: Option<(usize, u64)>,
 }
 
-impl<S: RangeStore, P: WindowPool, V: Volumes> Events<'_, S, P, V> {
+type RangeRead<'a> = Pin<Box<dyn Future<Output = nzb_storage::Result<Vec<u8>>> + 'a>>;
+
+struct Ahead<'a> {
+    volume: usize,
+    offset: u64,
+    length: usize,
+    read: RangeRead<'a>,
+    bytes: Option<nzb_storage::Result<Vec<u8>>>,
+}
+
+impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
+    /// Wait for the codec's next request while any read-ahead completes.
+    async fn receive(&mut self) -> Result<Event> {
+        loop {
+            let pending = self.ahead.as_mut().filter(|ahead| ahead.bytes.is_none());
+            let event = match pending {
+                Some(ahead) => {
+                    let incoming = select(self.receiver.next(), ahead.read.as_mut());
+                    match select(pin!(self.cancel.cancelled()), incoming).await {
+                        Either::Left(_) => return Err(StorageError::Cancelled.into()),
+                        Either::Right((Either::Left((event, _)), _)) => event,
+                        Either::Right((Either::Right((bytes, _)), _)) => {
+                            ahead.bytes = Some(bytes);
+                            continue;
+                        }
+                    }
+                }
+                None => match select(pin!(self.cancel.cancelled()), self.receiver.next()).await {
+                    Either::Left(_) => return Err(StorageError::Cancelled.into()),
+                    Either::Right((event, _)) => event,
+                },
+            };
+            return event.ok_or(Error::Runtime);
+        }
+    }
+
+    async fn read(&mut self, volume: usize, offset: u64, length: usize) -> Result<Vec<u8>> {
+        let ahead = self
+            .ahead
+            .take()
+            .filter(|ahead| (ahead.volume, ahead.offset, ahead.length) == (volume, offset, length));
+        let sequential = self.last_read == Some((volume, offset));
+        self.last_read = Some((volume, offset + length as u64));
+        let bytes = match ahead {
+            Some(Ahead {
+                bytes: Some(Ok(bytes)),
+                ..
+            }) => bytes,
+            Some(Ahead {
+                read, bytes: None, ..
+            }) => match select(pin!(self.cancel.cancelled()), read).await {
+                Either::Left(_) => return Err(StorageError::Cancelled.into()),
+                // Retry a failed speculative read on demand.
+                Either::Right((Ok(bytes), _)) => bytes,
+                Either::Right((Err(_), _)) => self.read_now(volume, offset, length).await?,
+            },
+            _ => self.read_now(volume, offset, length).await?,
+        };
+        if sequential {
+            let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+            let next = offset + length as u64;
+            let (start, length) = part_range(next, size);
+            if start == next && length > 0 {
+                let (store, key) = (self.store, key.to_owned());
+                self.ahead = Some(Ahead {
+                    volume,
+                    offset: start,
+                    length,
+                    read: Box::pin(async move { store.read_range(&key, start, length).await }),
+                    bytes: None,
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn read_now(&mut self, volume: usize, offset: u64, length: usize) -> Result<Vec<u8>> {
+        let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
+        if offset > size || length as u64 > size - offset {
+            return Err(Error::Invalid("range exceeds archive volume"));
+        }
+        match select(
+            pin!(self.cancel.cancelled()),
+            pin!(self.store.read_range(key, offset, length)),
+        )
+        .await
+        {
+            Either::Left(_) => Err(StorageError::Cancelled.into()),
+            Either::Right((bytes, _)) => Ok(bytes?),
+        }
+    }
+
     async fn next(&mut self) -> Result<Event> {
         loop {
-            let event = match select(pin!(self.cancel.cancelled()), self.receiver.next()).await {
-                Either::Left(_) => return Err(StorageError::Cancelled.into()),
-                Either::Right((event, _)) => event.ok_or(Error::Runtime)?,
-            };
+            let event = self.receive().await?;
             match event {
                 Event::VolumeSize(volume, reply) => {
                     let (_, size) = locate(&mut self.volumes, self.cancel, volume).await?;
                     let _ = reply.send(Ok(size));
                 }
                 Event::Read(volume, offset, length, reply) => {
-                    let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
-                    if offset > size || length as u64 > size - offset {
-                        return Err(Error::Invalid("range exceeds archive volume"));
-                    }
-                    let bytes = self.store.read_range(key, offset, length).await?;
+                    let bytes = self.read(volume, offset, length).await?;
                     let _ = reply.send(Ok(bytes));
                 }
                 Event::ReadAhead(first, second, reply) => {

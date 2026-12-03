@@ -14,11 +14,14 @@ use crate::{
     bridge::{self, Bridge, Event},
     codecs,
     input::Reader,
-    validate_path, window, Error, Events, Result, Volumes, WindowPool, MAX_VOLUMES, OUTPUT_CHUNK,
+    validate_path, window, Error, Events, Result, Volumes, WindowPool, MAX_VOLUMES,
 };
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, PART_SIZE};
 
 const SLICE_BYTES: u64 = 64 * 1024 * 1024;
+const SLICE_CACHE_PAGES: usize = 8;
+// Each chunk suspends the decoder once to hand output to the multipart writer.
+const OUTPUT_CHUNK: usize = 1024 * 1024;
 const MIN_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -141,6 +144,8 @@ pub(crate) async fn catalog_member<B: RangeStore>(
         receiver,
         cancel,
         pool: None::<&()>,
+        ahead: None,
+        last_read: None,
     };
     match events.next().await? {
         Event::Rar5Catalog(catalog) => Ok(catalog),
@@ -271,6 +276,8 @@ pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
         receiver,
         cancel,
         pool: Some(pool),
+        ahead: None,
+        last_read: None,
     };
     loop {
         match events.next().await? {
@@ -314,7 +321,13 @@ fn decode(
         verified: verified_input,
         crc: Hasher::new_with_initial(input_crc32),
     };
-    let allocator = window::RarAllocator(window::factory(bridge.clone(), batches));
+    // The resumable extractor decodes a single member, so its one window can
+    // use a larger page cache than the per-coder default.
+    let allocator = window::RarAllocator(window::factory_with_pages(
+        bridge.clone(),
+        batches,
+        Some(SLICE_CACHE_PAGES),
+    ));
     let mut limits = Limits::default();
     limits.max_dict_size = 0;
     let limits = limits

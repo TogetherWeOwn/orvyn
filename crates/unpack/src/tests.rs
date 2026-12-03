@@ -318,6 +318,78 @@ fn reads_stored_rar_volumes_concurrently_and_verifies_in_archive_order() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn prefetches_the_next_range_of_a_sequential_read() {
+    use futures_util::FutureExt;
+    use std::cell::RefCell;
+
+    struct LoggedRanges<'a> {
+        storage: &'a support::Memory,
+        started: RefCell<Vec<u64>>,
+    }
+
+    impl RangeStore for LoggedRanges<'_> {
+        async fn read_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            self.started.borrow_mut().push(offset);
+            self.storage.read_range(key, offset, len).await
+        }
+    }
+
+    const RANGE: usize = nzb_storage::MAX_RANGE_BYTES;
+    futures_executor::block_on(async {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(&storage, &storage, "prefetch", &cancel, async |job| {
+            let bytes: Vec<u8> = (0..4 * RANGE + 7).map(|i| (i % 251) as u8).collect();
+            let volume = job
+                .stage("volume", stream::iter([Ok(bytes.clone())]))
+                .await?;
+            let store = LoggedRanges {
+                storage: &storage,
+                started: RefCell::default(),
+            };
+            let (sender, receiver) = futures_channel::mpsc::unbounded();
+            let volumes = [&volume];
+            let mut events = Events {
+                store: &store,
+                volumes: &volumes[..],
+                receiver,
+                cancel: &cancel,
+                pool: None::<&()>,
+                ahead: None,
+                last_read: None,
+            };
+            for (index, offset) in [0, RANGE, 2 * RANGE, 4 * RANGE].into_iter().enumerate() {
+                let length = if index == 3 { 7 } else { RANGE };
+                let (reply, read) = futures_channel::oneshot::channel();
+                sender
+                    .unbounded_send(Event::Read(0, offset as u64, length, reply))
+                    .unwrap();
+                // Serve the read, then wait for the codec's next request.
+                assert!(events.next().now_or_never().is_none());
+                let read = read.await.unwrap().unwrap();
+                assert_eq!(read, bytes[offset..offset + length]);
+            }
+            // The second sequential read starts the third while the codec
+            // decodes, and the third starts the fourth, which the final
+            // out-of-order read discards.
+            assert_eq!(
+                *store.started.borrow(),
+                [0, RANGE, 2 * RANGE, 3 * RANGE, 4 * RANGE].map(|offset| offset as u64)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn encrypted_archives_extract_via_ranges() {
     futures_executor::block_on(extract_encrypted_archives());
 }
@@ -739,4 +811,133 @@ fn extracts_paged_rar_and_seven_zip_dictionaries() {
         ))
         .unwrap();
     }
+}
+
+/// Profile the resumable RAR5 path over local volumes:
+/// `RAR5_PROBE_DIR=/path cargo test --release -p nzb-unpack rar5_probe -- --ignored --nocapture`
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore]
+fn rar5_probe() {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        io,
+        time::Instant,
+    };
+
+    #[derive(Default)]
+    struct Pool {
+        pages: RefCell<HashMap<usize, Vec<u8>>>,
+        reads: Cell<usize>,
+        fragment_calls: Cell<usize>,
+        fragments: Cell<usize>,
+        single: Cell<usize>,
+        writes: Cell<usize>,
+    }
+
+    impl WindowPool for Pool {
+        fn batches_reads(&self) -> bool {
+            std::env::var("RAR5_PROBE_UNBATCHED").is_err()
+        }
+
+        async fn read(&self, _: u32, page: usize) -> io::Result<Vec<u8>> {
+            self.reads.set(self.reads.get() + 1);
+            self.pages
+                .borrow()
+                .get(&page)
+                .cloned()
+                .ok_or_else(|| io::Error::other("missing page"))
+        }
+
+        async fn read_fragments(&self, _: u32, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+            self.fragment_calls.set(self.fragment_calls.get() + 1);
+            if indices.len() == 1 {
+                self.single.set(self.single.get() + 1);
+            }
+            self.fragments.set(self.fragments.get() + indices.len());
+            let per = nzb_window::PAGE_BYTES / nzb_window::FRAGMENT_BYTES;
+            let pages = self.pages.borrow();
+            indices
+                .iter()
+                .map(|&index| {
+                    let page = pages
+                        .get(&(index / per))
+                        .ok_or_else(|| io::Error::other("missing page"))?;
+                    let start = index % per * nzb_window::FRAGMENT_BYTES;
+                    Ok(page[start..start + nzb_window::FRAGMENT_BYTES].to_vec())
+                })
+                .collect()
+        }
+
+        async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+            self.writes.set(self.writes.get() + 1);
+            self.pages.borrow_mut().insert(page, bytes);
+            Ok(())
+        }
+
+        async fn release(&self, _: u32) {}
+    }
+
+    let Ok(dir) = std::env::var("RAR5_PROBE_DIR") else {
+        return;
+    };
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rar"))
+        .collect();
+    paths.sort();
+    let storage = support::Memory::default();
+    let pool = Pool::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(&storage, &storage, "probe", &cancel, async |job| {
+        let mut volumes = Vec::new();
+        for path in &paths {
+            let bytes = std::fs::read(path).unwrap();
+            volumes.push(job.stage(&path.file_name().unwrap().to_string_lossy(), stream::iter([Ok(bytes)])).await?);
+        }
+        let refs: Vec<_> = volumes.iter().collect();
+        let member = crate::rar5::catalog_member(&storage, &refs, &cancel, 0)
+            .await
+            .unwrap()
+            .expect("checkpointable member");
+        let started = Instant::now();
+        let mut progress = None;
+        let mut crc = crc32fast::Hasher::new();
+        let mut slices = 0;
+        loop {
+            let slice = Instant::now();
+            let next = decode_rar5_range(&storage, &cancel, &pool, member.clone(), progress, async |bytes| {
+                crc.update(&bytes);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            slices += 1;
+            eprintln!(
+                "slice {slices}: {} bytes {:.3}s reads={} fragment_calls={} single={} fragments={} writes={}",
+                next.output_bytes,
+                slice.elapsed().as_secs_f64(),
+                pool.reads.get(),
+                pool.fragment_calls.get(),
+                pool.single.get(),
+                pool.fragments.get(),
+                pool.writes.get()
+            );
+            if next.finished() {
+                let seconds = started.elapsed().as_secs_f64();
+                eprintln!(
+                    "done {} bytes in {seconds:.3}s = {:.1} MB/s crc={:08x}",
+                    next.output_bytes,
+                    next.output_bytes as f64 / seconds / 1e6,
+                    crc.clone().finalize()
+                );
+                break;
+            }
+            progress = Some(next);
+        }
+        Ok(())
+    }))
+    .unwrap();
 }

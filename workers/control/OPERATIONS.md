@@ -347,7 +347,10 @@ Workers AI decision model.
 For a failed or partial deployment, use the run summary and Cloudflare's
 Deployments tab to identify the services that changed. If the previous Worker
 versions support the current schema, use Cloudflare version rollback on the
-affected services and verify authenticated health. If a migration needs an
+affected services and verify authenticated health. Versions before the 4 KiB
+dictionary rows cannot read pages a newer version wrote. After rolling back
+past that change, a large RAR5 extraction that is still in progress fails its
+next slice. Retry that job after the rollback. If a migration needs an
 undo, pause writers and use the rehearsed recovery procedure and the recorded
 bookmark. Time Travel replaces data written after the bookmark, so reconcile
 that data before restoring. Recheck the queue, service bindings and API after

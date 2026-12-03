@@ -7,19 +7,25 @@ use std::{
 };
 
 use futures_util::{lock::Mutex, stream, StreamExt, TryStreamExt};
-use js_sys::Uint8Array;
+use js_sys::{Function, Promise, Reflect, Uint8Array};
 use nzb_core::observability;
 #[cfg(not(feature = "articles-worker"))]
 use nzb_core::observability::Observation;
 use nzb_unpack::WindowPool;
 use nzb_window::{FRAGMENT_BYTES, MAX_FRAGMENTS, MAX_WINDOW_BYTES, PAGE_BYTES};
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Method, ObjectNamespace, Request, RequestInit, Response, Result, State, Stub};
 
 use crate::{bounded, error};
 
 const PAGES_PER_SHARD: usize = 32;
 const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
-const SQL_CHUNK_BYTES: usize = 64 * 1024;
+const WIDE_CHUNK_BYTES: usize = 64 * 1024;
+// One SQLite row per history fragment, so a cold fragment read loads only its
+// own blob. Older writers left 64 KiB and 1 MiB rows, which reads still accept.
+const SQL_CHUNK_BYTES: usize = FRAGMENT_BYTES;
+const ROWS_PER_STATEMENT: usize = 64;
 const MAX_WRITE_PAGES: usize = 2;
 const SHARDS: usize = MAX_WINDOW_BYTES / PAGE_BYTES / PAGES_PER_SHARD;
 const FRAGMENTS_PER_SHARD: usize = PAGES_PER_SHARD * PAGE_BYTES / FRAGMENT_BYTES;
@@ -28,28 +34,37 @@ const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CHECKPOINT_HEADER: &str = "x-dictionary-checkpoint";
 static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
     let fragments_per_page = PAGE_BYTES / FRAGMENT_BYTES;
-    let fragments_per_chunk = SQL_CHUNK_BYTES / FRAGMENT_BYTES;
-    let chunks_per_page = PAGE_BYTES / SQL_CHUNK_BYTES;
-    let legacy_fragments = LEGACY_CHUNK_BYTES / FRAGMENT_BYTES;
+    let rows = [SQL_CHUNK_BYTES, WIDE_CHUNK_BYTES, LEGACY_CHUNK_BYTES].map(|bytes| {
+        format!(
+            "requested.value % {fragments_per_page} / {}",
+            bytes / FRAGMENT_BYTES
+        )
+    });
+    let [row, wide, legacy] = &rows;
     format!(
-        "SELECT substr(pages.data, requested.value % (length(pages.data) / {FRAGMENT_BYTES}) * {FRAGMENT_BYTES} + 1, {FRAGMENT_BYTES})
+        "SELECT CASE WHEN length(pages.data) = {FRAGMENT_BYTES} THEN pages.data
+                     ELSE substr(pages.data, requested.value % (length(pages.data) / {FRAGMENT_BYTES}) * {FRAGMENT_BYTES} + 1, {FRAGMENT_BYTES}) END
          FROM json_each(?1) AS requested
          JOIN pages ON pages.page = requested.value / {fragments_per_page}
-                   AND pages.chunk IN (requested.value / {fragments_per_chunk} % {chunks_per_page},
-                                       requested.value / {legacy_fragments} % 2)
-                   AND ((length(pages.data) = {SQL_CHUNK_BYTES} AND
-                         pages.chunk = requested.value / {fragments_per_chunk} % {chunks_per_page})
-                     OR (length(pages.data) = {LEGACY_CHUNK_BYTES} AND
-                         pages.chunk = requested.value / {legacy_fragments} % 2))
+                   AND pages.chunk IN ({row}, {wide}, {legacy})
+                   AND ((length(pages.data) = {SQL_CHUNK_BYTES} AND pages.chunk = {row})
+                     OR (length(pages.data) = {WIDE_CHUNK_BYTES} AND pages.chunk = {wide})
+                     OR (length(pages.data) = {LEGACY_CHUNK_BYTES} AND pages.chunk = {legacy}))
          ORDER BY CAST(requested.key AS INTEGER)"
     )
 });
-static WRITE_CHUNKS: LazyLock<String> = LazyLock::new(|| {
-    let values = (0..PAGE_BYTES / SQL_CHUNK_BYTES)
-        .map(|index| format!("(?1, {index}, ?{})", index + 2))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("INSERT OR REPLACE INTO pages VALUES {values}")
+// Each statement binds the page and ROWS_PER_STATEMENT rows starting at `?2`.
+static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (0..PAGE_BYTES / SQL_CHUNK_BYTES)
+        .step_by(ROWS_PER_STATEMENT)
+        .map(|first| {
+            let values = (0..ROWS_PER_STATEMENT)
+                .map(|index| format!("(?1, {}, ?{})", first + index, index + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO pages VALUES {values}")
+        })
+        .collect()
 });
 
 /// Each object retains the last page batch in RAM. Its private SQLite spill
@@ -129,7 +144,7 @@ impl DictionaryShard {
             return Response::empty();
         }
         if request.path() == "/fragments" && request.method() == Method::Post {
-            let body = bounded(request.stream()?, 4096).await?;
+            let body = bounded(request.stream()?, 16 * 1024).await?;
             let fragments: Vec<usize> =
                 serde_json::from_slice(&body).map_err(|_| error("invalid dictionary fragments"))?;
             if fragments.is_empty()
@@ -197,7 +212,7 @@ impl DictionaryShard {
             }
             Method::Put => {
                 let length = pages.len() * PAGE_BYTES;
-                let bytes = bounded(request.stream()?, length).await?;
+                let bytes = whole_body(request.inner(), length).await?;
                 if bytes.len() != length {
                     return Response::error("Invalid dictionary page length", 400);
                 }
@@ -218,22 +233,21 @@ impl DictionaryShard {
                         None,
                     )?;
                 }
-                let (statement, chunk_bytes) = if chunked {
-                    (WRITE_CHUNKS.as_str(), SQL_CHUNK_BYTES)
-                } else {
-                    (
-                        "INSERT OR REPLACE INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
-                        LEGACY_CHUNK_BYTES,
-                    )
-                };
+                let bytes = std::rc::Rc::new(bytes);
+                let written = bytes.clone();
+                let replaced = pages.clone();
+                // Replace each page's rows atomically, so a page never mixes
+                // row sizes and a failed write keeps the previous version.
+                transaction(&self.state, move || {
+                    for (page, data) in replaced
+                        .into_iter()
+                        .zip(written.as_chunks::<PAGE_BYTES>().0)
+                    {
+                        write_page(&sql, page, data, chunked)?;
+                    }
+                    Ok(())
+                })?;
                 for (page, data) in pages.into_iter().zip(bytes.as_chunks::<PAGE_BYTES>().0) {
-                    let parameters = std::iter::once((page as i32).into())
-                        .chain(
-                            data.chunks_exact(chunk_bytes)
-                                .map(|chunk| chunk.to_vec().into()),
-                        )
-                        .collect::<Vec<worker::SqlStorageValue>>();
-                    sql.exec(statement, parameters)?;
                     self.remember(page, data.to_vec());
                 }
                 Response::empty()
@@ -272,8 +286,8 @@ impl DictionaryShard {
         }
         if !cold.is_empty() {
             // One SQLite query handles all cold fragments in request order.
-            // Older shards store two large chunks, and new writers use
-            // smaller rows so SQLite only reads a bounded blob per fragment.
+            // Current writers store one row per fragment. Shards written by
+            // older versions hold 64 KiB or 1 MiB rows.
             let requested: Vec<_> = cold.iter().map(|(index, _)| *index).collect();
             let requested = serde_json::to_string(&requested)
                 .map_err(|_| error("invalid dictionary fragments"))?;
@@ -398,7 +412,7 @@ impl DictionaryPool {
             .with_headers(observability::headers()?)
             .with_body(Some(body.into()));
         let request = Request::new_with_init("https://dictionary.internal/fragments", &init)?;
-        let mut response = self
+        let response = self
             .stub(window, shard)?
             .fetch_with_request(request)
             .await?;
@@ -406,7 +420,7 @@ impl DictionaryPool {
             return Err(error("dictionary fragments unavailable"));
         }
         let length = indices.len() * FRAGMENT_BYTES;
-        let bytes = bounded(response.stream()?, length).await?;
+        let bytes = whole_body(&web_sys::Response::from(response), length).await?;
         if bytes.len() != length {
             return Err(error("short dictionary fragment response"));
         }
@@ -533,6 +547,77 @@ impl WindowPool for CheckpointPool {
     async fn release(&self, _: u32) {}
 }
 
+fn write_page(sql: &worker::SqlStorage, page: usize, data: &[u8], chunked: bool) -> Result<()> {
+    sql.exec(
+        "DELETE FROM pages WHERE page = ?",
+        vec![(page as i32).into()],
+    )?;
+    if chunked {
+        for (statement, rows) in WRITE_ROWS.iter().zip(
+            data.as_chunks::<{ ROWS_PER_STATEMENT * SQL_CHUNK_BYTES }>()
+                .0,
+        ) {
+            let parameters = std::iter::once((page as i32).into())
+                .chain(
+                    rows.as_chunks::<SQL_CHUNK_BYTES>()
+                        .0
+                        .iter()
+                        .map(|row| row.to_vec().into()),
+                )
+                .collect::<Vec<worker::SqlStorageValue>>();
+            sql.exec(statement, parameters)?;
+        }
+    } else {
+        let parameters = std::iter::once((page as i32).into())
+            .chain(
+                data.as_chunks::<LEGACY_CHUNK_BYTES>()
+                    .0
+                    .iter()
+                    .map(|chunk| chunk.to_vec().into()),
+            )
+            .collect::<Vec<worker::SqlStorageValue>>();
+        sql.exec(
+            "INSERT INTO pages VALUES (?1, 0, ?2), (?1, 1, ?3)",
+            parameters,
+        )?;
+    }
+    Ok(())
+}
+
+/// Run synchronous storage writes in `transactionSync`, which rolls all of
+/// them back if `body` fails.
+fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
+    let storage = Reflect::get(state.as_raw(), &"storage".into())?;
+    let run: Function = Reflect::get(&storage, &"transactionSync".into())?.dyn_into()?;
+    let callback =
+        wasm_bindgen::closure::Closure::once(move || -> std::result::Result<(), JsValue> {
+            body().map_err(|failure| JsValue::from_str(&failure.to_string()))
+        });
+    run.call1(&storage, callback.as_ref().unchecked_ref())?;
+    Ok(())
+}
+
+/// Read an internal Durable Object body with one copy into Wasm memory. A
+/// stream would cross into Wasm once per chunk.
+async fn whole_body(body: &JsValue, limit: usize) -> Result<Vec<u8>> {
+    let headers: web_sys::Headers = Reflect::get(body, &"headers".into())?.unchecked_into();
+    if let Some(length) = headers.get("content-length")? {
+        if length
+            .parse::<usize>()
+            .map_or(true, |length| length > limit)
+        {
+            return Err(error("body exceeds size limit"));
+        }
+    }
+    let read: Function = Reflect::get(body, &"arrayBuffer".into())?.dyn_into()?;
+    let buffer = JsFuture::from(read.call0(body)?.dyn_into::<Promise>()?).await?;
+    let bytes = Uint8Array::new(&buffer);
+    if bytes.length() as usize > limit {
+        return Err(error("body exceeds size limit"));
+    }
+    Ok(bytes.to_vec())
+}
+
 fn pool_error(_: worker::Error) -> io::Error {
     io::Error::other("dictionary shard unavailable")
 }
@@ -583,14 +668,14 @@ impl WindowPool for DictionaryPool {
     }
 
     async fn read(&self, window: u32, page: usize) -> io::Result<Vec<u8>> {
-        let mut response = self
+        let response = self
             .request(window, page, Method::Get, None)
             .await
             .map_err(pool_error)?;
         if response.status_code() != 200 {
             return Err(io::Error::other("dictionary page unavailable"));
         }
-        bounded(response.stream().map_err(pool_error)?, PAGE_BYTES)
+        whole_body(&web_sys::Response::from(response), PAGE_BYTES)
             .await
             .map_err(pool_error)
     }
