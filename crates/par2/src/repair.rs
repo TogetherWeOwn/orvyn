@@ -26,8 +26,7 @@ const MAX_STRIPE_BYTES: usize = 1024 * 1024;
 const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Earlier coordinators asked for up to 8 MiB per stripe.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
-/// Parts stream through the PAR2 service, so fewer, larger parts save round trips.
-const REPAIR_PART_BYTES: u64 = 16 * 1024 * 1024;
+const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 /// Parts with more or longer ranges are uploaded by the coordinator itself.
 const MAX_PART_REQUEST: usize = 512 * 1024;
