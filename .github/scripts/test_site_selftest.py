@@ -17,20 +17,23 @@ body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\nC
         f"--{boundary}--\r\n").encode()
 c, b = S.http("PUT", f"{base}/workers/scripts/{name}", tok, body, f"multipart/form-data; boundary={boundary}")
 assert c == 200, f"create worker: {c} {str(b)[:300]}"
-c, b = S.http("POST", f"{base}/workers/scripts/{name}/subdomain", tok, {"enabled": True, "previews_enabled": False})
-assert c == 200, f"enable workers.dev: {c} {str(b)[:300]}"
 url = f"https://{name}.{sub}.workers.dev/"
-for i in range(20):
-    try:
-        with urllib.request.urlopen(url, timeout=10) as r:
-            if r.read() == b"test-site ok":
-                print(f"created and reached {url}"); break
-    except Exception:
-        pass
-    time.sleep(3)
-else:
-    raise SystemExit(f"test site never answered at {url}")
 try:
+    c, b = S.http("POST", f"{base}/workers/scripts/{name}/subdomain", tok,
+                  {"enabled": True, "previews_enabled": False})
+    assert c == 200, f"enable workers.dev: {c} {str(b)[:300]}"
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                if r.read() == b"test-site ok":
+                    print(f"created and reached {url}", flush=True)
+                    break
+        except OSError:
+            pass
+        time.sleep(3)
+    else:
+        raise SystemExit(f"test site never answered at {url}")
     cf = S.Cloudflare(tok, acct, http=S.http)
     rc = S.main(["--project", project, "--apply", "--only", name, "--max-hours", "0"], cf=cf)
     assert rc == 0, f"sweep rc {rc}"
