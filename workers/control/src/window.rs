@@ -503,21 +503,33 @@ enum CheckpointLayout {
 impl CheckpointLayout {
     fn open(sql: &worker::SqlStorage) -> Result<Self> {
         // Earlier Workers store the committed slots in pages. Keep using
-        // that table for existing jobs. Prefer the new table if a rollback
-        // attempt also created a legacy table in the same object.
-        let legacy = sql
+        // that table for existing jobs.
+        let tables = sql
             .exec(
-                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pages'
-                 AND NOT EXISTS (SELECT 1 FROM sqlite_schema
-                                 WHERE type = 'table' AND name = 'checkpoint_fragments')",
+                "SELECT name FROM sqlite_schema
+                 WHERE type = 'table' AND name IN ('pages', 'checkpoint_fragments')
+                 ORDER BY name DESC",
                 None,
             )?
             .raw()
-            .next()
-            .transpose()?
-            .is_some();
-        if legacy {
-            return Ok(Self::Legacy);
+            .collect::<Result<Vec<_>>>()?;
+        let first = tables.first().and_then(|row| row.first());
+        if matches!(first, Some(worker::SqlStorageValue::String(name)) if name == "pages") {
+            if tables.len() == 1 {
+                return Ok(Self::Legacy);
+            }
+            // An older Worker can create an empty table before a failed
+            // resume. If it wrote any pages, neither table alone can prove
+            // that it holds every page named by the committed slots.
+            if sql
+                .exec("SELECT 1 FROM pages LIMIT 1", None)?
+                .raw()
+                .next()
+                .transpose()?
+                .is_some()
+            {
+                return Err(error("dictionary checkpoint was written in both layouts"));
+            }
         }
         sql.exec(CREATE_CHECKPOINT_FRAGMENTS, None)?;
         Ok(Self::Rowid)
