@@ -3,6 +3,8 @@
 pub mod nntp;
 pub mod yenc;
 
+#[cfg(all(feature = "socks5", any(target_arch = "wasm32", test)))]
+mod hybrid_kx;
 #[cfg(feature = "socks5")]
 mod socks5;
 

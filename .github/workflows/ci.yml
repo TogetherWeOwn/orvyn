@@ -101,7 +101,8 @@ jobs:
           worker-build workers/control --release
           worker-build workers/control --profile articles --out-dir articles-build --features articles-worker
           wc -c workers/control/articles-build/index_bg.wasm
-          test "$(wc -c < workers/control/articles-build/index_bg.wasm)" -le 1000000
+          # 1 MiB article module budget; hybrid post-quantum TLS (ML-KEM-768) costs ~24 KB of it.
+          test "$(wc -c < workers/control/articles-build/index_bg.wasm)" -le 1048576
           worker-build workers/par2-repair --release --no-opt
       - name: Run queue, archive, and integration smoke tests
         run: |

@@ -135,6 +135,8 @@ mod tunnel {
         // The config below always uses server authentication only. Excluding
         // private-key loading lets article builds drop TLS certificate signing.
         provider.key_provider = &NoClientKeys;
+        // Offer hybrid post-quantum X25519MLKEM768 first; classic groups follow.
+        crate::hybrid_kx::prepend(&mut provider.kx_groups);
         if let Some(policy) = policy {
             provider.cipher_suites.retain(|suite| match policy {
                 Tls13Cipher::Any => suite.tls13().is_some(),
@@ -348,6 +350,8 @@ mod tunnel {
                     .contains("secret")
             );
         }
+
+        mod pq_tests;
 
         #[cfg(not(target_arch = "wasm32"))]
         mod native {
