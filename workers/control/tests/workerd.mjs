@@ -1004,6 +1004,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     {
       name: "egress", compatibilityDate: "2026-04-01",
       modules: await modules(egress, "entry.mjs"),
+      workerLoaders: { TRANSPORT: {} },
       outboundService: outbound,
     },
   ],

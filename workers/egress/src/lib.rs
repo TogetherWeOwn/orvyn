@@ -1,9 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 
-use wasm_bindgen::{prelude::*, JsCast};
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{Request, RequestRedirect, Response, Url, WorkerGlobalScope};
-use worker::js_sys;
+use wasm_bindgen::prelude::*;
+use worker::web_sys::{Request, RequestRedirect, Url};
 
 #[wasm_bindgen]
 #[derive(Default)]
@@ -16,7 +14,7 @@ impl Relay {
         Relay
     }
 
-    pub async fn send(&self, request: Request) -> Result<Response, JsValue> {
+    pub fn validate(&self, request: &Request) -> Result<(), JsValue> {
         let invalid = || JsValue::from_str("invalid egress request");
         let url = Url::new(&request.url()).map_err(|_| invalid())?;
         if !matches!(url.protocol().as_str(), "http:" | "https:")
@@ -27,13 +25,6 @@ impl Relay {
             return Err(invalid());
         }
 
-        let scope: WorkerGlobalScope = js_sys::global().unchecked_into();
-        // Keep platform errors inside this Worker. They can contain the target URL.
-        let failed = || JsValue::from_str("egress request failed");
-        JsFuture::from(scope.fetch_with_request(&request))
-            .await
-            .map_err(|_| failed())?
-            .dyn_into()
-            .map_err(|_| failed())
+        Ok(())
     }
 }
