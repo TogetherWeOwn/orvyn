@@ -44,18 +44,13 @@ inherits = "release"
 opt-level = "z"
 strip = "debuginfo"
 
-# Override the speed settings inherited from release for the Control build.
-[profile.control.package.nzb-core]
-opt-level = "z"
+# Preserve release optimization for hot decoders. The other release package
+# overrides are inherited by this profile.
+[profile.control.package.lzma-rust2]
+opt-level = "s"
 
-[profile.control.package.nzb-transport]
-opt-level = "z"
-
-[profile.control.package.nzb-window]
-opt-level = "z"
-
-[profile.control.package.unrar-rs]
-opt-level = "z"
+[profile.control.package.sevenz-rust2]
+opt-level = "s"
 
 [profile.articles]
 inherits = "release"
