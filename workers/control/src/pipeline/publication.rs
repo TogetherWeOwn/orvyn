@@ -418,16 +418,22 @@ impl Pipeline {
                         )
                         .await
                         {
-                            Ok(published) if published < outputs.len() => super::stored::publish(
-                                bucket,
-                                &executor,
-                                layout,
-                                &outputs[published..],
-                                &context.cancel,
-                                &final_journal,
-                            )
-                            .await
-                            .map(|()| entries),
+                            Ok(left) if !left.is_empty() => {
+                                let left = left
+                                    .into_iter()
+                                    .map(|position| outputs[position].clone())
+                                    .collect::<Vec<_>>();
+                                super::stored::publish(
+                                    bucket,
+                                    &executor,
+                                    layout,
+                                    &left,
+                                    &context.cancel,
+                                    &final_journal,
+                                )
+                                .await
+                                .map(|()| entries)
+                            }
                             result => result.map(|_| entries),
                         }
                     }

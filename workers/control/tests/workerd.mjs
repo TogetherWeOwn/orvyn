@@ -462,6 +462,8 @@ let composeCopyStatus = null;
 let composeRewriteSource = false;
 let composeProbeDeleteFailures = 0;
 const composeProbeDeletes = [];
+// Refuses opening the final object for matching keys only, as a per-key policy would.
+let composeRefuses = () => false;
 const composeCalls = [];
 const composeUploads = new Map();
 const composeSecret = randomBytes(18).toString("base64url");
@@ -484,7 +486,7 @@ async function compose(request, url) {
   const uploadId = url.searchParams.get("uploadId");
   if (request.method === "POST" && url.searchParams.has("uploads")) {
     composeCalls.push("create");
-    if (!composeAvailable) return new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 });
+    if (!composeAvailable || composeRefuses(objectKey)) return new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 });
     // A real upload in the bound bucket, as R2's S3 API and binding share uploads.
     const { uploadId: id } = await completed.createMultipartUpload(objectKey);
     composeUploads.set(id, { objectKey, parts: new Map() });
@@ -2825,6 +2827,40 @@ try {
   assert.equal(composeUploads.size, 0);
   assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
+  // A refusal in a batch of small members leaves the siblings composed there in place and
+  // copies only the refused member.
+  // The padding makes the volume large enough to compose from.
+  const padding = randomBytes(6 * 1024 * 1024);
+  const oneRefusedZip = storedZip([["padding.bin", padding], ["first.txt", "first"], ["second.txt", "second"],
+    ["third.txt", "third"]]);
+  const oneRefusedSegments = Array.from({ length: Math.ceil(oneRefusedZip.length / segmentBytes) }, (_, i) => {
+    const data = oneRefusedZip.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<onerefused-${i}>`, ["oneRefused.zip", data, i * segmentBytes, oneRefusedZip.length]);
+    return `<segment bytes="${data.length}" number="${i + 1}">onerefused-${i}</segment>`;
+  });
+  composeRefuses = (objectKey) => objectKey.endsWith("/second.txt");
+  const oneRefusedStart = composeCalls.length;
+  const oneRefusedPar2 = par2Requests.length;
+  const oneRefused = await addIndex("Partly refused composition",
+    `<nzb><file poster="fixture" date="1" subject='"oneRefused.zip" yEnc'><groups><group>alt.test</group></groups>`
+      + `<segments>${oneRefusedSegments.join("")}</segments></file></nzb>`, 0, { pp: "3" });
+  const oneRefusedResult = await finished(oneRefused);
+  composeRefuses = () => false;
+  assert.equal(oneRefusedResult.status, "Completed", oneRefusedResult.fail_message);
+  assert.equal(composeCalls.slice(oneRefusedStart).filter((call) => call === "complete").length, 3);
+  assert.ok(par2Requests.slice(oneRefusedPar2).includes("/publish"));
+  const oneRefusedRoot = `tv/Partly refused composition-${oneRefused}/`;
+  const oneRefusedKeys = (await bucket.list({ prefix: oneRefusedRoot })).objects.map(({ key }) => key).sort();
+  assert.deepEqual(oneRefusedKeys.map((key) => key.split("/").pop()),
+    ["first.txt", "padding.bin", "second.txt", "third.txt"]);
+  const oneRefusedFolder = oneRefusedKeys[0].slice(0, -"first.txt".length);
+  assert.ok(Buffer.from(await (await bucket.get(`${oneRefusedFolder}padding.bin`)).arrayBuffer()).equals(padding));
+  for (const name of ["first", "second", "third"]) {
+    const object = await bucket.get(`${oneRefusedFolder}${name}.txt`);
+    assert.equal(await object.text(), name);
+    // The fixture completes composed objects with one put; the fallback copy is multipart.
+    assert.equal(object.etag.includes("-"), name === "second", `${name}.txt written once, by its own path`);
+  }
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;
   parts.set("<direct-damaged>", ["damaged-direct.zip", damagedDirect]);

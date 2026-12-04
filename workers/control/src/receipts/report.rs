@@ -139,6 +139,24 @@ fn rate(bytes: u64, ms: u64) -> Value {
     json!((bytes as f64 / MB / (ms as f64 / 1000.0) * 100.0).round() / 100.0)
 }
 
+/// Milliseconds of `[start, end]` covered by at least one stage's first-to-last span.
+fn covered<'a>(rows: impl IntoIterator<Item = &'a StageRow>, start: u64, end: u64) -> u64 {
+    let mut spans: Vec<(u64, u64)> = rows
+        .into_iter()
+        .map(|row| (row.first_ms.max(start), row.last_ms.min(end)))
+        .filter(|(first, last)| first < last)
+        .collect();
+    spans.sort_unstable();
+    let (mut total, mut reach) = (0, start);
+    for (first, last) in spans {
+        if last > reach {
+            total += last - first.max(reach);
+            reach = last;
+        }
+    }
+    total
+}
+
 pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Value {
     let rows: Vec<_> = rows
         .iter()
@@ -184,6 +202,22 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         .or(fetch.map(|row| row.bytes))
         .unwrap_or(0);
     let wall_ms = finished_ms.map(|end| end.saturating_sub(started_ms));
+    // Job time spent outside metered steps: before the first one starts (queue activation and
+    // Workflow start), after the last one ends (Workflow exit and queue cleanup), and in total.
+    // The total excludes the union of stage spans, since stages such as fetch and extract can
+    // run at the same time and summing their wall would count that time twice.
+    let overhead = match (
+        rows.iter().map(|row| row.first_ms).min(),
+        rows.iter().map(|row| row.last_ms).max(),
+        finished_ms,
+    ) {
+        (Some(first), Some(last), Some(end)) => json!({
+            "before_first_step_ms": first.saturating_sub(started_ms),
+            "after_last_step_ms": end.saturating_sub(last),
+            "outside_steps_ms": end.saturating_sub(started_ms).saturating_sub(covered(rows.iter().copied(), started_ms, end)),
+        }),
+        _ => Value::Null,
+    };
     json!({
         "schema": SCHEMA,
         "job_id": job.id,
@@ -205,6 +239,7 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
             "service_calls": totals.service_calls,
         },
         "stages": stages,
+        "overhead": overhead,
         "rates": {
             "pipeline_mb_s": rate(decoded, wall_ms.unwrap_or(0)),
             "fetch_mb_s": fetch.map_or(Value::Null, |row| {
@@ -361,6 +396,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn covers_the_union_of_stage_spans() {
+        let span = |first_ms, last_ms| StageRow {
+            first_ms,
+            last_ms,
+            ..StageRow::default()
+        };
+        // Fetch 2–8 s and extract 3–7 s overlap, publish 9–12 s is clipped to the 10 s job.
+        let rows = [span(2_000, 8_000), span(3_000, 7_000), span(9_000, 12_000)];
+        assert_eq!(covered(&rows, 0, 10_000), 7_000);
+        assert_eq!(covered(&[], 0, 10_000), 0);
+    }
+
+    #[test]
     fn labels_routes_without_identifiers() {
         assert_eq!(route_label("/api/jobs", None), "/api/jobs");
         assert_eq!(
@@ -438,6 +486,10 @@ mod tests {
         assert_eq!(value["rates"]["fetch_mb_s"], 2.0);
         assert_eq!(value["rates"]["origin_mb_s_per_connection"], 4.2);
         assert!(value["stages"]["publish"].get("wire_ms").is_none());
+        // Overlapping fetch and publish steps both ran 10.0–11.0 s against a 10–20 s job.
+        assert_eq!(value["overhead"]["before_first_step_ms"], 0);
+        assert_eq!(value["overhead"]["after_last_step_ms"], 9_000);
+        assert_eq!(value["overhead"]["outside_steps_ms"], 9_000);
     }
 
     #[test]
@@ -483,6 +535,7 @@ mod tests {
         assert_eq!(value["started_ms"], 5_000);
         assert_eq!(value["stages"], json!({}));
         assert!(value["wall_ms"].is_null());
+        assert!(value["overhead"].is_null());
         assert!(value["rates"]["fetch_mb_s"].is_null());
     }
 }

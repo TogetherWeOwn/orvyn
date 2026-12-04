@@ -15,11 +15,13 @@ use std::{
     collections::HashMap,
 };
 
+use futures_util::StreamExt;
 use nzb_storage::{
     publish_parts,
     s3::{AddressingStyle, Credentials, S3Config, S3Store},
     workers::{R2Store, WorkerFetch, WorkerHttp},
     CancellationToken, MultipartStore, Part, PublicationJournal, RangeStore, StorageError,
+    PART_SIZE,
 };
 use nzb_unpack::{StoredMember, StoredZip};
 use serde::{Deserialize, Serialize};
@@ -115,10 +117,11 @@ impl WorkerFetch for Direct {
 
 /// Publish each member to its final key once its CRC-32 matches the catalog.
 /// `crcs` maps staged volume keys to the CRC-32 of each `PART_SIZE` slice.
-/// Returns how many members were published: fewer than all when the S3 API
-/// cannot be trusted to copy the bound staging objects, R2 refused to open a
-/// final object, or a member's upload failed and was aborted before
-/// completion, so nothing of it was written and the caller copies the rest.
+/// Returns the positions in `outputs` of the members left for the caller to copy:
+/// all of them when the S3 API cannot be trusted to copy the bound staging
+/// objects, or those R2 refused to open a final object for, or whose upload
+/// failed and was aborted before completion, so nothing of it was written,
+/// together with every member of later batches.
 #[allow(
     clippy::too_many_arguments,
     reason = "the buckets, layout, checksums and journal are independent"
@@ -132,71 +135,85 @@ pub(super) async fn publish(
     outputs: &[(&StoredMember, String)],
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
-) -> nzb_unpack::Result<usize> {
+) -> nzb_unpack::Result<Vec<usize>> {
+    let everything = || (0..outputs.len()).collect::<Vec<_>>();
     // Composition only pays off when some part can be copied server-side.
     if layout
         .volumes
         .iter()
         .all(|(_, size)| *size <= MIN_COPY_SOURCE)
     {
-        return Ok(0);
+        return Ok(everything());
     }
     // The S3 API must name the very objects the binding staged, and recorded CRCs must
     // describe them: the copies read them by bucket name. A multipart ETag covers every part,
     // and the version changes with any rewrite, even one restoring the same bytes.
-    let mut generations = Vec::with_capacity(layout.volumes.len());
-    let mut trusted = HashMap::new();
-    for (key, _) in &layout.volumes {
-        let bound = staging
-            .0
-            .head(key)
-            .await
-            .map_err(|error| StorageError::Backend {
-                operation: "head staged volume",
-                message: error.to_string(),
-            })?
-            .map(|object| (object.etag(), object.version()));
-        match (composer.source.head(key).await, bound) {
-            (Ok(Some(etag)), Some((bound, version))) if bound == etag => {
-                // CRCs recorded for another generation of the object are not used.
-                if let Some(recorded) = crcs.get(key).filter(|recorded| recorded.etag == etag) {
-                    trusted.insert(key.as_str(), recorded.parts.as_slice());
+    let sources = async {
+        let mut generations = Vec::with_capacity(layout.volumes.len());
+        let mut trusted = HashMap::new();
+        for (key, _) in &layout.volumes {
+            let bound = staging
+                .0
+                .head(key)
+                .await
+                .map_err(|error| StorageError::Backend {
+                    operation: "head staged volume",
+                    message: error.to_string(),
+                })?
+                .map(|object| (object.etag(), object.version()));
+            match (composer.source.head(key).await, bound) {
+                (Ok(Some(etag)), Some((bound, version))) if bound == etag => {
+                    // CRCs recorded for another generation of the object are not used.
+                    if let Some(recorded) = crcs.get(key).filter(|recorded| recorded.etag == etag) {
+                        trusted.insert(key.as_str(), recorded.parts.as_slice());
+                    }
+                    generations.push((etag, version));
                 }
-                generations.push((etag, version));
-            }
-            _ => {
-                worker::console_warn!("R2 S3 staging does not match the binding; copying");
-                return Ok(0);
+                _ => return Ok::<_, StorageError>(None),
             }
         }
-    }
-    // Matching ETags could also come from another bucket holding the same keys: a random probe
-    // written through each binding must be what the S3 API sees under the configured name.
-    if !same_bucket(&composer.source, staging, "STAGING").await
-        || !same_bucket(&composer.store, completed, "COMPLETED").await
-    {
-        return Ok(0);
-    }
-    let target = Opening {
-        store: &composer.store,
-        source: &composer.source,
-        staging,
-        cancel,
-        refused: Cell::new(false),
-        began: Cell::new(false),
-        aborted: Cell::new(false),
-        completing: Cell::new(false),
-        sources: RefCell::new(Vec::new()),
+        Ok(Some((generations, trusted)))
     };
-    for (published, (member, key)) in outputs.iter().enumerate() {
-        let crc = nzb_unpack::stored_member_crc(
+    // Matching ETags could also come from another bucket holding the same keys: a random probe
+    // written through each binding must be what the S3 API sees under the configured name. The
+    // probes run while the staged volumes are matched.
+    let (sources, same_staging, same_completed) = futures_util::join!(
+        sources,
+        same_bucket(&composer.source, staging, "STAGING"),
+        same_bucket(&composer.store, completed, "COMPLETED"),
+    );
+    let Some((generations, trusted)) = sources? else {
+        worker::console_warn!("R2 S3 staging does not match the binding; copying");
+        return Ok(everything());
+    };
+    if !same_staging || !same_completed {
+        return Ok(everything());
+    }
+    // Reads through the Worker, one at a time across members, bound memory to a single part.
+    let reading = futures_util::lock::Mutex::new(());
+    let member = async |(member, key): &(&StoredMember, String)| {
+        let target = Opening {
+            store: &composer.store,
+            source: &composer.source,
             staging,
-            layout,
-            member,
-            |volume| trusted.get(volume).copied(),
             cancel,
-        )
-        .await?;
+            refused: Cell::new(false),
+            began: Cell::new(false),
+            aborted: Cell::new(false),
+            completing: Cell::new(false),
+            sources: RefCell::new(Vec::new()),
+        };
+        let crc = {
+            let _reading = reading.lock().await;
+            nzb_unpack::stored_member_crc(
+                staging,
+                layout,
+                member,
+                |volume| trusted.get(volume).copied(),
+                cancel,
+            )
+            .await?
+        };
         if crc != member.crc32 {
             // Reported like a decoder checksum failure, before anything is written.
             return Err(nzb_unpack::Error::Invalid("ZIP member checksum mismatch"));
@@ -211,23 +228,15 @@ pub(super) async fn publish(
                 )
             })
             .collect();
-        match publish_member(
-            composer, &target, staging, layout, member, key, cancel, journal,
+        let written = publish_member(
+            composer, &target, staging, layout, member, key, &reading, cancel, journal,
         )
-        .await
-        {
-            Err(_) if target.refused.get() => {
-                worker::console_warn!("R2 refused a composed upload; copying stored members");
-                return Ok(published);
-            }
+        .await;
+        match written {
+            Err(_) if target.refused.get() => return Ok(Composed::Left),
             // This member's upload failed before completion was requested and is aborted, so
-            // nothing of it was written: copy it and the rest instead of retrying the step.
-            Err(_) if target.abandoned() && !cancel.is_cancelled() => {
-                worker::console_warn!(
-                    "A composed upload failed before completing; copying stored members"
-                );
-                return Ok(published);
-            }
+            // nothing of it was written: copy it instead of retrying the step.
+            Err(_) if target.abandoned() && !cancel.is_cancelled() => return Ok(Composed::Left),
             result => result?,
         }
         // The composed object must be in the bound completed bucket, where cleanup finds it.
@@ -248,8 +257,66 @@ pub(super) async fn publish(
             .into());
         }
         crate::meter::output(member.size);
+        Ok(Composed::Published)
+    };
+    let mut start = 0;
+    for batch in batches(outputs) {
+        // Every member of a batch runs to its end, so a failure never drops another
+        // member's upload before its ID is journaled.
+        let results: Vec<_> = futures_util::stream::iter(batch)
+            .map(member)
+            .buffered(PARTS_IN_FLIGHT)
+            .collect()
+            .await;
+        let mut left = Vec::new();
+        for (offset, result) in results.into_iter().enumerate() {
+            if let Composed::Left = result? {
+                left.push(start + offset);
+            }
+        }
+        start += batch.len();
+        if !left.is_empty() {
+            worker::console_warn!(
+                "A composed upload was refused or aborted; copying stored members"
+            );
+            left.extend(start..outputs.len());
+            return Ok(left);
+        }
     }
-    Ok(outputs.len())
+    Ok(Vec::new())
+}
+
+enum Composed {
+    Published,
+    /// R2 refused to open the final object, or the upload was aborted before completion was
+    /// requested, so nothing of it was written.
+    Left,
+}
+
+/// Splits members into runs published together: up to `PARTS_IN_FLIGHT` members of one part
+/// each, whose copies then share the runtime's connections, or a single other member. A larger
+/// member uses them all for its own parts. An empty member is written with a PUT, which abort
+/// cannot fence, so it is never sent alongside a sibling that may fail first.
+fn batches<'a, T>(outputs: &'a [(&StoredMember, T)]) -> Vec<&'a [(&'a StoredMember, T)]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < outputs.len() {
+        let small =
+            |(member, _): &(&StoredMember, T)| (1..=PART_SIZE as u64).contains(&member.size);
+        let end = if small(&outputs[start]) {
+            start
+                + outputs[start..]
+                    .iter()
+                    .take(PARTS_IN_FLIGHT)
+                    .take_while(|output| small(output))
+                    .count()
+        } else {
+            start + 1
+        };
+        batches.push(&outputs[start..end]);
+        start = end;
+    }
+    batches
 }
 
 /// Whether the S3 API names the bound bucket: the staging bucket the copies read, or the
@@ -387,8 +454,9 @@ fn refused<T>(result: &nzb_storage::Result<T>) -> bool {
     matches!(result, Err(StorageError::S3Status { status, .. }) if (400..500).contains(status))
 }
 
-/// Members are published one at a time, so a failure never drops another
-/// member's upload before its ID is journaled.
+/// Composes one member into its final key; the caller runs every member of a
+/// batch to its end, so a failure never drops another member's upload before
+/// its ID is journaled.
 #[allow(
     clippy::too_many_arguments,
     reason = "the source layout, target and journal are independent"
@@ -400,17 +468,12 @@ async fn publish_member(
     layout: &StoredZip,
     member: &StoredMember,
     key: &str,
+    // Parts read through the Worker are rare, one per volume boundary; one at a time bounds
+    // memory to a single part.
+    reading: &futures_util::lock::Mutex<()>,
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
 ) -> nzb_unpack::Result<()> {
-    // Parts read through the Worker are rare, one per volume boundary; one at a time bounds
-    // memory to a single part.
-    let reading = futures_util::lock::Mutex::new(());
-    let reading = &reading;
-    target.refused.set(false);
-    target.began.set(false);
-    target.aborted.set(false);
-    target.completing.set(false);
     publish_parts(
         target,
         key,

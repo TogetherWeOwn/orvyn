@@ -1042,6 +1042,7 @@ impl QueueCoordinator {
                         SELECT id FROM jobs WHERE state IN ('queued', 'paused') AND hidden = 0
                             ORDER BY {QUEUE_ORDER} LIMIT 1
                     )) ORDER BY {QUEUE_ORDER} LIMIT 1)
+                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE running = 1)
                  RETURNING *"),
                 &[(now as f64).into(), (eligible as f64).into(), u8::from(quota_reached || servers_disabled).into(),
                     u8::from(settings.queue_top_only).into(), u8::from(manual_pause).into()],
@@ -1468,7 +1469,9 @@ impl QueueCoordinator {
             self.soon.set(true);
         }
         if first_finish && !held && job.started == 1 && job.finished.is_none() {
-            crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
+            // The finish time in milliseconds: the stored column holds seconds, which would cut
+            // up to a second from a short job's wall and its time outside steps.
+            crate::receipts::finished(&self.env, db, &job, finished).await;
         }
         if first_finish && job.state == "failed" && job.finished.is_none() {
             let reference = job.failure.as_deref().and_then(Reference::from_failure);
