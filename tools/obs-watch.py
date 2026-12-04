@@ -19,7 +19,7 @@ from deployment import load  # noqa: E402
 ID = re.compile(r"[0-9a-f]{32}", re.I)
 VERSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 REFERENCE = re.compile(r"(?:[\da-fA-F]{16}(?:-[A-Z]{3})?|r-[\da-fA-F]{20})", re.ASCII)
-ROUTE = re.compile(r"(?:/(?:[a-z0-9-]+|:id)){0,6}/?|/api\?mode=[a-z0-9-]+")
+ROUTE = re.compile(r"(?:/(?:[a-z0-9.-]+|:id)){0,6}/?|/api\?mode=[a-z0-9_-]+")
 LAG_SECONDS = 120
 WATCH_MINUTES = 30
 CHECK_MINUTES = 5

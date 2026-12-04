@@ -61,6 +61,10 @@ class Observability(unittest.TestCase):
         cloud.telemetry.return_value = {"events": {"events": [record, record]}}
         match = obs.lookup(cloud, START, END, {"control": VERSION}, REF)
         self.assertEqual(match, {"route": "/api/audit/:id", "status": 404, "version": VERSION})
+        for route in ("/app.js", "/translations/es.json", "/api?mode=add_orphan"):
+            with self.subTest(route=route):
+                record["source"]["route"] = route
+                self.assertEqual(obs.lookup(cloud, START, END, {"control": VERSION}, REF)["route"], route)
         record["source"]["route"] = "/api?token=example"
         with self.assertRaises(ValueError):
             obs.lookup(cloud, START, END, {"control": VERSION}, REF)
