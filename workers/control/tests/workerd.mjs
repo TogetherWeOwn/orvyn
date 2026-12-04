@@ -77,6 +77,13 @@ const sharedBytes = Buffer.from("bytes two PAR2 sets describe");
 parts.set("<shared-a>", ["a.bin", sharedBytes]);
 parts.set("<shared-a-par2>", ["a.par2", par2Index([["a.bin", sharedBytes]])]);
 parts.set("<shared-b-par2>", ["b.par2", par2Index([["b.bin", sharedBytes]])]);
+parts.set("<shared-c-par2>", ["c6.par2", par2Index([["c6.bin", sharedBytes]])]);
+// split.par2 covers only split.zip, the volume with the directory; split.z01 is checked.
+const splitVolumes = splitZip("split", Buffer.from(Array.from({ length: 6000 }, (_, i) => i % 253)), 3000);
+parts.set("<split-first>", splitVolumes[0]);
+parts.set("<split-last>", splitVolumes[1]);
+parts.set("<split-par2>", ["split.par2", par2Index([splitVolumes[1]])]);
+parts.set("<alias-par2>", ["alias.par2", par2Index([["bundle.7z", Buffer.from("first volume")]])]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
 parts.set("<zip-list>", parts.get("<zip>"));
@@ -301,10 +308,12 @@ function largeIndex() {
 // A split stored ZIP whose first volume holds two whole 16 MiB slices and a short one, so its
 // composed member copies whole parts, combines recorded slice CRCs and reads one spanning part.
 const spannedMember = randomBytes(34 * 1024 * 1024);
-const spannedVolumes = (() => {
-  const whole = storedZip([["spanned.bin", spannedMember], ["after.txt", empty]]);
-  const split = 33 * 1024 * 1024 + 5;
-  const directory = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), 41 + spannedMember.length);
+const spannedVolumes = splitZip("spanned", spannedMember, 33 * 1024 * 1024 + 5);
+
+// A stored ZIP split inside its first member; after.txt and the directory are on disk 1.
+function splitZip(stem, member, split) {
+  const whole = storedZip([[`${stem}.bin`, member], ["after.txt", empty]]);
+  const directory = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), 30 + stem.length + 4 + member.length);
   const second = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), directory + 4);
   const eocd = whole.lastIndexOf(Buffer.from("PK\x05\x06", "latin1"));
   // Disk 0 ends inside spanned.bin; after.txt and the directory are on disk 1.
@@ -313,8 +322,8 @@ const spannedVolumes = (() => {
   whole.writeUInt16LE(1, eocd + 4);
   whole.writeUInt16LE(1, eocd + 6);
   whole.writeUInt32LE(directory - split, eocd + 16);
-  return [["spanned.z01", whole.subarray(0, split)], ["spanned.zip", whole.subarray(split)]];
-})();
+  return [[`${stem}.z01`, whole.subarray(0, split)], [`${stem}.zip`, whole.subarray(split)]];
+}
 let spannedFailures = 0;
 
 function spannedIndex(prefix = "spanned") {
@@ -2133,13 +2142,14 @@ try {
   })).nzo_ids, [copyJob]);
   await until(async () => (await bucket.list({ prefix: `${copyRoot}/` })).objects.length === 0);
   // A later set's absent file gets its own copy of a file an earlier set verified.
-  const sharedJob = await add("Shared PAR2 bytes", ["shared-a-par2", "shared-b-par2", "shared-a"], 0, "", { pp: "1" });
+  const sharedJob = await add("Shared PAR2 bytes", ["shared-a-par2", "shared-b-par2", "shared-c-par2", "shared-a"], 0, "",
+    { pp: "1" });
   const sharedResult = await finished(sharedJob);
   assert.equal(sharedResult.status, "Completed", sharedResult.fail_message);
   const sharedRoot = `tv/Shared PAR2 bytes-${sharedJob}`;
   assert.deepEqual((await bucket.list({ prefix: `${sharedRoot}/` })).objects.map(({ key }) => key).sort(),
-    [`${sharedRoot}/a.bin`, `${sharedRoot}/b.bin`]);
-  for (const name of ["a.bin", "b.bin"]) {
+    [`${sharedRoot}/a.bin`, `${sharedRoot}/b.bin`, `${sharedRoot}/c6.bin`]);
+  for (const name of ["a.bin", "b.bin", "c6.bin"]) {
     assert.deepEqual(Buffer.from(await (await bucket.get(`${sharedRoot}/${name}`)).arrayBuffer()), sharedBytes);
   }
   const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
@@ -2942,6 +2952,7 @@ try {
     ["Same volume", ["alias-first", "alias-zero"], "3"],
     ["Same volume verified", ["alias-first", "alias-zero"], "1"],
     ["Same volume partly verified", ["partial-par2", "alias-first", "alias-zero", "partial-notes"], "1"],
+    ["Same volume one verified", ["alias-par2", "alias-first", "alias-zero"], "1"],
   ]) {
     const job = await add(title, ids, 0, "", { pp });
     const result = await finished(job);
@@ -3037,6 +3048,12 @@ try {
   const encryptedCheck = await add("Verify encrypted fixture", ["verify-encrypted"], 0, "", { pp: "1" });
   assert.equal((await finished(encryptedCheck)).status, "Completed");
   assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}/encrypted.zip`));
+  // The archive check sees every volume of a group PAR2 covers only in part.
+  const splitCheck = await add("Verify partly covered split", ["split-par2", "split-first", "split-last"], 0, "", { pp: "1" });
+  const splitResult = await finished(splitCheck);
+  assert.equal(splitResult.status, "Completed", splitResult.fail_message);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}/` })).objects
+    .map(({ key }) => key.split("/").at(-1)).sort(), ["split.z01", "split.zip"]);
   const checkedSfv = await add("Verify SFV fixture", ["sfv-ok", "sfv-target"], 0, "", { pp: "1" });
   assert.equal((await finished(checkedSfv)).status, "Completed");
   for (const [name, ids, failure] of [

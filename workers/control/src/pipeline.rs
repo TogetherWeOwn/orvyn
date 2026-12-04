@@ -2111,8 +2111,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     }
 
-    // At pp=1, files a PAR2 set verified skip the archive check the others need.
-    let (files, verify_only, passed) = if pp == 0 {
+    // At pp=1, names of the files a PAR2 set verified: an archive whose volumes are all
+    // verified skips the archive check.
+    let (files, verify_only, covered) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
@@ -2121,7 +2122,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        (std::mem::take(&mut state.artifacts), false, Vec::new())
+        (std::mem::take(&mut state.artifacts), false, BTreeSet::new())
     } else {
         let parity_hints = Rc::new(if deferred.is_empty() {
             BTreeMap::new()
@@ -2180,17 +2181,20 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 return Ok(cancelled);
             };
             let (blocks, group) = match verified {
-                Verified::Files(files) => break (files, false, Vec::new()),
-                Verified::Fallback {
-                    unchecked_archives,
-                    verified,
-                } if pp == 1 => break (unchecked_archives, true, verified),
+                Verified::Files(files) => break (files, false, BTreeSet::new()),
                 Verified::Fallback {
                     mut unchecked_archives,
                     verified,
                 } => {
+                    let covered = verified
+                        .iter()
+                        .map(|artifact| artifact.name.clone())
+                        .collect::<BTreeSet<_>>();
                     unchecked_archives.extend(verified);
-                    break (unchecked_archives, false, Vec::new());
+                    if pp == 1 {
+                        break (unchecked_archives, true, covered);
+                    }
+                    break (unchecked_archives, false, BTreeSet::new());
                 }
                 Verified::NeedRecovery {
                     blocks,
@@ -2257,7 +2261,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     };
 
     let files = if pp >= 2 && (policy.join_numbered_parts || policy.join_transport_streams) {
-        let Some(joined) = step_with_timeout(workflow, "join numbered files", "7 days", {
+        let joined = step_with_timeout(workflow, "join numbered files", "7 days", {
             let pipeline = pipeline.clone();
             move || {
                 let pipeline = pipeline.clone();
@@ -2265,8 +2269,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 async move { pipeline.join_parts(files).await }
             }
         })
-        .await?
-        else {
+        .await;
+        if joined.is_err()
+            && (early_incomplete || !published.is_empty())
+            && withdraw_early(&pipeline, workflow).await?.is_none()
+        {
+            return Ok(cancelled);
+        }
+        let Some(joined) = joined? else {
             return Ok(cancelled);
         };
         joined
@@ -2274,11 +2284,22 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         files
     };
     let (mut archives, mut singles) = if pp >= 2 || verify_only {
-        let (archives, mut singles, ambiguous) = group_volumes(files);
+        let (mut archives, mut singles, ambiguous) = group_volumes(files);
+        // At pp=1 a group PAR2 verified throughout is published as files, as when PAR2
+        // covers the whole job; a group with any other volume is checked.
+        let verified =
+            |volumes: &[Artifact]| volumes.iter().all(|volume| covered.contains(&volume.name));
+        archives.retain(|archive| {
+            let checked = !verified(&archive.volumes);
+            if !checked {
+                singles.extend(archive.volumes.iter().cloned());
+            }
+            checked
+        });
         let mut unordered = false;
         for (format, volumes) in ambiguous {
             // A format the policy leaves packed passes through as files, as on any group.
-            if format_enabled(&policy, format) {
+            if format_enabled(&policy, format) && !verified(&volumes) {
                 unordered = true;
             } else {
                 singles.extend(volumes);
@@ -2306,7 +2327,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 )
                 .await;
         }
-        singles.extend(passed);
         (archives, singles)
     } else {
         (Vec::new(), files)
@@ -3446,7 +3466,17 @@ async fn match_parity_names(
             matches.entry(*target).or_default().push(name.clone());
         }
     }
-    for (target, names) in matches {
+    for (target, mut names) in matches {
+        // Names an earlier set gave one staged file are a single candidate.
+        let objects = names
+            .iter()
+            .map(|name| (&files[name].scope, &files[name].key))
+            .collect::<BTreeSet<_>>();
+        if objects.len() == 1 {
+            // Prefer a name no earlier set describes, which this set may take over.
+            names.sort_by_key(|name| earlier.contains(name));
+            names.truncate(1);
+        }
         if let [old] = names.as_slice() {
             // A file an earlier set describes keeps its name; this set gets its own copy.
             if earlier.contains(old) {

@@ -206,17 +206,15 @@ pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result
         .await?
         .results::<crate::db::Upload>()?;
     for upload in uploads {
+        // An entry that cannot be cleaned now stays journaled for the next sweep.
         if let Some(id) = &upload.upload_id {
-            store
-                .abort(&upload.object_key, id)
-                .await
-                .map_err(worker_error)?;
+            if store.abort(&upload.object_key, id).await.is_err() {
+                continue;
+            }
         }
-        store
-            .delete(&upload.object_key)
-            .await
-            .map_err(worker_error)?;
-        forget_upload(db, &upload.object_key).await?;
+        if store.delete(&upload.object_key).await.is_ok() {
+            forget_upload(db, &upload.object_key).await?;
+        }
     }
     Ok(())
 }
