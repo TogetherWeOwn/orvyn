@@ -1258,7 +1258,7 @@ try {
   const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const inlineHash = createHash("sha256").update(inlineScript).digest("base64");
   assert.ok(policy.includes(`'sha256-${inlineHash}'`), "CSP allows the rendered inline script");
-  const scriptPath = html.match(/src="\.(\/app\.[0-9a-f]{16}\.js)"/)[1];
+  const scriptPath = inlineScript.match(/import\("\.(\/app\.[0-9a-f]{16}\.js)"\)/)[1];
   const stylePath = html.match(/href="\.(\/app\.[0-9a-f]{16}\.css)"/)[1];
   const catalogPath = `/translations/es.${html.match(/data-catalog-hash="([0-9a-f]{16})"/)[1]}.json`;
   const etag = shell.headers.get("etag");

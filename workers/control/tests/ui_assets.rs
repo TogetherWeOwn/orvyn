@@ -99,9 +99,10 @@ fn malformed_asset_paths_are_unknown() {
 fn page_references_current_fingerprints() {
     let page = render("Fixture &lt;Worker&gt;", None);
     assert!(page.contains(&format!(
-        r#"src="./app.{}.js""#,
+        r#"import("./app.{}.js")"#,
         Asset::Script.fingerprint()
     )));
+    assert!(!page.contains("src=\"./app."));
     assert!(page.contains(&format!(
         r#"href="./app.{}.css""#,
         Asset::Stylesheet.fingerprint()

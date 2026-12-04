@@ -12,10 +12,41 @@
         document.documentElement.dataset.theme = theme;
       }
     } catch {}
+
+    document.addEventListener("DOMContentLoaded", () => {
+      document.querySelector(".skip-link").addEventListener("click", (event) => {
+        const heading = document.querySelector("main > section:not([hidden]) h1");
+        if (heading) {
+          event.preventDefault();
+          heading.focus();
+        }
+      });
+    });
+
+    document.addEventListener("submit", loadDashboard);
+    async function loadDashboard(event) {
+      const form = event.target;
+      if (form.id !== "unlock") return;
+      event.preventDefault();
+      const button = event.submitter ?? form.querySelector('button[type="submit"]');
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        await import("./app.{{script_hash}}.js");
+      } catch {
+        const notice = document.getElementById("notice");
+        notice.setAttribute("data-error", "");
+        notice.textContent = "Could not load the dashboard. Reload the page to try again.";
+        return;
+      } finally {
+        button.disabled = false;
+      }
+      document.removeEventListener("submit", loadDashboard);
+      form.requestSubmit(button);
+    }
   </script>
   <title>{{app_name}}</title>
   <link rel="stylesheet" href="./app.{{stylesheet_hash}}.css">
-  <script type="module" src="./app.{{script_hash}}.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
