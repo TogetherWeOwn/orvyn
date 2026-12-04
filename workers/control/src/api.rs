@@ -355,10 +355,18 @@ async fn dashboard_asset(
         // Keep request headers, including the Access assertion, out of the asset subrequest.
         match assets.fetch(asset.source_url(), None).await {
             Ok(response) if response.status_code() == 200 => {
-                let headers = response.headers().clone();
-                response.with_headers(headers)
+                let mut asset_response = Response::from_body(response.body().clone())?;
+                for name in ["content-encoding", "cf-cache-status"] {
+                    if let Some(value) = response.headers().get(name)? {
+                        asset_response.headers_mut().set(name, &value)?;
+                    }
+                }
+                asset_response
             }
-            _ => Response::ok(asset.body())?,
+            _ => {
+                worker::console_warn!("Dashboard asset binding failed, serving embedded asset");
+                Response::ok(asset.body())?
+            }
         }
     } else {
         Response::ok(asset.body())?
@@ -368,8 +376,6 @@ async fn dashboard_asset(
     headers.set("cache-control", cache_control)?;
     if cacheable {
         headers.set("etag", &etag)?;
-    } else {
-        headers.delete("etag")?;
     }
     Ok(response)
 }
