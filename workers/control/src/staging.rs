@@ -124,6 +124,7 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
     let cutoff = scheduled_at.saturating_sub(ORPHAN_AGE_MS);
     let db = Db::new(env)?;
     let staging = env.bucket("STAGING")?;
+    crate::benchmarks::abort_interrupted(env, &db, cutoff).await?;
     for prefix in [ARTIFACT_PREFIX, INDEX_PREFIX, BENCHMARK_PREFIX] {
         let mut cursor = None;
         loop {

@@ -63,6 +63,20 @@ parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtur
 parts.set("<early-first>", earlyZips[0]);
 parts.set("<early-second>", earlyZips[1]);
 parts.set("<early-par2>", ["early.par2", par2Index(earlyZips)]);
+// pack.par2 covers pack.zip only; the second archive is hinted other.zip but lands as Pack.zip.
+const earlyPack = storedZip([["pack.txt", Buffer.from("published before grouping")]]);
+parts.set("<early-pack>", ["pack.zip", earlyPack]);
+parts.set("<early-pack-alias>", ["Pack.zip", storedZip([["alias.txt", Buffer.from("alias")]])]);
+parts.set("<early-pack-par2>", ["pack.par2", par2Index([["pack.zip", earlyPack]])]);
+// notes.par2 covers notes.txt only, so the job's archives still need the archive check.
+const partialNotes = Buffer.from("covered by the partial PAR2 set");
+parts.set("<partial-notes>", ["notes.txt", partialNotes]);
+parts.set("<partial-par2>", ["notes.par2", par2Index([["notes.txt", partialNotes]])]);
+// Two PAR2 sets describe the same bytes under two names; only a.bin is downloaded.
+const sharedBytes = Buffer.from("bytes two PAR2 sets describe");
+parts.set("<shared-a>", ["a.bin", sharedBytes]);
+parts.set("<shared-a-par2>", ["a.par2", par2Index([["a.bin", sharedBytes]])]);
+parts.set("<shared-b-par2>", ["b.par2", par2Index([["b.bin", sharedBytes]])]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
 parts.set("<zip-list>", parts.get("<zip>"));
@@ -231,6 +245,7 @@ const subjects = new Map([
   ["unavailable-recovery", "set.vol10+3.par2"],
   ["recovery-cancel", "set.vol1+3.par2"],
   ["missing-alpha", "alpha.bin"],
+  ["early-pack-alias", "other.zip"],
 ]);
 
 function index(ids, password = "") {
@@ -1136,6 +1151,7 @@ try {
     "0020_download_checkpoint.sql",
     "0021_first_file_lag.sql",
     "0023_queue_coordinator.sql",
+    "0024_benchmark_uploads.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1306,6 +1322,7 @@ try {
   }
   const benchmarkBucket = await mf.getR2Bucket("STAGING", "control");
   assert.deepEqual((await benchmarkBucket.list({ prefix: "_benchmarks/" })).objects, []);
+  assert.equal((await db.prepare("SELECT count(*) AS count FROM benchmark_uploads").first()).count, 0);
   console.log("Access, security headers and repeatable benchmarks passed");
   await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
   const settings = await api("/api/settings");
@@ -2115,6 +2132,16 @@ try {
     name: "delete", value: copyJob, del_files: 1,
   })).nzo_ids, [copyJob]);
   await until(async () => (await bucket.list({ prefix: `${copyRoot}/` })).objects.length === 0);
+  // A later set's absent file gets its own copy of a file an earlier set verified.
+  const sharedJob = await add("Shared PAR2 bytes", ["shared-a-par2", "shared-b-par2", "shared-a"], 0, "", { pp: "1" });
+  const sharedResult = await finished(sharedJob);
+  assert.equal(sharedResult.status, "Completed", sharedResult.fail_message);
+  const sharedRoot = `tv/Shared PAR2 bytes-${sharedJob}`;
+  assert.deepEqual((await bucket.list({ prefix: `${sharedRoot}/` })).objects.map(({ key }) => key).sort(),
+    [`${sharedRoot}/a.bin`, `${sharedRoot}/b.bin`]);
+  for (const name of ["a.bin", "b.bin"]) {
+    assert.deepEqual(Buffer.from(await (await bucket.get(`${sharedRoot}/${name}`)).arrayBuffer()), sharedBytes);
+  }
   const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
@@ -2892,6 +2919,18 @@ try {
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
+  // Planning trusts NZB hints, so pack.zip is published early; the downloaded Pack.zip then
+  // claims its volume, and the failing job withdraws what it published.
+  const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
+    { pp: "3" });
+  const earlyAmbiguousResult = await finished(earlyAmbiguous);
+  assert.equal(earlyAmbiguousResult.status, "Failed");
+  assert.match(earlyAmbiguousResult.fail_message, /two files claim the same archive volume/);
+  assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Publishing"), "pack.zip was published early");
+  assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Withdrawing early output"),
+    JSON.stringify(earlyAmbiguousResult.stage_log));
+  assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}/` })).objects.length, 0);
+  assert.equal((await staging.list({ prefix: `_staging/${earlyAmbiguous}-` })).objects.length, 0);
   // Two files that claim one volume cannot be ordered, so neither extraction nor the
   // archive check runs on them: names that differ only in case, or two names for a volume.
   parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
@@ -2902,6 +2941,7 @@ try {
     ["Case volume", ["case-upper", "case-lower"], "3"],
     ["Same volume", ["alias-first", "alias-zero"], "3"],
     ["Same volume verified", ["alias-first", "alias-zero"], "1"],
+    ["Same volume partly verified", ["partial-par2", "alias-first", "alias-zero", "partial-notes"], "1"],
   ]) {
     const job = await add(title, ids, 0, "", { pp });
     const result = await finished(job);
@@ -3001,6 +3041,8 @@ try {
   assert.equal((await finished(checkedSfv)).status, "Completed");
   for (const [name, ids, failure] of [
     ["Reject corrupt archive", ["bad-checksum-zip"], /checksum/i],
+    // A PAR2 set that covers other files leaves the archive to the archive check.
+    ["Reject partly verified archive", ["partial-par2", "partial-notes", "bad-checksum-zip"], /checksum/i],
     ["Reject unsafe archive", ["unsafe-tar"], /invalid archive/],
     ["Reject SFV mismatch", ["sfv-bad", "sfv-target"], /SFV checksum mismatch/],
   ]) {
@@ -3261,9 +3303,20 @@ try {
   for (const id of recoveredIds) assert.equal(await staging.head(`_indexes/${id}.nzb`), null);
   await arr("queue", { name: "delete", value: rebuilt.join(",") });
   await until(async () => (await staging.list()).objects.length === 5);
+  // A benchmark run that died after opening its upload left it journaled.
+  const deadBenchmark = "_benchmarks/dead-run";
+  const deadUpload = await staging.createMultipartUpload(deadBenchmark);
+  const deadPart = await deadUpload.uploadPart(1, "unfinished benchmark part");
+  await db.prepare("INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, ?, ?)")
+    .bind(deadBenchmark, deadUpload.uploadId, Date.now()).run();
+  const benchmarkJournal = () => db.prepare("SELECT count(*) AS count FROM benchmark_uploads").first("count");
   assert.equal((await runSweep(Date.now())).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
+  assert.equal(await benchmarkJournal(), 1, "a recent benchmark upload is left running");
   assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).outcome, "ok");
+  assert.equal(await benchmarkJournal(), 0);
+  await assert.rejects(staging.resumeMultipartUpload(deadBenchmark, deadUpload.uploadId).complete([deadPart]));
+  assert.equal(await staging.head(deadBenchmark), null);
   assert.deepEqual((await staging.list()).objects.map(({ key }) => key), [heldIndex, heldArtifact]);
   await api(`/api?mode=queue&name=delete&value=${held}`);
   await until(async () => (await staging.list()).objects.length === 0);
