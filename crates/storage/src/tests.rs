@@ -1,12 +1,14 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
-    task::Poll,
+    future::{poll_fn, Future},
+    pin::pin,
+    task::{Context, Poll, Waker},
 };
 
 use chrono::{DateTime, Utc};
 use futures_executor::block_on;
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 
 use super::*;
 use crate::s3::{
@@ -477,6 +479,22 @@ struct RequestLog {
 struct TestHttp {
     replies: RefCell<VecDeque<S3Reply>>,
     calls: RefCell<Vec<RequestLog>>,
+    held_parts: RefCell<BTreeMap<u16, Option<Waker>>>,
+}
+
+impl TestHttp {
+    fn hold_first_two_parts(&self) {
+        self.held_parts.borrow_mut().extend([(1, None), (2, None)]);
+    }
+
+    fn release_part(&self, part: u16) {
+        self.held_parts
+            .borrow_mut()
+            .remove(&part)
+            .unwrap()
+            .unwrap()
+            .wake();
+    }
 }
 
 impl S3Http for &TestHttp {
@@ -490,6 +508,10 @@ impl S3Http for &TestHttp {
             .authorization
             .starts_with("AWS4-HMAC-SHA256 Credential=test-access/"));
         assert_eq!(request.payload_hash.len(), 64);
+        let part = request
+            .url
+            .split_once("?partNumber=")
+            .map(|(_, suffix)| suffix.split_once('&').unwrap().0.parse().unwrap());
         self.calls.borrow_mut().push(RequestLog {
             method: request.method,
             url: request.url,
@@ -500,11 +522,23 @@ impl S3Http for &TestHttp {
                 Vec::new()
             },
         });
-        Ok(self
+        let response = self
             .replies
             .borrow_mut()
             .pop_front()
-            .expect("unexpected request"))
+            .expect("unexpected request");
+        if let Some(part) = part {
+            poll_fn(|cx| {
+                if let Some(waker) = self.held_parts.borrow_mut().get_mut(&part) {
+                    *waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
+        Ok(response)
     }
 }
 
@@ -520,6 +554,7 @@ fn http(replies: impl IntoIterator<Item = S3Reply>) -> TestHttp {
     TestHttp {
         replies: RefCell::new(replies.into_iter().collect()),
         calls: RefCell::new(Vec::new()),
+        held_parts: RefCell::default(),
     }
 }
 
@@ -537,6 +572,111 @@ fn s3(http: &TestHttp) -> S3Store<&TestHttp> {
 
 const INITIATE: &str = r#"<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><UploadId>u+/=&amp;</UploadId></InitiateMultipartUploadResult>"#;
 const COMPLETE: &str = r#"<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"final"</ETag></CompleteMultipartUploadResult>"#;
+
+#[test]
+fn overlaps_external_uploads_with_backpressure_and_completes_in_part_order() {
+    const SIZE: usize = 8 * 1024 * 1024;
+    let cancel = CancellationToken::new();
+    let journal = Journal::default();
+    let http = http([
+        reply(200, None, INITIATE),
+        reply(200, Some("first"), ""),
+        reply(200, Some("second"), ""),
+        reply(200, Some("third"), ""),
+        reply(200, None, COMPLETE),
+    ]);
+    http.hold_first_two_parts();
+    let external = s3(&http);
+    let destination: Destination<'_, MockStore, _> = Destination::ExternalS3(&external);
+    let chunks = Cell::new(0);
+    let body = stream::iter([SIZE, SIZE, 3]).map(|size| {
+        chunks.set(chunks.get() + 1);
+        Ok(vec![17; size])
+    });
+    let mut transfer = pin!(destination.upload(
+        "output",
+        Box::pin(body),
+        (2 * SIZE + 3) as u64,
+        &cancel,
+        &journal
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(transfer.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(http.calls.borrow().len(), 3); // initiate, parts 1 and 2
+    assert_eq!(chunks.get(), 2);
+
+    http.release_part(2);
+    assert!(transfer.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(chunks.get(), 3);
+    assert!(http.calls.borrow()[3].url.contains("?partNumber=3&"));
+
+    http.release_part(1);
+    assert!(matches!(
+        transfer.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let calls = http.calls.borrow();
+    assert_eq!(
+        String::from_utf8_lossy(&calls[4].body_under_1k),
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>first</ETag></Part><Part><PartNumber>2</PartNumber><ETag>second</ETag></Part><Part><PartNumber>3</PartNumber><ETag>third</ETag></Part></CompleteMultipartUpload>"
+    );
+}
+
+#[test]
+fn waits_for_active_external_parts_before_abort_on_failure_or_cancel() {
+    const SIZE: usize = 8 * 1024 * 1024;
+    for cancel_during_upload in [false, true] {
+        let cancel = CancellationToken::new();
+        let journal = Journal::default();
+        let second = if cancel_during_upload {
+            reply(200, Some("second"), "")
+        } else {
+            reply(503, None, "")
+        };
+        let http = http([
+            reply(200, None, INITIATE),
+            reply(200, Some("first"), ""),
+            second,
+            reply(204, None, ""),
+        ]);
+        http.hold_first_two_parts();
+        let external = s3(&http);
+        let destination: Destination<'_, MockStore, _> = Destination::ExternalS3(&external);
+        let body = stream::iter((0..3).map(|_| Ok(vec![42; SIZE])));
+        let mut transfer = pin!(destination.upload(
+            "output",
+            Box::pin(body),
+            (3 * SIZE) as u64,
+            &cancel,
+            &journal
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        if cancel_during_upload {
+            cancel.cancel();
+        }
+        http.release_part(2);
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(http.calls.borrow().len(), 3);
+
+        http.release_part(1);
+        let result = transfer.as_mut().poll(&mut cx);
+        if cancel_during_upload {
+            assert!(matches!(result, Poll::Ready(Err(StorageError::Cancelled))));
+        } else {
+            assert!(matches!(
+                result,
+                Poll::Ready(Err(StorageError::S3Status {
+                    operation: "UploadPart",
+                    status: 503
+                }))
+            ));
+        }
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[3].method, Method::Delete);
+    }
+}
 
 #[test]
 fn streams_staged_artifact_to_external_s3_and_removes_temporary_r2_data() {
@@ -674,7 +814,7 @@ fn interrupted_publication_keeps_the_upload_id_for_cleanup() {
     let journal = Journal::default();
     let final_journal = Journal::default();
     let cancel = CancellationToken::new();
-    let destination: Destination<'_, MockStore, MockStore> = Destination::R2(&final_store);
+    let destination: Destination<'_, MockStore, MockStore> = Destination::ExternalS3(&final_store);
     let mut job = block_on(StagingJob::resume(
         &staging,
         &journal,
@@ -685,14 +825,9 @@ fn interrupted_publication_keeps_the_upload_id_for_cleanup() {
     let artifact = block_on(job.stage("file", stream::iter([Ok(vec![42])]))).unwrap();
 
     {
-        use std::future::Future;
-        let mut publish = std::pin::pin!(job.publish_journaled(
-            &artifact,
-            "files/file",
-            &destination,
-            &final_journal,
-        ));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut publish =
+            pin!(job.publish_journaled(&artifact, "files/file", &destination, &final_journal,));
+        let mut context = Context::from_waker(Waker::noop());
         assert!(publish.as_mut().poll(&mut context).is_pending());
     }
 
