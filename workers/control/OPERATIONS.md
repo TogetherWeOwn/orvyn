@@ -333,13 +333,17 @@ new Worker connections are rejected. A proof may then fail, or still pass over
 tunnels it already holds; either way the receipt counts the rejections. SOCKS5
 sends the per-run relay password before TLS, so an on-path observer can reuse
 it during the run; that reaches only the fixture origin, which needs its own
-NNTP login. The lease journals the firewall chain and ports before inserting
-rules, and an insert dies with the harness until it has started sudo.
-Retirement waits for any iptables command still carrying the run's hostname,
-searches every chain of the filter table for that hostname's comment, deletes
-only ACCEPT rules on the journaled ports, and keeps the marker while any ACCEPT
-rule with that comment remains. Recovery acts only on a `lease.json` owned by
-the operator, mode 0600, in a directory no one else can write.
+NNTP login. The lease journals the firewall chain, ports and iptables variant
+before inserting rules. Each insert holds the run's `firewall.lock`: the child
+inherits it and dies with the harness until it has started sudo, and sudo keeps
+it until iptables exits (sudo stays the parent of its command, as it does with
+a PAM session). Retirement waits for that lock, then searches every chain of
+the filter table in every installed iptables variant (`iptables-nft` and
+`iptables-legacy`) for the run's hostname comment. It deletes only ACCEPT rules
+on the journaled ports, and keeps the marker while any ACCEPT rule with that
+comment remains. Recovery reads `lease.json` only through the run directory it
+opened and checked: owned by the operator, writable by no one else, and the
+journal mode 0600.
 
 Then it pauses ordinary dispatch and points only the provider list at that
 origin. It submits each case at Force priority, so real jobs wait and never

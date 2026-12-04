@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import socketserver
@@ -28,6 +29,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import weakref
 from xml.etree import ElementTree as ET
 import zlib
 
@@ -426,36 +428,36 @@ def _valid_for(files, margin):
     return True
 
 
-def _private(path):
-    """A journal recovery may act on: owned by this user, in a directory only this user can change,
-    and readable by no one else (it can hold credentials and drives sudo commands)."""
-    for item, mask in ((path.parent, 0o022), (path, 0o077)):
-        info = item.lstat()
-        if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & mask:
-            raise PermissionError(f"{item} must be owned by uid {os.getuid()} and private (mode & {mask:o} == 0)")
-    return path
+def _owned(fd, what, mask):
+    """Refuse an opened file or directory recovery must not act on: not this user's, or open to others."""
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & mask:
+        raise PermissionError(f"{what} must be owned by uid {os.getuid()} and private (mode & {mask:o} == 0)")
+    return info
 
 
-def _inserting(host):
-    """PIDs of iptables commands (or the sudo running one) that carry this run's rule comment.
+def _backend():
+    """The iptables variant ``iptables`` currently selects, named explicitly so recovery uses it
+    even if the host's alternative changes later."""
+    out = subprocess.run(["iptables", "-V"], capture_output=True, text=True, timeout=10, check=False).stdout
+    return "iptables-nft" if "nf_tables" in out else "iptables-legacy" if "legacy" in out else "iptables"
 
-    A firewall insert can outlive a killed harness, so retirement waits for these before it
-    trusts a listing of the chain. The hostname is unique to the run.
-    """
-    pids = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            words = entry.joinpath("cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        if host.encode() in words and any(w.rsplit(b"/", 1)[-1].startswith(b"iptables") for w in words):
-            pids.append(int(entry.name))
-    return pids
+
+def _backends():
+    """Every installed iptables variant: a rule is searched for in each, whichever one inserted it."""
+    found = [name for name in ("iptables-nft", "iptables-legacy")
+             if shutil.which(name, path=os.pathsep.join([os.environ.get("PATH", ""), "/usr/sbin", "/sbin"]))]
+    return found or ["iptables"]
 
 
 INSERT_WAIT = 60
+
+
+def _variant(name):
+    """An iptables binary name taken from the journal: only the known variants."""
+    if name not in ("iptables", "iptables-nft", "iptables-legacy"):
+        raise ValueError(f"invalid iptables variant {name!r}")
+    return name
 
 
 def _chain(name):
@@ -465,9 +467,9 @@ def _chain(name):
     return name
 
 
-def _sudo(*args, preexec_fn=None):
+def _sudo(*args, preexec_fn=None, pass_fds=()):
     return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30,
-                          preexec_fn=preexec_fn).stdout
+                          preexec_fn=preexec_fn, pass_fds=pass_fds).stdout
 
 
 class Lease:
@@ -482,7 +484,8 @@ class Lease:
         self.cloud, self.config = cloud, config
         self.directory = Path(directory)
         self.path = self.directory / "lease.json"
-        self.state = json.loads(_private(self.path).read_text()) if self.path.exists() else {}
+        self._dfd = None
+        self.state = self._load()
         self.server = None
         self.relay = None
         # The shared certificate needs one directory across runs; leases from before it
@@ -490,14 +493,54 @@ class Lease:
         self.acme = Path(config.get("acme_path") or Path.home() / ".local/state/prodproof/acme")
         self.legacy_acme = Path(config["acme_path"]) if config.get("acme_path") else self.directory / "acme"
 
+    def _dir(self, create=False):
+        """The run directory, opened once and checked, so every journal read and write and the
+        firewall lock stay in the directory that was checked even if a path component changes."""
+        if self._dfd is None:
+            if create:
+                self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                return None
+            try:
+                _owned(fd, self.directory, 0o022)
+            except BaseException:
+                os.close(fd)
+                raise
+            self._dfd = fd
+            weakref.finalize(self, os.close, fd)
+        return self._dfd
+
+    def _load(self):
+        if (dfd := self._dir()) is None:
+            return {}
+        try:
+            fd = os.open("lease.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd) as handle:
+            if not stat.S_ISREG(_owned(fd, self.path, 0o077).st_mode):
+                raise PermissionError(f"{self.path} is not a regular file")
+            return json.loads(handle.read())
+
     def _save(self, **changes):
         self.state.update(changes)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        pending = self.path.with_suffix(".pending")
-        pending.unlink(missing_ok=True)
-        with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+        dfd = self._dir(create=True)
+        try:
+            os.unlink("lease.pending", dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open("lease.pending", flags, 0o600, dir_fd=dfd), "w") as handle:
             handle.write(json.dumps(self.state, indent=2) + "\n")
-        pending.replace(self.path)
+        os.replace("lease.pending", "lease.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+
+    def _firewall_lock(self):
+        """A lock that every firewall insert holds until its sudo command has exited: the insert
+        child inherits it, and sudo keeps it while the command runs, so it outlives a killed harness."""
+        return os.open("firewall.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                       dir_fd=self._dir(create=True))
 
     def _zone_call(self, path, method="GET", body=None, retry=None):
         return self.cloud.call(path, method, body, account=False, retry=retry)
@@ -564,12 +607,19 @@ class Lease:
     def _open_firewall(self, ports):
         # Journal the chain before inserting, so recovery removes from the chain actually used
         # even if the operator config changes in between.
-        chain = _chain(self.config.get("chain", "ufw-user-input"))
-        self._save(firewall={"chain": chain, "ports": ports})
-        for port in ports:
-            # Killed with the harness until it has exec'd sudo; from then on its command line
-            # carries the hostname, and retirement waits for it (_inserting).
-            _sudo("iptables", "-w", "5", "-I", chain, "1", *self._rule(port), preexec_fn=_die_with(os.getpid()))
+        chain, backend = _chain(self.config.get("chain", "ufw-user-input")), _backend()
+        lock = self._firewall_lock()
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._save(firewall={"chain": chain, "ports": ports, "backend": backend})
+            for port in ports:
+                # The child inherits the lock and dies with the harness until it has exec'd sudo;
+                # sudo stays the parent of iptables (its PAM session) and keeps the lock until
+                # iptables exits, so retirement cannot judge the table while an insert is pending.
+                _sudo(backend, "-w", "5", "-I", chain, "1", *self._rule(port),
+                      preexec_fn=_die_with(os.getpid()), pass_fds=(lock,))
+        finally:
+            os.close(lock)
 
     def _certificate(self, zone):
         """Return the shared wildcard certificate, requesting it only when needed.
@@ -720,15 +770,28 @@ class Lease:
             ports = recorded["ports"] if isinstance(recorded, dict) else \
                 [self.state.get("port", cfg["port"])] + ([self.state["socks_port"]] if self.state.get("socks_port") else [])
             ports = {str(port) for port in ports}
+            backends = list(dict.fromkeys(
+                _backends() + ([recorded["backend"]] if isinstance(recorded, dict) and "backend" in recorded else [])))
 
             def tagged():
-                # Every chain of the filter table, so a renamed or reconfigured chain cannot hide a rule.
+                # Every chain of the filter table in every iptables variant, so a renamed or
+                # reconfigured chain, or a changed iptables alternative, cannot hide a rule.
+                return [rule for backend in backends for rule in listed(backend)]
+
+            def listed(backend):
                 rules = []
-                for line in _sudo("iptables", "-w", "5", "-S").splitlines():
-                    words = shlex.split(line)
+                # Records end only at "\n": a quoted comment may hold other line separators.
+                for line in _sudo(_variant(backend), "-w", "5", "-S").split("\n"):
+                    try:
+                        words = shlex.split(line)
+                    except ValueError:
+                        # Someone else's rule we cannot parse; ours are generated and always parse.
+                        if host in line:
+                            raise
+                        continue
                     if words[:1] == ["-A"] and "--comment" in words[:-1] and \
                             words[words.index("--comment") + 1] == host:
-                        rules.append(words[1:])
+                        rules.append([backend, *words[1:]])
                 return rules
 
             def removable(rule):
@@ -739,15 +802,27 @@ class Lease:
                 return [rule for rule in rules if rule[-2:] == ["-j", "ACCEPT"]]
 
             def firewall():
-                # An insert started by a harness that was killed can still land; wait it out first.
-                deadline = time.monotonic() + INSERT_WAIT
-                while pending := _inserting(host):
-                    if time.monotonic() > deadline:
-                        raise RuntimeError(f"firewall commands for {host} still running: {pending}")
-                    time.sleep(0.2)
-                for chain, *rule in tagged():
+                # An insert started by a harness that was killed can still land; its sudo holds the
+                # firewall lock until iptables exits. Judge the table only once the lock is free.
+                lock = self._firewall_lock()
+                try:
+                    deadline = time.monotonic() + INSERT_WAIT
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() > deadline:
+                                raise RuntimeError(f"firewall lock for {host} still held by an insert") from None
+                            time.sleep(0.2)
+                    remove()
+                finally:
+                    os.close(lock)
+
+            def remove():
+                for backend, chain, *rule in tagged():
                     if removable(rule):
-                        _sudo("iptables", "-w", "5", "-D", _chain(chain), *rule)
+                        _sudo(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
                 # Other verdicts carrying the hostname (an operator's DROP, say) are left alone;
                 # an ACCEPT for any other port is not ours to judge and keeps the marker.
                 if left := accepting(tagged()):

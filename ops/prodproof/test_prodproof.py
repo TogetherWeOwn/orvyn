@@ -1,7 +1,9 @@
 """Offline tests: python3 -m unittest discover -s ops/prodproof"""
 
 from datetime import datetime, timezone
+import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
@@ -287,8 +289,8 @@ class FirewallRecoveryTest(unittest.TestCase):
         def __init__(self, stuck=False):
             self.chains, self.stuck, self.guarded = {}, stuck, []
 
-        def __call__(self, *args, preexec_fn=None):
-            assert args[:3] == ("iptables", "-w", "5"), args
+        def __call__(self, *args, preexec_fn=None, pass_fds=()):
+            assert args[0] in ("iptables", "iptables-nft", "iptables-legacy") and args[1:3] == ("-w", "5"), args
             op = args[3]
             if op == "-S":
                 assert len(args) == 4, "list the whole filter table"
@@ -297,11 +299,23 @@ class FirewallRecoveryTest(unittest.TestCase):
             chain, rest = args[4], list(args[5:])
             rules = self.chains.setdefault(chain, [])
             if op == "-I":
-                self.guarded.append(preexec_fn is not None)
+                self.guarded.append((preexec_fn is not None, [self.held(fd) for fd in pass_fds]))
                 rules.insert(int(rest[0]) - 1, rest[1:])
             elif op == "-D" and not self.stuck:
                 rules.remove(rest)
             return ""
+
+        @staticmethod
+        def held(fd):
+            # True when the inherited descriptor is the firewall lock and holds it exclusively.
+            probe = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return os.path.basename(os.readlink(f"/proc/self/fd/{fd}")) == "firewall.lock"
+            finally:
+                os.close(probe)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -309,6 +323,9 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.config = {"interface": "eth0", "address": "192.0.2.1", "port": 1, "chain": "inserted"}
         self.tables = self.Tables()
         self.use(self.tables)
+        for name, value in (("_backend", lambda: "iptables"), ("_backends", lambda: ["iptables"])):
+            self.addCleanup(setattr, origin, name, getattr(origin, name))
+            setattr(origin, name, value)
 
     def use(self, sudo):
         original = origin._sudo
@@ -328,9 +345,10 @@ class FirewallRecoveryTest(unittest.TestCase):
     def test_open_journals_then_inserts_guarded(self):
         lease = self.lease(host=self.HOST, port=1)
         lease._open_firewall([1, 2])
-        self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1, 2]})
+        self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1, 2], "backend": "iptables"})
         self.assertEqual(len(self.tables.chains["inserted"]), 2)
-        self.assertEqual(self.tables.guarded, [True, True])
+        # Each insert dies with the harness before exec and inherits the held firewall lock.
+        self.assertEqual(self.tables.guarded, [(True, [True]), (True, [True])])
 
     def test_recovery_ignores_the_configured_chain(self):
         lease = self.lease(host=self.HOST, port=1, socks_port=2)
@@ -371,8 +389,8 @@ class FirewallRecoveryTest(unittest.TestCase):
         class Killed(BaseException):
             pass
 
-        def killed_once_the_first_rule_lands(*args, preexec_fn=None):
-            self.tables(*args, preexec_fn=preexec_fn)
+        def killed_once_the_first_rule_lands(*args, preexec_fn=None, pass_fds=()):
+            self.tables(*args, preexec_fn=preexec_fn, pass_fds=pass_fds)
             if args[3] == "-I":
                 raise Killed
 
@@ -388,45 +406,43 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.assertEqual(self.tables.chains["inserted"], [])
         self.assertFalse(recovered.state["firewall"])
 
-    def in_flight(self, host, seconds):
-        # A process whose command line looks like a pending insert for this run.
-        child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})",
-                                  "iptables", "-I", "inserted", "--comment", host])
+    def test_a_look_alike_process_does_not_block_cleanup(self):
+        # Only the inherited lock counts: a process merely naming the host and iptables is ignored.
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
+        self.insert("inserted", lease._rule(1))
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                  "iptables", "-I", "inserted", "--comment", self.HOST])
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
-        deadline = time.monotonic() + 5
-        while not origin._inserting(host) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertEqual(origin._inserting(host), [child.pid])
-        return child
-
-    def test_retire_waits_for_an_insert_that_outlived_the_harness(self):
-        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
-        child = self.in_flight(self.HOST, 30)
-
-        def lands_late():
-            time.sleep(0.5)
-            self.insert("inserted", lease._rule(1))
-            child.kill()
-
-        thread = threading.Thread(target=lands_late)
-        thread.start()
-        self.addCleanup(thread.join)
+        started = time.monotonic()
         self.assertEqual(lease.retire(), [])
-        thread.join()
-        # The late rule landed while retirement waited, and was then removed.
+        self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.tables.chains["inserted"], [])
-        self.assertFalse(lease.state["firewall"])
 
-    def test_marker_kept_while_an_insert_is_still_running(self):
-        wait = origin.INSERT_WAIT
-        origin.INSERT_WAIT = 0.3
-        self.addCleanup(setattr, origin, "INSERT_WAIT", wait)
-        lease = self.lease(host="c3d4.proof.example.test", port=1, firewall={"chain": "inserted", "ports": [1]})
-        self.in_flight("c3d4.proof.example.test", 30)
+    def test_recovery_searches_every_iptables_variant(self):
+        legacy, nft = self.Tables(), self.Tables()
+
+        def route(*args, preexec_fn=None, pass_fds=()):
+            return {"iptables-legacy": legacy, "iptables-nft": nft}[args[0]](
+                *args, preexec_fn=preexec_fn, pass_fds=pass_fds)
+        self.use(route)
+        origin._backend = lambda: "iptables-legacy"
+        lease = self.lease(host=self.HOST, port=1)
+        lease._open_firewall([1])
+        self.assertEqual(lease.state["firewall"]["backend"], "iptables-legacy")
+        self.assertEqual(len(legacy.chains["inserted"]), 1)
+        # The host's alternative now points at nft, and only nft is found on PATH.
+        origin._backend, origin._backends = (lambda: "iptables-nft"), (lambda: ["iptables-nft"])
+        recovered = self.lease(chain="elsewhere")
+        self.assertEqual(recovered.retire(), [])
+        self.assertEqual(legacy.chains["inserted"], [])
+        self.assertFalse(recovered.state["firewall"])
+
+    def test_journal_backend_must_be_a_known_variant(self):
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1], "backend": "-F"})
         [error] = lease.retire()
-        self.assertIn("firewall commands for c3d4.proof.example.test still running", error)
-        self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1]})
+        self.assertIn("invalid iptables variant", error)
+        self.assertTrue(lease.state["firewall"])
 
     def test_marker_kept_until_rules_are_gone(self):
         self.tables.stuck = True
@@ -436,6 +452,74 @@ class FirewallRecoveryTest(unittest.TestCase):
         [error] = lease.retire()
         self.assertIn("2 ACCEPT rule(s) for a1b2.proof.example.test remain", error)
         self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1, 2]})
+
+    def test_retire_waits_for_a_child_holding_the_firewall_lock(self):
+        # Covers the instant inside exec where the child's command line is not yet visible:
+        # it still holds the inherited lock, whatever /proc shows.
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
+        lock = lease._firewall_lock()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], pass_fds=(lock,))
+        os.close(lock)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+
+        def lands_late():
+            time.sleep(0.5)
+            self.insert("inserted", lease._rule(1))
+            child.kill()
+
+        thread = threading.Thread(target=lands_late)
+        thread.start()
+        self.addCleanup(thread.join)
+        recovered = self.lease(chain="elsewhere")
+        self.assertEqual(recovered.retire(), [])
+        thread.join()
+        self.assertEqual(self.tables.chains["inserted"], [])
+        self.assertFalse(recovered.state["firewall"])
+
+    def test_marker_kept_while_the_firewall_lock_is_held(self):
+        wait = origin.INSERT_WAIT
+        origin.INSERT_WAIT = 0.3
+        self.addCleanup(setattr, origin, "INSERT_WAIT", wait)
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
+        lock = lease._firewall_lock()
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        [error] = self.lease().retire()
+        self.assertIn("firewall lock for a1b2.proof.example.test still held", error)
+
+    def test_a_comment_with_other_line_separators_does_not_block_cleanup(self):
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
+        self.insert("inserted", lease._rule(1))
+        # How iptables prints someone else's comment holding U+2028 (one record, quoted).
+        foreign = ["-p", "tcp", "--dport", "80", "-m", "comment", "--comment", "a\u2028b", "-j", "ACCEPT"]
+        self.insert("INPUT", foreign)
+        self.assertEqual(lease.retire(), [])
+        self.assertEqual(self.tables.chains, {"inserted": [], "INPUT": [foreign]})
+
+    def test_an_unparsable_line_with_the_hostname_keeps_the_marker(self):
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
+        broken = self.tables.__call__
+
+        def listing(*args, **kw):
+            out = broken(*args, **kw)
+            return out + f'-A INPUT -m comment --comment "{self.HOST}\n' if args[3] == "-S" else out
+        self.use(listing)
+        [error] = lease.retire()
+        self.assertIn("ValueError", error)
+        self.assertTrue(lease.state["firewall"])
+
+    def test_journal_stays_in_the_checked_directory(self):
+        lease = self.lease(host=self.HOST, port=1)
+        moved = Path(self.tmp.name) / "moved"
+        (Path(self.tmp.name) / "run").rename(moved)
+        decoy = Path(self.tmp.name) / "decoy"
+        decoy.mkdir(mode=0o700)
+        (Path(self.tmp.name) / "run").symlink_to(decoy)
+        lease._save(port=2)
+        self.assertEqual(json.loads((moved / "lease.json").read_text())["port"], 2)
+        self.assertEqual(list(decoy.iterdir()), [])
 
     def test_chain_names_cannot_be_options(self):
         for bad in ("-X", "--list", "", "a b", "x" * 30, None):
@@ -462,7 +546,7 @@ class FirewallRecoveryTest(unittest.TestCase):
         link = Path(self.tmp.name) / "link"
         link.mkdir(mode=0o700)
         (link / "lease.json").symlink_to(lease.path)
-        with self.assertRaises(PermissionError):
+        with self.assertRaises(OSError):
             origin.Lease(None, self.config, link)
 
 
@@ -987,6 +1071,30 @@ class RoundTwoTest(RunTest):
         self.assertFalse(receipt["ok"])
         self.assertFalse(world.config["servers"][0]["enabled"])
         self.assertNotIn("finished", state)
+
+    def test_recover_with_an_untrusted_lease_still_restores_the_target(self):
+        world = FakeWorld(deployment.load("staging"))
+
+        class Refused(FakeLease):
+            def __init__(self, *args):
+                raise PermissionError("lease.json must be owned by uid 1000 and private")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original, origin.Lease = origin.Lease, FakeLease
+            try:
+                crashed = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run")
+                crashed.preflight()
+                crashed.hold_queue()
+                crashed.configure(FakeLease(None, None, None).open({}, 1))
+                origin.Lease = Refused
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+            finally:
+                origin.Lease = original
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(world.paused, 0)
+        self.assertEqual([s["host"] for s in world.config["servers"]], ["real"])
+        self.assertTrue(any(e.startswith("origin lease: PermissionError") for e in receipt["cleanup_errors"]))
 
     def test_recover_without_r2_still_restores_and_reports_unverified(self):
         world = FakeWorld(deployment.load("staging"))
