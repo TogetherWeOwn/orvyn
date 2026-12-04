@@ -61,7 +61,7 @@ def mock_command(command, args):
             print(SHA)
         elif endpoint.endswith("/actions/artifacts/123"):
             print(json.dumps({
-                "name": f"workers-{SHA}", "digest": f"sha256:{DIGEST}", "expired": False,
+                "name": f"workers-{SHA}-1", "digest": f"sha256:{DIGEST}", "expired": False,
                 "workflow_run": {"id": 456, "head_sha": SHA},
             }))
         else:
@@ -102,7 +102,7 @@ class ProductionAuthorization(unittest.TestCase):
             "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "456",
             "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_STEP_SUMMARY": str(self.state / "summary"), "ARTIFACT_ID": "123",
-            "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
+            "ARTIFACT_RUN_ID": "456", "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
             "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
             "R2_S3_ACCESS_KEY_ID": "mock-key", "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
         }

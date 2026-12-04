@@ -250,10 +250,15 @@ git tag --annotate --no-sign --message "sha256:${DIGEST#sha256:}" production-aut
 git push origin refs/tags/production-authorized
 ```
 
+Use the artifact ID and digest from **Rust checks** in the main push run for
+staging. If it reused a PR bundle, the check summary records the tested merge
+commit, its tree, and the source run and attempt. Download the bundle by its
+ID from that source run.
+
 Rerun the **Check production release SHA** job and its dependents in the
-original push run. That rerun keeps the Rust job's outputs and deploys the
-staged bundle. A rerun of the Rust job that uploads bytes with a different
-digest requires fresh staging and authorization.
+original push run. That rerun keeps the Rust check's artifact ID and digest
+and deploys the staged bundle. A full workflow rerun can select a different
+bundle. Stage and authorize it again if the digest changes.
 
 To revoke authorization, delete the remote tag first with
 `git push origin --delete production-authorized` and clear both variables.
@@ -264,7 +269,7 @@ Cancel the run as well, then check whether any write completed and follow the
 rollback plan if needed. After a successful release, delete the remote tag and
 clear both variables. Delete your local copy of the tag before creating a new
 one. If the seven-day artifact has expired, revoke authorization, rerun all
-jobs, and repeat staging and release verification using the rebuilt artifact.
+jobs, and repeat staging and release verification using the resulting artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
