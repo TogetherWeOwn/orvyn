@@ -481,9 +481,11 @@ inputs, fixture matching uses the recorded file and article counts and
 the total input bytes.
 
 The JSON report gives before, after and after-minus-before values for job
-wall time, D1 query counts and each stage. `elapsed_ms` is the span from
-the first step start to the last step end. `wall_ms` is the sum of step
-durations, including overlapping work. Add `--cpu BEFORE_METER AFTER_METER`
+wall time, D1 query counts and each stage. In `totals`, `elapsed_ms` spans
+the whole job and `step_wall_ms` sums all step durations, including
+overlapping work. For a stage, `elapsed_ms` spans its first step start
+through its last step end and `wall_ms` sums its step durations.
+Add `--cpu BEFORE_METER AFTER_METER`
 for archived Articles and PAR2 invocation measurements. Add
 `--r2 BEFORE_METER AFTER_METER` for archived publish-window R2 analytics. The
 command checks each measurement against its proof. Missing stages or

@@ -19,18 +19,17 @@ class CompareTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         digest = "a" * 64
-        self.manifest = self.write("manifest", {
+        self.fixture = {
             "case": "grouped", "root": "archive",
             "files": [{"name": "archive.zip", "bytes": 25}],
             "members": [{"path": "output", "bytes": 20, "sha256": digest}],
-        })
-        key = self.root / "key.pem"
+        }
+        self.signing_key = self.root / "key.pem"
         self.key = str(self.root / "pub.pem")
         self.signature = str(self.root / "manifest.sig")
-        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
-        subprocess.run(["openssl", "pkey", "-in", key, "-pubout", "-out", self.key], check=True)
-        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key,
-                        "-in", self.manifest, "-out", self.signature], check=True)
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", self.signing_key], check=True)
+        subprocess.run(["openssl", "pkey", "-in", self.signing_key, "-pubout", "-out", self.key], check=True)
+        self.sign_fixture()
         self.site = "test-lane"
         worker_names = [f"{self.site}-{role}" for role in ("control", "articles", "par2", "egress")]
         self.before = {
@@ -48,7 +47,7 @@ class CompareTest(unittest.TestCase):
                 "readback": [{"path": "output", "key": "job/archive/output", "bytes": 20, "sha256": digest, "ok": True}],
                 "stage_receipt": {
                     "schema": "job-receipt/v1", "job_id": "first-job", "state": "completed",
-                    "wall_ms": 2000, "totals": {"d1_queries": 7}, "decoded_bytes": 25,
+                    "wall_ms": 2000, "totals": {"d1_queries": 7, "wall_ms": 2200}, "decoded_bytes": 25,
                     "stages": {
                         "fetch": {"bytes": 25, "wall_ms": 800, "first_ms": 1000, "last_ms": 1500,
                                   "d1_queries": 4, "service_calls": 1},
@@ -63,7 +62,12 @@ class CompareTest(unittest.TestCase):
         job = self.after["jobs"]["grouped"]
         job["id"] = job["stage_receipt"]["job_id"] = "second-job"
         job["stage_receipt"]["stages"]["publish"].update(last_ms=2600, wall_ms=1000, d1_queries=1)
-        job["stage_receipt"].update(wall_ms=1600, totals={"d1_queries": 5})
+        job["stage_receipt"].update(wall_ms=1600, totals={"d1_queries": 5, "wall_ms": 1800})
+
+    def sign_fixture(self):
+        self.manifest = self.write("manifest", self.fixture)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.signing_key,
+                        "-in", self.manifest, "-out", self.signature], check=True)
 
     def write(self, name, value):
         path = self.root / f"{name}.json"
@@ -85,12 +89,17 @@ class CompareTest(unittest.TestCase):
         status, report = self.cli(after=wrapped)
         self.assertEqual(status, 0)
         self.assertEqual(report["transport"], "direct_tls")
-        self.assertEqual(report["totals"]["wall_ms"]["delta"], -400)
+        self.assertEqual(report["totals"]["elapsed_ms"], {"before": 2000, "after": 1600, "delta": -400})
+        self.assertEqual(report["totals"]["step_wall_ms"], {"before": 2200, "after": 1800, "delta": -400})
         self.assertEqual(report["totals"]["d1_queries"]["delta"], -2)
         self.assertEqual(report["stages"]["fetch"]["elapsed_ms"]["before"], 500)
         self.assertEqual(report["stages"]["fetch"]["wall_ms"]["before"], 800)
         self.assertIsNone(report["cpu"])
         self.assertIsNone(report["r2"])
+        wrapped["sha"] = self.before["sha"]
+        status, report = self.cli(after=wrapped)
+        self.assertEqual(status, 1)
+        self.assertIn("invalid outer run receipt", report["error"])
 
     def test_reject_mismatches(self):
         for problem, field, value in [
@@ -185,3 +194,17 @@ class CompareTest(unittest.TestCase):
         status, report = self.cli("--before-site", inventory, removed, "--after-site", inventory, dirty)
         self.assertEqual(status, 1)
         self.assertIn("after: site resource removal", report["error"])
+
+    def test_reject_r2_measurement_for_empty_output(self):
+        self.fixture["members"][0]["bytes"] = 0
+        self.sign_fixture()
+        meters = []
+        for label, arm in (("before", self.before), ("after", self.after)):
+            job = arm["jobs"]["grouped"]
+            job["readback"][0]["bytes"] = 0
+            job["stage_receipt"]["stages"]["publish"]["bytes"] = 0
+            _, meter = self.meters(arm, 20, 7)
+            meters.append(self.write(f"{label}-r2", dict(meter, output_gib=0)))
+        status, report = self.cli("--r2", *meters)
+        self.assertEqual(status, 1)
+        self.assertIn("R2 measurement requires positive published bytes", report["error"])

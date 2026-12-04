@@ -131,9 +131,12 @@ def measurements(job):
             "d1_queries": count(row["d1_queries"]),
         }
     totals = {
-        "wall_ms": count(receipt["wall_ms"]),
+        "elapsed_ms": count(receipt["wall_ms"]),
+        "step_wall_ms": count(receipt["totals"]["wall_ms"]),
         "d1_queries": count(receipt["totals"]["d1_queries"]),
     }
+    require(totals["step_wall_ms"] == sum(stage["wall_ms"] for stage in stages.values()),
+            "step wall total differs from its stage durations")
     require(totals["d1_queries"] == sum(stage["d1_queries"] for stage in stages.values()),
             "D1 total differs from its stage counts")
     return totals, stages
@@ -197,8 +200,10 @@ def r2_metrics(path, proof, job):
     publish = job["stage_receipt"]["stages"]["publish"]
     site, _ = proof_site(proof)
     start, end = publish["first_ms"], publish["last_ms"]
+    output_gib = count(publish["bytes"]) / GIB
+    require(output_gib > 0, "R2 measurement requires positive published bytes")
     require(meter["sha"] == proof["sha"] and meter["cleanup"] == {} and meter["sha256"] == proof["sha256"]
-            and meter["output_gib"] == publish["bytes"] / GIB
+            and meter["output_gib"] == output_gib
             and meter["publish_window"] == {"start": iso(start), "end": iso(end)}
             and meter["publish_service_calls"] == publish["service_calls"],
             "R2 measurement does not match the proof's publish window")
@@ -218,7 +223,7 @@ def r2_metrics(path, proof, job):
     return {
         "publish_class_a": sum(n for (_, action), n in requests.items() if action in R2_A),
         "publish_class_b": class_b,
-        "publish_class_b_per_gib": class_b / meter["output_gib"],
+        "publish_class_b_per_gib": class_b / output_gib,
         "staging_gets": staging_gets,
         "output_upload_parts": upload_parts,
     }
