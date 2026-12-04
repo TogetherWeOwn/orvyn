@@ -25,10 +25,7 @@ pub struct Decoded {
 
 /// Return the original filename, including embedded spaces, from the yEnc header.
 pub fn filename(article: &[u8]) -> Option<&[u8]> {
-    let header = article
-        .split(|&byte| byte == b'\n')
-        .find_map(|line| line.strip_prefix(b"=ybegin "))?;
-    let header = header.strip_suffix(b"\r").unwrap_or(header);
+    let header = lines(article).find_map(|line| line.strip_prefix(b"=ybegin "))?;
     let position = header
         .windows(6)
         .position(|bytes| bytes[0].is_ascii_whitespace() && &bytes[1..] == b"name=")?;
@@ -40,9 +37,7 @@ pub fn filename(article: &[u8]) -> Option<&[u8]> {
 /// input. Verifies the decoded size and any applicable CRC32, using the part
 /// checksum for multipart bodies. Output can be partially written on error.
 pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
-    let mut lines = article
-        .split(|&byte| byte == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let mut lines = lines(article);
 
     let header = lines
         .find_map(|line| line.strip_prefix(b"=ybegin "))
@@ -129,6 +124,17 @@ pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
     })
 }
 
+fn lines(article: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', article)
+        .chain(std::iter::once(article.len()))
+        .map(move |end| {
+            let line = &article[start..end];
+            start = end + 1;
+            line.strip_suffix(b"\r").unwrap_or(line)
+        })
+}
+
 fn field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     line.split(|b| b.is_ascii_whitespace())
         .find_map(|token| token.strip_prefix(key))
@@ -150,53 +156,44 @@ fn decode_line(mut input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
             input.first_chunk::<16>(),
             output[written..].first_chunk_mut::<16>(),
         ) {
-            if decode_block(block, dest) {
-                input = &input[16..];
-                written += 16;
+            let plain = decode_block(block, dest);
+            input = &input[plain..];
+            written += plain;
+            if plain == 16 {
                 continue;
             }
         }
-        let mut read = 0;
-        let run = if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
-            input.len().min(16)
-        } else {
-            input.len()
-        };
-        while read < run {
-            let mut byte = input[read];
-            read += 1;
-            if byte == b'=' {
-                byte = input
-                    .get(read)
-                    .ok_or(Error::Framing("dangling escape"))?
-                    .wrapping_sub(64);
-                read += 1;
-            }
-            *output.get_mut(written).ok_or(Error::Size)? = byte.wrapping_sub(42);
-            written += 1;
+        let mut byte = input[0];
+        input = &input[1..];
+        if byte == b'=' {
+            let (escaped, rest) = input
+                .split_first()
+                .ok_or(Error::Framing("dangling escape"))?;
+            byte = escaped.wrapping_sub(64);
+            input = rest;
         }
-        input = &input[read..];
+        *output.get_mut(written).ok_or(Error::Size)? = byte.wrapping_sub(42);
+        written += 1;
     }
     Ok(written)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> bool {
+fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> usize {
     use core::arch::wasm32::{
         i8x16_bitmask, u8x16_eq, u8x16_splat, u8x16_sub, v128_load, v128_store,
     };
-    // Both references cover a full vector. The vector intrinsics allow unaligned access.
+    // Both references cover a full vector. Bytes from the first escape onward are
+    // overwritten by subsequent iterations before they enter the checksum.
     unsafe {
         let bytes = v128_load(input.as_ptr().cast());
-        if i8x16_bitmask(u8x16_eq(bytes, u8x16_splat(b'='))) != 0 {
-            return false;
-        }
+        let escapes = i8x16_bitmask(u8x16_eq(bytes, u8x16_splat(b'=')));
         v128_store(
             output.as_mut_ptr().cast(),
             u8x16_sub(bytes, u8x16_splat(42)),
         );
+        (u32::from(escapes) | (1 << 16)).trailing_zeros() as usize
     }
-    true
 }
 
 #[cfg(test)]
@@ -240,15 +237,15 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn escape_can_cross_a_simd_lane_boundary() {
-        let mut input = [b'A'; 49];
-        input[15..17].copy_from_slice(b"=}");
-        input[32..34].copy_from_slice(b"=@");
-        let mut output = [0; 47];
-        assert_eq!(decode_line(&input, &mut output), Ok(47));
-        let mut expected = [23; 47];
-        expected[15] = 19;
-        expected[31] = 214;
-        assert_eq!(output, expected);
+        for offset in 0..16 {
+            let mut input = [b'A'; 49];
+            input[offset..offset + 4].copy_from_slice(b"=}=@");
+            let mut output = [0; 47];
+            assert_eq!(decode_line(&input, &mut output), Ok(47));
+            let mut expected = [23; 47];
+            expected[offset..offset + 2].copy_from_slice(&[19, 214]);
+            assert_eq!(output, expected);
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

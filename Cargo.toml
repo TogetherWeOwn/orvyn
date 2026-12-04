@@ -68,3 +68,6 @@ strip = "debuginfo"
 
 [profile.articles.package.nzb-transport]
 opt-level = 3
+
+[profile.articles.package.crc32fast]
+opt-level = "s"

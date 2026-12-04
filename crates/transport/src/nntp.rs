@@ -351,37 +351,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         limit: usize,
     ) -> Result<Option<bool>, Error> {
         let bytes = self.0.buffer();
-        let mut start = 0;
+        let mut consumed = 0;
+        let mut copy_start = 0;
+        let mut remaining = limit - article.len();
         let mut done = false;
-        while let Some(end) = memchr::memchr(b'\n', &bytes[start..]) {
-            let wire = &bytes[start..start + end + 1];
-            let remaining = limit - article.len();
+        for end in memchr::memchr_iter(b'\n', bytes) {
+            let wire = &bytes[consumed..=end];
             if wire.len() > remaining + 3 {
                 return Err(Error::ArticleTooLarge);
             }
             let Some(text) = wire.strip_suffix(b"\r\n") else {
                 return Err(Error::Framing("missing CRLF"));
             };
-            start += wire.len();
-            let content = match text {
+            let size = match text {
                 b"." => {
                     done = true;
                     break;
                 }
-                [b'.', b'.', ..] => &text[1..],
+                [b'.', b'.', ..] => {
+                    // Copy the preceding validated lines and skip the stuffing byte.
+                    article.extend_from_slice(&bytes[copy_start..consumed]);
+                    copy_start = consumed + 1;
+                    wire.len() - 1
+                }
                 [b'.', ..] => return Err(Error::Framing("invalid dot-stuffing")),
-                _ => text,
+                _ => wire.len(),
             };
-            if content.len() + 2 > remaining {
-                return Err(Error::ArticleTooLarge);
-            }
-            article.extend_from_slice(content);
-            article.extend_from_slice(b"\r\n");
+            remaining = remaining.checked_sub(size).ok_or(Error::ArticleTooLarge)?;
+            consumed = end + 1;
         }
-        if start == 0 {
+        if consumed == 0 && !done {
             return Ok(None);
         }
-        self.0.consume(start);
+        article.extend_from_slice(&bytes[copy_start..consumed]);
+        self.0
+            .consume(consumed + if done { b".\r\n".len() } else { 0 });
         Ok(Some(done))
     }
 
