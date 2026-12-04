@@ -1071,6 +1071,12 @@ The optional `ACCESS_ALLOWED_HOSTS` Worker variable narrows ingress to a
 comma-separated list of exact hostnames that are already routed and covered by
 Access. Include the current hostname and omit schemes, ports and wildcards.
 
+Dashboard CSS, JavaScript and the Spanish catalog use the `UI_ASSETS` static
+asset binding. The Worker validates Access before fetching the assets and
+sends fingerprinted URLs with private, immutable browser caching. Keep
+`run_worker_first = true` so host and role checks also cover direct asset
+requests. The HTML shell and legacy asset URLs use ETag revalidation.
+
 An optional `ACCESS_ROLE_MAP` Worker variable is a JSON object mapping
 `subject:<verified sub claim>` or `service:<verified common_name claim>` to
 `admin`, `operator`, `reader` or `submitter`. The service claim is used for

@@ -21,6 +21,8 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="topbar">
     <div class="identity"><span class="mark" aria-hidden="true">↓</span><span>{{app_name}}</span></div>
+  </header>
+  <main id="main" tabindex="-1">
     <nav aria-label="Dashboard" id="navigation" hidden>
       <a href="#queue" aria-current="page">Queue</a>
       <a href="#history">History</a>
@@ -28,15 +30,13 @@
       <a href="#warnings">Warnings</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#settings">Settings</a>
+      <button id="lock" class="neutral compact" type="button" hidden>Lock</button>
     </nav>
-    <button id="lock" class="neutral compact" type="button" hidden>Lock</button>
-  </header>
-  <main id="main" tabindex="-1">
     <p id="notice" class="notice" role="status"></p>
     <p id="release-notice" class="notice" hidden></p>
     <section id="locked">
       <div class="card sign-in">
-        <h1 id="sign-in-heading">Unlock dashboard</h1>
+        <h1 id="sign-in-heading" tabindex="-1">Unlock dashboard</h1>
         <p>Enter your Worker API key to manage downloads and settings.</p>
         <form id="unlock" aria-labelledby="sign-in-heading" action="./" method="post">
           <label for="api-key">API key</label>

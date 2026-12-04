@@ -179,3 +179,9 @@ service = "nzb-par2-staging"
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics_staging"
+
+[assets]
+directory = "./ui"
+binding = "UI_ASSETS"
+# Keep the Worker's Access assertion and role checks in front of every asset.
+run_worker_first = true
