@@ -75,8 +75,10 @@ class Rehearsal:
         self.opener = build_opener(NoRedirect())
         self.scratch = scratch
         self.deadline = deadline
+        # The hourly test-site sweep discovers leftovers by this deployment prefix.
         self.prefix = f"ts-orvyn-d1{uuid4().hex[:16]}"
         self.resources = {}
+        self.pending_create = None
         self.object_key = None
         self.env = {
             **os.environ,
@@ -98,10 +100,10 @@ class Rehearsal:
                     return None
                 try:
                     codes = [item["code"] for item in json.load(error).get("errors", [])]
-                except ValueError:
+                except (AttributeError, KeyError, TypeError, ValueError):
                     codes = []
             raise RehearsalError(f"{method} {path} failed (HTTP {error.code}, API codes {codes})") from None
-        if data.get("success") is not True:
+        if not isinstance(data, dict) or data.get("success") is not True:
             raise RehearsalError(f"{method} {path} failed")
         # Some successful deletes return a null result. Only HTTP 404 means missing.
         return data
@@ -112,12 +114,14 @@ class Rehearsal:
         if self.request("GET", path, allow_missing=True) is not None:
             raise RehearsalError(f"disposable resource name already exists: {name}")
         # Arm cleanup by name before POST in case creation succeeds but the reply is lost.
+        self.pending_create = name
         self.resources[name] = path
         result = self.request("POST", collection, {"name": name})["result"]
         if result["name"] != name:
             raise RehearsalError(f"unexpected resource name for {name}")
         if collection == "d1/database":
             self.resources[name] = f"{collection}/{UUID(result['uuid'])}"
+        self.pending_create = None
         return name
 
     def query(self, database, sql):
@@ -181,16 +185,16 @@ class Rehearsal:
             with gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as zipped:
                 shutil.copyfileobj(src, zipped)
         date_path = datetime.now(timezone.utc).strftime("%Y/%m/%d")
-        checksum = sha256(archive)
-        self.object_key = f"{bucket}/d1/{date_path}/fixture-{checksum}.sql.gz"
+        self.object_key = f"{bucket}/d1/{date_path}/fixture-{sha256(archive)}.sql.gz"
         self.wrangler("Upload backup", "r2", "object", "put", self.object_key, "--remote",
                       "--file", archive.name, "--content-type", "application/gzip")
         readback = self.scratch / "readback.sql.gz"
         self.wrangler("Download backup", "r2", "object", "get", self.object_key, "--remote",
                       "--file", readback.name)
-        if sha256(readback) != checksum:
+        expected_sha = self.object_key.rsplit("-", 1)[-1].removesuffix(".sql.gz")
+        if sha256(readback) != expected_sha:
             raise RehearsalError("downloaded backup failed SHA-256 verification")
-        print(f"Backup SHA-256 verified {checksum}", flush=True)
+        print(f"Backup SHA-256 verified {expected_sha}", flush=True)
         with gzip.open(readback, "rb") as src, (self.scratch / "restore.sql").open("wb") as target:
             shutil.copyfileobj(src, target)
 
@@ -219,24 +223,28 @@ class Rehearsal:
             self.deadline = time.monotonic() + 30
             try:
                 self.wrangler("Delete backup object", "r2", "object", "delete", self.object_key, "--remote")
-            except (RehearsalError, OSError, subprocess.SubprocessError) as error:
-                errors.append(str(error))
+            except Exception as error:
+                errors.append(f"{self.object_key}: {error}")
         for name, path in reversed(self.resources.items()):
             self.deadline = time.monotonic() + 40
             try:
-                if path == f"d1/database/{name}":
-                    # The D1 delete endpoint takes a UUID even when lookup uses a name.
-                    lookup = self.request("GET", path, allow_missing=True)
-                    if lookup is not None:
-                        database_id = UUID(lookup["result"]["uuid"])
-                        self.request("DELETE", f"d1/database/{database_id}", allow_missing=True)
-                else:
-                    self.request("DELETE", path, allow_missing=True)
+                if name == self.pending_create:
+                    # A lost create reply can precede the resource appearing in the API.
+                    for delay in (0, 1, 2, 4):
+                        time.sleep(delay)
+                        lookup = self.request("GET", path, allow_missing=True)
+                        if lookup is not None:
+                            break
+                    else:
+                        raise RehearsalError("create outcome remains unknown; test-site sweep will recheck")
+                    if path == f"d1/database/{name}":
+                        path = f"d1/database/{UUID(lookup['result']['uuid'])}"
+                self.request("DELETE", path, allow_missing=True)
                 if self.request("GET", path, allow_missing=True) is not None:
-                    raise RehearsalError(f"{name} still exists after deletion")
+                    raise RehearsalError("resource still exists after deletion")
                 print(f"Teardown verified for {name}", flush=True)
-            except (RehearsalError, OSError, ValueError) as error:
-                errors.append(str(error))
+            except Exception as error:
+                errors.append(f"{name}: {error}")
         if errors:
             raise RehearsalError("teardown failed: " + "; ".join(errors))
 
@@ -260,7 +268,13 @@ def main():
         try:
             drill.run()
         finally:
-            drill.cleanup()
+            run_error = sys.exception()
+            try:
+                drill.cleanup()
+            except RehearsalError as cleanup_error:
+                if run_error is None:
+                    raise
+                raise RehearsalError(f"{run_error}\n{cleanup_error}") from None
     elapsed = time.monotonic() - started
     if elapsed > LIMIT_SECONDS:
         raise RehearsalError(f"rehearsal took {elapsed:.1f}s (limit {LIMIT_SECONDS}s)")
@@ -270,5 +284,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (RehearsalError, URLError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (RehearsalError, URLError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         sys.exit(f"FAIL: {error}")
