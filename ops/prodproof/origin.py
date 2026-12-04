@@ -23,6 +23,7 @@ import signal
 import socket
 import socketserver
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -425,6 +426,16 @@ def _valid_for(files, margin):
     return True
 
 
+def _private(path):
+    """A journal recovery may act on: owned by this user, in a directory only this user can change,
+    and readable by no one else (it can hold credentials and drives sudo commands)."""
+    for item, mask in ((path.parent, 0o022), (path, 0o077)):
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & mask:
+            raise PermissionError(f"{item} must be owned by uid {os.getuid()} and private (mode & {mask:o} == 0)")
+    return path
+
+
 def _inserting(host):
     """PIDs of iptables commands (or the sudo running one) that carry this run's rule comment.
 
@@ -447,8 +458,16 @@ def _inserting(host):
 INSERT_WAIT = 60
 
 
-def _sudo(*args):
-    return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30).stdout
+def _chain(name):
+    """An iptables chain name that cannot be read as an option."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,28}", name):
+        raise ValueError(f"invalid firewall chain {name!r}")
+    return name
+
+
+def _sudo(*args, preexec_fn=None):
+    return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30,
+                          preexec_fn=preexec_fn).stdout
 
 
 class Lease:
@@ -463,7 +482,7 @@ class Lease:
         self.cloud, self.config = cloud, config
         self.directory = Path(directory)
         self.path = self.directory / "lease.json"
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.state = json.loads(_private(self.path).read_text()) if self.path.exists() else {}
         self.server = None
         self.relay = None
         # The shared certificate needs one directory across runs; leases from before it
@@ -473,9 +492,11 @@ class Lease:
 
     def _save(self, **changes):
         self.state.update(changes)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         pending = self.path.with_suffix(".pending")
-        pending.write_text(json.dumps(self.state, indent=2) + "\n")
+        pending.unlink(missing_ok=True)
+        with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+            handle.write(json.dumps(self.state, indent=2) + "\n")
         pending.replace(self.path)
 
     def _zone_call(self, path, method="GET", body=None, retry=None):
@@ -543,10 +564,12 @@ class Lease:
     def _open_firewall(self, ports):
         # Journal the chain before inserting, so recovery removes from the chain actually used
         # even if the operator config changes in between.
-        chain = self.config.get("chain", "ufw-user-input")
+        chain = _chain(self.config.get("chain", "ufw-user-input"))
         self._save(firewall={"chain": chain, "ports": ports})
         for port in ports:
-            _sudo("iptables", "-w", "5", "-I", chain, "1", *self._rule(port))
+            # Killed with the harness until it has exec'd sudo; from then on its command line
+            # carries the hostname, and retirement waits for it (_inserting).
+            _sudo("iptables", "-w", "5", "-I", chain, "1", *self._rule(port), preexec_fn=_die_with(os.getpid()))
 
     def _certificate(self, zone):
         """Return the shared wildcard certificate, requesting it only when needed.
@@ -693,17 +716,27 @@ class Lease:
                 self.relay = None
             steps.append(("relay", stop_relay))
         if recorded := self.state.get("firewall"):
-            # Leases from before the chain was journaled recorded only ``True``.
-            chain = recorded["chain"] if isinstance(recorded, dict) else cfg.get("chain", "ufw-user-input")
+            # Leases from before the ports were journaled recorded only ``True``.
+            ports = recorded["ports"] if isinstance(recorded, dict) else \
+                [self.state.get("port", cfg["port"])] + ([self.state["socks_port"]] if self.state.get("socks_port") else [])
+            ports = {str(port) for port in ports}
 
-            def ours():
+            def tagged():
+                # Every chain of the filter table, so a renamed or reconfigured chain cannot hide a rule.
                 rules = []
-                for line in _sudo("iptables", "-w", "5", "-S", chain).splitlines():
+                for line in _sudo("iptables", "-w", "5", "-S").splitlines():
                     words = shlex.split(line)
-                    if words[:2] == ["-A", chain] and "--comment" in words and \
+                    if words[:1] == ["-A"] and "--comment" in words[:-1] and \
                             words[words.index("--comment") + 1] == host:
-                        rules.append(words[2:])
+                        rules.append(words[1:])
                 return rules
+
+            def removable(rule):
+                port = rule[rule.index("--dport") + 1] if "--dport" in rule[:-1] else None
+                return rule[-2:] == ["-j", "ACCEPT"] and port in ports
+
+            def accepting(rules):
+                return [rule for rule in rules if rule[-2:] == ["-j", "ACCEPT"]]
 
             def firewall():
                 # An insert started by a harness that was killed can still land; wait it out first.
@@ -712,10 +745,14 @@ class Lease:
                     if time.monotonic() > deadline:
                         raise RuntimeError(f"firewall commands for {host} still running: {pending}")
                     time.sleep(0.2)
-                for rule in ours():
-                    _sudo("iptables", "-w", "5", "-D", chain, *rule)
-                if left := ours():
-                    raise RuntimeError(f"{len(left)} firewall rule(s) for {host} remain in {chain}")
+                for chain, *rule in tagged():
+                    if removable(rule):
+                        _sudo("iptables", "-w", "5", "-D", _chain(chain), *rule)
+                # Other verdicts carrying the hostname (an operator's DROP, say) are left alone;
+                # an ACCEPT for any other port is not ours to judge and keeps the marker.
+                if left := accepting(tagged()):
+                    raise RuntimeError(f"{len(left)} ACCEPT rule(s) for {host} remain: "
+                                       + "; ".join(" ".join(rule) for rule in left))
                 self._save(firewall=False)
             steps.append(("firewall", firewall))
         if self.state.get("dns_token"):
