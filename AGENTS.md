@@ -48,4 +48,5 @@
 ## Engineering Discipline
 - Follow `/home/ubuntu/t3-handoff/T3-WORKING-MODEL.md` for task execution, reviews, and release gates.
 - Run `cargo fmt --check`, `cargo clippy`, `cargo test`, and `wasm32-unknown-unknown` build checks locally before pushing.
+- Open pull requests as drafts and push freely while drafting: draft heads run only the fmt + clippy fast lane. `t3-prereview-check --pr <N>` marks the PR ready for review, which runs the full Rust checks on that head; after that, push once per review round.
 - Keep GitHub Actions workflows lean with `concurrency` cancellation (`cancel-in-progress: true`).
