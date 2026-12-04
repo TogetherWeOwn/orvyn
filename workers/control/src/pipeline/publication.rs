@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::{stream, StreamExt};
 use nzb_par2::workers::ServiceExecutor;
 use nzb_storage::{
     s3::S3Store,
     workers::{R2Store, WorkerDestination, WorkerHttp},
-    CleanupJournal, Destination, RangeStore,
+    CleanupJournal, Destination, RangeStore, StagedScopes, PART_SIZE,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,11 +47,20 @@ pub(super) enum CheckedPublication {
 #[derive(Deserialize, Serialize)]
 pub(super) enum Publication {
     Ready,
+    Published(String),
     Hold(Hold),
     Abort,
     Resubmitted(u8),
     NestedRejected,
     Cancelled,
+}
+
+/// Keep publication within the preparation step for a few single-part files.
+pub(super) fn fits_inline(files: &[Artifact]) -> bool {
+    (1..=3).contains(&files.len())
+        && files
+            .iter()
+            .all(|file| file.complete && (1..=PART_SIZE as u64).contains(&file.bytes))
 }
 
 pub(super) fn scope(id: &str, position: usize) -> String {
@@ -85,6 +95,25 @@ struct DestinationManifest {
 }
 
 impl Phase<'_> {
+    pub(super) async fn record_output(
+        &self,
+        destination: &config::Destination,
+        root: &str,
+    ) -> Result<()> {
+        if root.starts_with(super::FAILED_PREFIX) {
+            return Err(error("invalid publication path"));
+        }
+        crate::history::record_destination(self.env, self.db, self.id, destination).await?;
+        self.db
+            .sql(
+                "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
+                &[root.into(), self.id.into()],
+            )?
+            .run()
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn write_manifest(&self, scope: &str, files: &[Artifact]) -> Result<()> {
         if files.is_empty() {
             return Err(error("empty archive output manifest"));
@@ -511,6 +540,7 @@ impl Pipeline {
         &self,
         singles: Vec<Artifact>,
         scopes: &[String],
+        inline: bool,
     ) -> Result<Option<Publication>> {
         self.phase("Preparing output", async |context| {
             let job = context
@@ -607,9 +637,8 @@ impl Pipeline {
                 return Err(error("no files remain after output filtering"));
             }
 
-            let journal = context.journal();
-            for (position, mut batch) in batches.into_iter().enumerate() {
-                if matches!(policy.collision, Collision::Replace) {
+            if matches!(policy.collision, Collision::Replace) {
+                for (position, batch) in batches.iter_mut().enumerate() {
                     let mut index = 0;
                     batch.retain(|artifact| {
                         let keep =
@@ -618,6 +647,13 @@ impl Pipeline {
                         keep
                     });
                 }
+            }
+            if inline && matches!(&settings.destination, config::Destination::R2) {
+                let root = job.output_prefix.as_deref().unwrap_or(&root);
+                return publish_standalone_r2(context, &settings, root, &batches[0]).await;
+            }
+            let journal = context.journal();
+            for (position, batch) in batches.into_iter().enumerate() {
                 let body = serde_json::to_vec(&batch)
                     .map_err(|_| error("could not record output manifest"))?;
                 if body.len() > MAX_MANIFEST {
@@ -639,6 +675,56 @@ impl Pipeline {
         })
         .await
     }
+}
+
+async fn publish_standalone_r2(
+    context: &Phase<'_>,
+    settings: &config::Settings,
+    root: &str,
+    artifacts: &[Artifact],
+) -> Result<Publication> {
+    if !context.db.begin_publication(context.id).await? {
+        return Ok(Publication::Cancelled);
+    }
+    context.record_output(&settings.destination, root).await?;
+
+    let staging = StagedScopes::load(
+        &context.journal(),
+        artifacts
+            .iter()
+            .map(|file| (file.scope.as_str(), file.key.as_str())),
+    )
+    .await
+    .map_err(storage_error)?;
+    let destination = R2Store(context.env.bucket("COMPLETED")?);
+    let journal = FinalJournal {
+        db: context.db,
+        job_id: context.id,
+    };
+    // Two copies leave connections for cancellation polling. Collect every result so
+    // an error in one copy cannot drop a sibling while it is committing its upload.
+    let results = stream::iter(artifacts)
+        .map(|file| async {
+            let staged = context.open_from(&staging, file).await?;
+            let key = format!("{root}/{}", file.name);
+            destination
+                .publish_ranges(&context.store, &staged, &key, &context.cancel, &journal)
+                .await
+                .map_err(storage_error)?;
+            crate::meter::inputs_landed(file.landed_ms);
+            crate::meter::output(file.bytes);
+            Ok::<_, worker::Error>(())
+        })
+        .buffered(2)
+        .collect::<Vec<_>>()
+        .await;
+    for result in results {
+        result?;
+    }
+    Ok(Publication::Published(format!(
+        "{}/{root}",
+        settings.completed_path.trim_end_matches('/')
+    )))
 }
 
 async fn resubmit_indexes(

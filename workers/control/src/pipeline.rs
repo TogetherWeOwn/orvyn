@@ -298,6 +298,9 @@ struct FilePlan {
     early_recovery: bool,
     #[serde(default)]
     output_planning: bool,
+    /// Old ingest checkpoints keep the original publication step names.
+    #[serde(default)]
+    inline_r2_publication: bool,
     #[serde(default)]
     defer_parity: bool,
     #[serde(default)]
@@ -615,6 +618,7 @@ impl Pipeline {
                     articles: file.segments().len(),
                     early_recovery: true,
                     output_planning: true,
+                    inline_r2_publication: matches!(&settings.destination, config::Destination::R2),
                     defer_parity: !settings.output.download_all_parity,
                     manual_order: context.file_order.is_some(),
                     opaque_rar_grouping: true,
@@ -1847,28 +1851,11 @@ impl Pipeline {
                 .await?
                 .ok_or_else(|| error("missing job"))?;
             let settings = context.settings()?;
-            crate::history::record_destination(
-                &self.env,
-                context.db,
-                &self.id,
-                &settings.destination,
-            )
-            .await?;
             let directory = settings.category_directory(&job.category);
             let root = job
                 .output_prefix
                 .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
-            if root.starts_with(FAILED_PREFIX) {
-                return Err(error("invalid publication path"));
-            }
-            context
-                .db
-                .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[root.as_str().into(), self.id.as_str().into()],
-                )?
-                .run()
-                .await?;
+            context.record_output(&settings.destination, &root).await?;
             let (r2, s3, current);
             let destination: WorkerDestination<'_, crate::outbound::Client<'_>> =
                 match &settings.destination {
@@ -2920,19 +2907,27 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     if output_planning {
-        let Some(prepared) = step_with_timeout(workflow, "prepare publication", "7 days", {
+        let inline = sizes.first().is_some_and(|file| file.inline_r2_publication)
+            && scopes.is_empty()
+            && publication::fits_inline(&singles);
+        let name = if inline {
+            "prepare and publish standalone files"
+        } else {
+            "prepare publication"
+        };
+        let Some(prepared) = step_with_timeout(workflow, name, "7 days", {
             let (pipeline, singles, scopes) = (pipeline.clone(), singles.clone(), scopes.clone());
             move || {
                 let (pipeline, singles, scopes) =
                     (pipeline.clone(), singles.clone(), scopes.clone());
-                async move { pipeline.prepare_output(singles, &scopes).await }
+                async move { pipeline.prepare_output(singles, &scopes, inline).await }
             }
         })
         .await?
         else {
             return Ok(cancelled);
         };
-        if let Some(outcome) = prepared_outcome(prepared, state.bytes)? {
+        if let Some(outcome) = prepared_outcome(name, prepared, state.bytes)? {
             return Ok(outcome);
         }
     }
@@ -3023,16 +3018,22 @@ async fn publish_rar5(
 }
 
 fn prepared_outcome(
+    step_name: &str,
     prepared: publication::Publication,
     download_bytes: u64,
 ) -> Result<Option<Outcome>> {
     let cancelled = Outcome::default();
     Ok(Some(match prepared {
         publication::Publication::Ready => return Ok(None),
+        publication::Publication::Published(output) => Outcome {
+            output: Some(output),
+            download_bytes: Some(download_bytes),
+            ..cancelled
+        },
         publication::Publication::Cancelled => cancelled,
         publication::Publication::NestedRejected => {
             return Err(crate::runtime::checkpoint_failure(
-                "prepare publication",
+                step_name,
                 error("A nested NZB could not be queued because it duplicates another job"),
             ))
         }
