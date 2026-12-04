@@ -522,11 +522,10 @@ async function compose(request, url) {
         { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
       bytes = Buffer.from(await staged.arrayBuffer());
       if (composeRewriteSource) {
-        // Rewritten with the very same bytes, so its ETag is unchanged; only its upload time moves.
+        // Rewritten with the very same bytes, so its ETag is unchanged; only its version moves.
         composeRewriteSource = false;
         const before = await stagedBucket.head(sourceKey);
         const whole = Buffer.from(await (await stagedBucket.get(sourceKey)).arrayBuffer());
-        await setTimeout(5);
         const rewrite = await stagedBucket.createMultipartUpload(sourceKey);
         // Staged in 16 MiB parts, so the same split keeps the multipart ETag.
         const slices = [];
@@ -536,7 +535,7 @@ async function compose(request, url) {
         await rewrite.complete(slices);
         const after = await stagedBucket.head(sourceKey);
         assert.equal(after.etag, before.etag, "the rewrite keeps the volume's ETag");
-        assert.ok(after.uploaded > before.uploaded);
+        assert.notEqual(after.version, before.version);
         composeCalls.push("rewrite");
       }
       composeCalls.push("copy");
@@ -2726,6 +2725,7 @@ try {
   assert.equal(composeUploads.size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${composed}-` })).objects.length, 0);
   assert.equal((await bucket.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
+  assert.equal((await staging.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
   // When R2 refuses a composed upload, the stored members are copied part by part instead.
   composeAvailable = false;
   const refusedStart = composeCalls.length;
