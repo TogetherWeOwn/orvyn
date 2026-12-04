@@ -2,15 +2,14 @@
 """Delete finished parallel test sites on Cloudflare. No AI, stdlib only.
 
 Owner rule 2026-12-04 (via MausBot): test sites live on *.workers.dev only and
-are cleaned up automatically. Canonical copy:
-/home/ubuntu/t3-handoff/tools/test-site-sweep/test_site_sweep.py
+are cleaned up automatically.
 
 Owner tag = name prefix. Every test-site resource is named
     ts-<project>-<key>[-<role>]
 where <key> is `pr<N>` for a pull request or a row slug of lower-case
 letters and digits only (no hyphens: the first hyphen after the key starts
 the role). The Worker
-and its D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
+and its Workflows, D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
 share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
 (Worker secrets go with the Worker).
 
@@ -109,6 +108,10 @@ def inventory(cf, prefix, now=None):
         if w["id"].startswith(prefix):
             items.append({"kind": "worker", "name": w["id"], "id": w["id"],
                           "created": ts(w.get("created_on")), "modified": ts(w.get("modified_on"))})
+    for w in cf.get_all("workflows"):
+        if w["name"].startswith(prefix):
+            items.append({"kind": "workflow", "name": w["name"], "id": w["name"],
+                          "created": ts(w.get("created_on")), "modified": ts(w.get("modified_on"))})
     for d in cf.get_all("d1/database"):
         if d["name"].startswith(prefix):
             items.append({"kind": "d1", "name": d["name"], "id": d["uuid"], "created": ts(d.get("created_at")), "modified": None})
@@ -156,10 +159,12 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
             out[key] = f"idle over {idle_h} h"
     return out
 
-ORDER = {"worker": 0, "queue": 1, "hyperdrive": 2, "kv": 3, "d1": 4, "r2": 5}
+ORDER = {"workflow": 0, "worker": 1, "queue": 2, "hyperdrive": 3, "kv": 4, "d1": 5, "r2": 6}
 
 def remove(cf, item):
     k = item["kind"]
+    if k == "workflow":
+        return cf.delete(f"workflows/{urllib.parse.quote(item['id'], safe='')}")
     if k == "worker":
         return cf.delete(f"workers/scripts/{item['id']}?force=true")
     if k == "d1":

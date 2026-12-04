@@ -5,10 +5,11 @@ NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 class FakeCF:
-    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None):
+    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None, queues=(), hyperdrive=(), workflows=()):
         self.kv_marks = dict(kv_seen or {})
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
-                     "queues": [], "storage/kv/namespaces": list(kv), "hyperdrive/configs": [], "workers/domains": list(domains)}
+                     "queues": list(queues), "storage/kv/namespaces": list(kv), "hyperdrive/configs": list(hyperdrive),
+                     "workers/domains": list(domains), "workflows": list(workflows)}
         self.deleted, self.r2_full, self.a, self.t = [], set(r2_full), "acct", "tok"
         self.http = lambda *a, **k: (200, {})
     def get_all(self, path, key=None): return self.data[path]
@@ -34,6 +35,26 @@ class T(unittest.TestCase):
         rc, out = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
+    def test_merged_pr_deletes_every_resource_type_in_order(self):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    workflows=[{"name": "ts-sonari-pr6-download", "created_on": iso(1), "modified_on": iso(1)},
+                               {"name": "production-download", "created_on": iso(900), "modified_on": iso(900)}],
+                    d1=[{"name": "ts-sonari-pr6-db", "uuid": "u6", "created_at": iso(1)}],
+                    r2=[{"name": "ts-sonari-pr6-files", "creation_date": iso(1)}],
+                    queues=[{"queue_name": "ts-sonari-pr6-jobs", "queue_id": "q6", "created_on": iso(1), "modified_on": iso(1)},
+                            {"queue_name": "sonari-jobs", "queue_id": "qreal", "created_on": iso(900)}],
+                    kv=[{"title": "ts-sonari-pr6-kv", "id": "k6"}],
+                    hyperdrive=[{"name": "ts-sonari-pr6-pg", "id": "h6", "created_on": iso(1)},
+                                {"name": "sonari-pg", "id": "hreal", "created_on": iso(900)}])
+        rc, out = run(cf, "--apply", prs={6: "merged"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(cf.deleted, ["workflows/ts-sonari-pr6-download", "workers/scripts/ts-sonari-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
+                                      "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-sonari-pr6-files"])
+    def test_queue_and_hyperdrive_only_site_deleted_when_old(self):
+        cf = FakeCF(queues=[{"queue_name": "ts-sonari-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
+                    hyperdrive=[{"name": "ts-sonari-load-pg", "id": "h1", "created_on": iso(80)}])
+        run(cf, "--apply")
+        self.assertEqual(cf.deleted, ["queues/q1", "hyperdrive/configs/h1"])
     def test_open_recent_pr_kept(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
         rc, out = run(cf, "--apply")
