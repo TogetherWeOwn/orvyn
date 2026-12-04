@@ -1541,9 +1541,12 @@ try {
     ]);
   }
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  assert.deepEqual(await api("/api/media-client"), {
-    api_path: "/api", completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
-  });
+  for (const base of ["", mount]) {
+    assert.deepEqual(await api(`${base}/api/media-client`), {
+      api_path: `${base}/api`, completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
+    });
+    assert.equal((await request(`${base}/api/media-client`, { headers: { "X-API-Key": "invalid" } })).status, 401);
+  }
   const roleWorker = await mf.getWorker("role-boundary");
   const protectedRequest = (path, { host = "protected.example", subject, service, apiKey = key, ...options } = {}) => {
     const headers = new Headers(options.headers);
@@ -1580,6 +1583,7 @@ try {
   const submitDiscovery = await request("/api?mode=auth", withSubmit);
   assert.equal((await submitDiscovery.json()).auth, "nzbkey");
   assert.equal((await request("/api/jobs", withSubmit)).status, 403);
+  assert.equal((await request(`${mount}/api/media-client`, withSubmit)).status, 403);
   assert.equal((await request("/api?mode=queue", withSubmit)).status, 403);
   assert.equal((await request("/api?mode=config&name=set_apikey", { ...withSubmit, method: "POST" })).status, 403);
   assert.equal((await request("/api/submit", { ...withSubmit, assertion: null, method: "POST" })).status, 401);
@@ -1600,8 +1604,11 @@ try {
   assert.equal((await request("/api/admin/credentials/full", { method: "DELETE", headers: { "X-API-Key": key } })).status, 403);
   const withFull = { headers: { "X-API-Key": rotated.api_key } };
   assert.equal((await request("/api/settings", withFull)).status, 200);
+  assert.equal((await request("/api/media-client", withFull)).status, 200);
+  assert.equal((await request(`${mount}/api/media-client`, { headers: { "X-API-Key": key } })).status, 200);
   assert.equal((await request("/api/admin/credentials/full", { ...withFull, method: "DELETE" })).status, 200);
   assert.equal((await request("/api/jobs", withFull)).status, 401);
+  assert.equal((await request("/api/media-client", withFull)).status, 401);
 
   const passphrase = randomBytes(24).toString("base64url");
   const archive = await api("/api/admin/configuration/export", { method: "POST", body: JSON.stringify({ passphrase }) });
