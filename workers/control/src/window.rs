@@ -39,41 +39,66 @@ const CREATE_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
     page INTEGER, chunk INTEGER, data BLOB NOT NULL,
     PRIMARY KEY (page, chunk)
 ) WITHOUT ROWID";
-// Keep checkpoint fragments in a rowid table so SQLite's composite index
-// holds only lookup keys. An existing checkpoint keeps its original table
-// and can still use the same read and write statements.
-const CREATE_CHECKPOINT_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
-    page INTEGER, chunk INTEGER, data BLOB NOT NULL,
-    PRIMARY KEY (page, chunk)
+// Encode the slot, page and fragment in SQLite's rowid so a write updates
+// just one row without maintaining a separate composite index.
+const CREATE_CHECKPOINT_FRAGMENTS: &str = "CREATE TABLE IF NOT EXISTS checkpoint_fragments (
+    address INTEGER PRIMARY KEY,
+    data BLOB NOT NULL
 )";
+const READ_PAGE: &str = "SELECT data FROM pages WHERE page = ? ORDER BY chunk";
+static READ_CHECKPOINT_PAGE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT data FROM checkpoint_fragments
+         WHERE address >= ?1 * {FRAGMENTS_PER_PAGE}
+           AND address < (?1 + 1) * {FRAGMENTS_PER_PAGE}
+         ORDER BY address"
+    )
+});
 static LOCAL_FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
-    // Return bounded binary batches. Casting back to BLOB keeps the bytes
-    // intact and avoids a Wasm boundary crossing for each 4 KiB row.
+    local_fragment_query(&format!(
+        "pages ON pages.page = requested.value / {FRAGMENTS_PER_PAGE}
+               AND pages.chunk = requested.value % {FRAGMENTS_PER_PAGE}"
+    ))
+});
+static READ_CHECKPOINT_FRAGMENTS: LazyLock<String> = LazyLock::new(|| {
+    local_fragment_query("checkpoint_fragments AS pages ON pages.address = requested.value")
+});
+
+fn local_fragment_query(join: &str) -> String {
+    // Keep the requested order and cross the Wasm boundary once per batch.
     format!(
         "SELECT CAST(group_concat(pages.data, '' ORDER BY CAST(requested.key AS INTEGER)) AS BLOB)
          FROM json_each(?1) AS requested
-         JOIN pages ON pages.page = requested.value / {FRAGMENTS_PER_PAGE}
-                   AND pages.chunk = requested.value % {FRAGMENTS_PER_PAGE}
+         JOIN {join}
          WHERE length(pages.data) = {FRAGMENT_BYTES}"
     )
+}
+
+static LOCAL_WRITE_PAGE: LazyLock<String> =
+    LazyLock::new(|| local_write_query("pages (page, chunk, data)", "?1, n"));
+static WRITE_CHECKPOINT_PAGE: LazyLock<String> = LazyLock::new(|| {
+    local_write_query(
+        "checkpoint_fragments (address, data)",
+        &format!("?1 * {FRAGMENTS_PER_PAGE} + n"),
+    )
 });
-// Keep the fragment rows readable by existing checkpoints. Split each pair
-// of 1 MiB bindings in SQLite instead of crossing the Wasm boundary for every
-// 4 KiB fragment.
-static LOCAL_WRITE_PAGE: LazyLock<String> = LazyLock::new(|| {
+
+fn local_write_query(target: &str, key: &str) -> String {
+    // Split each pair of 1 MiB bindings in SQLite instead of crossing the
+    // Wasm boundary once per 4 KiB fragment.
     format!(
         "WITH RECURSIVE chunks(n) AS (
              SELECT 0 UNION ALL SELECT n + 1 FROM chunks WHERE n + 1 < {FRAGMENTS_PER_PAGE}
          )
-         INSERT OR REPLACE INTO pages (page, chunk, data)
-         SELECT ?1, n, substr(
+         INSERT OR REPLACE INTO {target}
+         SELECT {key}, substr(
              CASE WHEN n < {half} THEN ?2 ELSE ?3 END,
              (n % {half}) * {FRAGMENT_BYTES} + 1, {FRAGMENT_BYTES}
          )
          FROM chunks",
         half = FRAGMENTS_PER_PAGE / 2,
     )
-});
+}
 static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
     let rows = [SQL_CHUNK_BYTES, WIDE_CHUNK_BYTES, LEGACY_CHUNK_BYTES].map(|bytes| {
         format!(
@@ -234,7 +259,7 @@ impl DictionaryShard {
                 {
                     return Response::from_bytes(bytes.clone());
                 }
-                let Some(bytes) = read_page(&sql, page)? else {
+                let Some(bytes) = read_page(&sql, READ_PAGE, page)? else {
                     return Response::error("Dictionary page lost", 410);
                 };
                 self.remember(page, bytes.clone());
@@ -463,7 +488,61 @@ pub(crate) struct CheckpointPool {
 
 enum CheckpointBacking {
     Sharded(DictionaryPool),
-    Local(worker::Storage),
+    Local {
+        storage: worker::Storage,
+        layout: CheckpointLayout,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum CheckpointLayout {
+    Legacy,
+    Rowid,
+}
+
+impl CheckpointLayout {
+    fn open(sql: &worker::SqlStorage) -> Result<Self> {
+        // Earlier Workers store the committed slots in pages. Keep using
+        // that table for existing jobs. Prefer the new table if a rollback
+        // attempt also created a legacy table in the same object.
+        let legacy = sql
+            .exec(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pages'
+                 AND NOT EXISTS (SELECT 1 FROM sqlite_schema
+                                 WHERE type = 'table' AND name = 'checkpoint_fragments')",
+                None,
+            )?
+            .raw()
+            .next()
+            .transpose()?
+            .is_some();
+        if legacy {
+            return Ok(Self::Legacy);
+        }
+        sql.exec(CREATE_CHECKPOINT_FRAGMENTS, None)?;
+        Ok(Self::Rowid)
+    }
+
+    fn read_page(self) -> &'static str {
+        match self {
+            Self::Legacy => READ_PAGE,
+            Self::Rowid => &READ_CHECKPOINT_PAGE,
+        }
+    }
+
+    fn read_fragments(self) -> &'static str {
+        match self {
+            Self::Legacy => &LOCAL_FRAGMENT_QUERY,
+            Self::Rowid => &READ_CHECKPOINT_FRAGMENTS,
+        }
+    }
+
+    fn write_page(self) -> &'static str {
+        match self {
+            Self::Legacy => &LOCAL_WRITE_PAGE,
+            Self::Rowid => &WRITE_CHECKPOINT_PAGE,
+        }
+    }
 }
 
 impl CheckpointPool {
@@ -482,8 +561,8 @@ impl CheckpointPool {
             if storage.get_alarm().await?.is_none() {
                 storage.set_alarm(CHECKPOINT_LIFETIME).await?;
             }
-            storage.sql().exec(CREATE_CHECKPOINT_PAGES, None)?;
-            CheckpointBacking::Local(storage)
+            let layout = CheckpointLayout::open(&storage.sql())?;
+            CheckpointBacking::Local { storage, layout }
         } else {
             CheckpointBacking::Sharded(DictionaryPool::named(
                 env,
@@ -499,7 +578,7 @@ impl CheckpointPool {
     }
 
     pub(crate) async fn commit(self) -> Result<Vec<u8>> {
-        if let CheckpointBacking::Local(storage) = &self.backing {
+        if let CheckpointBacking::Local { storage, .. } = &self.backing {
             // The R2 checkpoint must never reference unconfirmed SQLite writes.
             storage.sync().await?;
         }
@@ -538,16 +617,18 @@ impl WindowPool for CheckpointPool {
         let slot = self.slot(page, false)?;
         match &self.backing {
             CheckpointBacking::Sharded(pool) => pool.read(slot, page).await,
-            CheckpointBacking::Local(storage) => {
-                read_page(&storage.sql(), slot as usize * WINDOW_PAGES + page)
-                    .map_err(pool_error)?
-                    .ok_or_else(|| io::Error::other("dictionary page lost"))
-            }
+            CheckpointBacking::Local { storage, layout } => read_page(
+                &storage.sql(),
+                layout.read_page(),
+                slot as usize * WINDOW_PAGES + page,
+            )
+            .map_err(pool_error)?
+            .ok_or_else(|| io::Error::other("dictionary page lost")),
         }
     }
 
     async fn read_fragments(&self, _: u32, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
-        if let CheckpointBacking::Local(storage) = &self.backing {
+        if let CheckpointBacking::Local { storage, layout } = &self.backing {
             if indices.len() > MAX_FRAGMENTS {
                 return Err(io::Error::other("too many dictionary fragments"));
             }
@@ -563,7 +644,7 @@ impl WindowPool for CheckpointPool {
             for batch in addressed.chunks(LOCAL_FRAGMENT_BATCH) {
                 let requested = serde_json::to_string(batch).map_err(io::Error::other)?;
                 let cursor = sql
-                    .exec(&LOCAL_FRAGMENT_QUERY, vec![requested.into()])
+                    .exec(layout.read_fragments(), vec![requested.into()])
                     .map_err(pool_error)?;
                 let Some(worker::SqlStorageValue::Blob(bytes)) = cursor
                     .raw()
@@ -607,7 +688,7 @@ impl WindowPool for CheckpointPool {
         let slot = self.slot(page, true)?;
         match &self.backing {
             CheckpointBacking::Sharded(pool) => pool.write(slot, page, bytes).await?,
-            CheckpointBacking::Local(storage) => {
+            CheckpointBacking::Local { storage, layout } => {
                 if bytes.len() != PAGE_BYTES {
                     return Err(io::Error::other("invalid dictionary page length"));
                 }
@@ -617,7 +698,7 @@ impl WindowPool for CheckpointPool {
                 storage
                     .sql()
                     .exec(
-                        &LOCAL_WRITE_PAGE,
+                        layout.write_page(),
                         vec![
                             ((slot as usize * WINDOW_PAGES + page) as i32).into(),
                             first.to_vec().into(),
@@ -656,11 +737,8 @@ impl WindowPool for CheckpointPool {
     async fn release(&self, _: u32) {}
 }
 
-fn read_page(sql: &worker::SqlStorage, page: usize) -> Result<Option<Vec<u8>>> {
-    let rows = sql.exec(
-        "SELECT data FROM pages WHERE page = ? ORDER BY chunk",
-        vec![(page as i32).into()],
-    )?;
+fn read_page(sql: &worker::SqlStorage, query: &str, page: usize) -> Result<Option<Vec<u8>>> {
+    let rows = sql.exec(query, vec![(page as i32).into()])?;
     let mut bytes = Vec::with_capacity(PAGE_BYTES);
     for row in rows.raw() {
         let Some(worker::SqlStorageValue::Blob(chunk)) = row?.into_iter().next() else {
