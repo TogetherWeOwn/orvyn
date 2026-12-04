@@ -328,6 +328,37 @@ with `--expect-span WORKER NAME`, including Egress `outbound.fetch`. Use
 `--forbid-span WORKER fetch` for Egress. Supply encoded credentials sent on the
 wire as separate canaries. Record the scanner summary and delete the test site.
 
+### Dashboard Web Analytics browser check
+
+Deploy the Control bundle to an isolated `ts-*` test site with
+`workers_dev = true`, `routes = []`, and preview URLs disabled. Configure
+`APP_BASE_PATH = "/downloads"`, the fixture host allowlist, a Cloudflare
+Access service-token policy, and a Web Analytics site for the test hostname
+with automatic injection off. Bind its token as `WEB_ANALYTICS_SITE_TOKEN`
+and keep the normal `UI_ASSETS` configuration.
+
+In the fixture bundle, copy `ops/rum-matrix/fixture-entry.mjs` next to
+`entry.mjs`. Set the fixture config's `main` to `fixture-entry.mjs` and add
+`entry.mjs` to its ESModule rule. The fixture entry removes the Access
+assertion for the two 401 navigations after the edge has authenticated them,
+so those navigations reach Control's own HTML error handler.
+
+Supply the fixture's `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`
+through the environment. From the repository root, with Node.js 20 or later:
+
+```sh
+npm --prefix ops/rum-matrix ci
+npm --prefix ops/rum-matrix exec -- playwright-core install chromium
+npm --prefix ops/rum-matrix run check -- "$FIXTURE_ORIGIN"
+```
+
+The JSON receipt covers the 200, 401 and 404 HTML responses at both `/` and
+`/downloads/`. The check exits nonzero if any case fails, including a missing
+or duplicate beacon, a collector status other than 204, a CSP violation, or
+a mismatch between the error's displayed reference and `X-Request-ID`.
+Record the receipt, then delete the fixture Worker, Access app and service
+token, Web Analytics site, and any fixture storage.
+
 ### Release proof harness
 
 `ops/prodproof/prodproof.py` runs the staging and production acceptance proof
