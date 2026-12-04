@@ -70,6 +70,10 @@ def mock_command(command, args):
                 (state / "tag-mode").write_text("missing")
         elif args[:3] == ["d1", "migrations", "apply"] or args[0] == "deploy":
             write = "migration" if args[0] == "d1" else args[2]
+            if "--secrets-file" in args:
+                secrets = Path(args[args.index("--secrets-file") + 1])
+                assert secrets.stat().st_mode & 0o077 == 0
+                (state / f"secrets-{Path(write).parent.name}-{Path(write).name}").write_text(secrets.read_text())
             with (state / "writes").open("a") as log:
                 log.write(write + "\n")
             if os.environ.get("REVOKE_AFTER") == str(len((state / "writes").read_text().splitlines())):
@@ -90,6 +94,7 @@ class ProductionAuthorization(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": str(self.state / "summary"), "ARTIFACT_ID": "123",
             "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
             "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
+            "R2_S3_ACCESS_KEY_ID": "mock-key", "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
         }
         for name in ("gh", "git", "npm"):
             command = self.state / name
@@ -97,11 +102,12 @@ class ProductionAuthorization(unittest.TestCase):
                                f"runpy.run_path({__file__!r})['mock_command']({name!r}, sys.argv[1:])\n")
             command.chmod(0o700)
 
-    def run_script(self, script, mode="valid", revoke_after=None, **variables):
+    def run_script(self, script, mode="valid", revoke_after=None, trace=False, **variables):
         (self.state / "tag-mode").write_text(mode)
         (self.state / "writes").write_text("")
         env = self.env | variables | {"REVOKE_AFTER": str(revoke_after)}
-        return subprocess.run(["bash", OPS / script], env=env, text=True, capture_output=True)
+        return subprocess.run(["bash", *(["-x"] if trace else []), OPS / script], env=env, text=True,
+                              capture_output=True)
 
     def test_exact_release_can_verify_bundle_and_deploy(self):
         for script in ("production-authorization.sh", "tested-bundle.sh", "deploy.sh"):
@@ -109,6 +115,29 @@ class ProductionAuthorization(unittest.TestCase):
                 result = self.run_script(script)
                 self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES)
+
+    def test_control_alone_gets_the_composed_publication_credentials(self):
+        result = self.run_script("deploy.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        delivered = sorted(path.name for path in self.state.glob("secrets-*"))
+        self.assertEqual(delivered, ["secrets-control-wrangler.toml"])
+        self.assertEqual(json.loads((self.state / delivered[0]).read_text()), {
+            "R2_S3_ACCOUNT_ID": "mock", "R2_S3_ACCESS_KEY_ID": "mock-key",
+            "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
+        })
+
+    def test_traced_deploy_does_not_print_the_credentials(self):
+        result = self.run_script("deploy.sh", trace=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for value in ("mock-key", "mock-secret"):
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_missing_composed_publication_credentials_stop_before_any_write(self):
+        for variable in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY"):
+            with self.subTest(variable=variable):
+                result = self.run_script("deploy.sh", **{variable: ""})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual((self.state / "writes").read_text(), "")
 
     def test_missing_or_mismatched_tag_holds_the_release(self):
         for mode in ("missing", "lightweight", "sha", "message", "read-error",
