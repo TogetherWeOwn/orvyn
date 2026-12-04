@@ -483,7 +483,8 @@ async function compose(request, url) {
   if (request.method === "POST" && url.searchParams.has("uploads")) {
     composeCalls.push("create");
     if (!composeAvailable) return new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 });
-    const id = `compose-${composeUploads.size}`;
+    // A real upload in the bound bucket, as R2's S3 API and binding share uploads.
+    const { uploadId: id } = await completed.createMultipartUpload(objectKey);
     composeUploads.set(id, { objectKey, parts: new Map() });
     return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
   }
@@ -496,6 +497,7 @@ async function compose(request, url) {
   if (request.method === "DELETE") {
     composeCalls.push("abort");
     composeUploads.delete(uploadId);
+    await completed.resumeMultipartUpload(objectKey, uploadId).abort().catch(() => {});
     return new Response(null, { status: 204 });
   }
   const upload = composeUploads.get(uploadId);
@@ -524,9 +526,14 @@ async function compose(request, url) {
         composeRewriteSource = false;
         const before = await stagedBucket.head(sourceKey);
         const whole = Buffer.from(await (await stagedBucket.get(sourceKey)).arrayBuffer());
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await setTimeout(5);
         const rewrite = await stagedBucket.createMultipartUpload(sourceKey);
-        await rewrite.complete([await rewrite.uploadPart(1, whole)]);
+        // Staged in 16 MiB parts, so the same split keeps the multipart ETag.
+        const slices = [];
+        for (let offset = 0, number = 1; offset < whole.length; offset += 16 * 1024 * 1024, number += 1) {
+          slices.push(await rewrite.uploadPart(number, whole.subarray(offset, offset + 16 * 1024 * 1024)));
+        }
+        await rewrite.complete(slices);
         const after = await stagedBucket.head(sourceKey);
         assert.equal(after.etag, before.etag, "the rewrite keeps the volume's ETag");
         assert.ok(after.uploaded > before.uploaded);
@@ -550,6 +557,7 @@ async function compose(request, url) {
     // R2 requires equal parts except the last.
     assert.ok(sizes.slice(0, -1).every((size) => size === sizes[0]));
     await completed.put(objectKey, Buffer.concat(listed.map((number) => upload.parts.get(number))));
+    await completed.resumeMultipartUpload(objectKey, uploadId).abort().catch(() => {});
     composeUploads.delete(uploadId);
     return new Response("<CompleteMultipartUploadResult><ETag>composed</ETag></CompleteMultipartUploadResult>");
   }
