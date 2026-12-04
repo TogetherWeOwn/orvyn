@@ -1,8 +1,11 @@
+use futures_util::{stream, StreamExt};
 use nzb_storage::{s3::S3Store, workers::WorkerHttp};
 use serde::Deserialize;
 use worker::{Env, Result};
 
 use crate::{config, db::Db, error, outbound};
+
+const S3_DELETE_CONCURRENCY: usize = 4;
 
 fn destination_context(id: &str) -> String {
     format!("publication-destination:{id}")
@@ -85,9 +88,16 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
                         external.config().map_err(|err| error(err.to_string()))?,
                         WorkerHttp(outbound::Client::new(env, settings)),
                     );
-                    for object in &objects {
-                        store.delete(&object.object_key).await.map_err(|err| error(err.to_string()))?;
+                    let mut deletes = stream::iter(&objects)
+                        .map(|object| store.delete(&object.object_key))
+                        .buffer_unordered(S3_DELETE_CONCURRENCY);
+                    // Settle all requests before retrying. Keep the whole batch journaled
+                    // if any delete failed so a later pass can retry it idempotently.
+                    let mut result = Ok(());
+                    while let Some(deleted) = deletes.next().await {
+                        result = result.and(deleted);
                     }
+                    result.map_err(|err| error(err.to_string()))?;
                 }
             }
             let keys = serde_json::to_string(&objects.iter().map(|object| &object.object_key).collect::<Vec<_>>())?;
