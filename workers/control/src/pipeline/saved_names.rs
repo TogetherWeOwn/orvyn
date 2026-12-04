@@ -1,87 +1,65 @@
-/// An output file with a staged identity and a final name.
-pub(super) trait Named {
+/// An output file identified by where it was staged.
+pub(super) trait Staged {
     /// Staging scope, staged object key and size.
     fn identity(&self) -> (&str, &str, u64);
-    fn name(&self) -> &str;
-    fn set_name(&mut self, name: &str);
 }
 
-/// A retried publication keeps the names its first attempt saved, so files it already
-/// published are not published again under new names. The saved plan applies only when it
-/// covers exactly the same staged files in the same order. Returns whether it applied.
-pub(super) fn reuse<T: Named>(files: &mut [T], saved: &[T]) -> bool {
-    let same = files.len() == saved.len()
-        && files
-            .iter()
-            .zip(saved)
-            .all(|(file, saved)| file.identity() == saved.identity());
-    if same {
-        for (file, saved) in files.iter_mut().zip(saved) {
-            file.set_name(saved.name());
-        }
-    }
-    same
+/// A retried publication continues the plan its first attempt saved, so files it already
+/// published keep their names even if a rename since then would derive others. The saved
+/// plan applies only when every file in it is still staged for this job. It was validated
+/// for paths and collisions when it was saved.
+pub(super) fn covered<T: Staged>(staged: &[T], saved: &[T]) -> bool {
+    !saved.is_empty()
+        && saved.iter().all(|planned| {
+            staged
+                .iter()
+                .any(|file| file.identity() == planned.identity())
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[derive(Clone, Debug, PartialEq)]
     struct File {
         scope: &'static str,
         key: &'static str,
         bytes: u64,
-        name: String,
     }
 
-    impl Named for File {
+    impl Staged for File {
         fn identity(&self) -> (&str, &str, u64) {
             (self.scope, self.key, self.bytes)
         }
-        fn name(&self) -> &str {
-            &self.name
-        }
-        fn set_name(&mut self, name: &str) {
-            self.name = name.to_owned();
-        }
     }
 
-    fn file(key: &'static str, bytes: u64, name: &str) -> File {
+    fn file(key: &'static str, bytes: u64) -> File {
         File {
             scope: "job-1",
             key,
             bytes,
-            name: name.to_owned(),
         }
     }
 
     #[test]
-    fn retry_after_rename_keeps_the_names_already_published() {
-        let saved = [file("a", 10, "Old.mkv"), file("b", 5, "Old.nfo")];
-        let mut retry = [file("a", 10, "New.mkv"), file("b", 5, "New.nfo")];
-        assert!(reuse(&mut retry, &saved));
-        assert_eq!(retry, saved);
+    fn a_plan_over_the_staged_files_is_continued() {
+        let staged = [file("a", 10), file("b", 5), file("c", 1)];
+        assert!(covered(&staged, &[file("b", 5), file("a", 10)]));
+        // Cleanup or the collision policy may have dropped a staged file from the plan.
+        assert!(covered(&staged, &[file("c", 1)]));
     }
 
     #[test]
     fn a_plan_for_other_staged_files_is_ignored() {
-        let current = [file("a", 10, "New.mkv"), file("b", 5, "New.nfo")];
-        for saved in [
-            vec![file("a", 10, "Old.mkv")],
-            vec![file("a", 10, "Old.mkv"), file("c", 5, "Old.nfo")],
-            vec![file("a", 11, "Old.mkv"), file("b", 5, "Old.nfo")],
-            vec![file("b", 5, "Old.nfo"), file("a", 10, "Old.mkv")],
-        ] {
-            let mut retry = current.clone();
-            assert!(!reuse(&mut retry, &saved));
-            assert_eq!(retry, current);
-        }
-        let mut retry = current.clone();
-        let mut other = current.clone();
-        other[0].scope = "job-2";
-        other[0].name = "Old.mkv".into();
-        assert!(!reuse(&mut retry, &other));
-        assert_eq!(retry, current);
+        let staged = [file("a", 10), file("b", 5)];
+        assert!(!covered(&staged, &[]));
+        assert!(!covered(&staged, &[file("a", 10), file("c", 5)]));
+        assert!(!covered(&staged, &[file("a", 11)]));
+        let other = File {
+            scope: "job-2",
+            key: "a",
+            bytes: 10,
+        };
+        assert!(!covered(&staged, &[other]));
     }
 }

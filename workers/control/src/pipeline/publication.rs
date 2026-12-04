@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use worker::Result;
 
 use super::{
-    checks, manifest_key, storage_error, Archive, Artifact, Hold, Phase, Pipeline, MAX_INDEX,
-    MAX_MANIFEST,
+    checks, manifest_key, saved_names, storage_error, Archive, Artifact, Hold, Phase, Pipeline,
+    MAX_INDEX, MAX_MANIFEST,
 };
 use crate::{
     api::{self, Params},
@@ -549,6 +549,26 @@ impl Pipeline {
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
             let root = root_path(policy, sort.as_ref(), directory, &job.name, context.id);
+            let inline = inline && matches!(&settings.destination, config::Destination::R2);
+            // A retry after a partial publish continues the plan its first attempt saved,
+            // so a rename since then cannot publish a file again under another name.
+            if let Some(prefix) = job.output_prefix.as_deref().filter(|_| inline) {
+                let saved = context
+                    .find_checkpoint::<Vec<Artifact>>(&scope(context.id, 0))
+                    .await?;
+                let valid = |saved: &Vec<Artifact>| {
+                    saved_names::covered(&singles, saved)
+                        && saved.iter().all(|file| {
+                            output::safe_path(&file.name)
+                                && prefix.len() + file.name.len() < MAX_KEY_BYTES
+                        })
+                };
+                if let Some(saved) = saved.filter(valid) {
+                    let result =
+                        publish_standalone_r2(context, &settings, prefix, &saved, false).await?;
+                    return Ok(result.unwrap_or(Publication::Ready));
+                }
+            }
             let mut batches = vec![singles];
             let mut files = batches[0].len();
             let mut bytes = 0;
@@ -644,26 +664,17 @@ impl Pipeline {
                     });
                 }
             }
-            if inline && matches!(&settings.destination, config::Destination::R2) {
-                // A retry after a partial publish keeps the names it started with, even
-                // if a rename since then would derive different ones.
-                if job.output_prefix.is_some() {
-                    let saved = context
-                        .find_checkpoint::<Vec<Artifact>>(&scope(context.id, 0))
-                        .await?;
-                    if let Some(saved) = saved {
-                        super::saved_names::reuse(&mut batches[0], &saved);
-                    }
-                }
+            // A held queue leaves the inline manifest for the ordinary publication step.
+            let mut saved = 0;
+            if inline {
                 let root = job.output_prefix.as_deref().unwrap_or(&root);
-                if let Some(result) =
-                    publish_standalone_r2(context, &settings, root, &batches[0]).await?
-                {
-                    return Ok(result);
+                match publish_standalone_r2(context, &settings, root, &batches[0], true).await? {
+                    Some(result) => return Ok(result),
+                    None => saved = 1,
                 }
             }
             let journal = context.journal();
-            for (position, batch) in batches.into_iter().enumerate() {
+            for (position, batch) in batches.into_iter().enumerate().skip(saved) {
                 let body = serde_json::to_vec(&batch)
                     .map_err(|_| error("could not record output manifest"))?;
                 if body.len() > MAX_MANIFEST {
@@ -692,6 +703,7 @@ async fn publish_standalone_r2(
     settings: &config::Settings,
     root: &str,
     artifacts: &[Artifact],
+    save: bool,
 ) -> Result<Option<Publication>> {
     if root.starts_with(super::FAILED_PREFIX) {
         return Err(error("invalid publication path"));
@@ -727,13 +739,19 @@ async fn publish_standalone_r2(
     );
     // Save the resolved names before any object is published so a retry reuses them.
     let plan = scope(context.id, 0);
-    let manifest = context.write_manifest(&plan, artifacts);
+    let manifest = async {
+        if save {
+            context.write_manifest(&plan, artifacts).await
+        } else {
+            Ok(())
+        }
+    };
     let (claim, staged, manifest) =
         futures_util::future::join3(claim.first::<Claim>(None), staged, manifest).await;
-    manifest?;
     let Some(claim) = claim? else {
         return Ok(Some(Publication::Cancelled));
     };
+    manifest?;
     let Some(root) = claim.output_prefix else {
         return Ok(None);
     };
@@ -772,15 +790,9 @@ async fn publish_standalone_r2(
     ))))
 }
 
-impl super::saved_names::Named for Artifact {
+impl saved_names::Staged for Artifact {
     fn identity(&self) -> (&str, &str, u64) {
         (&self.scope, &self.key, self.bytes)
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn set_name(&mut self, name: &str) {
-        name.clone_into(&mut self.name);
     }
 }
 
