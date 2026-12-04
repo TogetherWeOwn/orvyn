@@ -1469,7 +1469,9 @@ impl QueueCoordinator {
             self.soon.set(true);
         }
         if first_finish && !held && job.started == 1 && job.finished.is_none() {
-            crate::receipts::finished(&self.env, db, &job, finished / 1_000 * 1_000).await;
+            // The finish time in milliseconds: the stored column holds seconds, which would cut
+            // up to a second from a short job's wall and its time outside steps.
+            crate::receipts::finished(&self.env, db, &job, finished).await;
         }
         if first_finish && job.state == "failed" && job.finished.is_none() {
             let reference = job.failure.as_deref().and_then(Reference::from_failure);

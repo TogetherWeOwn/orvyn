@@ -294,13 +294,15 @@ enum Composed {
 }
 
 /// Splits members into runs published together: up to `PARTS_IN_FLIGHT` members of one part
-/// each, whose copies then share the runtime's connections, or a single larger member, which
-/// uses them all for its own parts.
+/// each, whose copies then share the runtime's connections, or a single other member. A larger
+/// member uses them all for its own parts. An empty member is written with a PUT, which abort
+/// cannot fence, so it is never sent alongside a sibling that may fail first.
 fn batches<'a, T>(outputs: &'a [(&StoredMember, T)]) -> Vec<&'a [(&'a StoredMember, T)]> {
     let mut batches = Vec::new();
     let mut start = 0;
     while start < outputs.len() {
-        let small = |(member, _): &(&StoredMember, T)| member.size <= PART_SIZE as u64;
+        let small =
+            |(member, _): &(&StoredMember, T)| (1..=PART_SIZE as u64).contains(&member.size);
         let end = if small(&outputs[start]) {
             start
                 + outputs[start..]
