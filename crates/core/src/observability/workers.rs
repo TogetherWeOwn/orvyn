@@ -92,6 +92,10 @@ impl Observation {
         Self::background_with(self.service, name, job.step(name), self.job_ref.clone())
     }
 
+    pub fn operation(&self, service: &'static str, step: &str) -> Context {
+        Self::background_with(service, step, self.reference.clone(), self.job_ref.clone())
+    }
+
     fn background_with(
         service: &'static str,
         step: &str,
@@ -117,7 +121,23 @@ impl Observation {
     }
 
     pub fn finish(&self, status: u16) {
-        self.emit(status, error_class(status), self.job_ref.as_ref(), None);
+        self.emit(
+            status,
+            error_class(status),
+            self.job_ref.as_ref(),
+            None,
+            None,
+        );
+    }
+
+    pub fn finish_operation(&self, status: u16, result: &'static str) {
+        self.emit(
+            status,
+            error_class(status),
+            self.job_ref.as_ref(),
+            None,
+            Some(result),
+        );
     }
 
     pub fn with_reference(&self, response: Response) -> Result<Response> {
@@ -128,7 +148,13 @@ impl Observation {
     }
 
     pub fn finish_job(&self, id: &str, status: u16) {
-        self.emit(status, error_class(status), Some(&Reference::job(id)), None);
+        self.emit(
+            status,
+            error_class(status),
+            Some(&Reference::job(id)),
+            None,
+            None,
+        );
     }
 
     pub fn failure(&self, class: &'static str) {
@@ -136,7 +162,7 @@ impl Observation {
     }
 
     pub fn failure_status(&self, status: u16, class: &'static str) {
-        self.emit(status, Some(class), self.job_ref.as_ref(), None);
+        self.emit(status, Some(class), self.job_ref.as_ref(), None, None);
     }
 
     fn emit(
@@ -145,6 +171,7 @@ impl Observation {
         error_class: Option<&'static str>,
         job_ref: Option<&Reference>,
         connections: Option<(usize, usize, u16)>,
+        result: Option<&'static str>,
     ) {
         let event = Event {
             reference: &self.reference,
@@ -155,6 +182,7 @@ impl Observation {
             version: env!("CARGO_PKG_VERSION"),
             commit: option_env!("GITHUB_SHA").filter(|sha| super::hex(sha, 40)),
             duration_ms: now().saturating_sub(self.started),
+            result,
             error_class,
             status,
             connection_peak: connections.map(|(_, peak, _)| peak),
@@ -227,6 +255,7 @@ pub fn connection_peak(server_slot: usize, peak: usize, limit: u16) {
             None,
             context.job_ref.as_ref(),
             Some((server_slot, peak, limit)),
+            None,
         );
     }
 }

@@ -99,6 +99,8 @@ struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<&'static str>,
     duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'static str>,
     error_class: Option<&'static str>,
     status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +170,7 @@ mod tests {
             version: "0.1.0",
             commit: None,
             duration_ms: 87,
+            result: None,
             error_class: error_class(403),
             status: 403,
             connection_peak: None,

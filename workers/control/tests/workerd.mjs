@@ -1910,6 +1910,39 @@ try {
   assert.equal(malformed.status, 400);
   assert.match((await malformed.json()).error, /Invalid NZB index/);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
+  const memberName = "decoder-test-member.nzb";
+  const uploadPassword = `decoder-test-${randomBytes(16).toString("hex")}`;
+  logCanaries.push(memberName, uploadPassword);
+  for (const [label, body, status, result] of [
+    ["valid", storedZip([[memberName, index(["decoder-test-valid"])]]), 200, "ok"],
+    ["malformed", Buffer.from("504b030400000000", "hex"), 400, "invalid_archive"],
+    ["wrong-password", parts.get("<zip>")[1], 400, "password_error"],
+    ["plain", index(["decoder-test-plain"]), 200, null],
+  ]) {
+    const filename = `decoder-test-${label}-upload` + (result ? ".zip" : ".nzb");
+    logCanaries.push(filename);
+    const form = new FormData();
+    form.set("name", new File([body], filename));
+    form.set("priority", "-2");
+    if (label === "wrong-password") form.set("password", uploadPassword);
+    const response = await request("/api?mode=addfile&output=json", {
+      method: "POST", headers: { "X-API-Key": key }, body: form,
+    });
+    assert.equal(response.status, status, label);
+    const data = await response.json();
+    if (status === 400) assert.match(data.error, /Could not read the NZB bundle/, label);
+    const ref = response.headers.get("x-request-id");
+    assert.ok(ref, label);
+    await until(() => observations.some((line) => line.includes(ref) && line.includes("route:")));
+    const decoderEvents = observations.filter((line) => line.includes(ref) && line.includes("step: 'decode NZB archive'"));
+    assert.equal(decoderEvents.length, result ? 1 : 0, label);
+    if (result) {
+      assert.match(decoderEvents[0], new RegExp(`result: '${result}'`), label);
+      assert.match(decoderEvents[0], /duration_ms: \d+/, label);
+    }
+    if (status === 200) await arr("queue", { name: "delete", value: data.nzo_ids.join(",") });
+  }
+  assert.equal(secretLogged, false, "archive fixture data appeared in logs");
   const bundleOptions = [
     ["zip", storedZip([
       ["First.nzb", index(["bundle-first"], '<meta type="category">Shows</meta>')],

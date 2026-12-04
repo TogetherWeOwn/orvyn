@@ -3,6 +3,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::{
     api::{MAX_EXPANDED_BUNDLE, MAX_UPLOAD_ENTRIES},
+    archive_client::{INVALID_ARCHIVE, PASSWORD_ERROR},
     pipeline::MAX_INDEX,
 };
 
@@ -17,12 +18,12 @@ impl ArchiveIntakeDecoder {
         Self
     }
 
-    pub async fn unpack(&self, bytes: Vec<u8>, password: String) -> Result<Array, JsValue> {
-        let invalid = || JsValue::from_str("Invalid NZB archive");
+    pub async fn unpack(&self, bytes: Vec<u8>, password: String) -> JsValue {
         if bytes.len() > MAX_INDEX {
-            return Err(invalid());
+            return INVALID_ARCHIVE.into();
         }
-        let bundle = nzb_unpack::index_bundle(
+        // Return fixed codes as RPC values so transport errors stay distinct.
+        let bundle = match nzb_unpack::index_bundle(
             &bytes,
             (!password.is_empty()).then_some(password),
             MAX_UPLOAD_ENTRIES,
@@ -30,8 +31,11 @@ impl ArchiveIntakeDecoder {
             MAX_EXPANDED_BUNDLE,
         )
         .await
-        .map_err(|_| invalid())?
-        .ok_or_else(invalid)?;
+        {
+            Ok(Some(bundle)) => bundle,
+            Err(error) if error.is_password_error() => return PASSWORD_ERROR.into(),
+            _ => return INVALID_ARCHIVE.into(),
+        };
         let output = Array::new();
         for (name, bytes) in bundle {
             output.push(&Array::of2(
@@ -39,6 +43,6 @@ impl ArchiveIntakeDecoder {
                 &Uint8Array::from(bytes.as_slice()),
             ));
         }
-        Ok(output)
+        output.into()
     }
 }
