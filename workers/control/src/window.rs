@@ -6,10 +6,12 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{lock::Mutex, stream, StreamExt, TryStreamExt};
+#[cfg(feature = "archive-worker")]
+use futures_util::lock::Mutex;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use nzb_core::observability;
-#[cfg(not(feature = "articles-worker"))]
+#[cfg(feature = "archive-worker")]
 use nzb_core::observability::Observation;
 use nzb_unpack::WindowPool;
 use nzb_window::{FRAGMENT_BYTES, MAX_FRAGMENTS, MAX_WINDOW_BYTES, PAGE_BYTES};
@@ -17,7 +19,9 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Method, ObjectNamespace, Request, RequestInit, Response, Result, State, Stub};
 
-use crate::{bounded, error};
+#[cfg(feature = "archive-worker")]
+use crate::bounded;
+use crate::error;
 
 const PAGES_PER_SHARD: usize = 32;
 const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
@@ -179,7 +183,8 @@ static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
 
 /// Each object retains the last page batch in RAM. Its private SQLite spill
 /// survives idle eviction, which can occur while later volumes download.
-#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
+#[cfg(feature = "archive-worker")]
+#[worker::durable_object]
 pub struct DictionaryShard {
     state: State,
     hot: RefCell<Vec<(usize, Vec<u8>)>>,
@@ -187,7 +192,7 @@ pub struct DictionaryShard {
     continuation: Mutex<()>,
 }
 
-#[cfg(not(feature = "articles-worker"))]
+#[cfg(feature = "archive-worker")]
 impl worker::DurableObject for DictionaryShard {
     fn new(state: State, env: Env) -> Self {
         Self {
@@ -245,6 +250,7 @@ impl worker::DurableObject for DictionaryShard {
     }
 }
 
+#[cfg(feature = "archive-worker")]
 impl DictionaryShard {
     async fn serve(&self, request: &mut Request) -> Result<Response> {
         let storage = self.state.storage();

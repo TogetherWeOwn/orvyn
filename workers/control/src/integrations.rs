@@ -533,7 +533,7 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
                 return failure("Could not download the selected NZB", 502);
             };
             let Ok((filename, bytes)) =
-                crate::api::grab_index(filename, bytes, &crate::api::Params::new()).await
+                crate::api::grab_index(env, filename, bytes, &crate::api::Params::new()).await
             else {
                 return failure("Could not read the selected NZB", 400);
             };
@@ -631,7 +631,7 @@ async fn poll_feed(
             continue;
         };
         let Ok((filename, bytes)) =
-            crate::api::grab_index(filename, bytes, &crate::api::Params::new()).await
+            crate::api::grab_index(env, filename, bytes, &crate::api::Params::new()).await
         else {
             continue;
         };

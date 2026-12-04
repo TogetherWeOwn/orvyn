@@ -856,9 +856,9 @@ const inputConfig = {
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
 const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
-import { PipelineRunner } from "./build/index.js";
 export { default } from "./entry.mjs";
 export { QueueCoordinator, DictionaryShard, DownloadLane };
+export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
 const scaled = (delay) => {
   const [, count, unit] = /^(\\d+) (millisecond|second|minute|hour|day)s?$/.exec(delay) ?? [];
@@ -875,7 +875,8 @@ const fast = (step) => new Proxy(step, {
   },
 });
 export class DownloadPipeline extends Pipeline {
-  run(event, step) {
+  async run(event, step) {
+    const { PipelineRunner } = await import("./archive-build/index.js");
     const staging = new Proxy(this.env.STAGING, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
@@ -899,6 +900,7 @@ export class DownloadPipeline extends Pipeline {
 const controlModules = [
   { type: "ESModule", path: fileURLToPath(new URL("smoke-entry.mjs", root)), contents: retryEntry },
   ...await modules(root, "entry.mjs"),
+  ...await modules(root, "archive-build/index.js", "archive-build"),
 ];
 const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
 const webhookPathCanary = randomBytes(16).toString("hex");

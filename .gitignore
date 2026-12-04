@@ -10,4 +10,5 @@ dist/
 
 /workers/*/build/
 /workers/control/articles-build/
+/workers/control/archive-build/
 __pycache__/

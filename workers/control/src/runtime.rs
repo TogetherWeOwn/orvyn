@@ -1,6 +1,7 @@
 //! JavaScript ABI for the platform Workflow binding and durable step callback.
-use std::{future::Future, time::Duration};
+use std::{future::Future, rc::Rc, time::Duration};
 
+use futures_util::future::LocalBoxFuture;
 use nzb_core::observability::{self, Observation};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
@@ -54,12 +55,15 @@ struct Launch {
 }
 
 /// Creates Workflow instances from its own location. One object exists per placement hint.
-#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
+#[cfg_attr(
+    not(any(feature = "articles-worker", feature = "archive-worker")),
+    worker::durable_object
+)]
 pub struct PipelineLauncher {
     env: Env,
 }
 
-#[cfg(not(feature = "articles-worker"))]
+#[cfg(not(any(feature = "articles-worker", feature = "archive-worker")))]
 impl worker::DurableObject for PipelineLauncher {
     fn new(_state: worker::State, env: Env) -> Self {
         Self { env }
@@ -259,19 +263,36 @@ where
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
-    let timeout_ms = duration_ms(timeout);
+    let action = Box::new(move || {
+        let future = action();
+        Box::pin(async move { Ok(serde_wasm_bindgen::to_value(&future.await?)?) })
+            as LocalBoxFuture<'static, Result<JsValue>>
+    });
     let parent = observability::current().expect("Workflow observation");
-    let callback_parent = parent.clone();
+    let context = parent.step(name);
+    run_step(workflow, name, timeout, parent, action)
+        .await
+        .and_then(|value| Ok(serde_wasm_bindgen::from_value(value)?))
+        .map_err(|err| traced_failure(&context, &err.to_string()))
+}
+
+type StepAction = dyn Fn() -> LocalBoxFuture<'static, Result<JsValue>>;
+
+async fn run_step(
+    workflow: &WorkflowStep,
+    name: &str,
+    timeout: &str,
+    parent: Rc<Observation>,
+    action: Box<StepAction>,
+) -> Result<JsValue> {
+    let timeout_ms = duration_ms(timeout);
     let step_name = name.to_owned();
     let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
-        let context = callback_parent.step(&step_name);
+        let context = parent.step(&step_name);
         let future =
             crate::meter::deadline_scope(crate::meter::now().saturating_add(timeout_ms), action());
         future_to_promise(async move {
-            let result = observability::scope(Some(context.clone()), future)
-                .await
-                .and_then(|value| Ok(serde_wasm_bindgen::to_value(&value)?));
-            match result {
+            match observability::scope(Some(context.clone()), future).await {
                 Ok(value) => {
                     context.finish(200);
                     Ok(value)
@@ -290,11 +311,7 @@ where
     Reflect::set(&retries, &"backoff".into(), &"exponential".into())?;
     Reflect::set(&options, &"retries".into(), &retries)?;
     Reflect::set(&options, &"timeout".into(), &timeout.into())?;
-    let context = parent.step(name);
-    let result = await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref()))
-        .await
-        .and_then(|value| Ok(serde_wasm_bindgen::from_value(value)?));
-    result.map_err(|err| traced_failure(&context, &err.to_string()))
+    await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await
 }
 
 /// Attach failures detected after reading a checkpoint to the step that produced it.

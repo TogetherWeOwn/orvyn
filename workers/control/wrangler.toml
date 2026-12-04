@@ -5,6 +5,29 @@ workers_dev = false
 preview_urls = false
 routes = [{ pattern = "dl.pyr8zdl.com", custom_domain = true }]
 
+# Preserve the dynamic archive import when uploading the Worker modules.
+no_bundle = true
+
+[[rules]]
+type = "ESModule"
+globs = ["build/index.js", "archive-build/index.js"]
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["build/index_bg.wasm", "archive-build/index_bg.wasm"]
+fallthrough = false
+
+# Only the explicitly listed runtime modules are part of the upload.
+[[rules]]
+type = "Text"
+globs = []
+fallthrough = false
+
+[[rules]]
+type = "Data"
+globs = []
+fallthrough = false
+
 [observability]
 enabled = true
 head_sampling_rate = 1.0
@@ -41,7 +64,7 @@ subrequests = 1000000
 
 [build]
 cwd = "workers/control"
-command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || RUSTFLAGS='-C target-feature=+simd128' worker-build --profile control"
+command = "test \"$WRANGLER_BUILD_PREBUILT\" = 1 || bash build-control.sh"
 
 [[d1_databases]]
 binding = "DB"
