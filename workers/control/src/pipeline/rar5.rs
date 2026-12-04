@@ -16,6 +16,7 @@ use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
 pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
+pub(crate) const RAR5_DESTINATION_SUFFIX: &str = "-rar5-destination";
 
 #[derive(Deserialize, Serialize)]
 struct Catalog {
@@ -199,7 +200,7 @@ impl Pipeline {
                 return Ok(None);
             };
             if !context.db.begin_publication(context.id).await? {
-                return Ok(None);
+                return Err(error("waiting for the job to resume RAR5 publication"));
             }
             let state: Checkpoint = context.read_checkpoint(&state_scope(scope)).await?;
             if !state.finished {
@@ -268,6 +269,28 @@ async fn direct_output(
     );
     let key = format!("{root}/{relative}");
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
+        return Ok(None);
+    }
+    // Lock path edits against the job snapshot used to choose the multipart key.
+    // Repeating the claim on a catalog retry is safe.
+    let claim = context
+        .db
+        .sql(
+            "INSERT INTO staging_uploads (job_id, object_key, upload_id)
+             SELECT id, '_staging/' || id || ?1, NULL FROM jobs
+             WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
+                 AND running = 1 AND state = 'active'
+             ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
+            &[
+                RAR5_DESTINATION_SUFFIX.into(),
+                context.id.into(),
+                job.category.as_str().into(),
+                job.name.as_str().into(),
+            ],
+        )?
+        .run()
+        .await?;
+    if claim.meta()?.and_then(|meta| meta.changes).unwrap_or(0) == 0 {
         return Ok(None);
     }
     Ok(Some(DirectOutput {
