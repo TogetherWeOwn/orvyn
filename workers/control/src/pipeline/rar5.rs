@@ -1,26 +1,61 @@
+use std::{cell::RefCell, collections::VecDeque, future::poll_fn, task::Poll};
+
+use futures_channel::{mpsc, oneshot};
+use futures_util::{
+    future::{join, select, Either},
+    stream, StreamExt,
+};
 use nzb_core::observability;
-use nzb_storage::{CleanupJournal, MultipartStore, Part, PART_SIZE};
+use nzb_storage::{workers::R2Store, CleanupJournal, MultipartStore, Part, PART_SIZE};
+use nzb_storage::{RangeStore, StorageError};
+use nzb_transport::workers::ByobReader;
 use nzb_unpack::{Rar5Member, Rar5Progress};
 use serde::{Deserialize, Serialize};
-use worker::{Env, Method, Request, RequestInit, Response, Result, State};
+use worker::{Env, FixedLengthStream, Method, Request, RequestInit, Response, Result, State};
 
 use super::{
     normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase, Pipeline,
     WorkflowStep,
 };
-use crate::{error, window::CheckpointPool};
+use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 
-// Each handoff allows 64 MiB of compressed input or decoded output. This
-// covers a full R2 multipart object, including bookkeeping for its final part.
+// Both the input and output are bounded independently within each handoff.
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
+const OUTPUT_UPLOADS: usize = 2;
+const DIRECT_PART_SIZE: usize = 32 * 1024 * 1024;
 pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
+pub(crate) const RAR5_DESTINATION_SUFFIX: &str = "-rar5-destination";
 
 #[derive(Deserialize, Serialize)]
 struct Catalog {
     member: Rar5Member,
     prefix: String,
     output_planning: bool,
+    destination: Option<DirectOutput>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DirectOutput {
+    key: String,
+    root: String,
+    landed: Option<u64>,
+    #[serde(default)]
+    large_parts: bool,
+}
+
+impl Catalog {
+    fn part_size(&self) -> usize {
+        if self
+            .destination
+            .as_ref()
+            .is_some_and(|dest| dest.large_parts)
+        {
+            DIRECT_PART_SIZE
+        } else {
+            PART_SIZE
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -105,15 +140,22 @@ impl Pipeline {
         scope: &str,
         archive: &Archive,
         output_planning: bool,
+        direct: bool,
     ) -> Result<Option<bool>> {
         self.phase("Extracting archives", async |context| {
             let Some(member) = context.resumable_rar5(archive).await? else {
                 return Ok(false);
             };
+            let destination = if direct {
+                direct_output(context, archive, &member).await?
+            } else {
+                None
+            };
             let catalog = Catalog {
                 member,
                 prefix: archive.prefix.clone(),
                 output_planning,
+                destination,
             };
             context
                 .write_checkpoint(&format!("{scope}-catalog"), &catalog)
@@ -171,6 +213,136 @@ impl Pipeline {
             .await?
             .json()
             .await
+    }
+
+    pub(super) async fn publish_rar5_destination(
+        &self,
+        scope: &str,
+    ) -> Result<Option<Option<String>>> {
+        self.phase("Preparing output", async |context| {
+            let catalog: Catalog = context.read_checkpoint(&format!("{scope}-catalog")).await?;
+            let Some(destination) = &catalog.destination else {
+                return Ok(None);
+            };
+            if !context.db.begin_publication(context.id).await? {
+                return Err(error("waiting for the job to resume RAR5 publication"));
+            }
+            let state: Checkpoint = context.read_checkpoint(&state_scope(scope)).await?;
+            if !state.finished {
+                return Err(error("RAR5 extraction is incomplete"));
+            }
+            context
+                .db
+                .sql(
+                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
+                    &[destination.root.as_str().into(), context.id.into()],
+                )?
+                .run()
+                .await?;
+            let store = R2Store(context.env.bucket("COMPLETED")?);
+            complete_member(
+                &store,
+                &destination.key,
+                catalog.member.size,
+                catalog.part_size(),
+                &state,
+            )
+            .await?;
+            crate::meter::inputs_landed(destination.landed);
+            crate::meter::output(catalog.member.size);
+            let settings = context.settings()?;
+            Ok(Some(format!(
+                "{}/{}",
+                settings.completed_path.trim_end_matches('/'),
+                destination.root
+            )))
+        })
+        .await
+    }
+}
+
+async fn direct_output(
+    context: &Phase<'_>,
+    archive: &Archive,
+    member: &Rar5Member,
+) -> Result<Option<DirectOutput>> {
+    let settings = context.settings()?;
+    let policy = &settings.output;
+    if !matches!(settings.destination, config::Destination::R2)
+        || !super::publication::streamable(policy)
+    {
+        return Ok(None);
+    }
+    let path = archive_path(&archive.prefix, &member.path);
+    let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", &path));
+    let (stem, extension) = output::stem_ext(leaf);
+    if policy.deobfuscate && super::publication::opaque(stem) {
+        return Ok(None);
+    }
+    let relative = if policy.rename_ignored(leaf) {
+        policy.relative_path(folder, leaf)
+    } else {
+        policy.file_path(folder, stem, extension)
+    };
+    let job = context
+        .db
+        .job(context.id)
+        .await?
+        .ok_or_else(|| error("missing job"))?;
+    if job.output_prefix.is_some() {
+        return Ok(None);
+    }
+    let root = super::publication::root_path(
+        policy,
+        None,
+        settings.category_directory(&job.category),
+        &job.name,
+        context.id,
+    );
+    let key = format!("{root}/{relative}");
+    if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
+        return Ok(None);
+    }
+    // Lock path edits against the job snapshot used to choose the multipart key.
+    // Repeating the claim on a catalog retry is safe.
+    let claim = context
+        .db
+        .sql(
+            "INSERT INTO staging_uploads (job_id, object_key, upload_id)
+             SELECT id, '_staging/' || id || ?1, NULL FROM jobs
+             WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
+                 AND running = 1 AND state = 'active'
+             ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
+            &[
+                RAR5_DESTINATION_SUFFIX.into(),
+                context.id.into(),
+                job.category.as_str().into(),
+                job.name.as_str().into(),
+            ],
+        )?
+        .run()
+        .await?;
+    if claim.meta()?.and_then(|meta| meta.changes).unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    Ok(Some(DirectOutput {
+        key,
+        root,
+        large_parts: true,
+        landed: archive
+            .volumes
+            .iter()
+            .map(|volume| volume.landed_ms)
+            .max()
+            .flatten(),
+    }))
+}
+
+fn archive_path(prefix: &str, path: &str) -> String {
+    if prefix.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{prefix}/{path}")
     }
 }
 
@@ -243,34 +415,48 @@ async fn run_slice(context: &Phase<'_>, runner: &State, scope: &str, index: usiz
         return Err(error("RAR5 slice arrived out of order"));
     }
     let catalog: Catalog = context.read_checkpoint(&format!("{scope}-catalog")).await?;
-    let path = if catalog.prefix.is_empty() {
-        catalog.member.path.clone()
-    } else {
-        format!("{}/{}", catalog.prefix, catalog.member.path)
-    };
+    let path = archive_path(&catalog.prefix, &catalog.member.path);
     let key = format!("unpacked/{path}");
     let output_scope = format!("{scope}{RAR5_OUTPUT_SUFFIX}");
-    let object = format!("_staging/{output_scope}/{key}");
+    let final_store = catalog
+        .destination
+        .as_ref()
+        .map(|_| context.env.bucket("COMPLETED").map(R2Store))
+        .transpose()?;
+    let upload_store = final_store.as_ref().unwrap_or(&context.store);
+    let object = catalog.destination.as_ref().map_or_else(
+        || format!("_staging/{output_scope}/{key}"),
+        |destination| destination.key.clone(),
+    );
     if object.len() > 1024 {
         return Err(error("RAR5 output path exceeds the storage limit"));
     }
 
     if state.progress.as_ref().is_some_and(Rar5Progress::finished) {
-        let output = Artifact {
-            scope: output_scope,
-            key,
-            name: path,
-            bytes: catalog.member.size,
-            complete: true,
-            digest: None,
-            crcs: None,
-            landed_ms: None,
-        };
-        finish_member(context, scope, &object, output, &catalog, &state).await?;
+        if catalog.destination.is_none() {
+            let output = Artifact {
+                scope: output_scope,
+                key,
+                name: path,
+                bytes: catalog.member.size,
+                complete: true,
+                digest: None,
+                crcs: None,
+                landed_ms: None,
+            };
+            finish_member(context, scope, &object, output, &catalog, &state).await?;
+        }
+        crate::meter::processed(catalog.member.size);
         state.finished = true;
     } else {
         let upload = match &state.upload {
             Some(upload) => upload.clone(),
+            None if catalog.destination.is_some() => {
+                let upload = begin_destination(context, upload_store, &object).await?;
+                state.upload = Some(upload.clone());
+                context.write_checkpoint(&state_scope, &state).await?;
+                upload
+            }
             None => {
                 let journal = context.journal();
                 if let Some(Some(previous)) = journal
@@ -304,44 +490,26 @@ async fn run_slice(context: &Phase<'_>, runner: &State, scope: &str, index: usiz
             state.local_dictionary.then_some(runner),
         )
         .await?;
-        let mut tail = load_tail(context, &state_scope, &state).await?;
-        let progress = nzb_unpack::decode_rar5_range(
-            &context.store,
-            &context.cancel,
+        let part_size = catalog.part_size();
+        let tail = load_tail(context, &state_scope, &state, part_size).await?;
+        let (progress, tail) = decode_and_upload(
+            context,
             &pool,
             catalog.member,
-            state.progress.take(),
-            async |bytes| {
-                let mut bytes = &bytes[..];
-                while !bytes.is_empty() {
-                    let count = bytes.len().min(PART_SIZE - tail.len());
-                    tail.extend_from_slice(&bytes[..count]);
-                    bytes = &bytes[count..];
-                    if tail.len() == PART_SIZE {
-                        write_part(context, &object, &upload, &tail, &mut state.etags).await?;
-                        tail.clear();
-                    }
-                }
-                Ok(())
-            },
+            tail,
+            (&object, &upload, upload_store, part_size),
+            &mut state,
         )
-        .await
-        .map_err(|err| error(err.to_string()))?;
-        if progress.finished() && !tail.is_empty() {
-            write_part(context, &object, &upload, &tail, &mut state.etags)
-                .await
-                .map_err(storage_error)?;
-            tail.clear();
-        }
-        state.tail = tail.len();
-        if !tail.is_empty() {
+        .await?;
+        state.tail = tail.len;
+        if tail.len != 0 {
             let key = tail_key(&state_scope, index + 1);
             context
                 .journal()
                 .track(&key, None)
                 .await
                 .map_err(storage_error)?;
-            context.store.0.put(key, tail).execute().await?;
+            context.store.0.put(key, tail.body(None)).execute().await?;
         }
         state.progress = Some(progress);
         state.slots = Some(pool.commit().await?);
@@ -356,11 +524,259 @@ fn tail_key(scope: &str, index: usize) -> String {
     format!("_staging/{scope}/tail-{}", index % 2)
 }
 
-async fn load_tail(context: &Phase<'_>, scope: &str, state: &Checkpoint) -> Result<Vec<u8>> {
-    if state.tail >= PART_SIZE {
+#[derive(Default)]
+struct PartBuffer {
+    len: usize,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl PartBuffer {
+    fn push(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.len += bytes.len();
+            self.chunks.push(bytes);
+        }
+    }
+
+    fn body(self, mut drained: Option<oneshot::Sender<()>>) -> FixedLengthStream {
+        let chunks = stream::iter(self.chunks.into_iter().map(Ok));
+        let end = stream::poll_fn(move |_| {
+            if let Some(drained) = drained.take() {
+                let _ = drained.send(());
+            }
+            Poll::Ready(None)
+        });
+        FixedLengthStream::wrap(chunks.chain(end), self.len as u64)
+    }
+}
+
+struct OutputPart {
+    bytes: PartBuffer,
+    done: oneshot::Sender<()>,
+    drained: oneshot::Sender<()>,
+}
+
+struct SequentialInput<'a> {
+    store: &'a R2Store,
+    body: RefCell<Option<PackedBody>>,
+}
+
+struct PackedBody {
+    key: String,
+    offset: u64,
+    size: u64,
+    reader: ByobReader,
+}
+
+impl RangeStore for SequentialInput<'_> {
+    async fn read_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
+        let backend = |error: worker::Error| StorageError::Backend {
+            operation: "stream packed RAR5 input",
+            message: error.to_string(),
+        };
+        let mut body = match self
+            .body
+            .take()
+            .filter(|body| body.key == key && body.offset == offset)
+        {
+            Some(body) => body,
+            None => {
+                let object = self
+                    .store
+                    .0
+                    .get(key)
+                    .range(worker::Range::OffsetToEnd { offset })
+                    .execute()
+                    .await
+                    .map_err(backend)?
+                    .ok_or(StorageError::MissingObject)?;
+                let size = object.size();
+                let worker::ResponseBody::Stream(stream) = object
+                    .body()
+                    .ok_or(StorageError::MissingObject)?
+                    .response_body()
+                    .map_err(backend)?
+                else {
+                    return self.store.read_range(key, offset, length).await;
+                };
+                let Ok(reader) = ByobReader::new(&stream, 1024 * 1024) else {
+                    return self.store.read_range(key, offset, length).await;
+                };
+                PackedBody {
+                    key: key.to_owned(),
+                    offset,
+                    size,
+                    reader,
+                }
+            }
+        };
+        if offset
+            .checked_add(length as u64)
+            .is_none_or(|end| end > body.size)
+        {
+            return Err(StorageError::Configuration("invalid packed input range"));
+        }
+        let mut bytes = vec![0; length];
+        body.reader
+            .read_exact(&mut bytes)
+            .await
+            .map_err(|error| StorageError::Backend {
+                operation: "read packed RAR5 input",
+                message: error.to_string(),
+            })?;
+        body.offset += length as u64;
+        if body.offset < body.size {
+            self.body.replace(Some(body));
+        }
+        Ok(bytes)
+    }
+}
+
+async fn decode_and_upload(
+    context: &Phase<'_>,
+    pool: &CheckpointPool,
+    member: Rar5Member,
+    mut tail: PartBuffer,
+    (key, upload, store, part_size): (&str, &str, &R2Store, usize),
+    state: &mut Checkpoint,
+) -> Result<(Rar5Progress, PartBuffer)> {
+    let (mut parts, ready) = mpsc::channel::<OutputPart>(0);
+    let progress = state.progress.take();
+    let decode = async move {
+        let mut pending = VecDeque::with_capacity(OUTPUT_UPLOADS);
+        let input = SequentialInput {
+            store: &context.store,
+            body: RefCell::new(None),
+        };
+        let progress = nzb_unpack::decode_rar5_range(
+            &input,
+            &context.cancel,
+            pool,
+            member,
+            progress,
+            async |mut bytes| {
+                while !bytes.is_empty() {
+                    let count = bytes.len().min(part_size - tail.len);
+                    let rest = if count < bytes.len() {
+                        bytes.split_off(count)
+                    } else {
+                        Vec::new()
+                    };
+                    tail.push(bytes);
+                    bytes = rest;
+                    if tail.len == part_size {
+                        send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if progress.finished() && tail.len != 0 {
+            send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
+        }
+        Ok::<_, nzb_unpack::Error>((progress, tail))
+    };
+    let uploaded_parts = state.etags.len();
+    let upload_parts = async {
+        let mut uploads = ready
+            .enumerate()
+            .map(
+                |(
+                    index,
+                    OutputPart {
+                        bytes,
+                        done,
+                        drained,
+                    },
+                )| async move {
+                    let result = write_part(
+                        context,
+                        store,
+                        key,
+                        upload,
+                        uploaded_parts + index,
+                        bytes.body(Some(drained)),
+                    )
+                    .await;
+                    (result, done)
+                },
+            )
+            .buffered(OUTPUT_UPLOADS);
+        let mut failure = None;
+        while let Some((result, done)) = uploads.next().await {
+            match result {
+                Ok(etag) if failure.is_none() => {
+                    state.etags.push(etag);
+                    let _ = done.send(());
+                }
+                Err(err) if failure.is_none() => failure = Some(err),
+                _ => {}
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    };
+    // Let an active write settle before returning a decoder error. Retrying
+    // a slice reuses its part numbers, and late writes could replace them.
+    let (decoded, uploaded) = join(decode, upload_parts).await;
+    uploaded.map_err(storage_error)?;
+    decoded.map_err(|err| error(err.to_string()))
+}
+
+async fn send_part(
+    parts: &mut mpsc::Sender<OutputPart>,
+    pending: &mut VecDeque<oneshot::Receiver<()>>,
+    bytes: PartBuffer,
+) -> nzb_storage::Result<()> {
+    let failed = || nzb_storage::StorageError::Backend {
+        operation: "upload RAR5 part",
+        message: "multipart writer stopped".into(),
+    };
+    if pending.len() == OUTPUT_UPLOADS {
+        pending
+            .pop_front()
+            .expect("pending part")
+            .await
+            .map_err(|_| failed())?;
+    }
+    let (done, active) = oneshot::channel();
+    let (drained, consumed) = oneshot::channel();
+    poll_fn(|cx| parts.poll_ready(cx))
+        .await
+        .map_err(|_| failed())?;
+    parts
+        .try_send(OutputPart {
+            bytes,
+            done,
+            drained,
+        })
+        .map_err(|_| failed())?;
+    // Let the decoder refill once the body drains, while its upload
+    // confirmation can still be in flight.
+    let active = match select(consumed, active).await {
+        Either::Left((Ok(()), active)) => active,
+        Either::Left((Err(_), active)) => return active.await.map_err(|_| failed()),
+        Either::Right((result, _)) => return result.map_err(|_| failed()),
+    };
+    pending.push_back(active);
+    Ok(())
+}
+
+async fn load_tail(
+    context: &Phase<'_>,
+    scope: &str,
+    state: &Checkpoint,
+    part_size: usize,
+) -> Result<PartBuffer> {
+    if state.tail >= part_size {
         return Err(error("invalid RAR5 output tail size"));
     }
-    let mut tail = Vec::with_capacity(PART_SIZE);
+    let mut tail = PartBuffer::default();
     if state.tail != 0 {
         let object = context
             .store
@@ -375,30 +791,31 @@ async fn load_tail(context: &Phase<'_>, scope: &str, state: &Checkpoint) -> Resu
             .ok_or_else(|| error("missing RAR5 output tail body"))?
             .bytes()
             .await?;
-        tail.extend_from_slice(&bytes);
+        if bytes.len() != state.tail {
+            return Err(error("invalid RAR5 output tail body size"));
+        }
+        tail.push(bytes);
     }
     Ok(tail)
 }
 
 async fn write_part(
     context: &Phase<'_>,
+    store: &R2Store,
     key: &str,
     upload: &str,
-    bytes: &[u8],
-    etags: &mut Vec<String>,
-) -> nzb_storage::Result<()> {
+    index: usize,
+    body: FixedLengthStream,
+) -> nzb_storage::Result<String> {
     if context.cancel.is_cancelled() {
         return Err(nzb_storage::StorageError::Cancelled);
     }
-    if etags.len() == MAX_PARTS {
+    if index >= MAX_PARTS {
         return Err(nzb_storage::StorageError::PartLimit(MAX_PARTS));
     }
-    let etag = context
-        .store
-        .upload_part(key, upload, (etags.len() + 1) as u16, bytes)
-        .await?;
-    etags.push(etag);
-    Ok(())
+    store
+        .upload_part_body(key, upload, (index + 1) as u16, body)
+        .await
 }
 
 async fn finish_member(
@@ -409,43 +826,79 @@ async fn finish_member(
     catalog: &Catalog,
     state: &Checkpoint,
 ) -> Result<()> {
-    let size = catalog.member.size;
-    if state.tail != 0 || state.etags.len() as u64 != size.div_ceil(PART_SIZE as u64) {
-        return Err(error("invalid RAR5 multipart checkpoint"));
-    }
-    let upload = state
-        .upload
-        .as_deref()
-        .ok_or_else(|| error("missing RAR5 upload"))?;
-    match context.store.0.head(object).await? {
-        Some(object) if object.size() == size => {}
-        Some(_) => return Err(error("RAR5 staged output size differs from member size")),
-        None => {
-            let parts = state
-                .etags
-                .iter()
-                .enumerate()
-                .map(|(index, etag)| Part {
-                    number: (index + 1) as u16,
-                    etag: etag.clone(),
-                })
-                .collect::<Vec<_>>();
-            context
-                .store
-                .complete(object, upload, &parts)
-                .await
-                .map_err(storage_error)?;
-        }
-    }
+    complete_member(
+        &context.store,
+        object,
+        catalog.member.size,
+        catalog.part_size(),
+        state,
+    )
+    .await?;
     context
         .journal()
         .track(object, None)
         .await
         .map_err(storage_error)?;
     let mut artifacts = [output];
-    crate::meter::processed(size);
     if !catalog.output_planning {
         normalize_archive_outputs(context, &mut artifacts, &catalog.prefix).await?;
     }
     context.write_manifest(scope, &artifacts).await
+}
+
+async fn complete_member(
+    store: &R2Store,
+    object: &str,
+    size: u64,
+    part_size: usize,
+    state: &Checkpoint,
+) -> Result<()> {
+    if state.tail != 0 || state.etags.len() as u64 != size.div_ceil(part_size as u64) {
+        return Err(error("invalid RAR5 multipart checkpoint"));
+    }
+    let upload = state
+        .upload
+        .as_deref()
+        .ok_or_else(|| error("missing RAR5 upload"))?;
+    let parts = state
+        .etags
+        .iter()
+        .enumerate()
+        .map(|(index, etag)| Part {
+            number: (index + 1) as u16,
+            etag: etag.clone(),
+        })
+        .collect::<Vec<_>>();
+    if store
+        .complete_if_open(object, upload, &parts)
+        .await
+        .map_err(storage_error)?
+        .is_none()
+        && store
+            .0
+            .head(object)
+            .await?
+            .is_none_or(|object| object.size() != size)
+    {
+        return Err(error("RAR5 committed output size differs from member size"));
+    }
+    Ok(())
+}
+
+async fn begin_destination(context: &Phase<'_>, store: &R2Store, object: &str) -> Result<String> {
+    crate::history::record_destination(
+        context.env,
+        context.db,
+        context.id,
+        &config::Destination::R2,
+    )
+    .await?;
+    let journal = FinalJournal {
+        db: context.db,
+        job_id: context.id,
+    };
+    store
+        .begin_journaled_publication(object, &context.cancel, &journal)
+        .await
+        .map_err(storage_error)
 }

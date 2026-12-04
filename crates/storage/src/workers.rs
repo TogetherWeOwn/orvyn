@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use worker::{js_sys::Reflect, Bucket, Headers, Method, Range, Response, ResponseBody};
 
 use crate::{
     multipart::{check_cancel, MAX_PARTS},
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
-    staging::{publish_multipart, reserve_publication},
+    staging::{begin_recorded_upload, publish_multipart, reserve_publication},
     ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, Part,
     PublicationJournal, RangeStore, Result, StagedArtifact, StagingStore, StorageError, PART_SIZE,
 };
@@ -19,6 +19,34 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
+    /// Starts a final upload that later invocations can continue or clean up.
+    pub async fn begin_journaled_publication(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+        journal: &impl PublicationJournal,
+    ) -> Result<String> {
+        reserve_publication(self, key, cancel, journal).await?;
+        begin_recorded_upload(self, key, journal).await
+    }
+
+    /// Uploads a part from an owned buffer or a fixed-length stream.
+    pub async fn upload_part_body(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        body: impl Into<worker::Data>,
+    ) -> Result<String> {
+        let error = backend("upload R2 part");
+        let upload = self
+            .0
+            .resume_multipart_upload(key, upload_id)
+            .map_err(error)?;
+        let part = upload.upload_part(number, body).await.map_err(error)?;
+        Ok(part.etag())
+    }
+
     /// Uploads a part whose buffer can be released when it is handed to the runtime.
     pub async fn upload_owned_part(
         &self,
@@ -27,13 +55,7 @@ impl R2Store {
         number: u16,
         bytes: Vec<u8>,
     ) -> Result<String> {
-        let error = backend("upload R2 part");
-        let upload = self
-            .0
-            .resume_multipart_upload(key, upload_id)
-            .map_err(error)?;
-        let part = upload.upload_part(number, bytes).await.map_err(error)?;
-        Ok(part.etag())
+        self.upload_part_body(key, upload_id, number, bytes).await
     }
 
     /// Writes a whole object in one request, for data that fits in a single part.
@@ -88,39 +110,46 @@ impl R2Store {
         publish_multipart(self, key, journal, async |id| {
             let error = backend("publish staged R2 ranges");
             let upload = self.0.resume_multipart_upload(key, id).map_err(error)?;
-            let mut parts = Vec::with_capacity(count as usize);
-            for (index, offset) in (0..bytes).step_by(PART_SIZE).enumerate() {
-                check_cancel(cancel)?;
-                let length = (bytes - offset).min(PART_SIZE as u64);
-                let object = staging
-                    .0
-                    .get(artifact.key())
-                    .range(Range::OffsetWithLength { offset, length })
-                    .execute()
-                    .await
-                    .map_err(error)?
-                    .ok_or(StorageError::MissingObject)?;
-                if object.size() != bytes {
-                    return Err(StorageError::SizeMismatch {
-                        expected: bytes,
-                        actual: object.size(),
-                    });
-                }
-                let ResponseBody::Stream(body) = object
-                    .body()
-                    .ok_or(StorageError::MissingObject)?
-                    .response_body()
-                    .map_err(error)?
-                else {
-                    return Err(StorageError::MissingObject);
-                };
-                parts.push(
-                    upload
-                        .upload_part((index + 1) as u16, body)
-                        .await
-                        .map_err(error)?,
-                );
-            }
+            // Each lane can have both a read and a write open. Two lanes
+            // leave room for the job's cancellation checks.
+            let parts = stream::iter((0..bytes).step_by(PART_SIZE).enumerate())
+                .map(|(index, offset)| {
+                    let upload = &upload;
+                    async move {
+                        check_cancel(cancel)?;
+                        let length = (bytes - offset).min(PART_SIZE as u64);
+                        let object = staging
+                            .0
+                            .get(artifact.key())
+                            .range(Range::OffsetWithLength { offset, length })
+                            .execute()
+                            .await
+                            .map_err(error)?
+                            .ok_or(StorageError::MissingObject)?;
+                        if object.size() != bytes {
+                            return Err(StorageError::SizeMismatch {
+                                expected: bytes,
+                                actual: object.size(),
+                            });
+                        }
+                        let ResponseBody::Stream(body) = object
+                            .body()
+                            .ok_or(StorageError::MissingObject)?
+                            .response_body()
+                            .map_err(error)?
+                        else {
+                            return Err(StorageError::MissingObject);
+                        };
+                        check_cancel(cancel)?;
+                        upload
+                            .upload_part((index + 1) as u16, body)
+                            .await
+                            .map_err(error)
+                    }
+                })
+                .buffered(2)
+                .try_collect::<Vec<_>>()
+                .await?;
             check_cancel(cancel)?;
             upload.complete(parts).await.map_err(error)?;
             Ok(())

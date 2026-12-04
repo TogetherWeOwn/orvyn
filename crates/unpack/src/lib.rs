@@ -218,6 +218,7 @@ pub async fn opaque_rar_sets<B: RangeStore>(
         pool: None::<&()>,
         ahead: None,
         last_read: None,
+        packed_volumes: 0,
     };
     let Event::Done(result) = events.next().await? else {
         return Err(Error::Runtime);
@@ -264,6 +265,7 @@ async fn archive_events<'a, B: RangeStore, P: WindowPool>(
         pool,
         ahead: None,
         last_read: None,
+        packed_volumes: 0,
     })
 }
 
@@ -292,6 +294,7 @@ pub async fn catalog_paths(
         pool: None::<&()>,
         ahead: None,
         last_read: None,
+        packed_volumes: 0,
     };
     let Event::Done(result) = events.next().await? else {
         return Err(Error::Runtime);
@@ -466,6 +469,7 @@ pub async fn stored_zip(
         pool: None::<&()>,
         ahead: None,
         last_read: None,
+        packed_volumes: 0,
     };
     let Event::Done(result) = events.next().await? else {
         return Err(Error::Runtime);
@@ -664,6 +668,7 @@ pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal
         pool: Some(pool),
         ahead: None,
         last_read: None,
+        packed_volumes: 0,
     };
     write_output(events, prefix, async |key: &str, size, output| {
         stage_entry(job, key, size, output).await
@@ -803,6 +808,9 @@ struct Events<'a, S, P, V> {
     ahead: Option<Ahead<'a>>,
     // Volume and end offset of the last plain read.
     last_read: Option<(usize, u64)>,
+    // Resumed RAR5 input walks a complete, ordered set of staged volumes.
+    // Zero retains ordinary read-ahead for catalog and streaming callers.
+    packed_volumes: usize,
 }
 
 type RangeRead<'a> = Pin<Box<dyn Future<Output = nzb_storage::Result<Vec<u8>>> + 'a>>;
@@ -846,7 +854,7 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
             .ahead
             .take()
             .filter(|ahead| (ahead.volume, ahead.offset, ahead.length) == (volume, offset, length));
-        let sequential = self.last_read == Some((volume, offset));
+        let sequential = self.packed_volumes != 0 || self.last_read == Some((volume, offset));
         self.last_read = Some((volume, offset + length as u64));
         let bytes = match ahead {
             Some(Ahead {
@@ -864,18 +872,33 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
             _ => self.read_now(volume, offset, length).await?,
         };
         if sequential {
+            let range = if self.packed_volumes != 0 {
+                input::packed_range
+            } else {
+                part_range
+            };
             let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
-            // Only whole staging parts prefetch the next one; bounded catalog
-            // probes read smaller ranges and must not fetch ahead.
-            if part_range(offset, size) != (offset, length) {
+            // Only cache refills prefetch the next range. The smaller catalog
+            // probes must stay within their read budget.
+            if range(offset, size) != (offset, length) {
                 return Ok(bytes);
             }
-            let next = offset + length as u64;
-            let (start, length) = part_range(next, size);
+            let mut next = offset + length as u64;
+            let mut next_volume = volume;
+            let (mut key, mut size) = (key.to_owned(), size);
+            if next == size && volume + 1 < self.packed_volumes {
+                next_volume += 1;
+                next = 0;
+                let (next_key, next_size) =
+                    locate(&mut self.volumes, self.cancel, next_volume).await?;
+                key = next_key.to_owned();
+                size = next_size;
+            }
+            let (start, length) = range(next, size);
             if start == next && length > 0 {
-                let (store, key) = (self.store, key.to_owned());
+                let store = self.store;
                 self.ahead = Some(Ahead {
-                    volume,
+                    volume: next_volume,
                     offset: start,
                     length,
                     read: Box::pin(async move { store.read_range(&key, start, length).await }),

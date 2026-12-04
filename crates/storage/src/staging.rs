@@ -499,12 +499,8 @@ pub(crate) async fn publish_multipart(
     journal: &impl PublicationJournal,
     transfer: impl AsyncFnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    let upload_id = store.begin(key).await?;
-    let result = async {
-        journal.record_upload(key, &upload_id).await?;
-        transfer(&upload_id).await
-    }
-    .await;
+    let upload_id = begin_recorded_upload(store, key, journal).await?;
+    let result = transfer(&upload_id).await;
     if result.is_err() {
         return with_cleanup(
             result,
@@ -517,4 +513,24 @@ pub(crate) async fn publish_multipart(
         );
     }
     result
+}
+
+pub(crate) async fn begin_recorded_upload(
+    store: &impl MultipartStore,
+    key: &str,
+    journal: &impl PublicationJournal,
+) -> Result<String> {
+    let upload_id = store.begin(key).await?;
+    if let Err(error) = journal.record_upload(key, &upload_id).await {
+        return with_cleanup(
+            Err(error),
+            store
+                .abort(key, &upload_id)
+                .await
+                .err()
+                .into_iter()
+                .collect(),
+        );
+    }
+    Ok(upload_id)
 }

@@ -331,9 +331,11 @@ impl QueueCoordinator {
                 &[id.into()],
             )?.run().await?)?,
             Command::Category { id, category } => changed(db.sql(
-                "UPDATE jobs SET category = ? WHERE id = ? AND state IN ('queued', 'paused', 'active')
-                    AND hidden = 0 AND output_prefix IS NULL AND phase <> 'Publishing'",
-                &[category.into(), id.into()],
+                "UPDATE jobs SET category = ?1 WHERE id = ?2 AND state IN ('queued', 'paused', 'active')
+                    AND hidden = 0 AND output_prefix IS NULL AND phase <> 'Publishing'
+                    AND NOT EXISTS (SELECT 1 FROM staging_uploads WHERE job_id = jobs.id
+                        AND object_key = '_staging/' || jobs.id || ?3)",
+                &[category.into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
             )?.run().await?)?,
             Command::Priority { id, priority } => changed(db.sql(
                 "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
@@ -346,9 +348,12 @@ impl QueueCoordinator {
             Command::Rename { id, name, update_password, sealed_password } => changed(db.sql(
                 "UPDATE jobs SET name = ?2, sealed_password = CASE WHEN ?3 THEN ?4 ELSE sealed_password END
                  WHERE id = ?1 AND state IN ('queued', 'paused') AND hidden = 0
-                   AND (NOT ?3 OR (running = 0 AND cleanup = 0))",
+                   AND (NOT ?3 OR (running = 0 AND cleanup = 0))
+                   AND (name = ?2 OR NOT EXISTS (SELECT 1 FROM staging_uploads WHERE job_id = jobs.id
+                       AND object_key = '_staging/' || jobs.id || ?5))",
                 &[id.into(), name.into(), u8::from(update_password).into(),
-                  sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into)],
+                  sealed_password.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+                  crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
             )?.run().await?)?,
             Command::Move { id, target, position } => db.move_job(&id, &target, position).await?,
             Command::Retry { id, sealed_password } => self.retry(&db, &id, sealed_password.as_deref(), false).await?,
