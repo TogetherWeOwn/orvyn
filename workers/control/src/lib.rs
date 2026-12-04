@@ -137,30 +137,39 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 )]
 async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
     let observation = Observation::background("control", "scheduled maintenance");
-    observability::scope(Some(observation.clone()), maintenance(event, env)).await;
-    observation.finish(200);
+    let failed = observability::scope(
+        Some(observation.clone()),
+        maintenance(&env, event.schedule() as u64),
+    )
+    .await;
+    // Keep an Analytics Engine write failure out of the tick's observation.
+    for &task in &failed {
+        analytics::record_failure(&env, task, 500);
+    }
+    observation.finish_with_failed_tasks(&failed);
 }
 
-async fn maintenance(event: worker::ScheduledEvent, env: Env) {
-    if coordinator::command(&env, coordinator::Command::Wake)
+async fn maintenance(env: &Env, scheduled_at: u64) -> Vec<&'static str> {
+    let mut failed = Vec::new();
+    if coordinator::command(env, coordinator::Command::Wake)
         .await
         .is_err()
     {
-        analytics::record_failure(&env, "queue_wake", 500);
-        observability::note("queue_wake_failed");
+        failed.push("queue_wake");
     }
-    if let Ok(db) = db::Db::new(&env) {
-        if diagnostics::prune(&db).await.is_err() {
-            analytics::record_failure(&env, "diagnostics_prune", 500);
-            observability::note("diagnostics_prune_failed");
-        }
-        if notifications::events::prune(&db).await.is_err() {
-            analytics::record_failure(&env, "notifications_prune", 500);
-            observability::note("notifications_prune_failed");
-        }
+    let Ok(db) = db::Db::new(env) else {
+        // Both prunes and the sweep's ownership checks depend on this binding.
+        failed.push("d1_binding");
+        return failed;
+    };
+    if diagnostics::prune(&db).await.is_err() {
+        failed.push("diagnostics_prune");
     }
-    if staging::sweep(&env, event.schedule() as u64).await.is_err() {
-        analytics::record_failure(&env, "staging_sweep", 500);
-        observability::note("staging_sweep_failed");
+    if notifications::events::prune(&db).await.is_err() {
+        failed.push("notifications_prune");
     }
+    if staging::sweep(env, &db, scheduled_at).await.is_err() {
+        failed.push("staging_sweep");
+    }
+    failed
 }

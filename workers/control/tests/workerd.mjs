@@ -14,6 +14,9 @@ const shard = process.argv[3] ?? "all";
 if (!["all", "queue", "archives", "operations"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
+if (shard === "all" || shard === "operations") {
+  await import("./maintenance.mjs");
+}
 if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
   await import("./queue-handover.mjs");
