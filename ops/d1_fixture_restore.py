@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Rehearse the D1 backup restore on freshly created Cloudflare resources."""
+
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID, uuid4
+
+
+OPS = Path(__file__).resolve().parent
+MIGRATIONS = OPS.parent / "workers/control/migrations"
+WRANGLER = ("npm", "exec", "--yes", "--package=wrangler@4.169.0", "--", "wrangler")
+LIMIT_SECONDS = 300
+COUNTS = {
+    "jobs": 10000,
+    "completed": 10000,
+    "job_audit": 20000,
+    "configuration": 1,
+    "final_objects": 10000,
+    "decoded_bytes": 50005000,
+}
+SNAPSHOT = """\
+SELECT count(*) AS jobs, count(*) FILTER (WHERE state = 'completed') AS completed,
+       (SELECT count(*) FROM job_audit) AS job_audit,
+       (SELECT count(*) FROM configuration) AS configuration,
+       (SELECT count(*) FROM final_objects) AS final_objects,
+       sum(done_bytes) AS decoded_bytes
+FROM jobs;
+SELECT id, name, applied_at FROM d1_migrations ORDER BY id;
+PRAGMA foreign_key_check;
+"""
+
+
+class RehearsalError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise RehearsalError("time limit exceeded")
+    return seconds
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class Rehearsal:
+    def __init__(self, account, token, scratch, deadline):
+        self.api = f"https://api.cloudflare.com/client/v4/accounts/{account}"
+        self.headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "D1-fixture-restore/1",
+        }
+        self.opener = build_opener(NoRedirect())
+        self.scratch = scratch
+        self.deadline = deadline
+        self.prefix = f"ts-orvyn-d1{uuid4().hex[:16]}"
+        self.resources = {}
+        self.object_key = None
+        self.env = {
+            **os.environ,
+            "CI": "true",
+            "WRANGLER_SEND_METRICS": "false",
+            "WRANGLER_WRITE_LOGS": "false",
+            "CLOUDFLARE_API_BASE_URL": "https://api.cloudflare.com/client/v4",
+        }
+
+    def request(self, method, path, body=None, *, allow_missing=False):
+        request = Request(self.api + "/" + path, method=method, headers=self.headers,
+                          data=None if body is None else json.dumps(body).encode())
+        try:
+            with self.opener.open(request, timeout=min(20, remaining(self.deadline))) as response:
+                data = json.load(response)
+        except HTTPError as error:
+            with error:
+                if allow_missing and error.code == 404:
+                    return None
+                try:
+                    codes = [item["code"] for item in json.load(error).get("errors", [])]
+                except ValueError:
+                    codes = []
+            raise RehearsalError(f"{method} {path} failed (HTTP {error.code}, API codes {codes})") from None
+        if data.get("success") is not True:
+            raise RehearsalError(f"{method} {path} failed")
+        # Some successful deletes return a null result. Only HTTP 404 means missing.
+        return data
+
+    def create(self, collection, role):
+        name = f"{self.prefix}-{role}"
+        path = f"{collection}/{name}"
+        if self.request("GET", path, allow_missing=True) is not None:
+            raise RehearsalError(f"disposable resource name already exists: {name}")
+        # Arm cleanup by name before POST in case creation succeeds but the reply is lost.
+        self.resources[name] = path
+        result = self.request("POST", collection, {"name": name})["result"]
+        if result["name"] != name:
+            raise RehearsalError(f"unexpected resource name for {name}")
+        if collection == "d1/database":
+            self.resources[name] = f"{collection}/{UUID(result['uuid'])}"
+        return name
+
+    def query(self, database, sql):
+        result = self.request("POST", f"{self.resources[database]}/query", {"sql": sql})["result"]
+        if not result or any(entry.get("success") is not True for entry in result):
+            raise RehearsalError(f"D1 query failed on {database}")
+        return [entry["results"] for entry in result]
+
+    def wrangler(self, operation, *args):
+        print(operation, flush=True)
+        timeout = remaining(self.deadline)
+        command = (*WRANGLER, *args, "--config", "wrangler.json")
+        with subprocess.Popen(command, cwd=self.scratch, env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+                              text=True, errors="replace") as process:
+            try:
+                _, stderr = process.communicate(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+        if process.returncode:
+            message = "\n".join(stderr.strip().splitlines()[-12:])
+            token = self.headers["Authorization"].removeprefix("Bearer ")
+            raise RehearsalError(f"{operation} failed ({process.returncode})\n{message.replace(token, '[redacted]')}")
+
+    def run(self):
+        print(f"Disposable test site {self.prefix}", flush=True)
+        source = self.create("d1/database", "source")
+        restore = self.create("d1/database", "restore")
+        bucket = self.create("r2/buckets", "backup")
+        shutil.copytree(MIGRATIONS, self.scratch / "migrations")
+        migration_names = sorted(path.name for path in (self.scratch / "migrations").glob("*.sql"))
+        if not migration_names:
+            raise RehearsalError("no Control migrations found")
+        (self.scratch / "wrangler.json").write_text(json.dumps({
+            "d1_databases": [
+                {"database_name": name, "database_id": self.resources[name].split("/")[-1],
+                 "binding": binding, "migrations_dir": "migrations"}
+                for name, binding in ((source, "SOURCE"), (restore, "RESTORE"))
+            ],
+        }))
+
+        self.wrangler("Apply Control migrations", "d1", "migrations", "apply", "SOURCE", "--remote")
+        self.query(source, (OPS / "d1_restore_fixtures.sql").read_text())
+        counts, history, violations = self.query(source, SNAPSHOT)
+        if counts != [COUNTS] or violations:
+            raise RehearsalError(f"source fixture mismatch: counts={counts}, FK violations={len(violations)}")
+        if [row["name"] for row in history] != migration_names:
+            raise RehearsalError("source migration history differs from the checked-out migrations")
+
+        self.wrangler("Export fixture database", "d1", "export", "SOURCE", "--remote",
+                      "--skip-confirmation", "--output", "export.sql")
+        sql = self.scratch / "export.sql"
+        if sql.stat().st_size == 0:
+            raise RehearsalError("empty D1 export")
+        archive = self.scratch / "export.sql.gz"
+        with sql.open("rb") as src, archive.open("wb") as target:
+            with gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as zipped:
+                shutil.copyfileobj(src, zipped)
+        date_path = datetime.now(timezone.utc).strftime("%Y/%m/%d")
+        checksum = sha256(archive)
+        self.object_key = f"{bucket}/d1/{date_path}/fixture-{checksum}.sql.gz"
+        self.wrangler("Upload backup", "r2", "object", "put", self.object_key, "--remote",
+                      "--file", archive.name, "--content-type", "application/gzip")
+        readback = self.scratch / "readback.sql.gz"
+        self.wrangler("Download backup", "r2", "object", "get", self.object_key, "--remote",
+                      "--file", readback.name)
+        if sha256(readback) != checksum:
+            raise RehearsalError("downloaded backup failed SHA-256 verification")
+        print(f"Backup SHA-256 verified {checksum}", flush=True)
+        with gzip.open(readback, "rb") as src, (self.scratch / "restore.sql").open("wb") as target:
+            shutil.copyfileobj(src, target)
+
+        self.wrangler("Restore verified backup", "d1", "execute", "RESTORE", "--remote",
+                      "--yes", "--file", "restore.sql")
+        restored_counts, restored_history, violations = self.query(restore, SNAPSHOT)
+        if restored_counts != counts:
+            raise RehearsalError(f"restored counts differ: {restored_counts}")
+        if restored_history != history:
+            raise RehearsalError("restored migration history differs from the source")
+        if violations:
+            raise RehearsalError(f"restored database has {len(violations)} FK violations")
+        _, audit = self.query(restore, """\
+            UPDATE jobs SET phase = 'Restored' WHERE id = 'fixture-00001';
+            SELECT COUNT(*) AS audit_rows FROM job_audit WHERE job_id = 'fixture-00001';
+        """)
+        if audit != [{"audit_rows": 3}]:
+            raise RehearsalError("restored job audit trigger did not fire")
+        print(f"Restored counts {json.dumps(restored_counts[0], sort_keys=True)}", flush=True)
+        print(f"Matched {len(history)} migration records, zero FK violations, audit trigger verified",
+              flush=True)
+
+    def cleanup(self):
+        errors = []
+        if self.object_key:
+            self.deadline = time.monotonic() + 30
+            try:
+                self.wrangler("Delete backup object", "r2", "object", "delete", self.object_key, "--remote")
+            except (RehearsalError, OSError, subprocess.SubprocessError) as error:
+                errors.append(str(error))
+        for name, path in reversed(self.resources.items()):
+            self.deadline = time.monotonic() + 40
+            try:
+                if path == f"d1/database/{name}":
+                    # The D1 delete endpoint takes a UUID even when lookup uses a name.
+                    lookup = self.request("GET", path, allow_missing=True)
+                    if lookup is not None:
+                        database_id = UUID(lookup["result"]["uuid"])
+                        self.request("DELETE", f"d1/database/{database_id}", allow_missing=True)
+                else:
+                    self.request("DELETE", path, allow_missing=True)
+                if self.request("GET", path, allow_missing=True) is not None:
+                    raise RehearsalError(f"{name} still exists after deletion")
+                print(f"Teardown verified for {name}", flush=True)
+            except (RehearsalError, OSError, ValueError) as error:
+                errors.append(str(error))
+        if errors:
+            raise RehearsalError("teardown failed: " + "; ".join(errors))
+
+
+def interrupt(signum, _frame):
+    raise RehearsalError(f"interrupted by {signal.Signals(signum).name}")
+
+
+def main():
+    if len(sys.argv) != 1:
+        raise RehearsalError("usage: python3 ops/d1_fixture_restore.py")
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    if not re.fullmatch(r"[a-fA-F0-9]{32}", account) or not token:
+        raise RehearsalError("set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN")
+    started = time.monotonic()
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
+    with tempfile.TemporaryDirectory(prefix="d1-fixture-restore-") as directory:
+        drill = Rehearsal(account, token, Path(directory), started + LIMIT_SECONDS)
+        try:
+            drill.run()
+        finally:
+            drill.cleanup()
+    elapsed = time.monotonic() - started
+    if elapsed > LIMIT_SECONDS:
+        raise RehearsalError(f"rehearsal took {elapsed:.1f}s (limit {LIMIT_SECONDS}s)")
+    print(f"PASS: restored 10,000 synthetic jobs and verified teardown in {elapsed:.1f}s")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RehearsalError, URLError, OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"FAIL: {error}")

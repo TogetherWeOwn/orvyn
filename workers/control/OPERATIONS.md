@@ -514,6 +514,30 @@ encryption key. Plan how to resume queue and R2 state before switching both
 Workers to the recovered database. Delete rehearsal resources and temporary
 files, and confirm deletion in Cloudflare.
 
+### Synthetic recovery rehearsal
+
+With Python 3.11+, Node.js 24 and npm, export `CLOUDFLARE_ACCOUNT_ID` and
+`CLOUDFLARE_API_TOKEN` for an account where the token can create, read, write
+and delete test D1 databases, R2 buckets and R2 objects. Run from the repository
+root:
+
+```sh
+python3 ops/d1_fixture_restore.py
+```
+
+The command uses two fresh D1 databases and one private R2 bucket under a
+unique test-site prefix. It applies the checked-out Control migrations and
+inserts 10,000 synthetic jobs into the source. It reads the gzip export back
+from R2, verifies the SHA-256 from the object key, and imports into the empty
+restore database. The checks cover job and audit counts, configuration and
+final-object counts, decoded bytes, every migration history row, foreign keys,
+and the restored audit trigger. The command creates no Workers or public routes.
+
+A pass requires verified Cloudflare deletion of both databases and the bucket,
+removal of the local scratch files, and a total runtime of at most five minutes.
+On failure or interruption the command still attempts cleanup and reports the
+test-site names. The hourly test-site sweep covers any resources left behind.
+
 **Rehearsal on 2026-11-30.** With Wrangler 4.169.0, applied the five migrations
 to a synthetic source on Cloudflare. Exported to a temporary R2 bucket,
 verified the gzip SHA-256 on download, and imported into a fresh remote D1
