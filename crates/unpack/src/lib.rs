@@ -23,7 +23,7 @@ use bridge::Event;
 
 pub use output_paths::publication_paths;
 pub use rar5::{
-    decode_rar5_range, large_rar5_member, stream_rar5_catalog, Rar5Member, Rar5Progress,
+    decode_rar5_range, large_rar5_member, stream_rar5_catalog, Rar5Member, Rar5Output, Rar5Progress,
 };
 pub use window::{VolumeSource, WindowPool};
 

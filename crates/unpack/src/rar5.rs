@@ -27,7 +27,7 @@ use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, P
 
 const SLICE_BYTES: u64 = 128 * 1024 * 1024;
 const SLICE_CACHE_PAGES: usize = 8;
-// Each chunk suspends the decoder once to hand output to the multipart writer.
+#[cfg(test)]
 const OUTPUT_CHUNK: usize = 1024 * 1024;
 const MIN_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -452,9 +452,36 @@ pub async fn decode_rar5_range<B: RangeStore>(
     pool: &impl WindowPool,
     member: Rar5Member,
     progress: Option<Rar5Progress>,
+    output: Rar5Output,
     write: impl AsyncFnMut(Vec<u8>) -> Result<()>,
 ) -> Result<Rar5Progress> {
-    decode_rar5_range_with_budget(store, cancel, pool, member, progress, SLICE_BYTES, write).await
+    decode_rar5_range_with_budget(
+        store,
+        cancel,
+        pool,
+        member,
+        progress,
+        (SLICE_BYTES, output),
+        write,
+    )
+    .await
+}
+
+/// Output parts include the saved tail at the beginning of the first part.
+/// Only newly decoded bytes contribute to the resumed checksum and byte count.
+pub struct Rar5Output {
+    pub part_size: usize,
+    pub tail: Vec<u8>,
+}
+
+#[cfg(test)]
+impl Default for Rar5Output {
+    fn default() -> Self {
+        Self {
+            part_size: OUTPUT_CHUNK,
+            tail: Vec::new(),
+        }
+    }
 }
 
 pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
@@ -463,9 +490,12 @@ pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
     pool: &impl WindowPool,
     mut member: Rar5Member,
     progress: Option<Rar5Progress>,
-    output_budget: u64,
+    (output_budget, output): (u64, Rar5Output),
     mut write: impl AsyncFnMut(Vec<u8>) -> Result<()>,
 ) -> Result<Rar5Progress> {
+    if output.part_size == 0 || output.tail.len() >= output.part_size {
+        return Err(Error::Invalid("invalid RAR5 output part size"));
+    }
     let volumes = std::mem::take(&mut member.volumes);
     let sizes: Vec<_> = volumes.iter().map(|volume| volume.bytes).collect();
     let batches = pool.batches_reads();
@@ -475,7 +505,7 @@ pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
             &sizes,
             member,
             progress,
-            output_budget,
+            (output_budget, output),
             batches,
         )?;
         bridge.emit(Event::Rar5Progress(progress))
@@ -508,7 +538,7 @@ fn decode(
     sizes: &[u64],
     member: Rar5Member,
     progress: Option<Rar5Progress>,
-    output_budget: u64,
+    (output_budget, part): (u64, Rar5Output),
     batches: bool,
 ) -> Result<Rar5Progress> {
     let input_budget = member.input_budget(progress.as_ref());
@@ -548,7 +578,8 @@ fn decode(
         .with_max_allocated_dict_size(nzb_window::MAX_WINDOW_BYTES as u64);
     let mut output = Output {
         bridge,
-        bytes: Vec::with_capacity(OUTPUT_CHUNK),
+        bytes: part.tail,
+        part_size: part.part_size,
         crc: Hasher::new_with_initial(crc32),
         written: output_bytes,
         limit: member.size,
@@ -669,6 +700,7 @@ impl Seek for Packed {
 struct Output {
     bridge: Bridge,
     bytes: Vec<u8>,
+    part_size: usize,
     crc: Hasher,
     written: u64,
     limit: u64,
@@ -676,15 +708,20 @@ struct Output {
 
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = bytes.len().min(OUTPUT_CHUNK - self.bytes.len());
+        let remaining = self.part_size - self.bytes.len();
+        let count = bytes.len().min(remaining);
+        if count == 0 {
+            return Ok(0);
+        }
         self.written = self
             .written
             .checked_add(count as u64)
             .filter(|&size| size <= self.limit)
             .ok_or(io::ErrorKind::InvalidData)?;
         self.crc.update(&bytes[..count]);
+        self.bytes.reserve_exact(remaining);
         self.bytes.extend_from_slice(&bytes[..count]);
-        if self.bytes.len() == OUTPUT_CHUNK {
+        if self.bytes.len() == self.part_size {
             self.flush()?;
         }
         Ok(count)
@@ -692,7 +729,7 @@ impl Write for Output {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.bytes.is_empty() {
-            let bytes = std::mem::replace(&mut self.bytes, Vec::with_capacity(OUTPUT_CHUNK));
+            let bytes = std::mem::take(&mut self.bytes);
             self.bridge.call(|ack| Event::Write(bytes, ack))?;
         }
         Ok(())

@@ -86,16 +86,28 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
                 fail_on_rewrite: false,
             };
             // End inside a page so the next slice rewrites a committed page.
+            let part_size = nzb_storage::PART_SIZE;
             let budget = nzb_storage::PART_SIZE as u64 + 1;
+            let mut tail = Vec::new();
             let first = crate::rar5::decode_rar5_range_with_budget(
                 &storage,
                 &cancel,
                 &first_slice,
                 member.clone(),
                 None,
-                budget,
+                (
+                    budget,
+                    Rar5Output {
+                        part_size,
+                        tail: Vec::new(),
+                    },
+                ),
                 async |bytes| {
-                    crc.update(&bytes);
+                    if bytes.len() == part_size {
+                        crc.update(&bytes);
+                    } else {
+                        tail = bytes;
+                    }
                     Ok(())
                 },
             )
@@ -103,6 +115,7 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
             .unwrap();
             assert!(!first.finished());
             assert!((budget..budget + 0x1004).contains(&first.output_bytes));
+            assert_eq!(tail.len() as u64, first.output_bytes % part_size as u64);
             let checkpoint = serde_json::to_vec(&first).unwrap();
             let committed = first_slice.slots.into_inner();
             let page = (first.output_bytes as usize - 1) / nzb_window::PAGE_BYTES;
@@ -120,6 +133,10 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
                 &interrupted,
                 member.clone(),
                 Some(serde_json::from_slice(&checkpoint).unwrap()),
+                Rar5Output {
+                    part_size,
+                    tail: tail.clone(),
+                },
                 async |_| Ok(()),
             )
             .await;
@@ -138,6 +155,7 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
                 &retry,
                 member,
                 Some(serde_json::from_slice(&checkpoint).unwrap()),
+                Rar5Output { part_size, tail },
                 async |bytes| {
                     crc.update(&bytes);
                     Ok(())
@@ -1181,7 +1199,7 @@ fn rar5_probe() {
         let mut slices = 0;
         loop {
             let slice = Instant::now();
-            let next = decode_rar5_range(&storage, &cancel, &pool, member.clone(), progress, async |bytes| {
+            let next = decode_rar5_range(&storage, &cancel, &pool, member.clone(), progress, Rar5Output::default(), async |bytes| {
                 crc.update(&bytes);
                 Ok(())
             })
