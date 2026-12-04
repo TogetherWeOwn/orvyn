@@ -388,7 +388,9 @@ Workers AI decision model.
 For a failed or partial deployment, use the run summary and Cloudflare's
 Deployments tab to identify the services that changed. If the previous Worker
 versions support the current schema, use Cloudflare version rollback on the
-affected services and verify authenticated health. Roll control back before
+affected services and verify authenticated health. Before rolling control back past the
+placed queue coordinator, follow the coordinator rollback steps under
+`PLACEMENT_HINT` below; otherwise two coordinators can dispatch at once. Roll control back before
 the PAR2 service: control copies stored ZIP members through the PAR2 service's
 `/publish` route, so an older PAR2 version under a newer control fails those
 publications. Versions before the 4 KiB dictionary rows cannot read pages a
@@ -542,18 +544,25 @@ control and Articles Workers.
 
 The hint also names and places the queue coordinator (`queue-weur` for `weur`,
 `queue` without a hint). Each queue command and tick runs several D1 queries,
-so the coordinator belongs next to D1. All queue state lives in D1. When the
-name changes, the newly active object serves commands at once but waits 330
-seconds before its first tick, because Cloudflare can keep the previous object
-on its earlier code and configuration for up to 300 seconds after a deploy.
-After that wait it wakes the previous object, which stops at that alarm,
-records its successor and wakes it, so only one coordinator dispatches. A
-later return to a retired name waits the same way. Queue dispatch pauses for
-about five minutes after a release that changes the name; running pipelines
-continue. To roll back to a control version older than this behaviour, first
-set `PLACEMENT_HINT` to an empty string on the serving version. Deploy the older
-version only after the regional object has retired: at least six minutes later,
-with a `queue_coordinator_retired` note in its logs.
+so the coordinator belongs next to D1. All queue state lives in D1, including
+which name last ticked and since when (`queue_control.coordinator` and
+`coordinator_since`). Whenever that name changes, however long any object was
+idle, the new coordinator serves commands at once but waits 330 seconds before
+its first tick, because Cloudflare can keep the previous object on its earlier
+code and configuration for up to 300 seconds after a deploy. It then wakes the
+previous object (`previous_coordinator`), which stops at that alarm and wakes
+it back, so only one coordinator dispatches. Queue dispatch pauses for about
+five minutes after a release that changes the name; running pipelines continue.
+
+To roll back to a control version older than this behaviour (migration
+`0023_queue_coordinator.sql`):
+
+1. Set `PLACEMENT_HINT` to an empty string on the serving version.
+2. Wait until `queue_control.previous_coordinator` is `NULL` and
+   `coordinator` is `queue`, which happens about six minutes later. At that
+   point the `queue` object has woken the regional object, and that object
+   has retired. Its logs show `queue_coordinator_retired`.
+3. Deploy the older version. Older code ignores the added columns.
 
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
 repair), `2` (verify, repair, and extract while retaining the archives), and

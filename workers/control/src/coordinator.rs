@@ -167,6 +167,9 @@ pub struct QueueCoordinator {
     settling: std::cell::RefCell<Option<(String, u64)>>,
     /// Set by a tick that left follow-up work (finalized job, cleanup pages) for the next one.
     soon: Cell<bool>,
+    /// Set once this instance has passed its handover fence. A deploy, including a change of
+    /// `PLACEMENT_HINT`, starts a new instance, which checks the fence again.
+    handed_over: Cell<bool>,
 }
 
 #[cfg(not(feature = "articles-worker"))]
@@ -179,6 +182,7 @@ impl worker::DurableObject for QueueCoordinator {
             orphan_mutation: futures_util::lock::Mutex::new(()),
             settling: std::cell::RefCell::new(None),
             soon: Cell::new(false),
+            handed_over: Cell::new(false),
         }
     }
 
@@ -377,49 +381,64 @@ impl QueueCoordinator {
         Ok(current == self.state.id())
     }
 
-    /// How long a newly activated coordinator still waits before its first tick. The object
-    /// under the previous name may keep running older code or configuration until the
-    /// platform moves it to this version, at most `HANDOVER_FENCE` after the deploy; ticking
-    /// only afterwards keeps a single object dispatching. Commands are served meanwhile.
-    /// Once the fence has passed, the previous object is woken so it retires and records its
-    /// successor, which fences any later return to its name in turn.
+    /// How long this coordinator still waits before ticking. D1 records which name last
+    /// ticked and since when, so every change of name starts a new fence, however long any
+    /// object was idle. The object under the previous name may keep running older code or
+    /// configuration until the platform moves it to this version, at most `HANDOVER_FENCE`
+    /// after the deploy; ticking only afterwards keeps a single object dispatching. Commands
+    /// are served meanwhile. Once the fence has passed, the previous object is woken so it
+    /// retires at once.
     #[cfg(not(feature = "articles-worker"))]
-    async fn handover_delay(&self) -> Result<Option<Duration>> {
-        let storage = self.state.storage();
-        let now = worker::Date::now().as_millis() as f64;
-        let activated = match storage.get::<f64>(ACTIVATED_KEY).await? {
-            Some(activated) => activated,
-            None => {
-                let name = coordinator_name(&self.env);
-                let predecessor = match storage.get::<String>(RETIRED_KEY).await? {
-                    Some(successor) => Some(successor),
-                    None if name != LEGACY_NAME => Some(LEGACY_NAME.to_owned()),
-                    // The unhinted object predates names and has never handed over.
-                    None => None,
-                };
-                let activated = if predecessor.is_some() { now } else { 0.0 };
-                if let Some(predecessor) = predecessor {
-                    storage.put(PREDECESSOR_KEY, predecessor).await?;
-                }
-                storage.delete(RETIRED_KEY).await?;
-                storage.put(ACTIVATED_KEY, activated).await?;
-                activated
-            }
-        };
-        let fence = crate::runtime::poll_interval(&self.env, HANDOVER_FENCE);
-        let remaining = activated + fence.as_millis() as f64 - now;
-        if remaining > 0.0 {
-            return Ok(Some(Duration::from_millis(remaining as u64)));
+    async fn handover_delay(&self, db: &Db) -> Result<Option<Duration>> {
+        if self.handed_over.get() {
+            return Ok(None);
         }
-        if let Some(predecessor) = storage.get::<String>(PREDECESSOR_KEY).await? {
-            match command_to::<bool>(&self.env, &predecessor, None, Command::Wake).await {
+        #[derive(Deserialize)]
+        struct Claim {
+            age: f64,
+            previous_coordinator: Option<String>,
+        }
+        let name = coordinator_name(&self.env);
+        // SET expressions read the row as it was before this update.
+        let claim: Claim = db
+            .sql(
+                "UPDATE queue_control SET
+                    coordinator_since = CASE WHEN coordinator = ?1 THEN coordinator_since
+                        WHEN coordinator IS NULL AND ?1 = ?2 THEN 0 ELSE unixepoch() END,
+                    previous_coordinator = CASE WHEN coordinator = ?1 THEN previous_coordinator
+                        ELSE coordinator END,
+                    coordinator = ?1
+                 WHERE id = 1
+                 RETURNING unixepoch() - coordinator_since AS age, previous_coordinator",
+                &[name.as_str().into(), LEGACY_NAME.into()],
+            )?
+            .first(None)
+            .await?
+            .ok_or_else(|| error("missing queue control"))?;
+        let fence = crate::runtime::poll_interval(&self.env, HANDOVER_FENCE).as_secs_f64();
+        if claim.age < fence {
+            let remaining = Duration::from_secs_f64(fence - claim.age);
+            return Ok(Some(remaining.max(Duration::from_millis(100))));
+        }
+        if let Some(previous) = claim.previous_coordinator {
+            match command_to::<bool>(&self.env, &previous, None, Command::Wake).await {
                 Ok(_) => {
-                    storage.delete(PREDECESSOR_KEY).await?;
+                    db.sql(
+                        "UPDATE queue_control SET previous_coordinator = NULL
+                         WHERE id = 1 AND coordinator = ?1 AND previous_coordinator = ?2",
+                        &[name.as_str().into(), previous.as_str().into()],
+                    )?
+                    .run()
+                    .await?;
                 }
                 // Retried on the next tick.
-                Err(_) => observability::note("queue_predecessor_wake_failed"),
+                Err(_) => {
+                    observability::note("queue_predecessor_wake_failed");
+                    return Ok(None);
+                }
             }
         }
+        self.handed_over.set(true);
         Ok(None)
     }
 
@@ -430,20 +449,15 @@ impl QueueCoordinator {
             // The current object is woken first, so a failed wake fails this alarm and the
             // platform retries it.
             command(&self.env, Command::Wake).await?;
-            let storage = self.state.storage();
-            storage.delete(ACTIVATED_KEY).await?;
-            storage
-                .put(RETIRED_KEY, coordinator_name(&self.env))
-                .await?;
-            storage.delete_alarm().await?;
+            self.state.storage().delete_alarm().await?;
             observability::note("queue_coordinator_retired");
             return Response::ok("retired");
         }
-        if let Some(delay) = self.handover_delay().await? {
+        let db = Db::new(&self.env)?;
+        if let Some(delay) = self.handover_delay(&db).await? {
             self.wake(delay).await?;
             return Response::ok("handover");
         }
-        let db = Db::new(&self.env)?;
         if let Some(delay) = self.settle_delay(&db).await {
             self.wake(delay).await?;
             return Response::ok("ok");
@@ -1806,9 +1820,6 @@ const LEGACY_NAME: &str = "queue";
 /// Cloudflare's default deferred code update moves an active object to a new version within
 /// 300 seconds of the deploy; the margin covers clock skew between objects.
 const HANDOVER_FENCE: Duration = Duration::from_secs(330);
-const ACTIVATED_KEY: &str = "activated_ms";
-const RETIRED_KEY: &str = "retired";
-const PREDECESSOR_KEY: &str = "predecessor";
 /// How far ahead `Command::Recover` arms the next tick: past any intake request, so the tick
 /// sees the reservation it protects.
 const RECOVERY_DELAY: Duration = Duration::from_secs(60);

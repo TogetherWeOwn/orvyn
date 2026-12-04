@@ -1131,6 +1131,7 @@ try {
     "0019_stage_receipts.sql",
     "0020_download_checkpoint.sql",
     "0021_first_file_lag.sql",
+    "0023_queue_coordinator.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
