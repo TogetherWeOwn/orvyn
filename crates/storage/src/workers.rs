@@ -1,10 +1,13 @@
 //! Cloudflare bindings for R2 storage, Durable Object cleanup records and S3 fetch.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future};
 
 use chrono::{DateTime, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
-use worker::{js_sys::Reflect, Bucket, Headers, Method, Object, Range, Response, ResponseBody};
+use worker::{
+    js_sys::Reflect, wasm_bindgen_futures::JsFuture, Bucket, Headers, Method, Object, Range,
+    Response, ResponseBody,
+};
 
 use crate::{
     multipart::{check_cancel, MAX_PARTS},
@@ -40,16 +43,8 @@ impl R2Store {
         offset: u64,
         length: usize,
     ) -> Result<(Object, Vec<u8>)> {
-        let error = backend("read staged R2 range");
         let object = self.range_object(key, offset, length).await?;
-        let body = object.body().ok_or(StorageError::MissingObject)?;
-        let bytes = body.bytes().await.map_err(error)?;
-        if bytes.len() != length {
-            return Err(StorageError::SizeMismatch {
-                expected: length as u64,
-                actual: bytes.len() as u64,
-            });
-        }
+        let bytes = read_range_body(&object, length).await?;
         Ok((object, bytes))
     }
 
@@ -326,6 +321,58 @@ impl RangeStore for R2Store {
         }
         let (_, bytes) = self.read_range_with_metadata(key, offset, length).await?;
         Ok(bytes)
+    }
+
+    async fn prepare_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        length: usize,
+    ) -> Result<impl Future<Output = Result<Vec<u8>>> + 'a> {
+        let object = if length == 0 {
+            crate::range::validate_range(offset, length)?;
+            None
+        } else {
+            Some(self.range_object(key, offset, length).await?)
+        };
+        Ok(PreparedRange(object).read(length))
+    }
+}
+
+async fn read_range_body(object: &Object, length: usize) -> Result<Vec<u8>> {
+    let body = object.body().ok_or(StorageError::MissingObject)?;
+    let bytes = body
+        .bytes()
+        .await
+        .map_err(backend("read staged R2 range"))?;
+    if bytes.len() != length {
+        return Err(StorageError::SizeMismatch {
+            expected: length as u64,
+            actual: bytes.len() as u64,
+        });
+    }
+    Ok(bytes)
+}
+
+struct PreparedRange(Option<Object>);
+
+impl PreparedRange {
+    async fn read(mut self, length: usize) -> Result<Vec<u8>> {
+        match self.0.take() {
+            Some(object) => read_range_body(&object, length).await,
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+impl Drop for PreparedRange {
+    fn drop(&mut self) {
+        // A failed or cancelled verifier can leave prepared bodies unread.
+        if let Some(body) = self.0.as_ref().and_then(Object::body) {
+            if let Ok(ResponseBody::Stream(stream)) = body.response_body() {
+                drop(JsFuture::from(stream.cancel()));
+            }
+        }
     }
 }
 

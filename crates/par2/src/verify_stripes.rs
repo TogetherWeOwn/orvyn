@@ -22,9 +22,11 @@ const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
 /// Block checks in flight beside the whole-file hash chain.
 const IN_FLIGHT: usize = 5;
-/// Block-check reads ahead per request: 8 MiB in flight.
+/// Block-check bodies buffered per request: 8 MiB in flight.
 const BLOCK_READ_BYTES: u64 = 4 * 1024 * 1024;
 const BLOCK_READS_IN_FLIGHT: usize = 2;
+/// Open the next R2 responses while the current bodies transfer.
+const BLOCK_OPENS_IN_FLIGHT: usize = 4;
 /// Whole-file MD5 bytes per chained request. Each hop is a serial round trip,
 /// so the chain takes few long hops. Each 2 MiB read spends most of its time
 /// waiting for its first byte, so hops read larger ranges, up to the
@@ -138,13 +140,7 @@ impl VerificationJob {
                     })
                     .max()
                     .unwrap_or(start);
-                let mut reader = StripeReader::new(
-                    store,
-                    key,
-                    start,
-                    stop,
-                    (BLOCK_READ_BYTES, BLOCK_READS_IN_FLIGHT),
-                );
+                let mut reader = StripeReader::blocks(store, key, start, stop);
                 for (index, expected) in checksums.iter().enumerate() {
                     let offset = first
                         .checked_add(index as u64)
@@ -283,14 +279,28 @@ struct StripeReader<'a> {
 }
 
 impl<'a> StripeReader<'a> {
-    fn new<S: RangeStore>(
-        store: &'a S,
-        key: &'a str,
-        start: u64,
-        stop: u64,
-        reads: (u64, usize),
-    ) -> Self {
-        Self::over(store, start, vec![(key, start, stop - start)], reads)
+    fn blocks<S: RangeStore>(store: &'a S, key: &'a str, start: u64, stop: u64) -> Self {
+        let offsets = (start..stop).step_by(BLOCK_READ_BYTES as usize);
+        let chunks = stream::iter(offsets)
+            .map(move |offset| async move {
+                let length = (stop - offset).min(BLOCK_READ_BYTES) as usize;
+                let body = store.prepare_range(key, offset, length).await;
+                (offset, length, body)
+            })
+            .buffered(BLOCK_OPENS_IN_FLIGHT)
+            .map(|(offset, length, body)| async move {
+                let bytes = body?.await?;
+                if bytes.len() != length {
+                    return Err(Error::Invalid("short verification stripe range"));
+                }
+                Ok((offset, bytes))
+            })
+            .buffered(BLOCK_READS_IN_FLIGHT);
+        Self {
+            chunks: Box::pin(chunks),
+            position: start,
+            data: Vec::new(),
+        }
     }
 
     /// Read consecutive file bytes from `start`, laid out as `(key, offset,
