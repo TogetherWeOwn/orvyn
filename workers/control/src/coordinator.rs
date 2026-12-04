@@ -70,6 +70,8 @@ pub enum Command {
         minutes: u32,
     },
     Wake,
+    /// Sent by a retiring object. Only the object configured to take over may accept it.
+    WakeCurrent,
     PollFeeds,
     ScanInbox,
     ReconcileOrphans {
@@ -206,6 +208,9 @@ impl QueueCoordinator {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
+        if matches!(command, Command::WakeCurrent) && !self.current()? {
+            return Response::from_json(&false);
+        }
         let db = Db::new(&self.env)?;
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
@@ -229,7 +234,7 @@ impl QueueCoordinator {
                 "UPDATE queue_control SET paused = 1, pause_until = unixepoch() + ? WHERE id = 1",
                 &[(minutes * 60).into()],
             )?.run().await?)?,
-            Command::Wake => true,
+            Command::Wake | Command::WakeCurrent => true,
             Command::PollFeeds => {
                 db.prepare("UPDATE feed_poll SET next_poll = 0")
                     .run()
@@ -374,15 +379,12 @@ impl QueueCoordinator {
         Ok(current == self.state.id())
     }
 
-    /// How long this coordinator still waits before ticking. D1 records which name last
-    /// ticked and since when, so every change of name starts a new fence, however long any
-    /// object was idle. The object under the previous name may keep running older code or
-    /// configuration until the platform moves it to this version, at most `HANDOVER_FENCE`
-    /// after the deploy; ticking only afterwards keeps a single object dispatching. Commands
-    /// are served meanwhile. Once the fence has passed, the previous object is woken so it
-    /// retires at once.
+    /// Waits for version propagation and for the outgoing object's alarm to acknowledge
+    /// retirement. The acknowledgement also drains the old tick before this one can start
+    /// touching shared staging keys. The first placed coordinator inherits the legacy name
+    /// as its predecessor even when no earlier version wrote a handover record.
     #[cfg(not(feature = "articles-worker"))]
-    async fn handover_delay(&self, db: &Db) -> Result<Option<Duration>> {
+    async fn handover_delay(&self, db: &Db, retry: Duration) -> Result<Option<Duration>> {
         if self.handed_over.get() {
             return Ok(None);
         }
@@ -399,7 +401,8 @@ impl QueueCoordinator {
                     coordinator_since = CASE WHEN coordinator = ?1 THEN coordinator_since
                         WHEN coordinator IS NULL AND ?1 = ?2 THEN 0 ELSE unixepoch() END,
                     previous_coordinator = CASE WHEN coordinator = ?1 THEN previous_coordinator
-                        ELSE coordinator END,
+                        WHEN coordinator IS NULL AND ?1 = ?2 THEN NULL
+                        ELSE coalesce(coordinator, ?2) END,
                     coordinator = ?1
                  WHERE id = 1
                  RETURNING unixepoch() - coordinator_since AS age, previous_coordinator",
@@ -422,7 +425,7 @@ impl QueueCoordinator {
             {
                 observability::note("queue_predecessor_wake_failed");
             }
-            return Ok(None);
+            return Ok(Some(retry));
         }
         self.handed_over.set(true);
         Ok(None)
@@ -433,19 +436,24 @@ impl QueueCoordinator {
     #[cfg(not(feature = "articles-worker"))]
     async fn acknowledge_retirement(&self) -> Result<()> {
         let db = Db::new(&self.env)?;
-        let previous: Option<Option<String>> = db
-            .prepare("SELECT previous_coordinator FROM queue_control WHERE id = 1")
+        let current = coordinator_name(&self.env);
+        let previous: Option<String> = db
+            .sql(
+                "SELECT previous_coordinator FROM queue_control
+                 WHERE id = 1 AND coordinator = ?1 AND previous_coordinator IS NOT NULL",
+                &[current.as_str().into()],
+            )?
             .first(Some("previous_coordinator"))
             .await?;
-        let Some(Some(previous)) = previous else {
+        let Some(previous) = previous else {
             return Ok(());
         };
         let namespace = self.env.durable_object("QUEUE")?;
         if namespace.id_from_name(&previous)? == self.state.id() {
             db.sql(
                 "UPDATE queue_control SET previous_coordinator = NULL
-                 WHERE id = 1 AND previous_coordinator = ?1",
-                &[previous.as_str().into()],
+                 WHERE id = 1 AND coordinator = ?1 AND previous_coordinator = ?2",
+                &[current.as_str().into(), previous.as_str().into()],
             )?
             .run()
             .await?;
@@ -455,18 +463,21 @@ impl QueueCoordinator {
 
     #[cfg(not(feature = "articles-worker"))]
     async fn run_alarm(&self) -> Result<Response> {
+        let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
         if !self.current()? {
-            // Hand the queue to the current object and stop ticking; D1 holds all queue state.
-            // The current object is woken first, so a failed wake fails this alarm and the
-            // platform retries it.
-            command(&self.env, Command::Wake).await?;
+            // During a rollback the recipient can still be on the preceding configuration.
+            // Retry locally until it accepts the wake as the current object.
+            if !matches!(command(&self.env, Command::WakeCurrent).await, Ok(true)) {
+                self.wake(tick).await?;
+                return Response::ok("handover");
+            }
             self.state.storage().delete_alarm().await?;
             self.acknowledge_retirement().await?;
             observability::note("queue_coordinator_retired");
             return Response::ok("retired");
         }
         let db = Db::new(&self.env)?;
-        if let Some(delay) = self.handover_delay(&db).await? {
+        if let Some(delay) = self.handover_delay(&db, tick).await? {
             self.wake(delay).await?;
             return Response::ok("handover");
         }
@@ -474,7 +485,6 @@ impl QueueCoordinator {
             self.wake(delay).await?;
             return Response::ok("ok");
         }
-        let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
         self.soon.set(false);
         match self.tick(&db).await {
             Ok(true) => {

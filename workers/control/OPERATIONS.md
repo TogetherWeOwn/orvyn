@@ -549,11 +549,13 @@ which name last ticked and since when (`queue_control.coordinator` and
 `coordinator_since`). Whenever that name changes, however long any object was
 idle, the new coordinator serves commands at once but waits 330 seconds before
 its first tick, because Cloudflare can keep the previous object on its earlier
-code and configuration for up to 300 seconds after a deploy. It then wakes the
-previous object (`previous_coordinator`) on each tick. The previous object wakes
-the new one, deletes its own alarm and only then clears `previous_coordinator`,
-so only one coordinator dispatches. Queue dispatch pauses for about
-five minutes after a release that changes the name; running pipelines continue.
+code and configuration for up to 300 seconds after a deploy. The first move
+also records the legacy `queue` as the predecessor. After the wait, the new
+coordinator wakes the predecessor until it acknowledges retirement. The
+predecessor waits for the new coordinator to accept its wake, deletes its own
+alarm, and clears `previous_coordinator`. Dispatch and staging cleanup resume
+after that acknowledgement, normally about six minutes after the name changes.
+Running pipelines continue during the handover.
 
 To roll back to a control version older than this behaviour (migration
 `0023_queue_coordinator.sql`):
