@@ -22,7 +22,9 @@ use nzb_storage::{
 use bridge::Event;
 
 pub use output_paths::publication_paths;
-pub use rar5::{decode_rar5_range, large_rar5_member, Rar5Member, Rar5Progress};
+pub use rar5::{
+    decode_rar5_range, large_rar5_member, stream_rar5_catalog, Rar5Member, Rar5Progress,
+};
 pub use window::{VolumeSource, WindowPool};
 
 pub type Result<T> = std::result::Result<T, Error>;

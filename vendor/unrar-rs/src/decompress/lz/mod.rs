@@ -30,7 +30,9 @@ pub(super) mod phase_diagnostics;
 pub(super) mod staged_input;
 pub mod window;
 
-pub use checkpoint::{Rar5Checkpoint, Rar5Slice, Rar5SliceOptions, decode_rar5_slice};
+pub use checkpoint::{
+    Rar5Checkpoint, Rar5Slice, Rar5SliceOptions, decode_rar5_slice, rar5_prefix_budget,
+};
 
 use std::io::{Read, Write};
 use std::sync::Arc;

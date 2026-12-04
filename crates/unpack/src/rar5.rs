@@ -8,15 +8,16 @@ use std::{
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use unrar_rs::{
-    crypto::KdfCache, decode_rar5_slice, ArchiveFormat, CompressionMethod, Limits, Rar5Checkpoint,
-    Rar5SliceOptions, RarArchive,
+    crypto::KdfCache, decode_rar5_slice, rar5_prefix_budget, ArchiveFormat, CompressionMethod,
+    Limits, Rar5Checkpoint, Rar5SliceOptions, RarArchive,
 };
 
 use crate::{
     bridge::{self, Bridge, Event},
     codecs,
     input::{Reader, CATALOG_RANGE_BYTES},
-    validate_path, window, Error, Events, Result, Volumes, WindowPool, MAX_VOLUMES,
+    validate_path, window, Error, Events, Result, StreamingVolumes, VolumeSource, Volumes,
+    WindowPool, MAX_VOLUMES,
 };
 use futures_util::{
     future::{ready, select, Either},
@@ -39,9 +40,48 @@ pub struct Rar5Member {
     crc32: u32,
     packed: Vec<Segment>,
     volumes: Vec<Volume>,
+    #[serde(default)]
+    incomplete: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+impl Rar5Member {
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
+    }
+
+    pub fn extends(&self, prefix: &Self) -> bool {
+        self.path == prefix.path
+            && self.size == prefix.size
+            && self.dictionary == prefix.dictionary
+            && self.version == prefix.version
+            && self.volumes.starts_with(&prefix.volumes)
+            && self.packed.starts_with(&prefix.packed)
+            && (prefix.incomplete || (!self.incomplete && self.crc32 == prefix.crc32))
+    }
+
+    pub fn can_decode(&self, progress: Option<&Rar5Progress>) -> bool {
+        let budget = self.input_budget(progress);
+        // Avoid another checkpoint for a small remainder when a larger prefix will follow.
+        budget >= PART_SIZE as u64 || (progress.is_none() && budget != 0)
+    }
+
+    pub fn is_prefix(&self) -> bool {
+        self.incomplete
+    }
+
+    fn input_budget(&self, progress: Option<&Rar5Progress>) -> u64 {
+        if !self.incomplete {
+            return SLICE_BYTES;
+        }
+        let offset = progress
+            .and_then(|state| state.decoder.as_ref())
+            .map_or(0, Rar5Checkpoint::input_offset);
+        let received = self.packed.last().map_or(0, |segment| segment.end);
+        rar5_prefix_budget(received.saturating_sub(offset)).min(SLICE_BYTES)
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Volume {
     key: String,
     bytes: u64,
@@ -56,7 +96,7 @@ impl Volumes for &[Volume] {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Segment {
     start: u64,
     end: u64,
@@ -252,13 +292,27 @@ fn catalog(reader: Reader, minimum: u64, sources: Vec<Volume>) -> Result<Option<
     if archive.more_volumes() || !archive.is_index_extractable(0) {
         return Err(Error::Invalid("missing RAR volumes"));
     }
+    member(&archive, minimum, sources, &order, false)
+}
+
+fn member(
+    archive: &RarArchive,
+    minimum: u64,
+    sources: Vec<Volume>,
+    order: &[usize],
+    incomplete: bool,
+) -> Result<Option<Rar5Member>> {
     let info = archive
         .member_info(0)
         .ok_or(Error::Invalid("missing RAR member"))?;
-    let (Some(size), Some(crc32)) = (info.unpacked_size, info.crc32) else {
+    let Some(size) = info.unpacked_size else {
         return Ok(None);
     };
-    if !eligible(&archive, minimum) || info.hash.is_some() || info.data_hash_uses_mac {
+    if !eligible(archive, minimum)
+        || (!incomplete && info.crc32.is_none())
+        || info.hash.is_some()
+        || info.data_hash_uses_mac
+    {
         return Ok(None);
     }
     if info.is_symlink || info.is_hardlink || info.is_file_copy {
@@ -299,10 +353,95 @@ fn catalog(reader: Reader, minimum: u64, sources: Vec<Volume>) -> Result<Option<
         size,
         dictionary: info.compression.dict_size as usize,
         version: info.compression.version,
-        crc32,
+        crc32: info.crc32.unwrap_or_default(),
         packed,
         volumes: sources,
+        incomplete,
     }))
+}
+
+/// Report the checked catalog prefix as each volume becomes available. The final
+/// update supplies the whole-member CRC and checks the full archive structure.
+pub async fn stream_rar5_catalog<B: RangeStore>(
+    store: &B,
+    source: &impl VolumeSource,
+    cancel: &CancellationToken,
+    mut update: impl AsyncFnMut(Rar5Member) -> Result<bool>,
+) -> Result<bool> {
+    let count = source.volume_count();
+    if !(2..=MAX_VOLUMES).contains(&count) {
+        return Ok(false);
+    }
+    let receiver = bridge::start(move |bridge| stream_catalog(bridge, count))?;
+    let mut events = Events {
+        store,
+        volumes: StreamingVolumes {
+            source,
+            ready: vec![None; count],
+        },
+        receiver,
+        cancel,
+        pool: None::<&()>,
+        ahead: None,
+        last_read: None,
+        packed_volumes: 0,
+    };
+    let mut complete = false;
+    loop {
+        match events.next().await? {
+            Event::Rar5Prefix(mut member, received, ack) => {
+                for entry in &events.volumes.ready[..received] {
+                    let (key, bytes) = entry.as_ref().ok_or(Error::Runtime)?;
+                    member.volumes.push(Volume {
+                        key: key.clone(),
+                        bytes: *bytes,
+                    });
+                }
+                if !update(member).await? {
+                    return Ok(false);
+                }
+                complete = received == count;
+                let _ = ack.send(Ok(()));
+            }
+            Event::Done(result) => return result.map(|()| complete),
+            _ => return Err(Error::Runtime),
+        }
+    }
+}
+
+fn stream_catalog(bridge: Bridge, count: usize) -> Result<()> {
+    let reader = Reader::new(bridge.clone(), &[])?;
+    reader.set_catalog_budget(Some((64 * 1024, 4 * 1024 * 1024)))?;
+    let cache = Arc::new(KdfCache::new());
+    let mut archive = codecs::rar_open(
+        reader.await_volume(0)?,
+        None,
+        None,
+        cache,
+        crate::MAX_DICTIONARY_BYTES,
+    )?;
+    let order: Vec<_> = (0..count).collect();
+    for index in 0..count {
+        if index != 0 {
+            archive
+                .add_volume(index, Box::new(reader.await_volume(index)?))
+                .map_err(Error::Rar)?;
+        }
+        let incomplete = index + 1 != count;
+        if !eligible(&archive, MIN_MEMBER_BYTES)
+            || !archive.has_volume(index)
+            || archive.more_volumes() != incomplete
+            || archive.is_index_extractable(0) == incomplete
+        {
+            return Ok(());
+        }
+        let Some(member) = member(&archive, MIN_MEMBER_BYTES, Vec::new(), &order, incomplete)?
+        else {
+            return Ok(());
+        };
+        bridge.call(|ack| Event::Rar5Prefix(member, index + 1, ack))?;
+    }
+    Ok(())
 }
 
 /// A separate invocation reopens the input and dictionary from a committed
@@ -372,6 +511,7 @@ fn decode(
     output_budget: u64,
     batches: bool,
 ) -> Result<Rar5Progress> {
+    let input_budget = member.input_budget(progress.as_ref());
     let Rar5Progress {
         output_bytes,
         crc32,
@@ -417,7 +557,7 @@ fn decode(
         dictionary: member.dictionary,
         version: member.version,
         unpacked: member.size,
-        input_budget: SLICE_BYTES,
+        input_budget,
         // Stop just after a multipart boundary when the decoder reaches its
         // output budget. A match can cross the boundary, and a pending filter
         // or the input budget can still leave a larger tail for the caller.
@@ -431,7 +571,8 @@ fn decode(
         return Err(Error::Invalid("RAR5 output length differs from checkpoint"));
     }
     if slice.checkpoint.is_none()
-        && (crc32 != member.crc32
+        && (member.incomplete
+            || crc32 != member.crc32
             || input
                 .segments
                 .iter()
@@ -555,5 +696,72 @@ impl Write for Output {
             self.bridge.call(|ack| Event::Write(bytes, ack))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix(bytes: u64) -> Rar5Member {
+        Rar5Member {
+            path: "disk.img".into(),
+            size: MIN_MEMBER_BYTES,
+            dictionary: 128 * 1024 * 1024,
+            version: 0,
+            crc32: 0,
+            packed: vec![Segment {
+                start: 0,
+                end: bytes,
+                volume: 0,
+                offset: 64,
+                crc32: Some(1),
+            }],
+            volumes: vec![Volume {
+                key: "first".into(),
+                bytes: bytes + 64,
+            }],
+            incomplete: true,
+        }
+    }
+
+    #[test]
+    fn partial_input_leaves_room_for_a_decoder_refill() {
+        let refill = 4 * 1024 * 1024;
+        assert!(!prefix(refill - 1).can_decode(None));
+        assert!(!prefix(refill).can_decode(None));
+        assert_eq!(prefix(refill + 1).input_budget(None), 1);
+        assert!(prefix(refill + 1).can_decode(None));
+        assert_eq!(prefix(SLICE_BYTES * 2).input_budget(None), SLICE_BYTES);
+    }
+
+    #[test]
+    fn completed_catalog_must_extend_the_decoded_prefix() {
+        let first = prefix(32 * 1024 * 1024);
+        let mut complete = first.clone();
+        complete.volumes.push(Volume {
+            key: "second".into(),
+            bytes: 256,
+        });
+        complete.packed.push(Segment {
+            start: first.packed[0].end,
+            end: first.packed[0].end + 128,
+            volume: 1,
+            offset: 64,
+            crc32: None,
+        });
+        complete.incomplete = false;
+        complete.crc32 = 2;
+        assert!(complete.extends(&first));
+        assert!(!first.extends(&complete));
+
+        let mut modified = complete.clone();
+        modified.crc32 = 3;
+        assert!(!modified.extends(&complete));
+        let mut modified = complete.clone();
+        modified.packed[0].crc32 = Some(3);
+        assert!(!modified.extends(&first));
+        complete.volumes[0].key = "repaired-first".into();
+        assert!(!complete.extends(&first));
     }
 }

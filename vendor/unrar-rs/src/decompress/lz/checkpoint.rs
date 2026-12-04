@@ -25,6 +25,17 @@ pub struct Rar5Checkpoint {
     emitted: u64,
 }
 
+impl Rar5Checkpoint {
+    pub fn input_offset(&self) -> u64 {
+        self.input
+    }
+}
+
+/// Leave a full decoder refill beyond the slice budget when more input is expected.
+pub fn rar5_prefix_budget(available: u64) -> u64 {
+    available.saturating_sub(super::staged_input::LOGICAL_CAPACITY as u64)
+}
+
 pub struct Rar5Slice {
     pub checkpoint: Option<Rar5Checkpoint>,
     pub emitted: u64,
