@@ -1204,3 +1204,22 @@ job attempts share it. The estimate can include API traffic, cleanup or
 background work during active minutes. The receipt exposes the count of sampled
 job records and keeps per-job figures based on observed attempts. It reports
 CPU-seconds per staged decimal GB alongside the average per job.
+
+`usageAccounting` covers the full window, including days with no receipts.
+It reports the queried counters, the sum assigned to release classes, and the
+unattributed total. Each class exposes its unrounded `accountedUsage`. A
+minute must be entirely within one serving interval to contribute to that
+class. The existing per-job estimates still use each attempt's overlap
+with queried minutes, including minutes that straddle a cutover.
+
+- `rollout` covers mixed or unknown serving versions and minutes that straddle a release boundary.
+- `noObservedJob` covers stable minutes without a timed receipt in the query, including idle traffic and work that has yet to emit a receipt.
+- `unassignedJob` covers the share of a stable minute allocated to attempts without a single serving interval in the report window.
+
+The collector checks the sum of those amounts and the class totals against
+each queried counter at 99.9% or better. Counters absent from a usage map have
+zero recorded usage there. The accounting includes D1 read and write query counts
+alongside the combined count, and includes free and unpriced R2 operations.
+The scope is the Workers, current Durable Object namespaces, D1 database and
+two R2 buckets configured for the selected target. The fractions reconcile
+Cloudflare Analytics query results, which may be sampled and can arrive late.
