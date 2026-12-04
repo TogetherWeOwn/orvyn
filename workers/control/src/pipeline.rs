@@ -337,8 +337,8 @@ pub struct Outcome {
     pub discard: bool,
     #[serde(default)]
     pub nested_jobs: u8,
-    #[serde(default)]
-    pub repair_failure: Option<failed::RepairFailure>,
+    #[serde(default, rename = "repair_failure")]
+    pub failure: Option<failed::OutcomeFailure>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1967,6 +1967,7 @@ impl PipelineRunner {
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
         let context = Observation::job("control", &id, "download pipeline");
+        context.start();
         let pipeline = Pipeline {
             env: env.clone(),
             id: id.clone(),
@@ -1990,9 +1991,31 @@ impl PipelineRunner {
                 let message = if let Some(reference) = reference {
                     format!("[{reference}] {safe}")
                 } else {
-                    context.failure("pipeline_failed");
+                    context.failure(crate::failure::cause(&safe).unwrap_or("pipeline_failed"));
                     context.reference().failure(&safe)
                 };
+                // A definitive input or recovery failure is a job outcome. The
+                // Workflow runtime should reserve exceptions for execution failures.
+                if matches!(
+                    crate::failure::cause(&safe),
+                    Some(
+                        "completion_threshold"
+                            | "recovery_disabled"
+                            | "no_recovery_data"
+                            | "insufficient_recovery"
+                            | "uncovered_damage"
+                            | "repair_checksum"
+                    )
+                ) {
+                    let outcome = Outcome {
+                        failure: Some(failed::OutcomeFailure {
+                            message,
+                            retained: false,
+                        }),
+                        ..Outcome::default()
+                    };
+                    return serde_wasm_bindgen::to_value(&outcome).map_err(Into::into);
+                }
                 Err(worker::js_sys::Error::new(&message).into())
             }
         }
@@ -2018,7 +2041,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         hold: None,
         discard: false,
         nested_jobs: 0,
-        repair_failure: None,
+        failure: None,
     };
     let db = Db::new(&pipeline.env)?;
     let pp = db
@@ -2991,7 +3014,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         hold: None,
         discard: false,
         nested_jobs: 0,
-        repair_failure: None,
+        failure: None,
     })
 }
 

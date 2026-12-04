@@ -14,7 +14,7 @@ use crate::{
 pub(crate) const FAILED_PREFIX: &str = "/failed/";
 
 #[derive(Deserialize, Serialize)]
-pub struct RepairFailure {
+pub struct OutcomeFailure {
     pub message: String,
     pub retained: bool,
 }
@@ -63,7 +63,7 @@ impl Pipeline {
             let message = context
                 .reference()
                 .failure(&crate::runtime::safe_failure(&message));
-            outcome.repair_failure = Some(RepairFailure { message, retained });
+            outcome.failure = Some(OutcomeFailure { message, retained });
         }
         Ok(outcome)
     }

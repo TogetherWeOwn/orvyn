@@ -120,6 +120,11 @@ impl Observation {
         self.emit(status, error_class(status), self.job_ref.as_ref(), None);
     }
 
+    /// Record the execution reference before work that the runtime can interrupt.
+    pub fn start(&self) {
+        self.emit(0, None, self.job_ref.as_ref(), None);
+    }
+
     pub fn with_reference(&self, response: Response) -> Result<Response> {
         // Responses forwarded from another Worker can have immutable headers.
         let headers = response.headers().clone();

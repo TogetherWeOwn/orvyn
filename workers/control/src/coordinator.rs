@@ -40,6 +40,8 @@ pub struct NewJob {
     pub sealed_password: Option<String>,
     #[serde(default = "default_post_processing")]
     pub post_processing: u8,
+    #[serde(default)]
+    pub proof_fixture: Option<crate::failure::ProofFixture>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +68,8 @@ pub enum Command {
         id: String,
         name: String,
         sealed: String,
+        #[serde(default)]
+        proof_fixture: Option<crate::failure::ProofFixture>,
     },
     TimedPause {
         minutes: u32,
@@ -149,7 +153,7 @@ const SETTLE_FAST_MS: u64 = 2_000;
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
 
-fn instance_id(job: &Job) -> String {
+pub(crate) fn instance_id(job: &Job) -> String {
     if job.attempt == 0 {
         job.id.clone()
     } else {
@@ -225,11 +229,11 @@ impl QueueCoordinator {
                 link_job(&id, accepted);
                 accepted
             }
-            Command::Grab { id, name, sealed } => {
+            Command::Grab { id, name, sealed, proof_fixture } => {
                 let accepted = changed(db.sql(
-                    "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
-                 VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
-                &[id.as_str().into(), name.into(), sealed.into()],
+                    "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload, proof_fixture)
+                 VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?, ?)",
+                &[id.as_str().into(), name.into(), sealed.into(), fixture_binding(proof_fixture)],
                 )?.run().await?)?;
                 link_job(&id, accepted);
                 accepted
@@ -1136,25 +1140,30 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .map_or(0, |outcome| outcome.nested_jobs);
-                let (output, repair_failure) = status
+                let (output, outcome_failure) = status
                     .output
-                    .map(|outcome| (outcome.output, outcome.repair_failure))
+                    .map(|outcome| (outcome.output, outcome.failure))
                     .unwrap_or_default();
                 let retained = status.status == "complete"
-                    && repair_failure
+                    && outcome_failure
                         .as_ref()
                         .is_some_and(|failure| failure.retained);
-                let failure = repair_failure
+                let failure = outcome_failure
                     .map(|failure| failure.message)
                     .or_else(|| status.error.map(|error| error.message))
-                    .and_then(|message| {
-                        let message: String = message
-                            .chars()
-                            .filter(|ch| !ch.is_control())
-                            .take(320)
-                            .collect();
-                        (!message.is_empty()).then_some(message)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or_else(|| {
+                        match status.status.as_str() {
+                            "terminated" => "Workflow terminated",
+                            "complete" => "Workflow completed without publishing output",
+                            _ => "Pipeline step failed",
+                        }
+                        .into()
                     });
+                let raw = failure.strip_prefix("Error: ").unwrap_or(&failure);
+                let reference = Reference::from_failure(raw)
+                    .unwrap_or_else(|| Reference::job(&job.id).step("download pipeline"));
+                let failure = reference.failure(&crate::failure::safe_failure(raw));
                 let nested = db.sql(
                     "WITH intake AS MATERIALIZED (
                        SELECT id, ?2 > 0 AND phase = 'Nested NZB ready' AND EXISTS (
@@ -1179,7 +1188,7 @@ impl QueueCoordinator {
                      WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL OR (SELECT complete FROM nested_ready) THEN NULL
                      WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
                      WHEN ?7 > 0 THEN 'Not all nested NZBs were ready to queue'
-                     ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
+                     ELSE ?3 END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
                      cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      failed_output = CASE WHEN state <> 'cancelling' THEN ?8 ELSE 0 END,
@@ -1193,9 +1202,7 @@ impl QueueCoordinator {
                             .as_deref()
                             .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                         job.id.as_str().into(),
-                        failure
-                            .as_deref()
-                            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+                        failure.into(),
                         download_bytes.map_or(worker::wasm_bindgen::JsValue::NULL, |bytes| {
                             (bytes as f64).into()
                         }),
@@ -1462,11 +1469,13 @@ impl QueueCoordinator {
         if first_finish && !held && job.started == 1 && job.finished.is_none() {
             // The finish time in milliseconds: the stored column holds seconds, which would cut
             // up to a second from a short job's wall and its time outside steps.
+            crate::receipts::job_outcome(&self.env, &job);
             crate::receipts::finished(&self.env, db, &job, finished).await;
         }
         if first_finish && job.state == "failed" && job.finished.is_none() {
-            let reference = job.failure.as_deref().and_then(Reference::from_failure);
-            Observation::job_outcome("queue", id, "finish job", reference).failure("job_failed");
+            let cause = job.failure_message().and_then(crate::failure::cause);
+            Observation::job_outcome("queue", id, "finish job", job.failure_ref())
+                .failure(cause.unwrap_or("job_failed"));
         }
         Ok(())
     }
@@ -1895,6 +1904,7 @@ fn reservation(
     ];
     bindings.extend(media.bindings());
     bindings.extend(fence.bindings());
+    bindings.push(fixture_binding(job.proof_fixture));
     let verdict = media_duplicates::VERDICT;
     db.sql(
         &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
@@ -1902,8 +1912,9 @@ fn reservation(
          admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming
              WHERE NOT ?16 OR (SELECT sealed FROM configuration WHERE id = 1) IS ?17)
          INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
-             sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
-         SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
+             sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate, proof_fixture)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate,
+             CASE WHEN ?11 IS NULL THEN ?18 ELSE (SELECT proof_fixture FROM jobs WHERE id = ?11) END
          FROM admission WHERE duplicate <> 3
          AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
              AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
@@ -1920,7 +1931,8 @@ fn reservation(
             priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
             sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
             posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
-            media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
+            media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate,
+            proof_fixture = excluded.proof_fixture
          WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
             OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
             AND (excluded.fingerprint IS NULL OR NOT EXISTS (
@@ -1930,6 +1942,10 @@ fn reservation(
             ))"),
         &bindings,
     )
+}
+
+fn fixture_binding(fixture: Option<crate::failure::ProofFixture>) -> JsValue {
+    fixture.map_or(JsValue::NULL, |fixture| fixture.as_str().into())
 }
 
 /// The statement that releases a reserved row to the queue.

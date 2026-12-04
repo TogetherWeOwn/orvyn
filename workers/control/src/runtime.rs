@@ -289,6 +289,7 @@ async fn run_step(
     let step_name = name.to_owned();
     let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
         let context = parent.step(&step_name);
+        context.start();
         let future =
             crate::meter::deadline_scope(crate::meter::now().saturating_add(timeout_ms), action());
         future_to_promise(async move {
@@ -298,8 +299,11 @@ async fn run_step(
                     Ok(value)
                 }
                 Err(err) => {
-                    context.failure("workflow_attempt_failed");
-                    Err(js_sys::Error::new(&safe_failure(&err.to_string())).into())
+                    let message = safe_failure(&err.to_string());
+                    context.failure(
+                        crate::failure::cause(&message).unwrap_or("workflow_attempt_failed"),
+                    );
+                    Err(js_sys::Error::new(&message).into())
                 }
             }
         })
@@ -323,6 +327,7 @@ pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
 }
 
 fn traced_failure(context: &Observation, message: &str) -> worker::Error {
-    context.failure("workflow_step_failed");
-    error(context.reference().failure(&safe_failure(message)))
+    let message = safe_failure(message);
+    context.failure(crate::failure::cause(&message).unwrap_or("workflow_step_failed"));
+    error(context.reference().failure(&message))
 }

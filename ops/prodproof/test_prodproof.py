@@ -790,7 +790,7 @@ class FakeWorld:
                     self.s3.delete(self.plan.completed_bucket, key)
         return {}
 
-    def submit(self, name, nzb, priority=0):
+    def submit(self, name, nzb, priority=0, proof_fixture=None):
         enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
         assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"

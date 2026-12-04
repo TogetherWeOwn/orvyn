@@ -30,6 +30,8 @@ pub struct Job {
     pub output_prefix: Option<String>,
     pub attempt: u32,
     pub post_processing: u8,
+    #[serde(default, skip_serializing)]
+    pub proof_fixture: Option<crate::failure::ProofFixture>,
     #[serde(default)]
     pub media_duplicate: u8,
     #[serde(default, skip_serializing)]
