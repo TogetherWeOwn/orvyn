@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import shutil
 import socket
 import socketserver
@@ -287,9 +288,13 @@ class FirewallRecoveryTest(unittest.TestCase):
 
     class Tables:
         def __init__(self, stuck=False):
-            self.chains, self.stuck, self.guarded = {}, stuck, []
+            self.chains, self.stuck, self.guarded, self.flocked = {}, stuck, [], []
 
         def __call__(self, *args, preexec_fn=None, pass_fds=()):
+            if args[0] == "flock":
+                assert args[1:4] == ("-s", "-w", "10"), args
+                self.flocked.append(args[4])
+                args = args[5:]
             assert args[0] in ("iptables", "iptables-nft", "iptables-legacy") and args[1:3] == ("-w", "5"), args
             op = args[3]
             if op == "-S":
@@ -345,7 +350,15 @@ class FirewallRecoveryTest(unittest.TestCase):
     def test_open_journals_then_inserts_guarded(self):
         lease = self.lease(host=self.HOST, port=1)
         lease._open_firewall([1, 2])
-        self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1, 2], "backend": "iptables"})
+        recorded = lease.state["firewall"]
+        self.assertEqual({k: v for k, v in recorded.items() if k != "expires"},
+                         {"chain": "inserted", "ports": [1, 2], "backend": "iptables"})
+        expires = datetime.strptime(recorded["expires"], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        self.assertLess(abs(expires - datetime.now(timezone.utc) - origin.FIREWALL_EXPIRY).total_seconds(), 60)
+        # Every rule stops matching at the journaled expiry, and root flock holds the run's lock.
+        for rule in self.tables.chains["inserted"]:
+            self.assertEqual(rule[rule.index("--datestop") + 1], recorded["expires"])
+        self.assertEqual(self.tables.flocked, [str(lease.directory / "firewall.lock")] * 2)
         self.assertEqual(len(self.tables.chains["inserted"]), 2)
         # Each insert dies with the harness before exec and inherits the held firewall lock.
         self.assertEqual(self.tables.guarded, [(True, [True]), (True, [True])])
@@ -391,7 +404,7 @@ class FirewallRecoveryTest(unittest.TestCase):
 
         def killed_once_the_first_rule_lands(*args, preexec_fn=None, pass_fds=()):
             self.tables(*args, preexec_fn=preexec_fn, pass_fds=pass_fds)
-            if args[3] == "-I":
+            if "-I" in args:
                 raise Killed
 
         self.use(killed_once_the_first_rule_lands)
@@ -423,7 +436,7 @@ class FirewallRecoveryTest(unittest.TestCase):
         legacy, nft = self.Tables(), self.Tables()
 
         def route(*args, preexec_fn=None, pass_fds=()):
-            return {"iptables-legacy": legacy, "iptables-nft": nft}[args[0]](
+            return {"iptables-legacy": legacy, "iptables-nft": nft}[args[5] if args[0] == "flock" else args[0]](
                 *args, preexec_fn=preexec_fn, pass_fds=pass_fds)
         self.use(route)
         origin._backend = lambda: "iptables-legacy"
@@ -437,6 +450,24 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.assertEqual(recovered.retire(), [])
         self.assertEqual(legacy.chains["inserted"], [])
         self.assertFalse(recovered.state["firewall"])
+
+    def test_a_variant_that_cannot_be_listed_does_not_stop_cleanup_of_the_others(self):
+        nft = self.Tables()
+
+        def route(*args, preexec_fn=None, pass_fds=()):
+            if args[0] == "iptables-legacy":
+                raise subprocess.CalledProcessError(1, args)
+            return nft(*args, preexec_fn=preexec_fn, pass_fds=pass_fds)
+        self.use(route)
+        origin._backends = lambda: ["iptables-nft", "iptables-legacy"]
+        lease = self.lease(host=self.HOST, port=1,
+                           firewall={"chain": "inserted", "ports": [1], "backend": "iptables-nft"})
+        nft("iptables-nft", "-w", "5", "-I", "inserted", "1", *lease._rule(1))
+        [error] = lease.retire()
+        # The readable variant is cleaned; the marker stays while the other is unverified.
+        self.assertEqual(nft.chains["inserted"], [])
+        self.assertIn("unverified iptables-legacy", error)
+        self.assertTrue(lease.state["firewall"])
 
     def test_journal_backend_must_be_a_known_variant(self):
         lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1], "backend": "-F"})
@@ -477,6 +508,31 @@ class FirewallRecoveryTest(unittest.TestCase):
         thread.join()
         self.assertEqual(self.tables.chains["inserted"], [])
         self.assertFalse(recovered.state["firewall"])
+
+    def test_retire_waits_while_the_command_holds_the_lock_after_its_wrapper_dies(self):
+        # What happens when a timeout kills sudo: flock's command keeps the lock it inherited.
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
+        os.close(lease._firewall_lock())
+        wrapper = subprocess.Popen(["flock", "-s", str(lease.directory / "firewall.lock"),
+                                    sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(wrapper.wait)
+        self.addCleanup(wrapper.kill)
+        time.sleep(0.5)
+        [command] = [int(pid) for pid in Path(f"/proc/{wrapper.pid}/task/{wrapper.pid}/children").read_text().split()]
+        wrapper.kill()
+        self.addCleanup(lambda: os.kill(command, signal.SIGKILL) if Path(f"/proc/{command}").exists() else None)
+
+        def lands_late():
+            time.sleep(0.5)
+            self.insert("inserted", lease._rule(1))
+            os.kill(command, signal.SIGKILL)
+
+        thread = threading.Thread(target=lands_late)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.assertEqual(lease.retire(), [])
+        thread.join()
+        self.assertEqual(self.tables.chains["inserted"], [])
 
     def test_marker_kept_while_the_firewall_lock_is_held(self):
         wait = origin.INSERT_WAIT

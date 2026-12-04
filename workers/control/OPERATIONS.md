@@ -334,10 +334,13 @@ tunnels it already holds; either way the receipt counts the rejections. SOCKS5
 sends the per-run relay password before TLS, so an on-path observer can reuse
 it during the run; that reaches only the fixture origin, which needs its own
 NNTP login. The lease journals the firewall chain, ports and iptables variant
-before inserting rules. Each insert holds the run's `firewall.lock`: the child
-inherits it and dies with the harness until it has started sudo, and sudo keeps
-it until iptables exits (sudo stays the parent of its command, as it does with
-a PAM session). Retirement waits for that lock, then searches every chain of
+before inserting rules, plus an expiry 6 hours out that every rule carries
+(`-m time --datestop`), so a rule no cleanup removed stops matching on its own.
+Each insert runs as `sudo flock -s <run>/firewall.lock iptables …`: the
+harness, its child (killed with the harness until it has started sudo), sudo
+and root flock hold the lock in turn, and iptables inherits it from flock, so
+it stays held until iptables exits even when a timeout kills sudo. Retirement
+waits for that lock, then searches every chain of
 the filter table in every installed iptables variant (`iptables-nft` and
 `iptables-legacy`) for the run's hostname comment. It deletes only ACCEPT rules
 on the journaled ports, and keeps the marker while any ACCEPT rule with that

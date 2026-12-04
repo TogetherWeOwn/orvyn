@@ -451,6 +451,8 @@ def _backends():
 
 
 INSERT_WAIT = 60
+# Longer than any proof run; a rule that outlives every cleanup stops matching after this.
+FIREWALL_EXPIRY = timedelta(hours=6)
 
 
 def _variant(name):
@@ -547,7 +549,11 @@ class Lease:
 
     def _rule(self, port):
         cfg = self.config
-        return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(port),
+        recorded = self.state.get("firewall")
+        # A rule stops matching at the journaled expiry even if no retirement ever removes it.
+        expiry = ["-m", "time", "--datestop", recorded["expires"]] \
+            if isinstance(recorded, dict) and recorded.get("expires") else []
+        return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(port), *expiry,
                 "-m", "comment", "--comment", self.state["host"], "-j", "ACCEPT"]
 
     def _socks_port(self):
@@ -608,15 +614,19 @@ class Lease:
         # Journal the chain before inserting, so recovery removes from the chain actually used
         # even if the operator config changes in between.
         chain, backend = _chain(self.config.get("chain", "ufw-user-input")), _backend()
+        expires = (datetime.now(timezone.utc) + FIREWALL_EXPIRY).strftime("%Y-%m-%dT%H:%M:%S")
         lock = self._firewall_lock()
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._save(firewall={"chain": chain, "ports": ports, "backend": backend})
+            # Shared, so the root flock below can join it; retirement needs it exclusively.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self._save(firewall={"chain": chain, "ports": ports, "backend": backend, "expires": expires})
             for port in ports:
-                # The child inherits the lock and dies with the harness until it has exec'd sudo;
-                # sudo stays the parent of iptables (its PAM session) and keeps the lock until
-                # iptables exits, so retirement cannot judge the table while an insert is pending.
-                _sudo(backend, "-w", "5", "-I", chain, "1", *self._rule(port),
+                # The lock is held without a gap until iptables exits: by the harness, by the child
+                # it inherits into (killed with the harness until it has exec'd sudo), by sudo, and
+                # by root flock, whose iptables child keeps it even if sudo or flock is killed (a
+                # subprocess timeout kills only sudo).
+                _sudo("flock", "-s", "-w", "10", str(self.directory / "firewall.lock"),
+                      backend, "-w", "5", "-I", chain, "1", *self._rule(port),
                       preexec_fn=_die_with(os.getpid()), pass_fds=(lock,))
         finally:
             os.close(lock)
@@ -776,7 +786,14 @@ class Lease:
             def tagged():
                 # Every chain of the filter table in every iptables variant, so a renamed or
                 # reconfigured chain, or a changed iptables alternative, cannot hide a rule.
-                return [rule for backend in backends for rule in listed(backend)]
+                # A variant that cannot be listed is reported, and does not stop the others.
+                rules, unverified = [], []
+                for backend in backends:
+                    try:
+                        rules += listed(backend)
+                    except Exception as error:  # noqa: BLE001 - every other variant is still cleaned
+                        unverified.append(f"{backend}: {type(error).__name__}: {error}")
+                return rules, unverified
 
             def listed(backend):
                 rules = []
@@ -820,14 +837,23 @@ class Lease:
                     os.close(lock)
 
             def remove():
-                for backend, chain, *rule in tagged():
+                failed = []
+                for backend, chain, *rule in tagged()[0]:
                     if removable(rule):
-                        _sudo(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
+                        try:
+                            _sudo(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
+                        except Exception as error:  # noqa: BLE001 - keep removing the rest
+                            failed.append(f"delete in {backend} {chain}: {type(error).__name__}: {error}")
                 # Other verdicts carrying the hostname (an operator's DROP, say) are left alone;
-                # an ACCEPT for any other port is not ours to judge and keeps the marker.
-                if left := accepting(tagged()):
-                    raise RuntimeError(f"{len(left)} ACCEPT rule(s) for {host} remain: "
-                                       + "; ".join(" ".join(rule) for rule in left))
+                # an ACCEPT for any other port is not ours to judge and keeps the marker, as does
+                # any variant that could not be listed.
+                rules, unverified = tagged()
+                left = accepting(rules)
+                if left or unverified or failed:
+                    raise RuntimeError("; ".join(
+                        ([f"{len(left)} ACCEPT rule(s) for {host} remain: "
+                          + "; ".join(" ".join(rule) for rule in left)] if left else [])
+                        + [f"unverified {u}" for u in unverified] + failed))
                 self._save(firewall=False)
             steps.append(("firewall", firewall))
         if self.state.get("dns_token"):
