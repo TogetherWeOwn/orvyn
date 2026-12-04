@@ -39,6 +39,13 @@ const CREATE_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
     page INTEGER, chunk INTEGER, data BLOB NOT NULL,
     PRIMARY KEY (page, chunk)
 ) WITHOUT ROWID";
+// Keep checkpoint fragments in a rowid table so SQLite's composite index
+// holds only lookup keys. An existing checkpoint keeps its original table
+// and can still use the same read and write statements.
+const CREATE_CHECKPOINT_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
+    page INTEGER, chunk INTEGER, data BLOB NOT NULL,
+    PRIMARY KEY (page, chunk)
+)";
 static LOCAL_FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
     // Return bounded binary batches. Casting back to BLOB keeps the bytes
     // intact and avoids a Wasm boundary crossing for each 4 KiB row.
@@ -475,7 +482,7 @@ impl CheckpointPool {
             if storage.get_alarm().await?.is_none() {
                 storage.set_alarm(CHECKPOINT_LIFETIME).await?;
             }
-            storage.sql().exec(CREATE_PAGES, None)?;
+            storage.sql().exec(CREATE_CHECKPOINT_PAGES, None)?;
             CheckpointBacking::Local(storage)
         } else {
             CheckpointBacking::Sharded(DictionaryPool::named(
