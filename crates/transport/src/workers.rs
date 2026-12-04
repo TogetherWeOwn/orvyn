@@ -412,6 +412,7 @@ pub const SOCKET_READ: u32 = 64 * 1024;
 pub struct ByobReader {
     reader: web_sys::ReadableStreamByobReader,
     chunk: u32,
+    read_at_least: Option<js_sys::Function>,
     /// The buffer returned by the last read, reused by the next one.
     buffer: Option<ArrayBuffer>,
     pending: Option<JsFuture>,
@@ -431,11 +432,21 @@ impl ByobReader {
         Ok(Self {
             reader,
             chunk: chunk.max(1),
+            read_at_least: None,
             buffer: None,
             pending: None,
             filled: None,
             done: false,
         })
+    }
+
+    /// Ask the runtime to fill each requested view for callers that read an
+    /// exact length. Other readers still return as soon as data is available.
+    pub fn with_full_reads(mut self) -> Self {
+        self.read_at_least = Reflect::get(&self.reader, &"readAtLeast".into())
+            .ok()
+            .and_then(|method| method.dyn_into().ok());
+        self
     }
 
     /// Fills `output` completely, failing with `UnexpectedEof` if the stream ends first.
@@ -503,9 +514,15 @@ impl AsyncRead for ByobReader {
                         .chunk
                         .min(u32::try_from(buf.remaining()).unwrap_or(u32::MAX));
                     let view = Uint8Array::new_with_byte_offset_and_length(&buffer, 0, length);
-                    this.pending.insert(JsFuture::from(
-                        this.reader.read_with_array_buffer_view(&view),
-                    ))
+                    let read = if let Some(read_at_least) = &this.read_at_least {
+                        read_at_least
+                            .call2(&this.reader, &length.into(), &view)
+                            .map_err(js_error)?
+                            .unchecked_into()
+                    } else {
+                        this.reader.read_with_array_buffer_view(&view)
+                    };
+                    this.pending.insert(JsFuture::from(read))
                 }
             };
             let result = match Pin::new(pending).poll(cx) {
@@ -668,6 +685,28 @@ mod tests {
         assert!(reader.at_end().await.unwrap());
         drop(reader);
         assert_eq!(cancelled(), 0.0);
+    }
+
+    #[wasm_bindgen_test]
+    async fn full_byob_reads_request_the_remaining_length() {
+        let reader = ByobReader::new(&stream("type: 'bytes',", &[2, 1, 4]), 5).unwrap();
+        let read_at_least = js_sys::Function::new_with_args(
+            "minimum, view",
+            "if (minimum !== view.byteLength) throw Error('wrong minimum');
+             this.fullReads = (this.fullReads ?? 0) + 1;
+             return this.read(view, { min: minimum });",
+        );
+        Reflect::set(&reader.reader, &"readAtLeast".into(), &read_at_least).unwrap();
+        let mut reader = reader.with_full_reads();
+        let mut bytes = [0; 7];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes[..], numbered(0..7));
+        assert_eq!(
+            Reflect::get(&reader.reader, &"fullReads".into())
+                .unwrap()
+                .as_f64(),
+            Some(2.0)
+        );
     }
 
     #[wasm_bindgen_test]

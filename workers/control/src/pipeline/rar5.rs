@@ -872,7 +872,7 @@ impl RangeStore for SequentialInput<'_> {
                     key: key.to_owned(),
                     offset,
                     size,
-                    reader,
+                    reader: reader.with_full_reads(),
                 }
             }
         };
