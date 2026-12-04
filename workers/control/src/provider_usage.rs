@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use worker::{Response, Result};
+use worker::{wasm_bindgen::JsValue, D1PreparedStatement, Response, Result};
 
 use crate::{config, db::Db, error};
 
 const MONTH: &str = "unixepoch('now', 'start of month')";
 const TODAY: &str = "unixepoch('now', 'start of day')";
 const WEEK: &str = "unixepoch('now', 'start of day', printf('-%d days', (CAST(strftime('%w', 'now') AS INTEGER) + 6) % 7))";
+const CONFIGURED: &str = "SELECT key, value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)";
 
 #[derive(Clone, Copy, Default)]
 pub struct Transfer {
@@ -39,15 +42,9 @@ pub async fn record(db: &Db, host: &str, port: u16, transfer: Transfer) -> Resul
 }
 
 pub async fn quota_used(db: &Db, server: &config::Server) -> Result<u64> {
-    db.sql(
-        &format!(
-            "WITH traffic AS (
-            SELECT coalesce(sum(bytes), 0) AS bytes FROM server_transfer_daily
-                WHERE host = ?1 AND port = ?2 AND day >= {MONTH}
-        ) SELECT CASE WHEN reset.month = {MONTH}
-            THEN max(0, traffic.bytes - reset.bytes) ELSE traffic.bytes + ?3 END AS quota_used_bytes
-        FROM traffic LEFT JOIN server_quota_reset AS reset ON reset.host = ?1 AND reset.port = ?2"
-        ),
+    quota_statement(
+        db,
+        "SELECT 0, ?1, ?2, ?3",
         &[
             server.host_key().into(),
             server.port.into(),
@@ -57,6 +54,25 @@ pub async fn quota_used(db: &Db, server: &config::Server) -> Result<u64> {
     .first(Some("quota_used_bytes"))
     .await?
     .ok_or_else(|| error("missing provider usage"))
+}
+
+fn quota_statement(db: &Db, providers: &str, args: &[JsValue]) -> Result<D1PreparedStatement> {
+    db.sql(
+        &format!(
+            "WITH configured(server_index, host, port, starting_bytes) AS ({providers}),
+             traffic AS (
+                SELECT configured.*, (SELECT coalesce(sum(bytes), 0) FROM server_transfer_daily
+                    WHERE host = configured.host AND port = configured.port AND day >= {MONTH}) AS bytes
+                FROM configured
+             )
+             SELECT CASE WHEN reset.month = {MONTH} THEN max(0, traffic.bytes - reset.bytes)
+                ELSE traffic.bytes + traffic.starting_bytes END AS quota_used_bytes
+             FROM traffic LEFT JOIN server_quota_reset AS reset
+                ON reset.host = traffic.host AND reset.port = traffic.port
+             ORDER BY traffic.server_index"
+        ),
+        args,
+    )
 }
 
 pub async fn all_exhausted<'a>(
@@ -106,6 +122,7 @@ pub async fn reset_counters(db: &Db, server: &config::Server) -> Result<()> {
 
 #[derive(Deserialize)]
 struct Daily {
+    server_index: usize,
     date: String,
     bytes: u64,
     tried: u64,
@@ -116,33 +133,73 @@ struct Daily {
     total: u64,
 }
 
-async fn daily(db: &Db, server: &config::Server) -> Result<Vec<Daily>> {
+#[derive(Deserialize)]
+struct Quota {
+    quota_used_bytes: u64,
+}
+
+fn daily_statement(db: &Db, args: &[JsValue]) -> Result<D1PreparedStatement> {
     db.sql(
         &format!(
-            "WITH traffic AS (
-        SELECT transfer.day,
-            max(0, transfer.bytes - iif(reset.day = transfer.day, reset.bytes, 0)) AS bytes,
-            max(0, transfer.tried - iif(reset.day = transfer.day, reset.tried, 0)) AS tried,
-            max(0, transfer.failed - iif(reset.day = transfer.day, reset.failed, 0)) AS failed
-        FROM server_transfer_daily AS transfer LEFT JOIN server_counters_reset AS reset
-            ON reset.host = transfer.host AND reset.port = transfer.port
-        WHERE transfer.host = ?1 AND transfer.port = ?2 AND transfer.day >= coalesce(reset.day, 0)
-    ) SELECT date(day, 'unixepoch') AS date, bytes, tried, failed,
-        day = {TODAY} AS today, day >= {WEEK} AS this_week, day >= {MONTH} AS this_month,
-        sum(bytes) OVER () AS total FROM traffic ORDER BY day DESC LIMIT 366"
+            "WITH configured(server_index, host, port, starting_bytes) AS ({CONFIGURED}),
+             traffic AS (
+                SELECT configured.server_index, transfer.day,
+                    max(0, transfer.bytes - iif(reset.day = transfer.day, reset.bytes, 0)) AS bytes,
+                    max(0, transfer.tried - iif(reset.day = transfer.day, reset.tried, 0)) AS tried,
+                    max(0, transfer.failed - iif(reset.day = transfer.day, reset.failed, 0)) AS failed
+                FROM configured
+                LEFT JOIN server_counters_reset AS reset
+                    ON reset.host = configured.host AND reset.port = configured.port
+                JOIN server_transfer_daily AS transfer
+                    ON transfer.host = configured.host AND transfer.port = configured.port
+                    AND transfer.day >= coalesce(reset.day, 0)
+             ), ranked AS (
+                SELECT *, sum(bytes) OVER (PARTITION BY server_index) AS total,
+                    row_number() OVER (PARTITION BY server_index ORDER BY day DESC) AS position
+                FROM traffic
+             )
+             SELECT server_index, date(day, 'unixepoch') AS date, bytes, tried, failed,
+                day = {TODAY} AS today, day >= {WEEK} AS this_week, day >= {MONTH} AS this_month, total
+             FROM ranked WHERE position <= 366"
         ),
-        &[server.host_key().into(), server.port.into()],
-    )?
-    .all()
-    .await?
-    .results()
+        args,
+    )
 }
 
 pub async fn stats(db: &Db, settings: &config::Settings) -> Result<Response> {
     let mut servers = Map::new();
     let mut totals = [0u64; 4];
-    for server in &settings.servers {
-        let records = daily(db, server).await?;
+    let mut histories = BTreeMap::<_, Vec<_>>::new();
+    let mut quotas = Vec::new();
+    if !settings.servers.is_empty() {
+        let configured: Vec<_> = settings
+            .servers
+            .iter()
+            .map(|server| {
+                (
+                    server.host_key(),
+                    server.port,
+                    server.policy.quota_starting_bytes,
+                )
+            })
+            .collect();
+        let args = [serde_json::to_string(&configured)?.into()];
+        let mut results =
+            db.0.batch(vec![
+                daily_statement(db, &args)?,
+                quota_statement(db, CONFIGURED, &args)?,
+            ])
+            .await?
+            .into_iter();
+        let missing = || error("missing provider usage");
+        for row in results.next().ok_or_else(missing)?.results::<Daily>()? {
+            histories.entry(row.server_index).or_default().push(row);
+        }
+        quotas = results.next().ok_or_else(missing)?.results::<Quota>()?;
+    }
+
+    for (index, server) in settings.servers.iter().enumerate() {
+        let records = histories.remove(&index).unwrap_or_default();
         let mut bytes = Map::new();
         let mut tried = Map::new();
         let mut failed = Map::new();
@@ -177,7 +234,8 @@ pub async fn stats(db: &Db, settings: &config::Settings) -> Result<Response> {
             json!({
                 "total": total, "month": month, "week": week, "day": day, "daily": bytes,
                 "articles_tried": tried, "articles_failed": failed,
-                "quota": server.policy.quota_bytes, "quota_used": quota_used(db, server).await?,
+                "quota": server.policy.quota_bytes,
+                "quota_used": quotas.get(index).ok_or_else(|| error("missing provider usage"))?.quota_used_bytes,
             }),
         );
     }
