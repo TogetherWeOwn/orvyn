@@ -296,6 +296,8 @@ after release and record the run and observed health.
 Control traces include the `EGRESS` service's `send` RPC method. Opaque integration
 URLs and S3 requests travel in the RPC argument. The egress Worker fetches them
 with logs, traces and Issues disabled and has no public route or preview URL.
+Outbound transport errors use a fixed message because platform errors can
+contain the destination URL.
 Keep that configuration on every environment. Verify changes with a synthetic
 URL carrying distinct path and query canaries. Check delivery at the fixture
 origin, then inspect the complete Control trace for the RPC span and search all
