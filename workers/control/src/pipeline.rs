@@ -17,7 +17,7 @@ use nzb_storage::{
     s3::S3Store,
     workers::{R2Store, WorkerDestination, WorkerHttp},
     CancellationToken, CleanupJournal, Destination, MultipartStore, Part, StagedArtifact,
-    StagingJob,
+    StagedScopes, StagingJob,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -428,6 +428,18 @@ impl Phase<'_> {
             .map_err(storage_error)?;
         job.artifact(&artifact.key, artifact.bytes)
             .map_err(storage_error)
+    }
+
+    /// [Self::open], from `scopes` when it loaded the artifact's scope.
+    async fn open_from(
+        &self,
+        scopes: &StagedScopes,
+        artifact: &Artifact,
+    ) -> Result<StagedArtifact> {
+        match scopes.artifact(&artifact.scope, &artifact.key, artifact.bytes) {
+            Some(staged) => staged.map_err(storage_error),
+            None => self.open(artifact).await,
+        }
     }
 
     async fn index(&self) -> Result<NzbDocument> {
@@ -1265,36 +1277,58 @@ impl Pipeline {
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
-            // A journal query and a range read per file dominate jobs with
-            // many files when they run one at a time.
+            // Batched journal reads cover every download, and the range reads
+            // run in parallel: one at a time per file dominates jobs with many files.
+            let scopes = StagedScopes::load(
+                &context.journal(),
+                downloads
+                    .iter()
+                    .filter(|artifact| artifact.bytes != 0)
+                    .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
+            )
+            .await
+            .map_err(storage_error)?;
+            // Each probe also keeps the MD5 of the first 16 KiB, which matches
+            // obfuscated files to PAR2 names without reading them again.
             let probes: Vec<_> = futures_util::stream::iter(&downloads)
                 .map(async |artifact| {
                     if artifact.bytes == 0 {
                         return Ok(None);
                     }
-                    let staged = context.open(artifact).await?;
-                    let prefix = context
+                    let staged = context.open_from(&scopes, artifact).await?;
+                    let head = context
                         .store
-                        .read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
+                        .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
                         .await
                         .map_err(storage_error)?;
-                    Ok::<_, worker::Error>(Some((staged, prefix)))
+                    let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&head).into();
+                    // A copy, so the 16 KiB read is freed with `head`.
+                    let prefix = head[..head.len().min(64)].to_vec();
+                    Ok::<_, worker::Error>(Some((staged, prefix, first_16k)))
                 })
                 .buffered(PROBES_IN_FLIGHT)
                 .try_collect()
                 .await?;
+            let first_16k: BTreeMap<_, _> = downloads
+                .iter()
+                .zip(&probes)
+                .filter_map(|(artifact, probe)| {
+                    let (_, _, digest) = probe.as_ref()?;
+                    Some(((artifact.scope.clone(), artifact.key.clone()), *digest))
+                })
+                .collect();
             // Downloads are written once. Repair outputs reuse keys across
             // passes, so only download results carry to the next pass.
             let downloaded: BTreeSet<String> = probes
                 .iter()
                 .flatten()
-                .map(|(staged, _)| staged.key().to_owned())
+                .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
                 }
-                if let Some((staged, prefix)) = probe {
+                if let Some((staged, prefix, _)) = probe {
                     if let Some(key) = parity_key(&artifact.name, &prefix) {
                         let group = parity.entry(key).or_default();
                         group.volumes.push(staged);
@@ -1355,7 +1389,16 @@ impl Pipeline {
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
                 verified_groups.extend(parity_group.names.iter().cloned());
-                match_parity_names(context, &set, &covered, &mut files, &mut unknown).await?;
+                match_parity_names(
+                    context,
+                    &scopes,
+                    &first_16k,
+                    &set,
+                    &covered,
+                    &mut files,
+                    &mut unknown,
+                )
+                .await?;
                 covered.extend(
                     set.files()
                         .iter()
@@ -1371,7 +1414,7 @@ impl Pipeline {
                             });
                             inputs.insert(
                                 file.name.as_slice(),
-                                (context.open(artifact).await?, digest.cloned()),
+                                (context.open_from(&scopes, artifact).await?, digest.cloned()),
                             );
                         }
                     }
@@ -3456,6 +3499,8 @@ fn reusable(checked: &[CheckedFile]) -> usize {
 
 async fn match_parity_names(
     context: &Phase<'_>,
+    scopes: &StagedScopes,
+    first_16k: &BTreeMap<(String, String), [u8; 16]>,
     set: &RecoverySet<'_>,
     earlier: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
@@ -3494,13 +3539,20 @@ async fn match_parity_names(
         {
             continue;
         }
-        let staged = context.open(artifact).await?;
-        let bytes = context
-            .store
-            .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
-            .await
-            .map_err(storage_error)?;
-        let digest: [u8; 16] = Md5::digest(&bytes).into();
+        // Probed downloads are already hashed; files repaired earlier in
+        // this pass are read here.
+        let digest = match first_16k.get(&(artifact.scope.clone(), artifact.key.clone())) {
+            Some(&digest) => digest,
+            None => {
+                let staged = context.open_from(scopes, artifact).await?;
+                let bytes = context
+                    .store
+                    .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
+                    .await
+                    .map_err(storage_error)?;
+                Md5::digest(&bytes).into()
+            }
+        };
         let mut matching = wanted.iter().filter(|(hash, _)| *hash == digest);
         if let (Some((_, target)), None) = (matching.next(), matching.next()) {
             matches.entry(*target).or_default().push(name.clone());

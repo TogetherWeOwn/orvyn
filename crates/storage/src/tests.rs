@@ -798,3 +798,51 @@ fn publishes_externally_copied_parts_only_after_they_are_accepted() {
         Some(&Call::Empty("out/empty".into()))
     );
 }
+
+#[test]
+fn rehydrates_requested_artifacts_from_their_journal_records() {
+    let journal = Journal::default();
+    for (key, upload) in [
+        ("_staging/job-1-d0/a", None),
+        ("_staging/job-1-d1/b", None),
+        ("_staging/job-1-d1/open", Some("upload")),
+        ("_staging/job-1-d10/c", None),
+        ("_staging/job-1-repair/d", None),
+    ] {
+        journal
+            .entries
+            .borrow_mut()
+            .insert(key.into(), upload.map(str::to_owned));
+    }
+    let requested = [
+        ("job-1-d1", "b"),
+        ("job-1-d0", "a"),
+        ("job-1-d10", "c"),
+        ("job-1-d1", "open"),
+        ("job-1-d0", "gone"),
+    ];
+    let scopes = block_on(StagedScopes::load(&journal, requested)).unwrap();
+    let artifact = scopes.artifact("job-1-d1", "b", 7).unwrap().unwrap();
+    assert_eq!(
+        (artifact.key(), artifact.bytes()),
+        ("_staging/job-1-d1/b", 7)
+    );
+    assert_eq!(
+        scopes.artifact("job-1-d10", "c", 1).unwrap().unwrap().key(),
+        "_staging/job-1-d10/c"
+    );
+    // As on a resumed scope: unrecorded and unfinished keys are foreign.
+    for (scope, name) in [("job-1-d1", "open"), ("job-1-d0", "gone")] {
+        assert!(matches!(
+            scopes.artifact(scope, name, 1),
+            Some(Err(StorageError::ForeignArtifact))
+        ));
+    }
+    // Artifacts that were not requested are left to the caller.
+    assert!(scopes.artifact("job-1-repair", "d", 1).is_none());
+    assert!(scopes.artifact("job-1-d0", "b", 1).is_none());
+
+    let empty = block_on(StagedScopes::load(&journal, [])).unwrap();
+    assert!(empty.artifact("job-1-d0", "a", 1).is_none());
+    assert!(block_on(StagedScopes::load(&journal, [("bad/scope", "a")])).is_err());
+}

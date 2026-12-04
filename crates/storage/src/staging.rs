@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, future::Future, ops::AsyncFnOnce};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    ops::AsyncFnOnce,
+};
 
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 
@@ -19,6 +23,17 @@ pub trait CleanupJournal {
     async fn pending(&self, job_prefix: &str) -> Result<BTreeMap<String, Option<String>>>;
     async fn track(&self, key: &str, upload_id: Option<&str>) -> Result<()>;
     async fn forget(&self, key: &str) -> Result<()>;
+    /// The records of exactly these keys. Journals with a remote backend
+    /// should read them in batches.
+    async fn records(&self, keys: &[String]) -> Result<BTreeMap<String, Option<String>>> {
+        let mut records = BTreeMap::new();
+        for key in keys {
+            if let Some(upload) = self.pending(key).await?.remove(key) {
+                records.insert(key.clone(), upload);
+            }
+        }
+        Ok(records)
+    }
 }
 
 /// Durable ownership of a final object and its latest multipart upload. The
@@ -301,6 +316,43 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         self.entries
             .insert(key.into(), upload_id.map(str::to_owned));
         self.journal.track(key, upload_id).await
+    }
+}
+
+/// The journal records of several staged artifacts, read in batches instead of
+/// one [StagingJob::resume] per scope, for rehydrating committed artifacts.
+pub struct StagedScopes {
+    requested: BTreeSet<String>,
+    entries: BTreeMap<String, Option<String>>,
+}
+
+impl StagedScopes {
+    /// Load the records of each `(scope, name)` artifact key.
+    pub async fn load<'s>(
+        journal: &impl CleanupJournal,
+        artifacts: impl IntoIterator<Item = (&'s str, &'s str)>,
+    ) -> Result<Self> {
+        let requested = artifacts
+            .into_iter()
+            .map(|(scope, name)| Ok(format!("{}{name}", job_prefix(scope)?)))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let keys: Vec<_> = requested.iter().cloned().collect();
+        let entries = journal.records(&keys).await?;
+        Ok(Self { requested, entries })
+    }
+
+    /// As [StagingJob::artifact] on a resumed `scope`, or `None` when this
+    /// artifact was not loaded.
+    pub fn artifact(&self, scope: &str, name: &str, bytes: u64) -> Option<Result<StagedArtifact>> {
+        let key = format!("{}{name}", job_prefix(scope).ok()?);
+        if !self.requested.contains(&key) {
+            return None;
+        }
+        Some(if matches!(self.entries.get(&key), Some(None)) {
+            Ok(StagedArtifact { key, bytes })
+        } else {
+            Err(StorageError::ForeignArtifact)
+        })
     }
 }
 
