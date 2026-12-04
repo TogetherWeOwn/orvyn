@@ -9,12 +9,13 @@
 
 use std::sync::OnceLock;
 
-use getrandom::{rand_core::UnwrapErr, SysRng};
-use ml_kem::{ml_kem_768::DecapsulationKey, Decapsulate, Kem, KeyExport, MlKem768};
+use getrandom::SysRng;
+use ml_kem::{ml_kem_768::DecapsulationKey, Decapsulate, Generate, KeyExport};
 use tokio_rustls::rustls::{
     crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup},
     Error, NamedGroup, PeerMisbehaved, ProtocolVersion,
 };
+use zeroize::Zeroizing;
 
 const MLKEM_PUBLIC: usize = 1184;
 const MLKEM_CIPHERTEXT: usize = 1088;
@@ -37,11 +38,12 @@ struct X25519MlKem768 {
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let (decapsulation, encapsulation) =
-            MlKem768::generate_keypair_from_rng(&mut UnwrapErr(SysRng));
+        // An entropy failure becomes a TLS error, not a Wasm trap.
+        let decapsulation = DecapsulationKey::try_generate_from_rng(&mut SysRng)
+            .map_err(|_| Error::FailedToGetRandomBytes)?;
         let classic = self.classic.start()?;
         let mut share = Vec::with_capacity(MLKEM_PUBLIC + X25519_LEN);
-        share.extend_from_slice(&encapsulation.to_bytes());
+        share.extend_from_slice(&decapsulation.encapsulation_key().to_bytes());
         share.extend_from_slice(classic.pub_key());
         Ok(Box::new(Active {
             decapsulation,
@@ -97,10 +99,11 @@ impl ActiveKeyExchange for Active {
             return Err(invalid_share());
         }
         let (ciphertext, classic_peer) = peer.split_at(MLKEM_CIPHERTEXT);
-        let pq = self
-            .decapsulation
-            .decapsulate_slice(ciphertext)
-            .map_err(|_| invalid_share())?;
+        let pq = Zeroizing::new(
+            self.decapsulation
+                .decapsulate_slice(ciphertext)
+                .map_err(|_| invalid_share())?,
+        );
         let classic = contributory(self.classic.complete(classic_peer)?)?;
         Ok(combine(&pq, &classic))
     }
@@ -126,7 +129,8 @@ impl ActiveKeyExchange for Active {
 #[cfg(test)]
 pub(crate) mod server {
     use super::*;
-    use ml_kem::{ml_kem_768::EncapsulationKey, Encapsulate};
+    pub(crate) use getrandom::rand_core::UnwrapErr;
+    pub(crate) use ml_kem::{ml_kem_768::EncapsulationKey, Encapsulate};
 
     /// The client group (X25519MLKEM768 first) over the provider's own groups.
     pub(crate) fn client() -> &'static dyn SupportedKxGroup {
@@ -215,6 +219,26 @@ mod tests {
         assert!(!hybrid.usable_for_version(ProtocolVersion::TLSv1_2));
         // One shared instance, however often configs are built.
         assert!(std::ptr::addr_eq(hybrid, client()));
+    }
+
+    /// Built without `combine`: catches the two halves being swapped.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn secret_is_mlkem_then_x25519() {
+        use super::server::{Encapsulate, EncapsulationKey, UnwrapErr};
+        let kx = client().start().unwrap();
+        let share = kx.pub_key().to_vec();
+        let encapsulation =
+            EncapsulationKey::new(share[..MLKEM_PUBLIC].try_into().unwrap()).unwrap();
+        let (ciphertext, pq) = encapsulation.encapsulate_with_rng(&mut UnwrapErr(SysRng));
+        let x25519 = rustls_rustcrypto::provider().kx_groups[0];
+        assert_eq!(x25519.name(), NamedGroup::X25519);
+        let classic = x25519.start_and_complete(&share[MLKEM_PUBLIC..]).unwrap();
+        let mut server_share = ciphertext.to_vec();
+        server_share.extend_from_slice(&classic.pub_key);
+        let mut expected = pq.to_vec();
+        expected.extend_from_slice(classic.secret.secret_bytes());
+        assert_eq!(kx.complete(&server_share).unwrap().secret_bytes(), expected);
     }
 
     /// Client key-exchange CPU per handshake on wasm32 (V8, like workerd):

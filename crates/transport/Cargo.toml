@@ -13,6 +13,7 @@ socks5 = [
     "dep:rustls-rustcrypto",
     "dep:tokio-rustls",
     "dep:webpki-roots",
+    "dep:zeroize",
 ]
 
 [dependencies]
@@ -26,6 +27,7 @@ webpki-roots = { version = "1", optional = true }
 # ML-KEM half of the hybrid X25519MLKEM768 key exchange (pure Rust, Wasm-safe).
 getrandom = { version = "0.4", default-features = false, features = ["sys_rng"], optional = true }
 ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
+zeroize = { version = "1", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-util = { version = "0.3", default-features = false }
