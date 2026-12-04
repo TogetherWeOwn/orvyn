@@ -3599,6 +3599,16 @@ impl worker::DurableObject for DownloadLane {
     }
 
     async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
+        // Publication has no lane state. Each part gets its own invocation
+        // before making the R2 calls through the PAR2 binding.
+        if request.path() == "/publish" {
+            let context =
+                nzb_core::observability::Observation::request("lane", "/publish", &request, true);
+            return nzb_core::observability::http(context, async {
+                self.env.service("PAR2")?.fetch_request(request).await
+            })
+            .await;
+        }
         let context =
             nzb_core::observability::Observation::request("lane", "/download", &request, true);
         nzb_core::observability::http(context, async {

@@ -2987,6 +2987,46 @@ try {
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
   assert.deepEqual(composeCalls, []);
+
+  // The streamed publish route coalesces adjacent ranges and checks each volume's length.
+  const repairWorker = await mf.getWorker("repair");
+  const streamKey = "fixture/streamed-part";
+  const sourceA = "_staging/streamed-part/a";
+  const sourceB = "_staging/streamed-part/b";
+  const upload = await bucket.createMultipartUpload(streamKey);
+  const firstRange = Buffer.concat([Buffer.alloc(1024 * 1024, 0x61), Buffer.from("def")]);
+  await staging.put(sourceA, Buffer.concat([Buffer.from("x"), firstRange]));
+  await staging.put(sourceB, "ghi");
+  const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+  const publishLane = namespace.get(namespace.idFromName("publish/streamed-part/0"));
+  const streamPart = (ranges, worker = repairWorker) => worker.fetch("https://internal/publish", {
+    method: "POST",
+    headers: { "x-request-id": "j-0123456789abcdef0123" },
+    body: JSON.stringify({
+      key: streamKey, upload_id: upload.uploadId, number: 1, ranges, coalesce_reads: true,
+    }),
+  });
+  const ranges = [
+    { key: sourceA, offset: 1, length: 1024 * 1024 },
+    { key: sourceA, offset: 1 + 1024 * 1024, length: 3 },
+    { key: sourceB, offset: 0, length: 3 },
+  ];
+  const shortPart = await streamPart([ranges[0], { ...ranges[1], length: 4 }, ranges[2]]);
+  assert.equal(shortPart.status, 502);
+  await shortPart.text();
+  const streamedPart = await streamPart(ranges, publishLane);
+  assert.equal(streamedPart.status, 200);
+  const { etag: streamedEtag, crc32: streamedCrc } = await streamedPart.json();
+  const expectedPart = Buffer.concat([firstRange, Buffer.from("ghi")]);
+  assert.equal(streamedCrc, crc32(expectedPart));
+  await upload.complete([{ partNumber: 1, etag: streamedEtag }]);
+  assert.deepEqual(Buffer.from(await (await bucket.get(streamKey)).arrayBuffer()), expectedPart);
+  const closedPart = await streamPart(ranges);
+  assert.equal(closedPart.status, 502);
+  await closedPart.text();
+  await staging.delete([sourceA, sourceB]);
+  await bucket.delete(streamKey);
+
   // A split stored ZIP is composed in place: whole parts are copied by R2, and the member's
   // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;
