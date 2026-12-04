@@ -553,7 +553,7 @@ impl PartBuffer {
 struct OutputPart {
     bytes: PartBuffer,
     done: oneshot::Sender<()>,
-    drained: Option<oneshot::Sender<()>>,
+    drained: oneshot::Sender<()>,
 }
 
 struct SequentialInput<'a> {
@@ -649,7 +649,6 @@ async fn decode_and_upload(
     let progress = state.progress.take();
     let decode = async move {
         let mut pending = VecDeque::with_capacity(OUTPUT_UPLOADS);
-        let wait_for_body = part_size == DIRECT_PART_SIZE;
         let input = SequentialInput {
             store: &context.store,
             body: RefCell::new(None),
@@ -671,13 +670,7 @@ async fn decode_and_upload(
                     tail.push(bytes);
                     bytes = rest;
                     if tail.len == part_size {
-                        send_part(
-                            &mut parts,
-                            &mut pending,
-                            std::mem::take(&mut tail),
-                            wait_for_body,
-                        )
-                        .await?;
+                        send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
                     }
                 }
                 Ok(())
@@ -685,13 +678,7 @@ async fn decode_and_upload(
         )
         .await?;
         if progress.finished() && tail.len != 0 {
-            send_part(
-                &mut parts,
-                &mut pending,
-                std::mem::take(&mut tail),
-                wait_for_body,
-            )
-            .await?;
+            send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
         }
         Ok::<_, nzb_unpack::Error>((progress, tail))
     };
@@ -714,7 +701,7 @@ async fn decode_and_upload(
                         key,
                         upload,
                         uploaded_parts + index,
-                        bytes.body(drained),
+                        bytes.body(Some(drained)),
                     )
                     .await;
                     (result, done)
@@ -745,7 +732,6 @@ async fn send_part(
     parts: &mut mpsc::Sender<OutputPart>,
     pending: &mut VecDeque<oneshot::Receiver<()>>,
     bytes: PartBuffer,
-    wait_for_body: bool,
 ) -> nzb_storage::Result<()> {
     let failed = || nzb_storage::StorageError::Backend {
         operation: "upload RAR5 part",
@@ -759,7 +745,7 @@ async fn send_part(
             .map_err(|_| failed())?;
     }
     let (done, active) = oneshot::channel();
-    let (drained, consumed) = wait_for_body.then(oneshot::channel).unzip();
+    let (drained, consumed) = oneshot::channel();
     poll_fn(|cx| parts.poll_ready(cx))
         .await
         .map_err(|_| failed())?;
@@ -770,16 +756,12 @@ async fn send_part(
             drained,
         })
         .map_err(|_| failed())?;
-    let active = if let Some(consumed) = consumed {
-        // The large part's chunks can be reused once the stream has handed
-        // them to R2. The upload confirmation may still be in flight.
-        match select(consumed, active).await {
-            Either::Left((Ok(()), active)) => active,
-            Either::Left((Err(_), active)) => return active.await.map_err(|_| failed()),
-            Either::Right((result, _)) => return result.map_err(|_| failed()),
-        }
-    } else {
-        active
+    // Let the decoder refill once the body drains, while its upload
+    // confirmation can still be in flight.
+    let active = match select(consumed, active).await {
+        Either::Left((Ok(()), active)) => active,
+        Either::Left((Err(_), active)) => return active.await.map_err(|_| failed()),
+        Either::Right((result, _)) => return result.map_err(|_| failed()),
     };
     pending.push_back(active);
     Ok(())
