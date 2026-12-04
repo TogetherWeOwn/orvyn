@@ -31,14 +31,12 @@ const LOCAL_FRAGMENT_BATCH: usize = 512 * 1024 / FRAGMENT_BYTES;
 const WINDOW_PAGES: usize = MAX_WINDOW_BYTES / PAGE_BYTES;
 const SHARDS: usize = WINDOW_PAGES / PAGES_PER_SHARD;
 const FRAGMENTS_PER_PAGE: usize = PAGE_BYTES / FRAGMENT_BYTES;
-const CHECKPOINT_CHUNK_BYTES: usize = 16 * 1024;
-const CHECKPOINT_CHUNKS_PER_PAGE: usize = PAGE_BYTES / CHECKPOINT_CHUNK_BYTES;
-const FRAGMENTS_PER_CHECKPOINT_CHUNK: usize = CHECKPOINT_CHUNK_BYTES / FRAGMENT_BYTES;
 const FRAGMENTS_PER_SHARD: usize = PAGES_PER_SHARD * PAGE_BYTES / FRAGMENT_BYTES;
 const LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
 const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CHECKPOINT_HEADER: &str = "x-dictionary-checkpoint";
 const PACKED_CHECKPOINT_VERSION: u8 = 1;
+const WIDE_CHECKPOINT_VERSION: u8 = 2;
 const CREATE_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
     page INTEGER, chunk INTEGER, data BLOB NOT NULL,
     PRIMARY KEY (page, chunk)
@@ -49,15 +47,51 @@ const CREATE_CHECKPOINT_FRAGMENTS: &str = "CREATE TABLE IF NOT EXISTS checkpoint
     address INTEGER PRIMARY KEY,
     data BLOB NOT NULL
 )";
-const CREATE_CHECKPOINT_CHUNKS: &str = "CREATE TABLE IF NOT EXISTS checkpoint_chunks (
-    address INTEGER PRIMARY KEY,
-    data BLOB NOT NULL
-)";
 const READ_PAGE: &str = "SELECT data FROM pages WHERE page = ? ORDER BY chunk";
 static READ_CHECKPOINT_PAGE: LazyLock<String> =
     LazyLock::new(|| read_checkpoint_page("checkpoint_fragments", FRAGMENTS_PER_PAGE));
-static READ_PACKED_CHECKPOINT_PAGE: LazyLock<String> =
-    LazyLock::new(|| read_checkpoint_page("checkpoint_chunks", CHECKPOINT_CHUNKS_PER_PAGE));
+static PACKED_CHECKPOINT: LazyLock<CheckpointQueries> =
+    LazyLock::new(|| CheckpointQueries::new("checkpoint_chunks", 16 * 1024));
+// Store 16 history fragments per row while preserving fragment-sized reads
+// across the Wasm boundary. Keep the 16 KiB table for in-flight checkpoints.
+static WIDE_CHECKPOINT: LazyLock<CheckpointQueries> =
+    LazyLock::new(|| CheckpointQueries::new("checkpoint_blocks", WIDE_CHUNK_BYTES));
+
+struct CheckpointQueries {
+    create: String,
+    read_page: String,
+    read_fragments: String,
+    write_page: String,
+}
+
+impl CheckpointQueries {
+    fn new(table: &str, chunk_bytes: usize) -> Self {
+        let chunks_per_page = PAGE_BYTES / chunk_bytes;
+        let fragments_per_chunk = chunk_bytes / FRAGMENT_BYTES;
+        Self {
+            create: format!(
+                "CREATE TABLE IF NOT EXISTS {table} (address INTEGER PRIMARY KEY, data BLOB NOT NULL)"
+            ),
+            read_page: read_checkpoint_page(table, chunks_per_page),
+            read_fragments: local_fragment_query(
+                &format!(
+                    "{table} AS pages ON pages.address = requested.value / {fragments_per_chunk}"
+                ),
+                &format!(
+                    "substr(pages.data,
+                            requested.value % {fragments_per_chunk} * {FRAGMENT_BYTES} + 1,
+                            {FRAGMENT_BYTES})"
+                ),
+                chunk_bytes,
+            ),
+            write_page: local_write_query(
+                &format!("{table} (address, data)"),
+                &format!("?1 * {chunks_per_page} + n"),
+                chunk_bytes,
+            ),
+        }
+    }
+}
 
 fn read_checkpoint_page(table: &str, chunks_per_page: usize) -> String {
     format!(
@@ -84,20 +118,6 @@ static READ_CHECKPOINT_FRAGMENTS: LazyLock<String> = LazyLock::new(|| {
         FRAGMENT_BYTES,
     )
 });
-static READ_PACKED_CHECKPOINT_FRAGMENTS: LazyLock<String> = LazyLock::new(|| {
-    local_fragment_query(
-        &format!(
-            "checkpoint_chunks AS pages
-             ON pages.address = requested.value / {FRAGMENTS_PER_CHECKPOINT_CHUNK}"
-        ),
-        &format!(
-            "substr(pages.data,
-                    requested.value % {FRAGMENTS_PER_CHECKPOINT_CHUNK} * {FRAGMENT_BYTES} + 1,
-                    {FRAGMENT_BYTES})"
-        ),
-        CHECKPOINT_CHUNK_BYTES,
-    )
-});
 
 fn local_fragment_query(join: &str, fragment: &str, chunk_bytes: usize) -> String {
     // Keep the requested order and cross the Wasm boundary once per batch.
@@ -116,13 +136,6 @@ static WRITE_CHECKPOINT_PAGE: LazyLock<String> = LazyLock::new(|| {
         "checkpoint_fragments (address, data)",
         &format!("?1 * {FRAGMENTS_PER_PAGE} + n"),
         FRAGMENT_BYTES,
-    )
-});
-static WRITE_PACKED_CHECKPOINT_PAGE: LazyLock<String> = LazyLock::new(|| {
-    local_write_query(
-        "checkpoint_chunks (address, data)",
-        &format!("?1 * {CHECKPOINT_CHUNKS_PER_PAGE} + n"),
-        CHECKPOINT_CHUNK_BYTES,
     )
 });
 
@@ -543,9 +556,26 @@ enum CheckpointLayout {
     Legacy,
     Rowid,
     Packed,
+    Wide,
 }
 
 impl CheckpointLayout {
+    fn from_version(version: u8) -> Result<Self> {
+        match version {
+            PACKED_CHECKPOINT_VERSION => Ok(Self::Packed),
+            WIDE_CHECKPOINT_VERSION => Ok(Self::Wide),
+            _ => Err(error("invalid dictionary checkpoint version")),
+        }
+    }
+
+    fn version(self) -> Option<u8> {
+        match self {
+            Self::Legacy | Self::Rowid => None,
+            Self::Packed => Some(PACKED_CHECKPOINT_VERSION),
+            Self::Wide => Some(WIDE_CHECKPOINT_VERSION),
+        }
+    }
+
     fn open_legacy(sql: &worker::SqlStorage) -> Result<Self> {
         // Earlier Workers store the committed slots in pages. Keep using
         // that table for existing jobs.
@@ -584,7 +614,8 @@ impl CheckpointLayout {
         match self {
             Self::Legacy => READ_PAGE,
             Self::Rowid => &READ_CHECKPOINT_PAGE,
-            Self::Packed => &READ_PACKED_CHECKPOINT_PAGE,
+            Self::Packed => &PACKED_CHECKPOINT.read_page,
+            Self::Wide => &WIDE_CHECKPOINT.read_page,
         }
     }
 
@@ -592,7 +623,8 @@ impl CheckpointLayout {
         match self {
             Self::Legacy => &LOCAL_FRAGMENT_QUERY,
             Self::Rowid => &READ_CHECKPOINT_FRAGMENTS,
-            Self::Packed => &READ_PACKED_CHECKPOINT_FRAGMENTS,
+            Self::Packed => &PACKED_CHECKPOINT.read_fragments,
+            Self::Wide => &WIDE_CHECKPOINT.read_fragments,
         }
     }
 
@@ -600,7 +632,8 @@ impl CheckpointLayout {
         match self {
             Self::Legacy => &LOCAL_WRITE_PAGE,
             Self::Rowid => &WRITE_CHECKPOINT_PAGE,
-            Self::Packed => &WRITE_PACKED_CHECKPOINT_PAGE,
+            Self::Packed => &PACKED_CHECKPOINT.write_page,
+            Self::Wide => &WIDE_CHECKPOINT.write_page,
         }
     }
 }
@@ -616,12 +649,9 @@ impl CheckpointPool {
         let mut slots = slots.unwrap_or_else(|| vec![0; WINDOW_PAGES]);
         // Store the layout version with the committed slots. An older Worker
         // rejects this longer vector before it can write to a committed slot.
-        let packed = slots.len() == WINDOW_PAGES + 1
-            && slots.last() == Some(&PACKED_CHECKPOINT_VERSION)
-            && local.is_some();
-        if packed {
-            slots.pop();
-        }
+        let versioned = (slots.len() == WINDOW_PAGES + 1 && local.is_some())
+            .then(|| CheckpointLayout::from_version(slots.pop().expect("layout byte")))
+            .transpose()?;
         if slots.len() != WINDOW_PAGES || slots.iter().any(|&slot| slot > 1) {
             return Err(error("invalid dictionary checkpoint slots"));
         }
@@ -631,10 +661,10 @@ impl CheckpointPool {
                 storage.set_alarm(CHECKPOINT_LIFETIME).await?;
             }
             let layout = if fresh {
-                storage.sql().exec(CREATE_CHECKPOINT_CHUNKS, None)?;
-                CheckpointLayout::Packed
-            } else if packed {
-                CheckpointLayout::Packed
+                storage.sql().exec(&WIDE_CHECKPOINT.create, None)?;
+                CheckpointLayout::Wide
+            } else if let Some(layout) = versioned {
+                layout
             } else {
                 CheckpointLayout::open_legacy(&storage.sql())?
             };
@@ -658,8 +688,8 @@ impl CheckpointPool {
         if let CheckpointBacking::Local { storage, layout } = &self.backing {
             // The R2 checkpoint must never reference unconfirmed SQLite writes.
             storage.sync().await?;
-            if matches!(layout, CheckpointLayout::Packed) {
-                slots.push(PACKED_CHECKPOINT_VERSION);
+            if let Some(version) = layout.version() {
+                slots.push(version);
             }
         }
         Ok(slots)
