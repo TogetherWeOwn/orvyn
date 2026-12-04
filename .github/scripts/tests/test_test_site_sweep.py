@@ -1,4 +1,7 @@
 import datetime as dt, io, contextlib, json, unittest
+import os, runpy
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 import test_site_sweep as S
 
 NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
@@ -150,6 +153,26 @@ class P(unittest.TestCase):
                     domains=[{"id": "d9", "service": "ts-sonari-pr8-api", "hostname": "x.example.com"}])
         rc, out = run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed"})
         self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
+
+class SelfTestTransport(unittest.TestCase):
+    def test_selftest_uses_the_host_transport_for_its_sweep(self):
+        def request(method, url, token, body=None, ctype=None):
+            return (404 if url.endswith("/settings") else 200), {}
+
+        def run_sweep(args, *, cf):
+            self.assertIs(cf.http, request)
+            self.assertIn("--only", args)
+            return 0
+
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b"test-site ok"
+        env = {"CLOUDFLARE_API_TOKEN": "", "CLOUDFLARE_ACCOUNT_ID": "test-acct",
+               "WORKERS_DEV_SUBDOMAIN": "test-host", "TEST_SITE_PROJECT": "example"}
+        script = Path(__file__).resolve().parents[1] / "test_site_selftest.py"
+        with patch.dict(os.environ, env), patch.object(S, "http", request), patch.object(S, "main", run_sweep), \
+             patch("urllib.request.urlopen", side_effect=[response, OSError()]), contextlib.redirect_stdout(io.StringIO()):
+            runpy.run_path(str(script), run_name="__main__")
+
 
 if __name__ == "__main__":
     unittest.main()

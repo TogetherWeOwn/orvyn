@@ -31,7 +31,8 @@ for i in range(20):
 else:
     raise SystemExit(f"test site never answered at {url}")
 try:
-    rc = S.main(["--project", project, "--apply", "--only", name, "--max-hours", "0"])
+    cf = S.Cloudflare(tok, acct, http=S.http)
+    rc = S.main(["--project", project, "--apply", "--only", name, "--max-hours", "0"], cf=cf)
     assert rc == 0, f"sweep rc {rc}"
     c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
     assert c == 404, f"worker still there after sweep: {c}"
