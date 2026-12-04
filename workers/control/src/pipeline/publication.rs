@@ -645,6 +645,16 @@ impl Pipeline {
                 }
             }
             if inline && matches!(&settings.destination, config::Destination::R2) {
+                // A retry after a partial publish keeps the names it started with, even
+                // if a rename since then would derive different ones.
+                if job.output_prefix.is_some() {
+                    let saved = context
+                        .find_checkpoint::<Vec<Artifact>>(&scope(context.id, 0))
+                        .await?;
+                    if let Some(saved) = saved {
+                        super::saved_names::reuse(&mut batches[0], &saved);
+                    }
+                }
                 let root = job.output_prefix.as_deref().unwrap_or(&root);
                 if let Some(result) =
                     publish_standalone_r2(context, &settings, root, &batches[0]).await?
@@ -715,7 +725,12 @@ async fn publish_standalone_r2(
             .iter()
             .map(|file| (file.scope.as_str(), file.key.as_str())),
     );
-    let (claim, staged) = futures_util::future::join(claim.first::<Claim>(None), staged).await;
+    // Save the resolved names before any object is published so a retry reuses them.
+    let plan = scope(context.id, 0);
+    let manifest = context.write_manifest(&plan, artifacts);
+    let (claim, staged, manifest) =
+        futures_util::future::join3(claim.first::<Claim>(None), staged, manifest).await;
+    manifest?;
     let Some(claim) = claim? else {
         return Ok(Some(Publication::Cancelled));
     };
@@ -755,6 +770,18 @@ async fn publish_standalone_r2(
         "{}/{root}",
         settings.completed_path.trim_end_matches('/')
     ))))
+}
+
+impl super::saved_names::Named for Artifact {
+    fn identity(&self) -> (&str, &str, u64) {
+        (&self.scope, &self.key, self.bytes)
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn set_name(&mut self, name: &str) {
+        name.clone_into(&mut self.name);
+    }
 }
 
 async fn resubmit_indexes(
