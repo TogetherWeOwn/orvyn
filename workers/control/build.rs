@@ -29,7 +29,18 @@ fn main() {
     }
     let full_messages = serde_json::to_string(&messages).expect("full Spanish catalog");
     let catalog = fingerprint(&full_messages);
+    // Drop tag indentation from the response without joining lines.
     let page = read("index.html")
+        .split_inclusive('\n')
+        .map(|line| {
+            let markup = line.trim_start_matches(' ');
+            if markup.starts_with('<') {
+                markup
+            } else {
+                line
+            }
+        })
+        .collect::<String>()
         .replace("{{script_hash}}", &script)
         .replace("{{settings_hash}}", &settings)
         .replace("{{stylesheet_hash}}", &stylesheet)
