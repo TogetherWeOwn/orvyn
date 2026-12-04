@@ -50,6 +50,7 @@ parts.set("<rar-parity>", ["049112b805304a6ea293b04f", await read(root, "tests/f
 parts.set("<rar-recovery>", ["2d52092be0024b789f4bd12f", await read(root, "tests/fixtures/volume.vol0+6.par2")]);
 parts.set("<dictionary-7z>", ["history.7z", await read(fixture, "unpack/fixtures/history-1024.7z")]);
 parts.set("<rar-literals>", ["mixed.rar", await read(root, "tests/fixtures/mixed.rar")]);
+parts.set("<rar-resume>", ["resume.rar", await read(root, "tests/fixtures/resume.rar")]);
 parts.set("<feed>", ["feed.txt", empty]);
 const earlyZips = [["first.zip", storedZip([["first.txt", Buffer.from("published early")]])],
   ["second.zip", storedZip([["second.txt", Buffer.from("published after verification")]])]];
@@ -2439,6 +2440,21 @@ try {
   const mixedAudit = await api(`/api/audit/${mixed}`);
   assert.ok(mixedAudit.some(({ phase }) => phase === "Direct Unpack"));
   assert.ok(mixedAudit.every(({ phase }) => phase !== "Extracting archives"));
+  assert.deepEqual((await staging.list()).objects, []);
+
+  // The 256 MiB dictionary also carries history across 64 MiB slice boundaries.
+  const resumeObservations = observations.length;
+  const resumed = await add("Resumed RAR", ["rar-resume"], 0);
+  const resumedResult = await finished(resumed);
+  assert.equal(resumedResult.status, "Completed", resumedResult.fail_message);
+  const resumedObject = await bucket.get(`tv/Resumed RAR-${resumed}/resume/payload.bin`);
+  assert.equal(resumedObject.size, 272 * 1024 ** 2);
+  const resumedDigest = createHash("sha256");
+  for await (const chunk of resumedObject.body) resumedDigest.update(chunk);
+  assert.equal(resumedDigest.digest("hex"), "8a206e3582c4282279bf51520bbce0c604e7e23f0669909e660c92f955af1b44");
+  const resumedLogs = observations.slice(resumeObservations);
+  assert.ok(resumedLogs.some((line) => line.includes("route: '/extract-slice'")));
+  assert.ok(resumedLogs.every((line) => !line.includes("route: '/fragments'")));
   assert.deepEqual((await staging.list()).objects, []);
 
   const seven = await add("Large dictionary", ["dictionary-7z"], 0);

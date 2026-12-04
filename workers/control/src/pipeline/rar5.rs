@@ -32,6 +32,8 @@ struct Checkpoint {
     etags: Vec<String>,
     tail: usize,
     finished: bool,
+    #[serde(default)]
+    local_dictionary: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,7 +119,13 @@ impl Pipeline {
                 .write_checkpoint(&format!("{scope}-catalog"), &catalog)
                 .await?;
             context
-                .write_checkpoint(&state_scope(scope), &Checkpoint::default())
+                .write_checkpoint(
+                    &state_scope(scope),
+                    &Checkpoint {
+                        local_dictionary: true,
+                        ..Checkpoint::default()
+                    },
+                )
                 .await?;
             Ok(true)
         })
@@ -205,6 +213,9 @@ pub(crate) async fn extract_rar5_slice(
         return Response::error("Unknown RAR5 slice", 404);
     }
     if cleanup {
+        let storage = state.storage();
+        storage.delete_all().await?;
+        storage.delete_alarm().await?;
         CheckpointPool::discard_all(env, &request.scope).await?;
         return Response::empty();
     }
@@ -215,14 +226,14 @@ pub(crate) async fn extract_rar5_slice(
     let done = crate::meter::deadline_scope(
         request.deadline,
         pipeline.phase("Extracting archives", async |context| {
-            run_slice(context, &request.scope, request.index).await
+            run_slice(context, state, &request.scope, request.index).await
         }),
     )
     .await?;
     Response::from_json(&done)
 }
 
-async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<bool> {
+async fn run_slice(context: &Phase<'_>, runner: &State, scope: &str, index: usize) -> Result<bool> {
     let state_scope = state_scope(scope);
     let mut state: Checkpoint = context.read_checkpoint(&state_scope).await?;
     if index < state.next {
@@ -286,7 +297,13 @@ async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<boo
                 upload
             }
         };
-        let pool = CheckpointPool::new(context.env, scope, state.slots.take())?;
+        let pool = CheckpointPool::new(
+            context.env,
+            scope,
+            state.slots.take(),
+            state.local_dictionary.then_some(runner),
+        )
+        .await?;
         let mut tail = load_tail(context, &state_scope, &state).await?;
         let progress = nzb_unpack::decode_rar5_range(
             &context.store,
@@ -327,7 +344,7 @@ async fn run_slice(context: &Phase<'_>, scope: &str, index: usize) -> Result<boo
             context.store.0.put(key, tail).execute().await?;
         }
         state.progress = Some(progress);
-        state.slots = Some(pool.slots());
+        state.slots = Some(pool.commit().await?);
     }
     state.next += 1;
     // This atomic R2 put commits the dictionary slots and output parts together.
