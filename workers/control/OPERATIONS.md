@@ -206,14 +206,16 @@ publication is on in staging too: set staging control's `R2_S3_ACCOUNT_ID`,
 token scoped to exactly the staging buckets. Use synthetic fixtures and keep
 external integrations disabled.
 
-On a push to `main`, **Rust CI** runs checks and saves the tested build
-directories as the `workers-<SHA>` artifact. Every run runs the full checks;
-no run reuses another run's results or builds. The deploy job takes the
-artifact ID and digest that this run's Rust checks job recorded, confirms the
-artifact belongs to this run and commit, and downloads it by that ID, failing
-on any digest mismatch. In a checkout of that SHA, use the completed run and
-the attempt that built the bundle. Give the staging caller a read-only token
-with Actions access (the job's `GITHUB_TOKEN` when running in Actions). With Wrangler 4.169.0:
+On a push to `main`, **Rust CI** reuses a Worker bundle if a complete PR run
+tested the same Git tree. Otherwise, it runs the full checks and builds a
+bundle. **Rust checks** records the source run, artifact ID, and digest. Its
+summary also records both tree hashes when it reuses a PR bundle. Staging and
+production fetch the exact selected artifact and check its digest. Production
+also verifies the artifact's provenance before deploying it.
+
+In a checkout of the main SHA, use the completed main run and the attempt that
+selected the bundle. Give the staging caller a read-only token with Actions
+access (the job's `GITHUB_TOKEN` when running in Actions). With Wrangler 4.169.0:
 
 ```sh
 receipt=$(bash .github/workflows/ops/fetch-tested-bundle.sh "$REPO" "$SHA" "$RUN_ID" "$BUILD_ATTEMPT")
@@ -228,10 +230,10 @@ wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/c
 ```
 
 The receipt and digest-checked archive are cached under `${XDG_CACHE_HOME:-$HOME/.cache}`
-by repository, SHA, run, and build attempt. The first fetch reads the attempt
-and artifact metadata and downloads one archive. Reuse before expiry makes
-zero GitHub requests. For a pending run, use the workflow completion
-notification and then fetch the tested bundle.
+by repository, SHA, main run, and attempt. The first fetch reads the attempt
+and artifact metadata, then downloads the selection record and the Worker
+bundle. Reuse before expiry makes zero GitHub requests. For a pending run,
+use the workflow completion notification and then fetch the tested bundle.
 
 From a staging Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
@@ -262,10 +264,10 @@ git push origin refs/tags/production-authorized
 ```
 
 Rerun the **Check production release SHA** job and its dependents in the
-original push run. That rerun keeps the Rust job's outputs and deploys the
-staged bundle. Use the workflow completion notification to verify the result.
-A rerun of the Rust job that uploads bytes with a different
-digest requires fresh staging and authorization.
+original push run. That rerun keeps the Rust check's artifact ID and digest
+and deploys the staged bundle. Use the workflow completion notification to
+verify the result. A full workflow rerun can select a different bundle. Stage
+and authorize it again if the digest changes.
 
 To revoke authorization, delete the remote tag first with
 `git push origin --delete production-authorized` and clear both variables.
@@ -276,7 +278,7 @@ Cancel the run as well, then check whether any write completed and follow the
 rollback plan if needed. After a successful release, delete the remote tag and
 clear both variables. Delete your local copy of the tag before creating a new
 one. If the seven-day artifact has expired, revoke authorization, rerun all
-jobs, and repeat staging and release verification using the rebuilt artifact.
+jobs, and repeat staging and release verification using the resulting artifact.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with

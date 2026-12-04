@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import zipfile
 
 
 OPS = Path(__file__).resolve().parent
@@ -23,10 +25,25 @@ ARCHIVE_DIGEST = hashlib.sha256(ARCHIVE).hexdigest()
 
 
 def mock_fetch(args, state):
-    endpoint = args[1]
+    endpoint = args[-1]
     with (state / "github-calls").open("a") as log:
         log.write(endpoint + "\n")
     mode = (state / "fetch-mode").read_text()
+    reused = mode in ("reused", "selection-mismatch", "reused-digest-mismatch")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as selection:
+        # Metadata and download are served by separate mock processes.
+        selection.writestr(zipfile.ZipInfo("tested-worker-bundle.json"), json.dumps({
+            "sha": SHA, "run": 456, "attempt": 2 if mode == "selection-mismatch" else 1,
+            "source_run": 789, "artifact": 123,
+            "digest": DIGEST if mode == "reused-digest-mismatch" else ARCHIVE_DIGEST,
+        }))
+    selection_zip = archive.getvalue()
+    artifact = {
+        "id": 123, "name": f"workers-{SHA}", "digest": f"sha256:{ARCHIVE_DIGEST}",
+        "workflow_run": {"id": 789 if reused else 456, "head_sha": SHA}, "expired": False,
+        "created_at": "2026-01-01T11:00:00Z", "expires_at": "2099-01-01T00:00:00Z",
+    }
     if "/attempts/" in endpoint:
         print(json.dumps({
             "id": 456, "run_attempt": int(endpoint.split("/")[-1]), "head_sha": SHA,
@@ -36,12 +53,18 @@ def mock_fetch(args, state):
         }))
     elif "/runs/456/artifacts?" in endpoint:
         created_at = {"old-attempt": "2026-01-01T09:00:00Z", "later-attempt": "2026-01-01T13:00:00Z"}
-        print(json.dumps({"artifacts": [{
-            "id": 123, "name": f"workers-{SHA}", "digest": f"sha256:{ARCHIVE_DIGEST}",
-            "workflow_run": {"id": 456, "head_sha": SHA}, "expired": False,
-            "created_at": created_at.get(mode, "2026-01-01T11:00:00Z"),
-            "expires_at": "2099-01-01T00:00:00Z",
-        }]}))
+        listed = artifact | {"created_at": created_at.get(mode, artifact["created_at"])}
+        if reused:
+            listed = artifact | {
+                "id": 234, "name": "tested-worker-bundle-1",
+                "digest": f"sha256:{hashlib.sha256(selection_zip).hexdigest()}",
+                "workflow_run": {"id": 456, "head_sha": SHA},
+            }
+        print(json.dumps([{"artifacts": [listed]}]))
+    elif endpoint == "repos/owner/repo/actions/artifacts/234/zip":
+        sys.stdout.buffer.write(selection_zip)
+    elif endpoint == "repos/owner/repo/actions/artifacts/123":
+        print(json.dumps(artifact))
     elif endpoint == "repos/owner/repo/actions/artifacts/123/zip":
         sys.stdout.buffer.write(b"bad download" if mode == "bad-digest" else ARCHIVE)
     else:
@@ -96,7 +119,7 @@ def mock_command(command, args):
             print(json.dumps(result))
         elif args == ["api", "repos/owner/repo/actions/artifacts/123"]:
             print(json.dumps({
-                "name": f"workers-{SHA}", "digest": f"sha256:{DIGEST}", "expired": False,
+                "name": f"workers-{SHA}-1", "digest": f"sha256:{DIGEST}", "expired": False,
                 "workflow_run": {"id": 456, "head_sha": SHA},
             }))
         else:
@@ -141,10 +164,10 @@ class ProductionAuthorization(unittest.TestCase):
             "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "456",
             "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_STEP_SUMMARY": str(self.state / "summary"), "ARTIFACT_ID": "123",
-            "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
+            "ARTIFACT_RUN_ID": "456", "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
             "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
             "R2_S3_ACCESS_KEY_ID": "mock-key", "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
-            "WEB_ANALYTICS_SITE_TOKEN": "0123456789abcdef0123456789abcdef",
+            "WEB_ANALYTICS_SITE_TOKEN": "0" * 31 + "f",
         }
         for name in ("dirname", "mktemp", "jq"):
             self.env[f"MOCK_REAL_{name.upper()}"] = shutil.which(name)
@@ -296,6 +319,22 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(calls), call_count)
                 self.assertFalse(list((self.state / "cache").rglob("receipt.json")))
+
+    def test_staging_uses_the_main_attempts_exact_reused_bundle(self):
+        result, calls = self.fetch_bundle("reused")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt["run"], receipt["source_run"], receipt["artifact"]), (456, 789, 123))
+        self.assertEqual(receipt["digest"], ARCHIVE_DIGEST)
+        self.assertEqual(calls[-1], "repos/owner/repo/actions/artifacts/123/zip")
+        self.assertEqual(self.fetch_bundle("reused")[1], [])
+
+    def test_staging_rejects_mismatched_selection_attempt_or_bundle_digest(self):
+        for mode in ("selection-mismatch", "reused-digest-mismatch"):
+            with self.subTest(mode=mode):
+                result, calls = self.fetch_bundle(mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("repos/owner/repo/actions/artifacts/123/zip", calls)
 
 
 if __name__ == "__main__":
