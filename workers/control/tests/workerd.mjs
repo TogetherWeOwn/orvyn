@@ -643,6 +643,8 @@ async function compose(request, url) {
   throw new Error(`unexpected composed upload request ${request.method}`);
 }
 
+const egressProbes = [];
+let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "early-par2-reads.example.net") {
@@ -661,6 +663,15 @@ async function outbound(request) {
       return new Response(null, { status: 503 });
     }
     return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "www.cloudflare.com") {
+    assert.equal(url.href, "https://www.cloudflare.com/robots.txt");
+    assert.equal(request.method, "HEAD");
+    assert.equal(request.headers.get("authorization"), null);
+    assert.equal(request.headers.get("x-api-key"), null);
+    assert.equal(request.headers.get("cf-access-jwt-assertion"), null);
+    egressProbes.push(request.method);
+    return new Response(null, { status: egressProbeStatus });
   }
   if (url.hostname === "cloudflare-dns.com" && url.searchParams.get("name") === "network-selftest.example.net") {
     const type = url.searchParams.get("type");
@@ -1760,6 +1771,28 @@ try {
   assert.equal((await protectedRequest("/api/jobs", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "admin-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api?mode=status&name=orphans", { subject: "operator-fixture" })).status, 403);
+
+  const probePath = "/api/admin/egress-probe";
+  const probeAdmin = { subject: "admin-fixture" };
+  assert.equal((await protectedRequest(probePath)).status, 401);
+  assert.equal((await protectedRequest(probePath, { ...probeAdmin, apiKey: "" })).status, 401);
+  assert.equal((await protectedRequest(probePath, { subject: "operator-fixture" })).status, 403);
+  assert.equal((await protectedRequest(probePath, { ...probeAdmin, method: "POST" })).status, 405);
+  assert.deepEqual(egressProbes, []);
+  const probeRefs = new Set();
+  for (const [upstream, status, outcome] of [[200, 200, "success"], [503, 502, "upstream_error"]]) {
+    egressProbeStatus = upstream;
+    const response = await protectedRequest(probePath + "?target=https://ignored.example", probeAdmin);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const { egress_ref: ref } = await response.json();
+    assert.match(ref, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+    probeRefs.add(ref);
+    await until(() => observations.some((line) => [ref, "service: 'egress'", "route: 'probe'",
+      `status: ${upstream}`, `outcome: '${outcome}'`, "duration_ms:"].every((field) => line.includes(field))));
+  }
+  assert.equal(probeRefs.size, 2);
+  assert.deepEqual(egressProbes, ["HEAD", "HEAD"]);
 
   const discovery = await api("/api?mode=auth");
   assert.equal(discovery.auth, "apikey");

@@ -265,6 +265,12 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     ) {
         return failure("Credential or Access role does not allow this action", 403);
     }
+    if path == "/api/admin/egress-probe" {
+        return match method {
+            Method::Get => crate::outbound::probe_egress(env).await,
+            _ => failure("Unsupported method", 405),
+        };
+    }
     let entry = if let Some(action) = permissions::audit_action(method.clone(), path, &params) {
         Some(
             route_io(

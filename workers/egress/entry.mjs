@@ -18,9 +18,28 @@ export class Transport extends WorkerEntrypoint {
 
 export class Egress extends WorkerEntrypoint {
   send(request) {
-    new Relay().validate(request);
+    return this.#send(request, crypto.randomUUID(), "send");
+  }
+
+  async probe() {
+    const ref = crypto.randomUUID();
+    const request = new Request("https://www.cloudflare.com/robots.txt", {
+      method: "HEAD",
+      redirect: "manual",
+    });
+    const response = await this.#send(request, ref, "probe").catch(() => null);
+    return Response.json({ egress_ref: ref }, { status: response?.ok ? 200 : 502 });
+  }
+
+  #send(request, ref, route) {
+    const started = Date.now();
     return tracing.enterSpan("outbound.fetch", async (span) => {
+      let status = 400;
+      let outcome = "invalid_request";
       try {
+        new Relay().validate(request);
+        status = 502;
+        outcome = "transport_error";
         // Bump the loader ID when the transport source or settings change.
         const worker = this.env.TRANSPORT.get("egress-http-v1", () => ({
           compatibilityDate: "2026-04-01",
@@ -28,11 +47,24 @@ export class Egress extends WorkerEntrypoint {
           modules: { "transport.js": transport },
         }));
         const response = await worker.getEntrypoint("Transport").send(request);
-        span.setAttribute("http.response.status_code", response.status);
+        status = response.status;
+        outcome = status >= 400 ? "upstream_error" : "success";
         return response;
       } catch {
-        span.setAttribute("error.type", "egress_request_failed");
-        throw new Error("egress request failed");
+        const invalid = outcome === "invalid_request";
+        span.setAttribute("error.type", invalid ? "invalid_egress_request" : "egress_request_failed");
+        throw new Error(invalid ? "invalid egress request" : "egress request failed");
+      } finally {
+        span.setAttribute("request.id", ref);
+        span.setAttribute("http.response.status_code", status);
+        console.log({
+          ref,
+          service: "egress",
+          route,
+          status,
+          outcome,
+          duration_ms: Math.max(0, Date.now() - started),
+        });
       }
     });
   }
