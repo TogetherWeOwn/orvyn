@@ -9,9 +9,18 @@ import sys
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 FULL_JOBS = {
-    "Rust checks", "Full suite / Rust and WebAssembly",
-    "Full suite / Worker smoke tests", "Dependency audit",
+    "Rust checks", "Dependency audit",
+    "Full suite / Native Rust",
+    "Full suite / WebAssembly build and lint",
+    "Full suite / WebAssembly tests",
+    "Full suite / Control / Build Worker component",
+    "Full suite / Archive / Build Worker component",
+    "Full suite / Articles, PAR2 and egress / Build Worker component",
+    "Full suite / Worker smoke (queue)",
+    "Full suite / Worker smoke (archives)",
+    "Full suite / Worker smoke (operations) and bundle",
 }
+BUNDLE_JOB = "Full suite / Worker smoke (operations) and bundle"
 
 
 def api(endpoint):
@@ -61,7 +70,7 @@ def complete_attempt(run):
               if job["run_attempt"] == attempt and job["conclusion"] == "success"}
     return FULL_JOBS <= passed.keys() and any(
         step["name"] == "Save tested Worker builds" and step["conclusion"] == "success"
-        for step in passed["Full suite / Worker smoke tests"]["steps"]
+        for step in passed[BUNDLE_JOB]["steps"]
     )
 
 

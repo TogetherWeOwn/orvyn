@@ -4,9 +4,9 @@ on:
   workflow_call:
     outputs:
       artifact:
-        value: ${{ jobs.workers.outputs.artifact }}
+        value: ${{ jobs.bundle.outputs.artifact }}
       digest:
-        value: ${{ jobs.workers.outputs.digest }}
+        value: ${{ jobs.bundle.outputs.digest }}
 
 permissions:
   contents: read
@@ -18,9 +18,9 @@ env:
 
 jobs:
   checks:
-    name: Rust and WebAssembly
+    name: Native Rust
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
       # PR attempts are evidence for main. Restore build caches only on main,
       # because earlier PR revisions can write entries in the same PR scope.
       - name: Restore dependency builds
@@ -47,6 +47,27 @@ jobs:
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo +stable test --workspace --locked
+
+  wasm:
+    name: WebAssembly build and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
+      # PR attempts are evidence for main. Restore build caches only on main,
+      # because earlier PR revisions can write entries in the same PR scope.
+      - name: Restore dependency builds
+        if: github.ref == 'refs/heads/main'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and lint Workers
         env:
           RUSTFLAGS: -C target-feature=+simd128
@@ -55,6 +76,27 @@ jobs:
           cargo +stable clippy -p nzb-control-worker --features archive-worker --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable clippy -p nzb-control-worker --features articles-worker --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable build --workspace --release --target wasm32-unknown-unknown --locked
+
+  wasm-tests:
+    name: WebAssembly tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      # PR attempts are evidence for main. Restore build caches only on main,
+      # because earlier PR revisions can write entries in the same PR scope.
+      - name: Restore dependency builds
+        if: github.ref == 'refs/heads/main'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wasm-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Set up Node for WebAssembly Promise Integration
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
@@ -89,10 +131,48 @@ jobs:
           cargo +stable test -p nzb-par2 --lib --target wasm32-unknown-unknown --locked
           cargo +stable test -p nzb-unpack --lib --target wasm32-unknown-unknown --locked
 
-  workers:
-    name: Worker smoke tests
+  control:
+    name: Control
+    uses: ./.github/workflows/worker-build.yml
+    with:
+      component: control
+
+  archive:
+    name: Archive
+    uses: ./.github/workflows/worker-build.yml
+    with:
+      component: archive
+
+  services:
+    name: Articles, PAR2 and egress
+    uses: ./.github/workflows/worker-build.yml
+    with:
+      component: services
+
+  smoke:
+    name: Worker smoke (${{ matrix.shard }})
+    needs: [control, archive, services]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [queue, archives]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/workerd-smoke
+        with:
+          component-ids: ${{ format('{0},{1},{2}', needs.control.outputs.artifact, needs.archive.outputs.artifact, needs.services.outputs.artifact) }}
+          shard: ${{ matrix.shard }}
+
+  bundle:
+    name: Worker smoke (operations) and bundle
+    needs: [control, archive, services]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       artifact: ${{ steps.save.outputs.artifact-id }}
       digest: ${{ steps.save.outputs.artifact-digest }}
@@ -101,64 +181,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-      - name: Set up sccache
-        if: github.ref == 'refs/heads/main'
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - name: Enable the main compiler cache
-        if: github.ref == 'refs/heads/main'
-        run: |
-          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
-          echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
-      # PR attempts are evidence for main. Restore build caches only on main,
-      # because earlier PR revisions can write entries in the same PR scope.
-      - name: Restore dependency builds
-        if: github.ref == 'refs/heads/main'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/workerd-smoke
         with:
-          shared-key: rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Restore worker-build
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/worker-build
-          key: worker-build-${{ runner.os }}-0.9.0
-      - name: Restore Wrangler
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm/_npx
-          key: wrangler-${{ runner.os }}-4.169.0
-      - name: Install worker-build
-        run: |
-          tool_root="$RUNNER_TEMP/worker-build"
-          test -x "$tool_root/bin/worker-build" ||
-            cargo +stable install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
-          echo "$tool_root/bin" >> "$GITHUB_PATH"
-      - name: Build workerd fixtures
-        env:
-          RUSTFLAGS: -C target-feature=+simd128
-        run: |
-          bash workers/control/build-control.sh
-          wc -c workers/control/{build,archive-build}/index_bg.wasm
-          test "$(wc -c < workers/control/build/index_bg.wasm)" -le 5000000
-          worker-build workers/control --profile articles --out-dir articles-build --features articles-worker
-          wc -c workers/control/articles-build/index_bg.wasm
-          # Article module budget: 1 MiB (revised from 1,000,000 B; hybrid post-quantum TLS adds ~25 KB).
-          test "$(wc -c < workers/control/articles-build/index_bg.wasm)" -le 1048576
-          worker-build workers/par2-repair --release --no-opt
-          worker-build workers/egress --release --no-opt
-      - name: Set up Node for workerd
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: '24'
-      - name: Run queue, archive, and integration smoke tests
-        run: |
-          # shellcheck disable=SC2016
-          npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
+          component-ids: ${{ format('{0},{1},{2}', needs.control.outputs.artifact, needs.archive.outputs.artifact, needs.services.outputs.artifact) }}
+          shard: operations
       - name: Save tested Worker builds
         id: save
         if: >-

@@ -35,9 +35,8 @@ ENDPOINTS = {
     "actions/runs/123/attempts/2/jobs?per_page=30": {
         "jobs": [{"name": name, "run_attempt": 2, "conclusion": "success",
                   "steps": [{"name": "Save tested Worker builds", "conclusion": "success"}]
-                  if name == "Full suite / Worker smoke tests" else []}
-                 for name in ("Rust checks", "Full suite / Rust and WebAssembly",
-                              "Full suite / Worker smoke tests", "Dependency audit")],
+                  if name == MODULE["BUNDLE_JOB"] else []}
+                 for name in sorted(MODULE["FULL_JOBS"])],
     },
 }
 
@@ -68,17 +67,21 @@ class TestedPullRequestBundle(unittest.TestCase):
         self.assertIsNone(OPS["bundle"](MAIN))
 
     def test_failed_skipped_or_previously_run_jobs_are_insufficient(self):
-        job = self.endpoints["actions/runs/123/attempts/2/jobs?per_page=30"]["jobs"][1]
-        for conclusion in ("skipped", "failure", "cancelled"):
-            with self.subTest(conclusion=conclusion):
-                job["conclusion"] = conclusion
+        jobs = self.endpoints["actions/runs/123/attempts/2/jobs?per_page=30"]["jobs"]
+        for job in jobs:
+            for conclusion in ("skipped", "failure", "cancelled"):
+                with self.subTest(job=job["name"], conclusion=conclusion):
+                    job["conclusion"] = conclusion
+                    self.assertIsNone(OPS["bundle"](MAIN))
+            job.update(conclusion="success", run_attempt=1)
+            with self.subTest(job=job["name"], attempt=1):
                 self.assertIsNone(OPS["bundle"](MAIN))
-        job.update(conclusion="success", run_attempt=1)
-        self.assertIsNone(OPS["bundle"](MAIN))
+            job["run_attempt"] = 2
 
     def test_skipped_upload_requires_a_full_run(self):
-        smoke = self.endpoints["actions/runs/123/attempts/2/jobs?per_page=30"]["jobs"][2]
-        smoke["steps"][0]["conclusion"] = "skipped"
+        jobs = self.endpoints["actions/runs/123/attempts/2/jobs?per_page=30"]["jobs"]
+        bundle_job = next(job for job in jobs if job["name"] == MODULE["BUNDLE_JOB"])
+        bundle_job["steps"][0]["conclusion"] = "skipped"
         self.assertIsNone(OPS["bundle"](MAIN))
 
     def test_fork_and_expired_artifact_require_a_full_run(self):

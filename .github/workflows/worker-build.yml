@@ -1,0 +1,105 @@
+name: Build a Worker component
+
+on:
+  workflow_call:
+    inputs:
+      component:
+        required: true
+        type: string
+    outputs:
+      artifact:
+        value: ${{ jobs.component.outputs.artifact }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  component:
+    name: Build Worker component
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - name: Set up sccache
+        if: github.ref == 'refs/heads/main'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Enable the main compiler cache
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
+          echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
+      # PR attempts are evidence for main. Restore build caches only on main,
+      # because earlier PR revisions can write entries in the same PR scope.
+      - name: Restore dependency builds
+        if: github.ref == 'refs/heads/main'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: worker-${{ inputs.component }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore worker-build
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-0.9.0
+      - name: Install worker-build
+        run: |
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo +stable install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
+          echo "$tool_root/bin" >> "$GITHUB_PATH"
+      - name: Build and collect the component
+        working-directory: workers
+        env:
+          COMPONENT: ${{ inputs.component }}
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          case "$COMPONENT" in
+            control)
+              worker-build control --profile control
+              wc -c control/build/index_bg.wasm
+              test "$(wc -c < control/build/index_bg.wasm)" -le 5000000
+              files=(control/build control/ui/app.css control/ui/app.js control/ui/es.json)
+              ;;
+            archive)
+              worker-build control --profile control --out-dir archive-build --features archive-worker
+              wc -c control/archive-build/index_bg.wasm
+              files=(control/archive-build)
+              ;;
+            services)
+              worker-build control --profile articles --out-dir articles-build --features articles-worker
+              wc -c control/articles-build/index_bg.wasm
+              # Article module budget: 1 MiB.
+              test "$(wc -c < control/articles-build/index_bg.wasm)" -le 1048576
+              worker-build par2-repair --release --no-opt
+              worker-build egress --release --no-opt
+              files=(control/articles-build par2-repair/build egress/build)
+              ;;
+            *)
+              echo "::error::Unknown Worker component $COMPONENT"
+              exit 1
+              ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/worker-component"
+          cp -a --parents "${files[@]}" "$RUNNER_TEMP/worker-component/"
+      - name: Upload Worker component
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: worker-component-${{ github.run_attempt }}-${{ inputs.component }}
+          path: ${{ runner.temp }}/worker-component/
+          if-no-files-found: error
+          retention-days: 7
