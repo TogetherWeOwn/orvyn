@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use crate::PAGE_BYTES;
 
 pub const FRAGMENT_BYTES: usize = 4 * 1024;
@@ -8,6 +6,8 @@ const FRAGMENTS_PER_PAGE: usize = PAGE_BYTES / FRAGMENT_BYTES;
 const CACHE_FRAGMENTS: usize = 16 * 1024 * 1024 / FRAGMENT_BYTES;
 const NO_SLOT: u16 = u16::MAX;
 const FREED: usize = usize::MAX;
+const READ: u8 = 1;
+const PINNED: u8 = 2;
 
 pub(crate) enum Operation {
     Literals {
@@ -30,9 +30,10 @@ pub(crate) enum Operation {
 pub(crate) struct History {
     pub(crate) operations: Vec<Operation>,
     pub(crate) literals: Vec<u8>,
-    pub(crate) reads: BTreeSet<usize>,
+    pub(crate) reads: Vec<usize>,
     // Cached fragments that queued operations read.
-    pub(crate) pinned: BTreeSet<usize>,
+    pinned: Vec<usize>,
+    marks: Vec<u8>,
     pub(crate) pending_bytes: usize,
     fragments: Vec<Fragment>,
     slots: Vec<u16>,
@@ -52,8 +53,9 @@ impl History {
         Self {
             operations: Vec::new(),
             literals: Vec::new(),
-            reads: BTreeSet::new(),
-            pinned: BTreeSet::new(),
+            reads: Vec::new(),
+            pinned: Vec::new(),
+            marks: vec![0; pages * FRAGMENTS_PER_PAGE],
             pending_bytes: 0,
             fragments: Vec::new(),
             slots: vec![NO_SLOT; pages * FRAGMENTS_PER_PAGE],
@@ -103,6 +105,31 @@ impl History {
             .then_some(fragment.bytes.as_slice())
     }
 
+    pub(crate) fn queued(&self, index: usize) -> bool {
+        self.marks[index] != 0
+    }
+
+    pub(crate) fn queued_count(&self) -> usize {
+        self.reads.len() + self.pinned.len()
+    }
+
+    pub(crate) fn queue_read(&mut self, index: usize) {
+        self.marks[index] = READ;
+        self.reads.push(index);
+    }
+
+    pub(crate) fn pin(&mut self, index: usize) {
+        self.marks[index] = PINNED;
+        self.pinned.push(index);
+    }
+
+    pub(crate) fn clear_queue(&mut self, mut reads: Vec<usize>) {
+        for index in reads.drain(..).chain(self.pinned.drain(..)) {
+            self.marks[index] = 0;
+        }
+        self.reads = reads;
+    }
+
     pub(crate) fn remember(&mut self, index: usize, bytes: Vec<u8>) {
         let generation = self.generations[index / FRAGMENTS_PER_PAGE];
         let fragment = Fragment {
@@ -119,7 +146,12 @@ impl History {
         }
         let mut slot = self.next_slot;
         // At most MAX_FRAGMENTS are pinned and CACHE_FRAGMENTS is larger.
-        while slot < self.fragments.len() && self.pinned.contains(&self.fragments[slot].index) {
+        while slot < self.fragments.len()
+            && self
+                .marks
+                .get(self.fragments[slot].index)
+                .is_some_and(|&mark| mark == PINNED)
+        {
             slot = (slot + 1) % CACHE_FRAGMENTS;
         }
         if slot == self.fragments.len() {
@@ -140,6 +172,7 @@ impl History {
         self.literals.clear();
         self.reads.clear();
         self.pinned.clear();
+        self.marks.fill(0);
         self.pending_bytes = 0;
         self.fragments.clear();
         self.slots.fill(NO_SLOT);

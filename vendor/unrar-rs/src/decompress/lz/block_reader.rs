@@ -16,6 +16,8 @@
 
 use std::fmt;
 
+use super::huffman::HuffmanTable;
+
 /// Readable bytes required after the logical block for one complete symbol.
 pub const LOOKAHEAD_BYTES: usize = 32;
 
@@ -306,6 +308,86 @@ impl<'a> BlockReader<'a> {
         let value = self.peek_bits(count);
         self.advance(count as usize);
         value
+    }
+
+    /// Eight-bit symbols keep the same bit offset across the run, so update
+    /// the bit accumulator only once after the last complete quad.
+    #[inline(always)]
+    pub(super) fn take_byte_literals(&mut self, table: &HuffmanTable, out: &mut [u8]) -> usize {
+        let count = out
+            .len()
+            .min(self.end_bit.saturating_sub(self.position) / 8);
+        let start = self.position >> 3;
+        let shift = self.position & 7;
+        let out = &mut out[..count];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let mut read = self.take_literal_vectors(table, out, start, shift);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let mut read = 0;
+        for dest in out[read..].chunks_exact_mut(4) {
+            let byte = start + read;
+            self.debug_check_load(byte, 5);
+            // SAFETY: the four logical input bytes fit before end_bit, and
+            // the constructor requires readable lookahead beyond end_bit.
+            let word = unsafe {
+                (load_be_u32(self.data, byte) << shift)
+                    | (u32::from(*self.data.get_unchecked(byte + 4)) >> (8 - shift))
+            };
+            let Some(literals) = table.literal_quad(word) else {
+                break;
+            };
+            dest.copy_from_slice(&literals);
+            read += 4;
+        }
+        if read != 0 {
+            self.advance(read * 8);
+        }
+        read
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    fn take_literal_vectors(
+        &self,
+        table: &HuffmanTable,
+        out: &mut [u8],
+        start: usize,
+        shift: usize,
+    ) -> usize {
+        use std::arch::wasm32::*;
+
+        let Some(ranges) = table.literal_ranges() else {
+            return 0;
+        };
+        let mut read = 0;
+        for dest in out.chunks_exact_mut(16) {
+            let byte = start + read;
+            self.debug_check_load(byte, 17);
+            // SAFETY: the loop only visits complete vectors of logical
+            // bytes. The constructor guarantees the additional byte.
+            let input = unsafe {
+                let source = self.data.as_ptr().add(byte);
+                let current = v128_load(source.cast());
+                if shift == 0 {
+                    current
+                } else {
+                    let next = v128_load(source.add(1).cast());
+                    v128_or(
+                        u8x16_shl(current, shift as u32),
+                        u8x16_shr(next, 8 - shift as u32),
+                    )
+                }
+            };
+            let (literals, valid) = ranges.decode(input);
+            // SAFETY: dest holds 16 bytes. Only the valid prefix is exposed
+            // to the caller. Subsequent decoding overwrites the rest.
+            unsafe { v128_store(dest.as_mut_ptr().cast(), literals) };
+            read += valid;
+            if valid != 16 {
+                break;
+            }
+        }
+        read
     }
 
     /// Read and consume 16 MSB-first bits.
@@ -604,7 +686,8 @@ unsafe fn load_be_u64(data: &[u8], byte: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockReader, BlockReaderError, LOOKAHEAD_BYTES};
+    use super::{BlockReader, BlockReaderError, HuffmanTable, LOOKAHEAD_BYTES};
+    use crate::decompress::lz::huffman::HUFF_NC;
 
     fn with_guard(mut data: Vec<u8>) -> Vec<u8> {
         data.resize(data.len() + LOOKAHEAD_BYTES, 0);
@@ -617,6 +700,36 @@ mod tests {
             value = (value << 1) | u64::from((data[bit / 8] >> (7 - bit % 8)) & 1);
         }
         value
+    }
+
+    #[test]
+    fn byte_literals_preserve_unaligned_codes_and_stop_before_a_longer_code() {
+        let mut lengths = [0; HUFF_NC];
+        lengths[..256].fill(8);
+        lengths[100] = 9;
+        lengths[256] = 9;
+        let table = HuffmanTable::build(&lengths).unwrap();
+        let codes = (85u8..105).chain([255, 0, 0, 0]).collect::<Vec<_>>();
+        let literals = (85u8..100).chain(101..106).collect::<Vec<_>>();
+        for shift in 0..8 {
+            let mut input = vec![0; codes.len() + 1];
+            for (index, &code) in codes.iter().enumerate() {
+                input[index] |= code >> shift;
+                input[index + 1] = ((u16::from(code) << (8 - shift)) & 255) as u8;
+            }
+            let input = with_guard(input);
+            let mut reader = BlockReader::new(&input, shift, shift + codes.len() * 8).unwrap();
+            let mut output = [0; 24];
+            assert_eq!(reader.take_byte_literals(&table, &mut output), 20);
+            assert_eq!(&output[..20], literals);
+            assert_eq!(reader.position(), shift + 20 * 8);
+            assert_eq!(reader.take_byte_literals(&table, &mut output), 0);
+            assert_eq!(reader.position(), shift + 20 * 8);
+
+            let mut short = BlockReader::new(&input, shift, shift + 31).unwrap();
+            assert_eq!(short.take_byte_literals(&table, &mut output), 0);
+            assert_eq!(short.position(), shift);
+        }
     }
 
     #[test]
