@@ -21,7 +21,8 @@ PR = {"number": 42, "merged_at": "2026-12-04T12:00:00Z", "merge_commit_sha": MAI
 RUN = {"id": 123, "event": "pull_request", "path": ".github/workflows/ci.yml",
        "head_sha": HEAD, "head_branch": "topic", "head_repository": REPO,
        "status": "completed", "conclusion": "success", "run_attempt": 2,
-       "referenced_workflows": [{"path": f"{SLUG}/.github/workflows/rust-checks.yml@{MERGE}", "sha": MERGE}]}
+       "referenced_workflows": [{"path": f"{SLUG}/.github/workflows/rust-checks.yml@{MERGE}",
+                                 "sha": MERGE, "ref": "refs/pull/42/merge"}]}
 ARTIFACT = {"id": 456, "name": NAME, "expired": False, "digest": DIGEST,
             "workflow_run": {"id": 123, "head_sha": HEAD, "repository_id": 100, "head_repository_id": 100}}
 ENDPOINTS = {
@@ -32,7 +33,9 @@ ENDPOINTS = {
     f"git/commits/{MERGE}": {"parents": [{"sha": "f" * 40}, {"sha": HEAD}], "tree": {"sha": TREE}},
     f"actions/runs/123/artifacts?name={NAME}&per_page=30": {"artifacts": [ARTIFACT]},
     "actions/runs/123/attempts/2/jobs?per_page=30": {
-        "jobs": [{"name": name, "run_attempt": 2, "conclusion": "success"}
+        "jobs": [{"name": name, "run_attempt": 2, "conclusion": "success",
+                  "steps": [{"name": "Save tested Worker builds", "conclusion": "success"}]
+                  if name == "Full suite / Worker smoke tests" else []}
                  for name in ("Rust checks", "Full suite / Rust and WebAssembly",
                               "Full suite / Worker smoke tests", "Dependency audit")],
     },
@@ -60,7 +63,8 @@ class TestedPullRequestBundle(unittest.TestCase):
         commit["tree"]["sha"] = "0" * 40
         self.assertIsNone(OPS["bundle"](MAIN))
         commit["tree"]["sha"] = TREE
-        self.endpoints["actions/runs/123/attempts/2"]["referenced_workflows"] = []
+        # A reusable workflow loaded from some other ref is not this PR checkout.
+        self.endpoints["actions/runs/123/attempts/2"]["referenced_workflows"][0]["ref"] = "refs/heads/topic"
         self.assertIsNone(OPS["bundle"](MAIN))
 
     def test_failed_skipped_or_previously_run_jobs_are_insufficient(self):
@@ -70,6 +74,11 @@ class TestedPullRequestBundle(unittest.TestCase):
                 job["conclusion"] = conclusion
                 self.assertIsNone(OPS["bundle"](MAIN))
         job.update(conclusion="success", run_attempt=1)
+        self.assertIsNone(OPS["bundle"](MAIN))
+
+    def test_skipped_upload_requires_a_full_run(self):
+        smoke = self.endpoints["actions/runs/123/attempts/2/jobs?per_page=30"]["jobs"][2]
+        smoke["steps"][0]["conclusion"] = "skipped"
         self.assertIsNone(OPS["bundle"](MAIN))
 
     def test_fork_and_expired_artifact_require_a_full_run(self):

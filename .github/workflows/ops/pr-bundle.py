@@ -44,7 +44,8 @@ def tested_commit(run, pr, tree, repo_id, repo):
     prefix = f"{repo}/.github/workflows/rust-checks.yml@"
     for workflow in run["referenced_workflows"]:
         sha = workflow["sha"]
-        if not SHA.fullmatch(sha) or workflow["path"] != prefix + sha:
+        if (not SHA.fullmatch(sha) or workflow["path"] != prefix + sha
+                or workflow.get("ref") != f"refs/pull/{pr['number']}/merge"):
             continue
         commit = api(f"git/commits/{sha}")
         parents = commit["parents"]
@@ -56,9 +57,12 @@ def tested_commit(run, pr, tree, repo_id, repo):
 def complete_attempt(run):
     attempt = run["run_attempt"]
     jobs = api(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=30")["jobs"]
-    passed = {job["name"] for job in jobs
+    passed = {job["name"]: job for job in jobs
               if job["run_attempt"] == attempt and job["conclusion"] == "success"}
-    return FULL_JOBS <= passed
+    return FULL_JOBS <= passed.keys() and any(
+        step["name"] == "Save tested Worker builds" and step["conclusion"] == "success"
+        for step in passed["Full suite / Worker smoke tests"]["steps"]
+    )
 
 
 def valid_artifact(artifact, name, run, repo_id):

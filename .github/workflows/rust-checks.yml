@@ -29,7 +29,10 @@ jobs:
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      # PR attempts are evidence for main. Restore build caches only on main,
+      # because earlier PR revisions can write entries in the same PR scope.
       - name: Restore dependency builds
+        if: github.ref == 'refs/heads/main'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-checks
@@ -61,6 +64,7 @@ jobs:
           version=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/^version = "\(.*\)"$/\1/p; }' Cargo.lock)
           echo "archive=wasm-bindgen-${version}-x86_64-unknown-linux-musl" >> "$GITHUB_OUTPUT"
       - name: Restore the WebAssembly test runner
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/${{ steps.bindgen.outputs.archive }}
@@ -88,8 +92,6 @@ jobs:
     name: Worker smoke tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      SCCACHE_GHA_ENABLED: 'true'
     outputs:
       artifact: ${{ steps.save.outputs.artifact-id }}
       digest: ${{ steps.save.outputs.artifact-digest }}
@@ -101,32 +103,44 @@ jobs:
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
       - name: Set up sccache
+        if: github.ref == 'refs/heads/main'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Enable the main compiler cache
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
+          echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
+      # PR attempts are evidence for main. Restore build caches only on main,
+      # because earlier PR revisions can write entries in the same PR scope.
       - name: Restore dependency builds
+        if: github.ref == 'refs/heads/main'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Restore worker-build
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/worker-build
           key: worker-build-${{ runner.os }}-0.9.0
       - name: Restore Wrangler
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm/_npx
           key: wrangler-${{ runner.os }}-4.169.0
+      - name: Install worker-build
+        run: |
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo +stable install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
+          echo "$tool_root/bin" >> "$GITHUB_PATH"
       - name: Build workerd fixtures
         env:
           RUSTFLAGS: -C target-feature=+simd128
         run: |
-          tool_root="$RUNNER_TEMP/worker-build"
-          test -x "$tool_root/bin/worker-build" ||
-            cargo +stable install --locked worker-build --version 0.9.0 --root "$tool_root"
-          export PATH="$tool_root/bin:$PATH"
           worker-build workers/control --release
           worker-build workers/control --profile articles --out-dir articles-build --features articles-worker
           wc -c workers/control/articles-build/index_bg.wasm
