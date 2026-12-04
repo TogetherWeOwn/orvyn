@@ -185,7 +185,7 @@ struct StepRequest {
     #[serde(default)]
     share: u32,
     #[serde(default)]
-    provider_slot: Option<usize>,
+    local_provider: bool,
 }
 
 impl StepRequest {
@@ -206,7 +206,7 @@ impl StepRequest {
                 damage_check: self.damage_check,
                 missing_allowance: self.missing_allowance,
                 share: lanes as u32,
-                provider_slot: None,
+                local_provider: false,
             })
             .collect()
     }
@@ -720,7 +720,7 @@ impl Pipeline {
                             concurrent,
                             download_only,
                             request.share,
-                            request.provider_slot,
+                            request.local_provider,
                         ),
                         stored,
                     )
@@ -906,7 +906,7 @@ impl Pipeline {
         parts: std::ops::Range<u16>,
         multipart: (&str, &mut String),
         (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
-        (concurrent, download_only, share, provider_slot): (bool, bool, u32, Option<usize>),
+        (concurrent, download_only, share, local_provider): (bool, bool, u32, bool),
         stored: Option<DownloadCheckpoint<'static>>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
@@ -944,10 +944,10 @@ impl Pipeline {
             file,
             settings,
             (receipt.cursor.clone(), prior, receipt.digest.clone()),
-            (concurrent, share, provider_slot),
+            (concurrent, share, local_provider),
         )?;
-        let lane_reads_here = provider_slot.is_some()
-            && download::lane_provider(&self.env, &settings.servers).is_some();
+        let lane_reads_here =
+            local_provider && download::lane_provider(&self.env, &settings.servers).is_some();
         let name: String = subject_filename(&file.subject)
             .unwrap_or(&file.subject)
             .chars()
@@ -3019,7 +3019,7 @@ async fn download_batch(
                 .then(|| check_after.saturating_sub(damaged_bytes)),
             missing_allowance: completion.remaining(),
             share: 1,
-            provider_slot: None,
+            local_provider: false,
         };
         let mut offset = state.offset;
         for &index in &order[position..] {
@@ -3041,7 +3041,7 @@ async fn download_batch(
             && (request.files.len() > 1 || lane_provider.is_some())
             && damaged_bytes == 0
         {
-            pipeline.lane_count()
+            pipeline.lane_count(lane_provider.is_some())
         } else {
             1
         };
@@ -3170,14 +3170,14 @@ async fn download_batch(
 impl Pipeline {
     /// Lanes available to a grouped download step: one without the lane binding. The optional
     /// `DOWNLOAD_LANES` var lowers the count; `1` turns lanes off without a code rollback.
-    fn lane_count(&self) -> usize {
+    fn lane_count(&self, local_provider: bool) -> usize {
         let bound = worker::js_sys::Reflect::get(&self.env, &"LANES".into())
             .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null());
         if !bound {
             return 1;
         }
-        let max = if self.env.var("PROVIDER_SHARD_ZONE").is_ok() {
-            4
+        let max = if local_provider {
+            download::PROOF_CONNECTIONS
         } else {
             DOWNLOAD_LANES
         };
@@ -3249,7 +3249,7 @@ impl Pipeline {
                         Some(host) => format!("provider/{host}/{slot}"),
                         None => format!("{}-f{file}", self.id),
                     };
-                    request.provider_slot = Some(slot);
+                    request.local_provider = lane_provider.is_some();
                     let body = serde_json::to_string(&LaneRequest {
                         job: self.id.clone(),
                         request,
