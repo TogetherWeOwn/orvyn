@@ -38,7 +38,8 @@ struct X25519MlKem768 {
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        // An entropy failure becomes a TLS error, not a Wasm trap.
+        // An ML-KEM entropy failure becomes a TLS error. (The provider's own
+        // X25519 start below still panics on one.)
         let decapsulation = DecapsulationKey::try_generate_from_rng(&mut SysRng)
             .map_err(|_| Error::FailedToGetRandomBytes)?;
         let classic = self.classic.start()?;
@@ -241,7 +242,10 @@ mod tests {
         assert_eq!(kx.complete(&server_share).unwrap().secret_bytes(), expected);
     }
 
-    /// Client key-exchange CPU per handshake on wasm32 (V8, like workerd):
+    /// Client key-exchange time per handshake on wasm32 (V8, like workerd).
+    /// Excludes the ~1.2 KB larger ClientHello and connection setup, which a
+    /// new connection also pays; established connections pay nothing extra.
+    /// Run:
     /// `cargo test --release -p nzb-transport --lib --target wasm32-unknown-unknown -- --include-ignored kx_cpu --nocapture`.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]

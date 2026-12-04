@@ -174,13 +174,19 @@ mod handshake {
         let mut client = client(policy);
         let hello = pump(&mut client, &mut server);
         let mut flights = 1;
-        while client.is_handshaking() || server.is_handshaking() {
+        for _ in 0..8 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
             pump(&mut server, &mut client);
             if !pump(&mut client, &mut server).is_empty() {
                 flights += 1;
             }
-            assert!(flights < 5, "handshake did not finish");
         }
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "handshake did not finish"
+        );
         client.writer().write_all(b"ARTICLE").unwrap();
         pump(&mut client, &mut server);
         let mut read = [0; 7];
