@@ -222,25 +222,6 @@ impl Reader {
             - 1
     }
 
-    /// Fetch the requested packed bytes without loading a multipart-aligned
-    /// range before the restart cursor.
-    pub(crate) fn read_volume_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        let length = out.len();
-        if offset > self.size || length as u64 > self.size - offset {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let volume = self.volume_index();
-        let bytes = self
-            .input
-            .bridge
-            .call(|reply| Event::Read(volume, offset, length, reply))?;
-        if bytes.len() != length {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        out.copy_from_slice(&bytes);
-        Ok(())
-    }
-
     pub(crate) fn set_stored_read_ahead(
         &self,
         segments: &[unrar_rs::DataSegment],

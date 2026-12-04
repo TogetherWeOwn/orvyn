@@ -39,11 +39,34 @@ const CREATE_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
     PRIMARY KEY (page, chunk)
 ) WITHOUT ROWID";
 static LOCAL_FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
+    // Return bounded binary batches. Casting back to BLOB keeps the bytes
+    // intact and avoids a Wasm boundary crossing for each 4 KiB row.
     format!(
-        "SELECT pages.data FROM json_each(?1) AS requested
+        "SELECT CAST(group_concat(pages.data, '' ORDER BY CAST(requested.key AS INTEGER)) AS BLOB)
+         FROM json_each(?1) AS requested
          JOIN pages ON pages.page = requested.value / {FRAGMENTS_PER_PAGE}
                    AND pages.chunk = requested.value % {FRAGMENTS_PER_PAGE}
-         ORDER BY CAST(requested.key AS INTEGER)"
+         WHERE length(pages.data) = {FRAGMENT_BYTES}
+         GROUP BY CAST(requested.key AS INTEGER) / {group}
+         ORDER BY min(CAST(requested.key AS INTEGER))",
+        group = (512 * 1024) / FRAGMENT_BYTES,
+    )
+});
+// Keep the fragment rows readable by existing checkpoints. Split each pair
+// of 1 MiB bindings in SQLite instead of crossing the Wasm boundary for every
+// 4 KiB fragment.
+static LOCAL_WRITE_PAGE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH RECURSIVE chunks(n) AS (
+             SELECT 0 UNION ALL SELECT n + 1 FROM chunks WHERE n + 1 < {FRAGMENTS_PER_PAGE}
+         )
+         INSERT OR REPLACE INTO pages (page, chunk, data)
+         SELECT ?1, n, substr(
+             CASE WHEN n < {half} THEN ?2 ELSE ?3 END,
+             (n % {half}) * {FRAGMENT_BYTES} + 1, {FRAGMENT_BYTES}
+         )
+         FROM chunks",
+        half = FRAGMENTS_PER_PAGE / 2,
     )
 });
 static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
@@ -531,11 +554,24 @@ impl WindowPool for CheckpointPool {
                 })
                 .collect::<io::Result<Vec<_>>>()?;
             let mut fragments = Vec::with_capacity(indices.len());
-            if !read_fragments(&storage.sql(), &LOCAL_FRAGMENT_QUERY, &addressed, |data| {
-                fragments.push(data);
-            })
-            .map_err(pool_error)?
-            {
+            let requested = serde_json::to_string(&addressed).map_err(io::Error::other)?;
+            let cursor = storage
+                .sql()
+                .exec(&LOCAL_FRAGMENT_QUERY, vec![requested.into()])
+                .map_err(pool_error)?;
+            for row in cursor.raw() {
+                let Some(worker::SqlStorageValue::Blob(bytes)) =
+                    row.map_err(pool_error)?.into_iter().next()
+                else {
+                    return Err(io::Error::other("invalid local dictionary fragments"));
+                };
+                let (chunks, rest) = bytes.as_chunks::<FRAGMENT_BYTES>();
+                if !rest.is_empty() || chunks.len() > indices.len() - fragments.len() {
+                    return Err(io::Error::other("invalid local dictionary fragment length"));
+                }
+                fragments.extend(chunks.iter().map(|chunk| chunk.to_vec()));
+            }
+            if fragments.len() != indices.len() {
                 return Err(io::Error::other("dictionary fragment lost"));
             }
             return Ok(fragments);
@@ -571,13 +607,18 @@ impl WindowPool for CheckpointPool {
                 }
                 // Only the alternate slot is touched. If any row write fails,
                 // the R2 checkpoint still names the previous complete page.
-                write_page(
-                    &storage.sql(),
-                    slot as usize * WINDOW_PAGES + page,
-                    &bytes,
-                    true,
-                )
-                .map_err(pool_error)?;
+                let (first, second) = bytes.split_at(LEGACY_CHUNK_BYTES);
+                storage
+                    .sql()
+                    .exec(
+                        &LOCAL_WRITE_PAGE,
+                        vec![
+                            ((slot as usize * WINDOW_PAGES + page) as i32).into(),
+                            first.to_vec().into(),
+                            second.to_vec().into(),
+                        ],
+                    )
+                    .map_err(pool_error)?;
             }
         }
         self.slots.borrow_mut()[page] = slot as u8;

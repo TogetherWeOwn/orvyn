@@ -362,6 +362,7 @@ fn prefetches_the_next_range_of_a_sequential_read() {
                 pool: None::<&()>,
                 ahead: None,
                 last_read: None,
+                packed_volumes: 0,
             };
             for (index, offset) in [0, RANGE, 2 * RANGE, 4 * RANGE].into_iter().enumerate() {
                 let length = if index == 3 { 7 } else { RANGE };

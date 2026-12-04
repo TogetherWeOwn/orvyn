@@ -902,7 +902,7 @@ async fn static_paths(
     .then_some(paths.len()))
 }
 
-fn opaque(stem: &str) -> bool {
+pub(super) fn opaque(stem: &str) -> bool {
     stem.len() >= 24 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

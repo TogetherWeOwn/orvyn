@@ -2454,6 +2454,12 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 .flat_map(|archive| archive.volumes.iter().cloned()),
         );
     }
+    let direct_rar5 = direct_destination
+        && output_planning
+        && archives.len() == 1
+        && singles.is_empty()
+        && published.is_empty()
+        && !early_incomplete;
     let mut resumed_rar5 = BTreeSet::new();
     if !verify_only {
         for (position, archive) in archives.iter().enumerate() {
@@ -2473,7 +2479,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         (pipeline.clone(), archive.clone(), scope.clone());
                     async move {
                         pipeline
-                            .catalog_rar5(&scope, &archive, output_planning)
+                            .catalog_rar5(&scope, &archive, output_planning, direct_rar5)
                             .await
                     }
                 }
@@ -2650,6 +2656,26 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let Some(true) = pipeline.run_rar5(workflow, position, &scope).await? else {
                 return Ok(cancelled);
             };
+            if direct_rar5 {
+                let Some(path) = step(workflow, "publish resumable RAR5", {
+                    let (pipeline, scope) = (pipeline.clone(), scope.clone());
+                    move || {
+                        let (pipeline, scope) = (pipeline.clone(), scope.clone());
+                        async move { pipeline.publish_rar5_destination(&scope).await }
+                    }
+                })
+                .await?
+                else {
+                    return Ok(cancelled);
+                };
+                if let Some(output) = path {
+                    return Ok(Outcome {
+                        output: Some(output),
+                        download_bytes: Some(state.bytes),
+                        ..cancelled
+                    });
+                }
+            }
             scopes.push(scope);
             scope_landed.push(landed);
             continue;

@@ -2442,7 +2442,7 @@ try {
   assert.ok(mixedAudit.every(({ phase }) => phase !== "Extracting archives"));
   assert.deepEqual((await staging.list()).objects, []);
 
-  // The 256 MiB dictionary also carries history across 64 MiB slice boundaries.
+  // The 256 MiB dictionary also carries history across 128 MiB slice boundaries.
   const resumeObservations = observations.length;
   const resumed = await add("Resumed RAR", ["rar-resume"], 0);
   const resumedResult = await finished(resumed);

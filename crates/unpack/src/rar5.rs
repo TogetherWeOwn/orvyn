@@ -18,7 +18,7 @@ use crate::{
 };
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, PART_SIZE};
 
-const SLICE_BYTES: u64 = 64 * 1024 * 1024;
+const SLICE_BYTES: u64 = 128 * 1024 * 1024;
 const SLICE_CACHE_PAGES: usize = 8;
 // Each chunk suspends the decoder once to hand output to the multipart writer.
 const OUTPUT_CHUNK: usize = 1024 * 1024;
@@ -146,6 +146,7 @@ pub(crate) async fn catalog_member<B: RangeStore>(
         pool: None::<&()>,
         ahead: None,
         last_read: None,
+        packed_volumes: 0,
     };
     match events.next().await? {
         Event::Rar5Catalog(catalog) => Ok(catalog),
@@ -278,6 +279,7 @@ pub(crate) async fn decode_rar5_range_with_budget<B: RangeStore>(
         pool: Some(pool),
         ahead: None,
         last_read: None,
+        packed_volumes: volumes.len(),
     };
     loop {
         match events.next().await? {
@@ -401,7 +403,7 @@ impl Read for Packed {
         };
         let volume = self
             .volumes
-            .get(segment.volume)
+            .get_mut(segment.volume)
             .ok_or(io::ErrorKind::InvalidData)?;
         let start = segment
             .offset
@@ -411,7 +413,11 @@ impl Read for Packed {
         if read == 0 {
             return Ok(0);
         }
-        volume.read_volume_at(start, &mut out[..read])?;
+        // The decoder refills its bitstream in smaller increments than an R2
+        // part. Reuse the reader's aligned cache across those refills so the
+        // next range can be fetched while the current range is decoded.
+        volume.seek(SeekFrom::Start(start))?;
+        volume.read_exact(&mut out[..read])?;
         let end = self.offset + read as u64;
         if end > self.verified {
             let unread = self
