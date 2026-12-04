@@ -2111,8 +2111,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     }
 
-    // At pp=1, names of the files a PAR2 set verified: an archive whose volumes are all
-    // verified skips the archive check.
+    // At pp=1, the staged objects a PAR2 set verified: an archive whose volumes are all
+    // verified skips the archive check. Objects, not names, as a retained index may share
+    // a name with a download.
     let (files, verify_only, covered) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
@@ -2188,7 +2189,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 } => {
                     let covered = verified
                         .iter()
-                        .map(|artifact| artifact.name.clone())
+                        .map(|artifact| (artifact.scope.clone(), artifact.key.clone()))
                         .collect::<BTreeSet<_>>();
                     unchecked_archives.extend(verified);
                     if pp == 1 {
@@ -2284,22 +2285,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         files
     };
     let (mut archives, mut singles) = if pp >= 2 || verify_only {
-        let (mut archives, mut singles, ambiguous) = group_volumes(files);
-        // At pp=1 a group PAR2 verified throughout is published as files, as when PAR2
-        // covers the whole job; a group with any other volume is checked.
-        let verified =
-            |volumes: &[Artifact]| volumes.iter().all(|volume| covered.contains(&volume.name));
-        archives.retain(|archive| {
-            let checked = !verified(&archive.volumes);
-            if !checked {
-                singles.extend(archive.volumes.iter().cloned());
-            }
-            checked
-        });
+        let (archives, mut singles, ambiguous) = group_volumes(files);
         let mut unordered = false;
         for (format, volumes) in ambiguous {
             // A format the policy leaves packed passes through as files, as on any group.
-            if format_enabled(&policy, format) && !verified(&volumes) {
+            if format_enabled(&policy, format) && !all_covered(&covered, &volumes) {
                 unordered = true;
             } else {
                 singles.extend(volumes);
@@ -2370,6 +2360,18 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             enabled
         });
         singles.extend(disabled);
+    }
+    // At pp=1 a group PAR2 verified throughout is published as files, as when PAR2 covers
+    // the whole job; a group with any other volume is checked. This follows opaque RAR
+    // grouping, which may join a verified volume to unverified ones.
+    if !covered.is_empty() {
+        archives.retain(|archive| {
+            let checked = !all_covered(&covered, &archive.volumes);
+            if !checked {
+                singles.extend(archive.volumes.iter().cloned());
+            }
+            checked
+        });
     }
     if pp == 2 || verify_only {
         singles.extend(
@@ -2793,6 +2795,13 @@ fn same_archive(left: &Archive, right: &Archive) -> bool {
 
 /// Early publication needs a job whose files are all PAR2 files or volumes of planned
 /// archives, so the verified file set cannot add standalone files or regroup volumes.
+/// Whether a PAR2 set verified every one of these staged files.
+fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bool {
+    volumes
+        .iter()
+        .all(|volume| covered.contains(&(volume.scope.clone(), volume.key.clone())))
+}
+
 /// Withdraws everything the job published early. `None` when the job was cancelled.
 async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {
     // Each step removes a bounded number of pages; these rounds cover every output, with
@@ -3446,12 +3455,21 @@ async fn match_parity_names(
             }
         }
     }
+    // A staged file this set already names, possibly under an alias an earlier set gave
+    // it, is not a candidate for another of its files.
+    let named_objects = named
+        .iter()
+        .filter_map(|name| files.get(*name))
+        .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str()))
+        .collect::<BTreeSet<_>>();
     let mut matches = BTreeMap::<_, Vec<_>>::new();
     for (name, artifact) in files.iter() {
         let Some(wanted) = expected.get(&artifact.bytes) else {
             continue;
         };
-        if named.contains(name.as_str()) {
+        if named.contains(name.as_str())
+            || named_objects.contains(&(artifact.scope.as_str(), artifact.key.as_str()))
+        {
             continue;
         }
         let staged = context.open(artifact).await?;

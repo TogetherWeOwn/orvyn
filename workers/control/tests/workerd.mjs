@@ -86,6 +86,22 @@ const damagedSplit = Buffer.from(splitVolumes[0][1]);
 damagedSplit[30 + "split.bin".length + 100] ^= 1;
 parts.set("<split-damaged>", [splitVolumes[0][0], damagedSplit]);
 parts.set("<split-par2>", ["split.par2", par2Index([splitVolumes[1]])]);
+// A retained index downloaded as split.z01 beside the damaged volume of that name.
+parts.set("<split-index-alias>", ["split.z01", par2Index([splitVolumes[1]])]);
+// Opaque RAR volumes; first.par2 covers only the first under the name first.rar.
+parts.set("<opaque-rar-first>", ["e6347ce0b6ab4b82a1b6f168", rarPart1]);
+parts.set("<opaque-rar-last>", ["e0d4148a1a954d0db92bfd0f", rarPart2]);
+parts.set("<opaque-rar-par2>", ["first.par2", par2Index([["first.rar", rarPart1]])]);
+// Sets a2, b2 and c2 sort in that order by set ID. a2.bin and obfuscated.bin share a length
+// and first 16 KiB; b2 aliases a2.bin, and c2 names b2.bin and expects obfuscated.bin.
+const aliasHead = Buffer.from(Array.from({ length: 16384 }, (_, i) => (i * 7 + 3) % 251));
+const aliasX = Buffer.concat([aliasHead, Buffer.alloc(3616, 0x11)]);
+const aliasY = Buffer.concat([aliasHead, Buffer.alloc(3616, 0x22)]);
+parts.set("<alias-a2>", ["a2.bin", aliasX]);
+parts.set("<alias-obfuscated>", ["obfuscated.bin", aliasY]);
+parts.set("<alias-a2-par2>", ["a2.par2", par2Index([["a2.bin", aliasX]])]);
+parts.set("<alias-b2-par2>", ["b2.par2", par2Index([["b2.bin", aliasX], ["obfuscated.bin", aliasY]])]);
+parts.set("<alias-c2-par2>", ["c2.par2", par2Index([["b2.bin", aliasX], ["c2.bin", aliasY]])]);
 parts.set("<alias-par2>", ["alias.par2", par2Index([["bundle.7z", Buffer.from("first volume")]])]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
@@ -2155,6 +2171,15 @@ try {
   for (const name of ["a.bin", "b.bin", "c6.bin"]) {
     assert.deepEqual(Buffer.from(await (await bucket.get(`${sharedRoot}/${name}`)).arrayBuffer()), sharedBytes);
   }
+  // A file the set already names through an alias is no candidate for its other file.
+  const aliasJob = await add("Aliased PAR2 candidates",
+    ["alias-a2-par2", "alias-b2-par2", "alias-c2-par2", "alias-a2", "alias-obfuscated"], 0, "", { pp: "1" });
+  const aliasResult = await finished(aliasJob);
+  assert.equal(aliasResult.status, "Completed", aliasResult.fail_message);
+  const aliasRoot = `tv/Aliased PAR2 candidates-${aliasJob}`;
+  for (const [name, body] of [["a2.bin", aliasX], ["b2.bin", aliasX], ["c2.bin", aliasY], ["obfuscated.bin", aliasY]]) {
+    assert.deepEqual(Buffer.from(await (await bucket.get(`${aliasRoot}/${name}`)).arrayBuffer()), body, name);
+  }
   const legacyOutput = `job-${randomBytes(16).toString("base64url")}`;
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
@@ -3057,6 +3082,11 @@ try {
   assert.equal(splitResult.status, "Completed", splitResult.fail_message);
   assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}/` })).objects
     .map(({ key }) => key.split("/").at(-1)).sort(), ["split.z01", "split.zip"]);
+  // Opaque RAR grouping still joins a covered volume to the others before the check.
+  const opaqueCheck = await add("Verify partly covered RAR", ["opaque-rar-par2", "opaque-rar-first", "opaque-rar-last"], 0, "",
+    { pp: "1" });
+  const opaqueResult = await finished(opaqueCheck);
+  assert.equal(opaqueResult.status, "Completed", opaqueResult.fail_message);
   const checkedSfv = await add("Verify SFV fixture", ["sfv-ok", "sfv-target"], 0, "", { pp: "1" });
   assert.equal((await finished(checkedSfv)).status, "Completed");
   for (const [name, ids, failure] of [
@@ -3232,6 +3262,14 @@ try {
   assert.equal((await finished(allParity)).status, "Completed");
   assert.ok(calls.slice(callStart).some(([id]) => id === "<recovery>"));
   assert.ok(await bucket.head(`tv/Retained parity-${allParity}/set.vol1+3.par2`));
+  // A retained index that shares a volume's name does not vouch for that volume.
+  settings.output.collision = "suffix";
+  await saveSettings();
+  const indexAlias = await add("Retained index alias", ["split-damaged", "split-last", "split-index-alias"], 0, "",
+    { pp: "1" });
+  const indexAliasResult = await finished(indexAlias);
+  assert.equal(indexAliasResult.status, "Failed", "the damaged split.z01 is not published");
+  assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}/` })).objects.length, 0);
 
   settings.output = { ...defaults };
   await saveSettings();
