@@ -71,6 +71,7 @@ pub struct PagedWindow {
     store: Box<dyn PageStore>,
     // The most recently accessed page stays at index zero.
     cache: Vec<Page>,
+    resident: Vec<Option<usize>>,
     capacity: usize,
     pending_spill: Option<Page>,
     written: Vec<bool>,
@@ -90,6 +91,7 @@ impl PagedWindow {
             len,
             store,
             cache: Vec::with_capacity(CACHE_PAGES),
+            resident: vec![None; len.div_ceil(PAGE_BYTES)],
             capacity: CACHE_PAGES,
             pending_spill: None,
             written: vec![false; len.div_ceil(PAGE_BYTES)],
@@ -156,13 +158,13 @@ impl PagedWindow {
         end: usize,
         write: bool,
     ) -> io::Result<()> {
-        let resident = if self.cache.first().is_some_and(|page| page.index == index) {
-            Some(0)
-        } else {
-            self.cache.iter().position(|page| page.index == index)
-        };
-        if let Some(hit) = resident {
-            self.cache[..=hit].rotate_right(1);
+        if let Some(hit) = self.resident[index] {
+            if hit != 0 {
+                self.cache[..=hit].rotate_right(1);
+                for (position, page) in self.cache[..=hit].iter().enumerate() {
+                    self.resident[page.index] = Some(position);
+                }
+            }
             let page = &self.cache[0];
             if write && start <= page.fresh {
                 self.grow(end);
@@ -177,6 +179,7 @@ impl PagedWindow {
         let queued = self.pending_spill.take_if(|page| page.index == index);
         let spare = if self.cache.len() >= self.capacity {
             let page = self.cache.pop().expect("full page cache");
+            self.resident[page.index] = None;
             if page.dirty {
                 self.spill(page)?
             } else {
@@ -190,7 +193,7 @@ impl PagedWindow {
         // stored tail until the head reaches the end or the tail is read.
         if let Some(page) = queued {
             self.invalidate(index);
-            self.cache.insert(0, page);
+            self.insert(page);
             return Ok(());
         }
         let mut bytes = spare.unwrap_or_else(|| vec![0; PAGE_BYTES]);
@@ -207,17 +210,21 @@ impl PagedWindow {
         if fresh == PAGE_BYTES {
             self.invalidate(index);
         }
-        self.cache.insert(
-            0,
-            Page {
-                index,
-                bytes,
-                dirty: false,
-                fresh,
-                shared: false,
-            },
-        );
+        self.insert(Page {
+            index,
+            bytes,
+            dirty: false,
+            fresh,
+            shared: false,
+        });
         Ok(())
+    }
+
+    fn insert(&mut self, page: Page) {
+        self.cache.insert(0, page);
+        for (position, page) in self.cache.iter().enumerate() {
+            self.resident[page.index] = Some(position);
+        }
     }
 
     /// Read the stored tail of a partially rewritten page.
@@ -447,7 +454,9 @@ impl PagedWindow {
     }
 
     fn copy_now(&mut self, source: usize, dest: usize, len: usize) {
-        if self.copy_hot(source, dest, len) {
+        if self.copy_hot(source, dest, len)
+            || (self.history.is_some() && self.copy_from_history(source, dest, len))
+        {
             return;
         }
         let period = dest.checked_sub(source).unwrap_or(usize::MAX);
@@ -485,6 +494,54 @@ impl PagedWindow {
                 self.write_now(dest + offset, &buffer[..count]);
             }
         }
+    }
+
+    /// Copy a match from a different page straight into the active page.
+    /// Only use a single contiguous source region here. The general copy
+    /// handles matches spanning pages, fragments or an unhydrated tail.
+    fn copy_from_history(&mut self, source: usize, dest: usize, len: usize) -> bool {
+        let Some((active, rest)) = self.cache.split_first_mut() else {
+            return false;
+        };
+        let source_page = source / PAGE_BYTES;
+        let start = source % PAGE_BYTES;
+        let end = start + len;
+        let write = dest % PAGE_BYTES;
+        if dest / PAGE_BYTES != active.index
+            || source_page == active.index
+            || end > PAGE_BYTES
+            || write + len > PAGE_BYTES
+            || write > active.fresh
+        {
+            return false;
+        }
+        let resident = self.resident[source_page]
+            .map(|hit| &rest[hit - 1])
+            .or_else(|| {
+                self.pending_spill
+                    .as_ref()
+                    .filter(|page| page.index == source_page)
+            });
+        let data = match resident {
+            Some(page) if page.holds(end) => Some(&page.bytes[start..end]),
+            Some(page) if start < page.fresh => None,
+            _ => {
+                let index = source / FRAGMENT_BYTES;
+                let within = source % FRAGMENT_BYTES;
+                self.history
+                    .as_ref()
+                    .and_then(|history| history.fragment(index))
+                    .and_then(|fragment| fragment.get(within..within + len))
+            }
+        };
+        let Some(data) = data else {
+            return false;
+        };
+        active.bytes[write..write + len].copy_from_slice(data);
+        self.grow(write + len);
+        self.modify();
+        self.cache[0].dirty = true;
+        true
     }
 
     /// Apply matches entirely inside the active page without a temporary
@@ -570,41 +627,47 @@ impl PagedWindow {
         // Every fragment this copy adds ends up either read or pinned. Keep
         // their sum within one request, because copying a resident fragment
         // can recycle the cache slot of one counted as cached.
-        if history.reads.len() + history.pinned.len() + fragments.len() > MAX_FRAGMENTS {
+        if history.queued_count() + fragments.len() > MAX_FRAGMENTS {
             let added = fragments
                 .clone()
-                .filter(|index| !history.reads.contains(index) && !history.pinned.contains(index))
+                .filter(|&index| !history.queued(index))
                 .filter(|&index| !matches!(self.source(index), Source::Resident))
                 .count();
-            if history.reads.len() + history.pinned.len() + added > MAX_FRAGMENTS {
+            if history.queued_count() + added > MAX_FRAGMENTS {
                 self.flush_history();
             }
         }
         for index in fragments {
+            if self
+                .history
+                .as_ref()
+                .expect("batched history")
+                .queued(index)
+            {
+                continue;
+            }
             let source = self.source(index);
             let history = self.history.as_mut().expect("batched history");
             match source {
                 Source::Fetch => {
-                    history.reads.insert(index);
+                    history.queue_read(index);
                 }
                 // A later fetch in this batch must not recycle its slot.
                 Source::Cached => {
-                    history.pinned.insert(index);
+                    history.pin(index);
                 }
                 Source::Copy => {
                     let start = index * FRAGMENT_BYTES % PAGE_BYTES;
                     let page = index * FRAGMENT_BYTES / PAGE_BYTES;
-                    let resident = self
-                        .cache
-                        .iter_mut()
-                        .chain(self.pending_spill.iter_mut())
-                        .find(|resident| resident.index == page)
-                        .expect("resident page");
+                    let resident = match self.resident[page] {
+                        Some(hit) => &mut self.cache[hit],
+                        None => self.pending_spill.as_mut().expect("resident page"),
+                    };
                     resident.shared = true;
                     let bytes = resident.bytes[start..start + FRAGMENT_BYTES].to_vec();
                     let history = self.history.as_mut().expect("batched history");
                     history.remember(index, bytes);
-                    history.pinned.insert(index);
+                    history.pin(index);
                 }
                 Source::Resident => {}
             }
@@ -622,22 +685,19 @@ impl PagedWindow {
     fn source(&self, index: usize) -> Source {
         let page = index * FRAGMENT_BYTES / PAGE_BYTES;
         let within = index * FRAGMENT_BYTES % PAGE_BYTES;
-        let evicted = (self.cache.len() + BATCH_PAGES).saturating_sub(self.capacity);
-        let safe = &self.cache[..self.cache.len() - evicted.min(self.cache.len())];
-        if safe
-            .iter()
-            .any(|resident| resident.index == page && resident.holds(within + FRAGMENT_BYTES))
-        {
+        let end = within + FRAGMENT_BYTES;
+        let resident = self.resident[page].filter(|&hit| self.cache[hit].holds(end));
+        if resident.is_some_and(|hit| hit < self.capacity.saturating_sub(BATCH_PAGES)) {
             return Source::Resident;
         }
         let history = self.history.as_ref().expect("batched history");
         if history.fragment(index).is_some() {
             Source::Cached
-        } else if self
-            .cache
-            .iter()
-            .chain(self.pending_spill.iter())
-            .any(|resident| resident.index == page && resident.holds(within + FRAGMENT_BYTES))
+        } else if resident.is_some()
+            || self
+                .pending_spill
+                .as_ref()
+                .is_some_and(|entry| entry.index == page && entry.holds(end))
         {
             Source::Copy
         } else if self.written[page] {
@@ -655,7 +715,8 @@ impl PagedWindow {
         if history.operations.is_empty() || self.failure.is_some() {
             return;
         }
-        let reads: Vec<_> = std::mem::take(&mut history.reads).into_iter().collect();
+        let mut reads = std::mem::take(&mut history.reads);
+        reads.sort_unstable();
         let mut operations = std::mem::take(&mut history.operations);
         let mut literals = std::mem::take(&mut history.literals);
         history.pending_bytes = 0;
@@ -675,7 +736,7 @@ impl PagedWindow {
         }
         literals.clear();
         let history = self.history.as_mut().expect("batched history");
-        history.pinned.clear();
+        history.clear_queue(reads);
         history.operations = operations;
         history.literals = literals;
     }
@@ -706,11 +767,7 @@ impl PagedWindow {
             let page = position / PAGE_BYTES;
             let within = position % PAGE_BYTES;
             let count = (out.len() - done).min(PAGE_BYTES - within);
-            if let Some(hit) = self
-                .cache
-                .iter()
-                .position(|entry| entry.index == page && within < entry.fresh)
-            {
+            if let Some(hit) = self.resident[page].filter(|&hit| within < self.cache[hit].fresh) {
                 let count = count.min(self.cache[hit].fresh - within);
                 out[done..done + count]
                     .copy_from_slice(&self.cache[hit].bytes[within..within + count]);
@@ -768,6 +825,7 @@ impl PagedWindow {
 
     pub fn reset(&mut self) {
         self.cache.clear();
+        self.resident.fill(None);
         self.pending_spill = None;
         self.written.fill(false);
         if let Some(history) = &mut self.history {

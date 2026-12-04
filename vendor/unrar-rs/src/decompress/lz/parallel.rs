@@ -486,6 +486,11 @@ impl BitRead for BlockReader<'_> {
     }
 
     #[inline(always)]
+    fn read_byte_literals(&mut self, table: &HuffmanTable, out: &mut [u8]) -> usize {
+        self.take_byte_literals(table, out)
+    }
+
+    #[inline(always)]
     fn has_exact_bits(&mut self, bits: usize) -> RarResult<bool> {
         Ok(BlockReader::position(self).saturating_add(bits) <= self.end())
     }
