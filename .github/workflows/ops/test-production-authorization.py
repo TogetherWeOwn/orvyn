@@ -243,19 +243,20 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertIn("production-authorized", result.stderr)
                 self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES[:completed])
 
-    def test_only_the_service_binding_can_reach_egress_and_its_telemetry_is_off(self):
+    def test_egress_is_private_with_traces_and_no_invocation_logs(self):
         root = OPS.parents[2]
         control, egress = (tomllib.loads((root / path).read_text()) for path in (WRITES[-1], WRITES[1]))
         for caller, relay in ((control, egress), (control["env"]["staging"], egress["env"]["staging"])):
             self.assertFalse(relay["workers_dev"])
             self.assertFalse(relay["preview_urls"])
             self.assertEqual(relay["routes"], [])
-            observability = relay.get("observability", egress["observability"])
-            self.assertFalse(observability["enabled"])
-            self.assertFalse(observability["logs"]["enabled"])
+            observability = relay["observability"]
+            self.assertTrue(observability["enabled"])
+            self.assertTrue(observability["redact_query_string"])
+            self.assertTrue(observability["logs"]["enabled"])
             self.assertFalse(observability["logs"]["invocation_logs"])
-            self.assertFalse(observability["traces"]["enabled"])
-            self.assertFalse(observability["issues"]["enabled"])
+            self.assertTrue(observability["traces"]["enabled"])
+            self.assertEqual(relay["worker_loaders"], [{"binding": "TRANSPORT"}])
             binding, = [service for service in caller["services"] if service["binding"] == "EGRESS"]
             self.assertEqual(binding, {"binding": "EGRESS", "service": relay["name"], "entrypoint": "Egress"})
 

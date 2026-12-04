@@ -43,9 +43,10 @@ def verify(canaries, log_export, trace_export, expected, forbidden, row_limit):
     for kind, export in exports.items():
         raw = json.dumps(export, ensure_ascii=False)
         decoded = unquote(raw)
+        decoded_plus = unquote_plus(raw)
         variants = [
             sample.casefold()
-            for sample in (raw, unquote(decoded), unquote_plus(decoded), unquote(unquote_plus(raw)))
+            for sample in (raw, decoded, decoded_plus, unquote(decoded), unquote_plus(decoded), unquote(decoded_plus))
         ]
         for label, value in canaries.items():
             prefix = value[:CANARY_PREFIX_LENGTH].casefold()

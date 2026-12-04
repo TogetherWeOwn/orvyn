@@ -4,7 +4,7 @@ from urllib.parse import quote, quote_plus
 from check_egress_telemetry import VerificationError, verify
 
 
-CANARY = "fixture path+query/val&2"
+CANARY = "fixture%2Fpath%2Bquery val&2"
 WORKER = "fixture-egress"
 
 
@@ -37,7 +37,8 @@ class TelemetryScanTest(unittest.TestCase):
         with self.assertRaisesRegex(VerificationError, "logs/fixture_token") as finding:
             self.scan(export(row("cf-worker", message=CANARY)), export(row("span", "outbound.fetch")))
         self.assertNotIn(CANARY, str(finding.exception))
-        for value in (quote(CANARY, safe=""), quote_plus(CANARY, safe="")):
+        encoded = quote(CANARY, safe="")
+        for value in (encoded, quote_plus(CANARY, safe=""), quote(encoded, safe="")):
             with self.subTest(encoded=value), self.assertRaisesRegex(VerificationError, "traces/fixture_token"):
                 self.scan(clean_logs, export(row("span", "outbound.fetch", target=value)))
         with self.assertRaisesRegex(VerificationError, "traces/fixture_token"):
