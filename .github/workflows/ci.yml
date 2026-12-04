@@ -293,7 +293,7 @@ jobs:
             workers/control/ui/app.css
             workers/control/ui/app.js
             workers/control/ui/settings.js
-            workers/control/ui/es.json
+            workers/control/ui/es-jobs.json
             workers/par2-repair/build/
             workers/egress/build/
           if-no-files-found: error

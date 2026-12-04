@@ -1,13 +1,18 @@
 const byId = (id) => document.getElementById(id);
 const appUrl = (path) => new URL(path.slice(1), import.meta.url);
-const catalogHash = document.documentElement.dataset.catalogHash;
-const spanishCatalogPath = catalogHash ? `/translations/es.${catalogHash}.json` : "/translations/es.json";
+const { catalogHash, jobsCatalogHash } = document.documentElement.dataset;
+const catalogPaths = {
+  es: catalogHash ? `/translations/es.${catalogHash}.json` : "/translations/es.json",
+  "es-jobs": jobsCatalogHash ? `/translations/es-jobs.${jobsCatalogHash}.json` : "/translations/es-jobs.json",
+};
+const catalogs = new Map();
 const translatedAttributes = ["aria-label", "placeholder", "title", "alt"];
 const originalCopy = new WeakMap();
 let messages = {};
-let spanishCatalog;
 let localeGeneration = 0;
-let requestedLanguage = "en";
+let requestedCatalog = "en";
+let appliedCatalog = "en";
+let localization = Promise.resolve();
 
 function t(message, values) {
   const translated = Object.hasOwn(messages, message) ? messages[message] : message;
@@ -41,24 +46,29 @@ function localize(root, capture = false) {
 
 localize(document.body, true);
 
-async function setLanguage(language) {
-  if (requestedLanguage === language) return;
-  requestedLanguage = language;
-  const current = ++localeGeneration;
-  try {
-    if (language === "es") {
-      spanishCatalog ??= fetch(appUrl(spanishCatalogPath)).then((response) => {
-        return readJson(response, "Could not load the interface language.");
-      }).catch((error) => {
-        spanishCatalog = undefined;
+function loadCatalog(name) {
+  if (name === "en") return Promise.resolve({});
+  if (!catalogs.has(name)) {
+    catalogs.set(name, fetch(appUrl(catalogPaths[name]))
+      .then((response) => readJson(response, "Could not load the interface language."))
+      .catch((error) => {
+        catalogs.delete(name);
         throw error;
-      });
-      const catalog = await spanishCatalog;
-      if (current !== localeGeneration) return;
-      messages = catalog;
-    } else {
-      messages = {};
-    }
+      }));
+  }
+  return catalogs.get(name);
+}
+
+function setLanguage(language, page) {
+  const jobs = page === "queue" || page === "history";
+  const name = language === "es" && jobs && !catalogs.has("es") ? "es-jobs" : language;
+  if (requestedCatalog === name) return localization;
+  requestedCatalog = name;
+  const current = ++localeGeneration;
+  localization = loadCatalog(name).then(catalog => {
+    if (current !== localeGeneration) return;
+    appliedCatalog = name;
+    messages = catalog;
     document.documentElement.lang = language;
     localize(document.body);
     if (data) {
@@ -66,12 +76,13 @@ async function setLanguage(language) {
       data = undefined;
       render(jobs, jobs.query);
     }
-  } catch (error) {
+  }).catch(error => {
     if (current === localeGeneration) {
-      requestedLanguage = document.documentElement.lang;
+      requestedCatalog = appliedCatalog;
       notice(error, true);
     }
-  }
+  });
+  return localization;
 }
 const tabs = ["queue", "history", "search", "warnings", "benchmarks", "settings"];
 const unlock = byId("unlock");
@@ -211,9 +222,13 @@ function mode(params, options = {}) {
   return api(`/api?${new URLSearchParams(params)}`, options);
 }
 
-function showPage(focus = false) {
+function activePage() {
   const hash = location.hash.slice(1);
-  const page = tabs.includes(hash) ? hash : "queue";
+  return tabs.includes(hash) ? hash : "queue";
+}
+
+async function showPage(focus = false) {
+  const page = activePage();
   const unlocked = byId("locked").hidden;
   const combined = preferences?.combined && (page === "queue" || page === "history");
   for (const id of tabs) {
@@ -223,10 +238,13 @@ function showPage(focus = false) {
     else link.removeAttribute("aria-current");
   }
   if (!unlocked) return;
+  if (focus && location.hash !== "#main") byId(`${page}-heading`).focus();
+  const current = generation;
+  await setLanguage(preferences.language, page);
+  if (current !== generation || page !== activePage()) return;
   if (page === "benchmarks") loadBenchmarks();
   if (page === "settings") openSettings();
   if (page === "warnings") loadWarnings();
-  if (focus && hash !== "main") byId(`${page}-heading`).focus();
 }
 
 async function openSettings() {
@@ -380,7 +398,7 @@ function applyDashboardPreferences() {
     dateStyle: date_style, timeStyle: "short",
     hour12: clock === "locale" ? undefined : clock === "h12",
   });
-  setLanguage(preferences.language);
+  const localized = setLanguage(preferences.language, activePage());
   settingsPanel?.syncDashboardPreferences();
   clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
@@ -392,6 +410,7 @@ function applyDashboardPreferences() {
     render(jobs, jobs.query);
     showPage();
   }
+  return localized;
 }
 
 window.addEventListener("storage", (event) => {
@@ -417,7 +436,7 @@ submit(unlock, async () => {
   key = byId("api-key").value;
   try {
     const [jobs, config] = await Promise.all([api(jobsPath()), getSettings()]);
-    applyConfig(config);
+    await applyConfig(config);
     pendingSettings = config;
     render(jobs);
   } catch (error) {
@@ -1186,7 +1205,7 @@ submit(add, async () => {
 
 function applyConfig(config) {
   sharedPreferences = { ...config.dashboard, language: config.interface_language };
-  applyDashboardPreferences();
+  const localized = applyDashboardPreferences();
   providerSpeed.elements.endpoint.replaceChildren(...config.servers.map((server) =>
     new Option(server.display_name || `${server.host}:${server.port}`, JSON.stringify({
       host: server.host, port: server.port,
@@ -1208,6 +1227,7 @@ function applyConfig(config) {
   jobCategory.replaceChildren(new Option("Default", ""), ...config.categories.map((name) => new Option(name, name)));
   if ([...jobCategory.options].some((option) => option.value === selectedJobCategory)) jobCategory.value = selectedJobCategory;
   indexerSearch.querySelector('button[type="submit"]').disabled = !config.enable_nzbsearch;
+  return localized;
 }
 
 function formatSize(bytes) {

@@ -333,6 +333,7 @@ const WORDS: &[&str] = &[
     "diagnostics",
     "egress-probe",
     "es.json",
+    "es-jobs.json",
     "event",
     "export",
     "failed-output",

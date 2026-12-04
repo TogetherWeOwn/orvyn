@@ -23,10 +23,24 @@ fn fingerprints_follow_asset_content() {
         Asset::Settings,
         Asset::Stylesheet,
         Asset::SpanishCatalog,
+        Asset::SpanishJobsCatalog,
     ] {
         assert_eq!(asset.fingerprint(), short_hash(asset.body()));
     }
     assert_eq!(Asset::SpanishCatalog.body(), SPANISH_CATALOG);
+}
+
+#[test]
+fn jobs_catalog_is_a_subset_of_the_compatible_spanish_catalog() {
+    let jobs: serde_json::Value = serde_json::from_str(Asset::SpanishJobsCatalog.body()).unwrap();
+    let full: serde_json::Value = serde_json::from_str(SPANISH_CATALOG).unwrap();
+    assert_eq!(jobs["Queue"], "Cola");
+    assert_eq!(jobs["Details"], "Detalles");
+    assert!(full["Completed path for connected apps"].is_string());
+    assert!(jobs.get("Completed path for connected apps").is_none());
+    for (key, translation) in jobs.as_object().unwrap() {
+        assert_eq!(&full[key], translation, "{key}");
+    }
 }
 
 #[test]
@@ -42,6 +56,14 @@ fn current_fingerprints_are_immutable() {
     assert_eq!(route(&settings), Some((Asset::Settings, IMMUTABLE)));
     assert_eq!(route(&stylesheet), Some((Asset::Stylesheet, IMMUTABLE)));
     assert_eq!(route(&catalog), Some((Asset::SpanishCatalog, IMMUTABLE)));
+    let jobs_catalog = format!(
+        "/translations/es-jobs.{}.json",
+        Asset::SpanishJobsCatalog.fingerprint()
+    );
+    assert_eq!(
+        route(&jobs_catalog),
+        Some((Asset::SpanishJobsCatalog, IMMUTABLE))
+    );
     assert_eq!(
         Asset::Script.content_type(),
         "text/javascript; charset=utf-8"
@@ -118,6 +140,10 @@ fn page_references_current_fingerprints() {
     assert!(page.contains(&format!(
         r#"data-catalog-hash="{}""#,
         Asset::SpanishCatalog.fingerprint()
+    )));
+    assert!(page.contains(&format!(
+        r#"data-jobs-catalog-hash="{}""#,
+        Asset::SpanishJobsCatalog.fingerprint()
     )));
     assert!(page.contains(&format!(
         r#"data-settings-hash="{}""#,
