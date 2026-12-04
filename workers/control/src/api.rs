@@ -196,9 +196,9 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let params: Params = url.query_pairs().into_owned().collect();
     if path == "/api" {
         match (arg(&params, "mode"), arg(&params, "name")) {
-            ("history", "") => meter::route_action("list"),
+            ("queue" | "history", "") => meter::route_action("list"),
             ("history", "delete") => meter::route_action("delete"),
-            ("history", _) => meter::route_action("other"),
+            ("queue" | "history", _) => meter::route_action("other"),
             ("addfile", _) => meter::route_action("upload"),
             _ => {}
         }
@@ -2013,32 +2013,22 @@ impl JobQuery {
         })
     }
 
-    fn statements(&self, db: &Db, history: bool) -> Result<[worker::D1PreparedStatement; 2]> {
-        Ok([
-            db.list_statement(
-                history,
-                self.start,
-                self.limit,
-                &self.filters,
-                self.sort,
-                self.descending,
-            )?,
-            db.count_statement(history, &self.filters)?,
-        ])
+    fn list_statement(&self, db: &Db, history: bool) -> Result<worker::D1PreparedStatement> {
+        db.list_statement(
+            history,
+            self.start,
+            self.limit,
+            &self.filters,
+            self.sort,
+            self.descending,
+        )
     }
 
-    async fn page(&self, db: &Db, history: bool) -> Result<(Vec<Job>, u64)> {
-        futures_util::try_join!(
-            db.list(
-                history,
-                self.start,
-                self.limit,
-                &self.filters,
-                self.sort,
-                self.descending
-            ),
-            db.count(history, &self.filters),
-        )
+    fn statements(&self, db: &Db, history: bool) -> Result<[worker::D1PreparedStatement; 2]> {
+        Ok([
+            self.list_statement(db, history)?,
+            db.count_statement(history, &self.filters)?,
+        ])
     }
 }
 
@@ -2129,15 +2119,18 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
             "last_history_update": revision,
         }}));
     }
-    let (slots, total) = query.page(db, false).await?;
-    let settings = config::current(env, db).await?;
-    let (stats, paused, mut queue) = queue_metrics(db, &settings, &query.filters).await?;
-    let queue_total = if query.filters.has_conditions() {
-        db.count(false, &JobFilters::default()).await?
-    } else {
-        total
-    };
-    let slots: Vec<_> = slots
+    let page = db
+        .queue_page(query.list_statement(db, false)?, &query.filters)
+        .await?;
+    let settings = config::decode(env, page.controls.sealed)?;
+    let (stats, paused, mut queue) = queue_fields(
+        &settings,
+        page.stats,
+        page.controls.paused == Some(1),
+        page.controls.speed_limit,
+    );
+    let slots: Vec<_> = page
+        .slots
         .iter()
         .map(|job| {
             let active = stats.active != 0 && stats.active_id.as_deref() == Some(&job.id);
@@ -2146,8 +2139,8 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         .collect();
     queue.extend([
         ("slots".into(), json!(slots)),
-        ("noofslots".into(), json!(total)),
-        ("noofslots_total".into(), json!(queue_total)),
+        ("noofslots".into(), json!(stats.jobs)),
+        ("noofslots_total".into(), json!(page.total)),
         ("mb".into(), json!(mib(stats.bytes))),
         ("mbleft".into(), json!(mib(stats.left))),
         ("default_root_folder".into(), json!(settings.completed_path)),
