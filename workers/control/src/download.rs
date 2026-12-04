@@ -1480,7 +1480,19 @@ impl LaneProvider {
         index: usize,
         ids: &[&str],
     ) -> Result<BatchResult> {
-        let current = config::ArticleSettings::current(source.env, source.db).await?;
+        // The wave already checked live controls. A delayed retry can outlive that read.
+        let now = worker::Date::now().as_millis();
+        let current = match &source.controls {
+            Some(controls)
+                if now.saturating_sub(controls.checked_at) < source.control_refresh_ms() =>
+            {
+                controls.settings.clone()
+            }
+            _ => {
+                let live = source.db.live_controls().await?;
+                config::decode_cached(source.env, "live", live.sealed)?
+            }
+        };
         let server = &source.servers[index];
         let Some(live) =
             lane_provider(source.env, &current.servers).filter(|live| live.same_endpoint(server))
@@ -1752,12 +1764,12 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
     batch
 }
 
-#[derive(Clone, Copy)]
 struct DownloadControls {
     checked_at: u64,
     bandwidth: config::Bandwidth,
     available: [bool; config::MAX_SERVERS],
     quota_reached: bool,
+    settings: Rc<config::Settings>,
 }
 
 struct ArticleSource<'a> {
@@ -1765,6 +1777,7 @@ struct ArticleSource<'a> {
     env: &'a Env,
     db: &'a Db,
     id: &'a str,
+    attempt: u32,
     posted_at: u64,
     servers: &'a [config::Server],
     policy: &'a config::DownloadPolicy,
@@ -1775,7 +1788,7 @@ struct ArticleSource<'a> {
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
     local: Option<LaneProvider>,
-    /// Controls read with the phase, used for the first check.
+    /// Controls read with the phase or the latest rate and progress sample.
     seed: Option<crate::db::LiveControls>,
     /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
     /// its share so the job as a whole stays within the configured limits.
@@ -1815,7 +1828,7 @@ impl ArticleSource<'_> {
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
     }
 
-    async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
+    async fn refresh_controls(&mut self) -> nzb_storage::Result<&DownloadControls> {
         let now = worker::Date::now().as_millis();
         let live = match self.seed.take() {
             Some(seed) if now.saturating_sub(seed.read_at) < self.control_refresh_ms() => seed,
@@ -1844,22 +1857,23 @@ impl ArticleSource<'_> {
             .await
             .map_err(|_| download_error("could not read provider transfer quotas"))?;
         let state = DownloadControls {
-            checked_at: now,
+            checked_at: live.read_at,
             bandwidth,
             available,
             quota_reached,
+            settings,
         };
-        self.controls = Some(state);
-        Ok(state)
+        Ok(self.controls.insert(state))
     }
 
     async fn controls(&mut self) -> nzb_storage::Result<(u32, [bool; config::MAX_SERVERS])> {
+        let share = self.share;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
             let now = worker::Date::now().as_millis();
-            let state = match self.controls {
+            let state = match &self.controls {
                 Some(state) if now.saturating_sub(state.checked_at) < self.control_refresh_ms() => {
                     state
                 }
@@ -1867,12 +1881,12 @@ impl ArticleSource<'_> {
             };
             if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
                 return Ok((
-                    shared_limit(state.bandwidth.bytes_per_second, self.share),
+                    shared_limit(state.bandwidth.bytes_per_second, share),
                     state.available,
                 ));
             }
-            self.wait(if state.quota_reached { 15_000 } else { 5_000 })
-                .await?;
+            let wait = if state.quota_reached { 15_000 } else { 5_000 };
+            self.wait(wait).await?;
         }
     }
 
@@ -2151,10 +2165,14 @@ impl ArticleSource<'_> {
                 // Lanes download at about the same rate, so one lane's sample scales to the job.
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
-                self.db
-                    .download_sample(self.id, progress, rate)
+                if let Some(live) = self
+                    .db
+                    .sample_download_controls(self.id, self.attempt, progress, rate, now)
                     .await
-                    .map_err(|_| download_error("could not record download progress"))?;
+                    .map_err(|_| download_error("could not record download progress"))?
+                {
+                    self.seed = Some(live);
+                }
             }
             if delay == 0 {
                 return Ok(());
@@ -2459,6 +2477,7 @@ impl<'a> ArticleSource<'a> {
             env,
             db: context.db,
             id: context.id,
+            attempt: context.attempt(),
             posted_at,
             servers: &settings.servers,
             policy: &settings.download,

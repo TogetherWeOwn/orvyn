@@ -402,6 +402,10 @@ pub struct Phase<'a> {
 }
 
 impl Phase<'_> {
+    pub(crate) fn attempt(&self) -> u32 {
+        self.job.attempt
+    }
+
     /// The job's configuration snapshot, read when the phase started. A job's
     /// snapshot does not change while it holds the queue slot.
     pub fn settings(&self) -> Result<config::Settings> {
@@ -991,6 +995,8 @@ impl Pipeline {
             let damaged = download_only && download.cursor.partial;
             let (cursor, digest) = download.checkpoint();
             let done = eof || damaged;
+            let last =
+                done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
             // Hashed while the bytes are in memory, so a stored archive member spanning this
             // part can later be checked without reading it back.
             let crc = (record_crcs && !body.is_empty()).then(|| crc32fast::hash(&body));
@@ -1054,14 +1060,14 @@ impl Pipeline {
                     .file_progress(
                         &self.id,
                         &progress,
-                        prior + receipt.cursor.received,
+                        last.then_some(prior + receipt.cursor.received),
                         &journal,
                     )
                     .await
             };
             // A long transfer yields its file at a journaled part once the invocation nears its
             // D1 query limit; the next step resumes it.
-            if done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET {
+            if last {
                 commit.await?;
                 break;
             }
@@ -2192,7 +2198,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         )
         .await;
         ready.finish();
-        db.download_sample(&pipeline.id, 0, 0).await?;
+        db.clear_download_rate(&pipeline.id).await?;
         let downloaded = result?;
         let verified = if let Some(plan) = overlap_plan.as_ref().filter(|_| downloaded) {
             let verified = verify_step(
@@ -2441,7 +2447,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             {
                 return Ok(cancelled);
             }
-            db.download_sample(&pipeline.id, 0, 0).await?;
+            db.clear_download_rate(&pipeline.id).await?;
             round += 1;
         }
     };
