@@ -425,6 +425,28 @@ def _valid_for(files, margin):
     return True
 
 
+def _inserting(host):
+    """PIDs of iptables commands (or the sudo running one) that carry this run's rule comment.
+
+    A firewall insert can outlive a killed harness, so retirement waits for these before it
+    trusts a listing of the chain. The hostname is unique to the run.
+    """
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            words = entry.joinpath("cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if host.encode() in words and any(w.rsplit(b"/", 1)[-1].startswith(b"iptables") for w in words):
+            pids.append(int(entry.name))
+    return pids
+
+
+INSERT_WAIT = 60
+
+
 def _sudo(*args):
     return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30).stdout
 
@@ -515,13 +537,16 @@ class Lease:
             # Assigned only once serving, so retire's shutdown() never waits on a loop that never ran.
             self.relay = relay
             ports.append(self._socks_port())
+        self._open_firewall(ports)
+        return self.state
+
+    def _open_firewall(self, ports):
         # Journal the chain before inserting, so recovery removes from the chain actually used
         # even if the operator config changes in between.
-        chain = cfg.get("chain", "ufw-user-input")
+        chain = self.config.get("chain", "ufw-user-input")
         self._save(firewall={"chain": chain, "ports": ports})
         for port in ports:
             _sudo("iptables", "-w", "5", "-I", chain, "1", *self._rule(port))
-        return self.state
 
     def _certificate(self, zone):
         """Return the shared wildcard certificate, requesting it only when needed.
@@ -681,6 +706,12 @@ class Lease:
                 return rules
 
             def firewall():
+                # An insert started by a harness that was killed can still land; wait it out first.
+                deadline = time.monotonic() + INSERT_WAIT
+                while pending := _inserting(host):
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"firewall commands for {host} still running: {pending}")
+                    time.sleep(0.2)
                 for rule in ours():
                     _sudo("iptables", "-w", "5", "-D", chain, *rule)
                 if left := ours():

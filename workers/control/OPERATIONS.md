@@ -325,14 +325,18 @@ challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`
 points the fixture provider at the origin through that relay. The relay accepts
 only a CONNECT to the run's own hostname and port, so a proof can cover the
 SOCKS5 + end-to-end TLS transport. Two limits come from the protocol: the relay
-port is open to any source, and a session slot (2 per origin connection) is
-held from accept until authentication or the 10-second handshake deadline, so
-sustained scanning can fill the slots and the run then fails with relay
-rejections in its receipt. SOCKS5 sends the per-run relay password before TLS,
-so an on-path observer can reuse it during the run; that reaches only the
-fixture origin, which needs its own NNTP login. The lease journals the
-firewall chain before inserting rules, and retirement clears the marker only
-after no rule for the run's hostname remains in that chain.
+port is open to any source, and each connection holds one of the session
+slots (2 per origin connection) from accept until its handler exits: through
+an authenticated tunnel's whole life, or until the 10-second handshake
+deadline if it never authenticates. Sustained scanning can fill the slots, so
+new Worker connections are rejected. A proof may then fail, or still pass over
+tunnels it already holds; either way the receipt counts the rejections. SOCKS5
+sends the per-run relay password before TLS, so an on-path observer can reuse
+it during the run; that reaches only the fixture origin, which needs its own
+NNTP login. The lease journals the firewall chain before inserting rules.
+Retirement first waits for any iptables command still carrying the run's
+hostname (one can outlive a killed harness), and clears the marker only after
+no rule for that hostname remains in the recorded chain.
 
 Then it pauses ordinary dispatch and points only the provider list at that
 origin. It submits each case at Force priority, so real jobs wait and never

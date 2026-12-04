@@ -9,6 +9,7 @@ import shutil
 import socket
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -329,6 +330,87 @@ class FirewallRecoveryTest(unittest.TestCase):
         _, errors, other = self.run_lease(tables, True, "inserted")
         self.assertEqual(errors, [])
         self.assertEqual(tables.chains["inserted"], [other])
+
+    def fresh(self, chain):
+        lease = origin.Lease(None, dict(self.config, chain=chain), Path(self.tmp.name) / "run")
+        lease._listening = lambda port=None: ""
+        return lease
+
+    def test_crash_after_the_first_insert_is_recovered_from_the_journal(self):
+        class Killed(BaseException):
+            pass
+
+        tables = self.Tables()
+
+        def killed_once_the_first_rule_lands(*args):
+            tables(*args)
+            if args[3] == "-I":
+                raise Killed
+
+        original = origin._sudo
+        origin._sudo = killed_once_the_first_rule_lands
+        self.addCleanup(setattr, origin, "_sudo", original)
+        lease = origin.Lease(None, dict(self.config), Path(self.tmp.name) / "run")
+        lease._save(host="a1b2.proof.example.test")
+        with self.assertRaises(Killed):
+            lease._open_firewall([1, 2])
+        self.assertEqual(len(tables.chains["inserted"]), 1)
+        origin._sudo = tables
+        # A new process recovers from lease.json alone, with a config naming another chain.
+        recovered = self.fresh("elsewhere")
+        self.assertEqual(recovered.retire(), [])
+        self.assertEqual(tables.chains["inserted"], [])
+        self.assertFalse(recovered.state["firewall"])
+
+    def in_flight(self, host, seconds):
+        # A process whose command line looks like a pending insert for this run.
+        child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})",
+                                  "iptables", "-I", "inserted", "--comment", host])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        deadline = time.monotonic() + 5
+        while not origin._inserting(host) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(origin._inserting(host), [child.pid])
+        return child
+
+    def test_retire_waits_for_an_insert_that_outlived_the_harness(self):
+        tables = self.Tables()
+        original = origin._sudo
+        origin._sudo = tables
+        self.addCleanup(setattr, origin, "_sudo", original)
+        lease = origin.Lease(None, dict(self.config), Path(self.tmp.name) / "run")
+        lease._save(host="a1b2.proof.example.test", firewall={"chain": "inserted", "ports": [1]})
+        lease._listening = lambda port=None: ""
+        child = self.in_flight("a1b2.proof.example.test", 30)
+
+        def lands_late():
+            time.sleep(0.5)
+            tables("iptables", "-w", "5", "-I", "inserted", "1", *lease._rule(1))
+            child.kill()
+
+        thread = threading.Thread(target=lands_late)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.assertEqual(lease.retire(), [])
+        thread.join()
+        # The late rule landed while retirement waited, and was then removed.
+        self.assertEqual(tables.chains["inserted"], [])
+        self.assertFalse(lease.state["firewall"])
+
+    def test_marker_kept_while_an_insert_is_still_running(self):
+        tables = self.Tables()
+        original, wait = origin._sudo, origin.INSERT_WAIT
+        origin._sudo, origin.INSERT_WAIT = tables, 0.3
+        self.addCleanup(setattr, origin, "_sudo", original)
+        self.addCleanup(setattr, origin, "INSERT_WAIT", wait)
+        lease = origin.Lease(None, dict(self.config), Path(self.tmp.name) / "run")
+        lease._save(host="c3d4.proof.example.test", firewall={"chain": "inserted", "ports": [1]})
+        lease._listening = lambda port=None: ""
+        self.in_flight("c3d4.proof.example.test", 30)
+        [error] = lease.retire()
+        self.assertIn("firewall commands for c3d4.proof.example.test still running", error)
+        self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1]})
 
     def test_marker_kept_until_rules_are_gone(self):
         tables = self.Tables(stuck=True)
