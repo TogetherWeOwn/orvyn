@@ -59,7 +59,8 @@ pub fn prepare(
         }
         Guard::Observation(revision) => {
             parameters.push((revision as f64).into());
-            "(SELECT revision FROM notification_observation WHERE id = 1) = ?5"
+            "(SELECT revision FROM notification_observation WHERE id = 1) = ?5
+             AND (SELECT sealed FROM configuration WHERE id = 1) IS ?3"
         }
     };
     Ok(Some(db.sql(
@@ -219,20 +220,15 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
 }
 
 #[derive(Deserialize)]
-struct Observed {
+pub struct QueueObservation {
+    pub sealed: String,
     revision: u64,
     paused: u8,
     busy: u8,
     quota: u8,
     no_providers: u8,
-}
-
-#[derive(Clone, Copy)]
-pub struct QueueState {
-    pub paused: bool,
-    pub busy: bool,
-    pub quota: bool,
-    pub no_providers: bool,
+    queue_paused: u8,
+    queue_busy: u8,
 }
 
 pub fn watches_queue(settings: &Settings) -> bool {
@@ -243,70 +239,87 @@ pub fn watches_queue(settings: &Settings) -> bool {
     })
 }
 
-pub async fn observe(db: &Db, settings: &Settings, sealed: &str, queue: QueueState) -> Result<()> {
-    let previous: Option<Observed> = db.prepare(
-        "SELECT revision, paused, busy, quota, no_providers FROM notification_observation WHERE id = 1",
-    ).first(None).await?;
-    let Some(previous) = previous else {
-        return Ok(());
-    };
-    let changes = [
-        (
-            previous.revision != 0 && queue.paused != (previous.paused != 0),
-            if queue.paused {
-                Kind::Paused
-            } else {
-                Kind::Resumed
-            },
-        ),
-        ((previous.busy != 0) && !queue.busy, Kind::QueueDrained),
-        (queue.quota && previous.quota == 0, Kind::Quota),
-        (
-            queue.no_providers && previous.no_providers == 0,
-            Kind::Warning,
-        ),
-    ];
-    if previous.revision != 0
-        && !changes.iter().any(|(changed, _)| *changed)
-        && queue.busy == (previous.busy != 0)
-        && queue.quota == (previous.quota != 0)
-        && queue.no_providers == (previous.no_providers != 0)
-    {
-        return Ok(());
+impl QueueObservation {
+    pub async fn read(db: &Db) -> Result<Option<Self>> {
+        db.prepare(
+            "SELECT sealed, revision, paused, busy, quota, no_providers,
+                coalesce((SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
+                          FROM queue_control WHERE id = 1), 0) AS queue_paused,
+                EXISTS (SELECT 1 FROM jobs WHERE finished IS NULL AND hidden = 0) AS queue_busy
+             FROM notification_observation CROSS JOIN configuration
+             WHERE notification_observation.id = 1 AND configuration.id = 1",
+        )
+        .first(None)
+        .await
     }
-    let mut statements = Vec::new();
-    for (changed, kind) in changes {
-        if changed {
+
+    /// Returns false when another observation or settings save won the race.
+    pub async fn record(
+        &self,
+        db: &Db,
+        settings: &Settings,
+        bandwidth_paused: bool,
+        quota: bool,
+    ) -> Result<bool> {
+        let paused = self.queue_paused != 0 || bandwidth_paused;
+        let busy = self.queue_busy != 0;
+        let no_providers = !settings.servers.iter().any(|server| server.enabled);
+        let pause_changed = paused != (self.paused != 0);
+        if self.revision != 0
+            && !pause_changed
+            && busy == (self.busy != 0)
+            && quota == (self.quota != 0)
+            && no_providers == (self.no_providers != 0)
+        {
+            return Ok(true);
+        }
+        let changes = [
+            (
+                self.revision != 0 && pause_changed,
+                if paused { Kind::Paused } else { Kind::Resumed },
+            ),
+            (self.busy != 0 && !busy, Kind::QueueDrained),
+            (quota && self.quota == 0, Kind::Quota),
+            (no_providers && self.no_providers == 0, Kind::Warning),
+        ];
+        let mut statements = Vec::new();
+        for (_, kind) in changes.into_iter().filter(|(changed, _)| *changed) {
             let body = match kind {
                 Kind::Warning => "No enabled Usenet provider is configured.",
                 Kind::Quota => "The download quota has been reached.",
                 _ => kind.title(),
             };
             let message = Message::new(kind, "", body);
-            let id = format!("queue-{}-{}", previous.revision + 1, kind.key());
+            let id = format!("queue-{}-{}", self.revision + 1, kind.key());
             statements.extend(prepare(
                 db,
                 settings,
-                sealed,
+                &self.sealed,
                 &id,
                 &message,
-                Guard::Observation(previous.revision),
+                Guard::Observation(self.revision),
             )?);
         }
+        statements.push(db.sql(
+            "UPDATE notification_observation SET revision = revision + 1, paused = ?1, busy = ?2,
+               quota = ?3, no_providers = ?4 WHERE id = 1 AND revision = ?5
+               AND (SELECT sealed FROM configuration WHERE id = 1) IS ?6",
+            &[
+                u8::from(paused).into(),
+                u8::from(busy).into(),
+                u8::from(quota).into(),
+                u8::from(no_providers).into(),
+                (self.revision as f64).into(),
+                self.sealed.as_str().into(),
+            ],
+        )?);
+        let update =
+            db.0.batch(statements)
+                .await?
+                .pop()
+                .ok_or_else(|| crate::error("missing queue observation update"))?;
+        Ok(update.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
     }
-    statements.push(db.sql(
-        "UPDATE notification_observation SET revision = revision + 1, paused = ?, busy = ?,
-           quota = ?, no_providers = ? WHERE id = 1 AND revision = ?",
-        &[
-            u8::from(queue.paused).into(),
-            u8::from(queue.busy).into(),
-            u8::from(queue.quota).into(),
-            u8::from(queue.no_providers).into(),
-            (previous.revision as f64).into(),
-        ],
-    )?);
-    db.0.batch(statements).await?;
-    Ok(())
 }
 
 pub async fn prune(db: &Db) -> Result<()> {
