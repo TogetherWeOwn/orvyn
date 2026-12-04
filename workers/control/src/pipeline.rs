@@ -21,6 +21,7 @@ use nzb_storage::{
     StagedScopes, StagingJob,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "archive-worker")]
 use wasm_bindgen::prelude::*;
 use worker::{Delay, Env, Result};
 
@@ -50,8 +51,10 @@ pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};
 pub(crate) use publication::root_path;
 pub(crate) use rar5::cleanup_rar5_dictionary;
+#[cfg(feature = "archive-worker")]
+pub(crate) use rar5::extract_rar5_slice;
 #[cfg(not(feature = "articles-worker"))]
-pub(crate) use rar5::{extract_rar5_slice, RAR5_DESTINATION_SUFFIX};
+pub(crate) use rar5::RAR5_DESTINATION_SUFFIX;
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
@@ -1951,13 +1954,15 @@ impl Pipeline {
 }
 
 // worker-build exports Rust classes through its JavaScript adapter.
-#[cfg_attr(not(feature = "articles-worker"), wasm_bindgen)]
+#[cfg(feature = "archive-worker")]
+#[wasm_bindgen]
 #[derive(Default)]
 pub struct PipelineRunner;
 
-#[cfg_attr(not(feature = "articles-worker"), wasm_bindgen)]
+#[cfg(feature = "archive-worker")]
+#[wasm_bindgen]
 impl PipelineRunner {
-    #[cfg_attr(not(feature = "articles-worker"), wasm_bindgen(constructor))]
+    #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self
     }
@@ -3558,7 +3563,8 @@ enum LaneReply {
 
 /// Runs one file of a grouped download step in its own invocation. Progress lives in the
 /// job's D1 checkpoints and staged uploads. A retry of the file uses the same lane object.
-#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
+#[cfg(feature = "archive-worker")]
+#[worker::durable_object]
 pub struct DownloadLane {
     env: Env,
     /// One download at a time per file, so a retry never writes beside a stale attempt.
@@ -3583,7 +3589,7 @@ async fn proof_lane_permit() -> futures_util::lock::OwnedMutexGuard<()> {
     }
 }
 
-#[cfg(not(feature = "articles-worker"))]
+#[cfg(feature = "archive-worker")]
 impl worker::DurableObject for DownloadLane {
     fn new(_state: worker::State, env: Env) -> Self {
         Self {

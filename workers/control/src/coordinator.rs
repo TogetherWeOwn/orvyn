@@ -157,7 +157,10 @@ fn instance_id(job: &Job) -> String {
     }
 }
 
-#[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
+#[cfg_attr(
+    not(any(feature = "articles-worker", feature = "archive-worker")),
+    worker::durable_object
+)]
 pub struct QueueCoordinator {
     state: State,
     env: Env,
@@ -172,7 +175,7 @@ pub struct QueueCoordinator {
     handed_over: Cell<bool>,
 }
 
-#[cfg(not(feature = "articles-worker"))]
+#[cfg(not(any(feature = "articles-worker", feature = "archive-worker")))]
 impl worker::DurableObject for QueueCoordinator {
     fn new(state: State, env: Env) -> Self {
         Self {
@@ -659,10 +662,11 @@ impl QueueCoordinator {
                 return Ok(expired);
             }
         };
-        let (filename, bytes) = match api::grab_index(filename, bytes, &options.options).await {
-            Ok(index) => index,
-            Err(message) => return self.fail_grab(db, &id, lease, message).await,
-        };
+        let (filename, bytes) =
+            match api::grab_index(&self.env, filename, bytes, &options.options).await {
+                Ok(index) => index,
+                Err(message) => return self.fail_grab(db, &id, lease, message).await,
+            };
         let job = match api::prepare_index(
             &self.env,
             settings,
