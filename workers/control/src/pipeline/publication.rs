@@ -116,13 +116,18 @@ impl Phase<'_> {
     }
 
     pub(super) async fn read_checkpoint<T: DeserializeOwned>(&self, scope: &str) -> Result<T> {
-        let object = self
-            .store
-            .0
-            .get(manifest_key(scope))
-            .execute()
+        self.find_checkpoint(scope)
             .await?
-            .ok_or_else(|| error("missing archive manifest"))?;
+            .ok_or_else(|| error("missing archive manifest"))
+    }
+
+    pub(super) async fn find_checkpoint<T: DeserializeOwned>(
+        &self,
+        scope: &str,
+    ) -> Result<Option<T>> {
+        let Some(object) = self.store.0.get(manifest_key(scope)).execute().await? else {
+            return Ok(None);
+        };
         if object.size() > MAX_MANIFEST as u64 {
             return Err(error("oversized archive manifest"));
         }
@@ -131,7 +136,9 @@ impl Phase<'_> {
             .ok_or_else(|| error("missing archive manifest body"))?
             .bytes()
             .await?;
-        serde_json::from_slice(&bytes).map_err(|_| error("invalid archive manifest"))
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| error("invalid archive manifest"))
     }
 }
 

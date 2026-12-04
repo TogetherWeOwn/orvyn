@@ -2069,6 +2069,25 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         })
         .collect::<Vec<_>>();
     let plans_empty = plans.is_empty();
+    let overlap_plan = if direct_destination
+        && output_planning
+        && !early_publication
+        && !keep_parity
+        && !policy.join_numbered_parts
+        && !policy.join_transport_streams
+        && publication::streamable(&policy)
+        && matches!(settings.destination, config::Destination::R2)
+        && plans.len() == 1
+        && plans[0].archive.format == "rar"
+        && plans[0].indices.len() > 1
+        && sizes.iter().map(|file| file.bytes).sum::<u64>() >= 256 * 1024 * 1024
+        && sizes.iter().enumerate().all(|(index, file)| {
+            plans[0].indices.contains(&index) || parity_name(&file.hint).is_some()
+        }) {
+        plans.pop().map(Rc::new)
+    } else {
+        None
+    };
     let ready = Rc::new(direct::Ready::new(sizes.len()));
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
@@ -2112,6 +2131,47 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut completion = Completion::new(articles, minimum);
+    let parity_hints = Rc::new(if deferred.is_empty() {
+        BTreeMap::new()
+    } else {
+        sizes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| {
+                parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
+            })
+            .collect()
+    });
+    let groups = |indices: &[usize]| {
+        indices
+            .iter()
+            .filter_map(|&index| parity_name(&sizes[index].hint))
+            .collect::<BTreeSet<_>>()
+    };
+    let verify_step = |name: String,
+                       downloads: Vec<Artifact>,
+                       groups: BTreeSet<String>,
+                       checked: Rc<Vec<CheckedFile>>| {
+        let (pipeline, parity_hints) = (pipeline.clone(), parity_hints.clone());
+        async move {
+            step_with_timeout(workflow, &name, "7 days", move || {
+                let (pipeline, downloads, groups, parity_hints, checked) = (
+                    pipeline.clone(),
+                    downloads.clone(),
+                    groups.clone(),
+                    parity_hints.clone(),
+                    checked.clone(),
+                );
+                async move {
+                    pipeline
+                        .verify(downloads, groups, &parity_hints, keep_parity, &checked)
+                        .await
+                }
+            })
+            .await
+        }
+    };
+    let initial_check = "PAR2 verification and repair";
     let downloads = async {
         let result = download_batch(
             &pipeline,
@@ -2135,7 +2195,21 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         .await;
         ready.finish();
         db.download_sample(&pipeline.id, 0, 0).await?;
-        result
+        let downloaded = result?;
+        let verified = if downloaded && overlap_plan.is_some() {
+            Some(
+                verify_step(
+                    initial_check.into(),
+                    state.artifacts.clone(),
+                    groups(&deferred),
+                    Rc::new(Vec::new()),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        Ok::<_, worker::Error>((downloaded, verified))
     };
     let direct_unpack = async {
         if early_publication {
@@ -2169,9 +2243,39 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             )
         }
     };
-    let (downloaded, (extracted, (mut published, early_incomplete))) =
-        futures_util::future::join(downloads, direct_unpack).await;
-    if !downloaded? {
+    let overlap_scope = format!("{}{}", pipeline.id, rar5::OVERLAP_SUFFIX);
+    let overlap = async {
+        let plan = overlap_plan.as_ref()?;
+        let extracted = step_with_timeout(
+            workflow,
+            "overlap RAR5 download and extraction",
+            "7 days",
+            {
+                let (pipeline, ready, plan, scope) = (
+                    pipeline.clone(),
+                    ready.clone(),
+                    plan.clone(),
+                    overlap_scope.clone(),
+                );
+                move || {
+                    let (pipeline, ready, plan, scope) =
+                        (pipeline.clone(), ready.clone(), plan.clone(), scope.clone());
+                    async move { pipeline.overlap_rar5(&scope, &plan, &ready).await }
+                }
+            },
+        )
+        .await
+        .unwrap_or(false);
+        if extracted {
+            plan.ready_archive(&ready).await
+        } else {
+            None
+        }
+    };
+    let (downloaded, (extracted, (mut published, early_incomplete)), overlapped) =
+        futures_util::future::join3(downloads, direct_unpack, overlap).await;
+    let (downloaded, mut first_verified) = downloaded?;
+    if !downloaded {
         return Ok(cancelled);
     }
 
@@ -2194,52 +2298,26 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             Vec::new(),
         )
     } else {
-        let parity_hints = Rc::new(if deferred.is_empty() {
-            BTreeMap::new()
-        } else {
-            sizes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, file)| {
-                    parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
-                })
-                .collect()
-        });
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
         loop {
-            let groups = deferred
-                .iter()
-                .filter_map(|&index| parity_name(&sizes[index].hint))
-                .collect::<BTreeSet<_>>();
             let name = if round == 0 {
-                "PAR2 verification and repair".into()
+                initial_check.into()
             } else {
                 format!("PAR2 verification after recovery {round}")
             };
-            let verified = step_with_timeout(workflow, &name, "7 days", {
-                let (pipeline, downloads, parity_hints, checked) = (
-                    pipeline.clone(),
-                    state.artifacts.clone(),
-                    parity_hints.clone(),
-                    checked.clone(),
-                );
-                move || {
-                    let (pipeline, downloads, groups, parity_hints, checked) = (
-                        pipeline.clone(),
-                        downloads.clone(),
-                        groups.clone(),
-                        parity_hints.clone(),
+            let verified = match first_verified.take() {
+                Some(verified) => verified,
+                None => {
+                    verify_step(
+                        name.clone(),
+                        state.artifacts.clone(),
+                        groups(&deferred),
                         checked.clone(),
-                    );
-                    async move {
-                        pipeline
-                            .verify(downloads, groups, &parity_hints, keep_parity, &checked)
-                            .await
-                    }
+                    )
+                    .await
                 }
-            })
-            .await;
+            };
             // Damage fails the job here unless failed output is retained.
             if verified.is_err()
                 && (early_incomplete || !published.is_empty())
@@ -2460,6 +2538,28 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && singles.is_empty()
         && published.is_empty()
         && !early_incomplete;
+    if overlap_plan.is_some() {
+        if direct_rar5 && !verify_only && overlapped.as_ref() == archives.first() {
+            let Some(path) = publish_rar5(&pipeline, workflow, &overlap_scope).await? else {
+                return Ok(cancelled);
+            };
+            if let Some(output) = path {
+                return Ok(Outcome {
+                    output: Some(output),
+                    download_bytes: Some(state.bytes),
+                    ..cancelled
+                });
+            }
+        }
+        step(workflow, "abandon speculative RAR5 extraction", {
+            let (pipeline, scope) = (pipeline.clone(), overlap_scope.clone());
+            move || {
+                let (pipeline, scope) = (pipeline.clone(), scope.clone());
+                async move { pipeline.abandon_rar5_overlap(&scope).await }
+            }
+        })
+        .await?;
+    }
     let mut resumed_rar5 = BTreeSet::new();
     if !verify_only {
         for (position, archive) in archives.iter().enumerate() {
@@ -2657,15 +2757,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 return Ok(cancelled);
             };
             if direct_rar5 {
-                let Some(path) = step(workflow, "publish resumable RAR5", {
-                    let (pipeline, scope) = (pipeline.clone(), scope.clone());
-                    move || {
-                        let (pipeline, scope) = (pipeline.clone(), scope.clone());
-                        async move { pipeline.publish_rar5_destination(&scope).await }
-                    }
-                })
-                .await?
-                else {
+                let Some(path) = publish_rar5(&pipeline, workflow, &scope).await? else {
                     return Ok(cancelled);
                 };
                 if let Some(output) = path {
@@ -2857,6 +2949,21 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
 
 /// Maps a publication plan that stops before publishing to the job outcome. `None` means the
 /// plan is ready to publish.
+async fn publish_rar5(
+    pipeline: &Pipeline,
+    workflow: &WorkflowStep,
+    scope: &str,
+) -> Result<Option<Option<String>>> {
+    step(workflow, "publish resumable RAR5", {
+        let (pipeline, scope) = (pipeline.clone(), scope.to_owned());
+        move || {
+            let (pipeline, scope) = (pipeline.clone(), scope.clone());
+            async move { pipeline.publish_rar5_destination(&scope).await }
+        }
+    })
+    .await
+}
+
 fn prepared_outcome(
     prepared: publication::Publication,
     download_bytes: u64,

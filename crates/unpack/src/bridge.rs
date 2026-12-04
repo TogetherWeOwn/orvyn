@@ -25,6 +25,7 @@ pub(crate) enum Event {
     WritePagePair(u32, [(usize, Vec<u8>); 2], Reply<()>),
     ReleaseWindow(u32),
     Rar5Catalog(Option<crate::Rar5Member>),
+    Rar5Prefix(crate::Rar5Member, usize, Reply<()>),
     Rar5Progress(crate::Rar5Progress),
     Begin(String, u64, Reply<()>),
     Write(Vec<u8>, Reply<()>),
