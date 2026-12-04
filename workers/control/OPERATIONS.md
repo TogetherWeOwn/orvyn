@@ -326,7 +326,8 @@ Run `GET /api/admin/egress-probe` with an admin Cloudflare Access identity
 and the active full API key in `X-API-Key`. The probe sends a fixed HEAD
 request to Cloudflare's public robots.txt through the same relay, with no
 member data or caller headers. HTTP 200 means the target returned 2xx.
-HTTP 502 means the probe failed. Match the response body's `egress_ref`
+HTTP 502 means the probe failed. A 503 from Control means the relay did not
+return a probe result. Match the response body's `egress_ref`
 to the Egress log's `ref` and the span's `request.id` on the serving
 version. Production traces are sampled at 5%, so repeat the probe with
 fresh HTTP requests to obtain a retained span.

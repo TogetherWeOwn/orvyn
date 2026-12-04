@@ -1780,7 +1780,9 @@ try {
   assert.equal((await protectedRequest(probePath, { ...probeAdmin, method: "POST" })).status, 405);
   assert.deepEqual(egressProbes, []);
   const probeRefs = new Set();
-  for (const [upstream, status, outcome] of [[200, 200, "success"], [503, 502, "upstream_error"]]) {
+  for (const [upstream, status, outcome] of [
+    [200, 200, "success"], [307, 502, "redirect"], [503, 502, "upstream_error"],
+  ]) {
     egressProbeStatus = upstream;
     const response = await protectedRequest(probePath + "?target=https://ignored.example", probeAdmin);
     assert.equal(response.status, status);
@@ -1791,8 +1793,8 @@ try {
     await until(() => observations.some((line) => [ref, "service: 'egress'", "route: 'probe'",
       `status: ${upstream}`, `outcome: '${outcome}'`, "duration_ms:"].every((field) => line.includes(field))));
   }
-  assert.equal(probeRefs.size, 2);
-  assert.deepEqual(egressProbes, ["HEAD", "HEAD"]);
+  assert.equal(probeRefs.size, 3);
+  assert.deepEqual(egressProbes, ["HEAD", "HEAD", "HEAD"]);
 
   const discovery = await api("/api?mode=auth");
   assert.equal(discovery.auth, "apikey");

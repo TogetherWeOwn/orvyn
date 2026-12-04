@@ -48,7 +48,8 @@ export class Egress extends WorkerEntrypoint {
         }));
         const response = await worker.getEntrypoint("Transport").send(request);
         status = response.status;
-        outcome = status >= 400 ? "upstream_error" : "success";
+        outcome = response.ok ? "success" : status < 400 ? "redirect" : "upstream_error";
+        span.setAttribute("http.response.status_code", status);
         return response;
       } catch {
         const invalid = outcome === "invalid_request";
@@ -56,7 +57,6 @@ export class Egress extends WorkerEntrypoint {
         throw new Error(invalid ? "invalid egress request" : "egress request failed");
       } finally {
         span.setAttribute("request.id", ref);
-        span.setAttribute("http.response.status_code", status);
         console.log({
           ref,
           service: "egress",
