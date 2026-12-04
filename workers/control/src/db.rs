@@ -219,6 +219,25 @@ pub struct LiveControls {
     pub read_at: u64,
 }
 
+const LIVE_CONTROLS: &str = "(SELECT sealed FROM configuration WHERE id = 1) AS sealed,
+    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
+
+#[derive(Deserialize)]
+struct LiveControlsRow {
+    sealed: Option<String>,
+    speed_limit: Option<i64>,
+}
+
+impl LiveControlsRow {
+    fn observed(self, read_at: u64) -> LiveControls {
+        LiveControls {
+            sealed: self.sealed,
+            speed_limit: self.speed_limit,
+            read_at,
+        }
+    }
+}
+
 pub struct ClaimedPhase {
     pub job: Job,
     pub snapshot: Option<String>,
@@ -377,24 +396,13 @@ impl Db {
 
     /// Reads the live configuration and the queue speed limit in one statement.
     pub async fn live_controls(&self) -> Result<LiveControls> {
-        #[derive(Deserialize)]
-        struct Row {
-            sealed: Option<String>,
-            speed_limit: Option<i64>,
-        }
-        let row: Option<Row> = self
-            .prepare(
-                "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
-                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
-            )
+        let now = worker::Date::now().as_millis();
+        let row: Option<LiveControlsRow> = self
+            .prepare(format!("SELECT {LIVE_CONTROLS}"))
             .first(None)
             .await?;
-        let row = row.ok_or_else(|| crate::error("missing download controls"))?;
-        Ok(LiveControls {
-            sealed: row.sealed,
-            speed_limit: row.speed_limit,
-            read_at: worker::Date::now().as_millis(),
-        })
+        row.map(|row| row.observed(now))
+            .ok_or_else(|| crate::error("missing download controls"))
     }
 
     pub async fn active(&self) -> Result<Option<Job>> {
@@ -680,11 +688,13 @@ impl Db {
         Ok(())
     }
 
+    /// Always persists the file checkpoint. Job progress is sampled while the range runs
+    /// and advanced to the checkpoint when it ends.
     pub async fn file_progress(
         &self,
         id: &str,
         file: &crate::queue_files::FileProgress,
-        total: u64,
+        step_total: Option<u64>,
         checkpoint: &str,
     ) -> Result<()> {
         let progress = self.sql(
@@ -706,11 +716,15 @@ impl Db {
                 checkpoint.into(),
             ],
         )?;
-        let job = self.sql(
-            "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
-            &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
-        )?;
-        self.0.batch(vec![progress, job]).await?;
+        if let Some(total) = step_total {
+            let job = self.sql(
+                "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
+                &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
+            )?;
+            self.0.batch(vec![progress, job]).await?;
+        } else {
+            progress.run().await?;
+        }
         Ok(())
     }
 
@@ -743,20 +757,48 @@ impl Db {
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
     }
 
-    pub async fn download_sample(&self, id: &str, bytes: u64, rate: u64) -> Result<()> {
+    pub async fn clear_download_rate(&self, id: &str) -> Result<()> {
         self.sql(
-            "UPDATE jobs SET done_bytes = max(done_bytes, min(bytes, ?2)),
-                 download_rate = ?3, rate_updated_ms = ?4 WHERE id = ?1 AND running = 1",
-            &[
-                id.into(),
-                (bytes as f64).into(),
-                (rate as f64).into(),
-                (worker::Date::now().as_millis() as f64).into(),
-            ],
+            "UPDATE jobs SET download_rate = 0, rate_updated_ms = ?2 WHERE id = ?1 AND running = 1",
+            &[id.into(), (worker::Date::now().as_millis() as f64).into()],
         )?
         .run()
         .await?;
         Ok(())
+    }
+
+    /// Publishes rate and progress and reads back the live controls in the same statement.
+    pub async fn sample_download_controls(
+        &self,
+        id: &str,
+        attempt: u32,
+        bytes: u64,
+        rate: u64,
+        now: u64,
+    ) -> Result<Option<LiveControls>> {
+        let result = self
+            .sql(
+                &format!(
+                    "UPDATE jobs SET done_bytes = max(done_bytes, min(bytes, ?2)),
+                 download_rate = CASE WHEN ?4 >= rate_updated_ms THEN ?3 ELSE download_rate END,
+                 rate_updated_ms = max(rate_updated_ms, ?4)
+                 WHERE id = ?1 AND attempt = ?5 AND running = 1 AND state <> 'cancelling'
+                 RETURNING {LIVE_CONTROLS}"
+                ),
+                &[
+                    id.into(),
+                    (bytes.min(crate::api::MAX_SAFE_INTEGER) as f64).into(),
+                    (rate as f64).into(),
+                    (now as f64).into(),
+                    attempt.into(),
+                ],
+            )?
+            .all()
+            .await?;
+        Ok(result
+            .results::<LiveControlsRow>()?
+            .pop()
+            .map(|row| row.observed(now)))
     }
 
     pub async fn archive_password(&self, env: &Env, id: &str) -> Result<Option<String>> {
