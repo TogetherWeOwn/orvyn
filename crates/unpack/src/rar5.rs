@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom, Write},
+    pin::pin,
     sync::Arc,
 };
 
@@ -13,10 +15,14 @@ use unrar_rs::{
 use crate::{
     bridge::{self, Bridge, Event},
     codecs,
-    input::Reader,
+    input::{Reader, CATALOG_RANGE_BYTES},
     validate_path, window, Error, Events, Result, Volumes, WindowPool, MAX_VOLUMES,
 };
-use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, PART_SIZE};
+use futures_util::{
+    future::{ready, select, Either},
+    stream, StreamExt,
+};
+use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, PART_SIZE};
 
 const SLICE_BYTES: u64 = 128 * 1024 * 1024;
 const SLICE_CACHE_PAGES: usize = 8;
@@ -114,6 +120,69 @@ pub async fn large_rar5_member<B: RangeStore>(
     }
 }
 
+struct CatalogInput<'a, B> {
+    store: &'a B,
+    ranges: BTreeMap<(&'a str, u64), Vec<u8>>,
+}
+
+impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
+    async fn read_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
+        if let Some(bytes) = self
+            .ranges
+            .get(&(key, offset))
+            .filter(|bytes| bytes.len() == length)
+        {
+            return Ok(bytes.clone());
+        }
+        self.store.read_range(key, offset, length).await
+    }
+}
+
+async fn prefetch_catalog<'a, B: RangeStore>(
+    store: &'a B,
+    volumes: &[&'a StagedArtifact],
+    cancel: &CancellationToken,
+    minimum: u64,
+) -> Result<CatalogInput<'a, B>> {
+    // Two aligned probes per volume use at most 4 MiB. The catalog still
+    // enforces its normal parsing budget and can fetch other ranges on demand.
+    let packed = volumes
+        .iter()
+        .fold(0u64, |total, volume| total.saturating_add(volume.bytes()));
+    if !(2..=32).contains(&volumes.len()) || packed < minimum {
+        return Ok(CatalogInput {
+            store,
+            ranges: BTreeMap::new(),
+        });
+    }
+    let offsets = volumes
+        .iter()
+        .copied()
+        .filter(|volume| volume.bytes() != 0)
+        .flat_map(|volume| {
+            let last = (volume.bytes() - 1) / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
+            std::iter::once((volume, 0)).chain((last != 0).then_some((volume, last)))
+        });
+    let reads = stream::iter(offsets)
+        .map(|(volume, offset)| async move {
+            let length = (volume.bytes() - offset).min(CATALOG_RANGE_BYTES) as usize;
+            let bytes = store.read_range(volume.key(), offset, length).await.ok()?;
+            (bytes.len() == length).then_some(((volume.key(), offset), bytes))
+        })
+        .buffer_unordered(4)
+        .filter_map(ready)
+        .collect();
+    match select(pin!(cancel.cancelled()), pin!(reads)).await {
+        Either::Left(_) => Err(StorageError::Cancelled.into()),
+        Either::Right((ranges, _)) => Ok(CatalogInput { store, ranges }),
+    }
+}
+
 pub(crate) async fn catalog_member<B: RangeStore>(
     store: &B,
     volumes: &[&StagedArtifact],
@@ -123,6 +192,7 @@ pub(crate) async fn catalog_member<B: RangeStore>(
     if volumes.is_empty() || volumes.len() > MAX_VOLUMES {
         return Err(Error::Invalid("invalid RAR volume count"));
     }
+    let catalog_store = prefetch_catalog(store, volumes, cancel, minimum).await?;
     let sources = volumes
         .iter()
         .map(|volume| Volume {
@@ -139,7 +209,7 @@ pub(crate) async fn catalog_member<B: RangeStore>(
         bridge.emit(Event::Rar5Catalog(catalog))
     })?;
     let mut events = Events {
-        store,
+        store: &catalog_store,
         volumes,
         receiver,
         cancel,
