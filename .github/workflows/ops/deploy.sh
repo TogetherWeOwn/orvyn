@@ -7,8 +7,13 @@ set -euo pipefail
 : "${CLOUDFLARE_API_TOKEN:?Configure the production Cloudflare API token}"
 : "${R2_S3_ACCESS_KEY_ID:?Configure the R2 S3 access key for composed publication}"
 : "${R2_S3_SECRET_ACCESS_KEY:?Configure the R2 S3 secret key for composed publication}"
+if [[ ! ${WEB_ANALYTICS_SITE_TOKEN:-} =~ ^[[:xdigit:]]{32}$ ]]; then
+  echo "::error::Configure the production Web Analytics site token"
+  exit 1
+fi
 declare +x compose_s3_access_key_id="$R2_S3_ACCESS_KEY_ID" compose_s3_secret_access_key="$R2_S3_SECRET_ACCESS_KEY"
-unset R2_S3_ACCESS_KEY_ID R2_S3_SECRET_ACCESS_KEY
+declare +x rum_site_token="$WEB_ANALYTICS_SITE_TOKEN"
+unset R2_S3_ACCESS_KEY_ID R2_S3_SECRET_ACCESS_KEY WEB_ANALYTICS_SITE_TOKEN
 export WRANGLER_SEND_METRICS=false
 export WRANGLER_BUILD_PREBUILT=1
 
@@ -17,14 +22,16 @@ control=workers/control/wrangler.toml
 configs=(workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 authorization="$(dirname "$0")/production-authorization.sh"
-# Composed publication's R2 S3 credentials are added to control's version as secrets.
+# Add control-only bindings to the exact version being deployed.
 secrets=$(umask 077 && mktemp)
 trap 'rm -f -- "$secrets"' EXIT
 # jq reads them from its environment, so they never appear in a process's arguments.
 R2_S3_ACCESS_KEY_ID="$compose_s3_access_key_id" R2_S3_SECRET_ACCESS_KEY="$compose_s3_secret_access_key" \
+  WEB_ANALYTICS_SITE_TOKEN="$rum_site_token" \
   jq -n '{R2_S3_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, R2_S3_ACCESS_KEY_ID: env.R2_S3_ACCESS_KEY_ID,
-  R2_S3_SECRET_ACCESS_KEY: env.R2_S3_SECRET_ACCESS_KEY}' > "$secrets"
-unset compose_s3_access_key_id compose_s3_secret_access_key
+  R2_S3_SECRET_ACCESS_KEY: env.R2_S3_SECRET_ACCESS_KEY,
+  WEB_ANALYTICS_SITE_TOKEN: env.WEB_ANALYTICS_SITE_TOKEN}' > "$secrets"
+unset compose_s3_access_key_id compose_s3_secret_access_key rum_site_token
 
 printf '## Production deployment\n\nRevision %s · attempt %s\n\n' \
   "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"

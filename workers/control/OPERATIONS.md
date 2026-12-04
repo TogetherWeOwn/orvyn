@@ -270,6 +270,13 @@ Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
+Create a Cloudflare Web Analytics site for the production hostname with manual
+snippet installation and automatic injection off. Store its public site token in
+the production environment secret `WEB_ANALYTICS_SITE_TOKEN` before the release.
+The protected job installs it with the bundle. On staging, supply a site token
+for the staging hostname when deploying control. Verify that the dashboard and
+HTML errors each contain one beacon, the browser can POST to the
+collector, and a Worker-generated error shows the ID from `X-Request-ID`.
 
 **Deploy production** waits for Rust checks and release authorization. It
 rechecks the tag while verifying the tested bundle, checks the tip of `main`
@@ -719,12 +726,10 @@ usage remains in the numerator.
 
 For live Cloudflare usage, set the `BENCHMARK_ACCOUNT_ID` Worker variable and
 the `BENCHMARK_API_TOKEN` Worker secret. Scope the token to the deployment account
-with Analytics Read and Workers Observability Read access. Set the script and
-bucket variables in the control Wrangler config to the deployed names. Enable
-Workers Logs invocation telemetry on each listed script, with query string
-redaction enabled to protect compatibility API keys. Keep invocation sampling
-at 100% for benchmark comparisons. The API can report download throughput
-before Cloudflare analytics are configured.
+with Analytics Read access. Set the script and bucket variables in the control
+Wrangler config to the deployed names. The report reads aggregate usage from
+Cloudflare GraphQL and can report download throughput before Cloudflare
+analytics are configured.
 
 The cost model uses Workers Paid marginal request and CPU rates, Durable Object
 request and duration rates, and Standard R2 Class A and B rates. Durable Object

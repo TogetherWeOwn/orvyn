@@ -21,11 +21,12 @@ WRITES = [
 
 def mock_command(command, args):
     state = Path(os.environ["MOCK_STATE"])
-    has_r2_keys = any(name in os.environ for name in (
+    has_control_bindings = any(name in os.environ for name in (
         "R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY",
         "compose_s3_access_key_id", "compose_s3_secret_access_key",
+        "WEB_ANALYTICS_SITE_TOKEN", "rum_site_token",
     ))
-    if has_r2_keys and not (command == "jq" and args[:1] == ["-n"]):
+    if has_control_bindings and not (command == "jq" and args[:1] == ["-n"]):
         with (state / "inherited").open("a") as log:
             log.write(command + "\n")
     if command in ("dirname", "mktemp", "jq"):
@@ -105,6 +106,7 @@ class ProductionAuthorization(unittest.TestCase):
             "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
             "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
             "R2_S3_ACCESS_KEY_ID": "mock-key", "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
+            "WEB_ANALYTICS_SITE_TOKEN": "0123456789abcdef0123456789abcdef",
         }
         for name in ("dirname", "mktemp", "jq"):
             self.env[f"MOCK_REAL_{name.upper()}"] = shutil.which(name)
@@ -128,7 +130,7 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES)
 
-    def test_control_alone_gets_the_composed_publication_credentials(self):
+    def test_control_alone_gets_publication_credentials_and_web_analytics(self):
         result = self.run_script("deploy.sh")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.state / "inherited").exists(), "only the secrets-file jq inherits the credentials")
@@ -137,18 +139,26 @@ class ProductionAuthorization(unittest.TestCase):
         self.assertEqual(json.loads((self.state / delivered[0]).read_text()), {
             "R2_S3_ACCOUNT_ID": "mock", "R2_S3_ACCESS_KEY_ID": "mock-key",
             "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
+            "WEB_ANALYTICS_SITE_TOKEN": self.env["WEB_ANALYTICS_SITE_TOKEN"],
         })
 
     def test_traced_deploy_does_not_print_the_credentials(self):
         result = self.run_script("deploy.sh", trace=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for value in ("mock-key", "mock-secret"):
+        for value in ("mock-key", "mock-secret", self.env["WEB_ANALYTICS_SITE_TOKEN"]):
             self.assertNotIn(value, result.stdout + result.stderr)
 
     def test_missing_composed_publication_credentials_stop_before_any_write(self):
         for variable in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY"):
             with self.subTest(variable=variable):
                 result = self.run_script("deploy.sh", **{variable: ""})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual((self.state / "writes").read_text(), "")
+
+    def test_invalid_web_analytics_token_stops_before_any_write(self):
+        for token in ("", "invalid"):
+            with self.subTest(token=token):
+                result = self.run_script("deploy.sh", WEB_ANALYTICS_SITE_TOKEN=token)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((self.state / "writes").read_text(), "")
 

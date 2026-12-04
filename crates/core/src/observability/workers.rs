@@ -120,6 +120,13 @@ impl Observation {
         self.emit(status, error_class(status), self.job_ref.as_ref(), None);
     }
 
+    pub fn with_reference(&self, response: Response) -> Result<Response> {
+        // Responses forwarded from another Worker can have immutable headers.
+        let headers = response.headers().clone();
+        headers.set(HEADER, self.reference.as_str())?;
+        Ok(response.with_headers(headers))
+    }
+
     pub fn finish_job(&self, id: &str, status: u16) {
         self.emit(status, error_class(status), Some(&Reference::job(id)), None);
     }
@@ -230,19 +237,13 @@ pub async fn http(
     context: Context,
     future: impl Future<Output = Result<Response>>,
 ) -> Result<Response> {
-    let mut response = match scope(Some(context.clone()), future).await {
+    let response = match scope(Some(context.clone()), future).await {
         Ok(response) => response,
         // Not 503: internal callers read 503 as a provider cooldown.
         Err(_) => Response::error("Internal service unavailable", 500)?,
     };
-    let status = response.status_code();
-    context.finish(status);
-    if status >= 400 {
-        let headers = response.headers().clone();
-        headers.set(HEADER, context.reference.as_str())?;
-        response = response.with_headers(headers);
-    }
-    Ok(response)
+    context.finish(response.status_code());
+    context.with_reference(response)
 }
 
 pub async fn background<T>(context: Context, future: impl Future<Output = Result<T>>) -> Result<T> {
