@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, future::Future, ops::AsyncFnOnce};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    ops::AsyncFnOnce,
+};
 
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 
@@ -301,6 +305,54 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         self.entries
             .insert(key.into(), upload_id.map(str::to_owned));
         self.journal.track(key, upload_id).await
+    }
+}
+
+/// The journal of several staging scopes, read with one scan instead of one
+/// [StagingJob::resume] per scope, for rehydrating committed artifacts.
+pub struct StagedScopes {
+    prefixes: BTreeSet<String>,
+    entries: BTreeMap<String, Option<String>>,
+}
+
+impl StagedScopes {
+    pub async fn load<'s>(
+        journal: &impl CleanupJournal,
+        scopes: impl IntoIterator<Item = &'s str>,
+    ) -> Result<Self> {
+        let prefixes = scopes
+            .into_iter()
+            .map(job_prefix)
+            .collect::<Result<BTreeSet<_>>>()?;
+        let entries = match (prefixes.first(), prefixes.last()) {
+            (Some(first), Some(last)) => {
+                // Sorted, so the first and last share what every prefix shares.
+                // Prefixes are ASCII.
+                let common = first
+                    .bytes()
+                    .zip(last.bytes())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                journal.pending(&first[..common]).await?
+            }
+            _ => BTreeMap::new(),
+        };
+        Ok(Self { prefixes, entries })
+    }
+
+    /// As [StagingJob::artifact] on a resumed `scope`, or `None` when `scope`
+    /// was not loaded.
+    pub fn artifact(&self, scope: &str, name: &str, bytes: u64) -> Option<Result<StagedArtifact>> {
+        let prefix = job_prefix(scope).ok()?;
+        if !self.prefixes.contains(&prefix) {
+            return None;
+        }
+        let key = format!("{prefix}{name}");
+        Some(if matches!(self.entries.get(&key), Some(None)) {
+            Ok(StagedArtifact { key, bytes })
+        } else {
+            Err(StorageError::ForeignArtifact)
+        })
     }
 }
 
