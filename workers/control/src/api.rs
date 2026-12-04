@@ -2479,16 +2479,21 @@ async fn register_single_index(
     bytes: Vec<u8>,
 ) -> Result<Response> {
     // Each index is checked and admitted against the configuration current at that moment.
-    let sealed = config::sealed_current(db).await?;
+    // The coordinator is armed before the reservation, as its own commands do, so its stale
+    // intake recovery runs even if this request stops between reservation and release.
+    let (sealed, _) = futures_util::try_join!(
+        config::sealed_current(db),
+        coordinator::command(env, Command::Wake)
+    )?;
     let settings = config::decode(env, sealed.clone())?;
     let id = job_id()?;
     let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
         Ok(job) => job,
         Err(error) => return error.response(),
     };
-    // Admitting here skips a round trip through the coordinator, which is only woken to
-    // dispatch the job. It is woken even when admission fails partway, because a job that
-    // was already released to the queue still needs dispatching.
+    // Admitting here skips a round trip through the coordinator. It is woken again to
+    // dispatch the job, even when admission fails partway, because a job that was already
+    // released to the queue still needs dispatching.
     let admitted = coordinator::admit(env, db, sealed.as_deref(), &settings, job).await;
     let woken = coordinator::command(env, Command::Wake).await;
     if !admitted? {

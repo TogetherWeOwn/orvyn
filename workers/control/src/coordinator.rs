@@ -401,12 +401,14 @@ impl QueueCoordinator {
     async fn run_alarm(&self) -> Result<Response> {
         if !self.current()? {
             // Hand the queue to the current object and stop ticking; D1 holds all queue state.
+            // The current object is woken first, so a failed wake fails this alarm and the
+            // platform retries it.
+            command(&self.env, Command::Wake).await?;
             let storage = self.state.storage();
-            storage.delete_alarm().await?;
             storage.delete(ACTIVATED_KEY).await?;
             storage.put(RETIRED_KEY, true).await?;
+            storage.delete_alarm().await?;
             observability::note("queue_coordinator_retired");
-            command(&self.env, Command::Wake).await?;
             return Response::ok("retired");
         }
         if let Some(delay) = self.handover_delay().await? {
