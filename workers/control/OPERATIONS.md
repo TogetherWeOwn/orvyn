@@ -224,10 +224,10 @@ wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/c
 
 From a staging Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
-Publish one stored ZIP to R2 and confirm the staging completed bucket shows
-`UploadPartCopy` operations in its R2 metrics for that minute and that
-control logged no `copying` warning; otherwise the job passed through the
-copy path without composing.
+Publish a single-volume stored ZIP holding a 32 MiB member to R2 (archives
+whose volumes are all 5 MiB or smaller are never composed). Once it completes,
+confirm the staging completed bucket shows `UploadPartCopy` operations in its
+R2 metrics for that minute and that control logged no `copying` warning.
 Record the SHA, staging smoke, and release review before authorizing the SHA.
 Review any pending schema migration and rehearse its undo in isolation first.
 Keep the production gate closed for feature SHAs until the final cut.
