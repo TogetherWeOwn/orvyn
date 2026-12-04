@@ -1,11 +1,15 @@
 //! Workers connector for direct TLS or SOCKS5 with verified origin TLS.
 
 use std::cell::Cell;
+#[cfg(feature = "socks5")]
+use std::cell::RefCell;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::pin::{pin, Pin};
+#[cfg(feature = "socks5")]
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -38,7 +42,7 @@ pub enum Error {
     Proxy(#[from] crate::socks5::Error),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     host: String,
     port: u16,
@@ -92,6 +96,8 @@ pub struct ConnectionLimit {
     cap: usize,
     peak: Cell<usize>,
     byob_reads: bool,
+    #[cfg(feature = "socks5")]
+    socks_fallback: Rc<RefCell<Option<(Endpoint, Endpoint)>>>,
 }
 
 impl ConnectionLimit {
@@ -103,6 +109,8 @@ impl ConnectionLimit {
             cap: capacity,
             peak: Cell::new(0),
             byob_reads: false,
+            #[cfg(feature = "socks5")]
+            socks_fallback: Rc::default(),
         }
     }
 
@@ -122,6 +130,8 @@ impl ConnectionLimit {
             cap: self.cap.min(usize::from(max.get())),
             peak: Cell::new(0),
             byob_reads: self.byob_reads,
+            #[cfg(feature = "socks5")]
+            socks_fallback: self.socks_fallback.clone(),
         }
     }
 
@@ -177,13 +187,7 @@ impl Client {
                 Route::DirectTls => Box::new(open(origin, SecureTransport::On, connections).await?),
                 #[cfg(feature = "socks5")]
                 Route::Socks5 { proxy, credentials } => {
-                    let target = crate::socks5::Origin::for_tls(&origin.host, origin.port)?;
-                    let config = crate::socks5::tls_config()?;
-                    let socket = open(proxy, SecureTransport::Off, connections).await?;
-                    Box::new(
-                        crate::socks5::connect(socket, target, credentials.as_ref(), config)
-                            .await?,
-                    )
+                    Box::new(open_socks(origin, proxy, credentials.as_ref(), connections).await?)
                 }
                 #[cfg(feature = "socks5")]
                 Route::VerifiedTls13 { cipher, proxy } => {
@@ -238,6 +242,39 @@ async fn within<T, E: From<nntp::Error>>(
         Either::Left((result, _)) => result,
         Either::Right(_) => Err(nntp::Error::Timeout.into()),
     }
+}
+
+#[cfg(feature = "socks5")]
+async fn open_socks(
+    origin: &Endpoint,
+    proxy: &Endpoint,
+    credentials: Option<&crate::ProxyCredentials>,
+    limit: &ConnectionLimit,
+) -> Result<impl Stream, Error> {
+    let target = crate::socks5::Origin::for_tls(&origin.host, origin.port)?;
+    let known_fallback = limit
+        .socks_fallback
+        .borrow()
+        .as_ref()
+        .is_some_and(|(host, relay)| host == origin && relay == proxy);
+    let mut socket = open(proxy, SecureTransport::Off, limit).await?;
+    if !known_fallback {
+        // The socket runs TLS in software. Prefer ChaCha20 on the automatic
+        // route and remember a provider that needs the full suite list.
+        match crate::socks5::connect_chacha(socket, &target, credentials).await? {
+            Ok(stream) => return Ok(stream),
+            Err(rejected) => {
+                rejected.close().await;
+                socket = open(proxy, SecureTransport::Off, limit).await?;
+            }
+        }
+    }
+    let config = crate::socks5::tls_config()?;
+    let stream = crate::socks5::connect(socket, target, credentials, config).await?;
+    if !known_fallback {
+        *limit.socks_fallback.borrow_mut() = Some((origin.clone(), proxy.clone()));
+    }
+    Ok(stream)
 }
 
 async fn open(
@@ -324,18 +361,31 @@ impl OwnedSocket {
     fn io(&mut self) -> Pin<&mut Socket> {
         Pin::new(&mut self.socket.as_mut().unwrap().0)
     }
+
+    #[cfg(feature = "socks5")]
+    async fn close(mut self) {
+        drop(self.reader.take());
+        if let Some((socket, _)) = &mut self.socket {
+            close_socket(socket).await;
+        }
+        drop(self.socket.take());
+    }
 }
 
 impl Drop for OwnedSocket {
     fn drop(&mut self) {
         if let Some((mut socket, permit)) = self.socket.take() {
             worker::wasm_bindgen_futures::spawn_local(async move {
-                if socket.close().await.is_err() {
-                    let _ = socket.closed().await;
-                }
+                close_socket(&mut socket).await;
                 drop(permit);
             });
         }
+    }
+}
+
+async fn close_socket(socket: &mut Socket) {
+    if socket.close().await.is_err() {
+        let _ = socket.closed().await;
     }
 }
 

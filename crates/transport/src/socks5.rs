@@ -170,6 +170,43 @@ mod tunnel {
         secure(stream, origin, config).await
     }
 
+    /// Attempt the faster software cipher. Return the socket only when a new
+    /// connection using the normal TLS configuration may be compatible.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn connect_chacha<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        origin: &Origin,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<Result<tokio_rustls::client::TlsStream<S>, S>, Error> {
+        negotiate(&mut stream, origin, credentials).await?;
+        let config = tls_config_for(Some(Tls13Cipher::ChaCha20))?;
+        let result = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(origin.name.clone(), stream)
+            .into_fallible()
+            .await;
+        match result {
+            Ok(stream) => Ok(Ok(stream)),
+            Err((error, stream)) => match error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            {
+                Some(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::HandshakeFailure
+                    | rustls::AlertDescription::ProtocolVersion
+                    | rustls::AlertDescription::InsufficientSecurity,
+                )) => Ok(Err(stream)),
+                None if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) =>
+                {
+                    Ok(Err(stream))
+                }
+                _ => Err(Error::Tls),
+            },
+        }
+    }
+
     pub(crate) async fn connect_https<S: AsyncRead + AsyncWrite + Unpin>(
         mut stream: S,
         origin: Origin,
@@ -471,4 +508,6 @@ mod tunnel {
 #[cfg(target_arch = "wasm32")]
 pub use tunnel::Tls13Cipher;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use tunnel::{connect, connect_https, secure, tls_config, tls_config_for, Origin};
+pub(crate) use tunnel::{
+    connect, connect_chacha, connect_https, secure, tls_config, tls_config_for, Origin,
+};
