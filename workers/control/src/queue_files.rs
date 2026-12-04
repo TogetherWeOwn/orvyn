@@ -43,15 +43,14 @@ impl FileProgress {
     }
 }
 
-pub(crate) fn selection(job: &Job) -> Result<Option<Vec<usize>>> {
-    job.file_order
-        .as_deref()
+pub(crate) fn selection(file_order: Option<&str>) -> Result<Option<Vec<usize>>> {
+    file_order
         .map(|order| serde_json::from_str(order).map_err(Into::into))
         .transpose()
 }
 
-fn order(job: &Job, index: &NzbDocument) -> Result<Vec<usize>> {
-    let order = selection(job)?.unwrap_or_else(|| (0..index.files().len()).collect());
+fn order(file_order: Option<&str>, index: &NzbDocument) -> Result<Vec<usize>> {
+    let order = selection(file_order)?.unwrap_or_else(|| (0..index.files().len()).collect());
     if order.is_empty() || order.iter().any(|&id| id >= index.files().len()) {
         return Err(error("Invalid saved file order"));
     }
@@ -88,7 +87,7 @@ pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response
         .text()
         .await?;
     let index = NzbDocument::parse(&xml).map_err(|_| error("invalid retained NZB"))?;
-    let mut remaining = order(&job, &index)?;
+    let mut remaining = order(job.file_order.as_deref(), &index)?;
     drop(index);
     #[derive(Deserialize)]
     struct FinishedFile {
@@ -133,36 +132,61 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
     if !valid_id(id) {
         return failure("Invalid job ID", 400);
     }
-    let Some(job) = db.job(id).await? else {
-        return failure("Job not found", 404);
-    };
-    if matches!(job.state.as_str(), "deleted" | "cancelling") {
-        return failure("Job not found", 404);
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum SnapshotRow {
+        Job {
+            editable: u8,
+            grab_index_key: Option<String>,
+            file_order: Option<String>,
+        },
+        Progress(FileProgress),
     }
-    let saved: Vec<FileProgress> = db
+    // Read the job and its current attempt together. Return the job once and
+    // keep the progress in separate rows so the result does not need a large aggregate.
+    let snapshot = db
         .sql(
-            "SELECT file_id, position, name, posted_at, bytes, done_bytes, complete
-             FROM job_file_progress WHERE job_id = ? AND attempt = ? ORDER BY position",
-            &[id.into(), job.attempt.into()],
+            "WITH job AS MATERIALIZED (
+                SELECT id, attempt, grab_index_key, file_order,
+                       (started = 0 AND running = 0 AND state IN ('queued', 'paused')) AS editable
+                FROM jobs WHERE id = ? AND state NOT IN ('deleted', 'cancelling')
+             )
+             SELECT 'job' AS kind, editable, grab_index_key, file_order,
+                    NULL AS file_id, NULL AS position, NULL AS name, NULL AS posted_at,
+                    NULL AS bytes, NULL AS done_bytes, NULL AS complete
+             FROM job
+             UNION ALL
+             SELECT 'progress', NULL, NULL, NULL, p.file_id, p.position, p.name,
+                    p.posted_at, p.bytes, p.done_bytes, p.complete
+             FROM job JOIN job_file_progress p ON p.job_id = job.id AND p.attempt = job.attempt
+             ORDER BY kind, position",
+            &[id.into()],
         )?
         .all()
-        .await?
-        .results()?;
-    let editable =
-        job.started == 0 && job.running == 0 && matches!(job.state.as_str(), "queued" | "paused");
-    let Some(index) = staging::load_index(
-        env,
-        &env.bucket("STAGING")?,
-        id,
-        job.grab_index_key.as_deref(),
-    )
-    .await?
+        .await?;
+    let mut rows = snapshot.results::<SnapshotRow>()?.into_iter();
+    let Some(SnapshotRow::Job {
+        editable,
+        grab_index_key,
+        file_order,
+    }) = rows.next()
+    else {
+        return failure("Job not found", 404);
+    };
+    let saved = rows
+        .map(|row| match row {
+            SnapshotRow::Progress(file) => Ok(file),
+            SnapshotRow::Job { .. } => Err(error("Unexpected job in file snapshot")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let Some(index) =
+        staging::load_index(env, &env.bucket("STAGING")?, id, grab_index_key.as_deref()).await?
     else {
         return Response::from_json(&json!({
             "files": saved.iter().map(FileProgress::slot).collect::<Vec<_>>(), "editable": false
         }));
     };
-    let order = order(&job, &index)?;
+    let order = order(file_order.as_deref(), &index)?;
     let saved: BTreeMap<_, _> = saved.into_iter().map(|file| (file.file_id, file)).collect();
     let slots: Vec<_> = order
         .into_iter()
@@ -188,7 +212,7 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
             .slot()
         })
         .collect();
-    Response::from_json(&json!({"files": slots, "editable": editable}))
+    Response::from_json(&json!({"files": slots, "editable": editable != 0}))
 }
 
 pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> Result<Response> {
@@ -233,7 +257,7 @@ pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> R
     else {
         return failure("No retained NZB is available", 409);
     };
-    let mut order = order(&job, &index)?;
+    let mut order = order(job.file_order.as_deref(), &index)?;
     if !selected.iter().all(|position| order.contains(position)) {
         return failure("File selection changed. Reload the files.", 409);
     }
