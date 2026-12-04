@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import socketserver
@@ -274,6 +275,67 @@ echo '{}' > "$base.json"
         marker = Path(f"/proc/{os.getpid()}/cmdline").read_bytes().split(b"\\0")[0].decode()
         self.assertTrue(origin._alive(os.getpid(), marker, started))
         self.assertFalse(origin._alive(os.getpid(), marker, started + 1))
+
+
+class FirewallRecoveryTest(unittest.TestCase):
+    """Retirement removes the run's rules from the chain they were inserted into."""
+
+    class Tables:
+        def __init__(self, stuck=False):
+            self.chains, self.stuck = {}, stuck
+
+        def __call__(self, *args):
+            assert args[:3] == ("iptables", "-w", "5"), args
+            op, chain, rest = args[3], args[4], list(args[5:])
+            rules = self.chains.setdefault(chain, [])
+            if op == "-I":
+                rules.insert(int(rest[0]) - 1, rest[1:])
+            elif op == "-D" and not self.stuck:
+                rules.remove(rest)
+            elif op == "-S":
+                return "".join(f"-A {chain} {shlex.join(rule)}\n" for rule in rules)
+            return ""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = {"interface": "eth0", "address": "192.0.2.1", "port": 1, "chain": "inserted"}
+
+    def run_lease(self, tables, recorded, config_chain):
+        original = origin._sudo
+        origin._sudo = tables
+        self.addCleanup(setattr, origin, "_sudo", original)
+        lease = origin.Lease(None, dict(self.config), Path(self.tmp.name) / "run")
+        lease._save(host="a1b2.proof.example.test")
+        other = ["-i", "eth0", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"]
+        tables("iptables", "-w", "5", "-I", "inserted", "1", *other)
+        for port in (1, 2):
+            tables("iptables", "-w", "5", "-I", "inserted", "1", *lease._rule(port))
+        lease._save(firewall=recorded)
+        # Recovery runs with an operator config that now names a different chain.
+        lease.config["chain"] = config_chain
+        lease._listening = lambda port=None: ""
+        return lease, lease.retire(), other
+
+    def test_recovery_uses_the_recorded_chain(self):
+        tables = self.Tables()
+        lease, errors, other = self.run_lease(tables, {"chain": "inserted", "ports": [1, 2]}, "elsewhere")
+        self.assertEqual(errors, [])
+        self.assertEqual(tables.chains["inserted"], [other])
+        self.assertFalse(lease.state["firewall"])
+
+    def test_legacy_lease_uses_the_config_chain(self):
+        tables = self.Tables()
+        _, errors, other = self.run_lease(tables, True, "inserted")
+        self.assertEqual(errors, [])
+        self.assertEqual(tables.chains["inserted"], [other])
+
+    def test_marker_kept_until_rules_are_gone(self):
+        tables = self.Tables(stuck=True)
+        lease, errors, _ = self.run_lease(tables, {"chain": "inserted", "ports": [1, 2]}, "elsewhere")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("2 firewall rule(s) for a1b2.proof.example.test remain in inserted", errors[0])
+        self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1, 2]})
 
 
 class TriageTest(unittest.TestCase):

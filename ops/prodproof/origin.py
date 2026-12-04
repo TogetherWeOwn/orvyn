@@ -515,9 +515,12 @@ class Lease:
             # Assigned only once serving, so retire's shutdown() never waits on a loop that never ran.
             self.relay = relay
             ports.append(self._socks_port())
-        self._save(firewall=True)
+        # Journal the chain before inserting, so recovery removes from the chain actually used
+        # even if the operator config changes in between.
+        chain = cfg.get("chain", "ufw-user-input")
+        self._save(firewall={"chain": chain, "ports": ports})
         for port in ports:
-            _sudo("iptables", "-w", "5", "-I", cfg.get("chain", "ufw-user-input"), "1", *self._rule(port))
+            _sudo("iptables", "-w", "5", "-I", chain, "1", *self._rule(port))
         return self.state
 
     def _certificate(self, zone):
@@ -638,7 +641,6 @@ class Lease:
         if not self.state.get("host"):
             return errors
         cfg, host = self.config, self.state["host"]
-        chain = cfg.get("chain", "ufw-user-input")
         steps = []
         if pid := self.state.get("lego_pid"):
             def provisioning():
@@ -665,13 +667,24 @@ class Lease:
                 self.relay.close()
                 self.relay = None
             steps.append(("relay", stop_relay))
-        if self.state.get("firewall"):
-            def firewall():
+        if recorded := self.state.get("firewall"):
+            # Leases from before the chain was journaled recorded only ``True``.
+            chain = recorded["chain"] if isinstance(recorded, dict) else cfg.get("chain", "ufw-user-input")
+
+            def ours():
+                rules = []
                 for line in _sudo("iptables", "-w", "5", "-S", chain).splitlines():
                     words = shlex.split(line)
                     if words[:2] == ["-A", chain] and "--comment" in words and \
                             words[words.index("--comment") + 1] == host:
-                        _sudo("iptables", "-w", "5", "-D", chain, *words[2:])
+                        rules.append(words[2:])
+                return rules
+
+            def firewall():
+                for rule in ours():
+                    _sudo("iptables", "-w", "5", "-D", chain, *rule)
+                if left := ours():
+                    raise RuntimeError(f"{len(left)} firewall rule(s) for {host} remain in {chain}")
                 self._save(firewall=False)
             steps.append(("firewall", firewall))
         if self.state.get("dns_token"):
