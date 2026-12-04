@@ -2909,7 +2909,8 @@ try {
   const sourceA = "_staging/streamed-part/a";
   const sourceB = "_staging/streamed-part/b";
   const upload = await bucket.createMultipartUpload(streamKey);
-  await staging.put(sourceA, "xabcdef");
+  const firstRange = Buffer.concat([Buffer.alloc(1024 * 1024, 0x61), Buffer.from("def")]);
+  await staging.put(sourceA, Buffer.concat([Buffer.from("x"), firstRange]));
   await staging.put(sourceB, "ghi");
   const streamPart = (ranges) => repairWorker.fetch("https://internal/publish", {
     method: "POST",
@@ -2918,8 +2919,8 @@ try {
     }),
   });
   const ranges = [
-    { key: sourceA, offset: 1, length: 3 },
-    { key: sourceA, offset: 4, length: 3 },
+    { key: sourceA, offset: 1, length: 1024 * 1024 },
+    { key: sourceA, offset: 1 + 1024 * 1024, length: 3 },
     { key: sourceB, offset: 0, length: 3 },
   ];
   const shortPart = await streamPart([ranges[0], { ...ranges[1], length: 4 }, ranges[2]]);
@@ -2928,9 +2929,13 @@ try {
   const streamedPart = await streamPart(ranges);
   assert.equal(streamedPart.status, 200);
   const { etag: streamedEtag, crc32: streamedCrc } = await streamedPart.json();
-  assert.equal(streamedCrc, crc32(Buffer.from("abcdefghi")));
+  const expectedPart = Buffer.concat([firstRange, Buffer.from("ghi")]);
+  assert.equal(streamedCrc, crc32(expectedPart));
   await upload.complete([{ partNumber: 1, etag: streamedEtag }]);
-  assert.equal(await (await bucket.get(streamKey)).text(), "abcdefghi");
+  assert.deepEqual(Buffer.from(await (await bucket.get(streamKey)).arrayBuffer()), expectedPart);
+  const closedPart = await streamPart(ranges);
+  assert.equal(closedPart.status, 502);
+  await closedPart.text();
   await staging.delete([sourceA, sourceB]);
   await bucket.delete(streamKey);
 

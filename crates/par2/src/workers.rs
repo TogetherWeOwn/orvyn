@@ -11,6 +11,8 @@ use crate::{
     VerificationReply,
 };
 
+mod publish;
+
 const STRIPE_PATH: &str = "/stripe";
 const VERIFY_PATH: &str = "/verify";
 const PART_PATH: &str = "/part";
@@ -239,32 +241,18 @@ async fn stream_part(
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
-    let reader = R2Store(store.0.clone());
-    let ranges = if coalesce {
+    if coalesce {
         job.coalesce_published_ranges();
-        // Open the next range alongside the current one for split volumes.
-        // Flatten in order so the CRC covers the same byte order as the upload.
-        stream::iter(job.ranges)
-            .map(move |span| {
-                let reader = R2Store(reader.0.clone());
-                async move {
-                    reader
-                        .stream_range(&span.key, span.offset, span.length)
-                        .await
-                }
-            })
-            .buffered(2)
-            .try_flatten()
-            .left_stream()
-    } else {
-        stream::iter(job.ranges)
-            .map(move |span| {
-                let reader = R2Store(reader.0.clone());
-                async move { reader.read_range(&span.key, span.offset, span.length).await }
-            })
-            .buffered(4)
-            .right_stream()
-    };
+        return publish::stream_part(job, total, store, target).await;
+    }
+
+    let reader = R2Store(store.0.clone());
+    let ranges = stream::iter(job.ranges)
+        .map(move |span| {
+            let reader = R2Store(reader.0.clone());
+            async move { reader.read_range(&span.key, span.offset, span.length).await }
+        })
+        .buffered(4);
     let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
     let body = ranges
         // Backend error text stays out of the JavaScript stream.
