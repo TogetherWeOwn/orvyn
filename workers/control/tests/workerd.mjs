@@ -82,6 +82,9 @@ parts.set("<shared-c-par2>", ["c6.par2", par2Index([["c6.bin", sharedBytes]])]);
 const splitVolumes = splitZip("split", Buffer.from(Array.from({ length: 6000 }, (_, i) => i % 253)), 3000);
 parts.set("<split-first>", splitVolumes[0]);
 parts.set("<split-last>", splitVolumes[1]);
+const damagedSplit = Buffer.from(splitVolumes[0][1]);
+damagedSplit[30 + "split.bin".length + 100] ^= 1;
+parts.set("<split-damaged>", [splitVolumes[0][0], damagedSplit]);
 parts.set("<split-par2>", ["split.par2", par2Index([splitVolumes[1]])]);
 parts.set("<alias-par2>", ["alias.par2", par2Index([["bundle.7z", Buffer.from("first volume")]])]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
@@ -3060,6 +3063,7 @@ try {
     ["Reject corrupt archive", ["bad-checksum-zip"], /checksum/i],
     // A PAR2 set that covers other files leaves the archive to the archive check.
     ["Reject partly verified archive", ["partial-par2", "partial-notes", "bad-checksum-zip"], /checksum/i],
+    ["Reject partly covered split", ["split-par2", "split-damaged", "split-last"], /checksum/i],
     ["Reject unsafe archive", ["unsafe-tar"], /invalid archive/],
     ["Reject SFV mismatch", ["sfv-bad", "sfv-target"], /SFV checksum mismatch/],
   ]) {
