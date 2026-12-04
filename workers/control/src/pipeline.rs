@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::AsyncFnOnce,
     pin::pin,
@@ -307,6 +308,9 @@ struct FilePlan {
     direct_destination: bool,
     #[serde(default)]
     grouped_download: bool,
+    // Existing Workflow instances replay their saved file plan.
+    #[serde(default)]
+    overlap_rar5: bool,
 }
 
 enum Unpack<'a> {
@@ -616,6 +620,7 @@ impl Pipeline {
                     opaque_rar_grouping: true,
                     direct_destination,
                     grouped_download: true,
+                    overlap_rar5: true,
                 })
                 .collect())
         })
@@ -2071,6 +2076,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let plans_empty = plans.is_empty();
     let overlap_plan = if direct_destination
         && output_planning
+        && sizes.first().is_some_and(|file| file.overlap_rar5)
         && !early_publication
         && !keep_parity
         && !policy.join_numbered_parts
@@ -2172,6 +2178,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     };
     let initial_check = "PAR2 verification and repair";
+    let inputs_unchanged = Rc::new(Cell::new(true));
     let downloads = async {
         let result = download_batch(
             &pipeline,
@@ -2196,16 +2203,23 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         ready.finish();
         db.download_sample(&pipeline.id, 0, 0).await?;
         let downloaded = result?;
-        let verified = if downloaded && overlap_plan.is_some() {
-            Some(
-                verify_step(
-                    initial_check.into(),
-                    state.artifacts.clone(),
-                    groups(&deferred),
-                    Rc::new(Vec::new()),
-                )
-                .await,
+        let verified = if let Some(plan) = overlap_plan.as_ref().filter(|_| downloaded) {
+            let verified = verify_step(
+                initial_check.into(),
+                state.artifacts.clone(),
+                groups(&deferred),
+                Rc::new(Vec::new()),
             )
+            .await;
+            let unchanged = match &verified {
+                Ok(Some(verified)) => plan
+                    .ready_archive(&ready)
+                    .await
+                    .is_some_and(|archive| verified_preserves(verified, &archive)),
+                _ => false,
+            };
+            inputs_unchanged.set(unchanged);
+            Some(verified)
         } else {
             None
         };
@@ -2245,35 +2259,64 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     };
     let overlap_scope = format!("{}{}", pipeline.id, rar5::OVERLAP_SUFFIX);
     let overlap = async {
-        let plan = overlap_plan.as_ref()?;
+        let Some(plan) = overlap_plan.as_ref() else {
+            return (None, false, None);
+        };
         let extracted = step_with_timeout(
             workflow,
             "overlap RAR5 download and extraction",
             "7 days",
             {
-                let (pipeline, ready, plan, scope) = (
+                let (pipeline, ready, plan, scope, inputs_unchanged) = (
                     pipeline.clone(),
                     ready.clone(),
                     plan.clone(),
                     overlap_scope.clone(),
+                    inputs_unchanged.clone(),
                 );
                 move || {
-                    let (pipeline, ready, plan, scope) =
-                        (pipeline.clone(), ready.clone(), plan.clone(), scope.clone());
-                    async move { pipeline.overlap_rar5(&scope, &plan, &ready).await }
+                    let (pipeline, ready, plan, scope, inputs_unchanged) = (
+                        pipeline.clone(),
+                        ready.clone(),
+                        plan.clone(),
+                        scope.clone(),
+                        inputs_unchanged.clone(),
+                    );
+                    async move {
+                        pipeline
+                            .overlap_rar5(&scope, &plan, &ready, &inputs_unchanged)
+                            .await
+                    }
                 }
             },
         )
         .await
-        .unwrap_or(false);
-        if extracted {
-            plan.ready_archive(&ready).await
-        } else {
-            None
+        .unwrap_or(rar5::Overlap::Abandoned);
+        match extracted {
+            rar5::Overlap::Finished => (plan.ready_archive(&ready).await, true, None),
+            rar5::Overlap::Abandoned => (None, true, None),
+            rar5::Overlap::Unsupported => (
+                None,
+                false,
+                direct::run(
+                    &pipeline,
+                    workflow,
+                    ready.clone(),
+                    vec![plan.streaming_fallback()],
+                    output_planning,
+                    1,
+                )
+                .await
+                .pop(),
+            ),
         }
     };
-    let (downloaded, (extracted, (mut published, early_incomplete)), overlapped) =
-        futures_util::future::join3(downloads, direct_unpack, overlap).await;
+    let (
+        downloaded,
+        (mut extracted, (mut published, early_incomplete)),
+        (overlapped, attempted_overlap, direct_fallback),
+    ) = futures_util::future::join3(downloads, direct_unpack, overlap).await;
+    extracted.extend(direct_fallback);
     let (downloaded, mut first_verified) = downloaded?;
     if !downloaded {
         return Ok(cancelled);
@@ -2538,7 +2581,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && singles.is_empty()
         && published.is_empty()
         && !early_incomplete;
-    if overlap_plan.is_some() {
+    if attempted_overlap {
         if direct_rar5 && !verify_only && overlapped.as_ref() == archives.first() {
             let Some(path) = publish_rar5(&pipeline, workflow, &overlap_scope).await? else {
                 return Ok(cancelled);
@@ -2949,6 +2992,21 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
 
 /// Maps a publication plan that stops before publishing to the job outcome. `None` means the
 /// plan is ready to publish.
+fn verified_preserves(verified: &Verified, archive: &Archive) -> bool {
+    match verified {
+        Verified::Files(files) => archive.volumes.iter().all(|volume| files.contains(volume)),
+        Verified::Fallback {
+            unchecked_archives,
+            verified,
+            ..
+        } => archive
+            .volumes
+            .iter()
+            .all(|volume| unchecked_archives.contains(volume) || verified.contains(volume)),
+        _ => false,
+    }
+}
+
 async fn publish_rar5(
     pipeline: &Pipeline,
     workflow: &WorkflowStep,

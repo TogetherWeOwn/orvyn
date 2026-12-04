@@ -60,7 +60,13 @@ impl Rar5Member {
     }
 
     pub fn can_decode(&self, progress: Option<&Rar5Progress>) -> bool {
-        self.input_budget(progress) != 0
+        let budget = self.input_budget(progress);
+        // Avoid another checkpoint for a small remainder when a larger prefix will follow.
+        budget >= PART_SIZE as u64 || (progress.is_none() && budget != 0)
+    }
+
+    pub fn is_prefix(&self) -> bool {
+        self.incomplete
     }
 
     fn input_budget(&self, progress: Option<&Rar5Progress>) -> u64 {
@@ -690,5 +696,72 @@ impl Write for Output {
             self.bridge.call(|ack| Event::Write(bytes, ack))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix(bytes: u64) -> Rar5Member {
+        Rar5Member {
+            path: "disk.img".into(),
+            size: MIN_MEMBER_BYTES,
+            dictionary: 128 * 1024 * 1024,
+            version: 0,
+            crc32: 0,
+            packed: vec![Segment {
+                start: 0,
+                end: bytes,
+                volume: 0,
+                offset: 64,
+                crc32: Some(1),
+            }],
+            volumes: vec![Volume {
+                key: "first".into(),
+                bytes: bytes + 64,
+            }],
+            incomplete: true,
+        }
+    }
+
+    #[test]
+    fn partial_input_leaves_room_for_a_decoder_refill() {
+        let refill = 4 * 1024 * 1024;
+        assert!(!prefix(refill - 1).can_decode(None));
+        assert!(!prefix(refill).can_decode(None));
+        assert_eq!(prefix(refill + 1).input_budget(None), 1);
+        assert!(prefix(refill + 1).can_decode(None));
+        assert_eq!(prefix(SLICE_BYTES * 2).input_budget(None), SLICE_BYTES);
+    }
+
+    #[test]
+    fn completed_catalog_must_extend_the_decoded_prefix() {
+        let first = prefix(32 * 1024 * 1024);
+        let mut complete = first.clone();
+        complete.volumes.push(Volume {
+            key: "second".into(),
+            bytes: 256,
+        });
+        complete.packed.push(Segment {
+            start: first.packed[0].end,
+            end: first.packed[0].end + 128,
+            volume: 1,
+            offset: 64,
+            crc32: None,
+        });
+        complete.incomplete = false;
+        complete.crc32 = 2;
+        assert!(complete.extends(&first));
+        assert!(!first.extends(&complete));
+
+        let mut modified = complete.clone();
+        modified.crc32 = 3;
+        assert!(!modified.extends(&complete));
+        let mut modified = complete.clone();
+        modified.packed[0].crc32 = Some(3);
+        assert!(!modified.extends(&first));
+        complete.volumes[0].key = "repaired-first".into();
+        assert!(!complete.extends(&first));
     }
 }

@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::VecDeque, future::poll_fn, task::Poll};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::poll_fn,
+    task::Poll,
+};
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::{
@@ -88,8 +93,16 @@ struct SliceRequest {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(super) enum Overlap {
+    Unsupported,
+    Abandoned,
+    Finished,
+}
+
+#[derive(Deserialize, Serialize)]
 enum Slice {
     NeedInput,
+    AwaitingVolume,
     Continue,
     Finished,
 }
@@ -167,9 +180,10 @@ impl Pipeline {
         scope: &str,
         plan: &direct::PlannedArchive,
         files: &direct::Ready,
-    ) -> Result<bool> {
+        inputs_unchanged: &Cell<bool>,
+    ) -> Result<Overlap> {
         if crate::scheduler::post_processing_paused(&Db::new(&self.env)?).await? {
-            return Ok(false);
+            return Ok(Overlap::Unsupported);
         }
         Ok(self
             .phase("Direct Unpack", async |context| {
@@ -178,6 +192,7 @@ impl Pipeline {
                 let state = context
                     .find_checkpoint::<Checkpoint>(&state_scope(scope))
                     .await?;
+                let mut initialized = state.is_some();
                 let mut index = state.as_ref().map_or(0, |state| state.next);
                 let mut finished = state.is_some_and(|state| state.finished);
                 let source = direct::DirectVolumes {
@@ -192,6 +207,9 @@ impl Pipeline {
                     &context.cancel,
                     async |member| {
                         let updated = async {
+                            if !inputs_unchanged.get() {
+                                return Ok(false);
+                            }
                             let full = member.volume_count() == plan.indices.len();
                             if let Some(previous) = &catalog {
                                 // A retry starts the parser again, keeping the durable catalog
@@ -226,7 +244,7 @@ impl Pipeline {
                                 }
                             }
                             context.write_checkpoint(&catalog_scope, catalog).await?;
-                            if index == 0 {
+                            if !initialized {
                                 context
                                     .write_checkpoint(
                                         &state_scope(scope),
@@ -236,19 +254,23 @@ impl Pipeline {
                                         },
                                     )
                                     .await?;
+                                initialized = true;
                             }
-                            while !finished && index < MAX_SLICES {
-                                match self.invoke_rar5_slice(scope, index, true).await? {
-                                    Some(Slice::Finished) => finished = true,
-                                    Some(Slice::Continue) => index += 1,
-                                    Some(Slice::NeedInput) => break,
-                                    None => return Ok(false),
-                                }
-                                if !full {
-                                    break;
+                            while inputs_unchanged.get() && !finished && index < MAX_SLICES {
+                                match self.invoke_rar5_slice(scope, index, true).await {
+                                    Ok(Some(Slice::Finished)) => finished = true,
+                                    Ok(Some(Slice::Continue)) => index += 1,
+                                    Ok(Some(Slice::AwaitingVolume)) => {
+                                        index += 1;
+                                        break;
+                                    }
+                                    Ok(Some(Slice::NeedInput)) => break,
+                                    // Verification and the normal extractor can still finish
+                                    // this job. Avoid retrying a corrupt prefix before repair.
+                                    Ok(None) | Err(_) => return Ok(false),
                                 }
                             }
-                            Ok(!full || finished)
+                            Ok(inputs_unchanged.get() && (!full || finished))
                         }
                         .await;
                         match updated {
@@ -264,17 +286,28 @@ impl Pipeline {
                 if let Some(err) = failure {
                     return Err(err);
                 }
-                Ok(complete.unwrap_or(false) && finished)
+                Ok(if complete.unwrap_or(false) && finished {
+                    Overlap::Finished
+                } else if catalog.is_some() {
+                    Overlap::Abandoned
+                } else {
+                    Overlap::Unsupported
+                })
             })
             .await?
-            .unwrap_or(false))
+            .unwrap_or(Overlap::Abandoned))
     }
 
     pub(super) async fn abandon_rar5_overlap(&self, scope: &str) -> Result<()> {
         self.phase("Direct Unpack", async |context| {
             let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
-            // No object was published. Abort before dropping the journal so cleanup can retry.
-            if let Some(destination) = catalog.and_then(|catalog| catalog.destination) {
+            if let Some(catalog) = catalog {
+                // A failed RPC can leave a slice running. Drain it before reading the
+                // upload journal so it cannot reserve a new upload during abandonment.
+                cleanup_rar5_dictionary(
+                    &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
+                ).await?;
+                let destination = catalog.destination.ok_or_else(|| error("missing RAR5 overlap destination"))?;
                 let key = destination.key;
                 let db = context.db;
                 let upload: Option<String> = db
@@ -301,7 +334,7 @@ impl Pipeline {
                 "DELETE FROM staging_uploads WHERE job_id = ?1 AND object_key = '_staging/' || ?1 || ?2",
                 &[context.id.into(), RAR5_DESTINATION_SUFFIX.into()],
             )?.run().await?;
-            cleanup_rar5_dictionary(&self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json")).await
+            Ok(())
         }).await?;
         Ok(())
     }
@@ -364,7 +397,9 @@ impl Pipeline {
                                 None => Ok(None),
                                 Some(Slice::Finished) => Ok(Some(true)),
                                 Some(Slice::Continue) => Ok(Some(false)),
-                                Some(Slice::NeedInput) => Err(error("incomplete RAR5 catalog")),
+                                Some(Slice::NeedInput | Slice::AwaitingVolume) => {
+                                    Err(error("incomplete RAR5 catalog"))
+                                }
                             }
                         }
                     }
@@ -600,7 +635,15 @@ pub(crate) async fn extract_rar5_slice(
     if request.overlap {
         Response::from_json(&done)
     } else {
-        Response::from_json(&done.map(|progress| matches!(progress, Slice::Finished)))
+        let finished = match done {
+            None => None,
+            Some(Slice::Finished) => Some(true),
+            Some(Slice::Continue) => Some(false),
+            Some(Slice::NeedInput | Slice::AwaitingVolume) => {
+                return Err(error("incomplete RAR5 catalog"));
+            }
+        };
+        Response::from_json(&finished)
     }
 }
 
@@ -626,6 +669,7 @@ async fn run_slice(
     if !catalog.member.can_decode(state.progress.as_ref()) {
         return Ok(Slice::NeedInput);
     }
+    let prefix = catalog.member.is_prefix().then(|| catalog.member.clone());
     let path = archive_path(&catalog.prefix, &catalog.member.path);
     let key = format!("unpacked/{path}");
     let output_scope = format!("{scope}{RAR5_OUTPUT_SUFFIX}");
@@ -730,6 +774,8 @@ async fn run_slice(
     context.write_checkpoint(&state_scope, &state).await?;
     Ok(if state.finished {
         Slice::Finished
+    } else if prefix.is_some_and(|prefix| !prefix.can_decode(state.progress.as_ref())) {
+        Slice::AwaitingVolume
     } else {
         Slice::Continue
     })

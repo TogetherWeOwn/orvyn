@@ -146,11 +146,11 @@ IDs. Completion, failure and cancellation release touched shards, with a
 three-hour alarm to cover interrupted cleanup. RAR PPMd and 7z PPMd keep the
 smaller local memory cap.
 
-Direct Unpack starts from the filenames in NZB subjects and stages output as
-recognized RAR volumes arrive. ZIP and 7z can start once their catalog-bearing
-volumes are available. The queue publishes after PAR2 verification. If repair
-replaces any input to a direct extraction, the workflow extracts the repaired
-archive again.
+Direct Unpack uses NZB subjects to recognize volumes. ZIP and 7z can start
+when their catalog-bearing volumes arrive. Large resumable RAR5 jobs can start
+extracting into an R2 multipart upload on the first volume, which locks the
+job's name and category. Publication waits for verification. If PAR2 replaces
+any extracted input, the workflow extracts the repaired archive again.
 
 History actions can archive a job, permanently remove its history entry, or
 remove the history entry and files. Completed-file removal requires an

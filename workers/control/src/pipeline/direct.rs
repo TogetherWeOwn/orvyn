@@ -128,6 +128,14 @@ pub(super) fn pause_after(
 }
 
 impl PlannedArchive {
+    pub(super) fn streaming_fallback(&self) -> Self {
+        Self {
+            archive: self.archive.clone(),
+            indices: self.indices.clone(),
+            resume_download: None,
+        }
+    }
+
     async fn ready_volume(&self, files: &Ready, volume: usize) -> Option<Artifact> {
         let actual = files.wait(*self.indices.get(volume)?).await?;
         let expected = &self.archive.volumes[volume].name;
