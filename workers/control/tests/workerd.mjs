@@ -1911,7 +1911,7 @@ try {
   assert.match((await malformed.json()).error, /Invalid NZB index/);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
   const memberName = "decoder-test-member.nzb";
-  const uploadPassword = `decoder-test-${randomBytes(16).toString("hex")}`;
+  const uploadPassword = "decoder-test-rejected-password";
   logCanaries.push(memberName, uploadPassword);
   for (const [label, body, status, result] of [
     ["valid", storedZip([[memberName, index(["decoder-test-valid"])]]), 200, "ok"],
@@ -1925,8 +1925,10 @@ try {
     form.set("name", new File([body], filename));
     form.set("priority", "-2");
     if (label === "wrong-password") form.set("password", uploadPassword);
+    const upload = new Request("https://fixture/", { method: "POST", body: form });
     const response = await request("/api?mode=addfile&output=json", {
-      method: "POST", headers: { "X-API-Key": key }, body: form,
+      method: "POST", headers: { "X-API-Key": key, "Content-Type": upload.headers.get("Content-Type") },
+      body: await upload.arrayBuffer(),
     });
     assert.equal(response.status, status, label);
     const data = await response.json();
