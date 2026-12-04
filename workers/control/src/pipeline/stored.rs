@@ -15,8 +15,9 @@ const LARGE_JOB_BYTES: u64 = 1024 * 1024 * 1024;
 /// Members are published one at a time, so a failure never drops another
 /// member's upload before its ID is journaled.
 const PARTS_IN_FLIGHT: usize = 4;
-/// The service requests each have their own bounded R2 read and upload streams.
-const STREAMED_PARTS_IN_FLIGHT: usize = 6;
+/// Each large publication request pumps through a bounded native buffer.
+/// A wider window overlaps R2 waits without holding a full part per request.
+const STREAMED_PARTS_IN_FLIGHT: usize = 20;
 
 /// Publish each member to its final key. Every member's CRC-32 is checked
 /// against the bytes the parts uploaded before its upload completes.
