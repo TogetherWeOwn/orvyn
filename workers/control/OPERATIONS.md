@@ -1112,3 +1112,39 @@ could not be recorded. Settings shows the most recent 200 records. Signatures
 use HMAC-SHA-256 with a domain-separated key from `CONFIG_KEY`. The signed
 data contains an opaque Access actor ID, action label, timestamp and outcome.
 Database row deletion is outside per-record signature verification.
+
+### Per-release job costs
+
+The optloop collector reads finished attempts from Analytics Engine and joins
+Cloudflare Workers, Durable Objects, R2 and D1 usage by UTC minute. Run it
+from the repository root with the read-only optloop token file.
+
+```sh
+python3 -I ops/prodproof/job_cost.py \
+  --token-env /path/to/analytics-read.env \
+  --since 2026-12-04T07:10:00Z --until 2026-12-04T14:15:00Z
+```
+
+The token file supplies `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_ACCOUNT_IDS`. The control and service
+deployment histories and their version tags identify the serving commit.
+Attempts that cross a release or a mixed rollout are counted without assigning
+a release cost. A release with an empty class list has no matched attempts in
+the queried window. Use an end time that allows telemetry to settle. The
+collector accepts up to seven days per query.
+
+The receipt groups attempts by outcome and staged size. Small jobs stage at
+most 1 GB, and larger jobs split by whether they recorded extracted output.
+Zero-byte attempts have their own class. List USD per job covers Workers CPU
+and requests, Durable Object requests, active GB-seconds and storage operations,
+Standard R2 Class A and B operations, and D1 rows. Durable Object CPU is
+included in the CPU-seconds figures and its price is covered by the active
+duration line. An unclassified R2 operation withholds the total. List prices
+apply before included usage, fixed fees, retained bytes, Workflow steps and
+state, and external services.
+
+This is a window estimate. A minute's usage is divided by elapsed overlap when
+job attempts share it. The estimate can include API traffic, cleanup or
+background work during active minutes. The receipt exposes the count of sampled
+job records and keeps per-job figures based on observed attempts. It reports
+CPU-seconds per staged decimal GB alongside the average per job.
