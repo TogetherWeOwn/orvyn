@@ -542,16 +542,18 @@ control and Articles Workers.
 
 The hint also names and places the queue coordinator (`queue-weur` for `weur`,
 `queue` without a hint). Each queue command and tick runs several D1 queries,
-so the coordinator belongs next to D1. All queue state lives in D1. When the hint
-changes the name, the object under the old name stops at its next alarm and
-wakes the new one. The newly active object serves commands at once but waits
-330 seconds before its first tick, because Cloudflare can keep the old object on
-its previous code for up to 300 seconds after a deploy. Only one coordinator
-dispatches, and queue dispatch pauses for about five minutes after the release
-that changes the name. Running pipelines continue. To roll back to a control
-version older than this behaviour, first set `PLACEMENT_HINT` to an empty
-string on the serving version and wait for one queue tick (the regional object
-retires and hands back to `queue`), then deploy the older version.
+so the coordinator belongs next to D1. All queue state lives in D1. When the
+name changes, the newly active object serves commands at once but waits 330
+seconds before its first tick, because Cloudflare can keep the previous object
+on its earlier code and configuration for up to 300 seconds after a deploy.
+After that wait it wakes the previous object, which stops at that alarm,
+records its successor and wakes it, so only one coordinator dispatches. A
+later return to a retired name waits the same way. Queue dispatch pauses for
+about five minutes after a release that changes the name; running pipelines
+continue. To roll back to a control version older than this behaviour, first
+set `PLACEMENT_HINT` to an empty string on the serving version. Deploy the older
+version only after the regional object has retired: at least six minutes later,
+with a `queue_coordinator_retired` note in its logs.
 
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
 repair), `2` (verify, repair, and extract while retaining the archives), and

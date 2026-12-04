@@ -137,6 +137,9 @@ pub enum Command {
     Settle {
         id: String,
     },
+    /// Sent before an upload reserves its job row: arms a later tick, so a reservation left
+    /// behind by a request that stops before queue release is still recovered.
+    Recover,
 }
 
 /// Polls only the Workflow status while a pipeline that announced its exit has not settled.
@@ -202,6 +205,10 @@ impl QueueCoordinator {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
+        if matches!(command, Command::Recover) {
+            self.wake(RECOVERY_DELAY).await?;
+            return Response::from_json(&true);
+        }
         let db = Db::new(&self.env)?;
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
@@ -225,7 +232,7 @@ impl QueueCoordinator {
                 "UPDATE queue_control SET paused = 1, pause_until = unixepoch() + ? WHERE id = 1",
                 &[(minutes * 60).into()],
             )?.run().await?)?,
-            Command::Wake => true,
+            Command::Wake | Command::Recover => true,
             Command::PollFeeds => {
                 db.prepare("UPDATE feed_poll SET next_poll = 0")
                     .run()
@@ -371,9 +378,11 @@ impl QueueCoordinator {
     }
 
     /// How long a newly activated coordinator still waits before its first tick. The object
-    /// under the previous name may keep running older code that never retires until the
+    /// under the previous name may keep running older code or configuration until the
     /// platform moves it to this version, at most `HANDOVER_FENCE` after the deploy; ticking
     /// only afterwards keeps a single object dispatching. Commands are served meanwhile.
+    /// Once the fence has passed, the previous object is woken so it retires and records its
+    /// successor, which fences any later return to its name in turn.
     #[cfg(not(feature = "articles-worker"))]
     async fn handover_delay(&self) -> Result<Option<Duration>> {
         let storage = self.state.storage();
@@ -381,20 +390,37 @@ impl QueueCoordinator {
         let activated = match storage.get::<f64>(ACTIVATED_KEY).await? {
             Some(activated) => activated,
             None => {
-                let returning = storage.get::<bool>(RETIRED_KEY).await?.is_some();
-                // The unhinted object predates names and has never handed over.
-                let activated = if returning || coordinator_name(&self.env) != LEGACY_NAME {
-                    now
-                } else {
-                    0.0
+                let name = coordinator_name(&self.env);
+                let predecessor = match storage.get::<String>(RETIRED_KEY).await? {
+                    Some(successor) => Some(successor),
+                    None if name != LEGACY_NAME => Some(LEGACY_NAME.to_owned()),
+                    // The unhinted object predates names and has never handed over.
+                    None => None,
                 };
+                let activated = if predecessor.is_some() { now } else { 0.0 };
+                if let Some(predecessor) = predecessor {
+                    storage.put(PREDECESSOR_KEY, predecessor).await?;
+                }
                 storage.delete(RETIRED_KEY).await?;
                 storage.put(ACTIVATED_KEY, activated).await?;
                 activated
             }
         };
-        let remaining = activated + HANDOVER_FENCE.as_millis() as f64 - now;
-        Ok((remaining > 0.0).then(|| Duration::from_millis(remaining as u64)))
+        let fence = crate::runtime::poll_interval(&self.env, HANDOVER_FENCE);
+        let remaining = activated + fence.as_millis() as f64 - now;
+        if remaining > 0.0 {
+            return Ok(Some(Duration::from_millis(remaining as u64)));
+        }
+        if let Some(predecessor) = storage.get::<String>(PREDECESSOR_KEY).await? {
+            match command_to::<bool>(&self.env, &predecessor, None, Command::Wake).await {
+                Ok(_) => {
+                    storage.delete(PREDECESSOR_KEY).await?;
+                }
+                // Retried on the next tick.
+                Err(_) => observability::note("queue_predecessor_wake_failed"),
+            }
+        }
+        Ok(None)
     }
 
     #[cfg(not(feature = "articles-worker"))]
@@ -406,7 +432,9 @@ impl QueueCoordinator {
             command(&self.env, Command::Wake).await?;
             let storage = self.state.storage();
             storage.delete(ACTIVATED_KEY).await?;
-            storage.put(RETIRED_KEY, true).await?;
+            storage
+                .put(RETIRED_KEY, coordinator_name(&self.env))
+                .await?;
             storage.delete_alarm().await?;
             observability::note("queue_coordinator_retired");
             return Response::ok("retired");
@@ -484,9 +512,8 @@ impl QueueCoordinator {
     }
 
     async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
-        let sealed = config::sealed_current(db).await?;
-        let settings = config::decode(&self.env, sealed.clone())?;
-        admit_index(&self.env, db, sealed.as_deref(), &settings, job, parent).await
+        let settings = config::current(&self.env, db).await?;
+        admit_index(&self.env, db, &settings, job, parent).await
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
@@ -1582,12 +1609,11 @@ impl Probe {
 pub(crate) async fn admit(
     env: &Env,
     db: &Db,
-    sealed: Option<&str>,
     settings: &config::Settings,
     job: NewJob,
 ) -> Result<bool> {
     let id = job.id.clone();
-    let accepted = admit_index(env, db, sealed, settings, job, None).await?;
+    let accepted = admit_index(env, db, settings, job, None).await?;
     link_job(&id, accepted);
     Ok(accepted)
 }
@@ -1595,7 +1621,6 @@ pub(crate) async fn admit(
 async fn admit_index(
     env: &Env,
     db: &Db,
-    sealed: Option<&str>,
     settings: &config::Settings,
     job: NewJob,
     parent: Option<&str>,
@@ -1694,20 +1719,23 @@ async fn admit_index(
         }
         return Ok(ready);
     }
-    let notification = (|| {
-        let Some(sealed) = sealed else {
+    // Notification targets are read after staging, so a target rotated meanwhile is used.
+    let notification = async {
+        let Some(sealed) = config::sealed_current(db).await? else {
             return Ok(None);
         };
+        let settings = config::decode(env, Some(sealed.clone()))?;
         let message = Message::new(Kind::JobAdded, &job.category, &job.name);
         events::prepare(
             db,
-            settings,
-            sealed,
+            &settings,
+            &sealed,
             &format!("{id}-added"),
             &message,
             Guard::Intake(id),
         )
-    })();
+    }
+    .await;
     let mut statements = Vec::new();
     match notification {
         Ok(notification) => statements.extend(notification),
@@ -1780,6 +1808,10 @@ const LEGACY_NAME: &str = "queue";
 const HANDOVER_FENCE: Duration = Duration::from_secs(330);
 const ACTIVATED_KEY: &str = "activated_ms";
 const RETIRED_KEY: &str = "retired";
+const PREDECESSOR_KEY: &str = "predecessor";
+/// How far ahead `Command::Recover` arms the next tick: past any intake request, so the tick
+/// sees the reservation it protects.
+const RECOVERY_DELAY: Duration = Duration::from_secs(60);
 
 pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await
@@ -1787,6 +1819,16 @@ pub async fn command(env: &Env, command: Command) -> Result<bool> {
 
 pub async fn command_result<T: serde::de::DeserializeOwned>(
     env: &Env,
+    command: Command,
+) -> Result<T> {
+    let hint = crate::runtime::placement_hint(env);
+    command_to(env, &coordinator_name(env), hint, command).await
+}
+
+async fn command_to<T: serde::de::DeserializeOwned>(
+    env: &Env,
+    name: &str,
+    hint: Option<&str>,
     command: Command,
 ) -> Result<T> {
     use worker::{wasm_bindgen::JsValue, RequestInit};
@@ -1797,10 +1839,9 @@ pub async fn command_result<T: serde::de::DeserializeOwned>(
         .with_body(Some(JsValue::from(body)));
     let request = Request::new_with_init("https://queue.internal/commands", &init)?;
     let namespace = env.durable_object("QUEUE")?;
-    let name = coordinator_name(env);
-    let stub = match crate::runtime::placement_hint(env) {
-        Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
-        None => namespace.get_by_name(&name)?,
+    let stub = match hint {
+        Some(hint) => namespace.get_by_name_with_location_hint(name, hint)?,
+        None => namespace.get_by_name(name)?,
     };
     let mut response = stub.fetch_with_request(request).await?;
     if response.status_code() != 200 {

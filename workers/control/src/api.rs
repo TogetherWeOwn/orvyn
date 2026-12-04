@@ -2479,13 +2479,12 @@ async fn register_single_index(
     bytes: Vec<u8>,
 ) -> Result<Response> {
     // Each index is checked and admitted against the configuration current at that moment.
-    // The coordinator is armed before the reservation, as its own commands do, so its stale
-    // intake recovery runs even if this request stops between reservation and release.
-    let (sealed, _) = futures_util::try_join!(
-        config::sealed_current(db),
-        coordinator::command(env, Command::Wake)
+    // The coordinator arms a later tick before the reservation, so its stale intake recovery
+    // runs even if this request stops between reservation and queue release.
+    let (settings, _) = futures_util::try_join!(
+        config::current(env, db),
+        coordinator::command(env, Command::Recover)
     )?;
-    let settings = config::decode(env, sealed.clone())?;
     let id = job_id()?;
     let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
         Ok(job) => job,
@@ -2494,7 +2493,7 @@ async fn register_single_index(
     // Admitting here skips a round trip through the coordinator. It is woken again to
     // dispatch the job, even when admission fails partway, because a job that was already
     // released to the queue still needs dispatching.
-    let admitted = coordinator::admit(env, db, sealed.as_deref(), &settings, job).await;
+    let admitted = coordinator::admit(env, db, &settings, job).await;
     let woken = coordinator::command(env, Command::Wake).await;
     if !admitted? {
         return failure("This download is already queued or completed", 409);
