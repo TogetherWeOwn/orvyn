@@ -30,7 +30,7 @@ APP_BASE_PATH = "/downloads"
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
 # Stored ZIP members are composed in R2 with the R2_S3_* secrets the release adds.
-PUBLISH_COMPOSE = "on"
+PUBLISH_COMPOSE = "off"
 [triggers]
 crons = ["*/15 * * * *"]
 
