@@ -36,9 +36,11 @@ use crate::{
 
 const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
+const PROVIDER_CONNECTIONS: u16 = 4;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
+const PROVIDER_SLOT: &str = "x-provider-slot";
 const IDLE_SESSION_MS: u64 = 30_000;
 /// How long a session waits for the next batch of a running download.
 const ACTIVE_SESSION_MS: u64 = 5_000;
@@ -307,6 +309,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         return provider_object(
             env,
             server,
+            0,
             "provider",
             String::from_utf8(bytes).map_err(|_| error("invalid provider control"))?,
         )
@@ -324,6 +327,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     provider_object(
         env,
         server,
+        0,
         "articles",
         String::from_utf8(bytes).map_err(|_| error("invalid article batch"))?,
     )
@@ -366,27 +370,47 @@ async fn record_stats(db: &Db, server: &config::Server, counters: &ServerCounter
 async fn provider_object(
     env: &Env,
     server: &config::Server,
+    slot: usize,
     route: &str,
     body: String,
 ) -> Result<Response> {
     let namespace = env.durable_object("PROVIDERS")?;
-    // One object owns each provider's sessions, connection cap and blocks. The hint places
-    // only an object created now; an existing one keeps its location and state.
+    let mut name = server.connection_group();
+    if slot != 0 {
+        name.push_str(&format!("/slot/{slot}"));
+    }
+    // The hint places only an object created now; an existing one keeps its location and state.
     let stub = match crate::runtime::placement_hint(env) {
-        Some(hint) => namespace.get_by_name_with_location_hint(&server.connection_group(), hint)?,
-        None => namespace
-            .id_from_name(&server.connection_group())?
-            .get_stub()?,
+        Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
+        None => namespace.id_from_name(&name)?.get_stub()?,
     };
     let mut init = RequestInit::new();
+    let headers = observability::headers()?;
+    if slot != 0 {
+        headers.set(PROVIDER_SLOT, &slot.to_string())?;
+    }
     init.with_method(Method::Post)
-        .with_headers(observability::headers()?)
+        .with_headers(headers)
         .with_body(Some(body.into()));
     stub.fetch_with_request(Request::new_with_init(
         &format!("https://provider.internal/{route}"),
         &init,
     )?)
     .await
+}
+
+// Set on both staging Workers only for the temporary fixture hostnames.
+fn experimental_provider_shards(env: &Env, server: &config::Server) -> bool {
+    env.var("PROVIDER_SHARD_ZONE").is_ok_and(|value| {
+        server
+            .host_key()
+            .split_once('.')
+            .is_some_and(|(label, zone)| {
+                zone == value.to_string()
+                    && label.len() == 8
+                    && label.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    })
 }
 
 pub async fn provider_command(
@@ -459,7 +483,7 @@ impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
-            connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap())
+            connections: ConnectionLimit::new(NonZeroU16::new(PROVIDER_CONNECTIONS).unwrap())
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
             in_flight: Rc::new(Cell::new(0)),
@@ -522,10 +546,24 @@ impl ProviderConnections {
             self.close_idle(server);
             return Response::error("Provider transfer quota is reached", 423);
         }
-        let cap = NonZeroU16::new(u16::from(
-            server.connection_cap(snapshot.servers.iter().chain(&current.servers)),
-        ))
-        .ok_or_else(|| error("invalid provider cap"))?;
+        let configured_cap =
+            u16::from(server.connection_cap(snapshot.servers.iter().chain(&current.servers)));
+        let sharded = experimental_provider_shards(&self.env, server);
+        if request.headers().has(PROVIDER_SLOT)? && !sharded {
+            return Response::error("Provider shard is unavailable", 409);
+        }
+        let cap = if sharded {
+            if configured_cap != PROVIDER_CONNECTIONS || live.policy.quota_bytes != 0 {
+                self.close_idle(server);
+                return Response::error(
+                    "Unsupported provider settings for staging experiment",
+                    409,
+                );
+            }
+            NonZeroU16::MIN
+        } else {
+            NonZeroU16::new(configured_cap).ok_or_else(|| error("invalid provider cap"))?
+        };
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         if keys.active(&storage, &live.policy, now).await? {
@@ -576,6 +614,15 @@ impl ProviderConnections {
         }
         if let Some(fresh) = &fresh {
             let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
+            if sharded
+                && (u16::from(now_cap) != PROVIDER_CONNECTIONS || live.policy.quota_bytes != 0)
+            {
+                self.close_idle(server);
+                return Response::error(
+                    "Unsupported provider settings for staging experiment",
+                    409,
+                );
+            }
             if u16::from(now_cap) < cap.get() {
                 let lowered = NonZeroU16::new(u16::from(now_cap))
                     .ok_or_else(|| error("invalid provider cap"))?;
@@ -837,6 +884,12 @@ impl ProviderConnections {
         let Some(server) = command.find(&settings) else {
             return failure("Saved server is unavailable", 404);
         };
+        if experimental_provider_shards(&self.env, server) {
+            return failure(
+                "Provider commands are unavailable during the staging experiment",
+                409,
+            );
+        }
         let server = server.with_proxy(settings.outbound_proxy.as_ref());
         let server = server.as_ref();
         let storage = self.state.storage();
@@ -1408,6 +1461,45 @@ async fn fetch_batch(
     server: usize,
     ids: &[&str],
 ) -> Result<BatchResult> {
+    if !source.providers || !experimental_provider_shards(source.env, &source.servers[server]) {
+        return fetch_batch_slot(source, server, 0, ids).await;
+    }
+    if let Some(slot) = source.provider_slot {
+        return fetch_batch_slot(source, server, slot, ids).await;
+    }
+    let slots = usize::from(PROVIDER_CONNECTIONS).min(ids.len());
+    let results = join_all((0..slots).map(|slot| {
+        let start = ids.len() * slot / slots;
+        let end = ids.len() * (slot + 1) / slots;
+        fetch_batch_slot(source, server, slot, &ids[start..end])
+    }))
+    .await;
+    let mut combined = BatchResult {
+        replies: Vec::with_capacity(ids.len()),
+        bytes: 0,
+        blocked: false,
+        unavailable: false,
+        untested: false,
+        quota: false,
+    };
+    for result in results {
+        let result = result?;
+        combined.replies.extend(result.replies);
+        combined.bytes += result.bytes;
+        combined.blocked |= result.blocked;
+        combined.unavailable |= result.unavailable;
+        combined.untested |= result.untested;
+        combined.quota |= result.quota;
+    }
+    Ok(combined)
+}
+
+async fn fetch_batch_slot(
+    source: &ArticleSource<'_>,
+    server: usize,
+    slot: usize,
+    ids: &[&str],
+) -> Result<BatchResult> {
     let batch = Batch {
         job: source.id.to_owned(),
         server,
@@ -1431,7 +1523,7 @@ async fn fetch_batch(
                 .servers
                 .get(server)
                 .ok_or_else(|| error("no such provider"))?;
-            provider_object(source.env, target, "articles", body.clone()).await?
+            provider_object(source.env, target, slot, "articles", body.clone()).await?
         } else {
             source
                 .service
@@ -1598,6 +1690,7 @@ struct ArticleSource<'a> {
     next_peer: usize,
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
+    provider_slot: Option<usize>,
     /// Controls read with the phase, used for the first check.
     seed: Option<crate::db::LiveControls>,
     /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
@@ -2195,7 +2288,7 @@ impl<'a> FileStream<'a> {
         file: &'a nzb_index::NzbFile,
         settings: &'a config::Settings,
         (cursor, prior, digest): (Cursor, u64, Option<DigestCheckpoint>),
-        (concurrent, share): (bool, u32),
+        (concurrent, share, provider_slot): (bool, u32, Option<usize>),
     ) -> Result<Self> {
         if settings.servers.is_empty() {
             return Err(error("Configure a Usenet server before downloading"));
@@ -2205,9 +2298,14 @@ impl<'a> FileStream<'a> {
         } else {
             None
         };
+        let staged_provider_shards = settings
+            .servers
+            .iter()
+            .any(|server| experimental_provider_shards(env, server));
         Ok(Self {
             source: ArticleSource {
                 share: share.max(1),
+                provider_slot,
                 ..ArticleSource::new(env, context, settings, file.date, false)?
             },
             file,
@@ -2225,7 +2323,7 @@ impl<'a> FileStream<'a> {
                 / ARTICLE_BYTES)
                 .min(if share > 1 {
                     // Lanes can share an isolate, so each holds fewer articles.
-                    MAX_WAVE / 4
+                    MAX_WAVE / if staged_provider_shards { 2 } else { 4 }
                 } else if !concurrent && settings.download.direct_decode {
                     MAX_WAVE
                 } else {
@@ -2256,6 +2354,7 @@ impl<'a> ArticleSource<'a> {
             controls: None,
             next_peer: 0,
             snapshot: context.snapshot_digest(),
+            provider_slot: None,
             seed: context.take_live(),
             share: 1,
             providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())

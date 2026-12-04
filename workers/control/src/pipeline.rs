@@ -182,6 +182,8 @@ struct StepRequest {
     /// Download lanes running at once, which split the bandwidth caps. Zero means one.
     #[serde(default)]
     share: u32,
+    #[serde(default)]
+    provider_slot: Option<usize>,
 }
 
 impl StepRequest {
@@ -194,7 +196,8 @@ impl StepRequest {
         self.files
             .iter()
             .take(lanes)
-            .map(|&(index, _, bytes)| StepRequest {
+            .enumerate()
+            .map(|(slot, &(index, _, bytes))| StepRequest {
                 files: vec![(index, start, bytes)],
                 open: self.open.clone().filter(|open| open.index == index),
                 stop_after: self.stop_after.clone(),
@@ -202,6 +205,7 @@ impl StepRequest {
                 damage_check: self.damage_check,
                 missing_allowance: self.missing_allowance,
                 share: lanes as u32,
+                provider_slot: Some(slot),
             })
             .collect()
     }
@@ -711,7 +715,12 @@ impl Pipeline {
                         file.next..end,
                         (&scope, &mut file.upload),
                         (file.cursor.clone(), prior, file.digest.clone()),
-                        (concurrent, download_only, request.share),
+                        (
+                            concurrent,
+                            download_only,
+                            request.share,
+                            request.provider_slot,
+                        ),
                         stored,
                     )
                     .await?;
@@ -896,7 +905,7 @@ impl Pipeline {
         parts: std::ops::Range<u16>,
         multipart: (&str, &mut String),
         (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
-        (concurrent, download_only, share): (bool, bool, u32),
+        (concurrent, download_only, share, provider_slot): (bool, bool, u32, Option<usize>),
         stored: Option<DownloadCheckpoint<'static>>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
@@ -934,7 +943,7 @@ impl Pipeline {
             file,
             settings,
             (receipt.cursor.clone(), prior, receipt.digest.clone()),
-            (concurrent, share),
+            (concurrent, share, provider_slot),
         )?;
         let name: String = subject_filename(&file.subject)
             .unwrap_or(&file.subject)
@@ -3000,6 +3009,7 @@ async fn download_batch(
                 .then(|| check_after.saturating_sub(damaged_bytes)),
             missing_allowance: completion.remaining(),
             share: 1,
+            provider_slot: None,
         };
         let mut offset = state.offset;
         for &index in &order[position..] {
@@ -3138,11 +3148,16 @@ impl Pipeline {
         if !bound {
             return 1;
         }
+        let max = if self.env.var("PROVIDER_SHARD_ZONE").is_ok() {
+            4
+        } else {
+            DOWNLOAD_LANES
+        };
         self.env
             .var("DOWNLOAD_LANES")
             .ok()
             .and_then(|value| value.to_string().parse::<usize>().ok())
-            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, DOWNLOAD_LANES))
+            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, max))
     }
 
     /// Downloads each request's file in its own lane object and joins the receipts. Lanes are
