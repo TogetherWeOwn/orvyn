@@ -2190,10 +2190,18 @@ try {
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
   ).bind(legacyOutput).run();
-  assert.equal((await request(`/api?mode=history&name=delete&value=${legacyOutput}&del_files=1`, {
+  const protectedObjects = db.prepare("SELECT object_key FROM completed_objects WHERE job_id = ? ORDER BY object_key")
+    .bind(sharedJob);
+  const sharedJournal = (await protectedObjects.all()).results;
+  assert.ok(sharedJournal.length > 0);
+  assert.equal((await request(`/api?mode=history&name=delete&value=${legacyOutput},${sharedJob}&del_files=1`, {
     headers: { "X-API-Key": key },
   })).status, 409);
   assert.equal((await arr("history", { nzo_ids: legacyOutput })).history.noofslots, 1);
+  assert.equal((await arr("history", { nzo_ids: sharedJob })).history.noofslots, 1);
+  assert.deepEqual((await protectedObjects.all()).results, sharedJournal);
+  assert.equal(await db.prepare("SELECT remove_output_after FROM jobs WHERE id = ?")
+    .bind(sharedJob).first("remove_output_after"), null);
   await arr("history", { name: "delete", value: legacyOutput });
   settings.output.retain_failed_output = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });

@@ -73,7 +73,11 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
     let route = api::route_label(&env, &request);
     let observation = Observation::request("control", route.clone(), &request, false);
     let page = api::accepts_error_page(&env, &request);
-    let usage = std::rc::Rc::new(meter::Meter::default());
+    let usage = std::rc::Rc::new(meter::Meter {
+        route_io: matches!(route.as_str(), "/api?mode=addfile" | "/api?mode=history")
+            .then(meter::RouteIo::default),
+        ..Default::default()
+    });
     let mut response = observability::scope(Some(observation.clone()), async {
         let response = match meter::scope(usage.clone(), api::serve(request, &env, &context)).await
         {

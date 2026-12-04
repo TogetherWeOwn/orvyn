@@ -157,6 +157,33 @@ pub struct Db(pub D1Database);
 const RECENT_COMPLETED: &str = "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
     AND hidden = 0 AND finished >= unixepoch() - 86400";
 
+const QUEUE_CONTROLS: &str = "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
+    (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
+        FROM queue_control WHERE id = 1) AS paused,
+    (SELECT pause_until FROM queue_control
+        WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
+    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
+
+#[derive(Deserialize)]
+pub struct QueueControls {
+    pub sealed: Option<String>,
+    pub paused: Option<u8>,
+    pub speed_limit: Option<i64>,
+    pause_until: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct JobCount {
+    total: u64,
+}
+
+pub struct HistoryPage {
+    pub slots: Vec<Job>,
+    pub total: u64,
+    pub controls: QueueControls,
+    pub totals: HistoryTotals,
+}
+
 pub struct Dashboard {
     pub sealed: Option<String>,
     pub paused: bool,
@@ -552,15 +579,33 @@ impl Db {
         )
     }
 
-    pub async fn history_totals(&self) -> Result<HistoryTotals> {
-        self.prepare(
+    pub async fn history_page(&self, page: [D1PreparedStatement; 2]) -> Result<HistoryPage> {
+        let [list, count] = page;
+        let totals = self.prepare(
             "SELECT
                 coalesce(sum(iif(finished >= unixepoch() - 86400, CAST(done_bytes AS REAL), 0)), 0) AS day,
                 coalesce(sum(iif(finished >= unixepoch() - 604800, CAST(done_bytes AS REAL), 0)), 0) AS week,
                 coalesce(sum(iif(finished >= unixepoch() - 2592000, CAST(done_bytes AS REAL), 0)), 0) AS month,
                 coalesce(sum(CAST(done_bytes AS REAL)), 0) AS total
              FROM jobs WHERE state = 'completed' AND finished IS NOT NULL",
-        ).first(None).await?.ok_or_else(|| crate::error("missing history totals"))
+        );
+        let batch = self
+            .0
+            .batch(vec![list, count, self.prepare(QUEUE_CONTROLS), totals]);
+        let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
+        let missing = || crate::error("missing history result");
+        let [list, count, controls, totals] =
+            <[worker::D1Result; 4]>::try_from(results).map_err(|_| missing())?;
+        Ok(HistoryPage {
+            slots: list.results()?,
+            total: count
+                .results::<JobCount>()?
+                .pop()
+                .ok_or_else(missing)?
+                .total,
+            controls: controls.results()?.pop().ok_or_else(missing)?,
+            totals: totals.results()?.pop().ok_or_else(missing)?,
+        })
     }
 
     pub async fn audit(&self, id: &str) -> Result<Vec<Audit>> {
@@ -681,30 +726,12 @@ impl Db {
         history: [D1PreparedStatement; 2],
     ) -> Result<Dashboard> {
         #[derive(Deserialize)]
-        struct Control {
-            sealed: Option<String>,
-            paused: Option<u8>,
-            pause_until: Option<u64>,
-            speed_limit: Option<i64>,
-        }
-        #[derive(Deserialize)]
-        struct Total {
-            total: u64,
-        }
-        #[derive(Deserialize)]
         struct Completed {
             count: u64,
         }
         let [queue_list, queue_count] = queue;
         let [history_list, history_count] = history;
-        let control = self.prepare(
-            "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
-                (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
-                    FROM queue_control WHERE id = 1) AS paused,
-                (SELECT pause_until FROM queue_control
-                    WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
-                (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
-        );
+        let control = self.prepare(QUEUE_CONTROLS);
         let completed = self.prepare(RECENT_COMPLETED);
         let stats = self.queue_stats_statement(&JobFilters::default())?;
         let results = self
@@ -722,7 +749,10 @@ impl Db {
         let missing = || crate::error("missing dashboard result");
         let [control, queue_list, queue_count, history_list, history_count, stats, completed] =
             <[worker::D1Result; 7]>::try_from(results).map_err(|_| missing())?;
-        let control = control.results::<Control>()?.pop().ok_or_else(missing)?;
+        let control = control
+            .results::<QueueControls>()?
+            .pop()
+            .ok_or_else(missing)?;
         Ok(Dashboard {
             sealed: control.sealed,
             paused: control.paused == Some(1),
@@ -730,13 +760,13 @@ impl Db {
             speed_limit: control.speed_limit,
             queue: queue_list.results()?,
             queue_total: queue_count
-                .results::<Total>()?
+                .results::<JobCount>()?
                 .pop()
                 .ok_or_else(missing)?
                 .total,
             history: history_list.results()?,
             history_total: history_count
-                .results::<Total>()?
+                .results::<JobCount>()?
                 .pop()
                 .ok_or_else(missing)?
                 .total,
@@ -797,49 +827,66 @@ impl Db {
         files: bool,
     ) -> Result<HistoryDeletion> {
         #[derive(Deserialize)]
-        struct Selected {
-            id: String,
+        struct Selection {
+            count: u32,
             unsupported: u8,
         }
-        let filters = serde_json::to_string(filters)?;
-        let selected: Vec<Selected> = self.sql(
-            &format!("SELECT id, (?2 AND output IS NOT NULL AND publication_destination IS NULL) AS unsupported
+        #[derive(Deserialize)]
+        struct Removed {
+            id: String,
+        }
+        // All three statements use the same bounded selection in a single transaction.
+        // Discard metadata before modifying the job rows so both writes see the same candidates.
+        let selected = format!(
+            "WITH selected AS MATERIALIZED (
+               SELECT id, output IS NOT NULL AS has_output,
+                   (?2 AND output IS NOT NULL AND publication_destination IS NULL) AS unsupported
                FROM jobs WHERE finished IS NOT NULL AND running = 0 AND history_removed = 0
                AND state IN ('completed', 'failed') AND hidden = json_extract(?1, '$.archive')
-               AND {FILTER_JOBS} ORDER BY finished DESC, sequence DESC LIMIT 2001"),
-            &[filters.as_str().into(), u8::from(files).into()],
-        )?.all().await?.results()?;
-        if selected.len() > 2000 {
-            return Ok(HistoryDeletion::TooMany);
-        }
-        if selected.iter().any(|job| job.unsupported != 0) {
-            return Ok(HistoryDeletion::UnknownDestination);
-        }
-        let ids =
-            serde_json::to_string(&selected.into_iter().map(|job| job.id).collect::<Vec<_>>())?;
-        let update = self.sql(
-            &format!("UPDATE jobs SET hidden = 1, history_removed = 1, history_pinned = 0,
+               AND {FILTER_JOBS} LIMIT 2001
+             ), selection AS (
+               SELECT count(*) AS count, coalesce(max(unsupported), 0) AS unsupported FROM selected
+             )"
+        );
+        let allowed = "(SELECT count <= 2000 AND unsupported = 0 FROM selection)";
+        let args = &[
+            serde_json::to_string(filters)?.into(),
+            u8::from(files).into(),
+        ];
+        let summary = self.sql(&format!("{selected} SELECT * FROM selection"), args)?;
+        let discard = self.sql(
+            &format!(
+                "{selected} DELETE FROM completed_objects
+             WHERE job_id IN (SELECT id FROM selected WHERE NOT (?2 AND has_output) AND {allowed})"
+            ),
+            args,
+        )?;
+        let update = self.sql(&format!(
+            "{selected} UPDATE jobs SET hidden = 1, history_removed = 1, history_pinned = 0,
                grab_payload = NULL, cleanup = max(cleanup, state = 'failed'),
                remove_output_after = CASE WHEN ?2 AND output IS NOT NULL THEN unixepoch() END,
                publication_destination = CASE WHEN ?2 AND output IS NOT NULL THEN publication_destination END
-               WHERE id IN (SELECT value FROM json_each(?3))
-               AND finished IS NOT NULL AND running = 0 AND history_removed = 0
-               AND state IN ('completed', 'failed') AND hidden = json_extract(?1, '$.archive')
-               AND (NOT ?2 OR output IS NULL OR publication_destination IS NOT NULL) AND {FILTER_JOBS}
-               RETURNING id, 0 AS unsupported"),
-            &[filters.into(), u8::from(files).into(), ids.as_str().into()],
-        )?;
-        let discard = self.sql(
-            "DELETE FROM completed_objects WHERE job_id IN (
-               SELECT id FROM jobs WHERE id IN (SELECT value FROM json_each(?1))
-               AND history_removed = 1 AND remove_output_after IS NULL
-             )",
-            &[ids.into()],
-        )?;
-        let results = self.0.batch(vec![update, discard]).await?;
-        let removed = results[0].results::<Selected>()?;
+             WHERE id IN (SELECT id FROM selected WHERE {allowed})
+             RETURNING id"
+        ), args)?;
+        let batch = self.0.batch(vec![summary, discard, update]);
+        let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
+        let missing = || crate::error("missing history deletion result");
+        let [summary, _, update] =
+            <[worker::D1Result; 3]>::try_from(results).map_err(|_| missing())?;
+        let summary = summary.results::<Selection>()?.pop().ok_or_else(missing)?;
+        if summary.count > 2000 {
+            return Ok(HistoryDeletion::TooMany);
+        }
+        if summary.unsupported != 0 {
+            return Ok(HistoryDeletion::UnknownDestination);
+        }
         Ok(HistoryDeletion::Removed(
-            removed.into_iter().map(|job| job.id).collect(),
+            update
+                .results::<Removed>()?
+                .into_iter()
+                .map(|job| job.id)
+                .collect(),
         ))
     }
 

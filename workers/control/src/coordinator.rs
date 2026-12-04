@@ -5,13 +5,14 @@ use nzb_storage::{workers::R2Store, MultipartStore};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "articles-worker"))]
 use worker::Response;
-use worker::{Env, Method, Request, Result, State};
+use worker::{wasm_bindgen::JsValue, Env, Method, Request, Result, State};
 
 use crate::{
     api::{self, Grab},
     config::{self, WebhookEvent},
     db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
     error, integrations, media_duplicates,
+    meter::{route_io, Binding},
     notifications::{
         events::{self, Guard},
         Kind, Message,
@@ -1656,6 +1657,7 @@ pub(crate) async fn admit(
     env: &Env,
     db: &Db,
     settings: &config::Settings,
+    sealed: Option<&str>,
     job: NewJob,
 ) -> Result<bool> {
     let id = job.id.clone();
@@ -1666,24 +1668,36 @@ pub(crate) async fn admit(
         return Err(error("Media duplicate indexing is in progress"));
     }
     let staging = env.bucket("STAGING")?;
-    staging
+    let put = staging
         .put(index_key(&id), job.xml.as_bytes().to_vec())
-        .execute()
+        .execute();
+    route_io(Binding::R2, put)
         .await
         .map_err(|_| error("could not store the NZB"))?;
-    let mut statements = vec![reservation(db, settings, &job, None)?];
-    statements.extend(added_notification(env, db, &job).await);
-    statements.push(release(db, &id)?);
-    let mut results = db.0.batch(statements).await?.into_iter();
-    let (Some(first), Some(last)) = (results.next(), results.last()) else {
-        return Err(error("missing queue intake result"));
-    };
-    let reserved = changed(first)?;
-    let added = changed(last)?;
+    let (reserved, added) =
+        match commit_upload(db, settings, &job, (settings, sealed), true).await? {
+            UploadCommit::Decided(reserved, added) => (reserved, added),
+            UploadCommit::ConfigChanged(current) => {
+                // This snapshot was read after staging, during the fenced batch. Use it for
+                // notifications while retaining the settings that validated and prepared the job.
+                let latest = config::decode(env, current.clone()).unwrap_or_else(|_| {
+                    observability::note("intake_notification_failed");
+                    config::Settings::default()
+                });
+                let UploadCommit::Decided(reserved, added) =
+                    commit_upload(db, settings, &job, (&latest, current.as_deref()), false).await?
+                else {
+                    return Err(error("unexpected queue intake configuration check"));
+                };
+                (reserved, added)
+            }
+        };
     if !reserved {
-        staging.delete(index_key(&id)).await?;
+        route_io(Binding::R2, staging.delete(index_key(&id))).await?;
         if settings.backup_duplicate_indexes
-            && staging::backup_duplicate(env, &id, job.xml).await.is_err()
+            && route_io(Binding::R2, staging::backup_duplicate(env, &id, job.xml))
+                .await
+                .is_err()
         {
             observability::note("duplicate_index_backup_failed");
         }
@@ -1693,6 +1707,75 @@ pub(crate) async fn admit(
     }
     link_job(&id, added);
     Ok(added)
+}
+
+enum UploadCommit {
+    Decided(bool, bool),
+    ConfigChanged(Option<String>),
+}
+
+async fn commit_upload(
+    db: &Db,
+    settings: &config::Settings,
+    job: &NewJob,
+    notification: (&config::Settings, Option<&str>),
+    check_config: bool,
+) -> Result<UploadCommit> {
+    #[derive(Deserialize)]
+    struct CurrentConfig {
+        sealed: Option<String>,
+    }
+
+    let (notify_settings, sealed) = notification;
+    let fence = if check_config {
+        IntakeFence::Sealed(sealed)
+    } else {
+        IntakeFence::Unchecked
+    };
+    let mut statements = Vec::new();
+    if check_config {
+        statements
+            .push(db.prepare("SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed"));
+    }
+    statements.push(reservation(db, settings, job, None, fence)?);
+    statements.extend(sealed.and_then(|sealed| {
+        prepare_added_notification(db, job, notify_settings, sealed, check_config)
+    }));
+    statements.push(release(db, &job.id, fence)?);
+    let mut results = route_io(Binding::D1, db.0.batch(statements))
+        .await?
+        .into_iter();
+    let missing = || error("missing queue intake result");
+    if check_config {
+        let current = results
+            .next()
+            .ok_or_else(missing)?
+            .results::<CurrentConfig>()?
+            .pop()
+            .ok_or_else(missing)?
+            .sealed;
+        if current.as_deref() != sealed {
+            return Ok(UploadCommit::ConfigChanged(current));
+        }
+    }
+    let reserved = changed(results.next().ok_or_else(missing)?)?;
+    let added = changed(results.last().ok_or_else(missing)?)?;
+    Ok(UploadCommit::Decided(reserved, added))
+}
+
+#[derive(Clone, Copy)]
+enum IntakeFence<'a> {
+    Unchecked,
+    Sealed(Option<&'a str>),
+}
+
+impl IntakeFence<'_> {
+    fn bindings(self) -> [JsValue; 2] {
+        match self {
+            Self::Unchecked => [0.into(), JsValue::NULL],
+            Self::Sealed(sealed) => [1.into(), sealed.map_or(JsValue::NULL, Into::into)],
+        }
+    }
 }
 
 async fn admit_index(
@@ -1709,7 +1792,9 @@ async fn admit_index(
     {
         return Err(error("Media duplicate indexing is in progress"));
     }
-    let inserted = reservation(db, settings, &job, parent)?.run().await?;
+    let inserted = reservation(db, settings, &job, parent, IntakeFence::Unchecked)?
+        .run()
+        .await?;
     if !changed(inserted)? {
         if parent.is_none()
             && settings.backup_duplicate_indexes
@@ -1750,7 +1835,7 @@ async fn admit_index(
     // Notification targets are read after staging, so a target rotated meanwhile is used.
     let mut statements = Vec::new();
     statements.extend(added_notification(env, db, &job).await);
-    statements.push(release(db, id)?);
+    statements.push(release(db, id, IntakeFence::Unchecked)?);
     let mut results = db.0.batch(statements).await?;
     let added = changed(
         results
@@ -1770,6 +1855,7 @@ fn reservation(
     settings: &config::Settings,
     job: &NewJob,
     parent: Option<&str>,
+    fence: IntakeFence<'_>,
 ) -> Result<worker::D1PreparedStatement> {
     let id = job.id.as_str();
     let media = settings.media_duplicates.intake(&job.name);
@@ -1791,11 +1877,13 @@ fn reservation(
         parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
     ];
     bindings.extend(media.bindings());
+    bindings.extend(fence.bindings());
     let verdict = media_duplicates::VERDICT;
     db.sql(
         &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
              (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
-         admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
+         admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming
+             WHERE NOT ?16 OR (SELECT sealed FROM configuration WHERE id = 1) IS ?17)
          INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
              sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
          SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
@@ -1828,12 +1916,19 @@ fn reservation(
 }
 
 /// The statement that releases a reserved row to the queue.
-fn release(db: &Db, id: &str) -> Result<worker::D1PreparedStatement> {
+fn release(db: &Db, id: &str, fence: IntakeFence<'_>) -> Result<worker::D1PreparedStatement> {
+    let [check, sealed] = fence.bindings();
     db.sql(
         "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
              phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
-             WHERE id = ?1 AND state = 'ingesting'",
-        &[id.into(), media_duplicates::HOLD_PHASE.into()],
+             WHERE id = ?1 AND state = 'ingesting'
+             AND (NOT ?3 OR (SELECT sealed FROM configuration WHERE id = 1) IS ?4)",
+        &[
+            id.into(),
+            media_duplicates::HOLD_PHASE.into(),
+            check,
+            sealed,
+        ],
     )
 }
 
@@ -1843,21 +1938,14 @@ async fn added_notification(
     db: &Db,
     job: &NewJob,
 ) -> Option<worker::D1PreparedStatement> {
-    let id = job.id.as_str();
-    let notification = async {
+    let notification: Result<_> = async {
         let Some(sealed) = config::sealed_current(db).await? else {
             return Ok(None);
         };
         let settings = config::decode(env, Some(sealed.clone()))?;
-        let message = Message::new(Kind::JobAdded, &job.category, &job.name);
-        events::prepare(
-            db,
-            &settings,
-            &sealed,
-            &format!("{id}-added"),
-            &message,
-            Guard::Intake(id),
-        )
+        Ok(prepare_added_notification(
+            db, job, &settings, &sealed, false,
+        ))
     }
     .await;
     notification.unwrap_or_else(|_| {
@@ -1866,11 +1954,42 @@ async fn added_notification(
     })
 }
 
+fn prepare_added_notification(
+    db: &Db,
+    job: &NewJob,
+    settings: &config::Settings,
+    sealed: &str,
+    check_config: bool,
+) -> Option<worker::D1PreparedStatement> {
+    let id = job.id.as_str();
+    let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+    let guard = if check_config {
+        Guard::FencedIntake(id)
+    } else {
+        Guard::Intake(id)
+    };
+    events::prepare(
+        db,
+        settings,
+        sealed,
+        &format!("{id}-added"),
+        &message,
+        guard,
+    )
+    .unwrap_or_else(|_| {
+        observability::note("intake_notification_failed");
+        None
+    })
+}
+
 async fn sort_on_arrival(db: &Db, settings: &config::Settings) -> Result<()> {
     if settings.queue_arrival_sort != QueueSort::Manual {
-        db.sort_queue(
-            settings.queue_arrival_sort,
-            settings.queue_arrival_descending,
+        route_io(
+            Binding::D1,
+            db.sort_queue(
+                settings.queue_arrival_sort,
+                settings.queue_arrival_descending,
+            ),
         )
         .await?;
     }
