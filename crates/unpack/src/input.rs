@@ -65,7 +65,7 @@ struct Cache {
 // Two packed ranges can be live while the decoder fills an R2 multipart part.
 // Bound them separately from the multipart and dictionary buffers.
 pub(crate) fn packed_range(position: u64, size: u64) -> (u64, usize) {
-    const BYTES: u64 = 8 * 1024 * 1024;
+    const BYTES: u64 = 4 * 1024 * 1024;
     let start = position / BYTES * BYTES;
     (start, size.saturating_sub(start).min(BYTES) as usize)
 }
