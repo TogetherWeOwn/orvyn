@@ -460,6 +460,8 @@ let composeAvailable = true;
 let composeCopyStatus = null;
 // When set, the next copied volume is rewritten with its own bytes while it is being copied.
 let composeRewriteSource = false;
+let composeProbeDeleteFailures = 0;
+const composeProbeDeletes = [];
 const composeCalls = [];
 const composeUploads = new Map();
 const composeSecret = randomBytes(18).toString("base64url");
@@ -566,6 +568,14 @@ async function compose(request, url) {
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === `${"b".repeat(32)}.r2.cloudflarestorage.com`) return compose(request, url);
+  if (url.hostname === "compose-probe-delete.example.net") {
+    composeProbeDeletes.push(url.pathname.slice(1));
+    if (composeProbeDeleteFailures > 0) {
+      composeProbeDeleteFailures -= 1;
+      return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "cloudflare-dns.com" && url.searchParams.get("name") === "network-selftest.example.net") {
     const type = url.searchParams.get("type");
     selftestDnsQueries.push(type);
@@ -792,6 +802,7 @@ const inputConfig = {
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
 const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+import { PipelineRunner } from "./build/index.js";
 export { default } from "./entry.mjs";
 export { QueueCoordinator, DictionaryShard, DownloadLane };
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
@@ -810,7 +821,25 @@ const fast = (step) => new Proxy(step, {
   },
 });
 export class DownloadPipeline extends Pipeline {
-  run(event, step) { return super.run(event, fast(step)); }
+  run(event, step) {
+    const staging = new Proxy(this.env.STAGING, {
+      get(bucket, property) {
+        const value = Reflect.get(bucket, property);
+        if (property === "delete") return async (key) => {
+          if (typeof key === "string" && key.startsWith("_staging/compose-probe/")) {
+            const result = await fetch("https://compose-probe-delete.example.net/" + key);
+            if (!result.ok) throw new Error("fixture probe delete failed");
+          }
+          return bucket.delete(key);
+        };
+        return typeof value === "function" && property !== "constructor" ? value.bind(bucket) : value;
+      },
+    });
+    const env = new Proxy(this.env, {
+      get(target, property) { return property === "STAGING" ? staging : Reflect.get(target, property); },
+    });
+    return new PipelineRunner().run(event.payload, env, fast(step));
+  }
 }
 `;
 const controlModules = [
@@ -823,11 +852,13 @@ const logCanaries = [
   inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
 ];
 const observations = [];
+const composeProbeErrors = [];
 let secretLogged = false;
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
     if (/\bref: '[\da-f-]/i.test(message) || /\bref: '[jr]-/.test(message)) observations.push(message);
+    if (message.includes("R2 compose probe cleanup failed")) composeProbeErrors.push(message);
   },
   workers: [
     {
@@ -2709,6 +2740,8 @@ try {
   // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
+  const retryDeleteStart = composeProbeDeletes.length;
+  composeProbeDeleteFailures = 1;
   const composed = await addIndex("Composed archive", spannedIndex(), 0, { pp: "3" });
   const composedResult = await finished(composed);
   assert.equal(spannedFailures, 2, "the composed archive's download resumed after a failure");
@@ -2726,6 +2759,28 @@ try {
   assert.equal((await staging.list({ prefix: `_staging/${composed}-` })).objects.length, 0);
   assert.equal((await bucket.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
   assert.equal((await staging.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
+  const retryDeletes = composeProbeDeletes.slice(retryDeleteStart);
+  assert.equal(retryDeletes.length, 2);
+  assert.equal(retryDeletes[0], retryDeletes[1], "a failed delete retries the same probe");
+  assert.deepEqual(composeProbeErrors, []);
+  // An unresolved delete falls back and logs the exact key that the lifecycle rule can remove.
+  const failedDeleteStart = composeProbeDeletes.length;
+  const cleanupComposeStart = composeCalls.length;
+  const cleanupPar2Start = par2Requests.length;
+  composeProbeDeleteFailures = 2;
+  const cleanupFailed = await addIndex("Probe cleanup failed", spannedIndex("spannedcleanup"), 0, { pp: "3" });
+  const cleanupResult = await finished(cleanupFailed);
+  assert.equal(cleanupResult.status, "Completed", cleanupResult.fail_message);
+  const failedDeletes = composeProbeDeletes.slice(failedDeleteStart);
+  assert.equal(failedDeletes.length, 2);
+  assert.equal(failedDeletes[0], failedDeletes[1]);
+  assert.ok(await staging.head(failedDeletes[0]), "the written probe still needs cleanup");
+  await until(() => composeProbeErrors.some((message) => message.includes(`STAGING for ${failedDeletes[0]}`)));
+  assert.ok(!composeCalls.slice(cleanupComposeStart).includes("create"));
+  assert.ok(par2Requests.slice(cleanupPar2Start).includes("/publish"));
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
+  await staging.delete(failedDeletes[0]);
   // When R2 refuses a composed upload, the stored members are copied part by part instead.
   composeAvailable = false;
   const refusedStart = composeCalls.length;

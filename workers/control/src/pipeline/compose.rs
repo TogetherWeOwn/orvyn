@@ -172,12 +172,9 @@ pub(super) async fn publish(
     }
     // Matching ETags could also come from another bucket holding the same keys: a random probe
     // written through each binding must be what the S3 API sees under the configured name.
-    if !same_bucket(&composer.source, staging).await {
-        worker::console_warn!("R2 S3 staging bucket does not match the binding; copying");
-        return Ok(0);
-    }
-    if !same_bucket(&composer.store, completed).await {
-        worker::console_warn!("R2 S3 completed bucket does not match the binding; copying");
+    if !same_bucket(&composer.source, staging, "STAGING").await
+        || !same_bucket(&composer.store, completed, "COMPLETED").await
+    {
         return Ok(0);
     }
     let target = Opening {
@@ -258,7 +255,7 @@ pub(super) async fn publish(
 /// Whether the S3 API names the bound bucket: the staging bucket the copies read, or the
 /// completed bucket where readers and cleanup look. A random probe written through the
 /// binding must be visible through the S3 API with the same ETag.
-async fn same_bucket(api: &S3Store<WorkerHttp<Direct>>, bound: &R2Store) -> bool {
+async fn same_bucket(api: &S3Store<WorkerHttp<Direct>>, bound: &R2Store, binding: &str) -> bool {
     let mut nonce = [0u8; 16];
     if getrandom::fill(&mut nonce).is_err() {
         return false;
@@ -271,9 +268,17 @@ async fn same_bucket(api: &S3Store<WorkerHttp<Direct>>, bound: &R2Store) -> bool
         Ok(_) => api.head(&probe).await.ok().flatten(),
         Err(_) => None,
     };
-    // Deleted even after a failed put, whose write may have committed.
-    let _ = bound.0.delete(&probe).await;
-    matches!((written, seen), (Ok(Some(written)), Some(etag)) if written.etag() == etag)
+    // A failed put may have committed, and deleting the same key twice is safe.
+    if bound.0.delete(&probe).await.is_err() && bound.0.delete(&probe).await.is_err() {
+        worker::console_error!("R2 compose probe cleanup failed in {binding} for {probe}; copying");
+        return false;
+    }
+    let matched =
+        matches!((written, seen), (Ok(Some(written)), Some(etag)) if written.etag() == etag);
+    if !matched {
+        worker::console_warn!("R2 S3 bucket does not match the {binding} binding; copying");
+    }
+    matched
 }
 
 /// Notes whether R2 refused to open the final object, or to abort an upload an

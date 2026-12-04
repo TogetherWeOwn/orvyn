@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,15 @@ WRITES = [
 
 def mock_command(command, args):
     state = Path(os.environ["MOCK_STATE"])
+    has_r2_keys = any(name in os.environ for name in (
+        "R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY",
+        "compose_s3_access_key_id", "compose_s3_secret_access_key",
+    ))
+    if has_r2_keys and not (command == "jq" and args[:1] == ["-n"]):
+        with (state / "inherited").open("a") as log:
+            log.write(command + "\n")
+    if command in ("dirname", "mktemp", "jq"):
+        os.execv(os.environ[f"MOCK_REAL_{command.upper()}"], [command, *args])
     if command == "git":
         assert args == ["rev-parse", "HEAD"]
         print(SHA)
@@ -58,9 +68,6 @@ def mock_command(command, args):
             raise AssertionError(args)
     elif command == "npm":
         args = args[args.index("wrangler") + 1:]
-        if any(name in os.environ for name in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY")):
-            with (state / "inherited").open("a") as log:
-                log.write(" ".join(args[:3]) + "\n")
         if args[:2] == ["deploy", "--config"] and "--dry-run" in args:
             return
         if args[:2] == ["deployments", "status"]:
@@ -99,7 +106,9 @@ class ProductionAuthorization(unittest.TestCase):
             "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
             "R2_S3_ACCESS_KEY_ID": "mock-key", "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
         }
-        for name in ("gh", "git", "npm"):
+        for name in ("dirname", "mktemp", "jq"):
+            self.env[f"MOCK_REAL_{name.upper()}"] = shutil.which(name)
+        for name in ("gh", "git", "npm", "dirname", "mktemp", "jq"):
             command = self.state / name
             command.write_text(f"#!/usr/bin/env python3\nimport runpy, sys\n"
                                f"runpy.run_path({__file__!r})['mock_command']({name!r}, sys.argv[1:])\n")
@@ -122,7 +131,7 @@ class ProductionAuthorization(unittest.TestCase):
     def test_control_alone_gets_the_composed_publication_credentials(self):
         result = self.run_script("deploy.sh")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.state / "inherited").exists(), "no Wrangler command inherits the credentials")
+        self.assertFalse((self.state / "inherited").exists(), "only the secrets-file jq inherits the credentials")
         delivered = sorted(path.name for path in self.state.glob("secrets-*"))
         self.assertEqual(delivered, ["secrets-control-wrangler.toml"])
         self.assertEqual(json.loads((self.state / delivered[0]).read_text()), {

@@ -630,8 +630,9 @@ member it rechecks each volume's ETag through both APIs and its R2 version, so
 a volume rewritten during the copy, even with the same bytes, is not used.
 After each member, the bound completed bucket must hold it. Add an R2
 lifecycle rule on the staging and completed buckets that deletes
-`_staging/compose-probe/` objects after one day, for probes an interrupted
-invocation could not delete.
+`_staging/compose-probe/` objects after one day, for interrupted invocations or
+failed deletes. Control retries a failed probe delete once. If it still fails,
+control logs the binding and probe key for cleanup and copies the members.
 If the volumes do not match, R2 rejects the credentials, or a member's upload
 fails and is aborted before completion, that member and the rest are copied the
 old way. External S3 destinations always use the decoder.
