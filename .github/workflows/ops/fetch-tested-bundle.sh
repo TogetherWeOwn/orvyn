@@ -34,20 +34,22 @@ if [[ -f $receipt ]] &&
   exit 0
 fi
 
-started=$(gh api "repos/$repo/actions/runs/$run/attempts/$attempt" |
+window=$(gh api "repos/$repo/actions/runs/$run/attempts/$attempt" |
   jq -er --arg sha "$sha" --argjson run "$run" --argjson attempt "$attempt" '
     select(.id == $run and .run_attempt == $attempt and .head_sha == $sha and
       .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main" and
       .status == "completed" and .conclusion == "success")
-    | .run_started_at | fromdateiso8601') ||
+    | [.run_started_at, .updated_at] | map(fromdateiso8601) | @tsv') ||
   { echo 'The requested main CI attempt has not completed successfully' >&2; exit 1; }
+read -r started completed <<< "$window"
 
 metadata=$(gh api "repos/$repo/actions/runs/$run/artifacts?name=workers-$sha&per_page=2" |
   jq -ec --arg repo "$repo" --arg sha "$sha" --argjson run "$run" --argjson attempt "$attempt" \
-      --argjson started "$started" --arg archive "$archive" '
+      --argjson started "$started" --argjson completed "$completed" --arg archive "$archive" '
     [.artifacts[] | select(.name == "workers-\($sha)" and .expired == false and
       .workflow_run.id == $run and .workflow_run.head_sha == $sha and
-      (.created_at | fromdateiso8601) >= $started and (.expires_at | fromdateiso8601) > now and
+      (.created_at | fromdateiso8601 | . >= $started and . <= $completed) and
+      (.expires_at | fromdateiso8601) > now and
       (.digest | test("^sha256:[0-9a-f]{64}$")) and (.id | type == "number" and . > 0))]
     | select(length == 1) | .[0] |
     {repository: $repo, sha: $sha, run: $run, attempt: $attempt, artifact: .id,

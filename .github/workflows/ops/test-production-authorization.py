@@ -32,13 +32,14 @@ def mock_fetch(args, state):
             "id": 456, "run_attempt": int(endpoint.split("/")[-1]), "head_sha": SHA,
             "head_branch": "main", "path": ".github/workflows/ci.yml", "event": "push",
             "status": "in_progress" if mode == "running" else "completed", "conclusion": "success",
-            "run_started_at": "2026-01-01T10:00:00Z",
+            "run_started_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T12:00:00Z",
         }))
     elif "/runs/456/artifacts?" in endpoint:
+        created_at = {"old-attempt": "2026-01-01T09:00:00Z", "later-attempt": "2026-01-01T13:00:00Z"}
         print(json.dumps({"artifacts": [{
             "id": 123, "name": f"workers-{SHA}", "digest": f"sha256:{ARCHIVE_DIGEST}",
             "workflow_run": {"id": 456, "head_sha": SHA}, "expired": False,
-            "created_at": "2026-01-01T09:00:00Z" if mode == "old-attempt" else "2026-01-01T11:00:00Z",
+            "created_at": created_at.get(mode, "2026-01-01T11:00:00Z"),
             "expires_at": "2099-01-01T00:00:00Z",
         }]}))
     elif endpoint == "repos/owner/repo/actions/artifacts/123/zip":
@@ -288,8 +289,8 @@ class ProductionAuthorization(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(archive.read_bytes(), ARCHIVE)
 
-    def test_pending_or_old_attempt_holds_staging(self):
-        for mode, call_count in (("running", 1), ("old-attempt", 2), ("bad-digest", 3)):
+    def test_pending_or_different_attempt_holds_staging(self):
+        for mode, call_count in (("running", 1), ("old-attempt", 2), ("later-attempt", 2), ("bad-digest", 3)):
             with self.subTest(mode=mode):
                 result, calls = self.fetch_bundle(mode, attempt="2")
                 self.assertNotEqual(result.returncode, 0)
