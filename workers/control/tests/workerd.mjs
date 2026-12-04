@@ -707,14 +707,14 @@ async function outbound(request) {
   if (url.hostname === "index.example.net") {
     if (url.pathname === "/replay.xml") {
       const entries = [...replayExtraItems, ...replayItems].map((id) =>
-        `<item><title>${id}</title><guid>${id}</guid><enclosure url="/replay/${id}.nzb"/></item>`);
+        `<item><title>RSS replay ${id}</title><guid>${id}</guid><enclosure url="/replay/${id}.nzb"/></item>`);
       return new Response(`<rss><channel>${entries.join("")}</channel></rss>`);
     }
     if (url.pathname.startsWith("/replay/")) {
       const id = url.pathname.slice("/replay/".length, -".nzb".length);
       replayDownloads.push(id);
       if (id === "fresh") await new Promise((resolve) => { resumeReplayFetch = resolve; });
-      return new Response(index([id]));
+      return new Response(index([`rss-replay-${id}`]));
     }
     if (url.pathname === "/notify-grab.nzb") {
       return new Response(index(["notification-grab"]));
@@ -3097,7 +3097,9 @@ try {
   ]) {
     assert.deepEqual(await replayOutcome.bind(replayKey, digest(id)).first(), { retry_after, outcome });
   }
-  const replayJobs = (await db.prepare("SELECT id FROM jobs WHERE name IN ('fresh','soft','retry')").all()).results;
+  const replayJobs = (await db.prepare(
+    "SELECT id FROM jobs WHERE name IN ('RSS replay fresh', 'RSS replay soft', 'RSS replay retry')",
+  ).all()).results;
   assert.equal(replayJobs.length, 3);
   await api(`/api?mode=queue&name=delete&value=${[grabbed, ...replayJobs.map(({ id }) => id)].join(",")}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
