@@ -316,6 +316,7 @@ fn decode(
         decoder: None,
     });
     let reader = Reader::new(bridge.clone(), sizes)?;
+    reader.set_packed_reads()?;
     let mut input = Packed {
         volumes: reader.volumes().collect(),
         segments: member.packed,

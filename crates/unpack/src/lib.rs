@@ -872,10 +872,15 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
             _ => self.read_now(volume, offset, length).await?,
         };
         if sequential {
+            let range = if self.packed_volumes != 0 {
+                input::packed_range
+            } else {
+                part_range
+            };
             let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
-            // Only whole staging parts prefetch the next one; bounded catalog
-            // probes read smaller ranges and must not fetch ahead.
-            if part_range(offset, size) != (offset, length) {
+            // Only cache refills prefetch the next range. The smaller catalog
+            // probes must stay within their read budget.
+            if range(offset, size) != (offset, length) {
                 return Ok(bytes);
             }
             let mut next = offset + length as u64;
@@ -889,7 +894,7 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                 key = next_key.to_owned();
                 size = next_size;
             }
-            let (start, length) = part_range(next, size);
+            let (start, length) = range(next, size);
             if start == next && length > 0 {
                 let store = self.store;
                 self.ahead = Some(Ahead {

@@ -490,12 +490,14 @@ async fn decode_and_upload(
             async |bytes| {
                 let mut bytes = &bytes[..];
                 while !bytes.is_empty() {
+                    if tail.capacity() == 0 {
+                        tail.reserve_exact(PART_SIZE);
+                    }
                     let count = bytes.len().min(PART_SIZE - tail.len());
                     tail.extend_from_slice(&bytes[..count]);
                     bytes = &bytes[count..];
                     if tail.len() == PART_SIZE {
-                        let part = std::mem::replace(&mut tail, Vec::with_capacity(PART_SIZE));
-                        send_part(&mut parts, &mut pending, part).await?;
+                        send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
                     }
                 }
                 Ok(())

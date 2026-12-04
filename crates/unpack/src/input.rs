@@ -59,6 +59,15 @@ struct Cache {
     ahead: Option<CachedRange>,
     stored: Vec<StoredPart>,
     catalog_budget: Option<(usize, usize)>,
+    packed: bool,
+}
+
+// Two packed ranges can be live while the decoder fills an R2 multipart part.
+// Bound them separately from the multipart and dictionary buffers.
+pub(crate) fn packed_range(position: u64, size: u64) -> (u64, usize) {
+    const BYTES: u64 = 8 * 1024 * 1024;
+    let start = position / BYTES * BYTES;
+    (start, size.saturating_sub(start).min(BYTES) as usize)
 }
 
 impl Cache {
@@ -102,6 +111,8 @@ impl Cache {
             const CATALOG_RANGE: u64 = 64 * 1024;
             let offset = position / CATALOG_RANGE * CATALOG_RANGE;
             (offset, (volume_size - offset).min(CATALOG_RANGE) as usize)
+        } else if self.packed {
+            packed_range(position, volume_size)
         } else {
             part_range(position, volume_size)
         };
@@ -161,6 +172,7 @@ impl Reader {
                     ahead: None,
                     stored: Vec::new(),
                     catalog_budget: None,
+                    packed: false,
                 })),
             }),
             start: 0,
@@ -207,6 +219,15 @@ impl Reader {
             size: range[1] - range[0],
             position: 0,
         })
+    }
+
+    pub(crate) fn set_packed_reads(&self) -> io::Result<()> {
+        self.input
+            .cache
+            .lock()
+            .map_err(|_| io::Error::other("archive range cache poisoned"))?
+            .packed = true;
+        Ok(())
     }
 
     pub(crate) fn volume_offsets(&self) -> &[u64] {
