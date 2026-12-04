@@ -1,6 +1,6 @@
 """Live proof for the test-site sweep: create one throwaway workers.dev test
 site, check it answers, let the sweep delete it, check it is gone. No AI."""
-import json, os, sys, time, urllib.request, uuid
+import json, os, subprocess, sys, time, uuid
 sys.path.insert(0, os.path.dirname(__file__))
 import test_site_sweep as S
 
@@ -18,19 +18,23 @@ body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\nC
 c, b = S.http("PUT", f"{base}/workers/scripts/{name}", tok, body, f"multipart/form-data; boundary={boundary}")
 assert c == 200, f"create worker: {c} {str(b)[:300]}"
 url = f"https://{name}.{sub}.workers.dev/"
+
+
+def answers():
+    probe = subprocess.run(["curl", "--fail", "--silent", "--max-time", "10",
+                            "--max-filesize", "64", url], capture_output=True)
+    return probe.returncode == 0 and probe.stdout == b"test-site ok"
+
+
 try:
     c, b = S.http("POST", f"{base}/workers/scripts/{name}/subdomain", tok,
                   {"enabled": True, "previews_enabled": False})
     assert c == 200, f"enable workers.dev: {c} {str(b)[:300]}"
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=10) as r:
-                if r.read() == b"test-site ok":
-                    print(f"created and reached {url}", flush=True)
-                    break
-        except OSError:
-            pass
+        if answers():
+            print(f"created and reached {url}", flush=True)
+            break
         time.sleep(3)
     else:
         raise SystemExit(f"test site never answered at {url}")
@@ -39,12 +43,9 @@ try:
     assert rc == 0, f"sweep rc {rc}"
     c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
     assert c == 404, f"worker still there after sweep: {c}"
-    for i in range(20):
-        try:
-            with urllib.request.urlopen(url, timeout=10) as r:
-                if r.read() != b"test-site ok":
-                    break
-        except Exception:
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if not answers():
             break
         time.sleep(3)
     else:

@@ -1,7 +1,8 @@
 import datetime as dt, io, contextlib, json, unittest
 import os, runpy
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from subprocess import CompletedProcess
+from unittest.mock import patch
 import test_site_sweep as S
 
 NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
@@ -164,13 +165,12 @@ class SelfTestTransport(unittest.TestCase):
             self.assertIn("--only", args)
             return 0
 
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = b"test-site ok"
+        probes = [CompletedProcess([], 0, stdout=b"test-site ok"), CompletedProcess([], 22)]
         env = {"CLOUDFLARE_API_TOKEN": "", "CLOUDFLARE_ACCOUNT_ID": "test-acct",
                "WORKERS_DEV_SUBDOMAIN": "test-host", "TEST_SITE_PROJECT": "example"}
         script = Path(__file__).resolve().parents[1] / "test_site_selftest.py"
         with patch.dict(os.environ, env), patch.object(S, "http", request), patch.object(S, "main", run_sweep), \
-             patch("urllib.request.urlopen", side_effect=[response, OSError()]), contextlib.redirect_stdout(io.StringIO()):
+             patch("subprocess.run", side_effect=probes), contextlib.redirect_stdout(io.StringIO()):
             runpy.run_path(str(script), run_name="__main__")
 
 
