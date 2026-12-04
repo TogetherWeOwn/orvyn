@@ -114,6 +114,14 @@ class WorkerObservabilityTest(unittest.TestCase):
         self.assertIn("FAIL 3/4", stdout)
         self.assertIn(f"{SCRIPTS[1]}: observability.logs.persist missing", stderr)
 
+    def test_missing_observability_object_fails(self):
+        self.payloads[SCRIPTS[1]]["settings"] = {}
+        code, stdout, stderr = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL 3/4", stdout)
+        self.assertIn(f"{SCRIPTS[1]}: observability.enabled missing", stderr)
+        self.assertIn(f"{SCRIPTS[1]}: observability.traces.persist missing", stderr)
+
     def test_wrong_sampling_rate_fails(self):
         self.payloads[SCRIPTS[2]]["settings"]["observability"]["traces"]["head_sampling_rate"] = 1
         code, stdout, stderr = self.run_check()
@@ -127,6 +135,24 @@ class WorkerObservabilityTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("FAIL 3/4", stdout)
         self.assertIn(f"{SCRIPTS[3]}: serving version release tag {PREVIOUS}, expected {RELEASE}", stderr)
+
+    def test_version_detail_with_wrong_id_fails(self):
+        self.payloads[SCRIPTS[3]][f"versions/{VERSION}"]["id"] = VERSION.replace("2", "3")
+        code, stdout, stderr = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL 3/4", stdout)
+        self.assertIn(f"{SCRIPTS[3]}: version detail does not match the serving version ID", stderr)
+
+    def test_api_failure_on_one_worker_fails_without_exposing_response(self):
+        def request(url, **kwargs):
+            if url.endswith(f"/{SCRIPTS[0]}/settings"):
+                return 200, {}, json.dumps({"success": False, "errors": [{"message": "private details"}]})
+            return self.request(url, **kwargs)
+
+        code, stdout, stderr = self.run_check(request)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL 3/4", stdout)
+        self.assertEqual(stderr, f"{SCRIPTS[0]}: Cloudflare request failed\n")
 
     def test_split_traffic_fails(self):
         versions = self.payloads[SCRIPTS[0]]["deployments"]["deployments"][0]["versions"]

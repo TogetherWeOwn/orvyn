@@ -1345,8 +1345,9 @@ failures with `unattributed` as gaps.
 ### Production Worker observability settings
 
 Use the full commit SHA from the successful protected deployment or the
-recorded rollback and a Cloudflare token with Workers Scripts Read for the
-production account. Run from a checkout that contains the release commit.
+recorded rollback. The `production-authorized` tag is removed after a
+successful rollout. Use a Cloudflare token with Workers Scripts Read for the
+production account and run from a checkout that contains the release commit.
 
 ```sh
 python3 -I ops/prodproof/check_worker_observability.py \
