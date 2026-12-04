@@ -1419,9 +1419,11 @@ impl ArticleSettings {
 }
 
 pub async fn sealed_current(db: &Db) -> Result<Option<String>> {
+    sealed_current_statement(db).first(Some("sealed")).await
+}
+
+pub(crate) fn sealed_current_statement(db: &Db) -> worker::D1PreparedStatement {
     db.prepare("SELECT sealed FROM configuration WHERE id = 1")
-        .first(Some("sealed"))
-        .await
 }
 
 pub async fn current(env: &Env, db: &Db) -> Result<Settings> {

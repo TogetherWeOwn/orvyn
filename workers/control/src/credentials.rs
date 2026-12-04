@@ -70,15 +70,42 @@ fn bootstrap(env: &Env) -> Option<String> {
 
 impl Keys {
     pub async fn load(env: &Env, db: &Db) -> Result<Self> {
-        let records = db
-            .prepare("SELECT scope,digest,previous_digest,previous_until FROM api_credentials")
-            .all()
+        Ok(Self::from_records(
+            env,
+            Self::statement(db).all().await?.results()?,
+        ))
+    }
+
+    pub(crate) async fn load_with_upload_settings(
+        env: &Env,
+        db: &Db,
+    ) -> Result<(Self, Option<String>)> {
+        #[derive(Deserialize)]
+        struct ConfigRow {
+            sealed: String,
+        }
+
+        let [keys, config]: [worker::D1Result; 2] =
+            db.0.batch(vec![
+                Self::statement(db),
+                crate::config::sealed_current_statement(db),
+            ])
             .await?
-            .results()?;
-        Ok(Self {
+            .try_into()
+            .map_err(|_| error("missing credential or configuration results"))?;
+        let sealed = config.results::<ConfigRow>()?.pop().map(|row| row.sealed);
+        Ok((Self::from_records(env, keys.results()?), sealed))
+    }
+
+    fn statement(db: &Db) -> worker::D1PreparedStatement {
+        db.prepare("SELECT scope,digest,previous_digest,previous_until FROM api_credentials")
+    }
+
+    fn from_records(env: &Env, records: Vec<Key>) -> Self {
+        Self {
             bootstrap: bootstrap(env),
             records,
-        })
+        }
     }
 
     fn key(&self, scope: Scope) -> Option<&Key> {

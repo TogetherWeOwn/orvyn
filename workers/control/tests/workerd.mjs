@@ -855,8 +855,31 @@ const inputConfig = {
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
-const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
-export { default } from "./entry.mjs";
+const retryEntry = `import Control, { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+export default class extends Control {
+  fetch(request) {
+    const sealed = request.headers.get("x-fixture-replace-settings");
+    if (sealed === null) return super.fetch(request);
+    const db = this.env.DB;
+    let firstBatch = true;
+    const changing = new Proxy(db, {
+      get(target, property) {
+        if (property === "batch") return async (statements) => {
+          const results = await target.batch(statements);
+          if (firstBatch) {
+            firstBatch = false;
+            await target.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed).run();
+          }
+          return results;
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+      },
+    });
+    const env = Object.assign(Object.create(this.env), { DB: changing });
+    return new Control(this.ctx, env).fetch(request);
+  }
+}
 export { QueueCoordinator, DictionaryShard, DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
@@ -1850,6 +1873,34 @@ try {
     method: "POST", headers: { "X-API-Key": key }, body: index(["gap"]).replace('number="1"', 'number="2"'),
   });
   assert.equal(incomplete.status, 422);
+  const strict = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
+  await api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ ...intakeSettings, allow_incomplete_nzb: true }),
+  });
+  const permissive = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
+  const changingUpload = (sealed) => request("/api?mode=addfile&name=Settings-race.nzb&priority=-2", {
+    method: "POST",
+    headers: { "X-API-Key": key, "x-fixture-replace-settings": sealed },
+    body: index(["settings-race"]).replace('number="1"', 'number="2"'),
+  });
+  const intakeBucket = await mf.getR2Bucket("STAGING", "control");
+  const priorIndexes = new Set((await intakeBucket.list({ prefix: "_indexes/" })).objects.map(({ key }) => key));
+  try {
+    // The first auth batch returns permissive settings, then a stricter policy wins at admission.
+    assert.equal((await changingUpload(strict)).status, 422);
+    assert.equal(await db.prepare("SELECT id FROM jobs WHERE name = 'Settings-race'").first(), null);
+    const { objects } = await intakeBucket.list({ prefix: "_indexes/" });
+    assert.deepEqual(objects.filter(({ key }) => !priorIndexes.has(key)), []);
+    // A cached rejection also rechecks settings when the new policy allows the same index.
+    const accepted = await changingUpload(permissive);
+    const data = await accepted.json();
+    assert.equal(accepted.status, 200, JSON.stringify(data));
+    const id = data.nzo_ids[0];
+    assert.ok(await intakeBucket.head(`_indexes/${id}.nzb`));
+    await arr("queue", { name: "delete", value: id });
+  } finally {
+    await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(strict).run();
+  }
   // Uploads are admitted by the API Worker itself; a malformed index is still refused on the
   // request, before any job row exists, so an *arr client sees the rejection at once.
   const jobsBefore = await db.prepare("SELECT count(*) AS total FROM jobs").first("total");
