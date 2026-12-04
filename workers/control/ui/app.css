@@ -66,16 +66,16 @@ a { color: var(--accent); }
   min-block-size: 4.25rem;
   display: flex;
   align-items: center;
-  gap: 1.5rem;
   padding: .5rem max(1.25rem, calc((100% - 68rem) / 2));
   border-block-end: 1px solid var(--border);
   background: var(--bar);
 }
 .identity { display: flex; align-items: center; gap: .7rem; flex: 1; min-inline-size: 0; font-weight: 720; overflow-wrap: anywhere; }
 .mark { display: grid; place-items: center; flex: 0 0 2.15rem; block-size: 2.15rem; background: var(--accent); color: var(--accent-ink); border-radius: .6rem; font-size: 1.25rem; }
-nav { display: flex; gap: .25rem; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; margin-block-end: 1.25rem; }
 nav a { padding: .6rem .85rem; border-radius: .5rem; text-decoration: none; color: var(--muted); }
 nav a:hover, nav a[aria-current] { background: var(--surface-bright); color: var(--text); }
+#lock { margin-inline-start: auto; }
 main { margin-inline: auto; max-inline-size: 71rem; padding: 2.1rem 1.5rem 4rem; }
 [data-wide] main { max-inline-size: none; }
 [data-wide] .topbar { padding-inline: 1.5rem; }
@@ -172,8 +172,7 @@ button.compact { min-block-size: 2.4rem; padding: .35rem .58rem; font-size: .86r
   .actions .phone-label { flex-basis: 100%; }
 }
 @media (max-width: 42rem) {
-  .topbar { gap: .55rem; flex-wrap: wrap; padding: .55rem 1rem; }
-  nav { order: 1; inline-size: 100%; }
+  .topbar { padding: .55rem 1rem; }
   nav a { display: flex; align-items: center; padding-inline: .65rem; }
   main { padding: 1.35rem 1rem 3rem; }
   .metrics div { padding: .65rem .6rem; }
@@ -184,7 +183,6 @@ button.compact { min-block-size: 2.4rem; padding: .35rem .58rem; font-size: .86r
   button.compact, nav a { min-block-size: 3rem; }
 }
 
-nav { flex-wrap: wrap; }
 .actions { flex-wrap: wrap; }
 #speed-form, #job-edit-form, .schedule-heading, .sample { margin-block-start: .85rem; }
 .benchmark-metrics { grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); }

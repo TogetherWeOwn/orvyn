@@ -170,11 +170,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             }
             path => {
                 if let Some((asset, cache_control)) = ui_assets::route(path) {
-                    let mut response = Response::ok(asset.body())?;
-                    let headers = response.headers_mut();
-                    headers.set("content-type", asset.content_type())?;
-                    headers.set("cache-control", cache_control)?;
-                    return Ok(response);
+                    return dashboard_asset(&req, env, asset, cache_control).await;
                 }
             }
         }
@@ -340,6 +336,41 @@ fn dashboard(req: &Request, env: &Env) -> Result<Response> {
     )?;
     headers.set("etag", &etag)?;
     headers.set("cache-control", ui_assets::REVALIDATE)?;
+    Ok(response)
+}
+
+async fn dashboard_asset(
+    req: &Request,
+    env: &Env,
+    asset: ui_assets::Asset,
+    cache_control: &str,
+) -> Result<Response> {
+    let cacheable = cache_control != ui_assets::UNCACHEABLE;
+    let etag = format!("\"{}\"", asset.fingerprint());
+    let if_none_match = req.headers().get("if-none-match")?;
+    let mut response = if cacheable && ui_assets::not_modified(if_none_match.as_deref(), &etag) {
+        Response::empty()?.with_status(304)
+    } else if let Ok(assets) = env.service("UI_ASSETS") {
+        // The binding addresses this version's files and uses Cloudflare's static asset cache.
+        // Keep request headers, including the Access assertion, out of the asset subrequest.
+        match assets.fetch(asset.source_url(), None).await {
+            Ok(response) if response.status_code() == 200 => {
+                let headers = response.headers().clone();
+                response.with_headers(headers)
+            }
+            _ => Response::ok(asset.body())?,
+        }
+    } else {
+        Response::ok(asset.body())?
+    };
+    let headers = response.headers_mut();
+    headers.set("content-type", asset.content_type())?;
+    headers.set("cache-control", cache_control)?;
+    if cacheable {
+        headers.set("etag", &etag)?;
+    } else {
+        headers.delete("etag")?;
+    }
     Ok(response)
 }
 
