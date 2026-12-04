@@ -351,6 +351,9 @@ enum Verified {
         unchecked_archives: Vec<Artifact>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         verified: Vec<Artifact>,
+        /// PAR2 files kept for publication, which are never archive volumes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained: Vec<Artifact>,
     },
     NeedRecovery {
         blocks: usize,
@@ -1508,18 +1511,21 @@ impl Pipeline {
                 Ok(Verified::Fallback {
                     unchecked_archives: files.into_values().chain(retained).collect(),
                     verified: Vec::new(),
+                    retained: Vec::new(),
                 })
             } else {
                 let (verified, unchecked): (Vec<_>, Vec<_>) = files
                     .into_values()
                     .partition(|artifact| covered.contains(&artifact.name));
-                let verified = verified.into_iter().chain(retained).collect();
                 if unchecked.is_empty() {
-                    Ok(Verified::Files(verified))
+                    Ok(Verified::Files(
+                        verified.into_iter().chain(retained).collect(),
+                    ))
                 } else {
                     Ok(Verified::Fallback {
                         unchecked_archives: unchecked,
                         verified,
+                        retained,
                     })
                 }
             }
@@ -2114,7 +2120,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     // At pp=1, the staged objects a PAR2 set verified: an archive whose volumes are all
     // verified skips the archive check. Objects, not names, as a retained index may share
     // a name with a download.
-    let (files, verify_only, covered) = if pp == 0 {
+    let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
@@ -2123,7 +2129,12 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        (std::mem::take(&mut state.artifacts), false, BTreeSet::new())
+        (
+            std::mem::take(&mut state.artifacts),
+            false,
+            BTreeSet::new(),
+            Vec::new(),
+        )
     } else {
         let parity_hints = Rc::new(if deferred.is_empty() {
             BTreeMap::new()
@@ -2182,10 +2193,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 return Ok(cancelled);
             };
             let (blocks, group) = match verified {
-                Verified::Files(files) => break (files, false, BTreeSet::new()),
+                Verified::Files(files) => break (files, false, BTreeSet::new(), Vec::new()),
                 Verified::Fallback {
                     mut unchecked_archives,
                     verified,
+                    retained,
                 } => {
                     let covered = verified
                         .iter()
@@ -2193,9 +2205,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         .collect::<BTreeSet<_>>();
                     unchecked_archives.extend(verified);
                     if pp == 1 {
-                        break (unchecked_archives, true, covered);
+                        // Retained PAR2 files skip archive grouping.
+                        break (unchecked_archives, true, covered, retained);
                     }
-                    break (unchecked_archives, false, BTreeSet::new());
+                    unchecked_archives.extend(retained);
+                    break (unchecked_archives, false, BTreeSet::new(), Vec::new());
                 }
                 Verified::NeedRecovery {
                     blocks,
@@ -2286,6 +2300,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     };
     let (mut archives, mut singles) = if pp >= 2 || verify_only {
         let (archives, mut singles, ambiguous) = group_volumes(files);
+        singles.extend(retained);
         let mut unordered = false;
         for (format, volumes) in ambiguous {
             // A format the policy leaves packed passes through as files, as on any group.
@@ -2795,6 +2810,13 @@ fn same_archive(left: &Archive, right: &Archive) -> bool {
 
 /// Early publication needs a job whose files are all PAR2 files or volumes of planned
 /// archives, so the verified file set cannot add standalone files or regroup volumes.
+/// Whether two names claim one output: equal ignoring ASCII case, or one archive volume.
+fn same_slot(left: &str, right: &str) -> bool {
+    let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
+    left == right
+        || archive_volume(&left).is_some_and(|volume| archive_volume(&right) == Some(volume))
+}
+
 /// Whether a PAR2 set verified every one of these staged files.
 fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bool {
     volumes
@@ -3497,7 +3519,9 @@ async fn match_parity_names(
         }
         if let [old] = names.as_slice() {
             // A file an earlier set describes keeps its name; this set gets its own copy.
-            if earlier.contains(old) {
+            // A copy whose name claims the same output or archive volume as the original
+            // would conflict with it, so that file takes the new name as before.
+            if earlier.contains(old) && !same_slot(old, target) {
                 let mut artifact = files[old].clone();
                 artifact.name = target.into();
                 files.insert(artifact.name.clone(), artifact);

@@ -102,6 +102,11 @@ parts.set("<alias-obfuscated>", ["obfuscated.bin", aliasY]);
 parts.set("<alias-a2-par2>", ["a2.par2", par2Index([["a2.bin", aliasX]])]);
 parts.set("<alias-b2-par2>", ["b2.par2", par2Index([["b2.bin", aliasX], ["obfuscated.bin", aliasY]])]);
 parts.set("<alias-c2-par2>", ["c2.par2", par2Index([["b2.bin", aliasX], ["c2.bin", aliasY]])]);
+// pack.par2 sorts before pack-upper.par2 by set ID; both describe the one downloaded ZIP.
+const casePack = storedZip([["inside.txt", "aliased archive 1"]]);
+parts.set("<case-pack>", ["pack.zip", casePack]);
+parts.set("<case-pack-par2>", ["pack.par2", par2Index([["pack.zip", casePack]])]);
+parts.set("<case-upper-par2>", ["pack-upper.par2", par2Index([["Pack.zip", casePack]])]);
 parts.set("<alias-par2>", ["alias.par2", par2Index([["bundle.7z", Buffer.from("first volume")]])]);
 parts.set("<feed-sized>", ["sized.txt", Buffer.from("feed payload")]);
 parts.set("<following>", ["following.txt", empty]);
@@ -2999,6 +3004,13 @@ try {
     [`tv/Same volume packed-${packedVolume}/bundle.7z`, `tv/Same volume packed-${packedVolume}/bundle.7z.000`]);
   settings.output = { ...settings.output, unpack_7z: true };
   await saveSettings();
+  // A later set naming the verified pack.zip as Pack.zip takes it over rather than adding a
+  // second claimant to the volume, so the archive still extracts.
+  const caseAlias = await add("Case alias archive", ["case-pack-par2", "case-upper-par2", "case-pack"], 0, "", { pp: "3" });
+  const caseAliasResult = await finished(caseAlias);
+  assert.equal(caseAliasResult.status, "Completed", caseAliasResult.fail_message);
+  const caseOutputs = (await bucket.list({ prefix: `tv/Case alias archive-${caseAlias}/` })).objects.map(({ key }) => key);
+  assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
   assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
   assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));
@@ -3269,7 +3281,16 @@ try {
     { pp: "1" });
   const indexAliasResult = await finished(indexAlias);
   assert.equal(indexAliasResult.status, "Failed", "the damaged split.z01 is not published");
+  assert.match(indexAliasResult.fail_message, /checksum/i);
   assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}/` })).objects.length, 0);
+  // Retained PAR2 files stay out of archive grouping, so the healthy archive passes.
+  const healthyAlias = await add("Retained index beside volume", ["split-first", "split-last", "split-index-alias"], 0, "",
+    { pp: "1" });
+  const healthyAliasResult = await finished(healthyAlias);
+  assert.equal(healthyAliasResult.status, "Completed", healthyAliasResult.fail_message);
+  const healthyBodies = await Promise.all((await bucket.list({ prefix: `tv/Retained index beside volume-${healthyAlias}/` }))
+    .objects.map(async ({ key }) => Buffer.from(await (await bucket.get(key)).arrayBuffer())));
+  for (const [, body] of splitVolumes) assert.ok(healthyBodies.some((published) => published.equals(body)));
 
   settings.output = { ...defaults };
   await saveSettings();
