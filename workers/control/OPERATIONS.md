@@ -320,6 +320,15 @@ and requested only when it is missing, does not match its key, or has less than
 week. `<label>.<zone>` and every name under it are reserved for prodproof: no
 other ACME client may request certificates for them, because a run removes the
 challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`.
+
+The grouped fetch proof can set `PROVIDER_LANE_SOCKET=1`,
+`PROVIDER_SHARD_ZONE=<label>.<zone>` and `DOWNLOAD_LANES=4` on Control. The
+option applies to the temporary proof host when it is the only enabled provider,
+its connection cap is four and its quota is disabled. Run it within the
+acceptance harness's exclusive proof window. Each lane holds one connection
+and reads and stages its data directly. Keep the fixture provider and the
+lane count fixed while that proof runs so file retries keep the same slots.
+
 `--transport socks5` also starts an authenticated SOCKS5 relay on the config's
 `socks_port` (default origin port + 1), opens a second firewall rule for it, and
 points the fixture provider at the origin through that relay. The relay accepts

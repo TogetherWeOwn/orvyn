@@ -36,6 +36,7 @@ mod compose;
 mod direct;
 mod failed;
 mod join;
+mod lane_plan;
 mod nested;
 mod publication;
 mod rar5;
@@ -182,18 +183,20 @@ struct StepRequest {
     /// Download lanes running at once, which split the bandwidth caps. Zero means one.
     #[serde(default)]
     share: u32,
+    #[serde(default)]
+    local_provider: bool,
 }
 
 impl StepRequest {
-    /// Splits a grouped step into whole-file requests for its first `lanes` files. Each lane
+    /// Splits a grouped step into whole-file requests for its first `files` files. Each lane
     /// keeps the step's limits and paces to its share of the bandwidth caps. Lanes report job
     /// progress from the step's starting offset, so concurrent files never count the bytes
     /// of files still downloading before them.
-    fn lanes(&self, lanes: usize) -> Vec<StepRequest> {
+    fn lanes(&self, lanes: usize, files: usize) -> Vec<StepRequest> {
         let start = self.files.first().map_or(0, |file| file.1);
         self.files
             .iter()
-            .take(lanes)
+            .take(files)
             .map(|&(index, _, bytes)| StepRequest {
                 files: vec![(index, start, bytes)],
                 open: self.open.clone().filter(|open| open.index == index),
@@ -202,6 +205,7 @@ impl StepRequest {
                 damage_check: self.damage_check,
                 missing_allowance: self.missing_allowance,
                 share: lanes as u32,
+                local_provider: false,
             })
             .collect()
     }
@@ -711,7 +715,12 @@ impl Pipeline {
                         file.next..end,
                         (&scope, &mut file.upload),
                         (file.cursor.clone(), prior, file.digest.clone()),
-                        (concurrent, download_only, request.share),
+                        (
+                            concurrent,
+                            download_only,
+                            request.share,
+                            request.local_provider,
+                        ),
                         stored,
                     )
                     .await?;
@@ -896,7 +905,7 @@ impl Pipeline {
         parts: std::ops::Range<u16>,
         multipart: (&str, &mut String),
         (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
-        (concurrent, download_only, share): (bool, bool, u32),
+        (concurrent, download_only, share, local_provider): (bool, bool, u32, bool),
         stored: Option<DownloadCheckpoint<'static>>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
@@ -934,8 +943,10 @@ impl Pipeline {
             file,
             settings,
             (receipt.cursor.clone(), prior, receipt.digest.clone()),
-            (concurrent, share),
+            (concurrent, share, local_provider),
         )?;
+        let lane_reads_here =
+            local_provider && download::lane_provider(&self.env, &settings.servers).is_some();
         let name: String = subject_filename(&file.subject)
             .unwrap_or(&file.subject)
             .chars()
@@ -994,12 +1005,13 @@ impl Pipeline {
                     if upload.is_empty() {
                         *upload = self.open_upload(context, scope).await?;
                     }
+                    let bytes = body.len() as u64;
                     let etag = context
                         .store
-                        .upload_part(&key, upload.as_str(), part, &body)
+                        .upload_owned_part(&key, upload.as_str(), part, body)
                         .await
                         .map_err(storage_error)?;
-                    crate::meter::processed(body.len() as u64);
+                    crate::meter::processed(bytes);
                     Some(etag)
                 };
                 if part == parts.start {
@@ -1042,10 +1054,10 @@ impl Pipeline {
                 commit.await?;
                 break;
             }
-            // Lanes already run files side by side and may share an isolate, so only a serial
-            // step holds a second part in memory. Both halves settle before an error returns, so
-            // no issued part upload outlives this attempt and races its retry.
-            fetched = Some(if share > 1 {
+            // Grouped work can overlap after a part's buffer is handed off to R2. The first
+            // part can still hold its bytes while waiting for an upload ID.
+            // Both halves settle before an error returns so a retry never races a part upload.
+            fetched = Some(if share > 1 && (!lane_reads_here || part == 1) {
                 commit.await?;
                 download.part(more_parts(part + 1)).await?
             } else {
@@ -2026,6 +2038,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let output_planning = sizes.first().is_some_and(|file| file.output_planning);
     let direct_destination = pp == 3 && sizes.first().is_some_and(|file| file.direct_destination);
     let settings = config::snapshot(&pipeline.env, &db, &pipeline.id).await?;
+    let lane_provider = download::lane_provider(&pipeline.env, &settings.servers)
+        .map(|server| Rc::<str>::from(server.host_key()));
     let policy = settings.output;
     let keep_parity = output_planning && policy.keep_parity;
     let all_plans = if pp >= 2 && (!output_planning || policy.direct_unpack) {
@@ -2115,6 +2129,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 abort_download_only: early_recovery && pp == 0,
                 completion: &mut completion,
                 pause_after,
+                lane_provider: lane_provider.clone(),
             },
         )
         .await;
@@ -2307,6 +2322,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     abort_download_only: false,
                     completion: &mut Completion::new(0, 0),
                     pause_after: BTreeMap::new(),
+                    lane_provider: lane_provider.clone(),
                 },
             )
             .await?
@@ -2930,6 +2946,7 @@ struct Batch<'a> {
     abort_download_only: bool,
     completion: &'a mut Completion,
     pause_after: BTreeMap<usize, futures_channel::oneshot::Receiver<()>>,
+    lane_provider: Option<Rc<str>>,
 }
 
 struct Completion {
@@ -2982,7 +2999,14 @@ async fn download_batch(
         abort_download_only,
         completion,
         mut pause_after,
+        lane_provider,
     } = batch;
+    let available_lanes = pipeline.lane_count(lane_provider.is_some());
+    let proof_slots = lane_provider.filter(|_| available_lanes > 1).map(|host| {
+        let sizes = order.iter().map(|&file| files[file].bytes);
+        let slots = Rc::<[usize]>::from(lane_plan::slots(sizes, available_lanes));
+        (host, slots)
+    });
     let mut position = 0;
     let mut open: Option<OpenFile> = None;
     while position < order.len() {
@@ -3000,6 +3024,7 @@ async fn download_batch(
                 .then(|| check_after.saturating_sub(damaged_bytes)),
             missing_allowance: completion.remaining(),
             share: 1,
+            local_provider: false,
         };
         let mut offset = state.offset;
         for &index in &order[position..] {
@@ -3017,20 +3042,32 @@ async fn download_batch(
         let part = request.open.as_ref().map_or(1, |file| file.next);
         // After the first damaged file the job downloads serially, so each recovery capacity
         // check runs before any later file starts, as early recovery expects.
-        let lanes = if grouped && request.files.len() > 1 && damaged_bytes == 0 {
-            pipeline.lane_count()
+        let lanes = if grouped
+            && (request.files.len() > 1 || proof_slots.is_some())
+            && damaged_bytes == 0
+        {
+            available_lanes
         } else {
             1
         };
         // Low limits and scheduled pauses can extend the wall time of a multipart step. The
         // name is the same with lanes, so an instance started before them replays its steps.
         let name = format!("download from file {first} part {part}");
-        let lane_requests = (lanes > 1).then(|| request.lanes(lanes));
+        let lane_requests = (lanes > 1).then(|| {
+            let files = if proof_slots.is_some() {
+                request.files.len()
+            } else {
+                lanes
+            };
+            request.lanes(lanes, files)
+        });
         let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
+            let proof_slots = proof_slots.clone();
             move || {
                 let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
                 let lane_requests = lane_requests.clone();
+                let proof_slots = proof_slots.clone();
                 async move {
                     // A speed limit or pause keeps the step serial, so waves stay paced.
                     let paced = match &lane_requests {
@@ -3040,7 +3077,15 @@ async fn download_batch(
                     match lane_requests {
                         Some(requests) if !paced => {
                             pipeline
-                                .download_lanes(requests, &ready, abort_download_only)
+                                .download_lanes(
+                                    requests,
+                                    &ready,
+                                    abort_download_only,
+                                    proof_slots
+                                        .as_ref()
+                                        .map(|(host, slots)| (host.as_ref(), &slots[position..])),
+                                    lanes,
+                                )
                                 .await
                         }
                         _ => {
@@ -3132,17 +3177,22 @@ async fn download_batch(
 impl Pipeline {
     /// Lanes available to a grouped download step: one without the lane binding. The optional
     /// `DOWNLOAD_LANES` var lowers the count; `1` turns lanes off without a code rollback.
-    fn lane_count(&self) -> usize {
+    fn lane_count(&self, local_provider: bool) -> usize {
         let bound = worker::js_sys::Reflect::get(&self.env, &"LANES".into())
             .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null());
         if !bound {
             return 1;
         }
+        let max = if local_provider {
+            download::PROOF_CONNECTIONS
+        } else {
+            DOWNLOAD_LANES
+        };
         self.env
             .var("DOWNLOAD_LANES")
             .ok()
             .and_then(|value| value.to_string().parse::<usize>().ok())
-            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, DOWNLOAD_LANES))
+            .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, max))
     }
 
     /// Downloads each request's file in its own lane object and joins the receipts. Lanes are
@@ -3153,6 +3203,8 @@ impl Pipeline {
         requests: Vec<StepRequest>,
         ready: &direct::Ready,
         download_only: bool,
+        proof_slots: Option<(&str, &[usize])>,
+        lanes: usize,
     ) -> Result<Option<StepReceipt>> {
         let namespace = self.env.durable_object("LANES")?;
         let hint = crate::runtime::placement_hint(&self.env);
@@ -3193,14 +3245,18 @@ impl Pipeline {
             }
             signalled.set((next, missing, stopped));
         };
-        let calls = requests.into_iter().enumerate().map(|(slot, request)| {
+        let call = |position: usize, slot: usize, mut request: StepRequest| {
             let (namespace, results, advance) = (&namespace, &results, &advance);
             async move {
                 let result = async {
-                    // One object per file, so a retried step reaches the same lane and waits
-                    // for any earlier attempt on that file to finish.
-                    let file = request.files.first().map_or(slot, |file| file.0);
-                    let name = format!("{}-f{file}", self.id);
+                    // A retry reaches the same object and waits for any earlier attempt on
+                    // that file. Proof files use their fixed slot in the full download order.
+                    let file = request.files.first().map_or(position, |file| file.0);
+                    let name = match proof_slots {
+                        Some((host, _)) => format!("provider/{host}/{slot}"),
+                        None => format!("{}-f{file}", self.id),
+                    };
+                    request.local_provider = proof_slots.is_some();
                     let body = serde_json::to_string(&LaneRequest {
                         job: self.id.clone(),
                         request,
@@ -3230,8 +3286,24 @@ impl Pipeline {
                     }
                 }
                 .await;
-                results.borrow_mut()[slot] = Some(result);
+                results.borrow_mut()[position] = Some(result);
                 advance();
+            }
+        };
+        let calls = (0..lanes).map(|slot| {
+            let (call, requests, signalled) = (&call, &requests, &signalled);
+            async move {
+                for (position, request) in requests.iter().enumerate() {
+                    if proof_slots.map_or(position, |(_, slots)| slots[position]) != slot {
+                        continue;
+                    }
+                    // Finish initial peers even if an earlier peer returned immediately.
+                    // Beyond those peers only start a file while ordered receipts can advance.
+                    if position >= lanes && signalled.get().2 {
+                        break;
+                    }
+                    call(position, slot, request.clone()).await;
+                }
             }
         });
         // Every lane runs to its end before the step returns, so none outlives the step.
@@ -3242,7 +3314,10 @@ impl Pipeline {
         // error cannot replace the completion-threshold failure.
         let mut receipts = Vec::new();
         let mut missing = 0;
-        for result in results.into_inner().into_iter().flatten() {
+        for result in results.into_inner() {
+            let Some(result) = result else {
+                break;
+            };
             let Some(receipt) = result? else {
                 // A cancelled job ends its lanes without a receipt.
                 return Ok(None);
@@ -3290,13 +3365,31 @@ enum LaneReply {
     Failed(String),
 }
 
-/// Runs one file of a grouped download step in its own invocation. A lane holds no state;
-/// progress lives in the job's D1 checkpoints and staged uploads. Each file has its own lane.
+/// Runs one file of a grouped download step in its own invocation. Progress lives in the
+/// job's D1 checkpoints and staged uploads. A retry of the file uses the same lane object.
 #[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
 pub struct DownloadLane {
     env: Env,
     /// One download at a time per file, so a retry never writes beside a stale attempt.
     busy: futures_util::lock::Mutex<()>,
+}
+
+#[cfg(not(feature = "articles-worker"))]
+async fn proof_lane_permit() -> futures_util::lock::OwnedMutexGuard<()> {
+    use std::sync::Arc;
+
+    use futures_util::lock::Mutex;
+
+    // Two co-located proof lanes fit their bounded article wave and both multipart buffers
+    // into the isolate. Additional lanes wait while keeping their own file ordering lock.
+    thread_local! {
+        static PERMITS: [Arc<Mutex<()>>; 2] = std::array::from_fn(|_| Arc::new(Mutex::new(())));
+    }
+
+    let [first, second] = PERMITS.with(Clone::clone);
+    match select(first.lock_owned(), second.lock_owned()).await {
+        Either::Left((permit, _)) | Either::Right((permit, _)) => permit,
+    }
 }
 
 #[cfg(not(feature = "articles-worker"))]
@@ -3317,6 +3410,11 @@ impl worker::DurableObject for DownloadLane {
                 .await
                 .map_err(|_| error("invalid download lane request"))?;
             let _busy = self.busy.lock().await;
+            let _proof_permit = if lane.request.local_provider {
+                Some(proof_lane_permit().await)
+            } else {
+                None
+            };
             let files = lane.request.files.iter().map(|file| file.0 + 1).max();
             let ready = direct::Ready::new(files.unwrap_or_default());
             let pipeline = Pipeline {

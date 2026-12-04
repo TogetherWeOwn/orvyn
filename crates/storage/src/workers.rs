@@ -19,6 +19,23 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
+    /// Uploads a part whose buffer can be released when it is handed to the runtime.
+    pub async fn upload_owned_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        let error = backend("upload R2 part");
+        let upload = self
+            .0
+            .resume_multipart_upload(key, upload_id)
+            .map_err(error)?;
+        let part = upload.upload_part(number, bytes).await.map_err(error)?;
+        Ok(part.etag())
+    }
+
     /// Writes a whole object in one request, for data that fits in a single part.
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
         self.0
@@ -130,16 +147,8 @@ impl MultipartStore for R2Store {
         number: u16,
         bytes: &[u8],
     ) -> Result<String> {
-        let error = backend("upload R2 part");
-        let upload = self
-            .0
-            .resume_multipart_upload(key, upload_id)
-            .map_err(error)?;
-        let part = upload
-            .upload_part(number, bytes.to_vec())
+        self.upload_owned_part(key, upload_id, number, bytes.to_vec())
             .await
-            .map_err(error)?;
-        Ok(part.etag())
     }
 
     async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
