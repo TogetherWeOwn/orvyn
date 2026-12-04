@@ -3174,7 +3174,8 @@ try {
   assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
   assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
-  assert.ok(earlyReceipt.totals.steps <= 8, JSON.stringify(earlyReceipt));
+  assert.equal(earlyReceipt.stages.fetch.steps, 4, "each archive and index uses one fetch step");
+  assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 5, JSON.stringify(earlyReceipt));
   // The pipeline announces its exit, so the job finishes without waiting for a queue tick.
   const lastStage = Math.max(...Object.values(earlyReceipt.stages).map(({ last_ms }) => last_ms));
   assert.ok(earlyReceipt.finished_ms - lastStage < 1_000, JSON.stringify(earlyReceipt));
