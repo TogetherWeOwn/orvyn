@@ -70,6 +70,8 @@ pub enum Command {
         minutes: u32,
     },
     Wake,
+    /// Sent by a retiring object. Only the object configured to take over may accept it.
+    WakeCurrent,
     PollFeeds,
     ScanInbox,
     ReconcileOrphans {
@@ -164,6 +166,9 @@ pub struct QueueCoordinator {
     settling: std::cell::RefCell<Option<(String, u64)>>,
     /// Set by a tick that left follow-up work (finalized job, cleanup pages) for the next one.
     soon: Cell<bool>,
+    /// Set once this instance has passed its handover fence. A deploy, including a change of
+    /// `PLACEMENT_HINT`, starts a new instance, which checks the fence again.
+    handed_over: Cell<bool>,
 }
 
 #[cfg(not(feature = "articles-worker"))]
@@ -176,6 +181,7 @@ impl worker::DurableObject for QueueCoordinator {
             orphan_mutation: futures_util::lock::Mutex::new(()),
             settling: std::cell::RefCell::new(None),
             soon: Cell::new(false),
+            handed_over: Cell::new(false),
         }
     }
 
@@ -202,6 +208,9 @@ impl QueueCoordinator {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
+        if matches!(command, Command::WakeCurrent) && !self.current()? {
+            return Response::from_json(&false);
+        }
         let db = Db::new(&self.env)?;
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
@@ -225,7 +234,7 @@ impl QueueCoordinator {
                 "UPDATE queue_control SET paused = 1, pause_until = unixepoch() + ? WHERE id = 1",
                 &[(minutes * 60).into()],
             )?.run().await?)?,
-            Command::Wake => true,
+            Command::Wake | Command::WakeCurrent => true,
             Command::PollFeeds => {
                 db.prepare("UPDATE feed_poll SET next_poll = 0")
                     .run()
@@ -361,14 +370,121 @@ impl QueueCoordinator {
         Response::from_json(&changed)
     }
 
+    /// Whether this object is the deployment's coordinator. An object left under an earlier
+    /// name, such as one created before `PLACEMENT_HINT` was set, is not.
+    #[cfg(not(feature = "articles-worker"))]
+    fn current(&self) -> Result<bool> {
+        let namespace = self.env.durable_object("QUEUE")?;
+        let current = namespace.id_from_name(&coordinator_name(&self.env))?;
+        Ok(current == self.state.id())
+    }
+
+    /// Waits for version propagation and for the outgoing object's alarm to acknowledge
+    /// retirement. The acknowledgement also drains the old tick before this one can start
+    /// touching shared staging keys. The first placed coordinator inherits the legacy name
+    /// as its predecessor even when no earlier version wrote a handover record.
+    #[cfg(not(feature = "articles-worker"))]
+    async fn handover_delay(&self, db: &Db, retry: Duration) -> Result<Option<Duration>> {
+        if self.handed_over.get() {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct Claim {
+            age: f64,
+            previous_coordinator: Option<String>,
+        }
+        let name = coordinator_name(&self.env);
+        // SET expressions read the row as it was before this update.
+        let claim: Claim = db
+            .sql(
+                "UPDATE queue_control SET
+                    coordinator_since = CASE WHEN coordinator = ?1 THEN coordinator_since
+                        WHEN coordinator IS NULL AND ?1 = ?2 THEN 0 ELSE unixepoch() END,
+                    previous_coordinator = CASE WHEN coordinator = ?1 THEN previous_coordinator
+                        WHEN coordinator IS NULL AND ?1 = ?2 THEN NULL
+                        ELSE coalesce(coordinator, ?2) END,
+                    coordinator = ?1
+                 WHERE id = 1
+                 RETURNING unixepoch() - coordinator_since AS age, previous_coordinator",
+                &[name.as_str().into(), LEGACY_NAME.into()],
+            )?
+            .first(None)
+            .await?
+            .ok_or_else(|| error("missing queue control"))?;
+        let fence = crate::runtime::poll_interval(&self.env, HANDOVER_FENCE).as_secs_f64();
+        if claim.age < fence {
+            let remaining = Duration::from_secs_f64(fence - claim.age);
+            return Ok(Some(remaining.max(Duration::from_millis(100))));
+        }
+        if let Some(previous) = claim.previous_coordinator {
+            // The previous object clears the record itself once it has retired; until then it
+            // is woken again on every tick.
+            if command_to::<bool>(&self.env, &previous, None, Command::Wake)
+                .await
+                .is_err()
+            {
+                observability::note("queue_predecessor_wake_failed");
+            }
+            return Ok(Some(retry));
+        }
+        self.handed_over.set(true);
+        Ok(None)
+    }
+
+    /// Clears the handover record when it names this object, after its alarm is gone, so the
+    /// record shows that the previous coordinator has stopped.
+    #[cfg(not(feature = "articles-worker"))]
+    async fn acknowledge_retirement(&self) -> Result<()> {
+        let db = Db::new(&self.env)?;
+        let current = coordinator_name(&self.env);
+        let previous: Option<String> = db
+            .sql(
+                "SELECT previous_coordinator FROM queue_control
+                 WHERE id = 1 AND coordinator = ?1 AND previous_coordinator IS NOT NULL",
+                &[current.as_str().into()],
+            )?
+            .first(Some("previous_coordinator"))
+            .await?;
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let namespace = self.env.durable_object("QUEUE")?;
+        if namespace.id_from_name(&previous)? == self.state.id() {
+            db.sql(
+                "UPDATE queue_control SET previous_coordinator = NULL
+                 WHERE id = 1 AND coordinator = ?1 AND previous_coordinator = ?2",
+                &[current.as_str().into(), previous.as_str().into()],
+            )?
+            .run()
+            .await?;
+        }
+        Ok(())
+    }
+
     #[cfg(not(feature = "articles-worker"))]
     async fn run_alarm(&self) -> Result<Response> {
+        let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
+        if !self.current()? {
+            // During a rollback the recipient can still be on the preceding configuration.
+            // Retry locally until it accepts the wake as the current object.
+            if !matches!(command(&self.env, Command::WakeCurrent).await, Ok(true)) {
+                self.wake(tick).await?;
+                return Response::ok("handover");
+            }
+            self.state.storage().delete_alarm().await?;
+            self.acknowledge_retirement().await?;
+            observability::note("queue_coordinator_retired");
+            return Response::ok("retired");
+        }
         let db = Db::new(&self.env)?;
+        if let Some(delay) = self.handover_delay(&db, tick).await? {
+            self.wake(delay).await?;
+            return Response::ok("handover");
+        }
         if let Some(delay) = self.settle_delay(&db).await {
             self.wake(delay).await?;
             return Response::ok("ok");
         }
-        let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
         self.soon.set(false);
         match self.tick(&db).await {
             Ok(true) => {
@@ -433,146 +549,11 @@ impl QueueCoordinator {
 
     async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
         let settings = config::current(&self.env, db).await?;
-        let id = job.id.as_str();
-        let media = settings.media_duplicates.intake(&job.name);
-        if media.action != media_duplicates::Action::Allow
-            && !media_duplicates::index_older_jobs(db).await?
-        {
-            return Err(error("Media duplicate indexing is in progress"));
-        }
-        let mut bindings = vec![
-            id.into(),
-            job.name.as_str().into(),
-            job.category.as_str().into(),
-            job.priority.into(),
-            (job.bytes as f64).into(),
-            job.fingerprint
-                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-            job.sealed_password
-                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-            job.post_processing.into(),
-            (job.posted_at as f64).into(),
-            u8::from(settings.reject_duplicate_names).into(),
-            parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-        ];
-        bindings.extend(media.bindings());
-        let verdict = media_duplicates::VERDICT;
-        let inserted = db.sql(
-            &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
-                 (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
-             admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
-             INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
-                 sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
-             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
-             FROM admission WHERE duplicate <> 3
-             AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
-                 AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
-             AND (NOT ?10 OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
-                AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-                AND (state <> 'ingesting' OR grab_payload IS NULL)
-             )) AND (?11 IS NULL OR ?6 IS NULL OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE fingerprint = ?6 AND id NOT IN (?1, ?11)
-                AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-             ))
-             ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
-                finished = NULL, name = excluded.name, category = excluded.category,
-                priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
-                sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
-                posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
-                media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
-             WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
-                OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
-                AND (excluded.fingerprint IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
-                    AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
-                    AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-                ))"),
-            &bindings,
-        )?.run().await?;
-        if !changed(inserted)? {
-            if parent.is_none() && settings.backup_duplicate_indexes {
-                self.backup_duplicate(id, job.xml).await;
-            }
-            return Ok(false);
-        }
-        let write = self
-            .env
-            .bucket("STAGING")?
-            .put(index_key(id), job.xml.into_bytes())
-            .execute()
-            .await;
-        if write.is_err() {
-            if parent.is_some() {
-                return Err(error("could not stage the nested NZB"));
-            }
-            db.sql(
-                "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
-                 WHERE id = ? AND state = 'ingesting'",
-                &[id.into()],
-            )?
-            .run()
-            .await?;
-            return Err(error("could not store the NZB"));
-        }
-        if let Some(parent) = parent {
-            let ready = changed(db.sql(
-                "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
-                &[id.into(), parent.into()],
-            )?.run().await?)?;
-            if !ready {
-                self.env.bucket("STAGING")?.delete(index_key(id)).await?;
-            }
-            return Ok(ready);
-        }
-        let notification = async {
-            let Some(sealed) = config::sealed_current(db).await? else {
-                return Ok(None);
-            };
-            let settings = config::decode(&self.env, Some(sealed.clone()))?;
-            let message = Message::new(Kind::JobAdded, &job.category, &job.name);
-            events::prepare(
-                db,
-                &settings,
-                &sealed,
-                &format!("{id}-added"),
-                &message,
-                Guard::Intake(id),
-            )
-        }
-        .await;
-        let mut statements = Vec::new();
-        match notification {
-            Ok(notification) => statements.extend(notification),
-            Err(_) => observability::note("intake_notification_failed"),
-        }
-        statements.push(db.sql(
-            "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
-                 phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
-                 WHERE id = ?1 AND state = 'ingesting'",
-            &[id.into(), media_duplicates::HOLD_PHASE.into()],
-        )?);
-        let mut results = db.0.batch(statements).await?;
-        let added = changed(
-            results
-                .pop()
-                .ok_or_else(|| error("missing queue intake result"))?,
-        )?;
-        if added {
-            self.sort_on_arrival(db, &settings).await?;
-        }
-        Ok(added)
+        admit_index(&self.env, db, &settings, job, parent).await
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
-        if settings.queue_arrival_sort != QueueSort::Manual {
-            db.sort_queue(
-                settings.queue_arrival_sort,
-                settings.queue_arrival_descending,
-            )
-            .await?;
-        }
-        Ok(())
+        sort_on_arrival(db, settings).await
     }
 
     async fn grab(&self, db: &Db, settings: &config::Settings) -> Result<bool> {
@@ -1662,6 +1643,235 @@ impl Probe {
     }
 }
 
+/// Admits an uploaded index straight from the API Worker, without a hop to the coordinator's
+/// object. Its job ID is new, so the NZB is staged first and the reservation, notification
+/// and queue release then commit in one batch: a request that stops partway leaves no
+/// hidden reservation, only an unreferenced staged object under a fresh ID.
+pub(crate) async fn admit(
+    env: &Env,
+    db: &Db,
+    settings: &config::Settings,
+    job: NewJob,
+) -> Result<bool> {
+    let id = job.id.clone();
+    let media = settings.media_duplicates.intake(&job.name);
+    if media.action != media_duplicates::Action::Allow
+        && !media_duplicates::index_older_jobs(db).await?
+    {
+        return Err(error("Media duplicate indexing is in progress"));
+    }
+    let staging = env.bucket("STAGING")?;
+    staging
+        .put(index_key(&id), job.xml.as_bytes().to_vec())
+        .execute()
+        .await
+        .map_err(|_| error("could not store the NZB"))?;
+    let mut statements = vec![reservation(db, settings, &job, None)?];
+    statements.extend(added_notification(env, db, &job).await);
+    statements.push(release(db, &id)?);
+    let mut results = db.0.batch(statements).await?.into_iter();
+    let (Some(first), Some(last)) = (results.next(), results.last()) else {
+        return Err(error("missing queue intake result"));
+    };
+    let reserved = changed(first)?;
+    let added = changed(last)?;
+    if !reserved {
+        staging.delete(index_key(&id)).await?;
+        if settings.backup_duplicate_indexes
+            && staging::backup_duplicate(env, &id, job.xml).await.is_err()
+        {
+            observability::note("duplicate_index_backup_failed");
+        }
+    }
+    if added {
+        sort_on_arrival(db, settings).await?;
+    }
+    link_job(&id, added);
+    Ok(added)
+}
+
+async fn admit_index(
+    env: &Env,
+    db: &Db,
+    settings: &config::Settings,
+    mut job: NewJob,
+    parent: Option<&str>,
+) -> Result<bool> {
+    let id = job.id.as_str();
+    let media = settings.media_duplicates.intake(&job.name);
+    if media.action != media_duplicates::Action::Allow
+        && !media_duplicates::index_older_jobs(db).await?
+    {
+        return Err(error("Media duplicate indexing is in progress"));
+    }
+    let inserted = reservation(db, settings, &job, parent)?.run().await?;
+    if !changed(inserted)? {
+        if parent.is_none()
+            && settings.backup_duplicate_indexes
+            && staging::backup_duplicate(env, id, job.xml).await.is_err()
+        {
+            observability::note("duplicate_index_backup_failed");
+        }
+        return Ok(false);
+    }
+    let write = env
+        .bucket("STAGING")?
+        .put(index_key(id), std::mem::take(&mut job.xml).into_bytes())
+        .execute()
+        .await;
+    if write.is_err() {
+        if parent.is_some() {
+            return Err(error("could not stage the nested NZB"));
+        }
+        db.sql(
+            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
+             WHERE id = ? AND state = 'ingesting'",
+            &[id.into()],
+        )?
+        .run()
+        .await?;
+        return Err(error("could not store the NZB"));
+    }
+    if let Some(parent) = parent {
+        let ready = changed(db.sql(
+            "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
+            &[id.into(), parent.into()],
+        )?.run().await?)?;
+        if !ready {
+            env.bucket("STAGING")?.delete(index_key(id)).await?;
+        }
+        return Ok(ready);
+    }
+    // Notification targets are read after staging, so a target rotated meanwhile is used.
+    let mut statements = Vec::new();
+    statements.extend(added_notification(env, db, &job).await);
+    statements.push(release(db, id)?);
+    let mut results = db.0.batch(statements).await?;
+    let added = changed(
+        results
+            .pop()
+            .ok_or_else(|| error("missing queue intake result"))?,
+    )?;
+    if added {
+        sort_on_arrival(db, settings).await?;
+    }
+    Ok(added)
+}
+
+/// The statement that reserves a hidden `ingesting` row for an index, applying the duplicate,
+/// name and media rules current in `settings`.
+fn reservation(
+    db: &Db,
+    settings: &config::Settings,
+    job: &NewJob,
+    parent: Option<&str>,
+) -> Result<worker::D1PreparedStatement> {
+    let id = job.id.as_str();
+    let media = settings.media_duplicates.intake(&job.name);
+    let mut bindings = vec![
+        id.into(),
+        job.name.as_str().into(),
+        job.category.as_str().into(),
+        job.priority.into(),
+        (job.bytes as f64).into(),
+        job.fingerprint
+            .as_deref()
+            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+        job.sealed_password
+            .as_deref()
+            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+        job.post_processing.into(),
+        (job.posted_at as f64).into(),
+        u8::from(settings.reject_duplicate_names).into(),
+        parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+    ];
+    bindings.extend(media.bindings());
+    let verdict = media_duplicates::VERDICT;
+    db.sql(
+        &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
+             (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
+         admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
+         INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
+             sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
+         FROM admission WHERE duplicate <> 3
+         AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
+             AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
+         AND (NOT ?10 OR NOT EXISTS (
+            SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
+            AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+            AND (state <> 'ingesting' OR grab_payload IS NULL)
+         )) AND (?11 IS NULL OR ?6 IS NULL OR NOT EXISTS (
+            SELECT 1 FROM jobs WHERE fingerprint = ?6 AND id NOT IN (?1, ?11)
+            AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+         ))
+         ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
+            finished = NULL, name = excluded.name, category = excluded.category,
+            priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
+            sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
+            posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
+            media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
+         WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
+            OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
+            AND (excluded.fingerprint IS NULL OR NOT EXISTS (
+                SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
+                AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
+                AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+            ))"),
+        &bindings,
+    )
+}
+
+/// The statement that releases a reserved row to the queue.
+fn release(db: &Db, id: &str) -> Result<worker::D1PreparedStatement> {
+    db.sql(
+        "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
+             phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
+             WHERE id = ?1 AND state = 'ingesting'",
+        &[id.into(), media_duplicates::HOLD_PHASE.into()],
+    )
+}
+
+/// The `JobAdded` notification for an index, read from the configuration current now.
+async fn added_notification(
+    env: &Env,
+    db: &Db,
+    job: &NewJob,
+) -> Option<worker::D1PreparedStatement> {
+    let id = job.id.as_str();
+    let notification = async {
+        let Some(sealed) = config::sealed_current(db).await? else {
+            return Ok(None);
+        };
+        let settings = config::decode(env, Some(sealed.clone()))?;
+        let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+        events::prepare(
+            db,
+            &settings,
+            &sealed,
+            &format!("{id}-added"),
+            &message,
+            Guard::Intake(id),
+        )
+    }
+    .await;
+    notification.unwrap_or_else(|_| {
+        observability::note("intake_notification_failed");
+        None
+    })
+}
+
+async fn sort_on_arrival(db: &Db, settings: &config::Settings) -> Result<()> {
+    if settings.queue_arrival_sort != QueueSort::Manual {
+        db.sort_queue(
+            settings.queue_arrival_sort,
+            settings.queue_arrival_descending,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
 }
@@ -1684,12 +1894,37 @@ async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> 
     Ok(())
 }
 
+/// The single queue coordinator's object name. Every queue command runs several D1 queries,
+/// so with `PLACEMENT_HINT` set the object is named for and created in that region; the
+/// unhinted name keeps deployments without the var on their existing object.
+fn coordinator_name(env: &Env) -> String {
+    crate::runtime::placement_hint(env).map_or_else(
+        || LEGACY_NAME.into(),
+        |hint| format!("{LEGACY_NAME}-{hint}"),
+    )
+}
+
+const LEGACY_NAME: &str = "queue";
+/// Cloudflare's default deferred code update moves an active object to a new version within
+/// 300 seconds of the deploy; the margin covers clock skew between objects.
+const HANDOVER_FENCE: Duration = Duration::from_secs(330);
+
 pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await
 }
 
 pub async fn command_result<T: serde::de::DeserializeOwned>(
     env: &Env,
+    command: Command,
+) -> Result<T> {
+    let hint = crate::runtime::placement_hint(env);
+    command_to(env, &coordinator_name(env), hint, command).await
+}
+
+async fn command_to<T: serde::de::DeserializeOwned>(
+    env: &Env,
+    name: &str,
+    hint: Option<&str>,
     command: Command,
 ) -> Result<T> {
     use worker::{wasm_bindgen::JsValue, RequestInit};
@@ -1699,11 +1934,12 @@ pub async fn command_result<T: serde::de::DeserializeOwned>(
         .with_headers(observability::headers()?)
         .with_body(Some(JsValue::from(body)));
     let request = Request::new_with_init("https://queue.internal/commands", &init)?;
-    let mut response = env
-        .durable_object("QUEUE")?
-        .get_by_name("queue")?
-        .fetch_with_request(request)
-        .await?;
+    let namespace = env.durable_object("QUEUE")?;
+    let stub = match hint {
+        Some(hint) => namespace.get_by_name_with_location_hint(name, hint)?,
+        None => namespace.get_by_name(name)?,
+    };
+    let mut response = stub.fetch_with_request(request).await?;
     if response.status_code() != 200 {
         return Err(error("queue coordinator unavailable"));
     }

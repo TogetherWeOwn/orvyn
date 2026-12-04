@@ -8,6 +8,8 @@ import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
 
+await import("./queue-handover.mjs");
+
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
 const repair = new URL("../../par2-repair/", import.meta.url);
@@ -1133,6 +1135,7 @@ try {
     "0019_stage_receipts.sql",
     "0020_download_checkpoint.sql",
     "0021_first_file_lag.sql",
+    "0023_queue_coordinator.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1736,6 +1739,15 @@ try {
     method: "POST", headers: { "X-API-Key": key }, body: index(["gap"]).replace('number="1"', 'number="2"'),
   });
   assert.equal(incomplete.status, 422);
+  // Uploads are admitted by the API Worker itself; a malformed index is still refused on the
+  // request, before any job row exists, so an *arr client sees the rejection at once.
+  const jobsBefore = await db.prepare("SELECT count(*) AS total FROM jobs").first("total");
+  const malformed = await request("/api?mode=addfile&name=Malformed.nzb&output=json", {
+    method: "POST", headers: { "X-API-Key": key }, body: "<nzb><file>",
+  });
+  assert.equal(malformed.status, 400);
+  assert.match((await malformed.json()).error, /Invalid NZB index/);
+  assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
   const bundleOptions = [
     ["zip", storedZip([
       ["First.nzb", index(["bundle-first"], '<meta type="category">Shows</meta>')],

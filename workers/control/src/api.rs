@@ -2434,10 +2434,9 @@ async fn register_indexes(
         }
     }
     let db = Db::new(env)?;
-    let settings = config::current(env, &db).await?;
     if files.len() == 1 {
         let (filename, bytes) = files.pop().expect("one file");
-        return register_single_index(env, &settings, params, filename, bytes).await;
+        return register_single_index(env, &db, params, filename, bytes).await;
     }
     if !arg(params, "nzbname").is_empty() {
         return failure("A job name can only override a single NZB", 400);
@@ -2445,8 +2444,7 @@ async fn register_indexes(
     let mut ids = Vec::new();
     let mut errors = Vec::new();
     for (name, bytes) in files {
-        let mut response =
-            register_single_index(env, &settings, params, name.clone(), bytes).await?;
+        let mut response = register_single_index(env, &db, params, name.clone(), bytes).await?;
         let result: Value = response.json().await?;
         if let Some(id) = result["nzo_ids"][0].as_str() {
             ids.push(id.to_owned());
@@ -2475,19 +2473,27 @@ async fn register_indexes(
 
 async fn register_single_index(
     env: &Env,
-    settings: &Settings,
+    db: &Db,
     params: &Params,
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<Response> {
+    // Each index is checked and admitted against the configuration current at that moment.
+    let settings = config::current(env, db).await?;
     let id = job_id()?;
-    let job = match prepare_index(env, settings, params, filename, bytes, id.clone()) {
+    let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
         Ok(job) => job,
         Err(error) => return error.response(),
     };
-    if !coordinator::command(env, Command::Add(job)).await? {
+    // Admitting here skips a round trip through the coordinator. It is woken again to
+    // dispatch the job, even when admission fails partway, because a job that was already
+    // released to the queue still needs dispatching.
+    let admitted = coordinator::admit(env, db, &settings, job).await;
+    let woken = coordinator::command(env, Command::Wake).await;
+    if !admitted? {
         return failure("This download is already queued or completed", 409);
     }
+    woken?;
     Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
 }
 
