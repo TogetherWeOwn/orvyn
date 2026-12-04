@@ -27,7 +27,7 @@ hyphens. The dashboard is at `/downloads/` and the compatibility API is at
 `/downloads/api`. Root routes remain available to existing clients. The
 Cloudflare Access application must cover both paths.
 
-For the deterministic workerd smoke, build control with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --release`
+For the deterministic workerd smoke, build control with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile control`
 and repair with `worker-build workers/par2-repair --release --no-opt`.
 Build egress with `worker-build workers/egress --release --no-opt`.
 Build Articles with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile articles --out-dir articles-build --features articles-worker`.

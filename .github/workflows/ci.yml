@@ -141,7 +141,8 @@ jobs:
           test -x "$tool_root/bin/worker-build" ||
             cargo +stable install --locked worker-build --version 0.9.0 --root "$tool_root"
           export PATH="$tool_root/bin:$PATH"
-          worker-build workers/control --release
+          worker-build workers/control --profile control
+          wc -c workers/control/build/index_bg.wasm
           worker-build workers/control --profile articles --out-dir articles-build --features articles-worker
           wc -c workers/control/articles-build/index_bg.wasm
           # Article module budget: 1 MiB (revised from 1,000,000 B; hybrid post-quantum TLS adds ~25 KB).
