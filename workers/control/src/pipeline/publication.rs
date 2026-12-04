@@ -548,8 +548,13 @@ impl Pipeline {
             let policy = &settings.output;
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
-            let root = root_path(policy, sort.as_ref(), directory, &job.name, context.id);
             let inline = inline && matches!(&settings.destination, config::Destination::R2);
+            // An inline claim may already have saved the prefix that publication will use,
+            // so names are checked against it rather than one derived from a renamed job.
+            let root = match job.output_prefix.as_deref().filter(|_| inline) {
+                Some(prefix) => prefix.to_owned(),
+                None => root_path(policy, sort.as_ref(), directory, &job.name, context.id),
+            };
             // A retry after a partial publish continues the plan its first attempt saved,
             // so a rename since then cannot publish a file again under another name.
             if let Some(prefix) = job.output_prefix.as_deref().filter(|_| inline) {
@@ -667,8 +672,7 @@ impl Pipeline {
             // A held queue leaves the inline manifest for the ordinary publication step.
             let mut saved = 0;
             if inline {
-                let root = job.output_prefix.as_deref().unwrap_or(&root);
-                match publish_standalone_r2(context, &settings, root, &batches[0], true).await? {
+                match publish_standalone_r2(context, &settings, &root, &batches[0], true).await? {
                     Some(result) => return Ok(result),
                     None => saved = 1,
                 }
