@@ -456,6 +456,10 @@ const selftestDnsQueries = [];
 // R2's S3 API for composed publication: UploadPartCopy reads the staging bucket and
 // CompleteMultipartUpload writes the completed bucket, as R2 does server-side.
 let composeAvailable = true;
+// When set, every UploadPartCopy is answered with this status after its upload was opened.
+let composeCopyStatus = null;
+// When set, the next copied volume is rewritten with its own bytes while it is being copied.
+let composeRewriteSource = false;
 const composeCalls = [];
 const composeUploads = new Map();
 const composeSecret = randomBytes(18).toString("base64url");
@@ -500,6 +504,10 @@ async function compose(request, url) {
     const number = Number(url.searchParams.get("partNumber"));
     const source = request.headers.get("x-amz-copy-source");
     let bytes;
+    if (source && composeCopyStatus) {
+      composeCalls.push("copy-failed");
+      return new Response("<Error><Code>SlowDown</Code></Error>", { status: composeCopyStatus });
+    }
     if (source) {
       assert.match(authorization, /SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-copy-source-range;x-amz-date,/);
       const [, sourceBucket, ...sourceSegments] = source.split("/");
@@ -511,6 +519,19 @@ async function compose(request, url) {
       const staged = await stagedBucket.get(sourceKey,
         { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
       bytes = Buffer.from(await staged.arrayBuffer());
+      if (composeRewriteSource) {
+        // Rewritten with the very same bytes, so its ETag is unchanged; only its upload time moves.
+        composeRewriteSource = false;
+        const before = await stagedBucket.head(sourceKey);
+        const whole = Buffer.from(await (await stagedBucket.get(sourceKey)).arrayBuffer());
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const rewrite = await stagedBucket.createMultipartUpload(sourceKey);
+        await rewrite.complete([await rewrite.uploadPart(1, whole)]);
+        const after = await stagedBucket.head(sourceKey);
+        assert.equal(after.etag, before.etag, "the rewrite keeps the volume's ETag");
+        assert.ok(after.uploaded > before.uploaded);
+        composeCalls.push("rewrite");
+      }
       composeCalls.push("copy");
     } else {
       bytes = Buffer.from(await request.arrayBuffer());
@@ -2709,6 +2730,37 @@ try {
   assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
   assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
+  // A copy R2 keeps rejecting after the upload opened is aborted, and the member is copied instead.
+  composeCopyStatus = 429;
+  const throttledStart = composeCalls.length;
+  const throttledPar2 = par2Requests.length;
+  const throttled = await addIndex("Throttled composition", spannedIndex("spannedthrottled"), 0, { pp: "3" });
+  const throttledResult = await finished(throttled);
+  composeCopyStatus = null;
+  assert.equal(throttledResult.status, "Completed", throttledResult.fail_message);
+  const throttledCalls = composeCalls.slice(throttledStart);
+  assert.ok(throttledCalls.includes("copy-failed"));
+  assert.ok(throttledCalls.includes("abort"), "the opened upload is aborted");
+  assert.ok(!throttledCalls.includes("complete"));
+  assert.ok(par2Requests.slice(throttledPar2).includes("/publish"));
+  assert.equal(composeUploads.size, 0);
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
+  // A volume rewritten while it is copied, even with the same bytes, is not completed from.
+  composeRewriteSource = true;
+  const rewrittenStart = composeCalls.length;
+  const rewrittenPar2 = par2Requests.length;
+  const rewritten = await addIndex("Rewritten composition", spannedIndex("spannedrewritten"), 0, { pp: "3" });
+  const rewrittenResult = await finished(rewritten);
+  assert.equal(composeRewriteSource, false, "a volume was rewritten during the copy");
+  assert.equal(rewrittenResult.status, "Completed", rewrittenResult.fail_message);
+  const rewrittenCalls = composeCalls.slice(rewrittenStart);
+  assert.ok(rewrittenCalls.includes("rewrite"));
+  assert.ok(!rewrittenCalls.includes("complete"), "nothing is completed from a rewritten volume");
+  assert.ok(par2Requests.slice(rewrittenPar2).includes("/publish"));
+  assert.equal(composeUploads.size, 0);
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;

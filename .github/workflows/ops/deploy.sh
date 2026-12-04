@@ -21,6 +21,8 @@ trap 'rm -f -- "$secrets"' EXIT
 # jq reads them from its environment, so they never appear in a process's arguments.
 jq -n '{R2_S3_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, R2_S3_ACCESS_KEY_ID: env.R2_S3_ACCESS_KEY_ID,
   R2_S3_SECRET_ACCESS_KEY: env.R2_S3_SECRET_ACCESS_KEY}' > "$secrets"
+# Nothing after this needs them, so other deploys and build steps never inherit them.
+unset R2_S3_ACCESS_KEY_ID R2_S3_SECRET_ACCESS_KEY
 
 printf '## Production deployment\n\nRevision %s · attempt %s\n\n' \
   "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"

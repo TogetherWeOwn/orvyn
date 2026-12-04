@@ -58,6 +58,9 @@ def mock_command(command, args):
             raise AssertionError(args)
     elif command == "npm":
         args = args[args.index("wrangler") + 1:]
+        if any(name in os.environ for name in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY")):
+            with (state / "inherited").open("a") as log:
+                log.write(" ".join(args[:3]) + "\n")
         if args[:2] == ["deploy", "--config"] and "--dry-run" in args:
             return
         if args[:2] == ["deployments", "status"]:
@@ -119,6 +122,7 @@ class ProductionAuthorization(unittest.TestCase):
     def test_control_alone_gets_the_composed_publication_credentials(self):
         result = self.run_script("deploy.sh")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.state / "inherited").exists(), "no Wrangler command inherits the credentials")
         delivered = sorted(path.name for path in self.state.glob("secrets-*"))
         self.assertEqual(delivered, ["secrets-control-wrangler.toml"])
         self.assertEqual(json.loads((self.state / delivered[0]).read_text()), {
