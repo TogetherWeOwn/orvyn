@@ -166,7 +166,10 @@ pub(super) async fn publish(
             match (composer.source.head(key).await, bound) {
                 (Ok(Some(etag)), Some((bound, version))) if bound == etag => {
                     // CRCs recorded for another generation of the object are not used.
-                    if let Some(recorded) = crcs.get(key).filter(|recorded| recorded.etag == etag) {
+                    if let Some(recorded) = crcs.get(key).filter(|recorded| {
+                        recorded.etag == etag
+                            && recorded.version.as_deref().is_none_or(|v| v == version)
+                    }) {
                         trusted.insert(key.as_str(), recorded.parts.as_slice());
                     }
                     generations.push((etag, version));
