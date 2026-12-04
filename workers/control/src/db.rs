@@ -177,6 +177,13 @@ struct JobCount {
     total: u64,
 }
 
+pub struct QueuePage {
+    pub slots: Vec<Job>,
+    pub stats: QueueStats,
+    pub controls: QueueControls,
+    pub total: u64,
+}
+
 pub struct HistoryPage {
     pub slots: Vec<Job>,
     pub total: u64,
@@ -506,21 +513,6 @@ impl Db {
         )
     }
 
-    pub async fn list(
-        &self,
-        history: bool,
-        start: u32,
-        limit: u32,
-        filters: &JobFilters,
-        sort: QueueSort,
-        descending: bool,
-    ) -> Result<Vec<Job>> {
-        self.list_statement(history, start, limit, filters, sort, descending)?
-            .all()
-            .await?
-            .results()
-    }
-
     pub fn list_statement(
         &self,
         history: bool,
@@ -577,6 +569,57 @@ impl Db {
                 u8::from(history).into(),
             ],
         )
+    }
+
+    pub async fn queue_page(
+        &self,
+        list: D1PreparedStatement,
+        filters: &JobFilters,
+    ) -> Result<QueuePage> {
+        let mut statements = vec![
+            list,
+            self.queue_stats_statement(filters)?,
+            self.prepare(QUEUE_CONTROLS),
+        ];
+        let filtered = filters.has_conditions();
+        if filtered {
+            statements.push(self.count_statement(false, &JobFilters::default())?);
+        }
+        let batch = self.0.batch(statements);
+        let mut results = crate::meter::route_io(crate::meter::Binding::D1, batch)
+            .await?
+            .into_iter();
+        let missing = || crate::error("missing queue result");
+        let slots = results.next().ok_or_else(missing)?.results()?;
+        let stats = results
+            .next()
+            .ok_or_else(missing)?
+            .results::<QueueStats>()?
+            .pop()
+            .ok_or_else(missing)?;
+        let controls = results
+            .next()
+            .ok_or_else(missing)?
+            .results()?
+            .pop()
+            .ok_or_else(missing)?;
+        let total = if filtered {
+            results
+                .next()
+                .ok_or_else(missing)?
+                .results::<JobCount>()?
+                .pop()
+                .ok_or_else(missing)?
+                .total
+        } else {
+            stats.jobs
+        };
+        Ok(QueuePage {
+            slots,
+            stats,
+            controls,
+            total,
+        })
     }
 
     pub async fn history_page(&self, page: [D1PreparedStatement; 2]) -> Result<HistoryPage> {

@@ -153,7 +153,20 @@ jobs:
             [[ "$artifact" =~ ^[0-9]+$ && "${digest#sha256:}" =~ ^[0-9a-f]{64}$ && "$run" =~ ^[0-9]+$ ]]
             printf 'artifact=%s\ndigest=%s\nrun=%s\n' "$artifact" "$digest" "$run" >> "$GITHUB_OUTPUT"
             printf 'Worker bundle ID %s, digest %s, source run %s.\n' "$artifact" "$digest" "$run" >> "$GITHUB_STEP_SUMMARY"
+            jq -n --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
+              --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson source_run "$run" \
+              --argjson artifact "$artifact" --arg digest "${digest#sha256:}" \
+              '{sha: $sha, run: $run, attempt: $attempt, source_run: $source_run,
+                artifact: $artifact, digest: $digest}' > "$RUNNER_TEMP/tested-worker-bundle.json"
           fi
+      - name: Save the exact bundle selection for staging
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tested-worker-bundle-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tested-worker-bundle.json
+          if-no-files-found: error
+          retention-days: 7
 
   release:
     name: Check production release SHA

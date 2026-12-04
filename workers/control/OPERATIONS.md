@@ -206,17 +206,21 @@ publication is on in staging too: set staging control's `R2_S3_ACCOUNT_ID`,
 token scoped to exactly the staging buckets. Use synthetic fixtures and keep
 external integrations disabled.
 
-On a push to `main`, **Rust CI** runs checks and saves the tested build
-directories as the `workers-<SHA>` artifact. Every run runs the full checks;
-no run reuses another run's results or builds. The deploy job takes the
-artifact ID and digest that this run's Rust checks job recorded, confirms the
-artifact belongs to this run and commit, and downloads it by that ID, failing
-on any digest mismatch. In a checkout of that SHA,
-download the artifact into `workers/` from that run by its artifact ID, and
-record its SHA-256 digest from the artifact listing. With Wrangler 4.169.0,
-use the same builds for staging:
+On a push to `main`, **Rust CI** reuses a Worker bundle if a complete PR run
+tested the same Git tree. Otherwise, it runs the full checks and builds a
+bundle. **Rust checks** records the source run, artifact ID, and digest. Its
+summary also records both tree hashes when it reuses a PR bundle. Staging and
+production fetch the exact selected artifact and check its digest. Production
+also verifies the artifact's provenance before deploying it.
+
+In a checkout of the main SHA, use the completed main run and the attempt that
+selected the bundle. Give the staging caller a read-only token with Actions
+access (the job's `GITHUB_TOKEN` when running in Actions). With Wrangler 4.169.0:
 
 ```sh
+receipt=$(bash .github/workflows/ops/fetch-tested-bundle.sh "$REPO" "$SHA" "$RUN_ID" "$BUILD_ATTEMPT")
+unzip -oq "$(jq -er .archive <<< "$receipt")" -d workers
+jq -er .digest <<< "$receipt"
 export WRANGLER_BUILD_PREBUILT=1
 wrangler d1 migrations apply DB --remote --env staging -c workers/control/wrangler.toml
 wrangler deploy --env staging -c workers/egress/wrangler.toml
@@ -224,6 +228,12 @@ wrangler deploy --env staging --keep-vars -c workers/control/wrangler.articles.t
 wrangler deploy --env staging --keep-vars -c workers/par2-repair/wrangler.toml
 wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/control/wrangler.toml
 ```
+
+The receipt and digest-checked archive are cached under `${XDG_CACHE_HOME:-$HOME/.cache}`
+by repository, SHA, main run, and attempt. The first fetch reads the attempt
+and artifact metadata, then downloads the selection record and the Worker
+bundle. Reuse before expiry makes zero GitHub requests. For a pending run,
+use the workflow completion notification and then fetch the tested bundle.
 
 From a staging Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
@@ -253,15 +263,11 @@ git tag --annotate --no-sign --message "sha256:${DIGEST#sha256:}" production-aut
 git push origin refs/tags/production-authorized
 ```
 
-Use the artifact ID and digest from **Rust checks** in the main push run for
-staging. If it reused a PR bundle, the check summary records the tested merge
-commit, its tree, and the source run and attempt. Download the bundle by its
-ID from that source run.
-
 Rerun the **Check production release SHA** job and its dependents in the
 original push run. That rerun keeps the Rust check's artifact ID and digest
-and deploys the staged bundle. A full workflow rerun can select a different
-bundle. Stage and authorize it again if the digest changes.
+and deploys the staged bundle. Use the workflow completion notification to
+verify the result. A full workflow rerun can select a different bundle. Stage
+and authorize it again if the digest changes.
 
 To revoke authorization, delete the remote tag first with
 `git push origin --delete production-authorized` and clear both variables.
@@ -287,9 +293,10 @@ HTML errors each contain one beacon, the browser can POST to the
 collector, and a Worker-generated error shows the ID from `X-Request-ID`.
 
 **Deploy production** waits for Rust checks and release authorization. It
-rechecks the tag while verifying the tested bundle, checks the tip of `main`
-before migrations, and checks the tag again immediately before applying
-migrations and before each Worker deploy. The job records the current
+rechecks the tag while verifying the tested bundle and immediately before each
+Worker deploy. Before migrations, it checks the live tag and the tip of `main`
+in one GraphQL request. The workflow uses its own `GITHUB_TOKEN` for these
+reads and the artifact metadata check. The job records the current
 versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
 egress, articles, PAR2, and control in that order. The workflow summary records the
 revision, attempt, and verified serving version of each Worker. Each Worker
