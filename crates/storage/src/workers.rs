@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
-use worker::{js_sys::Reflect, Bucket, Headers, Method, Range, Response, ResponseBody};
+use worker::{js_sys::Reflect, Bucket, Headers, Method, Object, Range, Response, ResponseBody};
 
 use crate::{
     multipart::{check_cancel, MAX_PARTS},
@@ -19,7 +19,7 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
-    async fn range_object(&self, key: &str, offset: u64, length: usize) -> Result<worker::Object> {
+    async fn range_object(&self, key: &str, offset: u64, length: usize) -> Result<Object> {
         crate::range::validate_range(offset, length)?;
         self.0
             .get(key)
@@ -31,6 +31,26 @@ impl R2Store {
             .await
             .map_err(backend("read staged R2 range"))?
             .ok_or(StorageError::MissingObject)
+    }
+
+    /// Reads a non-empty range with the metadata from the same R2 response.
+    pub async fn read_range_with_metadata(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<(Object, Vec<u8>)> {
+        let error = backend("read staged R2 range");
+        let object = self.range_object(key, offset, length).await?;
+        let body = object.body().ok_or(StorageError::MissingObject)?;
+        let bytes = body.bytes().await.map_err(error)?;
+        if bytes.len() != length {
+            return Err(StorageError::SizeMismatch {
+                expected: length as u64,
+                actual: bytes.len() as u64,
+            });
+        }
+        Ok((object, bytes))
     }
 
     /// Open a nonempty staged range for native streaming. The caller must
@@ -96,23 +116,23 @@ impl R2Store {
     }
 
     /// Writes a whole object in one request, for data that fits in a single part.
-    pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+    pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<Object> {
         self.0
             .put(key, bytes)
             .execute()
             .await
-            .map_err(backend("put R2 object"))?;
-        Ok(())
+            .map_err(backend("put R2 object"))?
+            .ok_or(StorageError::MissingObject)
     }
 
-    /// Completes a multipart upload and returns the object's ETag, or `None` when the upload
+    /// Completes a multipart upload and returns its object metadata, or `None` when the upload
     /// no longer exists, as after an earlier completion of it.
     pub async fn complete_if_open(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[Part],
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Object>> {
         let error = backend("complete R2 multipart upload");
         let upload = self
             .0
@@ -122,7 +142,7 @@ impl R2Store {
             .iter()
             .map(|part| worker::UploadedPart::new(part.number, part.etag.clone()));
         match upload.complete(parts).await {
-            Ok(object) => Ok(Some(object.etag())),
+            Ok(object) => Ok(Some(object)),
             Err(err) if missing_r2_upload(&err, "completeMultipartUpload: ") => Ok(None),
             Err(err) => Err(error(err)),
         }
@@ -304,16 +324,7 @@ impl RangeStore for R2Store {
             crate::range::validate_range(offset, length)?;
             return Ok(Vec::new());
         }
-        let error = backend("read staged R2 range");
-        let object = self.range_object(key, offset, length).await?;
-        let body = object.body().ok_or(StorageError::MissingObject)?;
-        let bytes = body.bytes().await.map_err(error)?;
-        if bytes.len() != length {
-            return Err(StorageError::SizeMismatch {
-                expected: length as u64,
-                actual: bytes.len() as u64,
-            });
-        }
+        let (_, bytes) = self.read_range_with_metadata(key, offset, length).await?;
         Ok(bytes)
     }
 }

@@ -27,12 +27,14 @@ use nzb_unpack::{StoredMember, StoredZip};
 use serde::{Deserialize, Serialize};
 use worker::{Env, Headers, Method, Response};
 
-/// CRC-32 of each `PART_SIZE` slice of a committed download and the ETag of
-/// that staged object, so the checksums are only used for those exact bytes.
+/// CRC-32 of each `PART_SIZE` slice of a committed download and its staged object identity.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PartCrcs {
     pub etag: String,
     pub parts: Vec<u32>,
+    /// Older receipts carry only the ETag and cannot supply an SFV checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Copies in flight per member, the runtime's limit of simultaneous connections.

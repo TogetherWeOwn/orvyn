@@ -6,7 +6,7 @@ use std::{
 use futures_util::lock::Mutex;
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
-use nzb_storage::{RangeStore, MAX_RANGE_BYTES};
+use nzb_storage::{RangeStore, StorageError, MAX_RANGE_BYTES, PART_SIZE};
 use serde::{Deserialize, Serialize};
 use worker::Result;
 
@@ -306,32 +306,89 @@ pub(super) async fn verify_sfv(
             }
         }
     }
-    if expected.keys().map(|name| files[*name].bytes).sum::<u64>() > MAX_RANGE_SCAN_BYTES {
+    let bytes = expected
+        .keys()
+        .map(|name| files[*name].bytes)
+        .fold(0u64, u64::saturating_add);
+    if bytes > MAX_RANGE_SCAN_BYTES {
         return Err(error("SFV verification exceeds the range-read budget"));
     }
     for (name, checksum) in expected {
-        let file = &files[name];
-        let staged = context.open(file).await?;
-        let mut crc = crc32fast::Hasher::new();
-        let mut offset = 0;
-        while offset < file.bytes {
-            if context.cancel.is_cancelled() {
-                return Err(error("SFV verification cancelled"));
-            }
-            let length = (file.bytes - offset).min(MAX_RANGE_BYTES as u64) as usize;
-            let bytes = context
-                .store
-                .read_range(staged.key(), offset, length)
-                .await
-                .map_err(storage_error)?;
-            crc.update(&bytes);
-            offset += length as u64;
-        }
-        if crc.finalize() != checksum {
+        if sfv_crc(context, &files[name]).await? != checksum {
             return Err(error(format!("SFV checksum mismatch for {name}")));
         }
     }
     Ok(())
+}
+
+async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
+    if context.cancel.is_cancelled() {
+        return Err(error("SFV verification cancelled"));
+    }
+    let staged = context.open(file).await?;
+    let key = staged.key();
+    let part_size = PART_SIZE as u64;
+    let recorded = file.crcs.as_ref().and_then(|recorded| {
+        let version = recorded.version.as_deref()?;
+        (file.complete
+            && !version.is_empty()
+            && recorded.parts.len() as u64 == file.bytes.div_ceil(part_size))
+        .then_some((recorded, version))
+    });
+    if let Some((recorded, version)) = recorded {
+        if context.store.0.head(key).await?.is_some_and(|object| {
+            object.size() == file.bytes
+                && object.version() == version
+                && object.etag() == recorded.etag
+        }) {
+            let runs = recorded
+                .parts
+                .iter()
+                .zip((0..file.bytes).step_by(PART_SIZE))
+                .map(|(&crc, offset)| (crc, (file.bytes - offset).min(part_size)))
+                .collect::<Vec<_>>();
+            return Ok(nzb_unpack::combine_crc32(&runs));
+        }
+    }
+    let check_size = |size| {
+        if size == file.bytes {
+            Ok(())
+        } else {
+            Err(storage_error(StorageError::SizeMismatch {
+                expected: file.bytes,
+                actual: size,
+            }))
+        }
+    };
+    if file.bytes == 0 {
+        let object = context
+            .store
+            .0
+            .head(key)
+            .await?
+            .ok_or_else(|| storage_error(StorageError::MissingObject))?;
+        check_size(object.size())?;
+    }
+    let mut crc = crc32fast::Hasher::new();
+    let mut generation = None;
+    for offset in (0..file.bytes).step_by(MAX_RANGE_BYTES) {
+        if context.cancel.is_cancelled() {
+            return Err(error("SFV verification cancelled"));
+        }
+        let length = (file.bytes - offset).min(MAX_RANGE_BYTES as u64) as usize;
+        let (object, bytes) = context
+            .store
+            .read_range_with_metadata(key, offset, length)
+            .await
+            .map_err(storage_error)?;
+        check_size(object.size())?;
+        let version = object.version();
+        if *generation.get_or_insert_with(|| version.clone()) != version {
+            return Err(error("staged object changed during SFV verification"));
+        }
+        crc.update(&bytes);
+    }
+    Ok(crc.finalize())
 }
 
 /// PAR2 index candidates considered by early publication, in download-plan order.
