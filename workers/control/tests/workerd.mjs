@@ -2896,7 +2896,7 @@ try {
   const rejectedItem = createHash("sha256").update("size-rejected").digest("base64url");
   await db.prepare("UPDATE feed_items SET retry_after = 1 WHERE item = ? AND retry_after > 0")
     .bind(rejectedItem).run();
-  await db.prepare("UPDATE feed_poll SET next_poll = (unixepoch() / ?1 - 1) * ?1")
+  await db.prepare("UPDATE feed_poll SET next_poll = (CAST(unixepoch() / ?1 AS INTEGER) - 1) * CAST(?1 AS INTEGER)")
     .bind(settings.feed_poll_minutes * 60).run();
   await wakeBurst();
   await until(() => feedRequests.filter((path) => path === "/rss.xml").length === 3);
