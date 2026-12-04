@@ -11,11 +11,12 @@ use nzb_unpack::{StoredMember, StoredZip};
 /// The wire format caps each range at 1 MiB. The service can join them before reading.
 const SPAN: u64 = 1024 * 1024;
 const LARGE_JOB_BYTES: u64 = 1024 * 1024 * 1024;
-/// Part requests in flight, as for repair part copies: below the runtime's
-/// six open connections, leaving headroom for the copier's own reads.
+/// Part requests in flight for small jobs, as for repair part copies.
 /// Members are published one at a time, so a failure never drops another
 /// member's upload before its ID is journaled.
 const PARTS_IN_FLIGHT: usize = 4;
+/// The service requests each have their own bounded R2 read and upload streams.
+const STREAMED_PARTS_IN_FLIGHT: usize = 6;
 
 /// Publish each member to its final key. Every member's CRC-32 is checked
 /// against the bytes the parts uploaded before its upload completes.
@@ -62,7 +63,11 @@ async fn publish_member(
         destination,
         key,
         member.size,
-        PARTS_IN_FLIGHT,
+        if coalesce_reads {
+            STREAMED_PARTS_IN_FLIGHT
+        } else {
+            PARTS_IN_FLIGHT
+        },
         cancel,
         journal,
         |upload_id, number, offset, length| {

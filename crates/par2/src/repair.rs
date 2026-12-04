@@ -240,14 +240,10 @@ impl PartJob {
     /// Call only after validating the part and applying the service's range cap.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn coalesce_published_ranges(&mut self) {
-        const READ_BYTES: usize = 4 * MAX_STRIPE_BYTES;
         let mut merged: Vec<Span> = Vec::new();
         for span in std::mem::take(&mut self.ranges) {
             if let Some(last) = merged.last_mut() {
-                if last.key == span.key
-                    && last.offset + last.length as u64 == span.offset
-                    && last.length + span.length <= READ_BYTES
-                {
+                if last.key == span.key && last.offset + last.length as u64 == span.offset {
                     last.length += span.length;
                     continue;
                 }
@@ -1226,13 +1222,25 @@ mod tests {
         assert_eq!(
             merged,
             [
-                ("_staging/job/a", 17, 4 * mib),
-                ("_staging/job/a", 17 + 4 * mib, mib),
+                ("_staging/job/a", 17, 5 * mib),
                 ("_staging/job/b", 0, 2 * mib),
                 ("_staging/job/b", 3 * mib, mib),
                 ("_staging/job/a", 17 + 5 * mib, mib),
             ]
         );
+
+        let ranges = (0..PART_SIZE / MAX_STRIPE_BYTES).map(|index| {
+            (
+                "_staging/job/a".into(),
+                index as u64 * mib,
+                MAX_STRIPE_BYTES,
+            )
+        });
+        let mut job = PartJob::new("job/file".into(), "upload".into(), 1, ranges);
+        assert_eq!(job.validate_published().unwrap(), PART_SIZE);
+        job.coalesce_published_ranges();
+        assert_eq!(job.ranges.len(), 1);
+        assert_eq!(job.ranges[0].length, PART_SIZE);
     }
 
     #[test]

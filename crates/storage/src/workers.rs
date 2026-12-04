@@ -19,6 +19,51 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
+    async fn range_object(&self, key: &str, offset: u64, length: usize) -> Result<worker::Object> {
+        crate::range::validate_range(offset, length)?;
+        self.0
+            .get(key)
+            .range(Range::OffsetWithLength {
+                offset,
+                length: length as u64,
+            })
+            .execute()
+            .await
+            .map_err(backend("read staged R2 range"))?
+            .ok_or(StorageError::MissingObject)
+    }
+
+    /// Stream a nonempty staged range, failing if the body size differs from the request.
+    pub async fn stream_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<impl futures_util::Stream<Item = Result<Vec<u8>>> + use<>> {
+        if length == 0 {
+            return Err(StorageError::Configuration("empty staging stream range"));
+        }
+        let object = self.range_object(key, offset, length).await?;
+        let error = backend("read staged R2 range");
+        let body = object
+            .body()
+            .ok_or(StorageError::MissingObject)?
+            .stream()
+            .map_err(error)?;
+        let expected = length as u64;
+        Ok(stream::try_unfold(
+            (body, 0),
+            move |(mut body, read)| async move {
+                let chunk = body.try_next().await.map_err(error)?;
+                let actual = read + chunk.as_ref().map_or(0, |bytes| bytes.len() as u64);
+                if actual > expected || (chunk.is_none() && actual != expected) {
+                    return Err(StorageError::SizeMismatch { expected, actual });
+                }
+                Ok(chunk.map(|bytes| (bytes, (body, actual))))
+            },
+        ))
+    }
+
     /// Starts a final upload that later invocations can continue or clean up.
     pub async fn begin_journaled_publication(
         &self,
@@ -263,24 +308,12 @@ impl StagingStore for R2Store {
 
 impl RangeStore for R2Store {
     async fn read_range(&self, key: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
-        use worker::Range;
-
-        crate::range::validate_range(offset, length)?;
         if length == 0 {
+            crate::range::validate_range(offset, length)?;
             return Ok(Vec::new());
         }
         let error = backend("read staged R2 range");
-        let object = self
-            .0
-            .get(key)
-            .range(Range::OffsetWithLength {
-                offset,
-                length: length as u64,
-            })
-            .execute()
-            .await
-            .map_err(error)?
-            .ok_or(StorageError::MissingObject)?;
+        let object = self.range_object(key, offset, length).await?;
         let body = object.body().ok_or(StorageError::MissingObject)?;
         let bytes = body.bytes().await.map_err(error)?;
         if bytes.len() != length {

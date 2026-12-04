@@ -719,20 +719,36 @@ fn interrupted_publication_keeps_the_upload_id_for_cleanup() {
 
 #[test]
 fn publishes_externally_copied_parts_only_after_they_are_accepted() {
+    use std::{cell::Cell, future::Future, task::Waker};
+
     let store = MockStore::default();
     let journal = Journal::default();
     let cancel = CancellationToken::new();
     let bytes = 2 * PART_SIZE as u64 + 5;
+    let first_ready = Cell::new(false);
+    let first_waker = RefCell::<Option<Waker>>::default();
     let copy = |upload_id: &str, number: u16, offset: u64, length: usize| {
         let (store, upload_id) = (&store, upload_id.to_owned());
+        let (first_ready, first_waker) = (&first_ready, &first_waker);
         async move {
             let etag = store
                 .upload_part("out/file", &upload_id, number, &vec![number as u8; length])
                 .await?;
+            if number == 1 {
+                std::future::poll_fn(|context| {
+                    if first_ready.get() {
+                        Poll::Ready(())
+                    } else {
+                        first_waker.replace(Some(context.waker().clone()));
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
             Ok((etag, (offset, length)))
         }
     };
-    let accepted = block_on(publish_parts(
+    let mut accepted = std::pin::pin!(publish_parts(
         &store,
         "out/file",
         bytes,
@@ -752,7 +768,12 @@ fn publishes_externally_copied_parts_only_after_they_are_accepted() {
             Ok(())
         },
     ));
-    assert!(accepted.is_ok());
+    let mut context = std::task::Context::from_waker(Waker::noop());
+    assert!(accepted.as_mut().poll(&mut context).is_pending());
+    assert!(store.state.borrow().calls.contains(&Call::Part(3, 5)));
+    first_ready.set(true);
+    first_waker.take().unwrap().wake();
+    assert!(block_on(accepted).is_ok());
     assert_eq!(store.state.borrow().files["out/file"].len() as u64, bytes);
     assert!(store.state.borrow().uploads.is_empty());
 

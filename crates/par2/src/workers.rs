@@ -1,6 +1,6 @@
 //! Private service-binding transport for independent repair stripes.
 
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CancellationToken, RangeStore, StorageError};
 use worker::{Method, Request, RequestInit, Response};
@@ -239,47 +239,51 @@ async fn stream_part(
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
-    let reads_in_flight = if coalesce {
-        job.coalesce_published_ranges();
-        // Two 4 MiB reads per request, including split-volume parts.
-        2
-    } else {
-        4
-    };
     let reader = R2Store(store.0.clone());
+    let ranges = if coalesce {
+        job.coalesce_published_ranges();
+        // Open the next range alongside the current one for split volumes.
+        // Flatten in order so the CRC covers the same byte order as the upload.
+        stream::iter(job.ranges)
+            .map(move |span| {
+                let reader = R2Store(reader.0.clone());
+                async move {
+                    reader
+                        .stream_range(&span.key, span.offset, span.length)
+                        .await
+                }
+            })
+            .buffered(2)
+            .try_flatten()
+            .left_stream()
+    } else {
+        stream::iter(job.ranges)
+            .map(move |span| {
+                let reader = R2Store(reader.0.clone());
+                async move { reader.read_range(&span.key, span.offset, span.length).await }
+            })
+            .buffered(4)
+            .right_stream()
+    };
     let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
-    let body = futures_util::stream::iter(job.ranges)
-        .map(move |span| {
-            let reader = R2Store(reader.0.clone());
-            async move {
-                // Backend error text stays out of the JavaScript stream.
-                match reader.read_range(&span.key, span.offset, span.length).await {
-                    Ok(bytes) if bytes.len() == span.length => Ok(bytes),
-                    _ => Err(worker::Error::RustError("staging range read failed".into())),
-                }
-            }
-        })
-        .buffered(reads_in_flight)
-        .inspect({
+    let body = ranges
+        // Backend error text stays out of the JavaScript stream.
+        .map_err(|_| worker::Error::RustError("staging range read failed".into()))
+        .inspect_ok({
             let crc = crc.clone();
-            move |chunk| {
-                if let Ok(bytes) = chunk {
-                    let mut hasher = crc.take();
-                    hasher.update(bytes);
-                    crc.set(hasher);
-                }
+            move |bytes| {
+                let mut hasher = crc.take();
+                hasher.update(bytes);
+                crc.set(hasher);
             }
         });
-    let upload = target
-        .0
-        .resume_multipart_upload(&job.key, &job.upload_id)
-        .map_err(worker_error)?;
-    let part = upload
-        .upload_part(
+    let etag = target
+        .upload_part_body(
+            &job.key,
+            &job.upload_id,
             job.number,
             worker::FixedLengthStream::wrap(body, total as u64),
         )
-        .await
-        .map_err(worker_error)?;
-    Ok((part.etag(), crc.take().finalize()))
+        .await?;
+    Ok((etag, crc.take().finalize()))
 }
