@@ -95,9 +95,18 @@ pub fn decode_rar5_slice(
                 ended = LzDecoder::refill_staged_input(input, &mut staged)? == 0;
             }
             let mut reader = BitReader::new(staged.logical_input());
-            if !decoder.try_read_block_header_buffered(&mut reader)? {
-                return Err(corrupt("truncated RAR5 block header"));
-            }
+            // A failed slice is discarded. The streaming decoder snapshots
+            // its tables to retry with more input, which this caller never
+            // needs after a failed header read.
+            decoder
+                .read_block_header_bitreader(&mut reader)
+                .map_err(|error| {
+                    if super::parallel::is_truncated_input_error(&error) {
+                        corrupt("truncated RAR5 block header")
+                    } else {
+                        error
+                    }
+                })?;
             bit = reader.position() as usize;
             LzDecoder::advance_staged_prefix(&mut staged, &mut offset, &mut bit)?;
             continue;
