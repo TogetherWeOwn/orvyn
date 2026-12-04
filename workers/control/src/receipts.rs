@@ -188,6 +188,26 @@ pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64
                 f64::from(job.attempt),
                 receipt["first_file_lag_ms"].as_f64().unwrap_or(-1.0),
             ])
+            .write_to(&metrics)?;
+        // The job point is at Analytics Engine's 20-double limit, so the rest of the wall
+        // (setup stages and time outside steps) goes in a companion point with the same index.
+        let overhead = |field: &str| receipt["overhead"][field].as_f64().unwrap_or(-1.0);
+        AnalyticsEngineDataPointBuilder::new()
+            .indexes([job.id.as_str()])
+            .add_blob("job-overhead")
+            .add_blob(job.state.as_str())
+            .add_blob(SCHEMA)
+            .doubles([
+                number(&receipt["wall_ms"]),
+                stage("ingest", "wall_ms"),
+                stage("preflight", "wall_ms"),
+                overhead("before_first_step_ms"),
+                overhead("after_last_step_ms"),
+                overhead("outside_steps_ms"),
+                number(&receipt["decoded_bytes"]),
+                // Matches the job point's attempt, as retries share the index.
+                f64::from(job.attempt),
+            ])
             .write_to(&metrics)
     };
     if emit.await.is_err() {
