@@ -185,7 +185,7 @@ async function readJson(response, fallback = "The request failed.") {
   }
   if (!response.ok || !result || result.status === false || result.result === false) {
     const error = new Error(result?.error || result?.message || fallback);
-    error.references = [result?.ref, response.headers.get("x-request-id"), response.headers.get("cf-ray")]
+    error.references = [response.headers.get("x-request-id"), result?.ref, response.headers.get("cf-ray")]
       .filter((reference) => referencePattern.test(reference || "")).slice(0, 1);
     throw error;
   }

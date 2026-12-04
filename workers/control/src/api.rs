@@ -111,7 +111,17 @@ pub fn accepts_error_page(env: &Env, request: &Request) -> bool {
     path != "/api" && !path.starts_with("/api/")
 }
 
-pub async fn error_page(mut response: Response, reference: &Reference) -> Result<Response> {
+fn rum_token(env: &Env) -> Option<String> {
+    env.secret("WEB_ANALYTICS_SITE_TOKEN")
+        .ok()
+        .map(|value| value.to_string())
+}
+
+pub async fn error_page(
+    mut response: Response,
+    reference: &Reference,
+    env: &Env,
+) -> Result<Response> {
     let status = response.status_code();
     let message = response
         .json::<Value>()
@@ -119,9 +129,10 @@ pub async fn error_page(mut response: Response, reference: &Reference) -> Result
         .ok()
         .and_then(|value| value["error"].as_str().map(escape))
         .unwrap_or_else(|| "Request could not be processed".into());
-    let page = include_str!("../ui/error.html")
+    let mut page = include_str!("../ui/error.html")
         .replace("{{reference}}", reference.as_str())
         .replace("{{message}}", &message);
+    ui_assets::add_rum(&mut page, rum_token(env).as_deref());
     let mut response = Response::from_html(page)?.with_status(status);
     response.headers_mut().set(
         "content-security-policy",
@@ -129,7 +140,8 @@ pub async fn error_page(mut response: Response, reference: &Reference) -> Result
             "default-src 'none'; script-src 'sha256-",
             env!("ERROR_INLINE_SCRIPT_SHA256"),
             "' https://static.cloudflareinsights.com/beacon.min.js \
-             https://static.cloudflareinsights.com/beacon.min.js/; connect-src 'self'; \
+             https://static.cloudflareinsights.com/beacon.min.js/; \
+             connect-src 'self' https://cloudflareinsights.com/cdn-cgi/rum; \
              object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         ),
     )?;
@@ -343,12 +355,13 @@ fn base_path(env: &Env) -> Result<String> {
 
 fn dashboard(req: &Request, env: &Env) -> Result<Response> {
     let app_name = escape(&brand(env));
-    let etag = ui_assets::etag(&app_name);
+    let rum_token = rum_token(env);
+    let etag = ui_assets::etag(&app_name, rum_token.as_deref());
     let if_none_match = req.headers().get("if-none-match")?;
     let mut response = if ui_assets::not_modified(if_none_match.as_deref(), &etag) {
         Response::empty()?.with_status(304)
     } else {
-        Response::from_html(ui_assets::render(&app_name))?
+        Response::from_html(ui_assets::render(&app_name, rum_token.as_deref()))?
     };
     let headers = response.headers_mut();
     headers.set(

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use js_sys::Date;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result};
 
@@ -9,7 +9,7 @@ use crate::{bounded, error};
 
 use super::iso8601;
 
-const API: &str = "https://api.cloudflare.com/client/v4";
+const GRAPHQL: &str = "https://api.cloudflare.com/client/v4/graphql";
 
 #[derive(Clone, Default, Serialize)]
 pub struct Usage {
@@ -71,7 +71,7 @@ impl Config {
         })
     }
 
-    async fn post(&self, url: &str, body: Value) -> Result<Value> {
+    async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
         let headers = Headers::new();
         headers.set("authorization", &format!("Bearer {}", self.token))?;
         headers.set("content-type", "application/json")?;
@@ -79,8 +79,12 @@ impl Config {
         init.with_method(Method::Post)
             .with_headers(headers)
             .with_redirect(RequestRedirect::Manual)
-            .with_body(Some(body.to_string().into()));
-        let request = Request::new_with_init(url, &init)?;
+            .with_body(Some(
+                json!({"query": query, "variables": variables})
+                    .to_string()
+                    .into(),
+            ));
+        let request = Request::new_with_init(GRAPHQL, &init)?;
         let signal = web_sys::AbortSignal::timeout_with_u32(8_000).into();
         let mut response = Fetch::Request(request).send_with_signal(&signal).await?;
         if response.status_code() != 200 {
@@ -143,51 +147,46 @@ pub async fn usage(env: &Env, start: u64, end: u64) -> Usage {
 }
 
 async fn compute(config: &Config, start: u64, end: u64, durable: bool) -> Result<Compute> {
-    let (label, duration_key, object_filter) = if durable {
-        ("durable_objects", "$workers.wallTimeMs", "exists")
+    let (dataset, duration_field) = if durable {
+        ("durableObjectsInvocationsAdaptiveGroups", "wallTime")
     } else {
-        ("workers", "$workers.cpuTimeMs", "is_null")
+        ("workersInvocationsAdaptive", "cpuTimeUs")
     };
-    let url = format!(
-        "{API}/accounts/{}/workers/observability/telemetry/query",
-        config.account
+    let query = format!(
+        "query ComputeUsage($id: String!, $start: Time!, $end: Time!, $scripts: [String!]!) {{
+           viewer {{ accounts(filter: {{accountTag: $id}}) {{
+               {dataset}(limit: 1, filter: {{scriptName_in: $scripts, datetime_geq: $start,
+                   datetime_lt: $end, isPreview: 0}}) {{ sum {{ requests {duration_field} }} }}
+           }} }}
+        }}"
     );
-    let data = config.post(&url, json!({
-        "queryId": format!("benchmark_{label}"),
-        "timeframe": { "from": start, "to": end },
-        "dry": true,
-        "ignoreSeries": true,
-        "view": "calculations",
-        "parameters": {
-            "calculations": [{ "operator": "sum", "keyType": "number", "key": duration_key }],
-            "filters": [
-                { "key": "$metadata.service", "type": "string", "operation": "in", "value": config.scripts.join(",") },
-                { "key": "$workers.durableObjectId", "type": "string", "operation": object_filter },
-                { "key": duration_key, "type": "number", "operation": "exists" }
-            ]
-        }
-    })).await?;
-    #[derive(Deserialize)]
-    struct Sum {
-        count: f64,
-        value: f64,
+    let data = config
+        .graphql(
+            &query,
+            json!({
+                "id": config.account, "start": iso8601(start)?, "end": iso8601(end)?,
+                "scripts": config.scripts,
+            }),
+        )
+        .await?;
+    if data["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Err(error("Cloudflare compute analytics query failed"));
     }
-    if data["success"] != true {
-        return Err(error("Cloudflare Workers Logs query failed"));
-    }
-    let aggregates: Vec<Sum> =
-        serde_json::from_value(data["result"]["calculations"][0]["aggregates"].clone())
-            .map_err(|_| error("Cloudflare Workers Logs totals unavailable"))?;
-    // No matching logs cannot establish that the scripts had zero usage.
-    let [sum] = aggregates.as_slice() else {
-        return Err(error("Cloudflare Workers Logs totals unavailable"));
-    };
-    if sum.count <= 0.0 || sum.value < 0.0 {
-        return Err(error("Invalid Cloudflare Workers Logs totals"));
-    }
+    let sum = &data["data"]["viewer"]["accounts"][0][dataset][0]["sum"];
+    let operations = sum["requests"]
+        .as_f64()
+        .filter(|count| *count > 0.0)
+        .ok_or_else(|| error("Cloudflare compute request count unavailable"))?;
+    let microseconds = sum[duration_field]
+        .as_f64()
+        .filter(|time| *time >= 0.0)
+        .ok_or_else(|| error("Cloudflare compute duration unavailable"))?;
     Ok(Compute {
-        operations: sum.count,
-        milliseconds: sum.value,
+        operations,
+        milliseconds: microseconds / 1_000.0,
     })
 }
 
@@ -207,14 +206,11 @@ async fn r2(config: &Config, start: u64, end: u64) -> Result<R2> {
         }
     ";
     let data = config
-        .post(
-            &format!("{API}/graphql"),
+        .graphql(
+            QUERY,
             json!({
-                "query": QUERY,
-                "variables": {
-                    "id": config.account, "start": iso8601(start)?, "end": iso8601(end)?,
-                    "staging": config.staging, "completed": config.completed,
-                }
+                "id": config.account, "start": iso8601(start)?, "end": iso8601(end)?,
+                "staging": config.staging, "completed": config.completed,
             }),
         )
         .await?;
