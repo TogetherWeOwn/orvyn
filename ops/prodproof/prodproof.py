@@ -170,7 +170,10 @@ def cmd_recover(args):
     state = json.loads(journal.read_text())
     plan = deployment.load(state["target"])
     tgt = target_api.Target(state["target"], operator["targets"][state["target"]], plan)
-    run = proof.Run(client, tgt, plan, operator, state["sha"], [], directory, state=state)
+    lease_path = directory / "lease.json"
+    lease_state = json.loads(lease_path.read_text()) if lease_path.exists() else {}
+    run = proof.Run(client, tgt, plan, operator, state["sha"], [], directory, state=state,
+                    transport="socks5" if lease_state.get("socks_port") else "direct_tls")
     receipt = {"schema": SCHEMA, "command": "recover", "target": state["target"], "sha": state["sha"],
                "started": stamp()}
     receipt["proof"] = run.recover()

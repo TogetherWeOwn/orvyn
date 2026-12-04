@@ -222,9 +222,18 @@ class Origin(socketserver.ThreadingTCPServer):
             self.slots.release()
 
 
-def _exact(sock, size):
+HANDSHAKE_SECONDS = 10
+
+
+def _exact(sock, size, deadline=None):
+    """Read exactly ``size`` bytes; with ``deadline`` (monotonic), the whole read must finish by then."""
     data = b""
     while len(data) < size:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("SOCKS5 handshake deadline")
+            sock.settimeout(left)
         chunk = sock.recv(size - len(data))
         if not chunk:
             raise ConnectionError("SOCKS5 client closed")
@@ -250,52 +259,63 @@ class Relay(socketserver.BaseRequestHandler):
 
     def handle(self):
         server, client = self.server, self.request
-        client.settimeout(30)
-        version, count = _exact(client, 2)
-        if version != 5 or 2 not in _exact(client, count):
+        deadline = time.monotonic() + HANDSHAKE_SECONDS
+
+        def read(size):
+            return _exact(client, size, deadline)
+        version, count = read(2)
+        if version != 5 or 2 not in read(count):
             client.sendall(b"\x05\xff")
             return
         client.sendall(b"\x05\x02")
-        if _exact(client, 1) != b"\x01":
+        if read(1) != b"\x01":
             return
-        user = _exact(client, _exact(client, 1)[0])
-        password = _exact(client, _exact(client, 1)[0])
+        user = read(read(1)[0])
+        password = read(read(1)[0])
         if not (hmac.compare_digest(user, server.user) & hmac.compare_digest(password, server.password)):
             client.sendall(b"\x01\x01")
             server.count("refused")
             return
         client.sendall(b"\x01\x00")
-        version, command, _, kind = _exact(client, 4)
-        host = _exact(client, _exact(client, 1)[0]) if kind == 3 else None
-        port = int.from_bytes(_exact(client, 2), "big") if kind == 3 else None
+        version, command, _, kind = read(4)
+        host = read(read(1)[0]) if kind == 3 else None
+        port = int.from_bytes(read(2), "big") if kind == 3 else None
         if version != 5 or command != 1 or host != server.origin_host or port != server.origin_port:
             client.sendall(b"\x05\x02\x00\x01" + bytes(6))
             server.count("refused")
             return
         upstream = socket.create_connection(server.upstream, timeout=30)
         with upstream:
-            client.sendall(b"\x05\x00\x00\x01" + bytes(6))
-            server.count("tunnels")
-            client.settimeout(300)
-            upstream.settimeout(300)
-            back = threading.Thread(target=_pump, args=(upstream, client), daemon=True)
-            back.start()
-            _pump(client, upstream)
-            back.join(300)
+            server.track(upstream)
+            try:
+                client.sendall(b"\x05\x00\x00\x01" + bytes(6))
+                server.count("tunnels")
+                client.settimeout(300)
+                upstream.settimeout(300)
+                back = threading.Thread(target=_pump, args=(upstream, client), daemon=True)
+                back.start()
+                _pump(client, upstream)
+                back.join(300)
+            finally:
+                server.untrack(upstream)
 
 
 class Socks5Relay(socketserver.ThreadingTCPServer):
     """An authenticated SOCKS5 proxy in front of the fixture origin, so a proof can exercise the
-    Workers' SOCKS5 + end-to-end TLS transport. It refuses every destination but the origin."""
+    Workers' SOCKS5 + end-to-end TLS transport. It refuses every destination but the origin,
+    admits at most ``sessions`` connections at once (refused before a thread starts), and
+    ``close`` ends every open session."""
 
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address, origin_host, upstream, user, password):
+    def __init__(self, address, origin_host, upstream, user, password, sessions=8):
         self.origin_host, self.origin_port = origin_host.encode(), upstream[1]
         self.upstream = upstream
         self.user, self.password = user.encode(), password.encode()
-        self.stats = {"tunnels": 0, "refused": 0}
+        self.stats = {"tunnels": 0, "refused": 0, "rejected_connections": 0}
+        self.slots = threading.BoundedSemaphore(sessions)
+        self.open_sockets, self.handlers = set(), set()
         self._lock = threading.Lock()
         super().__init__(address, Relay)
 
@@ -303,8 +323,58 @@ class Socks5Relay(socketserver.ThreadingTCPServer):
         with self._lock:
             self.stats[field] += 1
 
-    def handle_error(self, request, client_address):
-        pass
+    def track(self, sock):
+        with self._lock:
+            self.open_sockets.add(sock)
+
+    def untrack(self, sock):
+        with self._lock:
+            self.open_sockets.discard(sock)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.count("rejected_connections")
+            self.close_request(request)
+            return
+        self.track(request)
+        try:
+            thread = threading.Thread(target=self.process_request_thread, args=(request, client_address),
+                                      daemon=True)
+            with self._lock:
+                self.handlers.add(thread)
+            thread.start()
+        except BaseException:
+            self.untrack(request)
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001, S110 - a bad client only ends its own session
+            pass
+        finally:
+            self.untrack(request)
+            self.close_request(request)
+            self.slots.release()
+            with self._lock:
+                self.handlers.discard(threading.current_thread())
+
+    def close(self, wait=10):
+        """Stop accepting, then end every open session and wait for its handler."""
+        self.server_close()
+        with self._lock:
+            sockets, handlers = list(self.open_sockets), list(self.handlers)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        deadline = time.monotonic() + wait
+        for thread in handlers:
+            thread.join(max(0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in handlers):
+            raise RuntimeError("relay sessions did not stop")
 
 
 def _die_with(parent):
@@ -432,9 +502,15 @@ class Lease:
         if socks5:
             proxy = {"user": "relay", "password": secrets.token_urlsafe(32)}
             self._save(socks_port=self._socks_port(), proxy=proxy)
-            self.relay = Socks5Relay((cfg["address"], self._socks_port()), host, (cfg["address"], cfg["port"]),
-                                     proxy["user"], proxy["password"])
-            threading.Thread(target=self.relay.serve_forever, daemon=True).start()
+            relay = Socks5Relay((cfg["address"], self._socks_port()), host, (cfg["address"], cfg["port"]),
+                                proxy["user"], proxy["password"], sessions=2 * connections)
+            try:
+                threading.Thread(target=relay.serve_forever, daemon=True).start()
+            except BaseException:
+                relay.server_close()
+                raise
+            # Assigned only once serving, so retire's shutdown() never waits on a loop that never ran.
+            self.relay = relay
             ports.append(self._socks_port())
         self._save(firewall=True)
         for port in ports:
@@ -583,7 +659,7 @@ class Lease:
         if self.relay:
             def stop_relay():
                 self.relay.shutdown()
-                self.relay.server_close()
+                self.relay.close()
                 self.relay = None
             steps.append(("relay", stop_relay))
         if self.state.get("firewall"):

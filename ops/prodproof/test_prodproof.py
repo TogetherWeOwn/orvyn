@@ -10,6 +10,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from zipfile import ZipFile
@@ -528,7 +529,39 @@ class Socks5RelayTest(unittest.TestCase):
         conn, status = self.connect(password=b"wrong")
         conn.close()
         self.assertEqual(status, b"\x01\x01")
-        self.assertEqual(self.relay.stats, {"tunnels": 1, "refused": 3})
+        self.assertEqual(self.relay.stats, {"tunnels": 1, "refused": 3, "rejected_connections": 0})
+
+    def test_slow_handshake_is_cut_at_the_deadline(self):
+        original, origin.HANDSHAKE_SECONDS = origin.HANDSHAKE_SECONDS, 0.5
+        try:
+            with socket.create_connection(self.relay.server_address, timeout=10) as conn:
+                conn.sendall(b"\x05")  # one byte, then stall
+                time.sleep(0.2)
+                conn.sendall(b"\x01")
+                self.assertEqual(conn.recv(10), b"")  # closed by the deadline, not the per-read timeout
+        finally:
+            origin.HANDSHAKE_SECONDS = original
+
+    def test_sessions_are_capped_before_a_thread_starts_and_close_ends_them(self):
+        relay = origin.Socks5Relay(("127.0.0.1", 0), "fixture-1.example", self.echo.server_address,
+                                   "relay", "secret", sessions=1)
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        held = socket.create_connection(relay.server_address, timeout=10)
+        try:
+            for _ in range(50):
+                if relay.open_sockets:
+                    break
+                time.sleep(0.02)
+            with socket.create_connection(relay.server_address, timeout=10) as extra:
+                self.assertEqual(extra.recv(10), b"")
+            self.assertEqual(relay.stats["rejected_connections"], 1)
+            relay.shutdown()
+            relay.close(wait=5)
+            self.assertEqual(held.recv(10), b"")
+            self.assertEqual(relay.open_sockets, set())
+        finally:
+            held.close()
 
     def test_offering_no_password_method_is_refused(self):
         with socket.create_connection(self.relay.server_address, timeout=10) as conn:
