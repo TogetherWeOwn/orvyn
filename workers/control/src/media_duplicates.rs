@@ -250,14 +250,13 @@ pub async fn index_older_jobs(db: &Db) -> Result<bool> {
     }
 
     const BATCH: usize = 64;
-    let jobs: Vec<LegacyJob> = db
-        .sql(
-            "SELECT id, name FROM jobs
+    let list = db.sql(
+        "SELECT id, name FROM jobs
              WHERE media_key IS NULL AND grab_payload IS NULL AND state NOT IN ('failed', 'deleted')
              ORDER BY sequence LIMIT ?",
-            &[(BATCH as u32).into()],
-        )?
-        .all()
+        &[(BATCH as u32).into()],
+    )?;
+    let jobs: Vec<LegacyJob> = crate::meter::route_io(crate::meter::Binding::D1, list.all())
         .await?
         .results()?;
     if jobs.is_empty() {
@@ -273,15 +272,14 @@ pub async fn index_older_jobs(db: &Db) -> Result<bool> {
             (job.id.as_str(), key, revision)
         })
         .collect();
-    db.sql(
+    let update = db.sql(
         "WITH updates AS MATERIALIZED (
             SELECT value ->> 0 AS id, value ->> 1 AS media_key, value ->> 2 AS media_revision
             FROM json_each(?)
          ) UPDATE jobs SET media_key = updates.media_key, media_revision = updates.media_revision
          FROM updates WHERE jobs.id = updates.id AND jobs.media_key IS NULL AND jobs.grab_payload IS NULL",
         &[serde_json::to_string(&updates)?.into()],
-    )?
-    .run()
-    .await?;
+    )?;
+    crate::meter::route_io(crate::meter::Binding::D1, update.run()).await?;
     Ok(jobs.len() < BATCH)
 }

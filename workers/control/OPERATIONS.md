@@ -784,6 +784,13 @@ unknown compatibility modes become `other`. The D1 count covers the request
 itself, not work it defers with `waitUntil`. Without the binding, receipts
 still accumulate in D1.
 
+For `addfile` and history list and delete requests, `blob5` records the
+operation. `double4` and `double5` record D1 calls and elapsed binding time
+in milliseconds. A D1 batch counts as one call. `double6` and `double7`
+record the corresponding R2 calls and time. Deferred coordinator wakes
+write `route_wake` points with the route in `blob2`, elapsed milliseconds
+in `double1`, success in `double2`, and retry in `double3`.
+
 Article and PAR2 service failures and scheduled control failures write to the
 same dataset as `blob1 = 'worker_error'`, with the operation in `blob2` and
 the status in `double1`. Chart counts with `SUM(_sample_interval)` so Analytics

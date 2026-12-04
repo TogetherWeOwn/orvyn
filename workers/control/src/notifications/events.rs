@@ -16,6 +16,7 @@ const MAX_ATTEMPTS: u8 = 5;
 pub enum Guard<'a> {
     Always,
     Intake(&'a str),
+    FencedIntake(&'a str),
     Observation(u64),
 }
 
@@ -50,6 +51,11 @@ pub fn prepare(
         Guard::Intake(id) => {
             parameters.push(id.into());
             "EXISTS (SELECT 1 FROM jobs WHERE id = ?5 AND state = 'ingesting')"
+        }
+        Guard::FencedIntake(id) => {
+            parameters.push(id.into());
+            "EXISTS (SELECT 1 FROM jobs WHERE id = ?5 AND state = 'ingesting')
+             AND (SELECT sealed FROM configuration WHERE id = 1) IS ?3"
         }
         Guard::Observation(revision) => {
             parameters.push((revision as f64).into());
