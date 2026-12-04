@@ -5,19 +5,25 @@ workers_dev = false
 preview_urls = false
 routes = []
 
-# The private RPC receives opaque URLs which can contain credentials.
+# The loader's isolated transport receives opaque HTTP requests by RPC.
+[[worker_loaders]]
+binding = "TRANSPORT"
+
 [observability]
-enabled = false
+enabled = true
+head_sampling_rate = 1.0
+redact_query_string = true
 
 [observability.logs]
-enabled = false
+enabled = true
 invocation_logs = false
 
 [observability.traces]
-enabled = false
+enabled = true
+head_sampling_rate = 0.05
 
 [observability.issues]
-enabled = false
+enabled = true
 
 [build]
 cwd = "workers/egress"
@@ -28,3 +34,22 @@ name = "nzb-egress-staging"
 workers_dev = false
 preview_urls = false
 routes = []
+
+[[env.staging.worker_loaders]]
+binding = "TRANSPORT"
+
+[env.staging.observability]
+enabled = true
+head_sampling_rate = 1.0
+redact_query_string = true
+
+[env.staging.observability.logs]
+enabled = true
+invocation_logs = false
+
+[env.staging.observability.traces]
+enabled = true
+head_sampling_rate = 1.0
+
+[env.staging.observability.issues]
+enabled = true

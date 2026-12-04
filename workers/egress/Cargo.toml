@@ -9,6 +9,5 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Request", "RequestRedirect", "Response", "Url", "WorkerGlobalScope"] }
+web-sys = { version = "0.3", features = ["Request", "RequestRedirect", "Url"] }
 worker = "0.9"

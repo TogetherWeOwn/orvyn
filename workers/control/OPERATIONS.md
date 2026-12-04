@@ -303,15 +303,23 @@ against the existing deployment should use an approved operations-only
 revision. Follow the production hostname and Worker Issues for 30 minutes
 after release and record the run and observed health.
 
-Control traces include the `EGRESS` service's `send` RPC method. Opaque integration
-URLs and S3 requests travel in the RPC argument. The egress Worker fetches them
-with logs, traces and Issues disabled and has no public route or preview URL.
-Outbound transport errors use a fixed message because platform errors can
-contain the destination URL.
-Keep that configuration on every environment. Verify changes with a synthetic
-URL carrying distinct path and query canaries. Check delivery at the fixture
-origin, then inspect the complete Control trace for the RPC span and search all
-span attributes for both canaries. The egress Worker should emit no spans.
+Control passes opaque integration and S3 requests to the private `EGRESS`
+service as RPC arguments. Egress records latency and HTTP status or a fixed
+error type in `outbound.fetch`. The Worker Loader runs the native HTTP fetch
+in a fixed transport isolate with no telemetry destination or tail. Keep
+requests in RPC arguments across both boundaries so opaque URLs never appear
+as invocation URLs. Keep the relay private, keep redirects manual, and use
+fixed messages for runtime errors that could contain a destination URL.
+
+Verify changes on an isolated site with distinct synthetic values in the URL
+path, query, credential headers and body. Confirm the fixture received every
+value, then export the complete correlated span events and Worker logs from
+Cloudflare. Keep raw exports and canaries in private scratch storage. Run
+`ops/prodproof/check_egress_telemetry.py` with `--canaries`, `--logs` and
+`--traces`. Use `--expect-span WORKER NAME` for the exercised outbound
+operations, including Egress `outbound.fetch`, and `--forbid-span WORKER fetch`
+for Egress. Supply any encoded credential values sent on the wire as separate
+canaries. Record the scanner summary and delete the test site.
 
 ### Release proof harness
 
