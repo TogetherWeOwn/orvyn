@@ -124,6 +124,13 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
     let cutoff = scheduled_at.saturating_sub(ORPHAN_AGE_MS);
     let db = Db::new(env)?;
     let staging = env.bucket("STAGING")?;
+    // Benchmark uploads never hold back the rest of the sweep.
+    if crate::benchmarks::abort_interrupted(env, &db, cutoff)
+        .await
+        .is_err()
+    {
+        worker::console_warn!("Could not clean interrupted benchmark uploads");
+    }
     for prefix in [ARTIFACT_PREFIX, INDEX_PREFIX, BENCHMARK_PREFIX] {
         let mut cursor = None;
         loop {

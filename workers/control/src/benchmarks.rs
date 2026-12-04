@@ -126,7 +126,7 @@ pub async fn run(env: &Env, db: &Db) -> Result<Response> {
             },
         )
     };
-    let (result, egress) = futures_util::future::join(run_local(env), selftest).await;
+    let (result, egress) = futures_util::future::join(run_local(env, db), selftest).await;
     let mut report = result?;
     if let Some(address) = egress {
         report["network_selftest"] = json!({"status": address.is_some(), "address": address});
@@ -137,7 +137,7 @@ pub async fn run(env: &Env, db: &Db) -> Result<Response> {
     Response::from_json(&report)
 }
 
-async fn run_local(env: &Env) -> Result<serde_json::Value> {
+async fn run_local(env: &Env, db: &Db) -> Result<serde_json::Value> {
     let started = Date::now();
     let mut entropy = [0; 16];
     getrandom::fill(&mut entropy).map_err(|_| error("Could not allocate benchmark key"))?;
@@ -146,13 +146,29 @@ async fn run_local(env: &Env) -> Result<serde_json::Value> {
     let bytes = decode_fixture()?;
     let expected = Sha256::digest(&bytes);
     let upload = store.begin(&key).await.map_err(worker_error)?;
-    let result = round_trip(&store, &key, &upload, &bytes, &expected).await;
+    // Journaled like every other upload, so the staging sweep aborts it if this invocation dies.
+    let tracked = db
+        .sql(
+            "INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, ?, ?)",
+            &[
+                key.as_str().into(),
+                upload.as_str().into(),
+                (started as u64 as f64).into(),
+            ],
+        )?
+        .run()
+        .await;
+    let result = match tracked {
+        Ok(_) => round_trip(&store, &key, &upload, &bytes, &expected).await,
+        Err(err) => Err(err),
+    };
     let elapsed_ms = Date::now() - started;
-    if result.is_err() {
-        // Completion may have succeeded even if its response was lost.
-        let _ = store.abort(&key, &upload).await;
-    }
+    // Completion may have succeeded even if its response was lost.
+    let aborted = result.is_ok() || store.abort(&key, &upload).await.is_ok();
     let removed = store.delete(&key).await;
+    if aborted && removed.is_ok() {
+        forget_upload(db, &key).await?;
+    }
     result?;
     removed.map_err(worker_error)?;
     Ok(json!({
@@ -165,6 +181,42 @@ async fn run_local(env: &Env) -> Result<serde_json::Value> {
         "r2_class_b_ops": 1,
         "r2_usd_per_gb": (3.0 * R2_CLASS_A_RATE + R2_CLASS_B_RATE) / (BENCHMARK_BYTES as f64 / GB),
     }))
+}
+
+async fn forget_upload(db: &Db, key: &str) -> Result<()> {
+    db.sql(
+        "DELETE FROM benchmark_uploads WHERE object_key = ?",
+        &[key.into()],
+    )?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Aborts uploads journaled by benchmark runs that started before `cutoff` and never finished.
+pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result<()> {
+    let store = R2Store(env.bucket("STAGING")?);
+    let uploads = db
+        .sql(
+            "SELECT object_key, upload_id FROM benchmark_uploads WHERE started_ms < ?
+             ORDER BY object_key LIMIT 100",
+            &[(cutoff as f64).into()],
+        )?
+        .all()
+        .await?
+        .results::<crate::db::Upload>()?;
+    for upload in uploads {
+        // An entry that cannot be cleaned now stays journaled for the next sweep.
+        if let Some(id) = &upload.upload_id {
+            if store.abort(&upload.object_key, id).await.is_err() {
+                continue;
+            }
+        }
+        if store.delete(&upload.object_key).await.is_ok() {
+            forget_upload(db, &upload.object_key).await?;
+        }
+    }
+    Ok(())
 }
 
 fn decode_fixture() -> Result<Vec<u8>> {
