@@ -154,15 +154,22 @@ impl ServerTotals {
 
 pub struct Db(pub D1Database);
 
-const RECENT_COMPLETED: &str = "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
-    AND hidden = 0 AND finished >= unixepoch() - 86400";
-
 const QUEUE_CONTROLS: &str = "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
     (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
         FROM queue_control WHERE id = 1) AS paused,
     (SELECT pause_until FROM queue_control
         WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
     (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
+
+const QUEUE_STATS: &str = "coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
+    coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
+    coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
+                 THEN download_rate END), 0) AS rate,
+    max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
+    max(CASE WHEN running = 1 AND state = 'active' THEN priority END) AS active_priority,
+    count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
+    count(*) FILTER (WHERE running = 1) AS running,
+    count(*) AS jobs";
 
 #[derive(Deserialize)]
 pub struct QueueControls {
@@ -488,24 +495,23 @@ impl Db {
     }
 
     fn queue_stats_statement(&self, filters: &JobFilters) -> Result<D1PreparedStatement> {
+        self.bind_queue_stats(
+            &format!(
+                "SELECT {QUEUE_STATS} FROM jobs
+                 WHERE finished IS NULL AND hidden = 0 AND (?1 IS NULL OR ({FILTER_JOBS}))"
+            ),
+            filters,
+        )
+    }
+
+    fn bind_queue_stats(&self, query: &str, filters: &JobFilters) -> Result<D1PreparedStatement> {
         let filters = if filters.has_conditions() {
             serde_json::to_string(filters)?.into()
         } else {
             JsValue::NULL
         };
         self.sql(
-            &format!(
-                "SELECT coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
-               coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
-               coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
-                            THEN download_rate END), 0) AS rate,
-               max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
-               max(CASE WHEN running = 1 AND state = 'active' THEN priority END) AS active_priority,
-               count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
-               count(*) FILTER (WHERE running = 1) AS running,
-               count(*) AS jobs
-             FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 IS NULL OR ({FILTER_JOBS}))"
-            ),
+            query,
             &[
                 filters,
                 (worker::Date::now().as_millis().saturating_sub(10_000) as f64).into(),
@@ -765,60 +771,64 @@ impl Db {
     /// Reads everything the dashboard's job view needs in one round trip.
     pub async fn dashboard(
         &self,
-        queue: [D1PreparedStatement; 2],
+        queue_list: D1PreparedStatement,
+        queue_filters: &JobFilters,
         history: [D1PreparedStatement; 2],
     ) -> Result<Dashboard> {
         #[derive(Deserialize)]
-        struct Completed {
-            count: u64,
+        struct Totals {
+            #[serde(flatten)]
+            stats: QueueStats,
+            queue_total: u64,
+            recent_completed: u64,
         }
-        let [queue_list, queue_count] = queue;
         let [history_list, history_count] = history;
         let control = self.prepare(QUEUE_CONTROLS);
-        let completed = self.prepare(RECENT_COMPLETED);
-        let stats = self.queue_stats_statement(&JobFilters::default())?;
+        // The dashboard metrics cover the whole visible queue, while the
+        // filtered count covers all matching rows, including off-page rows.
+        let totals = self.bind_queue_stats(
+            &format!(
+                "SELECT {QUEUE_STATS},
+                    count(*) FILTER (WHERE ?1 IS NULL OR ({FILTER_JOBS})) AS queue_total,
+                    (SELECT count(*) FROM jobs WHERE state = 'completed' AND hidden = 0
+                        AND finished >= unixepoch() - 86400) AS recent_completed
+                 FROM jobs WHERE finished IS NULL AND hidden = 0"
+            ),
+            queue_filters,
+        )?;
         let results = self
             .0
             .batch(vec![
                 control,
                 queue_list,
-                queue_count,
                 history_list,
                 history_count,
-                stats,
-                completed,
+                totals,
             ])
             .await?;
         let missing = || crate::error("missing dashboard result");
-        let [control, queue_list, queue_count, history_list, history_count, stats, completed] =
-            <[worker::D1Result; 7]>::try_from(results).map_err(|_| missing())?;
+        let [control, queue_list, history_list, history_count, totals] =
+            <[worker::D1Result; 5]>::try_from(results).map_err(|_| missing())?;
         let control = control
             .results::<QueueControls>()?
             .pop()
             .ok_or_else(missing)?;
+        let totals = totals.results::<Totals>()?.pop().ok_or_else(missing)?;
         Ok(Dashboard {
             sealed: control.sealed,
             paused: control.paused == Some(1),
             pause_until: control.pause_until,
             speed_limit: control.speed_limit,
             queue: queue_list.results()?,
-            queue_total: queue_count
-                .results::<JobCount>()?
-                .pop()
-                .ok_or_else(missing)?
-                .total,
+            queue_total: totals.queue_total,
             history: history_list.results()?,
             history_total: history_count
                 .results::<JobCount>()?
                 .pop()
                 .ok_or_else(missing)?
                 .total,
-            stats: stats.results::<QueueStats>()?.pop().ok_or_else(missing)?,
-            recent_completed: completed
-                .results::<Completed>()?
-                .pop()
-                .ok_or_else(missing)?
-                .count,
+            stats: totals.stats,
+            recent_completed: totals.recent_completed,
         })
     }
 

@@ -2028,10 +2028,10 @@ impl JobQuery {
         )
     }
 
-    fn statements(&self, db: &Db, history: bool) -> Result<[worker::D1PreparedStatement; 2]> {
+    fn history_statements(&self, db: &Db) -> Result<[worker::D1PreparedStatement; 2]> {
         Ok([
-            self.list_statement(db, history)?,
-            db.count_statement(history, &self.filters)?,
+            self.list_statement(db, true)?,
+            db.count_statement(true, &self.filters)?,
         ])
     }
 }
@@ -2057,7 +2057,11 @@ async fn jobs(
         return failure("Invalid queue or history filters", 400);
     };
     let view = db
-        .dashboard(queue.statements(db, false)?, history.statements(db, true)?)
+        .dashboard(
+            queue.list_statement(db, false)?,
+            &queue.filters,
+            history.history_statements(db)?,
+        )
         .await?;
     let settings = config::decode(env, view.sealed)?;
     let manual_pause = view.paused;
@@ -2102,7 +2106,7 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         Err(message) => return failure(message, 400),
     };
     if history {
-        let page = db.history_page(query.statements(db, true)?).await?;
+        let page = db.history_page(query.history_statements(db)?).await?;
         let slots: Vec<_> = page.slots.iter().map(history_slot).collect();
         let paused = page.controls.paused == Some(1)
             || config::decode(env, page.controls.sealed)?
