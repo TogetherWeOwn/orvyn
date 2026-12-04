@@ -24,8 +24,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # A separate group, so a late draft run can never cancel the full checks.
     concurrency:
-      group: rust-${{ github.event_name }}-${{ github.ref }}
+      group: rust-fast-${{ github.ref }}
       cancel-in-progress: true
     env:
       CARGO_INCREMENTAL: 0
