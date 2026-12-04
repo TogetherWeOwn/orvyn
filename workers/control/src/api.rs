@@ -2479,12 +2479,7 @@ async fn register_single_index(
     bytes: Vec<u8>,
 ) -> Result<Response> {
     // Each index is checked and admitted against the configuration current at that moment.
-    // The coordinator arms a later tick before the reservation, so its stale intake recovery
-    // runs even if this request stops between reservation and queue release.
-    let (settings, _) = futures_util::try_join!(
-        config::current(env, db),
-        coordinator::command(env, Command::Recover)
-    )?;
+    let settings = config::current(env, db).await?;
     let id = job_id()?;
     let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
         Ok(job) => job,

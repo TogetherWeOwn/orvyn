@@ -137,9 +137,6 @@ pub enum Command {
     Settle {
         id: String,
     },
-    /// Sent before an upload reserves its job row: arms a later tick, so a reservation left
-    /// behind by a request that stops before queue release is still recovered.
-    Recover,
 }
 
 /// Polls only the Workflow status while a pipeline that announced its exit has not settled.
@@ -209,10 +206,6 @@ impl QueueCoordinator {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
-        if matches!(command, Command::Recover) {
-            self.wake(RECOVERY_DELAY).await?;
-            return Response::from_json(&true);
-        }
         let db = Db::new(&self.env)?;
         self.wake(Duration::from_millis(100)).await?;
         let changed = match command {
@@ -236,7 +229,7 @@ impl QueueCoordinator {
                 "UPDATE queue_control SET paused = 1, pause_until = unixepoch() + ? WHERE id = 1",
                 &[(minutes * 60).into()],
             )?.run().await?)?,
-            Command::Wake | Command::Recover => true,
+            Command::Wake => true,
             Command::PollFeeds => {
                 db.prepare("UPDATE feed_poll SET next_poll = 0")
                     .run()
@@ -421,25 +414,43 @@ impl QueueCoordinator {
             return Ok(Some(remaining.max(Duration::from_millis(100))));
         }
         if let Some(previous) = claim.previous_coordinator {
-            match command_to::<bool>(&self.env, &previous, None, Command::Wake).await {
-                Ok(_) => {
-                    db.sql(
-                        "UPDATE queue_control SET previous_coordinator = NULL
-                         WHERE id = 1 AND coordinator = ?1 AND previous_coordinator = ?2",
-                        &[name.as_str().into(), previous.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
-                }
-                // Retried on the next tick.
-                Err(_) => {
-                    observability::note("queue_predecessor_wake_failed");
-                    return Ok(None);
-                }
+            // The previous object clears the record itself once it has retired; until then it
+            // is woken again on every tick.
+            if command_to::<bool>(&self.env, &previous, None, Command::Wake)
+                .await
+                .is_err()
+            {
+                observability::note("queue_predecessor_wake_failed");
             }
+            return Ok(None);
         }
         self.handed_over.set(true);
         Ok(None)
+    }
+
+    /// Clears the handover record when it names this object, after its alarm is gone, so the
+    /// record shows that the previous coordinator has stopped.
+    #[cfg(not(feature = "articles-worker"))]
+    async fn acknowledge_retirement(&self) -> Result<()> {
+        let db = Db::new(&self.env)?;
+        let previous: Option<Option<String>> = db
+            .prepare("SELECT previous_coordinator FROM queue_control WHERE id = 1")
+            .first(Some("previous_coordinator"))
+            .await?;
+        let Some(Some(previous)) = previous else {
+            return Ok(());
+        };
+        let namespace = self.env.durable_object("QUEUE")?;
+        if namespace.id_from_name(&previous)? == self.state.id() {
+            db.sql(
+                "UPDATE queue_control SET previous_coordinator = NULL
+                 WHERE id = 1 AND previous_coordinator = ?1",
+                &[previous.as_str().into()],
+            )?
+            .run()
+            .await?;
+        }
+        Ok(())
     }
 
     #[cfg(not(feature = "articles-worker"))]
@@ -450,6 +461,7 @@ impl QueueCoordinator {
             // platform retries it.
             command(&self.env, Command::Wake).await?;
             self.state.storage().delete_alarm().await?;
+            self.acknowledge_retirement().await?;
             observability::note("queue_coordinator_retired");
             return Response::ok("retired");
         }
@@ -1618,8 +1630,10 @@ impl Probe {
     }
 }
 
-/// Admits an uploaded index straight from the API Worker: the same D1 reservation, staged NZB
-/// and queue release the coordinator runs for `Command::Add`, without a hop to its object.
+/// Admits an uploaded index straight from the API Worker, without a hop to the coordinator's
+/// object. Its job ID is new, so the NZB is staged first and the reservation, notification
+/// and queue release then commit in one batch: a request that stops partway leaves no
+/// hidden reservation, only an unreferenced staged object under a fresh ID.
 pub(crate) async fn admit(
     env: &Env,
     db: &Db,
@@ -1627,16 +1641,47 @@ pub(crate) async fn admit(
     job: NewJob,
 ) -> Result<bool> {
     let id = job.id.clone();
-    let accepted = admit_index(env, db, settings, job, None).await?;
-    link_job(&id, accepted);
-    Ok(accepted)
+    let media = settings.media_duplicates.intake(&job.name);
+    if media.action != media_duplicates::Action::Allow
+        && !media_duplicates::index_older_jobs(db).await?
+    {
+        return Err(error("Media duplicate indexing is in progress"));
+    }
+    let staging = env.bucket("STAGING")?;
+    staging
+        .put(index_key(&id), job.xml.as_bytes().to_vec())
+        .execute()
+        .await
+        .map_err(|_| error("could not store the NZB"))?;
+    let mut statements = vec![reservation(db, settings, &job, None)?];
+    statements.extend(added_notification(env, db, &job).await);
+    statements.push(release(db, &id)?);
+    let mut results = db.0.batch(statements).await?.into_iter();
+    let (Some(first), Some(last)) = (results.next(), results.last()) else {
+        return Err(error("missing queue intake result"));
+    };
+    let reserved = changed(first)?;
+    let added = changed(last)?;
+    if !reserved {
+        staging.delete(index_key(&id)).await?;
+        if settings.backup_duplicate_indexes
+            && staging::backup_duplicate(env, &id, job.xml).await.is_err()
+        {
+            observability::note("duplicate_index_backup_failed");
+        }
+    }
+    if added {
+        sort_on_arrival(db, settings).await?;
+    }
+    link_job(&id, added);
+    Ok(added)
 }
 
 async fn admit_index(
     env: &Env,
     db: &Db,
     settings: &config::Settings,
-    job: NewJob,
+    mut job: NewJob,
     parent: Option<&str>,
 ) -> Result<bool> {
     let id = job.id.as_str();
@@ -1646,6 +1691,70 @@ async fn admit_index(
     {
         return Err(error("Media duplicate indexing is in progress"));
     }
+    let inserted = reservation(db, settings, &job, parent)?.run().await?;
+    if !changed(inserted)? {
+        if parent.is_none()
+            && settings.backup_duplicate_indexes
+            && staging::backup_duplicate(env, id, job.xml).await.is_err()
+        {
+            observability::note("duplicate_index_backup_failed");
+        }
+        return Ok(false);
+    }
+    let write = env
+        .bucket("STAGING")?
+        .put(index_key(id), std::mem::take(&mut job.xml).into_bytes())
+        .execute()
+        .await;
+    if write.is_err() {
+        if parent.is_some() {
+            return Err(error("could not stage the nested NZB"));
+        }
+        db.sql(
+            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
+             WHERE id = ? AND state = 'ingesting'",
+            &[id.into()],
+        )?
+        .run()
+        .await?;
+        return Err(error("could not store the NZB"));
+    }
+    if let Some(parent) = parent {
+        let ready = changed(db.sql(
+            "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
+            &[id.into(), parent.into()],
+        )?.run().await?)?;
+        if !ready {
+            env.bucket("STAGING")?.delete(index_key(id)).await?;
+        }
+        return Ok(ready);
+    }
+    // Notification targets are read after staging, so a target rotated meanwhile is used.
+    let mut statements = Vec::new();
+    statements.extend(added_notification(env, db, &job).await);
+    statements.push(release(db, id)?);
+    let mut results = db.0.batch(statements).await?;
+    let added = changed(
+        results
+            .pop()
+            .ok_or_else(|| error("missing queue intake result"))?,
+    )?;
+    if added {
+        sort_on_arrival(db, settings).await?;
+    }
+    Ok(added)
+}
+
+/// The statement that reserves a hidden `ingesting` row for an index, applying the duplicate,
+/// name and media rules current in `settings`.
+fn reservation(
+    db: &Db,
+    settings: &config::Settings,
+    job: &NewJob,
+    parent: Option<&str>,
+) -> Result<worker::D1PreparedStatement> {
+    let id = job.id.as_str();
+    let media = settings.media_duplicates.intake(&job.name);
     let mut bindings = vec![
         id.into(),
         job.name.as_str().into(),
@@ -1653,8 +1762,10 @@ async fn admit_index(
         job.priority.into(),
         (job.bytes as f64).into(),
         job.fingerprint
+            .as_deref()
             .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
         job.sealed_password
+            .as_deref()
             .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
         job.post_processing.into(),
         (job.posted_at as f64).into(),
@@ -1663,7 +1774,7 @@ async fn admit_index(
     ];
     bindings.extend(media.bindings());
     let verdict = media_duplicates::VERDICT;
-    let inserted = db.sql(
+    db.sql(
         &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
              (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
          admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
@@ -1695,45 +1806,26 @@ async fn admit_index(
                 AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
             ))"),
         &bindings,
-    )?.run().await?;
-    if !changed(inserted)? {
-        if parent.is_none()
-            && settings.backup_duplicate_indexes
-            && staging::backup_duplicate(env, id, job.xml).await.is_err()
-        {
-            observability::note("duplicate_index_backup_failed");
-        }
-        return Ok(false);
-    }
-    let write = env
-        .bucket("STAGING")?
-        .put(index_key(id), job.xml.into_bytes())
-        .execute()
-        .await;
-    if write.is_err() {
-        if parent.is_some() {
-            return Err(error("could not stage the nested NZB"));
-        }
-        db.sql(
-            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
-             WHERE id = ? AND state = 'ingesting'",
-            &[id.into()],
-        )?
-        .run()
-        .await?;
-        return Err(error("could not store the NZB"));
-    }
-    if let Some(parent) = parent {
-        let ready = changed(db.sql(
-            "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
-            &[id.into(), parent.into()],
-        )?.run().await?)?;
-        if !ready {
-            env.bucket("STAGING")?.delete(index_key(id)).await?;
-        }
-        return Ok(ready);
-    }
-    // Notification targets are read after staging, so a target rotated meanwhile is used.
+    )
+}
+
+/// The statement that releases a reserved row to the queue.
+fn release(db: &Db, id: &str) -> Result<worker::D1PreparedStatement> {
+    db.sql(
+        "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
+             phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
+             WHERE id = ?1 AND state = 'ingesting'",
+        &[id.into(), media_duplicates::HOLD_PHASE.into()],
+    )
+}
+
+/// The `JobAdded` notification for an index, read from the configuration current now.
+async fn added_notification(
+    env: &Env,
+    db: &Db,
+    job: &NewJob,
+) -> Option<worker::D1PreparedStatement> {
+    let id = job.id.as_str();
     let notification = async {
         let Some(sealed) = config::sealed_current(db).await? else {
             return Ok(None);
@@ -1750,27 +1842,10 @@ async fn admit_index(
         )
     }
     .await;
-    let mut statements = Vec::new();
-    match notification {
-        Ok(notification) => statements.extend(notification),
-        Err(_) => observability::note("intake_notification_failed"),
-    }
-    statements.push(db.sql(
-        "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
-             phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
-             WHERE id = ?1 AND state = 'ingesting'",
-        &[id.into(), media_duplicates::HOLD_PHASE.into()],
-    )?);
-    let mut results = db.0.batch(statements).await?;
-    let added = changed(
-        results
-            .pop()
-            .ok_or_else(|| error("missing queue intake result"))?,
-    )?;
-    if added {
-        sort_on_arrival(db, settings).await?;
-    }
-    Ok(added)
+    notification.unwrap_or_else(|_| {
+        observability::note("intake_notification_failed");
+        None
+    })
 }
 
 async fn sort_on_arrival(db: &Db, settings: &config::Settings) -> Result<()> {
@@ -1820,9 +1895,6 @@ const LEGACY_NAME: &str = "queue";
 /// Cloudflare's default deferred code update moves an active object to a new version within
 /// 300 seconds of the deploy; the margin covers clock skew between objects.
 const HANDOVER_FENCE: Duration = Duration::from_secs(330);
-/// How far ahead `Command::Recover` arms the next tick: past any intake request, so the tick
-/// sees the reservation it protects.
-const RECOVERY_DELAY: Duration = Duration::from_secs(60);
 
 pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await

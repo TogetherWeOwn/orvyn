@@ -550,8 +550,9 @@ which name last ticked and since when (`queue_control.coordinator` and
 idle, the new coordinator serves commands at once but waits 330 seconds before
 its first tick, because Cloudflare can keep the previous object on its earlier
 code and configuration for up to 300 seconds after a deploy. It then wakes the
-previous object (`previous_coordinator`), which stops at that alarm and wakes
-it back, so only one coordinator dispatches. Queue dispatch pauses for about
+previous object (`previous_coordinator`) on each tick. The previous object wakes
+the new one, deletes its own alarm and only then clears `previous_coordinator`,
+so only one coordinator dispatches. Queue dispatch pauses for about
 five minutes after a release that changes the name; running pipelines continue.
 
 To roll back to a control version older than this behaviour (migration
@@ -559,9 +560,9 @@ To roll back to a control version older than this behaviour (migration
 
 1. Set `PLACEMENT_HINT` to an empty string on the serving version.
 2. Wait until `queue_control.previous_coordinator` is `NULL` and
-   `coordinator` is `queue`, which happens about six minutes later. At that
-   point the `queue` object has woken the regional object, and that object
-   has retired. Its logs show `queue_coordinator_retired`.
+   `coordinator` is `queue`, about six minutes later. The regional object
+   clears that column itself, after deleting its alarm, so a `NULL` means it
+   has stopped. Its logs show `queue_coordinator_retired`.
 3. Deploy the older version. Older code ignores the added columns.
 
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
