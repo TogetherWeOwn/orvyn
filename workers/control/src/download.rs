@@ -413,6 +413,25 @@ fn experimental_provider_shards(env: &Env, server: &config::Server) -> bool {
     })
 }
 
+pub(crate) fn lane_provider<'a>(
+    env: &Env,
+    servers: &'a [config::Server],
+) -> Option<&'a config::Server> {
+    if !env
+        .var("PROVIDER_LANE_SOCKET")
+        .is_ok_and(|value| value.to_string() == "1")
+    {
+        return None;
+    }
+    let mut enabled = servers.iter().filter(|server| server.enabled);
+    let server = enabled.next()?;
+    (enabled.next().is_none()
+        && server.connections == PROVIDER_CONNECTIONS as u8
+        && server.policy.quota_bytes == 0
+        && experimental_provider_shards(env, server))
+    .then_some(server)
+}
+
 pub async fn provider_command(
     env: &Env,
     server: &config::Server,
@@ -1461,6 +1480,11 @@ async fn fetch_batch(
     server: usize,
     ids: &[&str],
 ) -> Result<BatchResult> {
+    if let Some(local) = &source.local {
+        if source.servers[server].enabled {
+            return local.fetch(source, server, ids).await;
+        }
+    }
     if !source.providers || !experimental_provider_shards(source.env, &source.servers[server]) {
         return fetch_batch_slot(source, server, 0, ids).await;
     }
@@ -1492,6 +1516,112 @@ async fn fetch_batch(
         combined.quota |= result.quota;
     }
     Ok(combined)
+}
+
+struct LaneProvider {
+    connections: ConnectionLimit,
+    idle: RefCell<Option<(config::Server, Client)>>,
+}
+
+impl LaneProvider {
+    async fn fetch(
+        &self,
+        source: &ArticleSource<'_>,
+        index: usize,
+        ids: &[&str],
+    ) -> Result<BatchResult> {
+        let current = config::ArticleSettings::current(source.env, source.db).await?;
+        let server = &source.servers[index];
+        let Some(live) =
+            lane_provider(source.env, &current.servers).filter(|live| live.same_endpoint(server))
+        else {
+            self.idle.take();
+            return Err(error("proof provider is unavailable"));
+        };
+        let server = server.with_proxy(current.outbound_proxy.as_ref());
+        let server = server.as_ref();
+        if !live
+            .policy
+            .eligible(source.posted_at, worker::Date::now().as_millis())
+        {
+            self.idle.take();
+            return Ok(BatchResult {
+                replies: (0..ids.len()).map(|_| Reply::Missing).collect(),
+                bytes: 0,
+                blocked: true,
+                unavailable: false,
+                untested: false,
+                quota: false,
+            });
+        }
+        let client = self
+            .idle
+            .take()
+            .filter(|(saved, _)| saved.same_connection(server))
+            .map(|(_, client)| client);
+        let charged = Cell::new(crate::provider_usage::Transfer::default());
+        let ids = ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let ReadBatch {
+            envelope,
+            output,
+            idle,
+            ..
+        } = match select(
+            pin!(source.cancel.cancelled()),
+            pin!(read_articles(
+                server,
+                &ids,
+                false,
+                &self.connections,
+                &charged,
+                client,
+                true
+            )),
+        )
+        .await
+        {
+            Either::Left(_) => return Err(error("download cancelled")),
+            Either::Right((result, _)) => result?,
+        };
+        self.idle
+            .replace(idle.map(|client| (server.clone(), client)));
+        let transfer = charged.get();
+        crate::provider_usage::record(source.db, &server.host_key(), server.port, transfer).await?;
+        let mut counters = envelope.counters;
+        let mut output = output.into_iter();
+        let replies = envelope
+            .batch
+            .articles
+            .iter()
+            .enumerate()
+            .map(|(index, len)| {
+                if len.is_some() {
+                    let article = output.next().and_then(|body| decode(&body));
+                    if let Some(article) = article {
+                        counters.articles_ok += 1;
+                        return Reply::Received(Fetched::Body(article));
+                    }
+                    counters.errors += 1;
+                } else if envelope.batch.errors.contains(&index) {
+                    return Reply::Error;
+                }
+                Reply::Missing
+            })
+            .collect();
+        add_stats(server, &counters);
+        let bytes = u64::from(envelope.batch.wire_bytes);
+        if let Some(ms) = envelope.batch.wire_ms {
+            crate::meter::wire(bytes, u64::from(ms));
+        }
+        Ok(BatchResult {
+            replies,
+            bytes,
+            blocked: envelope.batch.blocked,
+            unavailable: envelope.batch.unavailable,
+            untested: envelope.batch.blocked && envelope.batch.unavailable,
+            quota: false,
+        })
+    }
 }
 
 async fn fetch_batch_slot(
@@ -1691,6 +1821,7 @@ struct ArticleSource<'a> {
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
     provider_slot: Option<usize>,
+    local: Option<LaneProvider>,
     /// Controls read with the phase, used for the first check.
     seed: Option<crate::db::LiveControls>,
     /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
@@ -2306,6 +2437,13 @@ impl<'a> FileStream<'a> {
             source: ArticleSource {
                 share: share.max(1),
                 provider_slot,
+                local: provider_slot
+                    .and_then(|_| lane_provider(env, &settings.servers))
+                    .map(|_| LaneProvider {
+                        connections: ConnectionLimit::new(NonZeroU16::MIN)
+                            .with_byob_reads(crate::runtime::byob_reads(env)),
+                        idle: RefCell::new(None),
+                    }),
                 ..ArticleSource::new(env, context, settings, file.date, false)?
             },
             file,
@@ -2355,6 +2493,7 @@ impl<'a> ArticleSource<'a> {
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             provider_slot: None,
+            local: None,
             seed: context.take_live(),
             share: 1,
             providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())
