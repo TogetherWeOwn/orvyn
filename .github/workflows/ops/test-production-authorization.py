@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -14,7 +15,7 @@ TAG_SHA = "b" * 40
 DIGEST = "c" * 64
 REF = "refs/tags/production-authorized"
 WRITES = [
-    "migration", "workers/control/wrangler.articles.toml",
+    "migration", "workers/egress/wrangler.toml", "workers/control/wrangler.articles.toml",
     "workers/par2-repair/wrangler.toml", "workers/control/wrangler.toml",
 ]
 
@@ -72,6 +73,10 @@ def mock_command(command, args):
         if args[:2] == ["deploy", "--config"] and "--dry-run" in args:
             return
         if args[:2] == ["deployments", "status"]:
+            config = args[args.index("--config") + 1]
+            if os.environ.get("MISSING_WORKER") == config and config not in (state / "writes").read_text().splitlines():
+                print("This Worker does not exist on your account. [code: 10007]", file=sys.stderr)
+                sys.exit(1)
             print('{"versions":[{"version_id":"version","percentage":100}]}')
         elif args[:2] == ["versions", "view"]:
             print(json.dumps({"annotations": {"workers/tag": SHA}}))
@@ -148,6 +153,14 @@ class ProductionAuthorization(unittest.TestCase):
         for value in ("mock-key", "mock-secret", self.env["WEB_ANALYTICS_SITE_TOKEN"]):
             self.assertNotIn(value, result.stdout + result.stderr)
 
+    def test_only_egress_can_be_created_on_first_deploy(self):
+        result = self.run_script("deploy.sh", MISSING_WORKER=WRITES[1])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES)
+        result = self.run_script("deploy.sh", MISSING_WORKER=WRITES[-1])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.state / "writes").read_text(), "")
+
     def test_missing_composed_publication_credentials_stop_before_any_write(self):
         for variable in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY"):
             with self.subTest(variable=variable):
@@ -184,6 +197,22 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("production-authorized", result.stderr)
                 self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES[:completed])
+
+    def test_only_the_service_binding_can_reach_egress_and_its_telemetry_is_off(self):
+        root = OPS.parents[2]
+        control, egress = (tomllib.loads((root / path).read_text()) for path in (WRITES[-1], WRITES[1]))
+        for caller, relay in ((control, egress), (control["env"]["staging"], egress["env"]["staging"])):
+            self.assertFalse(relay["workers_dev"])
+            self.assertFalse(relay["preview_urls"])
+            self.assertEqual(relay["routes"], [])
+            observability = relay.get("observability", egress["observability"])
+            self.assertFalse(observability["enabled"])
+            self.assertFalse(observability["logs"]["enabled"])
+            self.assertFalse(observability["logs"]["invocation_logs"])
+            self.assertFalse(observability["traces"]["enabled"])
+            self.assertFalse(observability["issues"]["enabled"])
+            binding, = [service for service in caller["services"] if service["binding"] == "EGRESS"]
+            self.assertEqual(binding, {"binding": "EGRESS", "service": relay["name"], "entrypoint": "Egress"})
 
 
 if __name__ == "__main__":

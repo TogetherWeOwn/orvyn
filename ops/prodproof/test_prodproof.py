@@ -49,8 +49,8 @@ def ydecode(lines):
 class DeploymentTest(unittest.TestCase):
     def test_production_and_staging_come_from_wrangler(self):
         production, staging = deployment.load("production"), deployment.load("staging")
-        self.assertEqual(len(set(production.scripts)), 3)
-        self.assertEqual(len(set(production.scripts) | set(staging.scripts)), 6)
+        self.assertEqual(len(set(production.scripts)), 4)
+        self.assertEqual(len(set(production.scripts) | set(staging.scripts)), 8)
         self.assertTrue(production.database_id)
         self.assertIsNone(staging.database_id)
         self.assertNotEqual(production.staging_bucket, staging.staging_bucket)

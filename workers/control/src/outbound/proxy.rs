@@ -11,13 +11,14 @@ use hyper_util::rt::TokioIo;
 use nzb_transport::workers::proxied_https_stream;
 use serde::Deserialize;
 use url::{Host, Position, Url};
-use worker::{Delay, Headers, Method, Response, Result};
+use worker::{Delay, Env, Headers, Method, Response, Result};
 
 use crate::{bounded, config::Proxy, error};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn send(
+    env: &Env,
     proxy: &Proxy,
     url: &Url,
     method: Method,
@@ -25,7 +26,7 @@ pub(super) async fn send(
     body: &[u8],
 ) -> Result<Response> {
     let (host, address) = match url.host().ok_or_else(|| error("missing HTTPS host"))? {
-        Host::Domain(host) => (host.to_owned(), resolve(host).await?),
+        Host::Domain(host) => (host.to_owned(), resolve(env, host).await?),
         Host::Ipv4(address) => (address.to_string(), address.into()),
         Host::Ipv6(address) => (address.to_string(), address.into()),
     };
@@ -132,7 +133,7 @@ struct DnsAnswer {
     data: String,
 }
 
-async fn resolve(host: &str) -> Result<IpAddr> {
+async fn resolve(env: &Env, host: &str) -> Result<IpAddr> {
     for kind in [1, 28] {
         let mut url =
             Url::parse("https://cloudflare-dns.com/dns-query").expect("fixed DNS endpoint");
@@ -142,7 +143,8 @@ async fn resolve(host: &str) -> Result<IpAddr> {
         let headers = Headers::new();
         headers.set("accept", "application/dns-json")?;
         let answer = timed(async {
-            let mut response = super::direct(url.as_str(), Method::Get, headers, &[]).await?;
+            let mut response =
+                super::private_fetch(env, url.as_str(), Method::Get, headers, &[]).await?;
             if response.status_code() != 200 {
                 return Err(error("HTTPS proxy could not resolve the destination"));
             }

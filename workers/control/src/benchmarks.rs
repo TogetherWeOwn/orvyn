@@ -100,7 +100,7 @@ pub async fn run(env: &Env, db: &Db) -> Result<Response> {
     let settings = crate::config::current(env, db).await?;
     let selftest = async {
         let url = crate::outbound::selftest_url(&settings.selftest_host)?;
-        let http = crate::outbound::Client::new(&settings);
+        let http = crate::outbound::Client::new(env, &settings);
         let request = async move {
             let (_, mut response) = http.get_with_origin(url.as_str(), Some(&url)).await.ok()?;
             if response.status_code() != 200 {
