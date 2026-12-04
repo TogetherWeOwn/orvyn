@@ -493,6 +493,7 @@ const par2Requests = [];
 const preflightReferences = new Set();
 const uploads = new Map();
 const final = new Map();
+let historyDeletes;
 const feedRequests = [];
 const indexerKey = randomBytes(24).toString("base64");
 const providerRequests = [];
@@ -790,6 +791,19 @@ async function outbound(request) {
     return new Response("<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>");
   }
   if (request.method === "DELETE") {
+    if (historyDeletes && url.pathname.includes(historyDeletes.job)) {
+      const batch = historyDeletes;
+      batch.paths.push(url.pathname);
+      batch.active += 1;
+      batch.peak = Math.max(batch.peak, batch.active);
+      try {
+        await setTimeout(40);
+        if (url.pathname === batch.failPath) return new Response(null, { status: 503 });
+        return new Response(null, { status: final.delete(url.pathname) ? 204 : 404 });
+      } finally {
+        batch.active -= 1;
+      }
+    }
     if (url.searchParams.has("uploadId")) uploads.delete(url.pathname);
     else final.delete(url.pathname);
     return new Response(null, { status: 204 });
@@ -2269,14 +2283,56 @@ try {
   assert.equal(await (await bucket.get(`_indexes/${external.nzo_ids[0]}.nzb`)).text(), index(["plain"]));
   assert.deepEqual((await staging.list()).objects, []);
 
-  settings.retain_completed_nzbs = false;
+  const externalId = external.nzo_ids[0];
+  const externalRoot = `default/plain-${externalId}`;
+  const extraKeys = Array.from({ length: 23 }, (_, i) => `${externalRoot}/${i.toString().padStart(2, "0")}.txt`);
+  const originalPaths = [...extraKeys, `${externalRoot}/plain.txt`].map((path) => `/fixture-bucket/${path}`);
+  const [failPath, absentPath] = originalPaths;
+  await db.batch(extraKeys.map((path) => db.prepare("INSERT INTO completed_objects VALUES (?, ?)").bind(externalId, path)));
+  for (const path of originalPaths) {
+    if (path !== absentPath) final.set(path, empty);
+  }
+  const unrelatedPath = `/fixture-bucket/default/unrelated-${externalId}/00.txt`;
+  const newDestinationPath = `/switched-bucket/${extraKeys[0]}`;
+  final.set(unrelatedPath, empty);
+  final.set(newDestinationPath, empty);
+  historyDeletes = { job: externalId, failPath, paths: [], active: 0, peak: 0 };
+  const cleanupRow = () => db.prepare(`SELECT output, publication_destination, remove_output_after,
+    (SELECT count(*) FROM completed_objects WHERE job_id = jobs.id) AS journal FROM jobs WHERE id = ?`)
+    .bind(externalId).first();
+  try {
+    settings.retain_completed_nzbs = false;
+    settings.destination.external.bucket = "switched-bucket";
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+    assert.deepEqual((await arr("history", {
+      name: "delete", value: "page", nzo_ids: externalId, del_files: 1,
+    })).nzo_ids, [externalId]);
+    const deferred = await until(async () => {
+      const row = await cleanupRow();
+      return row.remove_output_after > Date.now() / 1000 && row;
+    });
+    assert.equal(deferred.journal, 24);
+    assert.ok(deferred.output && deferred.publication_destination);
+    assert.equal(historyDeletes.peak, 4);
+    assert.equal(historyDeletes.active, 0);
+    assert.deepEqual(historyDeletes.paths.slice().sort(), originalPaths.slice().sort());
+    assert.deepEqual(originalPaths.filter((path) => final.has(path)), [failPath]);
+
+    historyDeletes.failPath = null;
+    historyDeletes.paths.length = 0;
+    await db.prepare("UPDATE jobs SET remove_output_after = unixepoch() WHERE id = ?").bind(externalId).run();
+    await until(async () => (await cleanupRow()).remove_output_after === null);
+    assert.deepEqual(await cleanupRow(), { output: null, publication_destination: null, remove_output_after: null, journal: 0 });
+    assert.deepEqual(historyDeletes.paths.slice().sort(), originalPaths.slice().sort());
+    assert.ok(originalPaths.every((path) => !final.has(path)));
+    assert.ok(final.has(unrelatedPath) && final.has(newDestinationPath));
+  } finally {
+    historyDeletes = undefined;
+    final.delete(unrelatedPath);
+    final.delete(newDestinationPath);
+  }
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  const externalId = external.nzo_ids[0];
-  assert.deepEqual((await arr("history", {
-    name: "delete", value: "page", nzo_ids: externalId, del_files: 1,
-  })).nzo_ids, [externalId]);
-  await until(() => !final.has(`/fixture-bucket/default/plain-${externalId}/plain.txt`));
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
   const repairRoot = `tv/Repair only-${repairOnly}`;

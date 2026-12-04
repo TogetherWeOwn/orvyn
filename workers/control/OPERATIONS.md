@@ -163,7 +163,12 @@ The compatibility command is `mode=history&name=delete`. Pass job IDs in
 `value`, use `value=filtered` with filters, use `value=page` with the displayed
 `nzo_ids`, or use `value=all` for the whole matching view. Set `archive=1` for
 archived history and `del_files=1` to include completed files. The response
-returns the accepted job IDs. Background cleanup retries storage failures.
+returns the accepted job IDs. Background cleanup processes up to 24 recorded
+keys per job in a batch. For S3 it issues up to four deletes at a time against
+the destination saved at publication, even after a settings change. A missing
+S3 key counts as deleted. If a delete fails, cleanup waits for the batch to
+settle and retries the recorded keys after five minutes. R2 uses a single bulk
+delete for each batch.
 
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
 ties by default. Enable parallel downloads within a tier to share requests among
