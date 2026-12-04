@@ -95,7 +95,9 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
         Ok::<_, Error>(response)
     })
     .await?;
-    if page && response.status_code() >= 400 {
+    let status = response.status_code();
+    observation.finish(status);
+    if page && status >= 400 {
         response = api::error_page(response, observation.reference(), &env).await?;
     }
     let headers = response.headers_mut();
@@ -115,7 +117,7 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
             "default-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )?;
     }
-    observation.respond(response)
+    observation.with_reference(response)
 }
 
 #[cfg_attr(not(feature = "articles-worker"), worker::event(scheduled))]

@@ -124,7 +124,7 @@ pub fn add_rum(page: &mut String, token: Option<&str>) {
     }
 }
 
-/// Strong validator for `render(app_name)` without hashing the whole page per request.
+/// Strong validator for the rendered page without hashing the whole page per request.
 pub fn etag(app_name: &str, rum_token: Option<&str>) -> String {
     let mut hash = Sha256::new();
     hash.update(app_name.as_bytes());

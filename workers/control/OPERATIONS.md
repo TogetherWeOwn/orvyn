@@ -271,11 +271,11 @@ Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
 Create a Cloudflare Web Analytics site for the production hostname with manual
-snippet installation. Store its public site token in the production environment
-secret `WEB_ANALYTICS_SITE_TOKEN`. The protected job installs it on control with
-the deployed bundle. On staging, supply a site token for the staging hostname
-when deploying control to exercise the beacon on both the dashboard and error
-pages. Confirm the HTML includes the beacon, the browser can POST to the
+snippet installation and automatic injection off. Store its public site token in
+the production environment secret `WEB_ANALYTICS_SITE_TOKEN` before the release.
+The protected job installs it with the bundle. On staging, supply a site token
+for the staging hostname when deploying control. Verify that the dashboard and
+HTML errors each contain one beacon, the browser can POST to the
 collector, and a Worker-generated error shows the ID from `X-Request-ID`.
 
 **Deploy production** waits for Rust checks and release authorization. It
