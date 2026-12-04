@@ -38,6 +38,24 @@ opt-level = 3
 [profile.release.package.unrar-rs]
 opt-level = 3
 
+[profile.control]
+inherits = "release"
+opt-level = "z"
+strip = "debuginfo"
+
+# Override the speed settings inherited from release for the Control build.
+[profile.control.package.nzb-core]
+opt-level = "z"
+
+[profile.control.package.nzb-transport]
+opt-level = "z"
+
+[profile.control.package.nzb-window]
+opt-level = "z"
+
+[profile.control.package.unrar-rs]
+opt-level = "z"
+
 [profile.articles]
 inherits = "release"
 opt-level = "z"
