@@ -1275,9 +1275,13 @@ async fn native(
             let Some(hook) = settings.webhooks.iter().find(|hook| hook.name == test.name) else {
                 return failure("Unknown webhook", 404);
             };
-            if integrations::test_webhook(crate::outbound::Client::new(&settings), hook, test.event)
-                .await
-                .unwrap_or(false)
+            if integrations::test_webhook(
+                crate::outbound::Client::new(env, &settings),
+                hook,
+                test.event,
+            )
+            .await
+            .unwrap_or(false)
             {
                 success()
             } else {

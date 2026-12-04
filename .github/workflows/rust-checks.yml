@@ -147,6 +147,7 @@ jobs:
           # Article module budget: 1 MiB (revised from 1,000,000 B; hybrid post-quantum TLS adds ~25 KB).
           test "$(wc -c < workers/control/articles-build/index_bg.wasm)" -le 1048576
           worker-build workers/par2-repair --release --no-opt
+          worker-build workers/egress --release --no-opt
       - name: Set up Node for workerd
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
@@ -171,5 +172,6 @@ jobs:
             workers/control/ui/app.js
             workers/control/ui/es.json
             workers/par2-repair/build/
+            workers/egress/build/
           if-no-files-found: error
           retention-days: 7

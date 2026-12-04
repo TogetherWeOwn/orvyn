@@ -6,12 +6,13 @@ In the same shell, run `export PATH="$PWD/target/lane-tools/worker-build/bin:$PA
 
 ## Local Worker
 
-Apply the D1 migrations and start the three Workers with Wrangler.
+Apply the D1 migrations and start the Workers with Wrangler.
 
 ```sh
 wrangler d1 migrations apply DB --local -c workers/control/wrangler.toml
 wrangler dev --local -c workers/control/wrangler.toml \
-  -c workers/control/wrangler.articles.toml -c workers/par2-repair/wrangler.toml
+  -c workers/control/wrangler.articles.toml -c workers/par2-repair/wrangler.toml \
+  -c workers/egress/wrangler.toml
 ```
 
 Set `API_KEY` and `CONFIG_KEY` in the ignored `workers/control/.dev.vars`
@@ -28,6 +29,7 @@ Cloudflare Access application must cover both paths.
 
 For the deterministic workerd smoke, build control with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --release`
 and repair with `worker-build workers/par2-repair --release --no-opt`.
+Build egress with `worker-build workers/egress --release --no-opt`.
 Build Articles with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile articles --out-dir articles-build --features articles-worker`.
 Run `workers/control/tests/workerd.mjs` using the command in its header. The
 smoke exercises Direct Unpack before a later RAR volume commits, PAR2
@@ -193,7 +195,7 @@ use their existing Cloudflare control-plane routes.
 ## Staging and production releases
 
 The default Wrangler targets are the existing production services. Stage with
-`--env staging` on all three configs. Provision the D1 database and two R2
+`--env staging` on all four configs. Provision the D1 database and two R2
 buckets named in those blocks. Staging uses its own Workflow, Durable Objects,
 and service bindings, with Cron disabled. For remote smoke tests, give
 staging control a separate Access-protected custom domain using
@@ -217,6 +219,7 @@ use the same builds for staging:
 ```sh
 export WRANGLER_BUILD_PREBUILT=1
 wrangler d1 migrations apply DB --remote --env staging -c workers/control/wrangler.toml
+wrangler deploy --env staging -c workers/egress/wrangler.toml
 wrangler deploy --env staging --keep-vars -c workers/control/wrangler.articles.toml
 wrangler deploy --env staging --keep-vars -c workers/par2-repair/wrangler.toml
 wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/control/wrangler.toml
@@ -288,12 +291,22 @@ rechecks the tag while verifying the tested bundle, checks the tip of `main`
 before migrations, and checks the tag again immediately before applying
 migrations and before each Worker deploy. The job records the current
 versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
-articles, PAR2, and control in that order. The workflow summary records the
+egress, articles, PAR2, and control in that order. The workflow summary records the
 revision, attempt, and verified serving version of each Worker. Each Worker
 version carries the full Git SHA and a link back to the run. A first proof
 against the existing deployment should use an approved operations-only
 revision. Follow the production hostname and Worker Issues for 30 minutes
 after release and record the run and observed health.
+
+Control traces include the `EGRESS` service's `send` RPC method. Opaque integration
+URLs and S3 requests travel in the RPC argument. The egress Worker fetches them
+with logs, traces and Issues disabled and has no public route or preview URL.
+Outbound transport errors use a fixed message because platform errors can
+contain the destination URL.
+Keep that configuration on every environment. Verify changes with a synthetic
+URL carrying distinct path and query canaries. Check delivery at the fixture
+origin, then inspect the complete Control trace for the RPC span and search all
+span attributes for both canaries. The egress Worker should emit no spans.
 
 ### Release proof harness
 
@@ -317,7 +330,7 @@ changes anything:
 
 - the target URL is a custom domain of that environment's control Worker, and
   that Worker's live D1 and R2 bindings are the ones the run reads and audits;
-- all three Workers serve 100% of `$SHA`;
+- all four Workers serve 100% of `$SHA`;
 - the queue is idle;
 - no integrations, history limit or transfer quota are configured.
 

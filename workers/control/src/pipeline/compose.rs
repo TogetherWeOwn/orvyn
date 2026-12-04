@@ -82,8 +82,8 @@ impl Composer {
             config(&staging_bucket),
         ) {
             (true, Ok(completed), Ok(staging)) => Some(Self {
-                store: S3Store::new(completed, WorkerHttp(Direct)),
-                source: S3Store::new(staging, WorkerHttp(Direct)),
+                store: S3Store::new(completed, WorkerHttp(Direct(env.clone()))),
+                source: S3Store::new(staging, WorkerHttp(Direct(env.clone()))),
                 staging_bucket,
             }),
             _ => {
@@ -101,7 +101,7 @@ pub(super) fn switched_on(env: &Env) -> bool {
 }
 
 /// Fetches R2's S3 endpoint directly; it is not a user-configured destination.
-pub(super) struct Direct;
+pub(super) struct Direct(Env);
 
 impl WorkerFetch for Direct {
     async fn send(
@@ -111,7 +111,7 @@ impl WorkerFetch for Direct {
         headers: Headers,
         body: &[u8],
     ) -> worker::Result<Response> {
-        crate::outbound::direct(url, method, headers, body).await
+        crate::outbound::private_fetch(&self.0, url, method, headers, body).await
     }
 }
 
