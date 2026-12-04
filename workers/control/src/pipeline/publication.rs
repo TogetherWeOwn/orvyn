@@ -644,12 +644,13 @@ impl Pipeline {
                     });
                 }
             }
-            if inline
-                && matches!(&settings.destination, config::Destination::R2)
-                && !crate::scheduler::post_processing_paused(context.db).await?
-            {
+            if inline && matches!(&settings.destination, config::Destination::R2) {
                 let root = job.output_prefix.as_deref().unwrap_or(&root);
-                return publish_standalone_r2(context, &settings, root, &batches[0]).await;
+                if let Some(result) =
+                    publish_standalone_r2(context, &settings, root, &batches[0]).await?
+                {
+                    return Ok(result);
+                }
             }
             let journal = context.journal();
             for (position, batch) in batches.into_iter().enumerate() {
@@ -681,13 +682,30 @@ async fn publish_standalone_r2(
     settings: &config::Settings,
     root: &str,
     artifacts: &[Artifact],
-) -> Result<Publication> {
+) -> Result<Option<Publication>> {
+    if root.starts_with(super::FAILED_PREFIX) {
+        return Err(error("invalid publication path"));
+    }
+    #[derive(Deserialize)]
+    struct Claim {
+        output_prefix: Option<String>,
+    }
     let destination =
         crate::history::seal_destination(context.env, context.id, &settings.destination)?;
+    // A held post-processing queue returns a NULL root so preparation saves its
+    // manifest and lets the ordinary publication step wait for the pause.
     let claim = context.db.sql(
-        "UPDATE jobs SET phase = 'Publishing', output_prefix = coalesce(output_prefix, ?2),
-             publication_destination = coalesce(publication_destination, ?3)
-         WHERE id = ?1 AND running = 1 AND state <> 'cancelling' RETURNING output_prefix",
+        "WITH gate(open) AS (
+             SELECT (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1
+         )
+         UPDATE jobs SET (phase, output_prefix, publication_destination) = (
+             SELECT CASE WHEN open THEN 'Publishing' ELSE phase END,
+                    CASE WHEN open THEN coalesce(output_prefix, ?2) ELSE output_prefix END,
+                    CASE WHEN open THEN coalesce(publication_destination, ?3) ELSE publication_destination END
+             FROM gate
+         )
+         WHERE id = ?1 AND running = 1 AND state <> 'cancelling'
+         RETURNING CASE WHEN (SELECT open FROM gate) THEN output_prefix END AS output_prefix",
         &[context.id.into(), root.into(), destination.into()],
     )?;
     let staging_journal = context.journal();
@@ -697,10 +715,12 @@ async fn publish_standalone_r2(
             .iter()
             .map(|file| (file.scope.as_str(), file.key.as_str())),
     );
-    let (root, staged) =
-        futures_util::future::join(claim.first::<String>(Some("output_prefix")), staged).await;
-    let Some(root) = root? else {
-        return Ok(Publication::Cancelled);
+    let (claim, staged) = futures_util::future::join(claim.first::<Claim>(None), staged).await;
+    let Some(claim) = claim? else {
+        return Ok(Some(Publication::Cancelled));
+    };
+    let Some(root) = claim.output_prefix else {
+        return Ok(None);
     };
     if root.starts_with(super::FAILED_PREFIX) {
         return Err(error("invalid publication path"));
@@ -731,10 +751,10 @@ async fn publish_standalone_r2(
     for result in results {
         result?;
     }
-    Ok(Publication::Published(format!(
+    Ok(Some(Publication::Published(format!(
         "{}/{root}",
         settings.completed_path.trim_end_matches('/')
-    )))
+    ))))
 }
 
 async fn resubmit_indexes(
