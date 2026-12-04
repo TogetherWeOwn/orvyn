@@ -442,9 +442,9 @@ placed queue coordinator, follow the coordinator rollback steps under
 `PLACEMENT_HINT` below; otherwise two coordinators can dispatch at once. Roll control back before
 the PAR2 service: control copies stored ZIP members through the PAR2 service's
 `/publish` route, so an older PAR2 version under a newer control fails those
-publications. Versions before the 4 KiB dictionary rows cannot read pages a
-newer version wrote. After rolling back past that change, a large RAR5
-extraction that is still in progress fails its next slice. Retry that job after
+publications. When rolling back across a dictionary checkpoint layout change
+(4 KiB rows or the version 3 column layout), an active large RAR5 extraction
+using the newer layout fails its next slice. Retry that job after
 the rollback. If a migration needs an
 undo, pause writers and use the rehearsed recovery procedure and the recorded
 bookmark. Time Travel replaces data written after the bookmark, so reconcile
