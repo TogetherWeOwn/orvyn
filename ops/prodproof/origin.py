@@ -337,6 +337,7 @@ class Socks5Relay(socketserver.ThreadingTCPServer):
             self.close_request(request)
             return
         self.track(request)
+        thread = None
         try:
             thread = threading.Thread(target=self.process_request_thread, args=(request, client_address),
                                       daemon=True)
@@ -344,6 +345,8 @@ class Socks5Relay(socketserver.ThreadingTCPServer):
                 self.handlers.add(thread)
             thread.start()
         except BaseException:
+            with self._lock:
+                self.handlers.discard(thread)
             self.untrack(request)
             self.slots.release()
             raise
