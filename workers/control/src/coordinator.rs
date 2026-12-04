@@ -361,8 +361,24 @@ impl QueueCoordinator {
         Response::from_json(&changed)
     }
 
+    /// Whether this object is the deployment's coordinator. An object left under an earlier
+    /// name, such as one created before `PLACEMENT_HINT` was set, is not.
+    #[cfg(not(feature = "articles-worker"))]
+    fn current(&self) -> Result<bool> {
+        let namespace = self.env.durable_object("QUEUE")?;
+        let current = namespace.id_from_name(&coordinator_name(&self.env))?;
+        Ok(current == self.state.id())
+    }
+
     #[cfg(not(feature = "articles-worker"))]
     async fn run_alarm(&self) -> Result<Response> {
+        if !self.current()? {
+            // Hand the queue to the current object and stop ticking; D1 holds all queue state.
+            self.state.storage().delete_alarm().await?;
+            observability::note("queue_coordinator_retired");
+            command(&self.env, Command::Wake).await?;
+            return Response::ok("retired");
+        }
         let db = Db::new(&self.env)?;
         if let Some(delay) = self.settle_delay(&db).await {
             self.wake(delay).await?;
@@ -432,147 +448,13 @@ impl QueueCoordinator {
     }
 
     async fn add_index(&self, db: &Db, job: NewJob, parent: Option<&str>) -> Result<bool> {
-        let settings = config::current(&self.env, db).await?;
-        let id = job.id.as_str();
-        let media = settings.media_duplicates.intake(&job.name);
-        if media.action != media_duplicates::Action::Allow
-            && !media_duplicates::index_older_jobs(db).await?
-        {
-            return Err(error("Media duplicate indexing is in progress"));
-        }
-        let mut bindings = vec![
-            id.into(),
-            job.name.as_str().into(),
-            job.category.as_str().into(),
-            job.priority.into(),
-            (job.bytes as f64).into(),
-            job.fingerprint
-                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-            job.sealed_password
-                .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-            job.post_processing.into(),
-            (job.posted_at as f64).into(),
-            u8::from(settings.reject_duplicate_names).into(),
-            parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
-        ];
-        bindings.extend(media.bindings());
-        let verdict = media_duplicates::VERDICT;
-        let inserted = db.sql(
-            &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
-                 (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
-             admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
-             INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
-                 sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
-             SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
-             FROM admission WHERE duplicate <> 3
-             AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
-                 AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
-             AND (NOT ?10 OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
-                AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-                AND (state <> 'ingesting' OR grab_payload IS NULL)
-             )) AND (?11 IS NULL OR ?6 IS NULL OR NOT EXISTS (
-                SELECT 1 FROM jobs WHERE fingerprint = ?6 AND id NOT IN (?1, ?11)
-                AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-             ))
-             ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
-                finished = NULL, name = excluded.name, category = excluded.category,
-                priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
-                sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
-                posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
-                media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
-             WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
-                OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
-                AND (excluded.fingerprint IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
-                    AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
-                    AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
-                ))"),
-            &bindings,
-        )?.run().await?;
-        if !changed(inserted)? {
-            if parent.is_none() && settings.backup_duplicate_indexes {
-                self.backup_duplicate(id, job.xml).await;
-            }
-            return Ok(false);
-        }
-        let write = self
-            .env
-            .bucket("STAGING")?
-            .put(index_key(id), job.xml.into_bytes())
-            .execute()
-            .await;
-        if write.is_err() {
-            if parent.is_some() {
-                return Err(error("could not stage the nested NZB"));
-            }
-            db.sql(
-                "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
-                 WHERE id = ? AND state = 'ingesting'",
-                &[id.into()],
-            )?
-            .run()
-            .await?;
-            return Err(error("could not store the NZB"));
-        }
-        if let Some(parent) = parent {
-            let ready = changed(db.sql(
-                "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
-                &[id.into(), parent.into()],
-            )?.run().await?)?;
-            if !ready {
-                self.env.bucket("STAGING")?.delete(index_key(id)).await?;
-            }
-            return Ok(ready);
-        }
-        let notification = async {
-            let Some(sealed) = config::sealed_current(db).await? else {
-                return Ok(None);
-            };
-            let settings = config::decode(&self.env, Some(sealed.clone()))?;
-            let message = Message::new(Kind::JobAdded, &job.category, &job.name);
-            events::prepare(
-                db,
-                &settings,
-                &sealed,
-                &format!("{id}-added"),
-                &message,
-                Guard::Intake(id),
-            )
-        }
-        .await;
-        let mut statements = Vec::new();
-        match notification {
-            Ok(notification) => statements.extend(notification),
-            Err(_) => observability::note("intake_notification_failed"),
-        }
-        statements.push(db.sql(
-            "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
-                 phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
-                 WHERE id = ?1 AND state = 'ingesting'",
-            &[id.into(), media_duplicates::HOLD_PHASE.into()],
-        )?);
-        let mut results = db.0.batch(statements).await?;
-        let added = changed(
-            results
-                .pop()
-                .ok_or_else(|| error("missing queue intake result"))?,
-        )?;
-        if added {
-            self.sort_on_arrival(db, &settings).await?;
-        }
-        Ok(added)
+        let sealed = config::sealed_current(db).await?;
+        let settings = config::decode(&self.env, sealed.clone())?;
+        admit_index(&self.env, db, sealed.as_deref(), &settings, job, parent).await
     }
 
     async fn sort_on_arrival(&self, db: &Db, settings: &config::Settings) -> Result<()> {
-        if settings.queue_arrival_sort != QueueSort::Manual {
-            db.sort_queue(
-                settings.queue_arrival_sort,
-                settings.queue_arrival_descending,
-            )
-            .await?;
-        }
-        Ok(())
+        sort_on_arrival(db, settings).await
     }
 
     async fn grab(&self, db: &Db, settings: &config::Settings) -> Result<bool> {
@@ -1659,6 +1541,170 @@ impl Probe {
     }
 }
 
+/// Admits an uploaded index straight from the API Worker: the same D1 reservation, staged NZB
+/// and queue release the coordinator runs for `Command::Add`, without a hop to its object.
+pub(crate) async fn admit(
+    env: &Env,
+    db: &Db,
+    sealed: Option<&str>,
+    settings: &config::Settings,
+    job: NewJob,
+) -> Result<bool> {
+    let id = job.id.clone();
+    let accepted = admit_index(env, db, sealed, settings, job, None).await?;
+    link_job(&id, accepted);
+    Ok(accepted)
+}
+
+async fn admit_index(
+    env: &Env,
+    db: &Db,
+    sealed: Option<&str>,
+    settings: &config::Settings,
+    job: NewJob,
+    parent: Option<&str>,
+) -> Result<bool> {
+    let id = job.id.as_str();
+    let media = settings.media_duplicates.intake(&job.name);
+    if media.action != media_duplicates::Action::Allow
+        && !media_duplicates::index_older_jobs(db).await?
+    {
+        return Err(error("Media duplicate indexing is in progress"));
+    }
+    let mut bindings = vec![
+        id.into(),
+        job.name.as_str().into(),
+        job.category.as_str().into(),
+        job.priority.into(),
+        (job.bytes as f64).into(),
+        job.fingerprint
+            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+        job.sealed_password
+            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+        job.post_processing.into(),
+        (job.posted_at as f64).into(),
+        u8::from(settings.reject_duplicate_names).into(),
+        parent.map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+    ];
+    bindings.extend(media.bindings());
+    let verdict = media_duplicates::VERDICT;
+    let inserted = db.sql(
+        &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
+             (VALUES (?1, ?11, ?12, ?13, ?14, ?15)),
+         admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming)
+         INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
+             sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
+         FROM admission WHERE duplicate <> 3
+         AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
+             AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
+         AND (NOT ?10 OR NOT EXISTS (
+            SELECT 1 FROM jobs WHERE name = ?2 COLLATE NOCASE AND (?11 IS NULL OR id NOT IN (?1, ?11))
+            AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+            AND (state <> 'ingesting' OR grab_payload IS NULL)
+         )) AND (?11 IS NULL OR ?6 IS NULL OR NOT EXISTS (
+            SELECT 1 FROM jobs WHERE fingerprint = ?6 AND id NOT IN (?1, ?11)
+            AND state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+         ))
+         ON CONFLICT(id) DO UPDATE SET state = 'ingesting', phase = 'Waiting', created = unixepoch(),
+            finished = NULL, name = excluded.name, category = excluded.category,
+            priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
+            sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
+            posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
+            media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
+         WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
+            OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
+            AND (excluded.fingerprint IS NULL OR NOT EXISTS (
+                SELECT 1 FROM jobs AS duplicate WHERE duplicate.fingerprint = excluded.fingerprint
+                AND duplicate.id <> ?1 AND (?11 IS NULL OR duplicate.id <> ?11)
+                AND duplicate.state IN ('ingesting', 'queued', 'paused', 'active', 'cancelling', 'completed')
+            ))"),
+        &bindings,
+    )?.run().await?;
+    if !changed(inserted)? {
+        if parent.is_none() && settings.backup_duplicate_indexes {
+            if staging::backup_duplicate(env, id, job.xml).await.is_err() {
+                observability::note("duplicate_index_backup_failed");
+            }
+        }
+        return Ok(false);
+    }
+    let write = env
+        .bucket("STAGING")?
+        .put(index_key(id), job.xml.into_bytes())
+        .execute()
+        .await;
+    if write.is_err() {
+        if parent.is_some() {
+            return Err(error("could not stage the nested NZB"));
+        }
+        db.sql(
+            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
+             WHERE id = ? AND state = 'ingesting'",
+            &[id.into()],
+        )?
+        .run()
+        .await?;
+        return Err(error("could not store the NZB"));
+    }
+    if let Some(parent) = parent {
+        let ready = changed(db.sql(
+            "UPDATE jobs SET phase = 'Nested NZB ready' WHERE id = ? AND nested_parent = ? AND state = 'ingesting'",
+            &[id.into(), parent.into()],
+        )?.run().await?)?;
+        if !ready {
+            env.bucket("STAGING")?.delete(index_key(id)).await?;
+        }
+        return Ok(ready);
+    }
+    let notification = (|| {
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let message = Message::new(Kind::JobAdded, &job.category, &job.name);
+        events::prepare(
+            db,
+            settings,
+            sealed,
+            &format!("{id}-added"),
+            &message,
+            Guard::Intake(id),
+        )
+    })();
+    let mut statements = Vec::new();
+    match notification {
+        Ok(notification) => statements.extend(notification),
+        Err(_) => observability::note("intake_notification_failed"),
+    }
+    statements.push(db.sql(
+        "UPDATE jobs SET state = iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'),
+             phase = iif(media_duplicate = 2, ?2, 'Waiting'), hidden = 0
+             WHERE id = ?1 AND state = 'ingesting'",
+        &[id.into(), media_duplicates::HOLD_PHASE.into()],
+    )?);
+    let mut results = db.0.batch(statements).await?;
+    let added = changed(
+        results
+            .pop()
+            .ok_or_else(|| error("missing queue intake result"))?,
+    )?;
+    if added {
+        sort_on_arrival(db, settings).await?;
+    }
+    Ok(added)
+}
+
+async fn sort_on_arrival(db: &Db, settings: &config::Settings) -> Result<()> {
+    if settings.queue_arrival_sort != QueueSort::Manual {
+        db.sort_queue(
+            settings.queue_arrival_sort,
+            settings.queue_arrival_descending,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
 }
@@ -1681,6 +1727,14 @@ async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> 
     Ok(())
 }
 
+/// The single queue coordinator's object name. Every queue command runs several D1 queries,
+/// so with `PLACEMENT_HINT` set the object is named for and created in that region; the
+/// unhinted name keeps deployments without the var on their existing object.
+fn coordinator_name(env: &Env) -> String {
+    crate::runtime::placement_hint(env)
+        .map_or_else(|| "queue".into(), |hint| format!("queue-{hint}"))
+}
+
 pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await
 }
@@ -1696,11 +1750,13 @@ pub async fn command_result<T: serde::de::DeserializeOwned>(
         .with_headers(observability::headers()?)
         .with_body(Some(JsValue::from(body)));
     let request = Request::new_with_init("https://queue.internal/commands", &init)?;
-    let mut response = env
-        .durable_object("QUEUE")?
-        .get_by_name("queue")?
-        .fetch_with_request(request)
-        .await?;
+    let namespace = env.durable_object("QUEUE")?;
+    let name = coordinator_name(env);
+    let stub = match crate::runtime::placement_hint(env) {
+        Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
+        None => namespace.get_by_name(&name)?,
+    };
+    let mut response = stub.fetch_with_request(request).await?;
     if response.status_code() != 200 {
         return Err(error("queue coordinator unavailable"));
     }

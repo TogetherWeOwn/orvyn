@@ -1734,6 +1734,15 @@ try {
     method: "POST", headers: { "X-API-Key": key }, body: index(["gap"]).replace('number="1"', 'number="2"'),
   });
   assert.equal(incomplete.status, 422);
+  // Uploads are admitted by the API Worker itself; a malformed index is still refused on the
+  // request, before any job row exists, so an *arr client sees the rejection at once.
+  const jobsBefore = await db.prepare("SELECT count(*) AS total FROM jobs").first("total");
+  const malformed = await request("/api?mode=addfile&name=Malformed.nzb&output=json", {
+    method: "POST", headers: { "X-API-Key": key }, body: "<nzb><file>",
+  });
+  assert.equal(malformed.status, 400);
+  assert.match((await malformed.json()).error, /Invalid NZB index/);
+  assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
   const bundleOptions = [
     ["zip", storedZip([
       ["First.nzb", index(["bundle-first"], '<meta type="category">Shows</meta>')],

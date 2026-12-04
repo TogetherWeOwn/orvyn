@@ -540,6 +540,15 @@ object that already exists keeps its location, sessions, cap and blocks. Leave t
 create pipelines from the queue object as before. Set the same value on the
 control and Articles Workers.
 
+The hint also names and places the queue coordinator (`queue-weur` for `weur`,
+`queue` without a hint). Each queue command and tick runs several D1 queries,
+so the coordinator belongs next to D1. All queue state lives in D1. When the hint
+changes the name, the object under the old name stops at its next alarm and
+wakes the new one, so only one coordinator dispatches. To roll back to a control
+version older than this behaviour, first set `PLACEMENT_HINT` to an empty
+string on the serving version and wait for one queue tick (the regional object
+retires and hands back to `queue`), then deploy the older version.
+
 `addfile` and `addurl` accept `pp` values `0` (download only), `1` (verify and
 repair), `2` (verify, repair, and extract while retaining the archives), and
 `3` (verify, repair, and extract). The default is `3`. A submitted archive
