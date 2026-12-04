@@ -1,10 +1,12 @@
+use std::{collections::VecDeque, future::poll_fn};
+
 use futures_channel::{mpsc, oneshot};
-use futures_util::{future::join, StreamExt};
+use futures_util::{future::join, stream, StreamExt};
 use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CleanupJournal, MultipartStore, Part, PART_SIZE};
 use nzb_unpack::{Rar5Member, Rar5Progress};
 use serde::{Deserialize, Serialize};
-use worker::{Env, Method, Request, RequestInit, Response, Result, State};
+use worker::{Env, FixedLengthStream, Method, Request, RequestInit, Response, Result, State};
 
 use super::{
     normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase, Pipeline,
@@ -15,6 +17,7 @@ use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 // Both the input and output are bounded independently within each handoff.
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
+const OUTPUT_UPLOADS: usize = 2;
 pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
 pub(crate) const RAR5_DESTINATION_SUFFIX: &str = "-rar5-destination";
 
@@ -467,15 +470,15 @@ async fn run_slice(context: &Phase<'_>, runner: &State, scope: &str, index: usiz
             &mut state,
         )
         .await?;
-        state.tail = tail.len();
-        if !tail.is_empty() {
+        state.tail = tail.len;
+        if tail.len != 0 {
             let key = tail_key(&state_scope, index + 1);
             context
                 .journal()
                 .track(&key, None)
                 .await
                 .map_err(storage_error)?;
-            context.store.0.put(key, tail).execute().await?;
+            context.store.0.put(key, tail.body()).execute().await?;
         }
         state.progress = Some(progress);
         state.slots = Some(pool.commit().await?);
@@ -490,36 +493,59 @@ fn tail_key(scope: &str, index: usize) -> String {
     format!("_staging/{scope}/tail-{}", index % 2)
 }
 
-type OutputPart = (Vec<u8>, oneshot::Sender<()>);
+#[derive(Default)]
+struct PartBuffer {
+    len: usize,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl PartBuffer {
+    fn push(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.len += bytes.len();
+            self.chunks.push(bytes);
+        }
+    }
+
+    fn body(self) -> FixedLengthStream {
+        FixedLengthStream::wrap(
+            stream::iter(self.chunks.into_iter().map(Ok)),
+            self.len as u64,
+        )
+    }
+}
+
+type OutputPart = (PartBuffer, oneshot::Sender<()>);
 
 async fn decode_and_upload(
     context: &Phase<'_>,
     pool: &CheckpointPool,
     member: Rar5Member,
-    mut tail: Vec<u8>,
+    mut tail: PartBuffer,
     (key, upload, store): (&str, &str, &R2Store),
     state: &mut Checkpoint,
-) -> Result<(Rar5Progress, Vec<u8>)> {
-    let (mut parts, mut ready) = mpsc::channel::<OutputPart>(0);
+) -> Result<(Rar5Progress, PartBuffer)> {
+    let (mut parts, ready) = mpsc::channel::<OutputPart>(0);
     let progress = state.progress.take();
     let decode = async move {
-        let mut pending = None;
+        let mut pending = VecDeque::with_capacity(OUTPUT_UPLOADS);
         let progress = nzb_unpack::decode_rar5_range(
             &context.store,
             &context.cancel,
             pool,
             member,
             progress,
-            async |bytes| {
-                let mut bytes = &bytes[..];
+            async |mut bytes| {
                 while !bytes.is_empty() {
-                    if tail.capacity() == 0 {
-                        tail.reserve_exact(PART_SIZE);
-                    }
-                    let count = bytes.len().min(PART_SIZE - tail.len());
-                    tail.extend_from_slice(&bytes[..count]);
-                    bytes = &bytes[count..];
-                    if tail.len() == PART_SIZE {
+                    let count = bytes.len().min(PART_SIZE - tail.len);
+                    let rest = if count < bytes.len() {
+                        bytes.split_off(count)
+                    } else {
+                        Vec::new()
+                    };
+                    tail.push(bytes);
+                    bytes = rest;
+                    if tail.len == PART_SIZE {
                         send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
                     }
                 }
@@ -527,17 +553,33 @@ async fn decode_and_upload(
             },
         )
         .await?;
-        if progress.finished() && !tail.is_empty() {
+        if progress.finished() && tail.len != 0 {
             send_part(&mut parts, &mut pending, std::mem::take(&mut tail)).await?;
         }
         Ok::<_, nzb_unpack::Error>((progress, tail))
     };
+    let uploaded_parts = state.etags.len();
     let upload_parts = async {
-        while let Some((bytes, done)) = ready.next().await {
-            write_part(context, store, key, upload, bytes, &mut state.etags).await?;
-            let _ = done.send(());
+        let mut uploads = ready
+            .enumerate()
+            .map(|(index, (bytes, done))| async move {
+                let result =
+                    write_part(context, store, key, upload, uploaded_parts + index, bytes).await;
+                (result, done)
+            })
+            .buffered(OUTPUT_UPLOADS);
+        let mut failure = None;
+        while let Some((result, done)) = uploads.next().await {
+            match result {
+                Ok(etag) if failure.is_none() => {
+                    state.etags.push(etag);
+                    let _ = done.send(());
+                }
+                Err(err) if failure.is_none() => failure = Some(err),
+                _ => {}
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     };
     // Let an active write settle before returning a decoder error. Retrying
     // a slice reuses its part numbers, and late writes could replace them.
@@ -548,28 +590,35 @@ async fn decode_and_upload(
 
 async fn send_part(
     parts: &mut mpsc::Sender<OutputPart>,
-    pending: &mut Option<oneshot::Receiver<()>>,
-    bytes: Vec<u8>,
+    pending: &mut VecDeque<oneshot::Receiver<()>>,
+    bytes: PartBuffer,
 ) -> nzb_storage::Result<()> {
     let failed = || nzb_storage::StorageError::Backend {
         operation: "upload RAR5 part",
         message: "multipart writer stopped".into(),
     };
-    // Bound the pipeline to one active upload and one part being decoded.
-    if let Some(done) = pending.take() {
-        done.await.map_err(|_| failed())?;
+    // Let up to two uploads drain while the decoder fills the next part.
+    if pending.len() == OUTPUT_UPLOADS {
+        pending
+            .pop_front()
+            .expect("pending part")
+            .await
+            .map_err(|_| failed())?;
     }
     let (done, active) = oneshot::channel();
+    poll_fn(|cx| parts.poll_ready(cx))
+        .await
+        .map_err(|_| failed())?;
     parts.try_send((bytes, done)).map_err(|_| failed())?;
-    *pending = Some(active);
+    pending.push_back(active);
     Ok(())
 }
 
-async fn load_tail(context: &Phase<'_>, scope: &str, state: &Checkpoint) -> Result<Vec<u8>> {
+async fn load_tail(context: &Phase<'_>, scope: &str, state: &Checkpoint) -> Result<PartBuffer> {
     if state.tail >= PART_SIZE {
         return Err(error("invalid RAR5 output tail size"));
     }
-    let mut tail = Vec::with_capacity(PART_SIZE);
+    let mut tail = PartBuffer::default();
     if state.tail != 0 {
         let object = context
             .store
@@ -584,7 +633,10 @@ async fn load_tail(context: &Phase<'_>, scope: &str, state: &Checkpoint) -> Resu
             .ok_or_else(|| error("missing RAR5 output tail body"))?
             .bytes()
             .await?;
-        tail.extend_from_slice(&bytes);
+        if bytes.len() != state.tail {
+            return Err(error("invalid RAR5 output tail body size"));
+        }
+        tail.push(bytes);
     }
     Ok(tail)
 }
@@ -594,20 +646,18 @@ async fn write_part(
     store: &R2Store,
     key: &str,
     upload: &str,
-    bytes: Vec<u8>,
-    etags: &mut Vec<String>,
-) -> nzb_storage::Result<()> {
+    index: usize,
+    bytes: PartBuffer,
+) -> nzb_storage::Result<String> {
     if context.cancel.is_cancelled() {
         return Err(nzb_storage::StorageError::Cancelled);
     }
-    if etags.len() == MAX_PARTS {
+    if index >= MAX_PARTS {
         return Err(nzb_storage::StorageError::PartLimit(MAX_PARTS));
     }
-    let etag = store
-        .upload_part_owned(key, upload, (etags.len() + 1) as u16, bytes)
-        .await?;
-    etags.push(etag);
-    Ok(())
+    store
+        .upload_part_body(key, upload, (index + 1) as u16, bytes.body())
+        .await
 }
 
 async fn finish_member(

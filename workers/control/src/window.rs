@@ -27,6 +27,7 @@ const WIDE_CHUNK_BYTES: usize = 64 * 1024;
 const SQL_CHUNK_BYTES: usize = FRAGMENT_BYTES;
 const ROWS_PER_STATEMENT: usize = 64;
 const MAX_WRITE_PAGES: usize = 2;
+const LOCAL_FRAGMENT_BATCH: usize = 512 * 1024 / FRAGMENT_BYTES;
 const WINDOW_PAGES: usize = MAX_WINDOW_BYTES / PAGE_BYTES;
 const SHARDS: usize = WINDOW_PAGES / PAGES_PER_SHARD;
 const FRAGMENTS_PER_PAGE: usize = PAGE_BYTES / FRAGMENT_BYTES;
@@ -46,10 +47,7 @@ static LOCAL_FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
          FROM json_each(?1) AS requested
          JOIN pages ON pages.page = requested.value / {FRAGMENTS_PER_PAGE}
                    AND pages.chunk = requested.value % {FRAGMENTS_PER_PAGE}
-         WHERE length(pages.data) = {FRAGMENT_BYTES}
-         GROUP BY CAST(requested.key AS INTEGER) / {group}
-         ORDER BY min(CAST(requested.key AS INTEGER))",
-        group = (512 * 1024) / FRAGMENT_BYTES,
+         WHERE length(pages.data) = {FRAGMENT_BYTES}"
     )
 });
 // Keep the fragment rows readable by existing checkpoints. Split each pair
@@ -554,25 +552,26 @@ impl WindowPool for CheckpointPool {
                 })
                 .collect::<io::Result<Vec<_>>>()?;
             let mut fragments = Vec::with_capacity(indices.len());
-            let requested = serde_json::to_string(&addressed).map_err(io::Error::other)?;
-            let cursor = storage
-                .sql()
-                .exec(&LOCAL_FRAGMENT_QUERY, vec![requested.into()])
-                .map_err(pool_error)?;
-            for row in cursor.raw() {
-                let Some(worker::SqlStorageValue::Blob(bytes)) =
-                    row.map_err(pool_error)?.into_iter().next()
+            let sql = storage.sql();
+            for batch in addressed.chunks(LOCAL_FRAGMENT_BATCH) {
+                let requested = serde_json::to_string(batch).map_err(io::Error::other)?;
+                let cursor = sql
+                    .exec(&LOCAL_FRAGMENT_QUERY, vec![requested.into()])
+                    .map_err(pool_error)?;
+                let Some(worker::SqlStorageValue::Blob(bytes)) = cursor
+                    .raw()
+                    .next()
+                    .transpose()
+                    .map_err(pool_error)?
+                    .and_then(|row| row.into_iter().next())
                 else {
                     return Err(io::Error::other("invalid local dictionary fragments"));
                 };
                 let (chunks, rest) = bytes.as_chunks::<FRAGMENT_BYTES>();
-                if !rest.is_empty() || chunks.len() > indices.len() - fragments.len() {
-                    return Err(io::Error::other("invalid local dictionary fragment length"));
+                if !rest.is_empty() || chunks.len() != batch.len() {
+                    return Err(io::Error::other("dictionary fragment lost"));
                 }
                 fragments.extend(chunks.iter().map(|chunk| chunk.to_vec()));
-            }
-            if fragments.len() != indices.len() {
-                return Err(io::Error::other("dictionary fragment lost"));
             }
             return Ok(fragments);
         }

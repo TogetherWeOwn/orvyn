@@ -48,9 +48,9 @@ use volumes::archive_volume;
 pub(crate) use checks::{DigestCheckpoint, DownloadHash};
 pub(crate) use failed::{failed_output, FAILED_PREFIX};
 pub(crate) use publication::root_path;
+pub(crate) use rar5::cleanup_rar5_dictionary;
 #[cfg(not(feature = "articles-worker"))]
-pub(crate) use rar5::extract_rar5_slice;
-pub(crate) use rar5::{cleanup_rar5_dictionary, RAR5_DESTINATION_SUFFIX};
+pub(crate) use rar5::{extract_rar5_slice, RAR5_DESTINATION_SUFFIX};
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;

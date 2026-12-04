@@ -30,20 +30,20 @@ impl R2Store {
         begin_recorded_upload(self, key, journal).await
     }
 
-    /// Uploads a part whose buffer can be handed directly to the binding.
-    pub async fn upload_part_owned(
+    /// Uploads a part from an owned buffer or a fixed-length stream.
+    pub async fn upload_part_body(
         &self,
         key: &str,
         upload_id: &str,
         number: u16,
-        bytes: Vec<u8>,
+        body: impl Into<worker::Data>,
     ) -> Result<String> {
         let error = backend("upload R2 part");
         let upload = self
             .0
             .resume_multipart_upload(key, upload_id)
             .map_err(error)?;
-        let part = upload.upload_part(number, bytes).await.map_err(error)?;
+        let part = upload.upload_part(number, body).await.map_err(error)?;
         Ok(part.etag())
     }
 
@@ -55,7 +55,7 @@ impl R2Store {
         number: u16,
         bytes: Vec<u8>,
     ) -> Result<String> {
-        self.upload_part_owned(key, upload_id, number, bytes).await
+        self.upload_part_body(key, upload_id, number, bytes).await
     }
 
     /// Writes a whole object in one request, for data that fits in a single part.
@@ -176,7 +176,7 @@ impl MultipartStore for R2Store {
         number: u16,
         bytes: &[u8],
     ) -> Result<String> {
-        self.upload_part_owned(key, upload_id, number, bytes.to_vec())
+        self.upload_owned_part(key, upload_id, number, bytes.to_vec())
             .await
     }
 
