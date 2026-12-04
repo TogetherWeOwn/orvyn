@@ -138,12 +138,10 @@ impl StagingStore for MockStore {
 struct Journal {
     entries: RefCell<BTreeMap<String, Option<String>>>,
     fail_record_id: bool,
-    scans: std::cell::Cell<usize>,
 }
 
 impl CleanupJournal for Journal {
     async fn pending(&self, job_prefix: &str) -> Result<BTreeMap<String, Option<String>>> {
-        self.scans.set(self.scans.get() + 1);
         Ok(self
             .entries
             .borrow()
@@ -802,7 +800,7 @@ fn publishes_externally_copied_parts_only_after_they_are_accepted() {
 }
 
 #[test]
-fn rehydrates_artifacts_of_many_scopes_with_one_journal_scan() {
+fn rehydrates_requested_artifacts_from_their_journal_records() {
     let journal = Journal::default();
     for (key, upload) in [
         ("_staging/job-1-d0/a", None),
@@ -816,12 +814,14 @@ fn rehydrates_artifacts_of_many_scopes_with_one_journal_scan() {
             .borrow_mut()
             .insert(key.into(), upload.map(str::to_owned));
     }
-    let scopes = block_on(StagedScopes::load(
-        &journal,
-        ["job-1-d1", "job-1-d0", "job-1-d10"],
-    ))
-    .unwrap();
-    assert_eq!(journal.scans.get(), 1);
+    let requested = [
+        ("job-1-d1", "b"),
+        ("job-1-d0", "a"),
+        ("job-1-d10", "c"),
+        ("job-1-d1", "open"),
+        ("job-1-d0", "gone"),
+    ];
+    let scopes = block_on(StagedScopes::load(&journal, requested)).unwrap();
     let artifact = scopes.artifact("job-1-d1", "b", 7).unwrap().unwrap();
     assert_eq!(
         (artifact.key(), artifact.bytes()),
@@ -832,18 +832,17 @@ fn rehydrates_artifacts_of_many_scopes_with_one_journal_scan() {
         "_staging/job-1-d10/c"
     );
     // As on a resumed scope: unrecorded and unfinished keys are foreign.
-    for (scope, name) in [("job-1-d0", "b"), ("job-1-d1", "open"), ("job-1-d1", "c")] {
+    for (scope, name) in [("job-1-d1", "open"), ("job-1-d0", "gone")] {
         assert!(matches!(
             scopes.artifact(scope, name, 1),
             Some(Err(StorageError::ForeignArtifact))
         ));
     }
-    // A scope that was not loaded is left to the caller.
+    // Artifacts that were not requested are left to the caller.
     assert!(scopes.artifact("job-1-repair", "d", 1).is_none());
-    assert!(scopes.artifact("job-1-d", "a", 1).is_none());
+    assert!(scopes.artifact("job-1-d0", "b", 1).is_none());
 
     let empty = block_on(StagedScopes::load(&journal, [])).unwrap();
-    assert_eq!(journal.scans.get(), 1);
     assert!(empty.artifact("job-1-d0", "a", 1).is_none());
-    assert!(block_on(StagedScopes::load(&journal, ["bad/scope"])).is_err());
+    assert!(block_on(StagedScopes::load(&journal, [("bad/scope", "a")])).is_err());
 }

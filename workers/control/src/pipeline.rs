@@ -1277,14 +1277,14 @@ impl Pipeline {
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
-            // One journal scan covers every download, and the range reads run
-            // in parallel: one at a time per file dominates jobs with many files.
+            // Batched journal reads cover every download, and the range reads
+            // run in parallel: one at a time per file dominates jobs with many files.
             let scopes = StagedScopes::load(
                 &context.journal(),
                 downloads
                     .iter()
                     .filter(|artifact| artifact.bytes != 0)
-                    .map(|artifact| artifact.scope.as_str()),
+                    .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
             )
             .await
             .map_err(storage_error)?;
@@ -1296,13 +1296,14 @@ impl Pipeline {
                         return Ok(None);
                     }
                     let staged = context.open_from(&scopes, artifact).await?;
-                    let mut prefix = context
+                    let head = context
                         .store
                         .read_range(staged.key(), 0, artifact.bytes.min(16_384) as usize)
                         .await
                         .map_err(storage_error)?;
-                    let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&prefix).into();
-                    prefix.truncate(64);
+                    let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&head).into();
+                    // A copy, so the 16 KiB read is freed with `head`.
+                    let prefix = head[..head.len().min(64)].to_vec();
                     Ok::<_, worker::Error>(Some((staged, prefix, first_16k)))
                 })
                 .buffered(PROBES_IN_FLIGHT)

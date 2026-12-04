@@ -1001,6 +1001,36 @@ impl CleanupJournal for Journal<'_> {
         Ok(())
     }
 
+    async fn records(
+        &self,
+        keys: &[String],
+    ) -> nzb_storage::Result<BTreeMap<String, Option<String>>> {
+        let mut records = BTreeMap::new();
+        // D1 binds at most 100 parameters per statement.
+        for batch in keys.chunks(99) {
+            let mut args = vec![JsValue::from(self.job_id)];
+            args.extend(batch.iter().map(|key| JsValue::from(key.as_str())));
+            let marks = vec!["?"; batch.len()].join(", ");
+            let rows: Vec<Upload> = self
+                .db
+                .sql(
+                    &format!(
+                        "SELECT object_key, upload_id FROM staging_uploads
+                         WHERE job_id = ? AND object_key IN ({marks})"
+                    ),
+                    &args,
+                )
+                .map_err(journal_error)?
+                .all()
+                .await
+                .map_err(journal_error)?
+                .results()
+                .map_err(journal_error)?;
+            records.extend(rows.into_iter().map(|row| (row.object_key, row.upload_id)));
+        }
+        Ok(records)
+    }
+
     async fn forget(&self, key: &str) -> nzb_storage::Result<()> {
         self.db
             .sql(
