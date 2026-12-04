@@ -315,11 +315,11 @@ Verify changes on an isolated site with distinct synthetic values in the URL
 path, query, credential headers and body. Confirm the fixture received every
 value, then export the complete correlated span events and Worker logs from
 Cloudflare. Keep raw exports and canaries in private scratch storage. Run
-`ops/prodproof/check_egress_telemetry.py` with `--canaries`, `--logs` and
-`--traces`. Use `--expect-span WORKER NAME` for the exercised outbound
-operations, including Egress `outbound.fetch`, and `--forbid-span WORKER fetch`
-for Egress. Supply any encoded credential values sent on the wire as separate
-canaries. Record the scanner summary and delete the test site.
+`ops/prodproof/check_egress_telemetry.py` with `--canaries`, `--logs`,
+`--traces` and the export's `--row-limit`. Require the exercised operations
+with `--expect-span WORKER NAME`, including Egress `outbound.fetch`. Use
+`--forbid-span WORKER fetch` for Egress. Supply encoded credentials sent on the
+wire as separate canaries. Record the scanner summary and delete the test site.
 
 ### Release proof harness
 
