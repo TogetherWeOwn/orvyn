@@ -13,14 +13,11 @@ FULL_JOBS = {
     "Full suite / Native Rust",
     "Full suite / WebAssembly build and lint",
     "Full suite / WebAssembly tests",
-    "Full suite / Control / Build Worker component",
-    "Full suite / Archive / Build Worker component",
+    "Full suite / Control and archive / Build Worker component",
     "Full suite / Articles, PAR2 and egress / Build Worker component",
-    "Full suite / Worker smoke (queue)",
-    "Full suite / Worker smoke (archives)",
-    "Full suite / Worker smoke (operations) and bundle",
+    "Full suite / Worker smoke and bundle",
 }
-BUNDLE_JOB = "Full suite / Worker smoke (operations) and bundle"
+BUNDLE_JOB = "Full suite / Worker smoke and bundle"
 
 
 def api(endpoint):

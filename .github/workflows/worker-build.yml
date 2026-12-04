@@ -69,15 +69,10 @@ jobs:
         run: |
           case "$COMPONENT" in
             control)
-              worker-build control --profile control
-              wc -c control/build/index_bg.wasm
+              bash control/build-control.sh
+              wc -c control/{build,archive-build}/index_bg.wasm
               test "$(wc -c < control/build/index_bg.wasm)" -le 5000000
-              files=(control/build control/ui/app.css control/ui/app.js control/ui/es.json)
-              ;;
-            archive)
-              worker-build control --profile control --out-dir archive-build --features archive-worker
-              wc -c control/archive-build/index_bg.wasm
-              files=(control/archive-build)
+              files=(control/build control/archive-build control/ui/app.css control/ui/app.js control/ui/es.json)
               ;;
             services)
               worker-build control --profile articles --out-dir articles-build --features articles-worker

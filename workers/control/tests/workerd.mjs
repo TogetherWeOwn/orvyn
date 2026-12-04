@@ -1169,6 +1169,45 @@ async function migrate(db) {
   await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
 }
 
+async function configureAutomationFixtures(db, settings) {
+  settings.categories.push("movies");
+  settings.category_rules = { movies: { directory: "media/films", priority: 1, post_processing: 0 } };
+  settings.passwords = ["wrong-password", "fixture-pass"];
+  settings.feeds = [{
+    name: "movies", url: "https://index.example.net/rss.xml?token=fixture-feed-token",
+    category: "movies", priority: 1, prefer_filename: true,
+    filters: [
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
+      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100 },
+      { action: "accept", include: "Size rejected after fetch", min_bytes: 1_000_000 },
+      { action: "require", category_pattern: "^(movies|2040)$" },
+      { action: "reject", title_pattern: "\\bsample\\b" },
+      { action: "reject", disabled: true },
+    ],
+  }, {
+    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, category: "tv",
+    filters: [{ category: "default" }],
+  }];
+  // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
+  const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
+  settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
+  const signingSecret = randomBytes(32).toString("base64url");
+  const hookUrl = `https://hooks.example.net/events/${webhookPathCanary}?key=${webhookQueryCanary}`;
+  settings.webhooks = [
+    { name: "finished", url: hookUrl, events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
+    { name: "failed", url: hookUrl, events: ["failed"], secret: signingSecret },
+    { name: "tv-only", url: hookUrl, events: ["completed"], categories: ["tv"], secret: signingSecret },
+    { name: "muted", url: hookUrl, events: ["completed"], enabled: false, secret: signingSecret },
+  ];
+  return signingSecret;
+}
+
+async function seedProviderStats(db) {
+  await db.prepare("INSERT INTO server_stats VALUES (?, ?, ?, ?, ?, ?)")
+    .bind("news.example.net", 563, 4_500_000_000, 42, 7, 3).run();
+}
+
 async function queueSmoke(db, bucket, staging, runSweep) {
   // Check the production shard route with a mix of cached and spilled reads.
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
@@ -2422,8 +2461,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   settings.propagation_delay_seconds = 0;
   await saveSettings();
 
-  await db.prepare("INSERT INTO server_stats VALUES (?, ?, ?, ?, ?, ?)")
-    .bind("news.example.net", 563, 4_500_000_000, 42, 7, 3).run();
+  await seedProviderStats(db);
   assert.deepEqual((await api("/api/server-stats")).servers, [{
     host: "news.example.net", port: 563, bytes: 4_500_000_000, articles_ok: 42, articles_missing: 7, errors: 3,
   }]);
@@ -2604,36 +2642,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await api("/api?mode=speedlimit&value=0");
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 0);
 
-  settings.categories.push("movies");
-  settings.category_rules = { movies: { directory: "media/films", priority: 1, post_processing: 0 } };
-  settings.passwords = ["wrong-password", "fixture-pass"];
-  settings.feeds = [{
-    name: "movies", url: "https://index.example.net/rss.xml?token=fixture-feed-token",
-    category: "movies", priority: 1, prefer_filename: true,
-    filters: [
-      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
-      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
-      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100 },
-      { action: "accept", include: "Size rejected after fetch", min_bytes: 1_000_000 },
-      { action: "require", category_pattern: "^(movies|2040)$" },
-      { action: "reject", title_pattern: "\\bsample\\b" },
-      { action: "reject", disabled: true },
-    ],
-  }, {
-    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, category: "tv",
-    filters: [{ category: "default" }],
-  }];
-  // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
-  const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
-  settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
-  const signingSecret = randomBytes(32).toString("base64url");
-  const hookUrl = `https://hooks.example.net/events/${webhookPathCanary}?key=${webhookQueryCanary}`;
-  settings.webhooks = [
-    { name: "finished", url: hookUrl, events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
-    { name: "failed", url: hookUrl, events: ["failed"], secret: signingSecret },
-    { name: "tv-only", url: hookUrl, events: ["completed"], categories: ["tv"], secret: signingSecret },
-    { name: "muted", url: hookUrl, events: ["completed"], enabled: false, secret: signingSecret },
-  ];
+  const signingSecret = await configureAutomationFixtures(db, settings);
   for (const [change, message] of [
     [(config) => { config.feeds[0].filters[0].title_pattern = "["; }, /regular expression/],
     [(config) => { config.feed_poll_minutes = 16; }, /poll interval/],
@@ -2914,7 +2923,7 @@ async function fixtureSettings() {
 
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
-  if (!existingSettings) settings.passwords = ["wrong-password", "fixture-pass"];
+  if (!existingSettings) await configureAutomationFixtures(db, settings);
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 
   // Exercise post-processing against synthetic article bodies and both destinations.
@@ -3483,11 +3492,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
 
 async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) {
   if (!existingSettings) {
-    const settings = await fixtureSettings();
-    const primary = settings.servers[1];
-    // The full smoke has an existing counter row from its queue tests.
-    await db.prepare("INSERT INTO server_stats VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(primary.host, primary.port, 100, 1, 0, 0).run();
+    await fixtureSettings();
+    await seedProviderStats(db);
   }
   const held = await add("Held for orphan sweep", ["orphan-sweep"], -2);
   const heldIndex = `_indexes/${held}.nzb`;
