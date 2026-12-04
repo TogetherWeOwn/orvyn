@@ -11,7 +11,9 @@ use futures_util::{
     future::{join_all, select, Either},
     stream, StreamExt,
 };
-use nzb_core::observability::{self, Observation};
+use nzb_core::observability;
+#[cfg(feature = "articles-worker")]
+use nzb_core::observability::Observation;
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -21,11 +23,11 @@ use nzb_transport::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "articles-worker")]
 use wasm_bindgen::prelude::*;
-use worker::{
-    durable_object, Delay, DurableObject, Env, Fetcher, Method, Request, RequestInit, Response,
-    Result, State,
-};
+#[cfg(feature = "articles-worker")]
+use worker::{durable_object, DurableObject};
+use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result, State};
 
 use crate::{
     bounded, config,
@@ -252,10 +254,12 @@ impl RawEnvelope {
 }
 
 // This handler is exported by a service-only Worker with no public route.
+#[cfg(feature = "articles-worker")]
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct ArticleService;
 
+#[cfg(feature = "articles-worker")]
 #[wasm_bindgen]
 impl ArticleService {
     #[wasm_bindgen(constructor)]
@@ -472,7 +476,7 @@ fn provider(settings: &config::ArticleSettings, index: usize) -> Result<&config:
         .ok_or_else(|| error("no such provider"))
 }
 
-#[durable_object]
+#[cfg_attr(feature = "articles-worker", durable_object)]
 pub struct ProviderConnections {
     state: State,
     env: Env,
@@ -489,6 +493,7 @@ struct IdleSession {
     expires: u64,
 }
 
+#[cfg(feature = "articles-worker")]
 impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {

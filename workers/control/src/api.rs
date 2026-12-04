@@ -2479,24 +2479,27 @@ pub(crate) async fn register_index(
     register_indexes(env, params, vec![(filename, bytes)], None).await
 }
 
-async fn unpack_indexes(bytes: &[u8], password: &str) -> Result<Option<Vec<(String, Vec<u8>)>>> {
-    nzb_unpack::index_bundle(
-        bytes,
-        (!password.is_empty()).then(|| password.to_owned()),
-        MAX_UPLOAD_ENTRIES,
-        MAX_INDEX,
-        MAX_EXPANDED_BUNDLE,
-    )
-    .await
-    .map_err(|_| error("Could not read the NZB bundle. Check the format, password and size."))
+async fn unpack_indexes(
+    env: &Env,
+    bytes: &[u8],
+    password: &str,
+) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+    if !nzb_unpack::is_index_bundle(bytes) {
+        return Ok(None);
+    }
+    crate::archive_client::unpack_indexes(env, bytes, password)
+        .await
+        .map(Some)
+        .map_err(|_| error("Could not read the NZB bundle. Check the format, password and size."))
 }
 
 pub(crate) async fn grab_index(
+    env: &Env,
     filename: String,
     bytes: Vec<u8>,
     params: &Params,
 ) -> std::result::Result<(String, Vec<u8>), &'static str> {
-    match unpack_indexes(&bytes, arg(params, "password")).await {
+    match unpack_indexes(env, &bytes, arg(params, "password")).await {
         Ok(None) => Ok((filename, bytes)),
         Ok(Some(mut bundle)) if bundle.len() == 1 => Ok(bundle.pop().expect("one index")),
         Ok(Some(_)) => Err("This URL contains more than one NZB. Upload the archive to submit its members separately."),
@@ -2516,7 +2519,7 @@ async fn register_indexes(
         return failure("Invalid archive password", 400);
     }
     for (name, bytes) in uploads {
-        let bundle = match unpack_indexes(&bytes, password).await {
+        let bundle = match unpack_indexes(env, &bytes, password).await {
             Ok(bundle) => bundle,
             Err(error) => return failure(&error.to_string(), 400),
         };

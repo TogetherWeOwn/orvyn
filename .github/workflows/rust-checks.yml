@@ -52,6 +52,7 @@ jobs:
           RUSTFLAGS: -C target-feature=+simd128
         run: |
           cargo +stable clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo +stable clippy -p nzb-control-worker --features archive-worker --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable clippy -p nzb-control-worker --features articles-worker --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable build --workspace --release --target wasm32-unknown-unknown --locked
       - name: Set up Node for WebAssembly Promise Integration
@@ -141,8 +142,9 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+simd128
         run: |
-          worker-build workers/control --profile control
-          wc -c workers/control/build/index_bg.wasm
+          bash workers/control/build-control.sh
+          wc -c workers/control/{build,archive-build}/index_bg.wasm
+          test "$(wc -c < workers/control/build/index_bg.wasm)" -le 5000000
           worker-build workers/control --profile articles --out-dir articles-build --features articles-worker
           wc -c workers/control/articles-build/index_bg.wasm
           # Article module budget: 1 MiB (revised from 1,000,000 B; hybrid post-quantum TLS adds ~25 KB).
@@ -168,6 +170,7 @@ jobs:
           name: ${{ github.event_name == 'pull_request' && format('workers-pr-{0}-{1}-{2}', github.event.number, github.run_attempt, github.sha) || format('workers-{0}-{1}', github.sha, github.run_attempt) }}
           path: |
             workers/control/build/
+            workers/control/archive-build/
             workers/control/articles-build/
             workers/control/ui/app.css
             workers/control/ui/app.js

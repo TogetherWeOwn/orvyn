@@ -514,6 +514,11 @@ fn signature_format(signature: &[u8]) -> Option<Format> {
     }
 }
 
+/// Whether the input begins with a supported NZB bundle signature.
+pub fn is_index_bundle(input: &[u8]) -> bool {
+    signature_format(input).is_some()
+}
+
 /// Read a single-volume bundle of NZBs without writing archive members to R2.
 /// Discard other members within the same aggregate expansion budget.
 pub async fn index_bundle(

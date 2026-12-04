@@ -1,7 +1,11 @@
 #![cfg(target_arch = "wasm32")]
-// The two entry points share configuration, storage and protocol types. Each
-// Wasm link retains only the code reachable from that Worker's exports.
-#![cfg_attr(feature = "articles-worker", allow(dead_code))]
+// The Control, archive and Articles modules share configuration, storage and
+// protocol types. Each Wasm link retains code reachable from its own exports.
+#![allow(dead_code)]
+
+mod archive_client;
+#[cfg(feature = "archive-worker")]
+mod archive_intake;
 
 mod access;
 mod admin;
@@ -46,6 +50,7 @@ use futures_util::{Stream, StreamExt};
 use nzb_core::observability::{self, Observation};
 use worker::{Context, Env, Error, Request, Response, Result};
 
+#[cfg(feature = "articles-worker")]
 pub use download::ProviderConnections;
 
 fn error(message: impl Into<String>) -> Error {
@@ -67,7 +72,10 @@ async fn bounded(
     Ok(bytes)
 }
 
-#[cfg_attr(not(feature = "articles-worker"), worker::event(fetch))]
+#[cfg_attr(
+    not(any(feature = "articles-worker", feature = "archive-worker")),
+    worker::event(fetch)
+)]
 async fn fetch(request: Request, env: Env, context: Context) -> Result<Response> {
     let method = request.method().to_string();
     let route = api::route_label(&env, &request);
@@ -123,7 +131,10 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
     observation.with_reference(response)
 }
 
-#[cfg_attr(not(feature = "articles-worker"), worker::event(scheduled))]
+#[cfg_attr(
+    not(any(feature = "articles-worker", feature = "archive-worker")),
+    worker::event(scheduled)
+)]
 async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleContext) {
     let observation = Observation::background("control", "scheduled maintenance");
     observability::scope(Some(observation.clone()), maintenance(event, env)).await;
