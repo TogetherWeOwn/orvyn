@@ -10,6 +10,8 @@ use crate::{
     Error, Result,
 };
 
+pub(crate) const CATALOG_RANGE_BYTES: u64 = 64 * 1024;
+
 struct CachedRange {
     volume: usize,
     offset: u64,
@@ -108,9 +110,11 @@ impl Cache {
             }
         }
         let (offset, length) = if self.catalog_budget.is_some() {
-            const CATALOG_RANGE: u64 = 64 * 1024;
-            let offset = position / CATALOG_RANGE * CATALOG_RANGE;
-            (offset, (volume_size - offset).min(CATALOG_RANGE) as usize)
+            let offset = position / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
+            (
+                offset,
+                (volume_size - offset).min(CATALOG_RANGE_BYTES) as usize,
+            )
         } else if self.packed {
             packed_range(position, volume_size)
         } else {
