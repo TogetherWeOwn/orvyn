@@ -855,9 +855,9 @@ impl QueueCoordinator {
         let sealed = probe.sealed.clone();
         let mut settings = config::decode(&self.env, sealed.clone())?;
         let schedule_time = worker::Date::now().as_millis();
-        let (wait, scheduled) =
+        let schedule =
             crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?;
-        if let Some(wait) = wait {
+        if let Some(wait) = schedule.wait {
             self.wake(Duration::from_millis(
                 wait.saturating_sub(
                     worker::Date::now()
@@ -871,7 +871,7 @@ impl QueueCoordinator {
         // Each step below runs only when the probe, or an earlier step of this
         // tick, shows it has work. `touched` records job changes made by this tick;
         // applied scheduled actions can change any job or queue control.
-        let mut touched = scheduled;
+        let mut touched = schedule.changed;
         if probe.stale_intake != 0 || touched {
             touched |= changed(
                 db.prepare(
@@ -928,7 +928,7 @@ impl QueueCoordinator {
         }
         self.applied_history_limit.set(history_limit);
         // Applied scheduled actions can change the pause state and speed limit.
-        let control = if scheduled {
+        let control = if schedule.changed {
             let (paused, limit, until) =
                 futures_util::try_join!(db.paused(), db.speed_limit(), db.pause_until())?;
             (paused, limit, until)
@@ -949,7 +949,15 @@ impl QueueCoordinator {
             false
         };
         let (polled, inbox_pending) = if media_ready {
-            let polled = integrations::poll(self, &self.env, db, &settings).await?;
+            // A scheduled poll can reset the deadline after the snapshot was read.
+            let next_poll = if schedule.feed_poll_requested {
+                Some(0)
+            } else {
+                probe.next_feed_poll
+            };
+            let polled =
+                integrations::poll(self, &self.env, db, &settings, next_poll, probe.observed_at)
+                    .await?;
             let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
                 Ok(scanned) => {
                     // A scanned page may have added jobs even when it was the last one.
@@ -1569,6 +1577,8 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
 /// What the queue has to do, read in one statement at the start of a tick.
 struct Probe {
     sealed: Option<String>,
+    observed_at: i64,
+    next_feed_poll: Option<i64>,
     paused: u8,
     pause_until: Option<u64>,
     speed_limit: Option<i64>,
@@ -1588,6 +1598,8 @@ impl Probe {
         #[derive(Deserialize)]
         struct Row {
             probe_sealed: Option<String>,
+            probe_observed_at: i64,
+            probe_next_feed_poll: Option<i64>,
             probe_paused: Option<u8>,
             probe_pause_until: Option<u64>,
             probe_speed_limit: Option<i64>,
@@ -1604,6 +1616,8 @@ impl Probe {
         let result = db
             .prepare(
                 "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS probe_sealed,
+                unixepoch() AS probe_observed_at,
+                (SELECT next_poll FROM feed_poll WHERE id = 1) AS probe_next_feed_poll,
                 (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
                     FROM queue_control WHERE id = 1) AS probe_paused,
                 (SELECT pause_until FROM queue_control
@@ -1637,6 +1651,8 @@ impl Probe {
         };
         Ok(Self {
             sealed: row.probe_sealed,
+            observed_at: row.probe_observed_at,
+            next_feed_poll: row.probe_next_feed_poll,
             paused: row.probe_paused.unwrap_or(0),
             pause_until: row.probe_pause_until,
             speed_limit: row.probe_speed_limit,
