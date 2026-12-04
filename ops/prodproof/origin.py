@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -221,6 +222,164 @@ class Origin(socketserver.ThreadingTCPServer):
             self.slots.release()
 
 
+HANDSHAKE_SECONDS = 10
+
+
+def _exact(sock, size, deadline=None):
+    """Read exactly ``size`` bytes; with ``deadline`` (monotonic), the whole read must finish by then."""
+    data = b""
+    while len(data) < size:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("SOCKS5 handshake deadline")
+            sock.settimeout(left)
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("SOCKS5 client closed")
+        data += chunk
+    return data
+
+
+def _pump(source, sink):
+    try:
+        while chunk := source.recv(65536):
+            sink.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class Relay(socketserver.BaseRequestHandler):
+    """RFC 1928/1929: username/password, CONNECT by DNS name, only to the run's origin."""
+
+    def handle(self):
+        server, client = self.server, self.request
+        deadline = time.monotonic() + HANDSHAKE_SECONDS
+
+        def read(size):
+            return _exact(client, size, deadline)
+        version, count = read(2)
+        if version != 5 or 2 not in read(count):
+            client.sendall(b"\x05\xff")
+            return
+        client.sendall(b"\x05\x02")
+        if read(1) != b"\x01":
+            return
+        user = read(read(1)[0])
+        password = read(read(1)[0])
+        if not (hmac.compare_digest(user, server.user) & hmac.compare_digest(password, server.password)):
+            client.sendall(b"\x01\x01")
+            server.count("refused")
+            return
+        client.sendall(b"\x01\x00")
+        version, command, _, kind = read(4)
+        host = read(read(1)[0]) if kind == 3 else None
+        port = int.from_bytes(read(2), "big") if kind == 3 else None
+        if version != 5 or command != 1 or host != server.origin_host or port != server.origin_port:
+            client.sendall(b"\x05\x02\x00\x01" + bytes(6))
+            server.count("refused")
+            return
+        upstream = socket.create_connection(server.upstream, timeout=30)
+        with upstream:
+            server.track(upstream)
+            try:
+                client.sendall(b"\x05\x00\x00\x01" + bytes(6))
+                server.count("tunnels")
+                client.settimeout(300)
+                upstream.settimeout(300)
+                back = threading.Thread(target=_pump, args=(upstream, client), daemon=True)
+                back.start()
+                _pump(client, upstream)
+                back.join(300)
+            finally:
+                server.untrack(upstream)
+
+
+class Socks5Relay(socketserver.ThreadingTCPServer):
+    """An authenticated SOCKS5 proxy in front of the fixture origin, so a proof can exercise the
+    Workers' SOCKS5 + end-to-end TLS transport. It refuses every destination but the origin,
+    admits at most ``sessions`` connections at once (refused before a thread starts), and
+    ``close`` ends every open session."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, address, origin_host, upstream, user, password, sessions=8):
+        self.origin_host, self.origin_port = origin_host.encode(), upstream[1]
+        self.upstream = upstream
+        self.user, self.password = user.encode(), password.encode()
+        self.stats = {"tunnels": 0, "refused": 0, "rejected_connections": 0}
+        self.slots = threading.BoundedSemaphore(sessions)
+        self.open_sockets, self.handlers = set(), set()
+        self._lock = threading.Lock()
+        super().__init__(address, Relay)
+
+    def count(self, field):
+        with self._lock:
+            self.stats[field] += 1
+
+    def track(self, sock):
+        with self._lock:
+            self.open_sockets.add(sock)
+
+    def untrack(self, sock):
+        with self._lock:
+            self.open_sockets.discard(sock)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.count("rejected_connections")
+            self.close_request(request)
+            return
+        self.track(request)
+        thread = None
+        try:
+            thread = threading.Thread(target=self.process_request_thread, args=(request, client_address),
+                                      daemon=True)
+            with self._lock:
+                self.handlers.add(thread)
+            thread.start()
+        except BaseException:
+            with self._lock:
+                self.handlers.discard(thread)
+            self.untrack(request)
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001, S110 - a bad client only ends its own session
+            pass
+        finally:
+            self.untrack(request)
+            self.close_request(request)
+            self.slots.release()
+            with self._lock:
+                self.handlers.discard(threading.current_thread())
+
+    def close(self, wait=10):
+        """Stop accepting, then end every open session and wait for its handler."""
+        self.server_close()
+        with self._lock:
+            sockets, handlers = list(self.open_sockets), list(self.handlers)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        deadline = time.monotonic() + wait
+        for thread in handlers:
+            thread.join(max(0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in handlers):
+            raise RuntimeError("relay sessions did not stop")
+
+
 def _die_with(parent):
     """Child setup before exec: the kernel kills it if the harness dies (PR_SET_PDEATHSIG)."""
     def setup():
@@ -284,6 +443,7 @@ class Lease:
         self.path = self.directory / "lease.json"
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.server = None
+        self.relay = None
         # The shared certificate needs one directory across runs; leases from before it
         # kept their per-host certificate in the run directory.
         self.acme = Path(config.get("acme_path") or Path.home() / ".local/state/prodproof/acme")
@@ -299,16 +459,22 @@ class Lease:
     def _zone_call(self, path, method="GET", body=None, retry=None):
         return self.cloud.call(path, method, body, account=False, retry=retry)
 
-    def _rule(self):
+    def _rule(self, port):
         cfg = self.config
-        return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(cfg["port"]),
+        return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(port),
                 "-m", "comment", "--comment", self.state["host"], "-j", "ACCEPT"]
 
-    def _listening(self):
-        return subprocess.run(["ss", "-ltnH", f"( sport = :{self.config['port']} )"], capture_output=True,
+    def _socks_port(self):
+        return int(self.config.get("socks_port", int(self.config["port"]) + 1))
+
+    def _listening(self, port=None):
+        port = self.config["port"] if port is None else port
+        return subprocess.run(["ss", "-ltnH", f"( sport = :{port} )"], capture_output=True,
                               text=True, check=True).stdout.strip()
 
-    def open(self, items, connections):
+    def open(self, items, connections, socks5=False):
+        """Serve the fixtures. With ``socks5``, also start an authenticated SOCKS5 relay that
+        reaches only this origin, on the config's ``socks_port`` (default ``port`` + 1)."""
         cfg = self.config
         label = cfg.get("label", "proof")
         if not re.fullmatch(r"[a-z0-9-]{1,20}", label):
@@ -317,6 +483,8 @@ class Lease:
         self._save(host=host, port=cfg["port"], token_name=f"proof DNS {host}", wildcard=f"*.{label}.{cfg['zone']}")
         if self._listening():
             raise RuntimeError(f"port {cfg['port']} is already listening")
+        if socks5 and self._listening(self._socks_port()):
+            raise RuntimeError(f"port {self._socks_port()} is already listening")
         [zone] = self._zone_call("/zones?" + urllib.parse.urlencode({"name": cfg["zone"]}))
         self._save(zone=zone["id"])
         for name in (host, "_acme-challenge." + host):
@@ -333,8 +501,23 @@ class Lease:
         self.server = Origin((cfg["address"], cfg["port"]), items, "fixture", password,
                              certificate, key, connections)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        ports = [cfg["port"]]
+        if socks5:
+            proxy = {"user": "relay", "password": secrets.token_urlsafe(32)}
+            self._save(socks_port=self._socks_port(), proxy=proxy)
+            relay = Socks5Relay((cfg["address"], self._socks_port()), host, (cfg["address"], cfg["port"]),
+                                proxy["user"], proxy["password"], sessions=2 * connections)
+            try:
+                threading.Thread(target=relay.serve_forever, daemon=True).start()
+            except BaseException:
+                relay.server_close()
+                raise
+            # Assigned only once serving, so retire's shutdown() never waits on a loop that never ran.
+            self.relay = relay
+            ports.append(self._socks_port())
         self._save(firewall=True)
-        _sudo("iptables", "-w", "5", "-I", cfg.get("chain", "ufw-user-input"), "1", *self._rule())
+        for port in ports:
+            _sudo("iptables", "-w", "5", "-I", cfg.get("chain", "ufw-user-input"), "1", *self._rule(port))
         return self.state
 
     def _certificate(self, zone):
@@ -444,7 +627,10 @@ class Lease:
                 raise failures[0]
 
     def stats(self):
-        return dict(self.server.stats) if self.server else {}
+        out = dict(self.server.stats) if self.server else {}
+        if self.relay:
+            out["socks5"] = dict(self.relay.stats)
+        return out
 
     def retire(self):
         """Remove every run-owned resource. Safe to repeat and to run after a crash."""
@@ -473,6 +659,12 @@ class Lease:
                 self.server.server_close()
                 self.server = None
             steps.append(("listener", stop))
+        if self.relay:
+            def stop_relay():
+                self.relay.shutdown()
+                self.relay.close()
+                self.relay = None
+            steps.append(("relay", stop_relay))
         if self.state.get("firewall"):
             def firewall():
                 for line in _sudo("iptables", "-w", "5", "-S", chain).splitlines():
@@ -519,8 +711,8 @@ class Lease:
                     (certificates / f"{host}{suffix}").unlink(missing_ok=True)
                 self._save(certificate=False)
             steps.append(("certificate", certificate))
-        if self.state.get("credentials"):
-            steps.append(("credentials", lambda: self._save(credentials=None)))
+        if self.state.get("credentials") or self.state.get("proxy"):
+            steps.append(("credentials", lambda: self._save(credentials=None, proxy=None)))
         for label, step in steps:
             if label in ("dns", "challenge", "certificate") and any(e.startswith("certificate request") for e in errors):
                 errors.append(f"{label}: skipped while a certificate request may still be running")
@@ -529,11 +721,12 @@ class Lease:
                 step()
             except Exception as error:  # noqa: BLE001 - keep retiring the rest
                 errors.append(f"{label}: {type(error).__name__}: {error}")
-        deadline = time.monotonic() + 10
-        while self._listening():
-            if time.monotonic() > deadline:
-                errors.append("listener: port still open")
-                break
-            time.sleep(1)
+        for port in [cfg["port"]] + ([self.state["socks_port"]] if self.state.get("socks_port") else []):
+            deadline = time.monotonic() + 10
+            while self._listening(port):
+                if time.monotonic() > deadline:
+                    errors.append(f"listener: port {port} still open")
+                    break
+                time.sleep(1)
         self._save(retired=not errors)
         return errors

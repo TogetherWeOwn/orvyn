@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from zipfile import ZipFile
@@ -487,14 +489,103 @@ class FakeWorld:
         return [{"state": "completed", "phase": "Completed", "at": 2}, {"state": "queued", "phase": "Waiting", "at": 1}]
 
 
+class Socks5RelayTest(unittest.TestCase):
+    def setUp(self):
+        self.echo = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo)
+        self.echo.daemon_threads = True
+        threading.Thread(target=self.echo.serve_forever, daemon=True).start()
+        self.relay = origin.Socks5Relay(("127.0.0.1", 0), "fixture-1.example", self.echo.server_address,
+                                        "relay", "secret")
+        threading.Thread(target=self.relay.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        for server in (self.relay, self.echo):
+            server.shutdown()
+            server.server_close()
+
+    def connect(self, password=b"secret", host=b"fixture-1.example", port=None):
+        conn = socket.create_connection(self.relay.server_address, timeout=10)
+        conn.sendall(b"\x05\x01\x02")
+        self.assertEqual(origin._exact(conn, 2), b"\x05\x02")
+        conn.sendall(b"\x01\x05relay" + bytes([len(password)]) + password)
+        status = origin._exact(conn, 2)
+        if status != b"\x01\x00":
+            return conn, status
+        port = self.echo.server_address[1] if port is None else port
+        conn.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + port.to_bytes(2, "big"))
+        return conn, origin._exact(conn, 10)[:2]
+
+    def test_tunnels_only_to_the_origin(self):
+        conn, status = self.connect()
+        with conn:
+            self.assertEqual(status, b"\x05\x00")
+            payload = os.urandom(200_000)
+            conn.sendall(payload)
+            self.assertEqual(origin._exact(conn, len(payload)), payload)
+        for kwargs in ({"host": b"elsewhere.example"}, {"port": 1}):
+            conn, status = self.connect(**kwargs)
+            conn.close()
+            self.assertEqual(status, b"\x05\x02")
+        conn, status = self.connect(password=b"wrong")
+        conn.close()
+        self.assertEqual(status, b"\x01\x01")
+        self.assertEqual(self.relay.stats, {"tunnels": 1, "refused": 3, "rejected_connections": 0})
+
+    def test_slow_handshake_is_cut_at_the_deadline(self):
+        original, origin.HANDSHAKE_SECONDS = origin.HANDSHAKE_SECONDS, 0.5
+        try:
+            with socket.create_connection(self.relay.server_address, timeout=10) as conn:
+                conn.sendall(b"\x05")  # one byte, then stall
+                time.sleep(0.2)
+                conn.sendall(b"\x01")
+                self.assertEqual(conn.recv(10), b"")  # closed by the deadline, not the per-read timeout
+        finally:
+            origin.HANDSHAKE_SECONDS = original
+
+    def test_sessions_are_capped_before_a_thread_starts_and_close_ends_them(self):
+        relay = origin.Socks5Relay(("127.0.0.1", 0), "fixture-1.example", self.echo.server_address,
+                                   "relay", "secret", sessions=1)
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        held = socket.create_connection(relay.server_address, timeout=10)
+        try:
+            for _ in range(50):
+                if relay.open_sockets:
+                    break
+                time.sleep(0.02)
+            with socket.create_connection(relay.server_address, timeout=10) as extra:
+                self.assertEqual(extra.recv(10), b"")
+            self.assertEqual(relay.stats["rejected_connections"], 1)
+            relay.shutdown()
+            relay.close(wait=5)
+            self.assertEqual(held.recv(10), b"")
+            self.assertEqual(relay.open_sockets, set())
+        finally:
+            held.close()
+
+    def test_offering_no_password_method_is_refused(self):
+        with socket.create_connection(self.relay.server_address, timeout=10) as conn:
+            conn.sendall(b"\x05\x01\x00")
+            self.assertEqual(origin._exact(conn, 2), b"\x05\xff")
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+
+
 class FakeLease:
     retired = 0
 
     def __init__(self, cloud, config, directory):
         pass
 
-    def open(self, items, connections):
-        return {"host": "fixture-1.example", "port": 1565, "credentials": {"user": "u", "password": "p"}}
+    def open(self, items, connections, socks5=False):
+        endpoint = {"host": "fixture-1.example", "port": 1565, "credentials": {"user": "u", "password": "p"}}
+        if socks5:
+            endpoint.update(socks_port=1566, proxy={"user": "relay", "password": "rp"})
+        return endpoint
 
     def stats(self):
         return {"served": 0}
@@ -534,6 +625,28 @@ class RunTest(unittest.TestCase):
         self.assertEqual(FakeLease.retired, before + 1)
         self.assertEqual(world.paused, 0)
         self.assertTrue(receipt["settings_identical"])
+
+    def test_socks5_transport_points_the_fixture_provider_at_the_relay(self):
+        world = FakeWorld(deployment.load("staging"))
+        seen = []
+        original = world.save_settings
+
+        def save(edit):
+            original(edit)
+            seen.extend(s for s in world.config["servers"] if s["host"] == "fixture-1.example")
+        world.save_settings = save
+        with tempfile.TemporaryDirectory() as tmp:
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            original_lease, origin.Lease = origin.Lease, FakeLease
+            try:
+                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], Path(tmp) / "run",
+                                    transport="socks5").execute()
+            finally:
+                origin.Lease = original_lease
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertEqual(receipt["transport"], "socks5")
+        self.assertEqual(seen[0]["transport"], {"mode": "socks5", "proxy": {
+            "host": "fixture-1.example", "port": 1566, "login": {"username": "relay", "password": "rp"}}})
 
     def test_mismatch_fails_readback_and_still_cleans_up(self):
         world = FakeWorld(deployment.load("staging"), corrupt=True)

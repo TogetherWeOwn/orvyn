@@ -48,6 +48,7 @@ dataset = "nzb_control_metrics"
 [vars]
 # Provider sessions open beside the pipelines, which start near D1 and R2.
 PLACEMENT_HINT = "weur"
+BYOB_READS = "1"
 
 [env.staging]
 name = "nzb-articles-staging"
@@ -68,6 +69,7 @@ dataset = "nzb_control_metrics_staging"
 
 [env.staging.vars]
 PLACEMENT_HINT = "weur"
+BYOB_READS = "1"
 
 # Staging repeats production's proof runs. Sample its spans so the shared
 # observability allowance goes to production; invocation logs stay at 100%

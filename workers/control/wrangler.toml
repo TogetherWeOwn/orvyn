@@ -28,6 +28,7 @@ BENCHMARK_COMPLETED_BUCKET = "nzb-completed"
 APP_BASE_PATH = "/downloads"
 # D1 and both R2 buckets are in Western Europe; pipelines start there.
 PLACEMENT_HINT = "weur"
+BYOB_READS = "1"
 [triggers]
 crons = ["*/15 * * * *"]
 
@@ -120,6 +121,7 @@ BENCHMARK_STAGING_BUCKET = "nzb-stage-input"
 BENCHMARK_COMPLETED_BUCKET = "nzb-stage-output"
 APP_BASE_PATH = "/downloads"
 PLACEMENT_HINT = "weur"
+BYOB_READS = "1"
 [env.staging.triggers]
 crons = []
 
