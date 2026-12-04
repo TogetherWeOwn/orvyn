@@ -32,7 +32,8 @@ def mock_fetch(args, state):
     reused = mode in ("reused", "selection-mismatch", "reused-digest-mismatch")
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as selection:
-        selection.writestr("tested-worker-bundle.json", json.dumps({
+        # Metadata and download are served by separate mock processes.
+        selection.writestr(zipfile.ZipInfo("tested-worker-bundle.json"), json.dumps({
             "sha": SHA, "run": 456, "attempt": 2 if mode == "selection-mismatch" else 1,
             "source_run": 789, "artifact": 123,
             "digest": DIGEST if mode == "reused-digest-mismatch" else ARCHIVE_DIGEST,

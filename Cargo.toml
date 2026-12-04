@@ -39,6 +39,28 @@ opt-level = 3
 [profile.release.package.unrar-rs]
 opt-level = 3
 
+[profile.control]
+inherits = "release"
+opt-level = "z"
+strip = "debuginfo"
+
+# Preserve release optimization for hot decoders and whole-file checks.
+# The release package overrides are inherited by this profile.
+[profile.control.package.crc32fast]
+opt-level = "s"
+
+[profile.control.package.lzma-rust2]
+opt-level = "s"
+
+[profile.control.package.md-5]
+opt-level = "s"
+
+[profile.control.package.nzb-unpack]
+opt-level = "s"
+
+[profile.control.package.sevenz-rust2]
+opt-level = "s"
+
 [profile.articles]
 inherits = "release"
 opt-level = "z"
