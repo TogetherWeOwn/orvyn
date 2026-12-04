@@ -1,5 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
+use futures_util::lock::Mutex;
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
 use nzb_storage::{RangeStore, MAX_RANGE_BYTES};
@@ -330,10 +334,35 @@ pub(super) async fn verify_sfv(
     Ok(())
 }
 
-/// PAR2 index candidates read per archive, and their largest size, before early
-/// publication gives up and leaves the archive to the regular path.
+/// PAR2 index candidates considered by early publication, in download-plan order.
 const MAX_EARLY_INDEXES: usize = 8;
 const MAX_EARLY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+
+type ParsedIndex = Option<Rc<RecoverySet<'static>>>;
+
+/// Lazily load each eligible immutable download once in this pass. Workflow replay
+/// starts with an empty cache and can load indexes even when earlier steps were replayed.
+#[derive(Default)]
+pub(super) struct EarlyIndexes(Mutex<BTreeMap<(String, String), ParsedIndex>>);
+
+impl EarlyIndexes {
+    async fn read(&self, context: &Phase<'_>, artifact: &Artifact) -> Result<ParsedIndex> {
+        let mut indexes = self.0.lock().await;
+        Ok(
+            match indexes.entry((artifact.scope.clone(), artifact.key.clone())) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let staged = context.open(artifact).await?;
+                    let parsed = RecoverySet::read_index(&context.store, &staged, &context.cancel)
+                        .await
+                        .ok()
+                        .map(Rc::new);
+                    entry.insert(parsed).clone()
+                }
+            },
+        )
+    }
+}
 
 /// True when one PAR2 index from the job verifies `archive` exactly. The archive's volumes have
 /// distinct names, the index names each of them exactly once and no other volume of the same
@@ -346,6 +375,7 @@ pub(super) async fn volumes_match_parity(
     archive: &super::Archive,
     parity: &[Artifact],
     job_files: &BTreeSet<String>,
+    indexes: &EarlyIndexes,
 ) -> Result<bool> {
     let lower = |name: &str| name.to_ascii_lowercase();
     let volume_names = archive
@@ -375,9 +405,7 @@ pub(super) async fn volumes_match_parity(
         .filter(|artifact| artifact.complete && artifact.bytes <= MAX_EARLY_INDEX_BYTES)
         .take(MAX_EARLY_INDEXES);
     for artifact in candidates {
-        let staged = context.open(artifact).await?;
-        let volumes = [&staged];
-        let Ok(set) = RecoverySet::read(&context.store, &volumes, &context.cancel).await else {
+        let Some(set) = indexes.read(context, artifact).await? else {
             continue;
         };
         let Some(described) = set

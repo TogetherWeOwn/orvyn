@@ -80,7 +80,7 @@ const STEP_D1_BUDGET: u32 = 400;
 /// File probes in flight while verification sorts parity from data, below
 /// the runtime's six open connections per invocation.
 const PROBES_IN_FLIGHT: usize = 6;
-/// Archives a job may publish early; each one reads the job's PAR2 indexes again.
+/// Archives a job may publish early, each in its own Workflow step.
 const MAX_EARLY_ARCHIVES: usize = 32;
 /// Volumes of a lone archive whose paths are checked in its publication step, which bounds
 /// the catalog's D1 queries added to that step.

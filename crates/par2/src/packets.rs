@@ -165,6 +165,45 @@ impl<'a> RecoverySet<'a> {
     }
 }
 
+impl RecoverySet<'static> {
+    /// Read one small PAR2 volume in a single range request. The returned metadata
+    /// can verify files without retaining the volume or its recovery payloads.
+    pub async fn read_index(
+        store: &impl RangeStore,
+        volume: &StagedArtifact,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        let length = usize::try_from(volume.bytes())
+            .ok()
+            .filter(|&length| length <= MAX_RANGE_BYTES)
+            .ok_or(Error::Limit("single-volume index size"))?;
+        if length == 0 {
+            return Err(Error::MissingIndex("missing main packet"));
+        }
+        let bytes = store.read_range(volume.key(), 0, length).await?;
+        if bytes.len() != length {
+            return Err(StorageError::SizeMismatch {
+                expected: volume.bytes(),
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        let mut reader = Window::new(store, volume);
+        reader.pieces.push(bytes);
+        let mut index = Index::default();
+        index.read_volume(&mut reader, 0, cancel, true).await?;
+        if index.main.is_none() {
+            return Err(Error::MissingIndex("missing main packet"));
+        }
+        index.read_volume(&mut reader, 0, cancel, false).await?;
+        index.recovery.clear();
+        index.finish(&[])
+    }
+}
+
 impl Index {
     async fn read_volume(
         &mut self,

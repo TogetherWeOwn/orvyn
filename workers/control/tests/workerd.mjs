@@ -65,6 +65,11 @@ parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtur
 parts.set("<early-first>", earlyZips[0]);
 parts.set("<early-second>", earlyZips[1]);
 parts.set("<early-par2>", ["early.par2", par2Index(earlyZips)]);
+parts.set("<early-partial-par2>", ["partial.par2", par2Index([earlyZips[0]])]);
+parts.set("<early-truncated-par2>", ["truncated.par2", par2Index(earlyZips, 8192).subarray(0, 64)]);
+const earlyDamaged = Buffer.from(earlyZips[1][1]);
+earlyDamaged[30 + "second.txt".length] ^= 1;
+parts.set("<early-damaged>", ["second.zip", earlyDamaged]);
 // pack.par2 covers pack.zip only; the second archive is hinted other.zip but lands as Pack.zip.
 const earlyPack = storedZip([["pack.txt", Buffer.from("published before grouping")]]);
 parts.set("<early-pack>", ["pack.zip", earlyPack]);
@@ -305,6 +310,7 @@ let releasePaused;
 let releaseCancelled;
 let releaseRarVolume;
 let earlyPublishedFirst;
+const earlyReads = [];
 let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
@@ -621,6 +627,10 @@ async function compose(request, url) {
 
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "early-par2-reads.example.net") {
+    earlyReads.push(await request.json());
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === `${"b".repeat(32)}.r2.cloudflarestorage.com`) return compose(request, url);
   if (url.hostname === "compose-probe-delete.example.net") {
     composeProbeDeletes.push(url.pathname.slice(1));
@@ -865,21 +875,39 @@ const scaled = (delay) => {
   if (!unit) throw new Error(\`Invalid Workflow retry delay \${delay}\`);
   return \`\${Math.ceil(count * units[unit] / ${pollDivisor})} milliseconds\`;
 };
-const fast = (step) => new Proxy(step, {
+const fast = (step, trace) => new Proxy(step, {
   get(target, property) {
     const value = Reflect.get(target, property);
     if (property !== "do") return typeof value === "function" ? value.bind(target) : value;
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
-      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } }, callback);
+      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } },
+        name.startsWith("publish verified archive ") ? () => trace(name, callback) : callback);
   },
 });
 export class DownloadPipeline extends Pipeline {
   async run(event, step) {
     const { PipelineRunner } = await import("./archive-build/index.js");
+    let activeReads;
+    const trace = async (stepName, callback) => {
+      const reads = [];
+      activeReads = reads;
+      try {
+        return await callback();
+      } finally {
+        activeReads = undefined;
+        await fetch("https://early-par2-reads.example.net/", {
+          method: "POST", body: JSON.stringify({ stepName, reads }),
+        });
+      }
+    };
     const staging = new Proxy(this.env.STAGING, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
+        if (property === "get") return (key, options) => {
+          if (options?.range) activeReads?.push(key);
+          return bucket.get(key, options);
+        };
         if (property === "delete") return async (key) => {
           if (typeof key === "string" && key.startsWith("_staging/compose-probe/")) {
             const result = await fetch("https://compose-probe-delete.example.net/" + key);
@@ -893,7 +921,7 @@ export class DownloadPipeline extends Pipeline {
     const env = new Proxy(this.env, {
       get(target, property) { return property === "STAGING" ? staging : Reflect.get(target, property); },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step));
+    return new PipelineRunner().run(event.payload, env, fast(step, trace));
   }
 }
 `;
@@ -3055,7 +3083,9 @@ try {
   assert.match(damagedResult.fail_message, /checksum/i);
   assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damagedDestination}-` })).objects.length, 0);
-  const early = await add("Early publication", ["early-par2", "early-first", "early-second"], 0, "", { pp: "3" });
+  const earlyStart = earlyReads.length;
+  const early = await add("Early publication", ["early-truncated-par2", "early-par2", "early-first", "early-second"],
+    0, "", { pp: "3" });
   const earlyResult = await finished(early);
   assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);
   assert.equal(earlyPublishedFirst, true, "the first verified archive is published while the job downloads");
@@ -3065,6 +3095,34 @@ try {
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
+  const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
+  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
+  assert.deepEqual(indexReads, [indexKeys, []], "both indexes are read once across both early-publication steps");
+  // The uncached parser reads the truncated index once and the valid one twice per archive.
+  const baselineIndexGets = 6;
+  const indexGets = indexReads.flat().length;
+  assert.ok(indexGets * 2 <= baselineIndexGets);
+  console.log(`Early publication PAR2 index GETs: ${baselineIndexGets} baseline, ${indexGets} with reuse`);
+  const earlyEvent = signed(await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`)));
+  assert.equal(earlyEvent.event, "download.completed");
+  assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}`);
+  assert.equal(earlyEvent.output, earlyResult.storage);
+
+  const uncovered = await add("Early uncovered archive", ["early-partial-par2", "early-first", "early-second"],
+    0, "", { pp: "3" });
+  const uncoveredResult = await finished(uncovered);
+  assert.equal(uncoveredResult.status, "Completed", uncoveredResult.fail_message);
+  for (const [prefix, body] of [["first", "published early"], ["second", "published after verification"]]) {
+    assert.equal(await (await bucket.get(`tv/Early uncovered archive-${uncovered}/${prefix}/${prefix}.txt`)).text(), body);
+  }
+  assert.equal((await staging.list({ prefix: `_staging/${uncovered}-` })).objects.length, 0);
+  const damaged = await add("Early damaged archive", ["early-par2", "early-first", "early-damaged"],
+    0, "", { pp: "3" });
+  const earlyDamagedResult = await finished(damaged);
+  assert.equal(earlyDamagedResult.status, "Failed");
+  assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
+  assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
+  assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
   // Planning trusts NZB hints, so pack.zip is published early; the downloaded Pack.zip then
   // claims its volume, and the failing job withdraws what it published.
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
