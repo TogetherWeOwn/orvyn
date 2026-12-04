@@ -22,12 +22,7 @@ use super::{
     direct, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase, Pipeline,
     WorkflowStep,
 };
-use crate::{
-    config,
-    db::{Db, FinalJournal},
-    error, output,
-    window::CheckpointPool,
-};
+use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 
 // Both the input and output are bounded independently within each handoff.
 const MAX_SLICES: usize = 4096;
@@ -182,13 +177,18 @@ impl Pipeline {
         files: &direct::Ready,
         inputs_unchanged: &Cell<bool>,
     ) -> Result<Overlap> {
-        if crate::scheduler::post_processing_paused(&Db::new(&self.env)?).await? {
-            return Ok(Overlap::Unsupported);
-        }
         Ok(self
             .phase("Direct Unpack", async |context| {
                 let catalog_scope = format!("{scope}-catalog");
                 let mut catalog: Option<Catalog> = context.find_checkpoint(&catalog_scope).await?;
+                if crate::scheduler::post_processing_paused(context.db).await? {
+                    // A previous attempt may already own a multipart upload.
+                    return Ok(if catalog.is_some() {
+                        Overlap::Abandoned
+                    } else {
+                        Overlap::Unsupported
+                    });
+                }
                 let state = context
                     .find_checkpoint::<Checkpoint>(&state_scope(scope))
                     .await?;
