@@ -1,6 +1,6 @@
 """Offline tests: python3 -m unittest discover -s ops/prodproof"""
 
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -967,17 +967,27 @@ class ReadbackTest(unittest.TestCase):
     def test_streams_across_jobs_with_four_workers_and_keeps_manifest_order(self):
         wave = threading.Barrier(4, timeout=5)
         lock = threading.Lock()
+        active = peak = 0
         hashed = []
         sha256 = self.s3.sha256
 
         def checksum(bucket, key):
+            nonlocal active, peak
             with lock:
                 hashed.append(key)
-            wave.wait()
-            return sha256(bucket, key)
+                active += 1
+                peak = max(peak, active)
+            try:
+                wave.wait()
+                return sha256(bucket, key)
+            finally:
+                with lock:
+                    active -= 1
 
         with patch.object(self.run, "guard"), patch.object(self.s3, "sha256", checksum):
-            self.run.readback(self.s3)
+            with ExitStack() as readers:
+                self.run.readback(self.s3, readers)
+        self.assertEqual(peak, 4)
         self.assertCountEqual(hashed, self.keys)
         self.assertEqual(self.run.receipt["sha256"], {"matched": 8, "expected": 8})
         results = [result for job in self.run.receipt["jobs"].values() for result in job["readback"]]
@@ -989,7 +999,8 @@ class ReadbackTest(unittest.TestCase):
         self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
         with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
             with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
-                self.run.readback(self.s3)
+                with ExitStack() as readers:
+                    self.run.readback(self.s3, readers)
         checksum.assert_not_called()
 
 
@@ -1059,6 +1070,22 @@ class RunTest(unittest.TestCase):
         self.assertEqual(world.settings()[0], baseline)
         self.assertEqual(world.s3.objects, {})
         self.assertEqual(receipt["cleanup_errors"], [])
+
+    def test_signals_during_reader_shutdown_preserve_cleanup(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        shutdown = proof.ThreadPoolExecutor.shutdown
+
+        def noisy_shutdown(executor, **kwargs):
+            signal.raise_signal(signal.SIGHUP)
+            signal.raise_signal(signal.SIGINT)
+            shutdown(executor, **kwargs)
+
+        with patch.object(proof.ThreadPoolExecutor, "shutdown", noisy_shutdown):
+            receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "readback")
+        self.assertIn("SHA-256 mismatch", receipt["failure"]["reason"])
+        self.assertEqual(receipt["cleanup_errors"], [])
+        self.assertEqual(world.s3.objects, {})
 
     def test_journal_leftover_fails_cleanup_audit(self):
         receipt = self.run_proof(FakeWorld(deployment.load("staging"), leave_staging=True))

@@ -383,7 +383,7 @@ class Run:
             self.journal(prefixes={**self.state["prefixes"], label: root})
         self.step("terminal", jobs={label: self.receipt["jobs"][label]["state"] for label in self.jobs})
 
-    def readback(self, s3):
+    def readback(self, s3, readers):
         self.guard("readback")
         bucket, total = self.deployment.completed_bucket, 0
         outputs = {}
@@ -404,17 +404,15 @@ class Run:
             ok = size == member["bytes"] and digest == member["sha256"]
             return {"path": member["path"], "key": key, "bytes": size, "sha256": digest, "ok": ok}
 
-        with ExitStack() as stack:
-            streams = ThreadPoolExecutor(max_workers=READBACK_STREAMS)
-            # Join active readers before cleanup can delete objects or revoke the grant.
-            stack.callback(streams.shutdown, cancel_futures=True)
-            pending = {label: [streams.submit(checksum, key, member) for key, member in expected.items()]
-                       for label, expected in outputs.items()}
-            for label, futures in pending.items():
-                results = [future.result() for future in futures]
-                self.receipt["jobs"][label]["readback"] = results
-                check(all(result["ok"] for result in results), "readback", f"{label}: SHA-256 mismatch")
-                total += len(results)
+        streams = ThreadPoolExecutor(max_workers=READBACK_STREAMS)
+        readers.callback(streams.shutdown, cancel_futures=True)
+        pending = {label: [streams.submit(checksum, key, member) for key, member in expected.items()]
+                   for label, expected in outputs.items()}
+        for label, futures in pending.items():
+            results = [future.result() for future in futures]
+            self.receipt["jobs"][label]["readback"] = results
+            check(all(result["ok"] for result in results), "readback", f"{label}: SHA-256 mismatch")
+            total += len(results)
         self.receipt["sha256"] = {"matched": total, "expected": total}
         self.step("readback", matched=total, expected=total)
 
@@ -607,10 +605,17 @@ class Run:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
         failure, current = None, "start"
+        stopping = False
 
         def interrupt(signum, _frame):
+            nonlocal stopping
+            if stopping:
+                return
+            stopping = True
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt
             raise Interrupted(signal.Signals(signum).name)
-        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
         try:
             with ExitStack() as held:
                 try:
@@ -623,6 +628,7 @@ class Run:
                     with ExitStack() as stack:
                         self.journal()
                         s3 = None
+                        readers = ExitStack()
                         try:
                             current = "preflight"
                             self.preflight()
@@ -641,7 +647,7 @@ class Run:
                             steps = (("configure", self.hold_queue),
                                      ("configure", lambda: self.configure(self.endpoint)),
                                      ("submit", self.submit), ("terminal", self.settle),
-                                     ("readback", lambda: self.readback(s3)), ("remove", self.remove),
+                                     ("readback", lambda: self.readback(s3, readers)), ("remove", self.remove),
                                      ("cleanup_audit", lambda: self.audit(s3)))
                             for current, action in steps:  # noqa: B007 - the except clause reads current
                                 action()
@@ -650,9 +656,9 @@ class Run:
                         except (Exception, KeyboardInterrupt, Interrupted) as error:
                             failure = ProofFailure(current, f"{type(error).__name__}: {error}")
                         finally:
-                            # Restoration must not be cut short by a second signal.
-                            for sig in previous:
-                                signal.signal(sig, signal.SIG_IGN)
+                            # Finish active reads before deleting objects or revoking the grant.
+                            stopping = True
+                            readers.close()
                             self.receipt["origin"] = lease.stats()
                             self.restore(s3)
                             self.receipt["cleanup_errors"] += [redact(e) for e in lease.retire()]
