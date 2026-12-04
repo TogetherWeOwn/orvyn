@@ -1265,6 +1265,7 @@ try {
     "0021_first_file_lag.sql",
     "0023_queue_coordinator.sql",
     "0024_benchmark_uploads.sql",
+    "0025_quota_history.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
