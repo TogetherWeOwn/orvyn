@@ -905,7 +905,7 @@ const logCanaries = [
 const observations = [];
 const composeProbeErrors = [];
 let secretLogged = false;
-const rumToken = "0123456789abcdef0123456789abcdef";
+const rumToken = "0".repeat(31) + "f";
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));

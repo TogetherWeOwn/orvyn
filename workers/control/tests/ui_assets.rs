@@ -172,15 +172,15 @@ fn conditional_requests_use_weak_comparison() {
 
 #[test]
 fn rum_is_added_only_for_a_well_formed_site_token_and_changes_the_etag() {
-    let token = "0123456789abcdef0123456789abcdef";
+    let token = format!("{:032x}", 15);
     let invalid = "' onclick='invalid";
     let plain = render("Fixture", None);
-    let instrumented = render("Fixture", Some(token));
+    let instrumented = render("Fixture", Some(&token));
     assert_eq!(plain, render("Fixture", Some(invalid)));
     assert!(!plain.contains("data-cf-beacon"));
     assert!(instrumented.contains(&format!(
         r#"data-cf-beacon='{{"token":"{token}"}}'></script>"#
     )));
-    assert_ne!(etag("Fixture", None), etag("Fixture", Some(token)));
+    assert_ne!(etag("Fixture", None), etag("Fixture", Some(&token)));
     assert_eq!(etag("Fixture", None), etag("Fixture", Some(invalid)));
 }

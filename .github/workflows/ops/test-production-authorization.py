@@ -106,7 +106,7 @@ class ProductionAuthorization(unittest.TestCase):
             "ARTIFACT_RUN_ID": "456", "ARTIFACT_DIGEST": f"sha256:{DIGEST}", "RELEASE_SHA": SHA, "RELEASE_DIGEST": DIGEST,
             "CLOUDFLARE_ACCOUNT_ID": "mock", "CLOUDFLARE_API_TOKEN": "mock",
             "R2_S3_ACCESS_KEY_ID": "mock-key", "R2_S3_SECRET_ACCESS_KEY": "mock-secret",
-            "WEB_ANALYTICS_SITE_TOKEN": "0123456789abcdef0123456789abcdef",
+            "WEB_ANALYTICS_SITE_TOKEN": "0" * 31 + "f",
         }
         for name in ("dirname", "mktemp", "jq"):
             self.env[f"MOCK_REAL_{name.upper()}"] = shutil.which(name)
