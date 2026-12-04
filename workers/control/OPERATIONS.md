@@ -326,7 +326,8 @@ The grouped fetch proof can set `PROVIDER_LANE_SOCKET=1`,
 option applies to the temporary proof host when it is the only enabled provider,
 its connection cap is four and its quota is disabled. Run it within the
 acceptance harness's exclusive proof window. Each lane holds one connection
-and reads and stages its data directly.
+and reads and stages its data directly. Keep the fixture provider and the
+lane count fixed while that proof runs so file retries keep the same slots.
 
 `--transport socks5` also starts an authenticated SOCKS5 relay on the config's
 `socks_port` (default origin port + 1), opens a second firewall rule for it, and

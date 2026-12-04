@@ -189,7 +189,7 @@ struct StepRequest {
 }
 
 impl StepRequest {
-    /// Splits a grouped step into whole-file requests for its first `lanes` files. Each lane
+    /// Splits a grouped step into whole-file requests for its first `files` files. Each lane
     /// keeps the step's limits and paces to its share of the bandwidth caps. Lanes report job
     /// progress from the step's starting offset, so concurrent files never count the bytes
     /// of files still downloading before them.
@@ -3078,6 +3078,7 @@ async fn download_batch(
                                     abort_download_only,
                                     lane_provider.as_deref(),
                                     lanes,
+                                    position,
                                 )
                                 .await
                         }
@@ -3198,6 +3199,7 @@ impl Pipeline {
         download_only: bool,
         lane_provider: Option<&str>,
         lanes: usize,
+        first_position: usize,
     ) -> Result<Option<StepReceipt>> {
         let namespace = self.env.durable_object("LANES")?;
         let hint = crate::runtime::placement_hint(&self.env);
@@ -3242,8 +3244,8 @@ impl Pipeline {
             let (namespace, results, advance) = (&namespace, &results, &advance);
             async move {
                 let result = async {
-                    // One object per file, so a retried step reaches the same lane and waits
-                    // for any earlier attempt on that file to finish.
+                    // A retry reaches the same object and waits for any earlier attempt on
+                    // that file. Proof files use their fixed slot in the full download order.
                     let file = request.files.first().map_or(position, |file| file.0);
                     let name = match lane_provider {
                         Some(host) => format!("provider/{host}/{slot}"),
@@ -3283,22 +3285,17 @@ impl Pipeline {
                 advance();
             }
         };
-        let next = std::cell::Cell::new(0);
-        let calls = (0..lanes.min(requests.len())).map(|slot| {
-            let (call, next, requests, signalled) = (&call, &next, &requests, &signalled);
+        let calls = (0..lanes.min(requests.len())).map(|start| {
+            let (call, requests, signalled) = (&call, &requests, &signalled);
+            let slot = (first_position + start) % lanes;
             async move {
-                loop {
-                    let position = next.get();
-                    let Some(request) = requests.get(position) else {
-                        break;
-                    };
+                for position in (start..requests.len()).step_by(lanes) {
                     // Finish initial peers even if an earlier peer returned immediately.
                     // Beyond those peers only start a file while ordered receipts can advance.
                     if position >= lanes && signalled.get().2 {
                         break;
                     }
-                    next.set(position + 1);
-                    call(position, slot, request.clone()).await;
+                    call(position, slot, requests[position].clone()).await;
                 }
             }
         });
@@ -3310,7 +3307,10 @@ impl Pipeline {
         // error cannot replace the completion-threshold failure.
         let mut receipts = Vec::new();
         let mut missing = 0;
-        for result in results.into_inner().into_iter().flatten() {
+        for result in results.into_inner() {
+            let Some(result) = result else {
+                break;
+            };
             let Some(receipt) = result? else {
                 // A cancelled job ends its lanes without a receipt.
                 return Ok(None);
@@ -3358,13 +3358,31 @@ enum LaneReply {
     Failed(String),
 }
 
-/// Runs one file of a grouped download step in its own invocation. A lane holds no state;
-/// progress lives in the job's D1 checkpoints and staged uploads. Each file has its own lane.
+/// Runs one file of a grouped download step in its own invocation. Progress lives in the
+/// job's D1 checkpoints and staged uploads. A retry of the file uses the same lane object.
 #[cfg_attr(not(feature = "articles-worker"), worker::durable_object)]
 pub struct DownloadLane {
     env: Env,
     /// One download at a time per file, so a retry never writes beside a stale attempt.
     busy: futures_util::lock::Mutex<()>,
+}
+
+#[cfg(not(feature = "articles-worker"))]
+async fn proof_lane_permit() -> futures_util::lock::OwnedMutexGuard<()> {
+    use std::sync::Arc;
+
+    use futures_util::lock::Mutex;
+
+    // Two co-located proof lanes fit their bounded article wave and both multipart buffers
+    // into the isolate. Additional lanes wait while keeping their own file ordering lock.
+    thread_local! {
+        static PERMITS: [Arc<Mutex<()>>; 2] = std::array::from_fn(|_| Arc::new(Mutex::new(())));
+    }
+
+    let [first, second] = PERMITS.with(Clone::clone);
+    match select(first.lock_owned(), second.lock_owned()).await {
+        Either::Left((permit, _)) | Either::Right((permit, _)) => permit,
+    }
 }
 
 #[cfg(not(feature = "articles-worker"))]
@@ -3385,6 +3403,11 @@ impl worker::DurableObject for DownloadLane {
                 .await
                 .map_err(|_| error("invalid download lane request"))?;
             let _busy = self.busy.lock().await;
+            let _proof_permit = if lane.request.local_provider {
+                Some(proof_lane_permit().await)
+            } else {
+                None
+            };
             let files = lane.request.files.iter().map(|file| file.0 + 1).max();
             let ready = direct::Ready::new(files.unwrap_or_default());
             let pipeline = Pipeline {
