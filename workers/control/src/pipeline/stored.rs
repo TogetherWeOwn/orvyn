@@ -15,9 +15,54 @@ const LARGE_JOB_BYTES: u64 = 1024 * 1024 * 1024;
 /// Members are published one at a time, so a failure never drops another
 /// member's upload before its ID is journaled.
 const PARTS_IN_FLIGHT: usize = 4;
-/// Each large publication request pumps through a bounded native buffer.
-/// A wider window overlaps R2 waits without holding a full part per request.
-const STREAMED_PARTS_IN_FLIGHT: usize = 20;
+const PUBLICATION_LANES: usize = 4;
+/// Bound the number of outstanding requests across all publication lanes.
+const LANED_PARTS_IN_FLIGHT: usize = 20;
+const DIRECT_PARTS_IN_FLIGHT: usize = 6;
+
+pub(super) enum Reads {
+    Legacy,
+    Coalesced(Vec<worker::Stub>),
+}
+
+impl Reads {
+    pub(super) fn for_job(job_bytes: u64, env: &worker::Env, id: &str) -> worker::Result<Self> {
+        if job_bytes < LARGE_JOB_BYTES || super::compose::switched_on(env) {
+            return Ok(Self::Legacy);
+        }
+        let Ok(namespace) = env.durable_object("LANES") else {
+            return Ok(Self::Coalesced(Vec::new()));
+        };
+        let hint = crate::runtime::placement_hint(env);
+        let lanes = (0..PUBLICATION_LANES)
+            .map(|index| {
+                let name = format!("publish/{id}/{index}");
+                match hint {
+                    Some(hint) => namespace.get_by_name_with_location_hint(&name, hint),
+                    None => namespace.get_by_name(&name),
+                }
+            })
+            .collect::<worker::Result<_>>()?;
+        Ok(Self::Coalesced(lanes))
+    }
+
+    fn in_flight(&self) -> usize {
+        match self {
+            Self::Legacy => PARTS_IN_FLIGHT,
+            Self::Coalesced(lanes) if lanes.is_empty() => DIRECT_PARTS_IN_FLIGHT,
+            Self::Coalesced(_) => LANED_PARTS_IN_FLIGHT,
+        }
+    }
+
+    fn lane(&self, number: u16) -> Option<&worker::Stub> {
+        match self {
+            Self::Coalesced(lanes) if !lanes.is_empty() => {
+                Some(&lanes[(usize::from(number) - 1) % lanes.len()])
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Publish each member to its final key. Every member's CRC-32 is checked
 /// against the bytes the parts uploaded before its upload completes.
@@ -28,7 +73,7 @@ pub(super) async fn publish(
     outputs: &[(&StoredMember, String)],
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
-    coalesce_reads: bool,
+    reads: Reads,
 ) -> nzb_unpack::Result<()> {
     for output in outputs {
         publish_member(
@@ -38,16 +83,12 @@ pub(super) async fn publish(
             output,
             cancel,
             journal,
-            coalesce_reads,
+            &reads,
         )
         .await?;
         crate::meter::output(output.0.size);
     }
     Ok(())
-}
-
-pub(super) fn coalesce_reads(job_bytes: u64, env: &worker::Env) -> bool {
-    job_bytes >= LARGE_JOB_BYTES && !super::compose::switched_on(env)
 }
 
 async fn publish_member(
@@ -57,18 +98,14 @@ async fn publish_member(
     (member, key): &(&StoredMember, String),
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
-    coalesce_reads: bool,
+    reads: &Reads,
 ) -> nzb_unpack::Result<()> {
     let damaged = std::cell::Cell::new(false);
     let result = publish_parts(
         destination,
         key,
         member.size,
-        if coalesce_reads {
-            STREAMED_PARTS_IN_FLIGHT
-        } else {
-            PARTS_IN_FLIGHT
-        },
+        reads.in_flight(),
         cancel,
         journal,
         |upload_id, number, offset, length| {
@@ -80,7 +117,12 @@ async fn publish_member(
             );
             async move {
                 let (etag, crc32) = executor
-                    .publish_part(job, coalesce_reads, cancel)
+                    .publish_part(
+                        job,
+                        matches!(reads, Reads::Coalesced(_)),
+                        cancel,
+                        reads.lane(number),
+                    )
                     .await
                     .map_err(|error| StorageError::Backend {
                         operation: "copy stored ZIP part",

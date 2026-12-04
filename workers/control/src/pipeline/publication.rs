@@ -438,7 +438,7 @@ impl Pipeline {
                                     &left,
                                     &context.cancel,
                                     &final_journal,
-                                    false,
+                                    super::stored::Reads::Legacy,
                                 )
                                 .await
                                 .map(|()| entries)
@@ -453,7 +453,7 @@ impl Pipeline {
                         &outputs,
                         &context.cancel,
                         &final_journal,
-                        super::stored::coalesce_reads(job_bytes, context.env),
+                        super::stored::Reads::for_job(job_bytes, context.env, context.id)?,
                     )
                     .await
                     .map(|()| entries),

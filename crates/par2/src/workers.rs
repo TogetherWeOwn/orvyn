@@ -64,7 +64,7 @@ impl StripeExecutor for ServiceExecutor {
         cancel: &CancellationToken,
     ) -> Result<(String, Option<u32>)> {
         let body = self
-            .call(PART_PATH, serde_json::to_string(&job), cancel)
+            .call(PART_PATH, serde_json::to_string(&job), cancel, None)
             .await?;
         let reply: PartReply = serde_json::from_slice(&body).map_err(worker_error)?;
         Ok((reply.etag, reply.crc32))
@@ -86,10 +86,11 @@ impl ServiceExecutor {
         mut job: PartJob,
         coalesce_reads: bool,
         cancel: &CancellationToken,
+        lane: Option<&worker::Stub>,
     ) -> Result<(String, u32)> {
         job.coalesce_reads = coalesce_reads;
         let body = self
-            .call(PUBLISH_PATH, serde_json::to_string(&job), cancel)
+            .call(PUBLISH_PATH, serde_json::to_string(&job), cancel, lane)
             .await?;
         let reply: PartReply = serde_json::from_slice(&body).map_err(worker_error)?;
         let crc32 = reply
@@ -104,6 +105,7 @@ impl ServiceExecutor {
         path: &str,
         job: serde_json::Result<String>,
         cancel: &CancellationToken,
+        lane: Option<&worker::Stub>,
     ) -> Result<Vec<u8>> {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
@@ -113,11 +115,15 @@ impl ServiceExecutor {
             .with_headers(observability::headers().map_err(worker_error)?)
             .with_body(Some(job.map_err(worker_error)?.into()));
         (self.1)();
-        let mut response = self
-            .0
-            .fetch(format!("https://internal{path}"), Some(init))
-            .await
-            .map_err(worker_error)?;
+        let url = format!("https://internal{path}");
+        let mut response = match lane {
+            Some(lane) => {
+                let request = Request::new_with_init(&url, &init).map_err(worker_error)?;
+                lane.fetch_with_request(request).await
+            }
+            None => self.0.fetch(url, Some(init)).await,
+        }
+        .map_err(worker_error)?;
         if response.status_code() != 200 {
             return Err(Error::Worker(format!(
                 "PAR2 service {path} returned HTTP {}",
@@ -144,7 +150,7 @@ impl VerificationExecutor for ServiceExecutor {
         cancel: &CancellationToken,
     ) -> Result<VerificationReply> {
         let body = self
-            .call(VERIFY_PATH, serde_json::to_string(&job), cancel)
+            .call(VERIFY_PATH, serde_json::to_string(&job), cancel, None)
             .await?;
         serde_json::from_slice(&body).map_err(worker_error)
     }

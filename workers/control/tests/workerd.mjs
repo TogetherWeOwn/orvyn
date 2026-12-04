@@ -2912,8 +2912,11 @@ try {
   const firstRange = Buffer.concat([Buffer.alloc(1024 * 1024, 0x61), Buffer.from("def")]);
   await staging.put(sourceA, Buffer.concat([Buffer.from("x"), firstRange]));
   await staging.put(sourceB, "ghi");
-  const streamPart = (ranges) => repairWorker.fetch("https://internal/publish", {
+  const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+  const publishLane = namespace.get(namespace.idFromName("publish/streamed-part/0"));
+  const streamPart = (ranges, worker = repairWorker) => worker.fetch("https://internal/publish", {
     method: "POST",
+    headers: { "x-request-id": "j-0123456789abcdef0123" },
     body: JSON.stringify({
       key: streamKey, upload_id: upload.uploadId, number: 1, ranges, coalesce_reads: true,
     }),
@@ -2926,7 +2929,7 @@ try {
   const shortPart = await streamPart([ranges[0], { ...ranges[1], length: 4 }, ranges[2]]);
   assert.equal(shortPart.status, 502);
   await shortPart.text();
-  const streamedPart = await streamPart(ranges);
+  const streamedPart = await streamPart(ranges, publishLane);
   assert.equal(streamedPart.status, 200);
   const { etag: streamedEtag, crc32: streamedCrc } = await streamedPart.json();
   const expectedPart = Buffer.concat([firstRange, Buffer.from("ghi")]);
