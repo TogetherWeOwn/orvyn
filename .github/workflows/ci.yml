@@ -170,7 +170,10 @@ jobs:
 
   release:
     name: Check production release SHA
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # The full suite is skipped when Rust checks accepts a reused bundle.
+    if: >-
+      ${{ !cancelled() && needs.rust.result == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: rust
     runs-on: ubuntu-latest
     permissions:
@@ -201,7 +204,9 @@ jobs:
 
   deploy:
     name: Deploy production
-    if: needs.release.outputs.approved == 'true'
+    if: >-
+      ${{ !cancelled() && needs.rust.result == 'success' &&
+          needs.release.result == 'success' && needs.release.outputs.approved == 'true' }}
     needs: [rust, release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
