@@ -177,21 +177,19 @@ def remove(cf, item):
         return cf.delete(f"hyperdrive/configs/{item['id']}")
     if k == "r2":
         ok, code, body = cf.delete(f"r2/buckets/{item['id']}")
-        if not ok:  # not empty: expire everything so the next sweep can delete it
-            cf.http("PUT", f"{CF}/accounts/{cf.a}/r2/buckets/{item['id']}/lifecycle", cf.t,
-                    {"rules": [{"id": "ts-sweep-expire", "enabled": True, "conditions": {"prefix": ""},
-                                "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
-                                "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}}}]})
+        if not ok and code == 409:  # expire contents before retrying deletion
+            applied, detail = cf.http(
+                "PUT", f"{CF}/accounts/{cf.a}/r2/buckets/{item['id']}/lifecycle", cf.t,
+                {"rules": [{"id": "ts-sweep-expire", "enabled": True, "conditions": {"prefix": ""},
+                            "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
+                            "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}}}]})
+            if applied not in (200, 204):
+                return False, applied, detail
         return ok, code, body
     raise ValueError(k)
 
 def custom_domain_breaches(cf, prefix):
-    try:
-        doms = cf.get_all("workers/domains")
-    except RuntimeError as e:
-        print(f"::warning::custom-domain check could not run: {e}")
-        return []
-    return [d for d in doms if str(d.get("service", "")).startswith(prefix)]
+    return [d for d in cf.get_all("workers/domains") if str(d.get("service", "")).startswith(prefix)]
 
 def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap = argparse.ArgumentParser()

@@ -17,7 +17,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
   group: test-site-sweep-${{ inputs.selftest && 'selftest' || 'scheduled' }}
@@ -30,24 +29,25 @@ jobs:
     timeout-minutes: 15
     environment:
       name: staging
-    env:
-      TEST_SITE_PROJECT: ${{ github.event.repository.name }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
       - name: Unit tests
         run: PYTHONPATH=.github/scripts python3 -m unittest discover -s .github/scripts/tests -p 'test_test_site_sweep.py'
-      - name: Live self-test
-        if: inputs.selftest
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
-        run: python3 .github/scripts/test_site_selftest.py
       - name: Sweep
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/test_site_sweep.py --project "$TEST_SITE_PROJECT" --apply
+          SWEEP_KEY: ${{ secrets.TEST_SITE_SWEEP_SSH_KEY }}
+          SWEEP_HOST: ${{ vars.TEST_SITE_SWEEP_SSH_HOST }}
+          SWEEP_HOST_KEY: ${{ vars.TEST_SITE_SWEEP_SSH_HOST_KEY }}
+          SWEEP_ACTION: ${{ inputs.selftest && 'selftest' || 'sweep' }}
+        run: |
+          test -n "$SWEEP_KEY" && test -n "$SWEEP_HOST" && test -n "$SWEEP_HOST_KEY"
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          printf '%s\n' "$SWEEP_KEY" > "$scratch/key"
+          printf '%s\n' "$SWEEP_HOST_KEY" > "$scratch/known_hosts"
+          ssh -T -i "$scratch/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$scratch/known_hosts" \
+            -o ConnectTimeout=15 -- "$SWEEP_HOST" "$SWEEP_ACTION"
