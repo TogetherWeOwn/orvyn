@@ -2146,7 +2146,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             } else {
                 format!("PAR2 verification after recovery {round}")
             };
-            let Some(verified) = step_with_timeout(workflow, &name, "7 days", {
+            let verified = step_with_timeout(workflow, &name, "7 days", {
                 let (pipeline, downloads, parity_hints, checked) = (
                     pipeline.clone(),
                     state.artifacts.clone(),
@@ -2168,8 +2168,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     }
                 }
             })
-            .await?
-            else {
+            .await;
+            // Damage fails the job here unless failed output is retained.
+            if verified.is_err()
+                && (early_incomplete || !published.is_empty())
+                && withdraw_early(&pipeline, workflow).await?.is_none()
+            {
+                return Ok(cancelled);
+            }
+            let Some(verified) = verified? else {
                 return Ok(cancelled);
             };
             let (blocks, group) = match verified {
@@ -2279,16 +2286,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
         if unordered {
             // Neither extraction nor the archive check can order these volumes.
-            let repair_failure = failed::unrepairable(
-                "two files claim the same archive volume",
-                policy.retain_failed_output,
-            )?;
             // Planning grouped by NZB hints, so an archive may have been published early.
             if (early_incomplete || !published.is_empty())
                 && withdraw_early(&pipeline, workflow).await?.is_none()
             {
                 return Ok(cancelled);
             }
+            let repair_failure = failed::unrepairable(
+                "two files claim the same archive volume",
+                policy.retain_failed_output,
+            )?;
             return pipeline
                 .retain_failed(
                     workflow,
