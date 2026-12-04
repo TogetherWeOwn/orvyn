@@ -26,6 +26,49 @@ pub struct Meter {
     pub inputs_landed_ms: Cell<Option<u64>>,
     /// Time from that landing to the first published file.
     pub first_output_lag_ms: Cell<Option<u64>>,
+    pub route_io: Option<RouteIo>,
+}
+
+#[derive(Default)]
+pub struct IoTiming {
+    pub calls: Cell<u32>,
+    pub ms: Cell<u64>,
+}
+
+#[derive(Default)]
+pub struct RouteIo {
+    pub action: Cell<&'static str>,
+    pub d1: IoTiming,
+    pub r2: IoTiming,
+}
+
+pub enum Binding {
+    D1,
+    R2,
+}
+
+pub fn route_action(action: &'static str) {
+    with(|meter| {
+        if let Some(io) = &meter.route_io {
+            io.action.set(action);
+        }
+    });
+}
+
+pub async fn route_io<T>(binding: Binding, operation: impl Future<Output = T>) -> T {
+    let start = now();
+    let result = operation.await;
+    with(|meter| {
+        if let Some(io) = &meter.route_io {
+            let timing = match binding {
+                Binding::D1 => &io.d1,
+                Binding::R2 => &io.r2,
+            };
+            bump(&timing.calls, 1);
+            bump(&timing.ms, now().saturating_sub(start));
+        }
+    });
+    result
 }
 
 thread_local! {

@@ -2781,6 +2781,14 @@ function saveJson(value, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+document.querySelector(".skip-link").addEventListener("click", (event) => {
+  const heading = document.querySelector("main > section:not([hidden]) h1");
+  if (heading) {
+    event.preventDefault();
+    heading.focus();
+  }
+});
+
 byId("lock").addEventListener("click", lock);
 window.addEventListener("hashchange", () => showPage(true));
 document.addEventListener("visibilitychange", () => {

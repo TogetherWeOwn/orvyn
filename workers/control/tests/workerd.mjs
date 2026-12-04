@@ -917,6 +917,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     {
       name: "control", compatibilityDate: "2026-04-01",
       modules: controlModules,
+      assets: {
+        directory: fileURLToPath(new URL("ui/", root)), binding: "UI_ASSETS",
+        routerConfig: { has_user_worker: true, invoke_user_worker_ahead_of_assets: true },
+      },
       bindings: {
         API_KEY: key, CONFIG_KEY: configKey, APP_NAME: "Fixture <Worker>",
         APP_BASE_PATH: "/fixture/downloads",
@@ -1248,18 +1252,34 @@ try {
   }
   assert.equal((await request("/", { headers: { "If-None-Match": '"stale"' } })).status, 200);
   assert.equal((await request("/", { assertion: null, headers: { "If-None-Match": etag } })).status, 401);
-  for (const path of [scriptPath, stylePath, catalogPath]) {
-    const hashed = await request(path);
-    assert.equal(hashed.status, 200, path);
-    assert.equal(hashed.headers.get("cache-control"), "private, max-age=31536000, immutable");
-    assert.equal((await request(path, { assertion: null })).status, 401);
+  for (const base of ["", "/fixture/downloads"]) {
+    for (const path of [scriptPath, stylePath, catalogPath]) {
+      const hashed = await request(`${base}${path}`);
+      assert.equal(hashed.status, 200, path);
+      const fingerprint = createHash("sha256").update(await hashed.text()).digest("hex").slice(0, 16);
+      assert.equal(hashed.headers.get("etag"), `"${fingerprint}"`);
+      assert.ok(path.includes(`.${fingerprint}.`));
+      const immutable = "private, max-age=31536000, immutable";
+      assert.equal(hashed.headers.get("cache-control"), immutable);
+      const validator = { "If-None-Match": `W/"${fingerprint}"` };
+      const revalidated = await request(`${base}${path}`, { headers: validator });
+      assert.equal(revalidated.status, 304);
+      assert.equal(revalidated.headers.get("etag"), `"${fingerprint}"`);
+      assert.equal(revalidated.headers.get("cache-control"), immutable);
+      assert.equal(await revalidated.text(), "");
+      assert.equal((await request(`${base}${path}`, { assertion: null, headers: validator })).status, 401);
+    }
   }
+  assert.equal((await request("/es.json")).status, 404, "binding source paths are not public routes");
   const staleScript = await request("/app.0000000000000000.js");
   assert.equal(staleScript.status, 200);
   assert.equal(staleScript.headers.get("cache-control"), "no-store");
+  assert.equal(staleScript.headers.get("etag"), null);
   assert.equal(await staleScript.text(), await (await request(scriptPath)).text());
   assert.equal((await request("/app.not-a-hash.js")).status, 404);
-  assert.equal((await request("/app.js")).headers.get("cache-control"), "no-cache");
+  const legacyScript = await request("/app.js");
+  assert.equal(legacyScript.headers.get("cache-control"), "no-cache");
+  assert.equal(legacyScript.headers.get("etag"), (await request(scriptPath)).headers.get("etag"));
   assert.equal((await request("/api?mode=version")).headers.get("cache-control"), "no-store");
   const mount = "/fixture/downloads";
   assert.equal((await request(mount, { assertion: null, redirect: "manual" })).status, 401);
@@ -2190,10 +2210,18 @@ try {
   await db.prepare(
     "INSERT INTO jobs(id,name,category,priority,bytes,state,finished,output) VALUES (?, 'Legacy output', 'tv', 0, 1, 'completed', unixepoch(), 'tv/legacy')",
   ).bind(legacyOutput).run();
-  assert.equal((await request(`/api?mode=history&name=delete&value=${legacyOutput}&del_files=1`, {
+  const protectedObjects = db.prepare("SELECT object_key FROM completed_objects WHERE job_id = ? ORDER BY object_key")
+    .bind(sharedJob);
+  const sharedJournal = (await protectedObjects.all()).results;
+  assert.ok(sharedJournal.length > 0);
+  assert.equal((await request(`/api?mode=history&name=delete&value=${legacyOutput},${sharedJob}&del_files=1`, {
     headers: { "X-API-Key": key },
   })).status, 409);
   assert.equal((await arr("history", { nzo_ids: legacyOutput })).history.noofslots, 1);
+  assert.equal((await arr("history", { nzo_ids: sharedJob })).history.noofslots, 1);
+  assert.deepEqual((await protectedObjects.all()).results, sharedJournal);
+  assert.equal(await db.prepare("SELECT remove_output_after FROM jobs WHERE id = ?")
+    .bind(sharedJob).first("remove_output_after"), null);
   await arr("history", { name: "delete", value: legacyOutput });
   settings.output.retain_failed_output = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });

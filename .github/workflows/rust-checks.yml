@@ -167,6 +167,9 @@ jobs:
           path: |
             workers/control/build/
             workers/control/articles-build/
+            workers/control/ui/app.css
+            workers/control/ui/app.js
+            workers/control/ui/es.json
             workers/par2-repair/build/
           if-no-files-found: error
           retention-days: 7

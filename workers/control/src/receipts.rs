@@ -219,7 +219,7 @@ pub fn route(env: &Env, method: &str, label: &str, status: u16, meter: &Meter, s
     let Ok(metrics) = env.analytics_engine(METRICS) else {
         return;
     };
-    let written = AnalyticsEngineDataPointBuilder::new()
+    let mut point = AnalyticsEngineDataPointBuilder::new()
         .indexes([label])
         .add_blob("route")
         .add_blob(method)
@@ -227,9 +227,33 @@ pub fn route(env: &Env, method: &str, label: &str, status: u16, meter: &Meter, s
         .add_blob(nzb_core::observability::error_class(status).unwrap_or(""))
         .add_double(crate::meter::now().saturating_sub(started) as f64)
         .add_double(meter.d1_queries.get())
-        .add_double(status)
+        .add_double(status);
+    if let Some(io) = &meter.route_io {
+        point = point
+            .add_blob(io.action.get())
+            .add_double(io.d1.calls.get())
+            .add_double(io.d1.ms.get() as f64)
+            .add_double(io.r2.calls.get())
+            .add_double(io.r2.ms.get() as f64);
+    }
+    if point.write_to(&metrics).is_err() {
+        nzb_core::observability::note("route_usage_write_failed");
+    }
+}
+
+pub fn route_wake(env: &Env, label: &str, started: u64, woken: bool, retried: bool) {
+    let Ok(metrics) = env.analytics_engine(METRICS) else {
+        return;
+    };
+    let written = AnalyticsEngineDataPointBuilder::new()
+        .indexes([label])
+        .add_blob("route_wake")
+        .add_blob(label)
+        .add_double(crate::meter::now().saturating_sub(started) as f64)
+        .add_double(u8::from(woken))
+        .add_double(u8::from(retried))
         .write_to(&metrics);
     if written.is_err() {
-        nzb_core::observability::note("route_usage_write_failed");
+        nzb_core::observability::note("route_wake_write_failed");
     }
 }

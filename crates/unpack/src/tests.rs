@@ -158,10 +158,11 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn rar5_catalog_preserves_storage_errors() {
-    struct Unavailable;
+    struct Unavailable(std::cell::Cell<usize>);
 
     impl nzb_storage::RangeStore for Unavailable {
         async fn read_range(&self, _: &str, _: u64, _: usize) -> nzb_storage::Result<Vec<u8>> {
+            self.0.set(self.0.get() + 1);
             Err(nzb_storage::StorageError::MissingObject)
         }
     }
@@ -178,10 +179,31 @@ fn rar5_catalog_preserves_storage_errors() {
                 let artifact = job
                     .stage("archive", stream::iter([Ok(SPLIT_RAR5[0].to_vec())]))
                     .await?;
+                let unavailable = Unavailable(std::cell::Cell::new(0));
                 assert!(matches!(
-                    large_rar5_member(&Unavailable, &[&artifact], &cancel).await,
+                    large_rar5_member(&unavailable, &[&artifact], &cancel).await,
                     Err(Error::Storage(nzb_storage::StorageError::MissingObject))
                 ));
+                assert_eq!(unavailable.0.replace(0), 1);
+
+                let next_volume = job
+                    .stage("next-volume", stream::iter([Ok(SPLIT_RAR5[1].to_vec())]))
+                    .await?;
+                let volumes = [&artifact, &next_volume];
+                assert!(matches!(
+                    crate::rar5::catalog_member(&unavailable, &volumes, &cancel, 0).await,
+                    Err(Error::Storage(nzb_storage::StorageError::MissingObject))
+                ));
+                // Both speculative reads fail, then the parser retries its first read.
+                assert_eq!(unavailable.0.replace(0), 3);
+
+                let cancelled = CancellationToken::new();
+                cancelled.cancel();
+                assert!(matches!(
+                    crate::rar5::catalog_member(&unavailable, &volumes, &cancelled, 0).await,
+                    Err(Error::Storage(nzb_storage::StorageError::Cancelled))
+                ));
+                assert_eq!(unavailable.0.get(), 0);
                 Ok(())
             },
         )

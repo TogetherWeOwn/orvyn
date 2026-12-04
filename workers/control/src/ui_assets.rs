@@ -61,6 +61,15 @@ impl Asset {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn source_url(self) -> &'static str {
+        match self {
+            Self::Script => "https://assets.local/app.js",
+            Self::Stylesheet => "https://assets.local/app.css",
+            Self::SpanishCatalog => "https://assets.local/es.json",
+        }
+    }
+
     pub fn body(self) -> &'static str {
         match self {
             Self::Script => include_str!("../ui/app.js"),

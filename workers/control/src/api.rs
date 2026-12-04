@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::{
-    js_sys::Uint8Array, Env, FormEntry, Headers, Method, Request, RequestInit, Response, Result,
+    js_sys::Uint8Array, Context, Env, FormEntry, Headers, Method, Request, RequestInit, Response,
+    Result,
 };
 
 use crate::{
@@ -21,7 +22,9 @@ use crate::{
     db::{Db, Job, JobFilters, QueueSort, QueueStats},
     diagnostics,
     download::{self, ProviderAction},
-    error, integrations, output, permissions,
+    error, integrations,
+    meter::{self, route_io, Binding},
+    output, permissions,
     pipeline::{root_path, MAX_FILES, MAX_INDEX},
     staging, ui_assets,
 };
@@ -170,11 +173,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             }
             path => {
                 if let Some((asset, cache_control)) = ui_assets::route(path) {
-                    let mut response = Response::ok(asset.body())?;
-                    let headers = response.headers_mut();
-                    headers.set("content-type", asset.content_type())?;
-                    headers.set("cache-control", cache_control)?;
-                    return Ok(response);
+                    return dashboard_asset(&req, env, asset, cache_control).await;
                 }
             }
         }
@@ -183,6 +182,15 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         return failure("Unknown route", 404);
     }
     let params: Params = url.query_pairs().into_owned().collect();
+    if path == "/api" {
+        match (arg(&params, "mode"), arg(&params, "name")) {
+            ("history", "") => meter::route_action("list"),
+            ("history", "delete") => meter::route_action("delete"),
+            ("history", _) => meter::route_action("other"),
+            ("addfile", _) => meter::route_action("upload"),
+            _ => {}
+        }
+    }
     let incoming = req.headers().get("x-api-key")?;
     // Compatibility clients authenticate on the query string. The browser uses a header.
     let started = worker::Date::now().as_millis();
@@ -209,7 +217,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         return invalid_key();
     }
     let db = Db::new(env)?;
-    let keys = Keys::load(env, &db).await?;
+    let keys = route_io(Binding::D1, Keys::load(env, &db)).await?;
     let credential = supplied.and_then(|key| keys.identify(key));
     let method = req.method();
     let role = access.role();
@@ -240,7 +248,13 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         return failure("Credential or Access role does not allow this action", 403);
     }
     let entry = if let Some(action) = permissions::audit_action(method.clone(), path, &params) {
-        Some(audit::Entry::start(env, &db, access.actor(), action).await?)
+        Some(
+            route_io(
+                Binding::D1,
+                audit::Entry::start(env, &db, access.actor(), action),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -252,7 +266,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             _ => failure("Unsupported method", 405),
         }
     } else if path == "/api" {
-        compatible(req, env, params).await
+        compatible(req, env, context, params).await
     } else {
         let can_delete_completed_output =
             permissions::permits(role, credential, crate::access::Role::Admin);
@@ -270,7 +284,10 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         started,
     )));
     if let Some(entry) = entry {
-        if entry.finish(env, &db, status).await.is_err() {
+        if route_io(Binding::D1, entry.finish(env, &db, status))
+            .await
+            .is_err()
+        {
             observability::note("audit_outcome_failed");
         }
     }
@@ -343,11 +360,57 @@ fn dashboard(req: &Request, env: &Env) -> Result<Response> {
     Ok(response)
 }
 
+async fn dashboard_asset(
+    req: &Request,
+    env: &Env,
+    asset: ui_assets::Asset,
+    cache_control: &str,
+) -> Result<Response> {
+    let cacheable = cache_control != ui_assets::UNCACHEABLE;
+    let etag = format!("\"{}\"", asset.fingerprint());
+    let if_none_match = req.headers().get("if-none-match")?;
+    let mut response = if cacheable && ui_assets::not_modified(if_none_match.as_deref(), &etag) {
+        Response::empty()?.with_status(304)
+    } else if let Ok(assets) = env.service("UI_ASSETS") {
+        // The binding addresses this version's files and uses Cloudflare's static asset cache.
+        // Keep request headers, including the Access assertion, out of the asset subrequest.
+        match assets.fetch(asset.source_url(), None).await {
+            Ok(response) if response.status_code() == 200 => {
+                let mut asset_response = Response::from_body(response.body().clone())?;
+                for name in ["content-encoding", "cf-cache-status"] {
+                    if let Some(value) = response.headers().get(name)? {
+                        asset_response.headers_mut().set(name, &value)?;
+                    }
+                }
+                asset_response
+            }
+            _ => {
+                worker::console_warn!("Dashboard asset binding failed, serving embedded asset");
+                Response::ok(asset.body())?
+            }
+        }
+    } else {
+        Response::ok(asset.body())?
+    };
+    let headers = response.headers_mut();
+    headers.set("content-type", asset.content_type())?;
+    headers.set("cache-control", cache_control)?;
+    if cacheable {
+        headers.set("etag", &etag)?;
+    }
+    Ok(response)
+}
+
 pub(crate) fn arg<'a>(params: &'a Params, key: &str) -> &'a str {
     params.get(key).map_or("", String::as_str)
 }
 
-async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response> {
+async fn compatible(
+    req: Request,
+    env: &Env,
+    context: &Context,
+    params: Params,
+) -> Result<Response> {
     if !matches!(req.method(), Method::Get | Method::Post) {
         return failure("Unsupported method", 405);
     }
@@ -406,8 +469,10 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
             let settings = config::current(env, &db).await?;
             crate::admin::compatible_warnings(&db, &settings, arg(&params, "name") == "clear").await
         }
-        ("addfile", _) if req.method() == Method::Post => ingest(req, env, params, false).await,
-        ("addurl", _) => ingest(req, env, params, true).await,
+        ("addfile", _) if req.method() == Method::Post => {
+            ingest(req, env, params, false, Some(context)).await
+        }
+        ("addurl", _) => ingest(req, env, params, true, None).await,
         ("get_files", _) => crate::queue_files::list(env, &db, &params).await,
         ("move_nzf_bulk", _) => crate::queue_files::edit(env, &db, &params, false).await,
         ("queue", "delete_nzf") => crate::queue_files::edit(env, &db, &params, true).await,
@@ -579,7 +644,7 @@ async fn compatible(req: Request, env: &Env, params: Params) -> Result<Response>
         }
         ("queue", "purge") | ("history", "purge") => purge(env, &params, mode == "history").await,
         ("queue", "delete") => delete_queue(env, &db, &params).await,
-        ("history", "delete") => delete_history(env, &db, &params).await,
+        ("history", "delete") => delete_history(env, &db, context, &params).await,
         ("history", "archive") => {
             mutate(env, arg(&params, "value"), |id| Command::Archive { id }).await
         }
@@ -696,7 +761,7 @@ async fn native(
         (Method::Get, "/api/release") => diagnostics::release(env),
         (Method::Post, "/api/submit") => {
             let params = request.url()?.query_pairs().into_owned().collect();
-            ingest(request, env, params, false).await
+            ingest(request, env, params, false, None).await
         }
         (Method::Get, "/api/benchmarks") => benchmarks::live(env, &db).await,
         (Method::Get, "/api/server-stats") => {
@@ -1755,7 +1820,12 @@ pub(crate) fn delete_completed_files(params: &Params) -> bool {
     matches!(arg(params, "del_files"), "1" | "true")
 }
 
-async fn delete_history(env: &Env, db: &Db, params: &Params) -> Result<Response> {
+async fn delete_history(
+    env: &Env,
+    db: &Db,
+    context: &Context,
+    params: &Params,
+) -> Result<Response> {
     use crate::db::HistoryDeletion;
 
     let mut query = match JobQuery::parse(params, 500) {
@@ -1791,7 +1861,12 @@ async fn delete_history(env: &Env, db: &Db, params: &Params) -> Result<Response>
         .delete_history(&query.filters, delete_completed_files(params))
         .await?
     {
-        HistoryDeletion::Removed(ids) => cancellation_response(env, ids).await,
+        HistoryDeletion::Removed(ids) => {
+            if !ids.is_empty() {
+                wake_after_response(env, context, "/api?mode=history");
+            }
+            Response::from_json(&json!({"status": true, "nzo_ids": ids}))
+        }
         HistoryDeletion::TooMany => failure("Refine the selection before deleting history", 413),
         HistoryDeletion::UnknownDestination => failure(
             "The original publication destination was not recorded for one or more jobs",
@@ -2019,11 +2094,14 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         Ok(query) => query,
         Err(message) => return failure(message, 400),
     };
-    let (slots, total) = query.page(db, history).await?;
     if history {
-        let slots: Vec<_> = slots.iter().map(history_slot).collect();
-        let paused = db.paused().await? || config::live_bandwidth(env, db).await?.paused;
-        let totals = db.history_totals().await?;
+        let page = db.history_page(query.statements(db, true)?).await?;
+        let slots: Vec<_> = page.slots.iter().map(history_slot).collect();
+        let paused = page.controls.paused == Some(1)
+            || config::decode(env, page.controls.sealed)?
+                .bandwidth(page.controls.speed_limit, meter::now())
+                .paused;
+        let (total, totals) = (page.total, page.totals);
         let revision =
             URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&(&slots, total))?));
         let slots = if arg(params, "last_history_update") == revision {
@@ -2038,6 +2116,7 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
             "last_history_update": revision,
         }}));
     }
+    let (slots, total) = query.page(db, false).await?;
     let settings = config::current(env, db).await?;
     let (stats, paused, mut queue) = queue_metrics(db, &settings, &query.filters).await?;
     let queue_total = if query.filters.has_conditions() {
@@ -2281,7 +2360,13 @@ fn history_slot(job: &Job) -> Value {
     })
 }
 
-async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -> Result<Response> {
+async fn ingest(
+    mut req: Request,
+    env: &Env,
+    mut params: Params,
+    remote: bool,
+    context: Option<&Context>,
+) -> Result<Response> {
     if remote {
         if req.method() == Method::Post
             && req
@@ -2317,7 +2402,7 @@ async fn ingest(mut req: Request, env: &Env, mut params: Params, remote: bool) -
             400,
         );
     };
-    register_indexes(env, &params, files).await
+    register_indexes(env, &params, files, context).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2381,7 +2466,7 @@ pub(crate) async fn register_index(
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<Response> {
-    register_indexes(env, params, vec![(filename, bytes)]).await
+    register_indexes(env, params, vec![(filename, bytes)], None).await
 }
 
 async fn unpack_indexes(bytes: &[u8], password: &str) -> Result<Option<Vec<(String, Vec<u8>)>>> {
@@ -2413,6 +2498,7 @@ async fn register_indexes(
     env: &Env,
     params: &Params,
     uploads: Vec<(String, Vec<u8>)>,
+    context: Option<&Context>,
 ) -> Result<Response> {
     let mut files = Vec::new();
     let password = arg(params, "password");
@@ -2436,7 +2522,7 @@ async fn register_indexes(
     let db = Db::new(env)?;
     if files.len() == 1 {
         let (filename, bytes) = files.pop().expect("one file");
-        return register_single_index(env, &db, params, filename, bytes).await;
+        return register_single_index(env, &db, params, filename, bytes, context).await;
     }
     if !arg(params, "nzbname").is_empty() {
         return failure("A job name can only override a single NZB", 400);
@@ -2444,7 +2530,8 @@ async fn register_indexes(
     let mut ids = Vec::new();
     let mut errors = Vec::new();
     for (name, bytes) in files {
-        let mut response = register_single_index(env, &db, params, name.clone(), bytes).await?;
+        let mut response =
+            register_single_index(env, &db, params, name.clone(), bytes, context).await?;
         let result: Value = response.json().await?;
         if let Some(id) = result["nzo_ids"][0].as_str() {
             ids.push(id.to_owned());
@@ -2477,9 +2564,11 @@ async fn register_single_index(
     params: &Params,
     filename: String,
     bytes: Vec<u8>,
+    context: Option<&Context>,
 ) -> Result<Response> {
     // Each index is checked and admitted against the configuration current at that moment.
-    let settings = config::current(env, db).await?;
+    let sealed = route_io(Binding::D1, config::sealed_current(db)).await?;
+    let settings = config::decode(env, sealed.clone())?;
     let id = job_id()?;
     let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
         Ok(job) => job,
@@ -2488,13 +2577,37 @@ async fn register_single_index(
     // Admitting here skips a round trip through the coordinator. It is woken again to
     // dispatch the job, even when admission fails partway, because a job that was already
     // released to the queue still needs dispatching.
-    let admitted = coordinator::admit(env, db, &settings, job).await;
-    let woken = coordinator::command(env, Command::Wake).await;
+    let admitted = coordinator::admit(env, db, &settings, sealed.as_deref(), job).await;
+    let woken = match context {
+        Some(context) => {
+            if !matches!(admitted, Ok(false)) {
+                wake_after_response(env, context, "/api?mode=addfile");
+            }
+            Ok(true)
+        }
+        None => coordinator::command(env, Command::Wake).await,
+    };
     if !admitted? {
         return failure("This download is already queued or completed", 409);
     }
     woken?;
     Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
+}
+
+fn wake_after_response(env: &Env, context: &Context, route: &'static str) {
+    let env = env.clone();
+    context.wait_until(observability::capture(async move {
+        let start = meter::now();
+        let mut woken = matches!(coordinator::command(&env, Command::Wake).await, Ok(true));
+        let retried = !woken;
+        if retried {
+            woken = matches!(coordinator::command(&env, Command::Wake).await, Ok(true));
+        }
+        if !woken {
+            observability::note("queue_wake_failed");
+        }
+        crate::receipts::route_wake(&env, route, start, woken, retried);
+    }));
 }
 
 pub(crate) struct SubmissionError {

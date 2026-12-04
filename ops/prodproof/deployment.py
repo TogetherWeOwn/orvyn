@@ -32,6 +32,7 @@ class Deployment:
     workflow: str
     base_path: str
     route_host: str | None
+    metrics_dataset: str | None = None
 
     @property
     def scripts(self):
@@ -84,6 +85,8 @@ def load(target, repo=REPO):
         workflow=_binding(control.get("workflows"), "PIPELINE", "name", CONTROL),
         base_path=variables.get("APP_BASE_PATH", "").rstrip("/"),
         route_host=hosts[0] if len(hosts) == 1 else None,
+        metrics_dataset=next((item["dataset"] for item in control.get("analytics_engine_datasets", [])
+                              if item.get("binding") == "METRICS"), None),
     )
 
 
