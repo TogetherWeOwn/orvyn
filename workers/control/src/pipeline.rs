@@ -36,6 +36,7 @@ mod compose;
 mod direct;
 mod failed;
 mod join;
+mod lane_plan;
 mod nested;
 mod publication;
 mod rar5;
@@ -62,8 +63,6 @@ const PARTS_PER_STEP: u16 = 3;
 /// Files downloaded at once by a grouped step, each in its own lane object. Lanes can share
 /// an isolate, so this also bounds their combined part and article buffers.
 const DOWNLOAD_LANES: usize = 3;
-/// Overlap successive groups while keeping the proof step's speculative work bounded.
-const PROOF_FILES_PER_STEP: usize = 16;
 /// Parts one lane call downloads before returning its file open. This keeps each lane
 /// invocation well inside its D1 query limit; the next step resumes the file.
 const LANE_PARTS: u16 = 64;
@@ -3002,6 +3001,12 @@ async fn download_batch(
         mut pause_after,
         lane_provider,
     } = batch;
+    let available_lanes = pipeline.lane_count(lane_provider.is_some());
+    let proof_slots = lane_provider.filter(|_| available_lanes > 1).map(|host| {
+        let sizes = order.iter().map(|&file| files[file].bytes);
+        let slots = Rc::<[usize]>::from(lane_plan::slots(sizes, available_lanes));
+        (host, slots)
+    });
     let mut position = 0;
     let mut open: Option<OpenFile> = None;
     while position < order.len() {
@@ -3038,10 +3043,10 @@ async fn download_batch(
         // After the first damaged file the job downloads serially, so each recovery capacity
         // check runs before any later file starts, as early recovery expects.
         let lanes = if grouped
-            && (request.files.len() > 1 || lane_provider.is_some())
+            && (request.files.len() > 1 || proof_slots.is_some())
             && damaged_bytes == 0
         {
-            pipeline.lane_count(lane_provider.is_some())
+            available_lanes
         } else {
             1
         };
@@ -3049,8 +3054,8 @@ async fn download_batch(
         // name is the same with lanes, so an instance started before them replays its steps.
         let name = format!("download from file {first} part {part}");
         let lane_requests = (lanes > 1).then(|| {
-            let files = if lane_provider.is_some() {
-                PROOF_FILES_PER_STEP
+            let files = if proof_slots.is_some() {
+                request.files.len()
             } else {
                 lanes
             };
@@ -3058,11 +3063,11 @@ async fn download_batch(
         });
         let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
-            let lane_provider = lane_provider.clone();
+            let proof_slots = proof_slots.clone();
             move || {
                 let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
                 let lane_requests = lane_requests.clone();
-                let lane_provider = lane_provider.clone();
+                let proof_slots = proof_slots.clone();
                 async move {
                     // A speed limit or pause keeps the step serial, so waves stay paced.
                     let paced = match &lane_requests {
@@ -3076,9 +3081,10 @@ async fn download_batch(
                                     requests,
                                     &ready,
                                     abort_download_only,
-                                    lane_provider.as_deref(),
+                                    proof_slots
+                                        .as_ref()
+                                        .map(|(host, slots)| (host.as_ref(), &slots[position..])),
                                     lanes,
-                                    position,
                                 )
                                 .await
                         }
@@ -3197,9 +3203,8 @@ impl Pipeline {
         requests: Vec<StepRequest>,
         ready: &direct::Ready,
         download_only: bool,
-        lane_provider: Option<&str>,
+        proof_slots: Option<(&str, &[usize])>,
         lanes: usize,
-        first_position: usize,
     ) -> Result<Option<StepReceipt>> {
         let namespace = self.env.durable_object("LANES")?;
         let hint = crate::runtime::placement_hint(&self.env);
@@ -3247,11 +3252,11 @@ impl Pipeline {
                     // A retry reaches the same object and waits for any earlier attempt on
                     // that file. Proof files use their fixed slot in the full download order.
                     let file = request.files.first().map_or(position, |file| file.0);
-                    let name = match lane_provider {
-                        Some(host) => format!("provider/{host}/{slot}"),
+                    let name = match proof_slots {
+                        Some((host, _)) => format!("provider/{host}/{slot}"),
                         None => format!("{}-f{file}", self.id),
                     };
-                    request.local_provider = lane_provider.is_some();
+                    request.local_provider = proof_slots.is_some();
                     let body = serde_json::to_string(&LaneRequest {
                         job: self.id.clone(),
                         request,
@@ -3285,17 +3290,19 @@ impl Pipeline {
                 advance();
             }
         };
-        let calls = (0..lanes.min(requests.len())).map(|start| {
+        let calls = (0..lanes).map(|slot| {
             let (call, requests, signalled) = (&call, &requests, &signalled);
-            let slot = (first_position + start) % lanes;
             async move {
-                for position in (start..requests.len()).step_by(lanes) {
+                for (position, request) in requests.iter().enumerate() {
+                    if proof_slots.map_or(position, |(_, slots)| slots[position]) != slot {
+                        continue;
+                    }
                     // Finish initial peers even if an earlier peer returned immediately.
                     // Beyond those peers only start a file while ordered receipts can advance.
                     if position >= lanes && signalled.get().2 {
                         break;
                     }
-                    call(position, slot, requests[position].clone()).await;
+                    call(position, slot, request.clone()).await;
                 }
             }
         });
