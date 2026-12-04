@@ -370,14 +370,48 @@ impl QueueCoordinator {
         Ok(current == self.state.id())
     }
 
+    /// How long a newly activated coordinator still waits before its first tick. The object
+    /// under the previous name may keep running older code that never retires until the
+    /// platform moves it to this version, at most `HANDOVER_FENCE` after the deploy; ticking
+    /// only afterwards keeps a single object dispatching. Commands are served meanwhile.
+    #[cfg(not(feature = "articles-worker"))]
+    async fn handover_delay(&self) -> Result<Option<Duration>> {
+        let storage = self.state.storage();
+        let now = worker::Date::now().as_millis() as f64;
+        let activated = match storage.get::<f64>(ACTIVATED_KEY).await? {
+            Some(activated) => activated,
+            None => {
+                let returning = storage.get::<bool>(RETIRED_KEY).await?.is_some();
+                // The unhinted object predates names and has never handed over.
+                let activated = if returning || coordinator_name(&self.env) != LEGACY_NAME {
+                    now
+                } else {
+                    0.0
+                };
+                storage.delete(RETIRED_KEY).await?;
+                storage.put(ACTIVATED_KEY, activated).await?;
+                activated
+            }
+        };
+        let remaining = activated + HANDOVER_FENCE.as_millis() as f64 - now;
+        Ok((remaining > 0.0).then(|| Duration::from_millis(remaining as u64)))
+    }
+
     #[cfg(not(feature = "articles-worker"))]
     async fn run_alarm(&self) -> Result<Response> {
         if !self.current()? {
             // Hand the queue to the current object and stop ticking; D1 holds all queue state.
-            self.state.storage().delete_alarm().await?;
+            let storage = self.state.storage();
+            storage.delete_alarm().await?;
+            storage.delete(ACTIVATED_KEY).await?;
+            storage.put(RETIRED_KEY, true).await?;
             observability::note("queue_coordinator_retired");
             command(&self.env, Command::Wake).await?;
             return Response::ok("retired");
+        }
+        if let Some(delay) = self.handover_delay().await? {
+            self.wake(delay).await?;
+            return Response::ok("handover");
         }
         let db = Db::new(&self.env)?;
         if let Some(delay) = self.settle_delay(&db).await {
@@ -1622,10 +1656,11 @@ async fn admit_index(
         &bindings,
     )?.run().await?;
     if !changed(inserted)? {
-        if parent.is_none() && settings.backup_duplicate_indexes {
-            if staging::backup_duplicate(env, id, job.xml).await.is_err() {
-                observability::note("duplicate_index_backup_failed");
-            }
+        if parent.is_none()
+            && settings.backup_duplicate_indexes
+            && staging::backup_duplicate(env, id, job.xml).await.is_err()
+        {
+            observability::note("duplicate_index_backup_failed");
         }
         return Ok(false);
     }
@@ -1731,9 +1766,18 @@ async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> 
 /// so with `PLACEMENT_HINT` set the object is named for and created in that region; the
 /// unhinted name keeps deployments without the var on their existing object.
 fn coordinator_name(env: &Env) -> String {
-    crate::runtime::placement_hint(env)
-        .map_or_else(|| "queue".into(), |hint| format!("queue-{hint}"))
+    crate::runtime::placement_hint(env).map_or_else(
+        || LEGACY_NAME.into(),
+        |hint| format!("{LEGACY_NAME}-{hint}"),
+    )
 }
+
+const LEGACY_NAME: &str = "queue";
+/// Cloudflare's default deferred code update moves an active object to a new version within
+/// 300 seconds of the deploy; the margin covers clock skew between objects.
+const HANDOVER_FENCE: Duration = Duration::from_secs(330);
+const ACTIVATED_KEY: &str = "activated_ms";
+const RETIRED_KEY: &str = "retired";
 
 pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await

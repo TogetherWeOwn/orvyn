@@ -544,7 +544,11 @@ The hint also names and places the queue coordinator (`queue-weur` for `weur`,
 `queue` without a hint). Each queue command and tick runs several D1 queries,
 so the coordinator belongs next to D1. All queue state lives in D1. When the hint
 changes the name, the object under the old name stops at its next alarm and
-wakes the new one, so only one coordinator dispatches. To roll back to a control
+wakes the new one. The newly active object serves commands at once but waits
+330 seconds before its first tick, because Cloudflare can keep the old object on
+its previous code for up to 300 seconds after a deploy. Only one coordinator
+dispatches, and queue dispatch pauses for about five minutes after the release
+that changes the name. Running pipelines continue. To roll back to a control
 version older than this behaviour, first set `PLACEMENT_HINT` to an empty
 string on the serving version and wait for one queue tick (the regional object
 retires and hands back to `queue`), then deploy the older version.

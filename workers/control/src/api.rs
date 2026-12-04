@@ -2434,16 +2434,9 @@ async fn register_indexes(
         }
     }
     let db = Db::new(env)?;
-    let sealed = config::sealed_current(&db).await?;
-    let settings = config::decode(env, sealed.clone())?;
-    let intake = Intake {
-        db: &db,
-        sealed: sealed.as_deref(),
-        settings: &settings,
-    };
     if files.len() == 1 {
         let (filename, bytes) = files.pop().expect("one file");
-        return register_single_index(env, &intake, params, filename, bytes).await;
+        return register_single_index(env, &db, params, filename, bytes).await;
     }
     if !arg(params, "nzbname").is_empty() {
         return failure("A job name can only override a single NZB", 400);
@@ -2451,7 +2444,7 @@ async fn register_indexes(
     let mut ids = Vec::new();
     let mut errors = Vec::new();
     for (name, bytes) in files {
-        let mut response = register_single_index(env, &intake, params, name.clone(), bytes).await?;
+        let mut response = register_single_index(env, &db, params, name.clone(), bytes).await?;
         let result: Value = response.json().await?;
         if let Some(id) = result["nzo_ids"][0].as_str() {
             ids.push(id.to_owned());
@@ -2478,34 +2471,30 @@ async fn register_indexes(
     Ok(Response::from_json(&result)?.with_status(if success { 200 } else { 400 }))
 }
 
-/// The configuration one submission is checked and admitted against.
-struct Intake<'a> {
-    db: &'a Db,
-    sealed: Option<&'a str>,
-    settings: &'a Settings,
-}
-
 async fn register_single_index(
     env: &Env,
-    intake: &Intake<'_>,
+    db: &Db,
     params: &Params,
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<Response> {
+    // Each index is checked and admitted against the configuration current at that moment.
+    let sealed = config::sealed_current(db).await?;
+    let settings = config::decode(env, sealed.clone())?;
     let id = job_id()?;
-    let job = match prepare_index(env, intake.settings, params, filename, bytes, id.clone()) {
+    let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
         Ok(job) => job,
         Err(error) => return error.response(),
     };
     // Admitting here skips a round trip through the coordinator, which is only woken to
-    // dispatch the job.
-    if !coordinator::admit(env, intake.db, intake.sealed, intake.settings, job).await? {
+    // dispatch the job. It is woken even when admission fails partway, because a job that
+    // was already released to the queue still needs dispatching.
+    let admitted = coordinator::admit(env, db, sealed.as_deref(), &settings, job).await;
+    let woken = coordinator::command(env, Command::Wake).await;
+    if !admitted? {
         return failure("This download is already queued or completed", 409);
     }
-    if coordinator::command(env, Command::Wake).await.is_err() {
-        // The job is queued in D1; the next scheduled wake dispatches it.
-        observability::note("intake_wake_failed");
-    }
+    woken?;
     Response::from_json(&json!({"status": true, "nzo_ids": [id]}))
 }
 
