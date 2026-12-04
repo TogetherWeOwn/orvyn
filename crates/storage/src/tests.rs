@@ -687,6 +687,7 @@ fn streams_staged_artifact_to_external_s3_and_removes_temporary_r2_data() {
         reply(200, None, INITIATE),
         reply(200, Some("\"etag&1\""), ""),
         reply(200, Some("\"etag2\""), ""),
+        reply(200, Some("\"etag3\""), ""),
         reply(200, None, COMPLETE),
     ]);
     let external = s3(&http);
@@ -709,7 +710,7 @@ fn streams_staged_artifact_to_external_s3_and_removes_temporary_r2_data() {
     assert!(http.replies.borrow().is_empty());
     let calls = http.calls.borrow();
     let object = "https://object.example:8443/storage/test-bucket/files/video%20%2B%20part";
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert_eq!(calls[0].method, Method::Post);
     assert_eq!(calls[0].url, format!("{object}?uploads="));
     assert_eq!(calls[1].method, Method::Put);
@@ -717,18 +718,24 @@ fn streams_staged_artifact_to_external_s3_and_removes_temporary_r2_data() {
         calls[1].url,
         format!("{object}?partNumber=1&uploadId=u%2B%2F%3D%26")
     );
-    assert_eq!(calls[1].bytes, PART_SIZE);
+    assert_eq!(calls[1].bytes, PART_SIZE / 2);
     assert_eq!(calls[2].method, Method::Put);
     assert_eq!(
         calls[2].url,
         format!("{object}?partNumber=2&uploadId=u%2B%2F%3D%26")
     );
-    assert_eq!(calls[2].bytes, 1024 * 1024);
-    assert_eq!(calls[3].method, Method::Post);
-    assert_eq!(calls[3].url, format!("{object}?uploadId=u%2B%2F%3D%26"));
+    assert_eq!(calls[2].bytes, PART_SIZE / 2);
+    assert_eq!(calls[3].method, Method::Put);
     assert_eq!(
-        String::from_utf8_lossy(&calls[3].body_under_1k),
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag&amp;1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag2&quot;</ETag></Part></CompleteMultipartUpload>"
+        calls[3].url,
+        format!("{object}?partNumber=3&uploadId=u%2B%2F%3D%26")
+    );
+    assert_eq!(calls[3].bytes, 1024 * 1024);
+    assert_eq!(calls[4].method, Method::Post);
+    assert_eq!(calls[4].url, format!("{object}?uploadId=u%2B%2F%3D%26"));
+    assert_eq!(
+        String::from_utf8_lossy(&calls[4].body_under_1k),
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag&amp;1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag2&quot;</ETag></Part><Part><PartNumber>3</PartNumber><ETag>&quot;etag3&quot;</ETag></Part></CompleteMultipartUpload>"
     );
 }
 

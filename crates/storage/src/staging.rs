@@ -91,6 +91,12 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
         const DECODED_PART_SIZE: usize = 8 * 1024 * 1024;
         let window = match self {
             Self::R2(_) => TransferWindow::SERIAL,
+            Self::ExternalS3(_) if staged && bytes <= (PART_SIZE / 2) as u64 * MAX_PARTS as u64 => {
+                TransferWindow {
+                    part_size: PART_SIZE / 2,
+                    buffers: 4,
+                }
+            }
             Self::ExternalS3(_) if staged => TransferWindow {
                 part_size: PART_SIZE,
                 buffers: 2,
