@@ -14,11 +14,7 @@ pub async fn record_destination(
     id: &str,
     destination: &config::Destination,
 ) -> Result<()> {
-    let destination = config::seal(
-        env,
-        &serde_json::to_vec(destination)?,
-        destination_context(id).as_bytes(),
-    )?;
+    let destination = seal_destination(env, id, destination)?;
     db.sql(
         "UPDATE jobs SET publication_destination = ?1
          WHERE id = ?2 AND publication_destination IS NULL",
@@ -27,6 +23,18 @@ pub async fn record_destination(
     .run()
     .await?;
     Ok(())
+}
+
+pub(crate) fn seal_destination(
+    env: &Env,
+    id: &str,
+    destination: &config::Destination,
+) -> Result<String> {
+    config::seal(
+        env,
+        &serde_json::to_vec(destination)?,
+        destination_context(id).as_bytes(),
+    )
 }
 
 pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> Result<bool> {

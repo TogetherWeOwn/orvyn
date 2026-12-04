@@ -216,6 +216,7 @@ pub struct ClaimedPhase {
     pub job: Job,
     pub snapshot: Option<String>,
     pub live: LiveControls,
+    pub post_processing_paused: bool,
 }
 
 pub enum HistoryDeletion {
@@ -320,23 +321,32 @@ impl Db {
     }
 
     /// Enters a pipeline phase in one statement: the job row, its configuration
-    /// snapshot and the live download controls. The phase name is only written
-    /// while the job holds the queue slot and is not being cancelled.
-    pub async fn claim_phase(&self, id: &str, phase: Option<&str>) -> Result<Option<ClaimedPhase>> {
+    /// snapshot and the live queue controls. A running job can enter the phase
+    /// while cancellation and any applicable post-processing pause are clear.
+    pub async fn claim_phase(
+        &self,
+        id: &str,
+        phase: Option<&str>,
+        post_processing: bool,
+    ) -> Result<Option<ClaimedPhase>> {
         #[derive(Deserialize)]
         struct Extra {
             snapshot: Option<String>,
             live_sealed: Option<String>,
             live_speed_limit: Option<i64>,
+            post_processing_paused: Option<u8>,
         }
         let result = self
             .sql(
                 "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
-                    AND state <> 'cancelling' THEN ?2 ELSE phase END
+                    AND state <> 'cancelling'
+                    AND (NOT ?3 OR (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1)
+                    THEN ?2 ELSE phase END
                  WHERE id = ?1
                  RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
-                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit",
-                &[id.into(), phase.map_or(JsValue::NULL, Into::into)],
+                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit,
+                    (SELECT post_processing_paused FROM queue_control WHERE id = 1) AS post_processing_paused",
+                &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into()],
             )?
             .all()
             .await?;
@@ -349,6 +359,7 @@ impl Db {
         Ok(Some(ClaimedPhase {
             job,
             snapshot: extra.snapshot,
+            post_processing_paused: extra.post_processing_paused == Some(1),
             live: LiveControls {
                 sealed: extra.live_sealed,
                 speed_limit: extra.live_speed_limit,
@@ -1142,24 +1153,38 @@ pub struct FinalJournal<'a> {
 
 impl PublicationJournal for FinalJournal<'_> {
     async fn reserve(&self, key: &str) -> nzb_storage::Result<Option<String>> {
-        self.db
+        #[derive(Deserialize)]
+        struct Previous {
+            upload_id: String,
+        }
+        let args = [self.job_id.into(), key.into()];
+        let reserve = self
+            .db
             .sql(
                 "INSERT OR IGNORE INTO final_objects (job_id, object_key) VALUES (?, ?)",
-                &[self.job_id.into(), key.into()],
+                &args,
             )
-            .map_err(journal_error)?
-            .run()
-            .await
             .map_err(journal_error)?;
-        self.db
+        let read = self
+            .db
             .sql(
                 "SELECT upload_id FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                &[self.job_id.into(), key.into()],
+                &args,
             )
-            .map_err(journal_error)?
-            .first(Some("upload_id"))
+            .map_err(journal_error)?;
+        let results = self
+            .db
+            .0
+            .batch(vec![reserve, read])
             .await
-            .map_err(journal_error)
+            .map_err(journal_error)?;
+        let [_, previous] = <[_; 2]>::try_from(results)
+            .map_err(|_| journal_error(crate::error("missing publication journal result")))?;
+        Ok(previous
+            .results::<Previous>()
+            .map_err(journal_error)?
+            .pop()
+            .map(|row| row.upload_id))
     }
 
     async fn record_upload(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {

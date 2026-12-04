@@ -543,11 +543,7 @@ impl Pipeline {
         inline: bool,
     ) -> Result<Option<Publication>> {
         self.phase("Preparing output", async |context| {
-            let job = context
-                .db
-                .job(context.id)
-                .await?
-                .ok_or_else(|| error("missing job"))?;
+            let job = context.job;
             let settings = context.settings()?;
             let policy = &settings.output;
             let directory = settings.category_directory(&job.category);
@@ -586,7 +582,7 @@ impl Pipeline {
                 return Ok(outcome);
             }
             if policy.resubmit_nzb_only && job.post_processing > 0 && job.nested_parent.is_none() {
-                if let Some(outcome) = resubmit_indexes(context, &settings, &job, &batches).await? {
+                if let Some(outcome) = resubmit_indexes(context, &settings, job, &batches).await? {
                     return Ok(outcome);
                 }
             }
@@ -648,7 +644,10 @@ impl Pipeline {
                     });
                 }
             }
-            if inline && matches!(&settings.destination, config::Destination::R2) {
+            if inline
+                && matches!(&settings.destination, config::Destination::R2)
+                && !crate::scheduler::post_processing_paused(context.db).await?
+            {
                 let root = job.output_prefix.as_deref().unwrap_or(&root);
                 return publish_standalone_r2(context, &settings, root, &batches[0]).await;
             }
@@ -683,19 +682,30 @@ async fn publish_standalone_r2(
     root: &str,
     artifacts: &[Artifact],
 ) -> Result<Publication> {
-    if !context.db.begin_publication(context.id).await? {
-        return Ok(Publication::Cancelled);
-    }
-    context.record_output(&settings.destination, root).await?;
-
-    let staging = StagedScopes::load(
-        &context.journal(),
+    let destination =
+        crate::history::seal_destination(context.env, context.id, &settings.destination)?;
+    let claim = context.db.sql(
+        "UPDATE jobs SET phase = 'Publishing', output_prefix = coalesce(output_prefix, ?2),
+             publication_destination = coalesce(publication_destination, ?3)
+         WHERE id = ?1 AND running = 1 AND state <> 'cancelling' RETURNING output_prefix",
+        &[context.id.into(), root.into(), destination.into()],
+    )?;
+    let staging_journal = context.journal();
+    let staged = StagedScopes::load(
+        &staging_journal,
         artifacts
             .iter()
             .map(|file| (file.scope.as_str(), file.key.as_str())),
-    )
-    .await
-    .map_err(storage_error)?;
+    );
+    let (root, staged) =
+        futures_util::future::join(claim.first::<String>(Some("output_prefix")), staged).await;
+    let Some(root) = root? else {
+        return Ok(Publication::Cancelled);
+    };
+    if root.starts_with(super::FAILED_PREFIX) {
+        return Err(error("invalid publication path"));
+    }
+    let staging = staged.map_err(storage_error)?;
     let destination = R2Store(context.env.bucket("COMPLETED")?);
     let journal = FinalJournal {
         db: context.db,

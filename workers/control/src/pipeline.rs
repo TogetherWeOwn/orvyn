@@ -387,6 +387,7 @@ struct Pipeline {
 pub struct Phase<'a> {
     pub db: &'a Db,
     pub id: &'a str,
+    job: &'a crate::db::Job,
     grab_index: Option<&'a str>,
     file_order: Option<Vec<usize>>,
     pub cancel: CancellationToken,
@@ -500,14 +501,13 @@ impl Pipeline {
                 | "Publishing"
                 | "Retaining failed repair files"
         );
-        // Ordinary phases record their name in the same statement that reads the
-        // job, its snapshot and the live download controls.
-        let records_phase = !post_processing && name != "Publishing";
+        // Publishing changes the phase after its pause and notification checks.
+        let records_phase = name != "Publishing";
         // Counters left by an earlier download in this isolate are written once due.
         crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
-                .claim_phase(&self.id, records_phase.then_some(name))
+                .claim_phase(&self.id, records_phase.then_some(name), post_processing)
                 .await?
                 .ok_or_else(|| error("job unavailable"))?;
             let active = &claimed.job;
@@ -517,7 +517,7 @@ impl Pipeline {
             if active.running == 0 {
                 return Err(error("waiting for the job to regain the queue slot"));
             }
-            if !post_processing || !crate::scheduler::post_processing_paused(&db).await? {
+            if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
             if active.phase != "Waiting for post-processing" {
@@ -534,6 +534,7 @@ impl Pipeline {
             job: active,
             snapshot,
             live,
+            ..
         } = claimed;
         crate::meter::started(active.attempt);
         if post_processing {
@@ -545,16 +546,13 @@ impl Pipeline {
                 nzb_core::observability::note("post_processing_event_write_failed");
             }
         }
-        if name == "Publishing" {
-            if !db.begin_publication(&self.id).await? {
-                return Ok(None);
-            }
-        } else if !records_phase {
-            db.progress(&self.id, name, active.done_bytes).await?;
+        if name == "Publishing" && !db.begin_publication(&self.id).await? {
+            return Ok(None);
         }
         let context = Phase {
             db: &db,
             id: &self.id,
+            job: &active,
             grab_index: active.grab_index_key.as_deref(),
             file_order: crate::queue_files::selection(&active)?,
             cancel: CancellationToken::new(),
