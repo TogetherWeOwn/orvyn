@@ -324,7 +324,29 @@ challenge TXT records its own request leaves at `_acme-challenge.<label>.<zone>`
 `socks_port` (default origin port + 1), opens a second firewall rule for it, and
 points the fixture provider at the origin through that relay. The relay accepts
 only a CONNECT to the run's own hostname and port, so a proof can cover the
-SOCKS5 + end-to-end TLS transport.
+SOCKS5 + end-to-end TLS transport. Two limits come from the protocol: the relay
+port is open to any source, and each connection holds one of the session
+slots (2 per origin connection) from accept until its handler exits: through
+an authenticated tunnel's whole life, or until the 10-second handshake
+deadline if it never authenticates. Sustained scanning can fill the slots, so
+new Worker connections are rejected. A proof may then fail, or still pass over
+tunnels it already holds; either way the receipt counts the rejections. SOCKS5
+sends the per-run relay password before TLS, so an on-path observer can reuse
+it during the run; that reaches only the fixture origin, which needs its own
+NNTP login. The lease journals the firewall chain, ports and iptables variant
+before inserting rules, plus an expiry 6 hours out that every rule carries
+(`-m time --datestop`), so a rule no cleanup removed stops matching on its own.
+Each insert runs as `sudo flock -s <run>/firewall.lock iptables …`: the
+harness, its child (killed with the harness until it has started sudo), sudo
+and root flock hold the lock in turn, and iptables inherits it from flock, so
+it stays held until iptables exits even when a timeout kills sudo. Retirement
+waits for that lock, then searches every chain of
+the filter table in every installed iptables variant (`iptables-nft` and
+`iptables-legacy`) for the run's hostname comment. It deletes only ACCEPT rules
+on the journaled ports, and keeps the marker while any ACCEPT rule with that
+comment remains. Recovery reads `lease.json` only through the run directory it
+opened and checked: owned by the operator, writable by no one else, and the
+journal mode 0600.
 
 Then it pauses ordinary dispatch and points only the provider list at that
 origin. It submits each case at Force priority, so real jobs wait and never

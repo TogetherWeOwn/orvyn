@@ -128,7 +128,7 @@ class Run:
 
     def journal(self, **changes):
         self.state.update(changes)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / "state.json"
         pending = path.with_suffix(".pending")
         pending.write_text(json.dumps(self.state, indent=2) + "\n")
@@ -574,7 +574,7 @@ class Run:
 
     # -- driver ----------------------------------------------------------------------
     def execute(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
         failure, current = None, "start"
 
@@ -654,8 +654,14 @@ class Run:
             except ProofFailure as error:
                 # Another process owns this run, or the target changed: leave its journal alone.
                 return self.finish(error, journal=False)
-            lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
             errors = self.receipt["cleanup_errors"]
+            try:
+                lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
+            except (OSError, ValueError) as error:
+                # An untrusted lease journal blocks only the origin cleanup; settings, queue, jobs
+                # and grants come from the run's own journal and are still restored.
+                lease = None
+                errors.append(redact(f"origin lease: {type(error).__name__}: {error}"))
             grant = f"proof {self.tag}"
             access, s3 = None, None
             try:
@@ -667,7 +673,8 @@ class Run:
                 errors.append(redact(f"R2 access: {type(error).__name__}: {error}"))
             try:
                 self.restore(s3)
-                errors += [redact(e) for e in lease.retire()]
+                if lease:
+                    errors += [redact(e) for e in lease.retire()]
             finally:
                 for label, action in (("R2 recovery grant", lambda: access and access.__exit__(None, None, None)),
                                       ("R2 grant", lambda: self.cloud.revoke_tokens(grant))):

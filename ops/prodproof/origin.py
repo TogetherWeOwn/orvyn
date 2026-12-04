@@ -19,14 +19,17 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import socketserver
 import ssl
+import stat
 import subprocess
 import threading
 import time
 import urllib.parse
+import weakref
 from xml.etree import ElementTree as ET
 import zlib
 
@@ -425,8 +428,50 @@ def _valid_for(files, margin):
     return True
 
 
-def _sudo(*args):
-    return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30).stdout
+def _owned(fd, what, mask):
+    """Refuse an opened file or directory recovery must not act on: not this user's, or open to others."""
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & mask:
+        raise PermissionError(f"{what} must be owned by uid {os.getuid()} and private (mode & {mask:o} == 0)")
+    return info
+
+
+def _backend():
+    """The iptables variant ``iptables`` currently selects, named explicitly so recovery uses it
+    even if the host's alternative changes later."""
+    out = subprocess.run(["iptables", "-V"], capture_output=True, text=True, timeout=10, check=False).stdout
+    return "iptables-nft" if "nf_tables" in out else "iptables-legacy" if "legacy" in out else "iptables"
+
+
+def _backends():
+    """Every installed iptables variant: a rule is searched for in each, whichever one inserted it."""
+    found = [name for name in ("iptables-nft", "iptables-legacy")
+             if shutil.which(name, path=os.pathsep.join([os.environ.get("PATH", ""), "/usr/sbin", "/sbin"]))]
+    return found or ["iptables"]
+
+
+INSERT_WAIT = 60
+# Longer than any proof run; a rule that outlives every cleanup stops matching after this.
+FIREWALL_EXPIRY = timedelta(hours=6)
+
+
+def _variant(name):
+    """An iptables binary name taken from the journal: only the known variants."""
+    if name not in ("iptables", "iptables-nft", "iptables-legacy"):
+        raise ValueError(f"invalid iptables variant {name!r}")
+    return name
+
+
+def _chain(name):
+    """An iptables chain name that cannot be read as an option."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,28}", name):
+        raise ValueError(f"invalid firewall chain {name!r}")
+    return name
+
+
+def _sudo(*args, preexec_fn=None, pass_fds=()):
+    return subprocess.run(["sudo", "-n", *args], check=True, capture_output=True, text=True, timeout=30,
+                          preexec_fn=preexec_fn, pass_fds=pass_fds).stdout
 
 
 class Lease:
@@ -441,7 +486,8 @@ class Lease:
         self.cloud, self.config = cloud, config
         self.directory = Path(directory)
         self.path = self.directory / "lease.json"
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self._dfd = None
+        self.state = self._load()
         self.server = None
         self.relay = None
         # The shared certificate needs one directory across runs; leases from before it
@@ -449,19 +495,65 @@ class Lease:
         self.acme = Path(config.get("acme_path") or Path.home() / ".local/state/prodproof/acme")
         self.legacy_acme = Path(config["acme_path"]) if config.get("acme_path") else self.directory / "acme"
 
+    def _dir(self, create=False):
+        """The run directory, opened once and checked, so every journal read and write and the
+        firewall lock stay in the directory that was checked even if a path component changes."""
+        if self._dfd is None:
+            if create:
+                self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                return None
+            try:
+                _owned(fd, self.directory, 0o022)
+            except BaseException:
+                os.close(fd)
+                raise
+            self._dfd = fd
+            weakref.finalize(self, os.close, fd)
+        return self._dfd
+
+    def _load(self):
+        if (dfd := self._dir()) is None:
+            return {}
+        try:
+            fd = os.open("lease.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd) as handle:
+            if not stat.S_ISREG(_owned(fd, self.path, 0o077).st_mode):
+                raise PermissionError(f"{self.path} is not a regular file")
+            return json.loads(handle.read())
+
     def _save(self, **changes):
         self.state.update(changes)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        pending = self.path.with_suffix(".pending")
-        pending.write_text(json.dumps(self.state, indent=2) + "\n")
-        pending.replace(self.path)
+        dfd = self._dir(create=True)
+        try:
+            os.unlink("lease.pending", dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open("lease.pending", flags, 0o600, dir_fd=dfd), "w") as handle:
+            handle.write(json.dumps(self.state, indent=2) + "\n")
+        os.replace("lease.pending", "lease.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+
+    def _firewall_lock(self):
+        """A lock that every firewall insert holds until its sudo command has exited: the insert
+        child inherits it, and sudo keeps it while the command runs, so it outlives a killed harness."""
+        return os.open("firewall.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                       dir_fd=self._dir(create=True))
 
     def _zone_call(self, path, method="GET", body=None, retry=None):
         return self.cloud.call(path, method, body, account=False, retry=retry)
 
     def _rule(self, port):
         cfg = self.config
-        return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(port),
+        recorded = self.state.get("firewall")
+        # A rule stops matching at the journaled expiry even if no retirement ever removes it.
+        expiry = ["-m", "time", "--datestop", recorded["expires"]] \
+            if isinstance(recorded, dict) and recorded.get("expires") else []
+        return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(port), *expiry,
                 "-m", "comment", "--comment", self.state["host"], "-j", "ACCEPT"]
 
     def _socks_port(self):
@@ -515,10 +607,29 @@ class Lease:
             # Assigned only once serving, so retire's shutdown() never waits on a loop that never ran.
             self.relay = relay
             ports.append(self._socks_port())
-        self._save(firewall=True)
-        for port in ports:
-            _sudo("iptables", "-w", "5", "-I", cfg.get("chain", "ufw-user-input"), "1", *self._rule(port))
+        self._open_firewall(ports)
         return self.state
+
+    def _open_firewall(self, ports):
+        # Journal the chain before inserting, so recovery removes from the chain actually used
+        # even if the operator config changes in between.
+        chain, backend = _chain(self.config.get("chain", "ufw-user-input")), _backend()
+        expires = (datetime.now(timezone.utc) + FIREWALL_EXPIRY).strftime("%Y-%m-%dT%H:%M:%S")
+        lock = self._firewall_lock()
+        try:
+            # Shared, so the root flock below can join it; retirement needs it exclusively.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self._save(firewall={"chain": chain, "ports": ports, "backend": backend, "expires": expires})
+            for port in ports:
+                # The lock is held without a gap until iptables exits: by the harness, by the child
+                # it inherits into (killed with the harness until it has exec'd sudo), by sudo, and
+                # by root flock, whose iptables child keeps it even if sudo or flock is killed (a
+                # subprocess timeout kills only sudo).
+                _sudo("flock", "-s", "-w", "10", str(self.directory / "firewall.lock"),
+                      backend, "-w", "5", "-I", chain, "1", *self._rule(port),
+                      preexec_fn=_die_with(os.getpid()), pass_fds=(lock,))
+        finally:
+            os.close(lock)
 
     def _certificate(self, zone):
         """Return the shared wildcard certificate, requesting it only when needed.
@@ -638,7 +749,6 @@ class Lease:
         if not self.state.get("host"):
             return errors
         cfg, host = self.config, self.state["host"]
-        chain = cfg.get("chain", "ufw-user-input")
         steps = []
         if pid := self.state.get("lego_pid"):
             def provisioning():
@@ -665,13 +775,85 @@ class Lease:
                 self.relay.close()
                 self.relay = None
             steps.append(("relay", stop_relay))
-        if self.state.get("firewall"):
-            def firewall():
-                for line in _sudo("iptables", "-w", "5", "-S", chain).splitlines():
-                    words = shlex.split(line)
-                    if words[:2] == ["-A", chain] and "--comment" in words and \
+        if recorded := self.state.get("firewall"):
+            # Leases from before the ports were journaled recorded only ``True``.
+            ports = recorded["ports"] if isinstance(recorded, dict) else \
+                [self.state.get("port", cfg["port"])] + ([self.state["socks_port"]] if self.state.get("socks_port") else [])
+            ports = {str(port) for port in ports}
+            backends = list(dict.fromkeys(
+                _backends() + ([recorded["backend"]] if isinstance(recorded, dict) and "backend" in recorded else [])))
+
+            def tagged():
+                # Every chain of the filter table in every iptables variant, so a renamed or
+                # reconfigured chain, or a changed iptables alternative, cannot hide a rule.
+                # A variant that cannot be listed is reported, and does not stop the others.
+                rules, unverified = [], []
+                for backend in backends:
+                    try:
+                        rules += listed(backend)
+                    except Exception as error:  # noqa: BLE001 - every other variant is still cleaned
+                        unverified.append(f"{backend}: {type(error).__name__}: {error}")
+                return rules, unverified
+
+            def listed(backend):
+                rules = []
+                # Records end only at "\n": a quoted comment may hold other line separators.
+                for line in _sudo(_variant(backend), "-w", "5", "-S").split("\n"):
+                    try:
+                        words = shlex.split(line)
+                    except ValueError:
+                        # Someone else's rule we cannot parse; ours are generated and always parse.
+                        if host in line:
+                            raise
+                        continue
+                    if words[:1] == ["-A"] and "--comment" in words[:-1] and \
                             words[words.index("--comment") + 1] == host:
-                        _sudo("iptables", "-w", "5", "-D", chain, *words[2:])
+                        rules.append([backend, *words[1:]])
+                return rules
+
+            def removable(rule):
+                port = rule[rule.index("--dport") + 1] if "--dport" in rule[:-1] else None
+                return rule[-2:] == ["-j", "ACCEPT"] and port in ports
+
+            def accepting(rules):
+                return [rule for rule in rules if rule[-2:] == ["-j", "ACCEPT"]]
+
+            def firewall():
+                # An insert started by a harness that was killed can still land; its sudo holds the
+                # firewall lock until iptables exits. Judge the table only once the lock is free.
+                lock = self._firewall_lock()
+                try:
+                    deadline = time.monotonic() + INSERT_WAIT
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() > deadline:
+                                raise RuntimeError(f"firewall lock for {host} still held by an insert") from None
+                            time.sleep(0.2)
+                    remove()
+                finally:
+                    os.close(lock)
+
+            def remove():
+                failed = []
+                for backend, chain, *rule in tagged()[0]:
+                    if removable(rule):
+                        try:
+                            _sudo(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
+                        except Exception as error:  # noqa: BLE001 - keep removing the rest
+                            failed.append(f"delete in {backend} {chain}: {type(error).__name__}: {error}")
+                # Other verdicts carrying the hostname (an operator's DROP, say) are left alone;
+                # an ACCEPT for any other port is not ours to judge and keeps the marker, as does
+                # any variant that could not be listed.
+                rules, unverified = tagged()
+                left = accepting(rules)
+                if left or unverified or failed:
+                    raise RuntimeError("; ".join(
+                        ([f"{len(left)} ACCEPT rule(s) for {host} remain: "
+                          + "; ".join(" ".join(rule) for rule in left)] if left else [])
+                        + [f"unverified {u}" for u in unverified] + failed))
                 self._save(firewall=False)
             steps.append(("firewall", firewall))
         if self.state.get("dns_token"):
