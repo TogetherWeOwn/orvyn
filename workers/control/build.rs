@@ -13,10 +13,12 @@ fn main() {
         fs::read_to_string(root.join("ui").join(name)).expect("dashboard source")
     };
     let script = fingerprint(&read("app.js"));
+    let settings = fingerprint(&read("settings.js"));
     let stylesheet = fingerprint(&read("app.css"));
     let catalog = fingerprint(&read("es.json"));
     let page = read("index.html")
         .replace("{{script_hash}}", &script)
+        .replace("{{settings_hash}}", &settings)
         .replace("{{stylesheet_hash}}", &stylesheet)
         .replace("{{catalog_hash}}", &catalog);
     assert!(
@@ -34,6 +36,7 @@ fn main() {
 
     for (key, value) in [
         ("DASHBOARD_SCRIPT_HASH", &script),
+        ("DASHBOARD_SETTINGS_HASH", &settings),
         ("DASHBOARD_STYLESHEET_HASH", &stylesheet),
         ("DASHBOARD_CATALOG_HASH", &catalog),
         ("DASHBOARD_PAGE_HASH", &fingerprint(&page)),

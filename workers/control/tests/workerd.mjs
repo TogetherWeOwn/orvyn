@@ -1276,6 +1276,7 @@ try {
   const inlineHash = createHash("sha256").update(inlineScript).digest("base64");
   assert.ok(policy.includes(`'sha256-${inlineHash}'`), "CSP allows the rendered inline script");
   const scriptPath = inlineScript.match(/import\("\.(\/app\.[0-9a-f]{16}\.js)"\)/)[1];
+  const settingsPath = `/settings.${html.match(/data-settings-hash="([0-9a-f]{16})"/)[1]}.js`;
   const stylePath = html.match(/href="\.(\/app\.[0-9a-f]{16}\.css)"/)[1];
   const catalogPath = `/translations/es.${html.match(/data-catalog-hash="([0-9a-f]{16})"/)[1]}.json`;
   const etag = shell.headers.get("etag");
@@ -1293,7 +1294,7 @@ try {
   assert.equal((await request("/", { headers: { "If-None-Match": '"stale"' } })).status, 200);
   assert.equal((await request("/", { assertion: null, headers: { "If-None-Match": etag } })).status, 401);
   for (const base of ["", "/fixture/downloads"]) {
-    for (const path of [scriptPath, stylePath, catalogPath]) {
+    for (const path of [scriptPath, settingsPath, stylePath, catalogPath]) {
       const hashed = await request(`${base}${path}`);
       assert.equal(hashed.status, 200, path);
       const fingerprint = createHash("sha256").update(await hashed.text()).digest("hex").slice(0, 16);
