@@ -1,7 +1,9 @@
 use url::{Host, Url};
+use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen_futures::JsFuture;
 use worker::{
-    js_sys::Uint8Array, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response,
-    Result,
+    js_sys::{Promise, Uint8Array},
+    Env, Headers, Method, Request, RequestInit, RequestRedirect, Response, Result,
 };
 
 use crate::{
@@ -40,11 +42,17 @@ pub fn selftest_url(host: &str) -> Option<Url> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Client<'a>(Option<&'a Proxy>);
+pub(crate) struct Client<'a> {
+    env: &'a Env,
+    proxy: Option<&'a Proxy>,
+}
 
 impl<'a> Client<'a> {
-    pub fn new(settings: &'a Settings) -> Self {
-        Self(settings.outbound_proxy.as_ref())
+    pub fn new(env: &'a Env, settings: &'a Settings) -> Self {
+        Self {
+            env,
+            proxy: settings.outbound_proxy.as_ref(),
+        }
     }
 
     pub async fn send(
@@ -54,7 +62,7 @@ impl<'a> Client<'a> {
         headers: Headers,
         body: &[u8],
     ) -> Result<Response> {
-        if let Some(proxy) = self.0 {
+        if let Some(proxy) = self.proxy {
             let url = Url::parse(value).map_err(|_| error("invalid HTTPS URL"))?;
             if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
                 return Err(error("proxy requests must use HTTPS"));
@@ -62,9 +70,9 @@ impl<'a> Client<'a> {
             if matches!(url.host(), Some(Host::Domain(_))) && !public_https(&url) {
                 return Err(error("proxy requests must use a public HTTPS destination"));
             }
-            proxy::send(proxy, &url, method, headers, body).await
+            proxy::send(self.env, proxy, &url, method, headers, body).await
         } else {
-            direct(value, method, headers, body).await
+            private_fetch(self.env, value, method, headers, body).await
         }
     }
 
@@ -115,7 +123,18 @@ impl nzb_storage::workers::WorkerFetch for Client<'_> {
     }
 }
 
-pub(crate) async fn direct(
+#[wasm_bindgen]
+extern "C" {
+    type Egress;
+
+    #[wasm_bindgen(method, catch)]
+    fn send(this: &Egress, request: &web_sys::Request) -> std::result::Result<JsValue, JsValue>;
+}
+
+/// Pass the actual request as an RPC argument. Fetch spans include URL paths,
+/// whereas the caller's RPC span records the method name.
+pub(crate) async fn private_fetch(
+    env: &Env,
     value: &str,
     method: Method,
     headers: Headers,
@@ -128,7 +147,14 @@ pub(crate) async fn direct(
     if !body.is_empty() {
         init.with_body(Some(Uint8Array::from(body).into()));
     }
-    Fetch::Request(Request::new_with_init(value, &init)?)
-        .send()
+    let failed = || error("outbound HTTP request failed");
+    let request = Request::new_with_init(value, &init).map_err(|_| failed())?;
+    let relay = env.service("EGRESS")?.into_rpc::<Egress>();
+    let response = relay.send(request.inner()).map_err(|_| failed())?;
+    JsFuture::from(Promise::resolve(&response))
         .await
+        .map_err(|_| failed())?
+        .dyn_into::<web_sys::Response>()
+        .map(Response::from)
+        .map_err(|_| failed())
 }

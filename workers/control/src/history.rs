@@ -75,7 +75,7 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
                 config::Destination::S3 { external } => {
                     let store = S3Store::new(
                         external.config().map_err(|err| error(err.to_string()))?,
-                        WorkerHttp(outbound::Client::new(settings)),
+                        WorkerHttp(outbound::Client::new(env, settings)),
                     );
                     for object in &objects {
                         store.delete(&object.object_key).await.map_err(|err| error(err.to_string()))?;

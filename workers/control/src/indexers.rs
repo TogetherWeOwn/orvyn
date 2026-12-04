@@ -240,10 +240,11 @@ async fn search(
 }
 
 async fn search_all<'a>(
+    env: &Env,
     settings: &'a Settings,
     query: &Search,
 ) -> Vec<(&'a Indexer, Result<(Vec<FeedItem>, u64)>)> {
-    let http = outbound::Client::new(settings);
+    let http = outbound::Client::new(env, settings);
     stream::iter(settings.indexers.iter().filter(|indexer| indexer.enabled))
         .map(|indexer| async move { (indexer, search(http, indexer, query).await) })
         .buffered(3)
@@ -340,7 +341,7 @@ fn compat_categories(categories: Vec<Category>) -> Vec<CompatCategory> {
 
 pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response> {
     let settings = config::current(env, db).await?;
-    let http = outbound::Client::new(&settings);
+    let http = outbound::Client::new(env, &settings);
     let operation = arg(params, "name");
     if operation == "test_indexer" {
         let saved = settings
@@ -452,7 +453,7 @@ pub async fn compatible(env: &Env, db: &Db, params: &Params) -> Result<Response>
     let mut total_available = 0_u64;
     let mut releases = Vec::new();
     let now = (worker::Date::now().as_millis() / 1000) as i64;
-    for (indexer, result) in search_all(&settings, &query).await {
+    for (indexer, result) in search_all(env, &settings, &query).await {
         if let Ok((items, available)) = result {
             total_available = total_available
                 .saturating_add(available)
@@ -474,7 +475,7 @@ pub async fn serve(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<R
         return failure("Indexer request exceeds the size limit", 413);
     };
     let settings = config::current(env, db).await?;
-    let http = outbound::Client::new(&settings);
+    let http = outbound::Client::new(env, &settings);
     if path != "/api/indexers/caps" && !settings.enable_nzbsearch {
         return failure("Indexer search is disabled", 409);
     }
@@ -508,7 +509,7 @@ pub async fn serve(mut req: Request, env: &Env, db: &Db, path: &str) -> Result<R
             }
             let mut releases = Vec::new();
             let mut unavailable = Vec::new();
-            for (indexer, result) in search_all(&settings, &query).await {
+            for (indexer, result) in search_all(env, &settings, &query).await {
                 match result {
                     Ok((items, _)) => releases.extend(items.into_iter().map(|item| {
                         json!({

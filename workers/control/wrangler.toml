@@ -15,14 +15,14 @@ enabled = true
 invocation_logs = false
 
 [observability.traces]
-# Fetch spans record URL paths, which can contain webhook or download credentials.
-enabled = false
+enabled = true
+head_sampling_rate = 1.0
 
 [observability.issues]
 enabled = true
 
 [vars]
-BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2"
+BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2,nzb-egress"
 BENCHMARK_STAGING_BUCKET = "nzb-staging"
 BENCHMARK_COMPLETED_BUCKET = "nzb-completed"
 APP_BASE_PATH = "/downloads"
@@ -107,6 +107,11 @@ service = "nzb-articles"
 binding = "PAR2"
 service = "nzb-par2"
 
+[[services]]
+binding = "EGRESS"
+service = "nzb-egress"
+entrypoint = "Egress"
+
 [[analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics"
@@ -118,7 +123,7 @@ preview_urls = false
 routes = []
 
 [env.staging.vars]
-BENCHMARK_WORKER_SCRIPTS = "nzb-control-staging,nzb-articles-staging,nzb-par2-staging"
+BENCHMARK_WORKER_SCRIPTS = "nzb-control-staging,nzb-articles-staging,nzb-par2-staging,nzb-egress-staging"
 BENCHMARK_STAGING_BUCKET = "nzb-stage-input"
 BENCHMARK_COMPLETED_BUCKET = "nzb-stage-output"
 APP_BASE_PATH = "/downloads"
@@ -175,6 +180,11 @@ service = "nzb-articles-staging"
 [[env.staging.services]]
 binding = "PAR2"
 service = "nzb-par2-staging"
+
+[[env.staging.services]]
+binding = "EGRESS"
+service = "nzb-egress-staging"
+entrypoint = "Egress"
 
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"

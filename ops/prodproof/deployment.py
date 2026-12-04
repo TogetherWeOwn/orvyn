@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 CONTROL = "workers/control/wrangler.toml"
 ARTICLES = "workers/control/wrangler.articles.toml"
 PAR2 = "workers/par2-repair/wrangler.toml"
+EGRESS = "workers/egress/wrangler.toml"
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Deployment:
     control: str
     articles: str
     par2: str
+    egress: str
     database: str
     database_id: str | None
     staging_bucket: str
@@ -36,7 +38,7 @@ class Deployment:
 
     @property
     def scripts(self):
-        return (self.control, self.articles, self.par2)
+        return (self.control, self.articles, self.par2, self.egress)
 
 
 def _section(doc, target):
@@ -62,10 +64,11 @@ def _binding(items, binding, field, label):
 
 
 def load(target, repo=REPO):
-    docs = {path: tomllib.loads((Path(repo) / path).read_text()) for path in (CONTROL, ARTICLES, PAR2)}
-    control, articles, par2 = (_section(docs[path], target) for path in (CONTROL, ARTICLES, PAR2))
+    paths = (CONTROL, ARTICLES, PAR2, EGRESS)
+    docs = {path: tomllib.loads((Path(repo) / path).read_text()) for path in paths}
+    control, articles, par2, egress = (_section(docs[path], target) for path in paths)
     base = docs[CONTROL]
-    names = [section.get("name") for section in (control, articles, par2)]
+    names = [section.get("name") for section in (control, articles, par2, egress)]
     if not all(names):
         raise ValueError(f"{target}: every Worker needs a name")
     databases = control.get("d1_databases")
@@ -78,6 +81,7 @@ def load(target, repo=REPO):
         control=names[0],
         articles=names[1],
         par2=names[2],
+        egress=names[3],
         database=_one(databases, "database_name", CONTROL),
         database_id=next((item.get("database_id") for item in databases or []), None),
         staging_bucket=_binding(buckets, "STAGING", "bucket_name", CONTROL),

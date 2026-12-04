@@ -1220,6 +1220,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nzb-egress-worker"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "worker",
+]
+
+[[package]]
 name = "nzb-index"
 version = "0.1.0"
 dependencies = [

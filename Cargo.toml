@@ -9,6 +9,7 @@ members = [
     "crates/window",
     "workers/par2-repair",
     "workers/control",
+    "workers/egress",
 ]
 exclude = ["vendor/unrar-rs", "vendor/sevenz-rust2", "vendor/lzma-rust2"]
 resolver = "2"

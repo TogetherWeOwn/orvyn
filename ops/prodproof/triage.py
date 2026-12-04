@@ -19,7 +19,7 @@ from cloud import request
 
 RULES = (
     ("wait", "re-run when the other acceptance run finishes", ("lock",), r"another acceptance run"),
-    ("wait", "re-run after the deploy job tags all three Workers", ("preflight",), r"serves \["),
+    ("wait", "re-run after the deploy job tags every Worker", ("preflight",), r"serves \["),
     ("wait", "re-run when the target is idle", ("preflight",), r"queue is not empty|still running|paused"),
     ("credentials", "rotate the Access service token or API key in the operator files", None,
      r"HTTP 40[13]\b"),
