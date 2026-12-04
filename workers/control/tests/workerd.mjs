@@ -456,6 +456,12 @@ const selftestDnsQueries = [];
 // R2's S3 API for composed publication: UploadPartCopy reads the staging bucket and
 // CompleteMultipartUpload writes the completed bucket, as R2 does server-side.
 let composeAvailable = true;
+// When set, every UploadPartCopy is answered with this status after its upload was opened.
+let composeCopyStatus = null;
+// When set, the next copied volume is rewritten with its own bytes while it is being copied.
+let composeRewriteSource = false;
+let composeProbeDeleteFailures = 0;
+const composeProbeDeletes = [];
 const composeCalls = [];
 const composeUploads = new Map();
 const composeSecret = randomBytes(18).toString("base64url");
@@ -479,7 +485,8 @@ async function compose(request, url) {
   if (request.method === "POST" && url.searchParams.has("uploads")) {
     composeCalls.push("create");
     if (!composeAvailable) return new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 });
-    const id = `compose-${composeUploads.size}`;
+    // A real upload in the bound bucket, as R2's S3 API and binding share uploads.
+    const { uploadId: id } = await completed.createMultipartUpload(objectKey);
     composeUploads.set(id, { objectKey, parts: new Map() });
     return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
   }
@@ -492,6 +499,7 @@ async function compose(request, url) {
   if (request.method === "DELETE") {
     composeCalls.push("abort");
     composeUploads.delete(uploadId);
+    await completed.resumeMultipartUpload(objectKey, uploadId).abort().catch(() => {});
     return new Response(null, { status: 204 });
   }
   const upload = composeUploads.get(uploadId);
@@ -500,6 +508,10 @@ async function compose(request, url) {
     const number = Number(url.searchParams.get("partNumber"));
     const source = request.headers.get("x-amz-copy-source");
     let bytes;
+    if (source && composeCopyStatus) {
+      composeCalls.push("copy-failed");
+      return new Response("<Error><Code>SlowDown</Code></Error>", { status: composeCopyStatus });
+    }
     if (source) {
       assert.match(authorization, /SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-copy-source-range;x-amz-date,/);
       const [, sourceBucket, ...sourceSegments] = source.split("/");
@@ -511,6 +523,23 @@ async function compose(request, url) {
       const staged = await stagedBucket.get(sourceKey,
         { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
       bytes = Buffer.from(await staged.arrayBuffer());
+      if (composeRewriteSource) {
+        // Rewritten with the very same bytes, so its ETag is unchanged; only its version moves.
+        composeRewriteSource = false;
+        const before = await stagedBucket.head(sourceKey);
+        const whole = Buffer.from(await (await stagedBucket.get(sourceKey)).arrayBuffer());
+        const rewrite = await stagedBucket.createMultipartUpload(sourceKey);
+        // Staged in 16 MiB parts, so the same split keeps the multipart ETag.
+        const slices = [];
+        for (let offset = 0, number = 1; offset < whole.length; offset += 16 * 1024 * 1024, number += 1) {
+          slices.push(await rewrite.uploadPart(number, whole.subarray(offset, offset + 16 * 1024 * 1024)));
+        }
+        await rewrite.complete(slices);
+        const after = await stagedBucket.head(sourceKey);
+        assert.equal(after.etag, before.etag, "the rewrite keeps the volume's ETag");
+        assert.notEqual(after.version, before.version);
+        composeCalls.push("rewrite");
+      }
       composeCalls.push("copy");
     } else {
       bytes = Buffer.from(await request.arrayBuffer());
@@ -529,6 +558,7 @@ async function compose(request, url) {
     // R2 requires equal parts except the last.
     assert.ok(sizes.slice(0, -1).every((size) => size === sizes[0]));
     await completed.put(objectKey, Buffer.concat(listed.map((number) => upload.parts.get(number))));
+    await completed.resumeMultipartUpload(objectKey, uploadId).abort().catch(() => {});
     composeUploads.delete(uploadId);
     return new Response("<CompleteMultipartUploadResult><ETag>composed</ETag></CompleteMultipartUploadResult>");
   }
@@ -538,6 +568,14 @@ async function compose(request, url) {
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === `${"b".repeat(32)}.r2.cloudflarestorage.com`) return compose(request, url);
+  if (url.hostname === "compose-probe-delete.example.net") {
+    composeProbeDeletes.push(url.pathname.slice(1));
+    if (composeProbeDeleteFailures > 0) {
+      composeProbeDeleteFailures -= 1;
+      return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "cloudflare-dns.com" && url.searchParams.get("name") === "network-selftest.example.net") {
     const type = url.searchParams.get("type");
     selftestDnsQueries.push(type);
@@ -764,6 +802,7 @@ const inputConfig = {
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
 const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+import { PipelineRunner } from "./build/index.js";
 export { default } from "./entry.mjs";
 export { QueueCoordinator, DictionaryShard, DownloadLane };
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
@@ -782,7 +821,25 @@ const fast = (step) => new Proxy(step, {
   },
 });
 export class DownloadPipeline extends Pipeline {
-  run(event, step) { return super.run(event, fast(step)); }
+  run(event, step) {
+    const staging = new Proxy(this.env.STAGING, {
+      get(bucket, property) {
+        const value = Reflect.get(bucket, property);
+        if (property === "delete") return async (key) => {
+          if (typeof key === "string" && key.startsWith("_staging/compose-probe/")) {
+            const result = await fetch("https://compose-probe-delete.example.net/" + key);
+            if (!result.ok) throw new Error("fixture probe delete failed");
+          }
+          return bucket.delete(key);
+        };
+        return typeof value === "function" && property !== "constructor" ? value.bind(bucket) : value;
+      },
+    });
+    const env = new Proxy(this.env, {
+      get(target, property) { return property === "STAGING" ? staging : Reflect.get(target, property); },
+    });
+    return new PipelineRunner().run(event.payload, env, fast(step));
+  }
 }
 `;
 const controlModules = [
@@ -795,11 +852,13 @@ const logCanaries = [
   inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
 ];
 const observations = [];
+const composeProbeErrors = [];
 let secretLogged = false;
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
     if (/\bref: '[\da-f-]/i.test(message) || /\bref: '[jr]-/.test(message)) observations.push(message);
+    if (message.includes("R2 compose probe cleanup failed")) composeProbeErrors.push(message);
   },
   workers: [
     {
@@ -2681,6 +2740,8 @@ try {
   // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
+  const retryDeleteStart = composeProbeDeletes.length;
+  composeProbeDeleteFailures = 1;
   const composed = await addIndex("Composed archive", spannedIndex(), 0, { pp: "3" });
   const composedResult = await finished(composed);
   assert.equal(spannedFailures, 2, "the composed archive's download resumed after a failure");
@@ -2697,6 +2758,29 @@ try {
   assert.equal(composeUploads.size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${composed}-` })).objects.length, 0);
   assert.equal((await bucket.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
+  assert.equal((await staging.list({ prefix: "_staging/compose-probe/" })).objects.length, 0);
+  const retryDeletes = composeProbeDeletes.slice(retryDeleteStart);
+  assert.equal(retryDeletes.length, 2);
+  assert.equal(retryDeletes[0], retryDeletes[1], "a failed delete retries the same probe");
+  assert.deepEqual(composeProbeErrors, []);
+  // An unresolved delete falls back and logs the exact key that the lifecycle rule can remove.
+  const failedDeleteStart = composeProbeDeletes.length;
+  const cleanupComposeStart = composeCalls.length;
+  const cleanupPar2Start = par2Requests.length;
+  composeProbeDeleteFailures = 2;
+  const cleanupFailed = await addIndex("Probe cleanup failed", spannedIndex("spannedcleanup"), 0, { pp: "3" });
+  const cleanupResult = await finished(cleanupFailed);
+  assert.equal(cleanupResult.status, "Completed", cleanupResult.fail_message);
+  const failedDeletes = composeProbeDeletes.slice(failedDeleteStart);
+  assert.equal(failedDeletes.length, 2);
+  assert.equal(failedDeletes[0], failedDeletes[1]);
+  assert.ok(await staging.head(failedDeletes[0]), "the written probe still needs cleanup");
+  await until(() => composeProbeErrors.some((message) => message.includes(`STAGING for ${failedDeletes[0]}`)));
+  assert.ok(!composeCalls.slice(cleanupComposeStart).includes("create"));
+  assert.ok(par2Requests.slice(cleanupPar2Start).includes("/publish"));
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
+  await staging.delete(failedDeletes[0]);
   // When R2 refuses a composed upload, the stored members are copied part by part instead.
   composeAvailable = false;
   const refusedStart = composeCalls.length;
@@ -2709,6 +2793,37 @@ try {
   assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
   assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
+  // A copy R2 keeps rejecting after the upload opened is aborted, and the member is copied instead.
+  composeCopyStatus = 429;
+  const throttledStart = composeCalls.length;
+  const throttledPar2 = par2Requests.length;
+  const throttled = await addIndex("Throttled composition", spannedIndex("spannedthrottled"), 0, { pp: "3" });
+  const throttledResult = await finished(throttled);
+  composeCopyStatus = null;
+  assert.equal(throttledResult.status, "Completed", throttledResult.fail_message);
+  const throttledCalls = composeCalls.slice(throttledStart);
+  assert.ok(throttledCalls.includes("copy-failed"));
+  assert.ok(throttledCalls.includes("abort"), "the opened upload is aborted");
+  assert.ok(!throttledCalls.includes("complete"));
+  assert.ok(par2Requests.slice(throttledPar2).includes("/publish"));
+  assert.equal(composeUploads.size, 0);
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}/spanned/spanned.bin`)).arrayBuffer())
+    .equals(spannedMember));
+  // A volume rewritten while it is copied, even with the same bytes, is not completed from.
+  composeRewriteSource = true;
+  const rewrittenStart = composeCalls.length;
+  const rewrittenPar2 = par2Requests.length;
+  const rewritten = await addIndex("Rewritten composition", spannedIndex("spannedrewritten"), 0, { pp: "3" });
+  const rewrittenResult = await finished(rewritten);
+  assert.equal(composeRewriteSource, false, "a volume was rewritten during the copy");
+  assert.equal(rewrittenResult.status, "Completed", rewrittenResult.fail_message);
+  const rewrittenCalls = composeCalls.slice(rewrittenStart);
+  assert.ok(rewrittenCalls.includes("rewrite"));
+  assert.ok(!rewrittenCalls.includes("complete"), "nothing is completed from a rewritten volume");
+  assert.ok(par2Requests.slice(rewrittenPar2).includes("/publish"));
+  assert.equal(composeUploads.size, 0);
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;

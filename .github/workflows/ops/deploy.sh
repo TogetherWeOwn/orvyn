@@ -7,6 +7,8 @@ set -euo pipefail
 : "${CLOUDFLARE_API_TOKEN:?Configure the production Cloudflare API token}"
 : "${R2_S3_ACCESS_KEY_ID:?Configure the R2 S3 access key for composed publication}"
 : "${R2_S3_SECRET_ACCESS_KEY:?Configure the R2 S3 secret key for composed publication}"
+declare +x compose_s3_access_key_id="$R2_S3_ACCESS_KEY_ID" compose_s3_secret_access_key="$R2_S3_SECRET_ACCESS_KEY"
+unset R2_S3_ACCESS_KEY_ID R2_S3_SECRET_ACCESS_KEY
 export WRANGLER_SEND_METRICS=false
 export WRANGLER_BUILD_PREBUILT=1
 
@@ -19,8 +21,10 @@ authorization="$(dirname "$0")/production-authorization.sh"
 secrets=$(umask 077 && mktemp)
 trap 'rm -f -- "$secrets"' EXIT
 # jq reads them from its environment, so they never appear in a process's arguments.
-jq -n '{R2_S3_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, R2_S3_ACCESS_KEY_ID: env.R2_S3_ACCESS_KEY_ID,
+R2_S3_ACCESS_KEY_ID="$compose_s3_access_key_id" R2_S3_SECRET_ACCESS_KEY="$compose_s3_secret_access_key" \
+  jq -n '{R2_S3_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, R2_S3_ACCESS_KEY_ID: env.R2_S3_ACCESS_KEY_ID,
   R2_S3_SECRET_ACCESS_KEY: env.R2_S3_SECRET_ACCESS_KEY}' > "$secrets"
+unset compose_s3_access_key_id compose_s3_secret_access_key
 
 printf '## Production deployment\n\nRevision %s · attempt %s\n\n' \
   "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"

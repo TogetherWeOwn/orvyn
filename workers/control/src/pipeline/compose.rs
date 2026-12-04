@@ -7,8 +7,8 @@
 //!
 //! Off unless the `PUBLISH_COMPOSE` Worker variable is `on` and the R2 account
 //! and S3 credentials are set. Otherwise, or when the S3 API does not show the
-//! bound staging objects or refuses to open a final upload, `stored` copies
-//! the ranges.
+//! bound staging objects, refuses to open a final upload, or a member's upload
+//! fails and is aborted before completion, `stored` copies the ranges.
 
 use std::{
     cell::{Cell, RefCell},
@@ -116,9 +116,9 @@ impl WorkerFetch for Direct {
 /// Publish each member to its final key once its CRC-32 matches the catalog.
 /// `crcs` maps staged volume keys to the CRC-32 of each `PART_SIZE` slice.
 /// Returns how many members were published: fewer than all when the S3 API
-/// cannot be trusted to copy the bound staging objects or R2 refused to open
-/// a final object, before anything of it was written, so the caller copies
-/// the rest instead.
+/// cannot be trusted to copy the bound staging objects, R2 refused to open a
+/// final object, or a member's upload failed and was aborted before
+/// completion, so nothing of it was written and the caller copies the rest.
 #[allow(
     clippy::too_many_arguments,
     reason = "the buckets, layout, checksums and journal are independent"
@@ -142,8 +142,9 @@ pub(super) async fn publish(
         return Ok(0);
     }
     // The S3 API must name the very objects the binding staged, and recorded CRCs must
-    // describe them: the copies read them by bucket name. A multipart ETag covers every part.
-    let mut etags = Vec::with_capacity(layout.volumes.len());
+    // describe them: the copies read them by bucket name. A multipart ETag covers every part,
+    // and the version changes with any rewrite, even one restoring the same bytes.
+    let mut generations = Vec::with_capacity(layout.volumes.len());
     let mut trusted = HashMap::new();
     for (key, _) in &layout.volumes {
         let bound = staging
@@ -154,14 +155,14 @@ pub(super) async fn publish(
                 operation: "head staged volume",
                 message: error.to_string(),
             })?
-            .map(|object| object.etag());
-        match composer.source.head(key).await {
-            Ok(Some(etag)) if bound.as_deref() == Some(etag.as_str()) => {
+            .map(|object| (object.etag(), object.version()));
+        match (composer.source.head(key).await, bound) {
+            (Ok(Some(etag)), Some((bound, version))) if bound == etag => {
                 // CRCs recorded for another generation of the object are not used.
                 if let Some(recorded) = crcs.get(key).filter(|recorded| recorded.etag == etag) {
                     trusted.insert(key.as_str(), recorded.parts.as_slice());
                 }
-                etags.push(etag);
+                generations.push((etag, version));
             }
             _ => {
                 worker::console_warn!("R2 S3 staging does not match the binding; copying");
@@ -169,16 +170,22 @@ pub(super) async fn publish(
             }
         }
     }
-    if !same_completed_bucket(composer, completed).await {
-        worker::console_warn!("R2 S3 completed bucket does not match the binding; copying");
+    // Matching ETags could also come from another bucket holding the same keys: a random probe
+    // written through each binding must be what the S3 API sees under the configured name.
+    if !same_bucket(&composer.source, staging, "STAGING").await
+        || !same_bucket(&composer.store, completed, "COMPLETED").await
+    {
         return Ok(0);
     }
     let target = Opening {
         store: &composer.store,
         source: &composer.source,
+        staging,
         cancel,
         refused: Cell::new(false),
         began: Cell::new(false),
+        aborted: Cell::new(false),
+        completing: Cell::new(false),
         sources: RefCell::new(Vec::new()),
     };
     for (published, (member, key)) in outputs.iter().enumerate() {
@@ -197,7 +204,12 @@ pub(super) async fn publish(
         *target.sources.borrow_mut() = layout
             .pieces(member.offset, member.size)
             .into_iter()
-            .map(|(volume, _, _)| (layout.volumes[volume].0.clone(), etags[volume].clone()))
+            .map(|(volume, _, _)| {
+                (
+                    layout.volumes[volume].0.clone(),
+                    generations[volume].clone(),
+                )
+            })
             .collect();
         match publish_member(
             composer, &target, staging, layout, member, key, cancel, journal,
@@ -206,6 +218,14 @@ pub(super) async fn publish(
         {
             Err(_) if target.refused.get() => {
                 worker::console_warn!("R2 refused a composed upload; copying stored members");
+                return Ok(published);
+            }
+            // This member's upload failed before completion was requested and is aborted, so
+            // nothing of it was written: copy it and the rest instead of retrying the step.
+            Err(_) if target.abandoned() && !cancel.is_cancelled() => {
+                worker::console_warn!(
+                    "A composed upload failed before completing; copying stored members"
+                );
                 return Ok(published);
             }
             result => result?,
@@ -232,9 +252,10 @@ pub(super) async fn publish(
     Ok(outputs.len())
 }
 
-/// Whether the S3 API writes to the bound completed bucket, where readers and cleanup look:
-/// a random probe written through the binding must be visible there with the same ETag.
-async fn same_completed_bucket(composer: &Composer, completed: &R2Store) -> bool {
+/// Whether the S3 API names the bound bucket: the staging bucket the copies read, or the
+/// completed bucket where readers and cleanup look. A random probe written through the
+/// binding must be visible through the S3 API with the same ETag.
+async fn same_bucket(api: &S3Store<WorkerHttp<Direct>>, bound: &R2Store, binding: &str) -> bool {
     let mut nonce = [0u8; 16];
     if getrandom::fill(&mut nonce).is_err() {
         return false;
@@ -242,28 +263,48 @@ async fn same_completed_bucket(composer: &Composer, completed: &R2Store) -> bool
     // The reserved staging prefix never holds a published output.
     let nonce_text: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
     let probe = format!("_staging/compose-probe/{nonce_text}");
-    let written = completed.0.put(&probe, nonce.to_vec()).execute().await;
+    let written = bound.0.put(&probe, nonce.to_vec()).execute().await;
     let seen = match &written {
-        Ok(_) => composer.store.head(&probe).await.ok().flatten(),
+        Ok(_) => api.head(&probe).await.ok().flatten(),
         Err(_) => None,
     };
-    // Deleted even after a failed put, whose write may have committed.
-    let _ = completed.0.delete(&probe).await;
-    matches!((written, seen), (Ok(Some(written)), Some(etag)) if written.etag() == etag)
+    // A failed put may have committed, and deleting the same key twice is safe.
+    if bound.0.delete(&probe).await.is_err() && bound.0.delete(&probe).await.is_err() {
+        worker::console_error!("R2 compose probe cleanup failed in {binding} for {probe}; copying");
+        return false;
+    }
+    let matched =
+        matches!((written, seen), (Ok(Some(written)), Some(etag)) if written.etag() == etag);
+    if !matched {
+        worker::console_warn!("R2 S3 bucket does not match the {binding} binding; copying");
+    }
+    matched
 }
 
 /// Notes whether R2 refused to open the final object, or to abort an upload an
-/// earlier attempt journaled. Then nothing of this member was written, and
-/// copying it instead aborts journaled uploads through the binding. Before
-/// completing, the member's source volumes must still have the ETags their
-/// checksums were matched to, as R2 cannot make a copy conditional on them.
+/// earlier attempt journaled, and whether this member's upload was aborted
+/// before completion was requested. Then nothing of this member was written,
+/// and copying it instead aborts journaled uploads through the binding. Before
+/// completing, the member's source volumes must still be the generations
+/// (ETag and version) their checksums were matched to, through both the binding
+/// and the S3 API the copies read, as R2 cannot make a copy conditional on them.
 struct Opening<'a> {
     store: &'a S3Store<WorkerHttp<Direct>>,
     source: &'a S3Store<WorkerHttp<Direct>>,
+    staging: &'a R2Store,
     cancel: &'a CancellationToken,
     refused: Cell<bool>,
     began: Cell<bool>,
-    sources: RefCell<Vec<(String, String)>>,
+    aborted: Cell<bool>,
+    completing: Cell<bool>,
+    sources: RefCell<Vec<(String, (String, String))>>,
+}
+
+impl Opening<'_> {
+    /// This member's upload was opened and then aborted without completion being requested.
+    fn abandoned(&self) -> bool {
+        self.began.get() && self.aborted.get() && !self.completing.get()
+    }
 }
 
 impl MultipartStore for Opening<'_> {
@@ -291,11 +332,22 @@ impl MultipartStore for Opening<'_> {
         parts: &[Part],
     ) -> nzb_storage::Result<()> {
         let sources = self.sources.borrow().clone();
-        for (source, etag) in sources {
+        for (source, generation) in sources {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            if self.source.head(&source).await?.as_deref() != Some(etag.as_str()) {
+            let current = self
+                .staging
+                .0
+                .head(&source)
+                .await
+                .map_err(|error| StorageError::Backend {
+                    operation: "head staged volume",
+                    message: error.to_string(),
+                })?
+                .map(|object| (object.etag(), object.version()));
+            let copied = self.source.head(&source).await?;
+            if current.as_ref() != Some(&generation) || copied.as_ref() != Some(&generation.0) {
                 return Err(StorageError::Backend {
                     operation: "check composed sources",
                     message: "a staged volume changed while it was copied".into(),
@@ -305,6 +357,7 @@ impl MultipartStore for Opening<'_> {
         if self.cancel.is_cancelled() {
             return Err(StorageError::Cancelled);
         }
+        self.completing.set(true);
         self.store.complete(key, upload_id, parts).await
     }
 
@@ -314,6 +367,9 @@ impl MultipartStore for Opening<'_> {
         // instead; this attempt's own upload keeps its error.
         if result.is_err() && !self.began.get() {
             self.refused.set(true);
+        }
+        if self.began.get() {
+            self.aborted.set(result.is_ok());
         }
         result
     }
@@ -353,6 +409,8 @@ async fn publish_member(
     let reading = &reading;
     target.refused.set(false);
     target.began.set(false);
+    target.aborted.set(false);
+    target.completing.set(false);
     publish_parts(
         target,
         key,

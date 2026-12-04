@@ -623,13 +623,18 @@ it stops before any change when either is missing. Without these secrets the
 switch stays off. The `BENCHMARK_STAGING_BUCKET` and
 `BENCHMARK_COMPLETED_BUCKET` variables name the buckets. Before copying, control
 checks that the S3 API reports each staged volume with the binding's ETag and
-with the ETag its part CRCs were recorded for, writes a probe under
-`_staging/compose-probe/` through the completed binding that the S3 API must
-see, and rechecks the volumes' ETags before completing each member. After each
-member, the bound completed bucket must hold it. Add an R2 lifecycle rule on
-the completed bucket that deletes `_staging/compose-probe/` objects after one
-day, for probes an interrupted invocation could not delete. If the volumes do
-not match, or R2 rejects the credentials, the remaining members are copied the
+with the ETag its part CRCs were recorded for, and writes a probe under
+`_staging/compose-probe/` through the staging and completed bindings that the
+S3 API must see under the configured bucket names. Before completing each
+member it rechecks each volume's ETag through both APIs and its R2 version, so
+a volume rewritten during the copy, even with the same bytes, is not used.
+After each member, the bound completed bucket must hold it. Add an R2
+lifecycle rule on the staging and completed buckets that deletes
+`_staging/compose-probe/` objects after one day, for interrupted invocations or
+failed deletes. Control retries a failed probe delete once. If it still fails,
+control logs the binding and probe key for cleanup and copies the members.
+If the volumes do not match, R2 rejects the credentials, or a member's upload
+fails and is aborted before completion, that member and the rest are copied the
 old way. External S3 destinations always use the decoder.
 
 When no password works, the job can fail, wait for a replacement password, or
