@@ -462,6 +462,24 @@ impl Phase<'_> {
         }
     }
 
+    /// Validate the archive's staged keys in batches, preserving volume order.
+    async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
+        let scopes = StagedScopes::load(
+            &self.journal(),
+            archive
+                .volumes
+                .iter()
+                .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
+        )
+        .await
+        .map_err(storage_error)?;
+        let mut volumes = Vec::with_capacity(archive.volumes.len());
+        for artifact in &archive.volumes {
+            volumes.push(self.open_from(&scopes, artifact).await?);
+        }
+        Ok(volumes)
+    }
+
     async fn index(&self) -> Result<NzbDocument> {
         let index = staging::load_index(self.env, &self.store.0, self.id, self.grab_index)
             .await?

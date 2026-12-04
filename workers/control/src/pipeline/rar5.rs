@@ -12,7 +12,7 @@ use futures_util::{
 };
 use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CleanupJournal, MultipartStore, Part, PART_SIZE};
-use nzb_storage::{RangeStore, StagedScopes, StorageError};
+use nzb_storage::{RangeStore, StorageError};
 use nzb_transport::workers::ByobReader;
 use nzb_unpack::{Rar5Member, Rar5Progress};
 use serde::{Deserialize, Serialize};
@@ -149,23 +149,6 @@ impl Phase<'_> {
         nzb_unpack::large_rar5_member(&self.store, &volumes, &self.cancel)
             .await
             .map_err(|err| error(err.to_string()))
-    }
-
-    async fn open_archive(&self, archive: &Archive) -> Result<Vec<nzb_storage::StagedArtifact>> {
-        let scopes = StagedScopes::load(
-            &self.journal(),
-            archive
-                .volumes
-                .iter()
-                .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
-        )
-        .await
-        .map_err(storage_error)?;
-        let mut volumes = Vec::with_capacity(archive.volumes.len());
-        for artifact in &archive.volumes {
-            volumes.push(self.open_from(&scopes, artifact).await?);
-        }
-        Ok(volumes)
     }
 }
 
