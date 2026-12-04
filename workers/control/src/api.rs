@@ -229,9 +229,14 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         return invalid_key();
     }
     let db = Db::new(env)?;
-    let keys = route_io(Binding::D1, Keys::load(env, &db)).await?;
-    let credential = supplied.and_then(|key| keys.identify(key));
     let method = req.method();
+    let upload = path == "/api" && method == Method::Post && arg(&params, "mode") == "addfile";
+    let (keys, sealed) = if upload {
+        route_io(Binding::D1, Keys::load_with_upload_settings(env, &db)).await?
+    } else {
+        (route_io(Binding::D1, Keys::load(env, &db)).await?, None)
+    };
+    let credential = supplied.and_then(|key| keys.identify(key));
     let role = access.role();
     let xml_mode = (path == "/api" && arg(&params, "output").eq_ignore_ascii_case("xml"))
         .then(|| arg(&params, "mode").to_owned());
@@ -277,6 +282,15 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             Method::Delete if path != "/api" => keys.reset(&db, scope).await,
             _ => failure("Unsupported method", 405),
         }
+    } else if upload {
+        ingest(
+            req,
+            env,
+            params,
+            false,
+            Some(UploadContext { context, sealed }),
+        )
+        .await
     } else if path == "/api" {
         compatible(req, env, context, params).await
     } else {
@@ -481,9 +495,6 @@ async fn compatible(
         ("warnings", "" | "show" | "clear") => {
             let settings = config::current(env, &db).await?;
             crate::admin::compatible_warnings(&db, &settings, arg(&params, "name") == "clear").await
-        }
-        ("addfile", _) if req.method() == Method::Post => {
-            ingest(req, env, params, false, Some(context)).await
         }
         ("addurl", _) => ingest(req, env, params, true, None).await,
         ("get_files", _) => crate::queue_files::list(env, &db, &params).await,
@@ -2374,12 +2385,17 @@ fn history_slot(job: &Job) -> Value {
     })
 }
 
+struct UploadContext<'a> {
+    context: &'a Context,
+    sealed: Option<String>,
+}
+
 async fn ingest(
     mut req: Request,
     env: &Env,
     mut params: Params,
     remote: bool,
-    context: Option<&Context>,
+    upload: Option<UploadContext<'_>>,
 ) -> Result<Response> {
     if remote {
         if req.method() == Method::Post
@@ -2416,7 +2432,7 @@ async fn ingest(
             400,
         );
     };
-    register_indexes(env, &params, files, context).await
+    register_indexes(env, &params, files, upload).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2515,7 +2531,7 @@ async fn register_indexes(
     env: &Env,
     params: &Params,
     uploads: Vec<(String, Vec<u8>)>,
-    context: Option<&Context>,
+    upload: Option<UploadContext<'_>>,
 ) -> Result<Response> {
     let mut files = Vec::new();
     let password = arg(params, "password");
@@ -2537,9 +2553,11 @@ async fn register_indexes(
         }
     }
     let db = Db::new(env)?;
+    let context = upload.as_ref().map(|upload| upload.context);
     if files.len() == 1 {
         let (filename, bytes) = files.pop().expect("one file");
-        return register_single_index(env, &db, params, filename, bytes, context).await;
+        let prefetched = upload.map(|upload| upload.sealed);
+        return register_single_index(env, &db, params, filename, bytes, context, prefetched).await;
     }
     if !arg(params, "nzbname").is_empty() {
         return failure("A job name can only override a single NZB", 400);
@@ -2548,7 +2566,7 @@ async fn register_indexes(
     let mut errors = Vec::new();
     for (name, bytes) in files {
         let mut response =
-            register_single_index(env, &db, params, name.clone(), bytes, context).await?;
+            register_single_index(env, &db, params, name.clone(), bytes, context, None).await?;
         let result: Value = response.json().await?;
         if let Some(id) = result["nzo_ids"][0].as_str() {
             ids.push(id.to_owned());
@@ -2582,19 +2600,60 @@ async fn register_single_index(
     filename: String,
     bytes: Vec<u8>,
     context: Option<&Context>,
+    prefetched: Option<Option<String>>,
 ) -> Result<Response> {
-    // Each index is checked and admitted against the configuration current at that moment.
-    let sealed = route_io(Binding::D1, config::sealed_current(db)).await?;
-    let settings = config::decode(env, sealed.clone())?;
+    let mut refresh_if_stale = prefetched.is_some();
+    let mut sealed = match prefetched {
+        Some(sealed) => sealed,
+        None => route_io(Binding::D1, config::sealed_current(db)).await?,
+    };
+    let mut settings = config::decode(env, sealed.clone())?;
     let id = job_id()?;
-    let job = match prepare_index(env, &settings, params, filename, bytes, id.clone()) {
-        Ok(job) => job,
+    let (filename, mut xml) = match decode_upload(params, filename, bytes) {
+        Ok(decoded) => decoded,
         Err(error) => return error.response(),
     };
-    // Admitting here skips a round trip through the coordinator. It is woken again to
-    // dispatch the job, even when admission fails partway, because a job that was already
-    // released to the queue still needs dispatching.
-    let admitted = coordinator::admit(env, db, &settings, sealed.as_deref(), job).await;
+    let admitted = loop {
+        use coordinator::UploadAdmission;
+
+        let current =
+            match prepare_decoded_index(env, &settings, params, &filename, &mut xml, id.clone()) {
+                Ok(job) => match coordinator::admit(
+                    env,
+                    db,
+                    &settings,
+                    sealed.as_deref(),
+                    refresh_if_stale,
+                    job,
+                )
+                .await
+                {
+                    Ok(UploadAdmission::Decided(added)) => break Ok(added),
+                    Ok(UploadAdmission::StaleSettings {
+                        sealed,
+                        xml: staged,
+                    }) => {
+                        xml = staged;
+                        sealed
+                    }
+                    Err(error) => break Err(error),
+                },
+                Err(error) if refresh_if_stale => {
+                    let current = route_io(Binding::D1, config::sealed_current(db)).await?;
+                    if current == sealed {
+                        return error.response();
+                    }
+                    current
+                }
+                Err(error) => return error.response(),
+            };
+        // A single upload can reuse the auth batch's settings. If they changed before
+        // admission, validate against a fresh snapshot just as for a separate lookup.
+        settings = config::decode(env, current.clone())?;
+        sealed = current;
+        refresh_if_stale = false;
+    };
+    // A job committed before an admission error still needs to be dispatched.
     let woken = match context {
         Some(context) => {
             if !matches!(admitted, Ok(false)) {
@@ -2678,11 +2737,29 @@ pub(crate) fn prepare_index(
     bytes: Vec<u8>,
     id: String,
 ) -> std::result::Result<NewJob, SubmissionError> {
+    let (filename, mut xml) = decode_upload(params, filename, bytes)?;
+    prepare_decoded_index(env, settings, params, &filename, &mut xml, id)
+}
+
+fn decode_upload(
+    params: &Params,
+    filename: String,
+    bytes: Vec<u8>,
+) -> std::result::Result<(String, String), SubmissionError> {
     validate_add_options(params)?;
-    let (filename, xml) = decode_index(filename, bytes)
-        .map_err(|error| SubmissionError::new(error.to_string(), 400))?;
+    decode_index(filename, bytes).map_err(|error| SubmissionError::new(error.to_string(), 400))
+}
+
+fn prepare_decoded_index(
+    env: &Env,
+    settings: &Settings,
+    params: &Params,
+    filename: &str,
+    xml: &mut String,
+    id: String,
+) -> std::result::Result<NewJob, SubmissionError> {
     let index =
-        NzbDocument::parse(&xml).map_err(|_| SubmissionError::new("Invalid NZB index", 400))?;
+        NzbDocument::parse(xml).map_err(|_| SubmissionError::new("Invalid NZB index", 400))?;
     if !settings.allow_incomplete_nzb && index.is_incomplete() {
         return Err(SubmissionError::new(
             "NZB contains missing segment numbers or empty files",
@@ -2697,7 +2774,7 @@ pub(crate) fn prepare_index(
         ));
     }
     let submitted = title_password(arg(params, "nzbname"));
-    let filename = title_password(&filename);
+    let filename = title_password(filename);
     let name = [submitted.0, filename.0, "Download"]
         .into_iter()
         .map(clean_name)
@@ -2759,8 +2836,16 @@ pub(crate) fn prepare_index(
     if !valid_password(password) {
         return Err(SubmissionError::new("Invalid archive password", 400));
     }
+    let sealed_password = if password.is_empty() {
+        None
+    } else {
+        Some(
+            config::seal(env, password.as_bytes(), id.as_bytes())
+                .map_err(|_| SubmissionError::new("Could not save the archive password", 503))?,
+        )
+    };
     let mut job = index_job(
-        xml,
+        std::mem::take(xml),
         &index,
         name,
         category,
@@ -2769,12 +2854,7 @@ pub(crate) fn prepare_index(
         id,
     );
     job.post_processing = post_processing;
-    if !password.is_empty() {
-        job.sealed_password = Some(
-            config::seal(env, password.as_bytes(), job.id.as_bytes())
-                .map_err(|_| SubmissionError::new("Could not save the archive password", 503))?,
-        );
-    }
+    job.sealed_password = sealed_password;
     Ok(job)
 }
 
