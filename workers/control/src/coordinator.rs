@@ -634,7 +634,7 @@ impl QueueCoordinator {
             }
         };
         let (filename, bytes) = match integrations::timed(api::fetch_index(
-            crate::outbound::Client::new(settings),
+            crate::outbound::Client::new(&self.env, settings),
             &options.url,
         ))
         .await
@@ -1525,7 +1525,7 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
                     current = config::current(env, db).await?;
                     Some(S3Store::new(
                         external.config().map_err(|e| error(e.to_string()))?,
-                        WorkerHttp(crate::outbound::Client::new(&current)),
+                        WorkerHttp(crate::outbound::Client::new(env, &current)),
                     ))
                 }
             }

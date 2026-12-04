@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -5,18 +6,46 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
 OPS = Path(__file__).resolve().parent
 SHA = "a" * 40
-TAG_SHA = "b" * 40
 DIGEST = "c" * 64
 REF = "refs/tags/production-authorized"
 WRITES = [
-    "migration", "workers/control/wrangler.articles.toml",
+    "migration", "workers/egress/wrangler.toml", "workers/control/wrangler.articles.toml",
     "workers/par2-repair/wrangler.toml", "workers/control/wrangler.toml",
 ]
+ARCHIVE = b"fixture worker bundle"
+ARCHIVE_DIGEST = hashlib.sha256(ARCHIVE).hexdigest()
+
+
+def mock_fetch(args, state):
+    endpoint = args[1]
+    with (state / "github-calls").open("a") as log:
+        log.write(endpoint + "\n")
+    mode = (state / "fetch-mode").read_text()
+    if "/attempts/" in endpoint:
+        print(json.dumps({
+            "id": 456, "run_attempt": int(endpoint.split("/")[-1]), "head_sha": SHA,
+            "head_branch": "main", "path": ".github/workflows/ci.yml", "event": "push",
+            "status": "in_progress" if mode == "running" else "completed", "conclusion": "success",
+            "run_started_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T12:00:00Z",
+        }))
+    elif "/runs/456/artifacts?" in endpoint:
+        created_at = {"old-attempt": "2026-01-01T09:00:00Z", "later-attempt": "2026-01-01T13:00:00Z"}
+        print(json.dumps({"artifacts": [{
+            "id": 123, "name": f"workers-{SHA}", "digest": f"sha256:{ARCHIVE_DIGEST}",
+            "workflow_run": {"id": 456, "head_sha": SHA}, "expired": False,
+            "created_at": created_at.get(mode, "2026-01-01T11:00:00Z"),
+            "expires_at": "2099-01-01T00:00:00Z",
+        }]}))
+    elif endpoint == "repos/owner/repo/actions/artifacts/123/zip":
+        sys.stdout.buffer.write(b"bad download" if mode == "bad-digest" else ARCHIVE)
+    else:
+        raise AssertionError(args)
 
 
 def mock_command(command, args):
@@ -35,32 +64,37 @@ def mock_command(command, args):
         assert args == ["rev-parse", "HEAD"]
         print(SHA)
     elif command == "gh":
-        endpoint = next(arg for arg in args if arg.startswith("repos/"))
-        if endpoint.endswith(f"/ref/{REF.removeprefix('refs/')}"):
+        if (state / "fetch-mode").is_file():
+            return mock_fetch(args, state)
+        with (state / "github-calls").open("a") as log:
+            log.write(("graphql" if args[1] == "graphql" else "rest") + "\n")
+        if args[:2] == ["api", "graphql"]:
+            assert args[2:4] == ["-H", "Cache-Control: no-cache"]
+            assert f"ref={REF}" in args
             mode = (state / "tag-mode").read_text()
-            if mode == "missing":
-                sys.exit(1)
-            print(json.dumps({
-                "ref": REF,
-                "object": {"type": "commit" if mode == "lightweight" else "tag", "sha": TAG_SHA},
-            }))
             if mode == "read-error":
                 sys.exit(1)
-        elif endpoint.endswith(f"/tags/{TAG_SHA}"):
-            mode = (state / "tag-mode").read_text()
-            print(json.dumps({
-                "sha": TAG_SHA,
-                "tag": REF.removeprefix("refs/tags/"),
-                "object": {"type": "commit", "sha": "d" * 40 if mode == "sha" else SHA},
-                "message": f"sha256:{DIGEST}\n" + ("extra\n" if mode == "message" else ""),
-            }))
-            if mode == "delete-during-read":
-                (state / "tag-mode").write_text("missing")
-            if mode == "error-on-confirmation":
-                (state / "tag-mode").write_text("read-error")
-        elif endpoint.endswith("/ref/heads/main"):
-            print(SHA)
-        elif endpoint.endswith("/actions/artifacts/123"):
+            name = REF.removeprefix("refs/tags/")
+            repository = {
+                "authorization": None if mode == "missing" else {
+                    "name": name,
+                    "target": {
+                        "__typename": "Commit" if mode == "lightweight" else "Tag",
+                        "name": "another-tag" if mode == "tag-name" else name,
+                        "target": {"__typename": "Tag" if mode == "nested-tag" else "Commit",
+                                   "oid": "d" * 40 if mode == "sha" else SHA},
+                        "message": f"sha256:{DIGEST}\n" + ("extra\n" if mode == "message" else ""),
+                    },
+                },
+            }
+            if "checkMain=true" in args:
+                repository["main"] = {"target": {"__typename": "Commit",
+                                                  "oid": "d" * 40 if mode == "moved-main" else SHA}}
+            result = {"data": {"repository": repository}}
+            if mode == "partial-error":
+                result["errors"] = [{"message": "incomplete response"}]
+            print(json.dumps(result))
+        elif args == ["api", "repos/owner/repo/actions/artifacts/123"]:
             print(json.dumps({
                 "name": f"workers-{SHA}", "digest": f"sha256:{DIGEST}", "expired": False,
                 "workflow_run": {"id": 456, "head_sha": SHA},
@@ -72,6 +106,10 @@ def mock_command(command, args):
         if args[:2] == ["deploy", "--config"] and "--dry-run" in args:
             return
         if args[:2] == ["deployments", "status"]:
+            config = args[args.index("--config") + 1]
+            if os.environ.get("MISSING_WORKER") == config and config not in (state / "writes").read_text().splitlines():
+                print("This Worker does not exist on your account. [code: 10007]", file=sys.stderr)
+                sys.exit(1)
             print('{"versions":[{"version_id":"version","percentage":100}]}')
         elif args[:2] == ["versions", "view"]:
             print(json.dumps({"annotations": {"workers/tag": SHA}}))
@@ -119,15 +157,21 @@ class ProductionAuthorization(unittest.TestCase):
     def run_script(self, script, mode="valid", revoke_after=None, trace=False, **variables):
         (self.state / "tag-mode").write_text(mode)
         (self.state / "writes").write_text("")
+        (self.state / "github-calls").write_text("")
         env = self.env | variables | {"REVOKE_AFTER": str(revoke_after)}
         return subprocess.run(["bash", *(["-x"] if trace else []), OPS / script], env=env, text=True,
                               capture_output=True)
 
     def test_exact_release_can_verify_bundle_and_deploy(self):
-        for script in ("production-authorization.sh", "tested-bundle.sh", "deploy.sh"):
+        for script, calls in (
+            ("production-authorization.sh", ["graphql"]),
+            ("tested-bundle.sh", ["graphql", "rest"]),
+            ("deploy.sh", ["graphql"] * len(WRITES)),
+        ):
             with self.subTest(script=script):
                 result = self.run_script(script)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.state / "github-calls").read_text().splitlines(), calls)
         self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES)
 
     def test_control_alone_gets_publication_credentials_and_web_analytics(self):
@@ -148,6 +192,14 @@ class ProductionAuthorization(unittest.TestCase):
         for value in ("mock-key", "mock-secret", self.env["WEB_ANALYTICS_SITE_TOKEN"]):
             self.assertNotIn(value, result.stdout + result.stderr)
 
+    def test_only_egress_can_be_created_on_first_deploy(self):
+        result = self.run_script("deploy.sh", MISSING_WORKER=WRITES[1])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES)
+        result = self.run_script("deploy.sh", MISSING_WORKER=WRITES[-1])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.state / "writes").read_text(), "")
+
     def test_missing_composed_publication_credentials_stop_before_any_write(self):
         for variable in ("R2_S3_ACCESS_KEY_ID", "R2_S3_SECRET_ACCESS_KEY"):
             with self.subTest(variable=variable):
@@ -163,13 +215,19 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertEqual((self.state / "writes").read_text(), "")
 
     def test_missing_or_mismatched_tag_holds_the_release(self):
-        for mode in ("missing", "lightweight", "sha", "message", "read-error",
-                     "delete-during-read", "error-on-confirmation"):
+        for mode in ("missing", "lightweight", "nested-tag", "tag-name", "sha", "message",
+                     "read-error", "partial-error"):
             with self.subTest(mode=mode):
                 result = self.run_script("production-authorization.sh", mode=mode)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
         result = self.run_script("tested-bundle.sh", mode="missing")
         self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_main_must_still_match_before_migration(self):
+        result = self.run_script("deploy.sh", mode="moved-main")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("no longer main", result.stderr)
+        self.assertEqual((self.state / "writes").read_text(), "")
 
     def test_matching_tag_cannot_override_variables(self):
         for variable in ("RELEASE_SHA", "RELEASE_DIGEST"):
@@ -184,6 +242,60 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("production-authorized", result.stderr)
                 self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES[:completed])
+
+    def test_only_the_service_binding_can_reach_egress_and_its_telemetry_is_off(self):
+        root = OPS.parents[2]
+        control, egress = (tomllib.loads((root / path).read_text()) for path in (WRITES[-1], WRITES[1]))
+        for caller, relay in ((control, egress), (control["env"]["staging"], egress["env"]["staging"])):
+            self.assertFalse(relay["workers_dev"])
+            self.assertFalse(relay["preview_urls"])
+            self.assertEqual(relay["routes"], [])
+            observability = relay.get("observability", egress["observability"])
+            self.assertFalse(observability["enabled"])
+            self.assertFalse(observability["logs"]["enabled"])
+            self.assertFalse(observability["logs"]["invocation_logs"])
+            self.assertFalse(observability["traces"]["enabled"])
+            self.assertFalse(observability["issues"]["enabled"])
+            binding, = [service for service in caller["services"] if service["binding"] == "EGRESS"]
+            self.assertEqual(binding, {"binding": "EGRESS", "service": relay["name"], "entrypoint": "Egress"})
+
+    def fetch_bundle(self, mode="valid", attempt="1"):
+        (self.state / "fetch-mode").write_text(mode)
+        calls = self.state / "github-calls"
+        calls.write_text("")
+        result = subprocess.run(
+            ["bash", OPS / "fetch-tested-bundle.sh", "owner/repo", SHA, "456", attempt],
+            env=self.env | {"XDG_CACHE_HOME": str(self.state / "cache")},
+            text=True, capture_output=True,
+        )
+        return result, calls.read_text().splitlines()
+
+    def test_artifact_cache_reuses_one_verified_download(self):
+        cold, calls = self.fetch_bundle()
+        self.assertEqual(cold.returncode, 0, cold.stderr)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sum(call.endswith("/zip") for call in calls), 1)
+        archive = Path(json.loads(cold.stdout)["archive"])
+        self.assertEqual(archive.read_bytes(), ARCHIVE)
+
+        warm, calls = self.fetch_bundle()
+        self.assertEqual(warm.returncode, 0, warm.stderr)
+        self.assertEqual(warm.stdout, cold.stdout)
+        self.assertEqual(calls, [])
+
+        archive.write_bytes(b"corrupt")
+        repaired, calls = self.fetch_bundle()
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(archive.read_bytes(), ARCHIVE)
+
+    def test_pending_or_different_attempt_holds_staging(self):
+        for mode, call_count in (("running", 1), ("old-attempt", 2), ("later-attempt", 2), ("bad-digest", 3)):
+            with self.subTest(mode=mode):
+                result, calls = self.fetch_bundle(mode, attempt="2")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(calls), call_count)
+                self.assertFalse(list((self.state / "cache").rglob("receipt.json")))
 
 
 if __name__ == "__main__":

@@ -129,6 +129,17 @@ pub trait BitRead {
     fn bits_remaining(&mut self) -> usize;
     fn has_bits(&mut self) -> bool;
 
+    /// Consume complete runs of eight-bit Huffman literals where the reader
+    /// has a bounded, padded block. Other readers use ordinary symbol decode.
+    #[inline(always)]
+    fn read_byte_literals(
+        &mut self,
+        _table: &super::huffman::HuffmanTable,
+        _out: &mut [u8],
+    ) -> usize {
+        0
+    }
+
     /// Lend the decode loop a contiguous span of buffered input.
     ///
     /// `f` receives the span and returns the bit offset in `data` it stopped

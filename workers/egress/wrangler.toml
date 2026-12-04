@@ -1,0 +1,30 @@
+name = "nzb-egress"
+main = "entry.mjs"
+compatibility_date = "2026-04-01"
+workers_dev = false
+preview_urls = false
+routes = []
+
+# The private RPC receives opaque URLs which can contain credentials.
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+invocation_logs = false
+
+[observability.traces]
+enabled = false
+
+[observability.issues]
+enabled = false
+
+[build]
+cwd = "workers/egress"
+command = 'test "$WRANGLER_BUILD_PREBUILT" = 1 || worker-build --release --no-opt'
+
+[env.staging]
+name = "nzb-egress-staging"
+workers_dev = false
+preview_urls = false
+routes = []

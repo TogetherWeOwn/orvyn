@@ -6,12 +6,13 @@ In the same shell, run `export PATH="$PWD/target/lane-tools/worker-build/bin:$PA
 
 ## Local Worker
 
-Apply the D1 migrations and start the three Workers with Wrangler.
+Apply the D1 migrations and start the Workers with Wrangler.
 
 ```sh
 wrangler d1 migrations apply DB --local -c workers/control/wrangler.toml
 wrangler dev --local -c workers/control/wrangler.toml \
-  -c workers/control/wrangler.articles.toml -c workers/par2-repair/wrangler.toml
+  -c workers/control/wrangler.articles.toml -c workers/par2-repair/wrangler.toml \
+  -c workers/egress/wrangler.toml
 ```
 
 Set `API_KEY` and `CONFIG_KEY` in the ignored `workers/control/.dev.vars`
@@ -28,6 +29,7 @@ Cloudflare Access application must cover both paths.
 
 For the deterministic workerd smoke, build control with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile control`
 and repair with `worker-build workers/par2-repair --release --no-opt`.
+Build egress with `worker-build workers/egress --release --no-opt`.
 Build Articles with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile articles --out-dir articles-build --features articles-worker`.
 Run `workers/control/tests/workerd.mjs` using the command in its header. The
 smoke exercises Direct Unpack before a later RAR volume commits, PAR2
@@ -193,7 +195,7 @@ use their existing Cloudflare control-plane routes.
 ## Staging and production releases
 
 The default Wrangler targets are the existing production services. Stage with
-`--env staging` on all three configs. Provision the D1 database and two R2
+`--env staging` on all four configs. Provision the D1 database and two R2
 buckets named in those blocks. Staging uses its own Workflow, Durable Objects,
 and service bindings, with Cron disabled. For remote smoke tests, give
 staging control a separate Access-protected custom domain using
@@ -209,18 +211,27 @@ directories as the `workers-<SHA>` artifact. Every run runs the full checks;
 no run reuses another run's results or builds. The deploy job takes the
 artifact ID and digest that this run's Rust checks job recorded, confirms the
 artifact belongs to this run and commit, and downloads it by that ID, failing
-on any digest mismatch. In a checkout of that SHA,
-download the artifact into `workers/` from that run by its artifact ID, and
-record its SHA-256 digest from the artifact listing. With Wrangler 4.169.0,
-use the same builds for staging:
+on any digest mismatch. In a checkout of that SHA, use the completed run and
+the attempt that built the bundle. Give the staging caller a read-only token
+with Actions access (the job's `GITHUB_TOKEN` when running in Actions). With Wrangler 4.169.0:
 
 ```sh
+receipt=$(bash .github/workflows/ops/fetch-tested-bundle.sh "$REPO" "$SHA" "$RUN_ID" "$BUILD_ATTEMPT")
+unzip -oq "$(jq -er .archive <<< "$receipt")" -d workers
+jq -er .digest <<< "$receipt"
 export WRANGLER_BUILD_PREBUILT=1
 wrangler d1 migrations apply DB --remote --env staging -c workers/control/wrangler.toml
+wrangler deploy --env staging -c workers/egress/wrangler.toml
 wrangler deploy --env staging --keep-vars -c workers/control/wrangler.articles.toml
 wrangler deploy --env staging --keep-vars -c workers/par2-repair/wrangler.toml
 wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/control/wrangler.toml
 ```
+
+The receipt and digest-checked archive are cached under `${XDG_CACHE_HOME:-$HOME/.cache}`
+by repository, SHA, run, and build attempt. The first fetch reads the attempt
+and artifact metadata and downloads one archive. Reuse before expiry makes
+zero GitHub requests. For a pending run, use the workflow completion
+notification and then fetch the tested bundle.
 
 From a staging Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
@@ -252,7 +263,8 @@ git push origin refs/tags/production-authorized
 
 Rerun the **Check production release SHA** job and its dependents in the
 original push run. That rerun keeps the Rust job's outputs and deploys the
-staged bundle. A rerun of the Rust job that uploads bytes with a different
+staged bundle. Use the workflow completion notification to verify the result.
+A rerun of the Rust job that uploads bytes with a different
 digest requires fresh staging and authorization.
 
 To revoke authorization, delete the remote tag first with
@@ -279,16 +291,27 @@ HTML errors each contain one beacon, the browser can POST to the
 collector, and a Worker-generated error shows the ID from `X-Request-ID`.
 
 **Deploy production** waits for Rust checks and release authorization. It
-rechecks the tag while verifying the tested bundle, checks the tip of `main`
-before migrations, and checks the tag again immediately before applying
-migrations and before each Worker deploy. The job records the current
+rechecks the tag while verifying the tested bundle and immediately before each
+Worker deploy. Before migrations, it checks the live tag and the tip of `main`
+in one GraphQL request. The workflow uses its own `GITHUB_TOKEN` for these
+reads and the artifact metadata check. The job records the current
 versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
-articles, PAR2, and control in that order. The workflow summary records the
+egress, articles, PAR2, and control in that order. The workflow summary records the
 revision, attempt, and verified serving version of each Worker. Each Worker
 version carries the full Git SHA and a link back to the run. A first proof
 against the existing deployment should use an approved operations-only
 revision. Follow the production hostname and Worker Issues for 30 minutes
 after release and record the run and observed health.
+
+Control traces include the `EGRESS` service's `send` RPC method. Opaque integration
+URLs and S3 requests travel in the RPC argument. The egress Worker fetches them
+with logs, traces and Issues disabled and has no public route or preview URL.
+Outbound transport errors use a fixed message because platform errors can
+contain the destination URL.
+Keep that configuration on every environment. Verify changes with a synthetic
+URL carrying distinct path and query canaries. Check delivery at the fixture
+origin, then inspect the complete Control trace for the RPC span and search all
+span attributes for both canaries. The egress Worker should emit no spans.
 
 ### Release proof harness
 
@@ -312,7 +335,7 @@ changes anything:
 
 - the target URL is a custom domain of that environment's control Worker, and
   that Worker's live D1 and R2 bindings are the ones the run reads and audits;
-- all three Workers serve 100% of `$SHA`;
+- all four Workers serve 100% of `$SHA`;
 - the queue is idle;
 - no integrations, history limit or transfer quota are configured.
 

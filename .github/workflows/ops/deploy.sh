@@ -19,12 +19,15 @@ export WRANGLER_BUILD_PREBUILT=1
 
 wrangler=(npm exec --offline --yes --package=wrangler@4.169.0 -- wrangler)
 control=workers/control/wrangler.toml
-configs=(workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
+egress=workers/egress/wrangler.toml
+configs=("$egress" workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 authorization="$(dirname "$0")/production-authorization.sh"
 # Add control-only bindings to the exact version being deployed.
 secrets=$(umask 077 && mktemp)
-trap 'rm -f -- "$secrets"' EXIT
+status_error=
+trap 'rm -f -- "$secrets" "${status_error:-}"' EXIT
+status_error=$(mktemp)
 # jq reads them from its environment, so they never appear in a process's arguments.
 R2_S3_ACCESS_KEY_ID="$compose_s3_access_key_id" R2_S3_SECRET_ACCESS_KEY="$compose_s3_secret_access_key" \
   WEB_ANALYTICS_SITE_TOKEN="$rum_site_token" \
@@ -40,23 +43,24 @@ test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 # Validate all bundles and collect rollback versions before touching D1.
 for config in "${configs[@]}"; do
   "${wrangler[@]}" deploy --config "$config" --dry-run
-  previous=$("${wrangler[@]}" deployments status --config "$config" --json |
-    jq -er '.versions | map("\(.version_id) (\(.percentage)%)") | select(length > 0) | join(", ")')
+  if status=$("${wrangler[@]}" deployments status --config "$config" --json 2>"$status_error"); then
+    previous=$(jq -er '.versions | map("\(.version_id) (\(.percentage)%)") | select(length > 0) | join(", ")' <<< "$status")
+  elif [[ $config == "$egress" && $(<"$status_error") == *"This Worker does not exist on your account. [code: 10007]"* ]]; then
+    previous="none (first deploy)"
+  else
+    cat "$status_error" >&2
+    exit 1
+  fi
   printf -- '- Previous versions for %s · %s\n' "$config" "$previous" >> "$GITHUB_STEP_SUMMARY"
 done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$GITHUB_STEP_SUMMARY"
 
-if ! main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) ||
-   [[ $main_sha != "$GITHUB_SHA" ]]; then
-  echo "::error::The approved revision is no longer main"
-  exit 1
-fi
-bash "$authorization"
+CHECK_MAIN=true bash "$authorization"
 "${wrangler[@]}" d1 migrations apply DB --config "$control" --remote
 printf -- '- D1 migrations applied or already current\n' >> "$GITHUB_STEP_SUMMARY"
 
-# Update both service bindings before the public control Worker.
+# Update the service-only Workers before the public control Worker.
 for config in "${configs[@]}"; do
   extra=()
   if [[ $config == "$control" ]]; then

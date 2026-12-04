@@ -844,6 +844,7 @@ impl LzDecoder {
 
         let mut literals = [0; 256];
         let mut literal_count = 0;
+        let byte_literals = nc_table.has_byte_literals();
         while *output_size < decode_limit && reader.position() < block_end_pos {
             if !reader.has_bits() {
                 break;
@@ -855,6 +856,30 @@ impl LzDecoder {
                 self.window.put_bytes(&literals[..literal_count]);
                 literal_count = 0;
                 self.flush_stream_output(writer)?;
+            }
+
+            if byte_literals {
+                let until_flush = self
+                    .flush_at
+                    .saturating_sub(self.window.total_written() + literal_count as u64);
+                let room = ((literals.len() - literal_count) as u64)
+                    .min(decode_limit - *output_size)
+                    .min(until_flush)
+                    .min((block_end_pos - reader.position()) >> 3)
+                    as usize;
+                let read = reader.read_byte_literals(
+                    &nc_table,
+                    &mut literals[literal_count..literal_count + room],
+                );
+                if read != 0 {
+                    literal_count += read;
+                    *output_size += read as u64;
+                    if literal_count == literals.len() {
+                        self.window.put_bytes(&literals);
+                        literal_count = 0;
+                    }
+                    continue;
+                }
             }
 
             let sym = match nc_table.decode(reader) {

@@ -48,6 +48,70 @@ const MAX_NUM_SYMBOLS: usize = HUFF_NC;
 /// Maximum quick decode table size.
 const MAX_QUICK_ENTRIES: usize = 1 << MAX_QUICK_BITS;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[derive(Clone, Copy)]
+pub(super) struct LiteralRanges {
+    first: u8,
+    last: u8,
+    split: u8,
+    before: u8,
+    after: u8,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl LiteralRanges {
+    fn new(quick: &[u16; MAX_QUICK_ENTRIES], start: usize, end: usize) -> Option<Self> {
+        let first = u8::try_from(start).ok()?;
+        let before = u8::try_from(byte_literal(quick, first))
+            .ok()?
+            .wrapping_sub(first);
+        let mut second = None;
+        let mut last = start;
+        for code in start + 1..end.min(256) {
+            let code = code as u8;
+            let Ok(literal) = u8::try_from(byte_literal(quick, code)) else {
+                break;
+            };
+            let offset = literal.wrapping_sub(code);
+            match second {
+                Some((_, after)) if after != offset => break,
+                None if before != offset => second = Some((code, offset)),
+                _ => {}
+            }
+            last = usize::from(code);
+        }
+        let (split, after) = second.unwrap_or((first, before));
+        (last + 1 - start >= 224).then_some(Self {
+            first,
+            last: last as u8,
+            split,
+            before,
+            after,
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn decode(self, input: std::arch::wasm32::v128) -> (std::arch::wasm32::v128, usize) {
+        use std::arch::wasm32::*;
+
+        let above = u8x16_ge(input, u8x16_splat(self.first));
+        let below = u8x16_le(input, u8x16_splat(self.last));
+        let invalid = !u8x16_bitmask(v128_and(above, below));
+        let first_invalid = invalid.trailing_zeros() as usize;
+        let offsets = v128_bitselect(
+            u8x16_splat(self.after),
+            u8x16_splat(self.before),
+            u8x16_ge(input, u8x16_splat(self.split)),
+        );
+        (u8x16_add(input, offsets), first_invalid)
+    }
+}
+
+#[inline(always)]
+fn byte_literal(quick: &[u16; MAX_QUICK_ENTRIES], code: u8) -> u16 {
+    quick[usize::from(code) << (MAX_QUICK_BITS - 8)].wrapping_sub(8 << QUICK_SYMBOL_BITS)
+}
+
 /// A Huffman decoding table using RAR's sorted-threshold scheme.
 #[derive(Clone)]
 ///
@@ -73,6 +137,9 @@ pub struct HuffmanTable {
 
     /// Number of quick lookup bits (6 for small tables, 11 for NC).
     quick_bits: u8,
+    byte_literal_runs: bool,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    literal_ranges: Option<LiteralRanges>,
 
     /// Maximum code length in the table.
     max_length: u8,
@@ -120,6 +187,9 @@ impl HuffmanTable {
                 decode_num: [0; MAX_NUM_SYMBOLS],
                 quick: [0; MAX_QUICK_ENTRIES],
                 quick_bits,
+                byte_literal_runs: false,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                literal_ranges: None,
                 max_length: 0,
                 num_symbols,
             });
@@ -150,34 +220,68 @@ impl HuffmanTable {
         }
 
         let mut quick = [0u16; MAX_QUICK_ENTRIES];
-        let mut bits = 1;
-        for (code, entry) in quick[..1 << quick_bits].iter_mut().enumerate() {
-            let bit_field = (code as u32) << (16 - quick_bits);
-            while bits <= usize::from(quick_bits) && bit_field >= decode_len[bits] {
-                bits += 1;
+        let quick_limit = 1 << quick_bits;
+        let mut first = 0;
+        for bits in 1..=usize::from(quick_bits) {
+            let end = ((decode_len[bits] >> (16 - quick_bits)) as usize).min(quick_limit);
+            let span = 1 << (usize::from(quick_bits) - bits);
+            let mut symbol = decode_pos[bits] as usize;
+            while first < end {
+                let value = if symbol < num_symbols {
+                    decode_num[symbol]
+                } else {
+                    0
+                };
+                quick[first..first + span].fill((bits as u16) << QUICK_SYMBOL_BITS | value);
+                first += span;
+                symbol += 1;
             }
-            if bits > usize::from(quick_bits) {
-                break;
-            }
-            let dist = bit_field.wrapping_sub(decode_len[bits - 1]) >> (16 - bits);
-            let pos = (decode_pos[bits] + dist) as usize;
-            let symbol = if pos < num_symbols {
-                decode_num[pos]
-            } else {
-                0
-            };
-            *entry = (bits as u16) << QUICK_SYMBOL_BITS | symbol;
         }
 
+        let byte_literal_runs = num_symbols == HUFF_NC && length_count[8] >= 192;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let literal_ranges = byte_literal_runs
+            .then(|| {
+                LiteralRanges::new(
+                    &quick,
+                    (decode_len[7] >> 8) as usize,
+                    (decode_len[8] >> 8) as usize,
+                )
+            })
+            .flatten();
         Ok(Self {
             decode_len,
             decode_pos,
             decode_num,
             quick,
             quick_bits,
+            byte_literal_runs,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            literal_ranges,
             max_length,
             num_symbols,
         })
+    }
+
+    #[inline(always)]
+    pub(super) fn has_byte_literals(&self) -> bool {
+        self.byte_literal_runs
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    pub(super) fn literal_ranges(&self) -> Option<LiteralRanges> {
+        self.literal_ranges
+    }
+
+    /// Decode four consecutive eight-bit literals from their left-aligned
+    /// codes. Subtracting the length field leaves the byte for valid
+    /// literals and a value above 255 for every other quick-table entry.
+    #[inline(always)]
+    pub(super) fn literal_quad(&self, word: u32) -> Option<[u8; 4]> {
+        let [a, b, c, d] = word.to_be_bytes();
+        let get = |code| byte_literal(&self.quick, code);
+        let (a, b, c, d) = (get(a), get(b), get(c), get(d));
+        ((a | b | c | d) <= u16::from(u8::MAX)).then_some([a as u8, b as u8, c as u8, d as u8])
     }
 
     #[inline(always)]

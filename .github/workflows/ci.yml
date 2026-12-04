@@ -148,13 +148,14 @@ jobs:
           # Article module budget: 1 MiB (revised from 1,000,000 B; hybrid post-quantum TLS adds ~25 KB).
           test "$(wc -c < workers/control/articles-build/index_bg.wasm)" -le 1048576
           worker-build workers/par2-repair --release --no-opt
+          worker-build workers/egress --release --no-opt
       - name: Run queue, archive, and integration smoke tests
         run: |
           # shellcheck disable=SC2016
           npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
       - name: Save tested Worker builds
         id: save
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: workers-${{ github.sha }}
@@ -165,6 +166,7 @@ jobs:
             workers/control/ui/app.js
             workers/control/ui/es.json
             workers/par2-repair/build/
+            workers/egress/build/
           if-no-files-found: error
           retention-days: 7
 

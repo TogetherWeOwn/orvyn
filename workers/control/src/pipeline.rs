@@ -1880,7 +1880,7 @@ impl Pipeline {
                         current = config::current(&self.env, context.db).await?;
                         s3 = S3Store::new(
                             external.config().map_err(storage_error)?,
-                            WorkerHttp(crate::outbound::Client::new(&current)),
+                            WorkerHttp(crate::outbound::Client::new(&self.env, &current)),
                         );
                         Destination::ExternalS3(&s3)
                     }

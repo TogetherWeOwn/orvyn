@@ -1,4 +1,4 @@
-// Run after building all three Rust Workers with worker-build 0.9 and +simd128:
+// Run after building the Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 import assert from "node:assert/strict";
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
@@ -13,6 +13,7 @@ await import("./queue-handover.mjs");
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
 const repair = new URL("../../par2-repair/", import.meta.url);
+const egress = new URL("../../egress/", import.meta.url);
 const fixture = new URL("../../../crates/", import.meta.url);
 const read = (base, path) => readFile(new URL(path, base));
 
@@ -743,6 +744,8 @@ async function outbound(request) {
     return new Response(index([url.pathname === "/feed.nzb" ? "feed" : "plain"]));
   }
   if (url.hostname === "hooks.example.net") {
+    assert.equal(url.pathname, `/events/${webhookPathCanary}`);
+    assert.equal(url.searchParams.get("key"), webhookQueryCanary);
     const body = await request.text();
     notifications.push([request.headers.get("idempotency-key"), JSON.parse(body),
       request.headers.get("x-webhook-signature"), body]);
@@ -898,7 +901,10 @@ const controlModules = [
   ...await modules(root, "entry.mjs"),
 ];
 const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
+const webhookPathCanary = randomBytes(16).toString("hex");
+const webhookQueryCanary = randomBytes(16).toString("hex");
 const logCanaries = [
+  webhookPathCanary, webhookQueryCanary,
   syntheticSecret, key, configKey, validAssertion, analyticsToken, composeSecret,
   inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
 ];
@@ -906,6 +912,7 @@ const observations = [];
 const composeProbeErrors = [];
 let secretLogged = false;
 const rumToken = "0123456789abcdef0123456789abcdef";
+const egressBinding = { name: "egress", entrypoint: "Egress" };
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
@@ -940,6 +947,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
       serviceBindings: {
         ARTICLES: articles,
+        EGRESS: egressBinding,
         PAR2: async (request) => {
           par2Requests.push(new URL(request.url).pathname);
           assert.match(request.headers.get("x-request-id"), /^j-[a-f\d]{20}$/);
@@ -962,6 +970,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         }),
       },
       d1Databases: { DB: "smoke-db" }, outboundService: outbound,
+      serviceBindings: { EGRESS: egressBinding },
     },
     {
       name: "provider-controls", compatibilityDate: "2026-04-01",
@@ -989,6 +998,11 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       name: "repair", compatibilityDate: "2026-04-01",
       r2Buckets: { STAGING: "staging", COMPLETED: "completed" },
       modules: await modules(repair, "build/index.js"),
+    },
+    {
+      name: "egress", compatibilityDate: "2026-04-01",
+      modules: await modules(egress, "entry.mjs"),
+      outboundService: outbound,
     },
   ],
 }));
@@ -2059,10 +2073,23 @@ try {
     search: "TITLED", nzo_ids: `${low},${moved}` };
   const filteredQueue = (await arr("queue", queueFilters)).queue;
   assert.equal(filteredQueue.noofslots, 1);
+  assert.equal(filteredQueue.noofslots_total, 3);
   assert.equal(filteredQueue.slots[0].nzo_id, low);
   assert.equal(filteredQueue.slots[0].index, 1);
+  const pastEnd = (await arr("queue", { ...queueFilters, start: 1, limit: 1 })).queue;
+  assert.deepEqual(pastEnd.slots, []);
+  assert.equal(pastEnd.noofslots, 1);
+  assert.equal(pastEnd.noofslots_total, 3);
+  assert.equal(pastEnd.mb, filteredQueue.mb);
+  assert.equal(pastEnd.mbleft, filteredQueue.mbleft);
+  const noMatches = (await arr("queue", { category: "unmatched" })).queue;
+  assert.deepEqual(noMatches.slots, []);
+  assert.equal(noMatches.noofslots, 0);
+  assert.equal(noMatches.noofslots_total, 3);
+  assert.equal(Number(noMatches.mb), 0);
   const sortedQueue = (await arr("queue", { sort: "name", direction: "desc", limit: 1 })).queue;
   assert.equal(sortedQueue.noofslots, 3);
+  assert.equal(sortedQueue.noofslots_total, 3);
   assert.equal(sortedQueue.slots[0].nzo_id, low);
   const dashboardPage = await api("/api/jobs?queue_search=Moving&queue_limit=1&history_limit=25");
   assert.equal(dashboardPage.queue_total, 1);
@@ -2539,6 +2566,11 @@ try {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   assert.equal((await api("/api/speedlimit")).paused, false);
   assert.equal((await api("/api?mode=status")).status.paused, true);
+  const manuallyPaused = (await arr("queue")).queue;
+  assert.equal(manuallyPaused.paused, true);
+  assert.equal(manuallyPaused.status, "Paused");
+  assert.equal(Number(manuallyPaused.speedlimit), 50);
+  assert.equal(Number(manuallyPaused.speedlimit_abs), 256);
   settings.bandwidth_schedules.push({ ...allDay, action: "throttle", bytes_per_second: 128 * 1024 });
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   assert.equal((await api("/api/jobs")).bandwidth.schedule, "throttle");
@@ -2591,11 +2623,12 @@ try {
   const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
   settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
   const signingSecret = randomBytes(32).toString("base64url");
+  const hookUrl = `https://hooks.example.net/events/${webhookPathCanary}?key=${webhookQueryCanary}`;
   settings.webhooks = [
-    { name: "finished", url: "https://hooks.example.net/events", events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
-    { name: "failed", url: "https://hooks.example.net/events", events: ["failed"], secret: signingSecret },
-    { name: "tv-only", url: "https://hooks.example.net/events", events: ["completed"], categories: ["tv"], secret: signingSecret },
-    { name: "muted", url: "https://hooks.example.net/events", events: ["completed"], enabled: false, secret: signingSecret },
+    { name: "finished", url: hookUrl, events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
+    { name: "failed", url: hookUrl, events: ["failed"], secret: signingSecret },
+    { name: "tv-only", url: hookUrl, events: ["completed"], categories: ["tv"], secret: signingSecret },
+    { name: "muted", url: hookUrl, events: ["completed"], enabled: false, secret: signingSecret },
   ];
   for (const [change, message] of [
     [(config) => { config.feeds[0].filters[0].title_pattern = "["; }, /regular expression/],

@@ -394,8 +394,9 @@ pub(crate) fn source_job_id(source: &str, item: &[u8]) -> String {
     )
 }
 
-async fn preview_feed(settings: &Settings, feed: &Feed) -> Result<Value> {
-    let (items, unavailable_sources) = fetch_feed(outbound::Client::new(settings), feed).await?;
+async fn preview_feed(env: &Env, settings: &Settings, feed: &Feed) -> Result<Value> {
+    let (items, unavailable_sources) =
+        fetch_feed(outbound::Client::new(env, settings), feed).await?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
     let entries: Vec<_> = items
@@ -477,7 +478,7 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
     };
     let key = feed_id(feed);
     match path {
-        "/api/feeds/preview" => match preview_feed(&settings, feed).await {
+        "/api/feeds/preview" => match preview_feed(env, &settings, feed).await {
             Ok(preview) => Response::from_json(&preview),
             Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
         },
@@ -512,7 +513,8 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
             if input.id.len() != 43 {
                 return failure("Select an entry from the saved feed preview", 400);
             }
-            let Ok((items, _)) = fetch_feed(outbound::Client::new(&settings), feed).await else {
+            let Ok((items, _)) = fetch_feed(outbound::Client::new(env, &settings), feed).await
+            else {
                 return failure("Could not read the saved RSS or Atom feed", 502);
             };
             let Some(item) = items
@@ -522,8 +524,11 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
             else {
                 return failure("Entry is no longer in the feed preview", 404);
             };
-            let Ok((filename, bytes)) =
-                timed(fetch_index(outbound::Client::new(&settings), &item.link)).await
+            let Ok((filename, bytes)) = timed(fetch_index(
+                outbound::Client::new(env, &settings),
+                &item.link,
+            ))
+            .await
             else {
                 return failure("Could not download the selected NZB", 502);
             };
@@ -572,12 +577,13 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
 
 async fn poll_feed(
     queue: &QueueCoordinator,
+    env: &Env,
     db: &Db,
     settings: &Settings,
     feed: &Feed,
 ) -> Result<()> {
     let feed_id = feed_id(feed);
-    let (items, _) = fetch_feed(outbound::Client::new(settings), feed).await?;
+    let (items, _) = fetch_feed(outbound::Client::new(env, settings), feed).await?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
     let mut fetched = 0;
@@ -616,8 +622,11 @@ async fn poll_feed(
             continue;
         };
         fetched += 1;
-        let Ok((filename, bytes)) =
-            timed(fetch_index(outbound::Client::new(settings), &item.link)).await
+        let Ok((filename, bytes)) = timed(fetch_index(
+            outbound::Client::new(env, settings),
+            &item.link,
+        ))
+        .await
         else {
             continue;
         };
@@ -720,7 +729,7 @@ pub async fn poll(
         .feeds
         .iter()
         .filter(|feed| feed.enabled)
-        .map(|feed| poll_feed(queue, db, settings, feed));
+        .map(|feed| poll_feed(queue, env, db, settings, feed));
     let results: Vec<_> = stream::iter(work).buffer_unordered(2).collect().await;
     let failed = results.iter().filter(|result| result.is_err()).count();
     if failed > 0 {
@@ -769,7 +778,7 @@ pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
             .await?
             .is_some());
     };
-    let delivered = send_notification(env, db, outbound::Client::new(settings), &next)
+    let delivered = send_notification(env, db, outbound::Client::new(env, settings), &next)
         .await
         .unwrap_or(false);
     let attempts = next.attempts + 1;
