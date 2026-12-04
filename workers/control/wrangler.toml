@@ -16,7 +16,7 @@ invocation_logs = false
 
 [observability.traces]
 enabled = true
-head_sampling_rate = 1.0
+head_sampling_rate = 0.05
 
 [observability.issues]
 enabled = true
@@ -189,6 +189,22 @@ entrypoint = "Egress"
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics_staging"
+
+[env.staging.observability]
+enabled = true
+head_sampling_rate = 1.0
+redact_query_string = true
+
+[env.staging.observability.logs]
+enabled = true
+invocation_logs = false
+
+[env.staging.observability.traces]
+enabled = true
+head_sampling_rate = 1.0
+
+[env.staging.observability.issues]
+enabled = true
 
 [assets]
 directory = "./ui"
