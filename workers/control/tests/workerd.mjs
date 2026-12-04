@@ -3435,7 +3435,11 @@ try {
   const caseOutputs = (await bucket.list({ prefix: `tv/Case alias archive-${caseAlias}/` })).objects.map(({ key }) => key);
   assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
-  assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
+  const firstFile = earlyReceipt.first_file;
+  assert.ok(Number.isInteger(firstFile?.last_volume_landed_ms), JSON.stringify(earlyReceipt));
+  assert.equal(firstFile.published_ms - firstFile.last_volume_landed_ms, firstFile.latency_ms);
+  assert.equal(firstFile.latency_ms, earlyReceipt.first_file_lag_ms);
+  assert.ok(firstFile.latency_ms >= 0 && firstFile.latency_ms <= 10_000, JSON.stringify(earlyReceipt));
   assert.equal(earlyReceipt.stages.fetch.steps, 4, "each archive and index uses one fetch step");
   assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 5, JSON.stringify(earlyReceipt));
   // The pipeline announces its exit, so the job finishes without waiting for a queue tick.

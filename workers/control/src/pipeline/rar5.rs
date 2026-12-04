@@ -240,7 +240,7 @@ impl Pipeline {
                                     return Ok(false);
                                 };
                                 if let Some(destination) = &mut catalog.destination {
-                                    destination.landed = last_landed(&archive);
+                                    destination.landed = archive.last_volume_landed_ms();
                                 }
                             }
                             context.write_checkpoint(&catalog_scope, catalog).await?;
@@ -556,16 +556,8 @@ async fn direct_output(
         key,
         root,
         large_parts: true,
-        landed: last_landed(archive),
+        landed: archive.last_volume_landed_ms(),
     }))
-}
-
-fn last_landed(archive: &Archive) -> Option<u64> {
-    archive
-        .volumes
-        .iter()
-        .filter_map(|volume| volume.landed_ms)
-        .max()
 }
 
 fn archive_path(prefix: &str, path: &str) -> String {

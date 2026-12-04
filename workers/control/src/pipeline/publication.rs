@@ -306,14 +306,7 @@ impl Pipeline {
         archive: &Archive,
         completed: &[String],
     ) -> Result<String> {
-        crate::meter::inputs_landed(
-            archive
-                .volumes
-                .iter()
-                .map(|volume| volume.landed_ms)
-                .max()
-                .flatten(),
-        );
+        crate::meter::inputs_landed(archive.last_volume_landed_ms());
         {
             let job = context
                 .db
