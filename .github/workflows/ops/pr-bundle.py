@@ -13,11 +13,11 @@ FULL_JOBS = {
     "Full suite / Native Rust",
     "Full suite / WebAssembly build and lint",
     "Full suite / WebAssembly tests",
-    "Full suite / Control and archive / Build Worker component",
+    "Full suite / Control / Build Worker component",
+    "Full suite / Archive / Build Worker component",
     "Full suite / Articles, PAR2 and egress / Build Worker component",
-    "Full suite / Worker smoke and bundle",
 }
-BUNDLE_JOB = "Full suite / Worker smoke and bundle"
+BUNDLE_STEPS = {"Run workerd smoke", "Save tested Worker builds"}
 
 
 def api(endpoint):
@@ -65,10 +65,9 @@ def complete_attempt(run):
     jobs = api(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=30")["jobs"]
     passed = {job["name"]: job for job in jobs
               if job["run_attempt"] == attempt and job["conclusion"] == "success"}
-    return FULL_JOBS <= passed.keys() and any(
-        step["name"] == "Save tested Worker builds" and step["conclusion"] == "success"
-        for step in passed[BUNDLE_JOB]["steps"]
-    )
+    return FULL_JOBS <= passed.keys() and BUNDLE_STEPS <= {
+        step["name"] for step in passed["Rust checks"]["steps"] if step["conclusion"] == "success"
+    }
 
 
 def valid_artifact(artifact, name, run, repo_id):
