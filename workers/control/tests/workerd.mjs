@@ -913,11 +913,13 @@ const logCanaries = [
 const observations = [];
 const composeProbeErrors = [];
 let secretLogged = false;
+let dashboardAssetBindingFailed = false;
 const rumToken = "0".repeat(31) + "f";
 const egressBinding = { name: "egress", entrypoint: "Egress" };
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
+    dashboardAssetBindingFailed ||= message.includes("Dashboard asset binding failed");
     if (/\bref: '[\da-f-]/i.test(message) || /\bref: '[jr]-/.test(message)) observations.push(message);
     if (message.includes("R2 compose probe cleanup failed")) composeProbeErrors.push(message);
   },
@@ -1363,6 +1365,7 @@ try {
   assert.equal(stylesheet.status, 200);
   assert.match(stylesheet.headers.get("content-type"), /^text\/css/);
   assert.match((await request("/app.js")).headers.get("content-type"), /^text\/javascript/);
+  assert.equal(dashboardAssetBindingFailed, false, "dashboard assets were served from the binding");
   assert.equal(jwksRequests, 1, "valid key is cached and unknown keys are rate-limited");
   assert.equal((await request("/api?mode=version")).status, 401);
   assert.equal((await request(`/api?mode=version&apikey=${key}`)).status, 200);

@@ -261,7 +261,10 @@ async function openSettings() {
       content.hidden = false;
       loading.hidden = true;
     } catch {
-      if (current === generation) loading.textContent = t("Could not load settings. Reload the page to try again.");
+      if (current === generation) {
+        loading.textContent = "Could not load settings. Reload the page to try again.";
+        localize(loading, true);
+      }
       return;
     }
   }
@@ -277,8 +280,10 @@ function lock() {
   pendingSettings = undefined;
   settingsPanel?.reset();
   byId("settings-content").hidden = true;
-  byId("settings-loading").hidden = false;
-  byId("settings-loading").textContent = t("Loading…");
+  const loading = byId("settings-loading");
+  loading.hidden = false;
+  loading.textContent = "Loading…";
+  localize(loading, true);
   warningsRequest += 1;
   warningsUpdated = 0;
   add.reset();
