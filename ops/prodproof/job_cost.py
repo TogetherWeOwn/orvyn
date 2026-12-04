@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Read Cloudflare analytics and emit list-price job costs grouped by serving release."""
+
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cloud
+import deployment
+
+MINUTE = 60_000
+DAY = 24 * 60 * MINUTE
+LIMIT = 10_000
+PRICES = {
+    "cpu": {"workerCpuMs": 0.02},
+    "requests": {"workerRequests": 0.30},
+    "durableObjects": {"doRequests": 0.15, "doActiveGbSeconds": 12.50,
+                       "doSqlRowsRead": 0.001, "doSqlRowsWritten": 1.00,
+                       "doKvReadUnits": 0.20, "doKvWriteUnits": 1.00, "doKvDeletes": 1.00},
+    "r2ClassA": {"r2ClassA": 4.50},
+    "r2ClassB": {"r2ClassB": 0.36},
+    "d1": {"d1RowsRead": 0.001, "d1RowsWritten": 1.00},
+}
+R2_A = set("""ListBuckets PutBucket ListObjects PutObject CopyObject CompleteMultipartUpload
+    CreateMultipartUpload LifecycleStorageTierTransition ListMultipartUploads UploadPart UploadPartCopy
+    ListParts PutBucketEncryption PutBucketCors PutBucketLifecycleConfiguration""".split())
+R2_B = set("""HeadBucket HeadObject GetObject UsageSummary GetBucketEncryption GetBucketLocation
+    GetBucketCors GetBucketLifecycleConfiguration""".split())
+R2_FREE = {"DeleteObject", "DeleteObjects", "DeleteBucket", "AbortMultipartUpload"}
+
+QUERIES = {
+    "worker": ("workersInvocationsAdaptive", "scriptName_in:$n", "scriptName",
+               "requests cpuTimeUs errors"),
+    "doTime": ("durableObjectsPeriodicGroups", "namespaceId_in:$n", "namespaceId",
+               "cpuTime activeTime rowsRead rowsWritten storageReadUnits storageWriteUnits storageDeletes"),
+    "doCalls": ("durableObjectsInvocationsAdaptiveGroups", "namespaceId_in:$n", "namespaceId",
+                "requests"),
+    "r2": ("r2OperationsAdaptiveGroups", "bucketName_in:$n", "actionType", "requests"),
+    "d1": ("d1AnalyticsAdaptiveGroups", "databaseId_in:$n", "databaseId",
+           "readQueries writeQueries rowsRead rowsWritten"),
+}
+
+
+def parse_time(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("time requires a UTC offset")
+    return int(dt.timestamp() * 1000)
+
+
+def timestamp(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc)
+
+
+def iso(ms):
+    return timestamp(ms).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class Analytics:
+    def __init__(self, account, token):
+        if not re.fullmatch(r"[a-f0-9]{32}", account):
+            raise ValueError("invalid Cloudflare account ID")
+        self.account = account
+        self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    def fetch(self, path, body=None, headers=None):
+        _, _, data = cloud.request(cloud.API + path, "GET" if body is None else "POST",
+                                   body, self.headers | (headers or {}), retry=True)
+        return json.loads(data)
+
+    def rest(self, path):
+        payload = self.fetch(f"/accounts/{self.account}{path}")
+        if not payload.get("success"):
+            raise ValueError("Cloudflare REST request failed")
+        return payload["result"]
+
+    def pages(self, path, key):
+        for page in range(1, cloud.MAX_PAGES + 1):
+            payload = self.fetch(f"/accounts/{self.account}{path}?per_page=100&page={page}")
+            if not payload.get("success"):
+                raise ValueError("Cloudflare history request failed")
+            items = payload["result"][key]
+            yield from items
+            if len(items) < 100:
+                return
+        raise ValueError("Cloudflare history exceeded the page limit")
+
+    def jobs(self, dataset, start, end):
+        if not re.fullmatch(r"[A-Za-z0-9_]+", dataset):
+            raise ValueError("invalid receipt dataset")
+        lo, hi = (timestamp(t).strftime("%Y-%m-%d %H:%M:%S") for t in (start, end))
+        sql = f"""SELECT index1 AS job, blob2 AS state, double1 AS started, double2 AS finished,
+            double4 AS decoded, double12 AS extracted, double19 AS attempt, _sample_interval AS weight
+            FROM {dataset} WHERE blob1 = 'job' AND blob3 = 'job-receipt/v1'
+            AND timestamp >= toDateTime('{lo}') AND timestamp < toDateTime('{hi}')
+            ORDER BY finished LIMIT {LIMIT} FORMAT JSON"""
+        result = self.fetch(f"/accounts/{self.account}/analytics_engine/sql", sql.encode(),
+                            {"Content-Type": "text/plain"})
+        rows = result["data"]
+        if len(rows) == LIMIT:
+            raise ValueError("job receipt query reached its row limit")
+        return rows
+
+    def usage(self, kind, names, start, end):
+        source, names_filter, dimension, sums = QUERIES[kind]
+        field = "datetimeMinute" if kind == "doTime" else "datetime"
+        query = f"""query($a:String!,$s:Time!,$e:Time!,$n:[String!]){{viewer{{
+            accounts(filter:{{accountTag:$a}}){{{source}(limit:{LIMIT},
+            filter:{{{field}_geq:$s,{field}_lt:$e,{names_filter}}}){{
+            dimensions{{datetimeMinute {dimension}}} sum{{{sums}}}}}}}}}}}"""
+        result = self.fetch("/graphql", {"query": query, "variables": {
+            "a": self.account, "s": iso(start), "e": iso(end), "n": names,
+        }})
+        accounts = (result.get("data") or {}).get("viewer", {}).get("accounts", [])
+        if result.get("errors") or len(accounts) != 1:
+            raise ValueError(f"{source} unavailable")
+        rows = accounts[0][source]
+        if len(rows) < LIMIT:
+            return rows
+        mid = ((start + end) // 2 // MINUTE) * MINUTE
+        if mid <= start:
+            raise ValueError(f"{source} reached its row limit in one minute")
+        return self.usage(kind, names, start, mid) + self.usage(kind, names, mid, end)
+
+
+def deploy_history(api, script, start):
+    path = f"/workers/scripts/{quote(script, safe='')}"
+    tags = {}
+    events = []
+    for item in api.pages(path + "/deployments", "deployments"):
+        at = parse_time(item["created_on"])
+        versions = item["versions"]
+        sha = None
+        if len(versions) == 1 and versions[0]["percentage"] == 100:
+            version = versions[0]["version_id"]
+            if version not in tags:
+                detail = api.rest(f"{path}/versions/{quote(version, safe='')}")
+                tags[version] = (detail.get("annotations") or {}).get("workers/tag")
+            tag = tags[version]
+            if isinstance(tag, str) and re.fullmatch(r"[0-9a-f]{40}", tag):
+                sha = tag
+        events.append((at, sha))
+        if at <= start:
+            break
+    return events
+
+
+def release_intervals(histories, start, end):
+    """Keep cutovers and split deployments as gaps in release attribution."""
+    active = [None] * len(histories)
+    changes = sorted((at, i, sha) for i, history in enumerate(histories) for at, sha in history if at < end)
+    intervals = [(start, None)]
+    for at, i, sha in changes:
+        active[i] = sha
+        common = active[0] if all(tag == active[0] for tag in active) else None
+        at = max(start, at)
+        if intervals[-1][0] == at:
+            intervals[-1] = (at, common)
+        elif intervals[-1][1] != common:
+            intervals.append((at, common))
+    return [(lo, hi, sha) for (lo, sha), (hi, _) in zip(intervals, intervals[1:] + [(end, None)])]
+
+
+def usage_counts(kind, row, namespaces):
+    values = row["sum"]
+    if kind == "worker":
+        return {"workerCpuMs": values["cpuTimeUs"] / 1000, "workerRequests": values["requests"],
+                "workerErrors": values["errors"]}
+    if kind == "doTime":
+        counts = {"doCpuMs": values["cpuTime"] / 1000,
+                  "doActiveGbSeconds": values["activeTime"] / 1e6 * 0.128}
+        namespace = namespaces[row["dimensions"]["namespaceId"]]
+        if namespace["class"] == "DictionaryShard":
+            counts["dictionaryCpuMs"] = counts["doCpuMs"]
+        if namespace["use_sqlite"]:
+            return {**counts, "doSqlRowsRead": values["rowsRead"], "doSqlRowsWritten": values["rowsWritten"]}
+        return {**counts, "doKvReadUnits": values["storageReadUnits"],
+                "doKvWriteUnits": values["storageWriteUnits"], "doKvDeletes": values["storageDeletes"]}
+    if kind == "doCalls":
+        return {"doRequests": values["requests"]}
+    if kind == "d1":
+        return {"d1Queries": values["readQueries"] + values["writeQueries"],
+                "d1RowsRead": values["rowsRead"], "d1RowsWritten": values["rowsWritten"]}
+    action = row["dimensions"]["actionType"]
+    if action in R2_FREE:
+        return {}
+    key = "r2ClassA" if action in R2_A else "r2ClassB" if action in R2_B else "unpricedR2Requests"
+    return {key: values["requests"]}
+
+
+def job_class(job):
+    size = int(job["decoded"])
+    if size == 0:
+        return "zero-staged"
+    if size <= 1_000_000_000:
+        return "small"
+    return "large-extract" if int(job["extracted"]) else "large-other"
+
+
+def allocate(jobs, analytics):
+    """Assign each active minute once, splitting it by elapsed overlap when jobs share it."""
+    active = defaultdict(list)
+    minutes = sorted(analytics)
+    for i, job in enumerate(jobs):
+        lo, hi = int(job["started"]), int(job["finished"])
+        begin = bisect_left(minutes, lo // MINUTE * MINUTE)
+        end = bisect_left(minutes, hi)
+        for minute in minutes[begin:end]:
+            active[minute].append((i, min(minute + MINUTE, hi) - max(minute, lo)))
+    costs = [Counter() for _ in jobs]
+    for minute, counts in analytics.items():
+        matches = active.get(minute, [])
+        elapsed = sum(overlap for _, overlap in matches)
+        for i, overlap in matches:
+            costs[i].update({name: count * overlap / elapsed for name, count in counts.items()})
+    return costs
+
+
+def report(rows, analytics, releases):
+    jobs = list({(j["job"], j["attempt"]): j for j in rows if int(j["finished"]) > int(j["started"])}.values())
+    starts = [lo for lo, _, _ in releases]
+    release_costs = defaultdict(Counter)
+    unassigned = 0
+    for job, usage in zip(jobs, allocate(jobs, analytics)):
+        k = bisect_right(starts, int(job["started"])) - 1
+        if k < 0 or int(job["finished"]) >= releases[k][1] or releases[k][2] is None:
+            unassigned += 1
+            continue
+        key = (k, job_class(job), job["state"])
+        release_costs[key].update(usage)
+        release_costs[key].update({"jobs": 1, "sampledReceipts": int(float(job["weight"]) > 1),
+                                   "stagedBytes": int(job["decoded"]),
+                                   "wallMs": int(job["finished"]) - int(job["started"])})
+    by_interval = defaultdict(list)
+    for (k, workload, state), total in sorted(release_costs.items()):
+        n = total.pop("jobs")
+        samples = total.pop("sampledReceipts")
+        bytes_staged = total["stagedBytes"]
+        average = {key: round(total[key] / n, 6) for key in sorted(total.keys() | {
+            unit for units in PRICES.values() for unit in units
+        } | {"doCpuMs", "dictionaryCpuMs", "d1Queries", "workerErrors", "unpricedR2Requests"})}
+        usd = {key: sum(total[unit] * rate for unit, rate in units.items()) / n / 1e6
+               for key, units in PRICES.items()}
+        usd["total"] = None if total["unpricedR2Requests"] else sum(usd.values())
+        cpu = (total["workerCpuMs"] + total["doCpuMs"]) / 1000
+        by_interval[k].append({
+            "class": workload, "state": state, "jobs": n, "sampledReceipts": samples,
+            "usagePerJob": average, "cpuSecondsPerJob": round(cpu / n, 6),
+            "usdListPerJob": {key: round(cost, 9) if cost is not None else None for key, cost in usd.items()},
+            "cpuSecondsPerStagedGb": round(cpu / (bytes_staged / 1e9), 6) if bytes_staged else None,
+        })
+    return {
+        "schema": "job-cost/v1",
+        "attribution": "telemetry in active job minutes, split by overlap",
+        "unassignedJobs": unassigned,
+        "jobsWithoutTimedWindow": len({(j["job"], j["attempt"]) for j in rows}) - len(jobs),
+        "releases": [{"sha": sha, "from": iso(lo), "until": iso(hi), "classes": by_interval[k]}
+                     for k, (lo, hi, sha) in enumerate(releases) if sha is not None],
+    }
+
+
+def collect(api, plan, start, end):
+    with ThreadPoolExecutor(max_workers=len(plan.scripts)) as pool:
+        histories = list(pool.map(lambda script: deploy_history(api, script, start), plan.scripts))
+    releases = release_intervals(histories, start, end)
+    jobs = api.jobs(plan.metrics_dataset, start, end)
+    if not jobs:
+        return report([], {}, releases)
+    namespaces = api.rest("/workers/durable_objects/namespaces?per_page=1000")
+    owned = {ns["id"]: ns for ns in namespaces if ns["script"] in plan.scripts}
+    if not owned or len(namespaces) >= 1000:
+        raise ValueError("Durable Object namespace inventory unavailable or incomplete")
+    resources = {
+        "worker": list(plan.scripts), "doTime": list(owned), "doCalls": list(owned),
+        "r2": [plan.staging_bucket, plan.completed_bucket], "d1": [plan.database_id],
+    }
+    # Query only days with live job receipts and limit each query to that day's active span.
+    days = {}
+    for job in jobs:
+        lo = max(start, int(job["started"]) // MINUTE * MINUTE)
+        hi = min(end, (int(job["finished"]) + MINUTE - 1) // MINUTE * MINUTE)
+        for day in range(lo // DAY * DAY, hi, DAY):
+            a, b = max(day, lo), min(day + DAY, hi)
+            old_a, old_b = days.get(day, (a, b))
+            days[day] = (min(a, old_a), max(b, old_b))
+    queries = [(kind, names, lo, hi) for lo, hi in days.values() if lo < hi for kind, names in resources.items()]
+    analytics = defaultdict(Counter)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [(args[0], pool.submit(api.usage, *args)) for args in queries]
+        for kind, future in futures:
+            for row in future.result():
+                minute = parse_time(row["dimensions"]["datetimeMinute"])
+                analytics[minute].update(usage_counts(kind, row, owned))
+    return report(jobs, analytics, releases)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=deployment.TARGETS, default="production")
+    parser.add_argument("--token-env", required=True, type=Path)
+    parser.add_argument("--since", required=True)
+    parser.add_argument("--until", required=True)
+    args = parser.parse_args()
+    try:
+        start, end = (parse_time(value) // MINUTE * MINUTE for value in (args.since, args.until))
+        if not 0 < end - start <= 7 * DAY:
+            raise ValueError("expected a positive window of at most seven days")
+        values = deployment.read_env(args.token_env)
+        accounts = (values.get("CLOUDFLARE_ACCOUNT_IDS") or values["CLOUDFLARE_ACCOUNT_ID"]).split(",")
+        token = values["CLOUDFLARE_API_TOKEN"]
+        if not token:
+            raise ValueError("Cloudflare analytics token is empty")
+        plan = deployment.load(args.target)
+        if not plan.metrics_dataset or not plan.database_id:
+            raise ValueError("missing Analytics Engine or D1 binding")
+        for account in accounts:
+            try:
+                output = collect(Analytics(account.strip(), token), plan, start, end)
+            except cloud.HttpError as error:
+                if error.status in (403, 404) and account != accounts[-1]:
+                    continue
+                raise
+            print(json.dumps({"target": args.target, "window": [iso(start), iso(end)], **output}, indent=2))
+            return 0
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
+        # Keep paths, response payloads, and token values out of the report.
+        detail = str(error) if isinstance(error, (cloud.HttpError, ValueError)) else type(error).__name__
+        print(f"job cost receipt unavailable ({detail})", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
