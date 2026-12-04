@@ -43,7 +43,7 @@ mod ui_assets;
 mod window;
 
 use futures_util::{Stream, StreamExt};
-use nzb_core::observability::{self, Observation, HEADER};
+use nzb_core::observability::{self, Observation};
 use worker::{Context, Env, Error, Request, Response, Result};
 
 pub use download::ProviderConnections;
@@ -97,13 +97,8 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
     .await?;
     let status = response.status_code();
     observation.finish(status);
-    if status >= 400 {
-        if page {
-            response = api::error_page(response, observation.reference()).await?;
-        }
-        response
-            .headers_mut()
-            .set(HEADER, observation.reference().as_str())?;
+    if page && status >= 400 {
+        response = api::error_page(response, observation.reference(), &env).await?;
     }
     let headers = response.headers_mut();
     if !headers.has("cache-control")? {
@@ -122,7 +117,7 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
             "default-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )?;
     }
-    Ok(response)
+    observation.with_reference(response)
 }
 
 #[cfg_attr(not(feature = "articles-worker"), worker::event(scheduled))]

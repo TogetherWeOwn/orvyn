@@ -758,8 +758,9 @@ async function outbound(request) {
     assert.equal(request.headers.get("authorization"), `Bearer ${analyticsToken}`);
     const body = await request.json();
     analyticsRequests.push(body);
-    if (url.pathname === "/client/v4/graphql") {
-      assert.match(body.query, /r2OperationsAdaptiveGroups/);
+    assert.equal(url.pathname, "/client/v4/graphql");
+    assert.equal(Date.parse(body.variables.end) - Date.parse(body.variables.start), 86_400_000);
+    if (body.query.includes("r2OperationsAdaptiveGroups")) {
       assert.equal(body.variables.staging, "fixture-staging");
       assert.equal(body.variables.completed, "fixture-completed");
       const row = (actionType, requests) => ({ dimensions: { actionType }, sum: { requests } });
@@ -768,19 +769,16 @@ async function outbound(request) {
         completed: [row("GetObject", 10), row("PutObject", 3)],
       }] } }, errors: null });
     }
-    assert.match(url.pathname, /^\/client\/v4\/accounts\/[a-f0-9]{32}\/workers\/observability\/telemetry\/query$/);
-    const durable = body.queryId === "benchmark_durable_objects";
-    assert.equal(body.timeframe.to - body.timeframe.from, 86_400_000);
-    assert.equal(body.parameters.calculations[0].key, durable ? "$workers.wallTimeMs" : "$workers.cpuTimeMs");
-    assert.equal(body.parameters.filters[1].operation, durable ? "exists" : "is_null");
-    const scriptFilter = body.parameters.filters[0];
-    assert.equal(scriptFilter.operation, "in");
-    const noLogs = scriptFilter.value === "fixture-unobserved";
-    if (!noLogs) assert.equal(scriptFilter.value, "fixture-control,fixture-articles,fixture-repair");
-    const aggregates = noLogs
-      ? (durable ? [{ count: 0, value: 0 }] : [])
-      : [durable ? { count: 12, value: 15_000 } : { count: 100, value: 250_000 }];
-    return Response.json({ success: true, result: { calculations: [{ aggregates }] } });
+    const durable = body.query.includes("durableObjectsInvocationsAdaptiveGroups");
+    const dataset = durable ? "durableObjectsInvocationsAdaptiveGroups" : "workersInvocationsAdaptive";
+    assert.ok(body.query.includes(dataset));
+    assert.match(body.query, /scriptName_in: \$scripts/);
+    const unobserved = body.variables.scripts[0] === "fixture-unobserved";
+    if (!unobserved) assert.deepEqual(body.variables.scripts, ["fixture-control", "fixture-articles", "fixture-repair"]);
+    const rows = unobserved
+      ? (durable ? [{ sum: { requests: 0, wallTime: 0 } }] : [])
+      : [{ sum: durable ? { requests: 12, wallTime: 15_000_000 } : { requests: 100, cpuTimeUs: 250_000_000 } }];
+    return Response.json({ data: { viewer: { accounts: [{ [dataset]: rows }] } }, errors: null });
   }
   assert.equal(url.hostname, "objects.example.net");
   assert.match(request.headers.get("authorization"), /^AWS4-HMAC-SHA256 /);
@@ -907,6 +905,7 @@ const logCanaries = [
 const observations = [];
 const composeProbeErrors = [];
 let secretLogged = false;
+const rumToken = "0123456789abcdef0123456789abcdef";
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
@@ -924,6 +923,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       bindings: {
         API_KEY: key, CONFIG_KEY: configKey, APP_NAME: "Fixture <Worker>",
         APP_BASE_PATH: "/fixture/downloads",
+        WEB_ANALYTICS_SITE_TOKEN: rumToken,
         RELEASE_AVAILABLE_VERSION: "9.0.0", POLL_DIVISOR: String(pollDivisor),
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         // Article batch bodies arrive through BYOB reads, which production enables by var.
@@ -943,7 +943,9 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         PAR2: async (request) => {
           par2Requests.push(new URL(request.url).pathname);
           assert.match(request.headers.get("x-request-id"), /^j-[a-f\d]{20}$/);
-          return (await mf.getWorker("repair")).fetch(request);
+          const response = await (await mf.getWorker("repair")).fetch(request);
+          assert.equal(response.headers.get("x-request-id"), request.headers.get("x-request-id"));
+          return response;
         },
       },
       outboundService: outbound,
@@ -1082,8 +1084,21 @@ async function assertRequestReferences() {
   });
   assert.equal(errorPage.status, 404);
   assert.match(errorPage.headers.get("content-type"), /^text\/html/);
-  assert.match(errorPage.headers.get("content-security-policy"), /script-src 'sha256-/);
-  assert.match(await errorPage.text(), /<code id="reference">8a123456789abcdf-SEA<\/code>[\s\S]*Copy reference/);
+  const errorPageId = errorPage.headers.get("x-request-id");
+  assert.equal(errorPageId, "8a123456789abcdf-SEA");
+  const errorPolicy = errorPage.headers.get("content-security-policy");
+  assert.match(errorPolicy, /script-src 'sha256-/);
+  assert.ok(errorPolicy.includes("https://cloudflareinsights.com/cdn-cgi/rum"));
+  const errorHtml = await errorPage.text();
+  assert.match(errorHtml, /<code id="reference">8a123456789abcdf-SEA<\/code>[\s\S]*Copy reference/);
+  assert.ok(errorHtml.includes(`data-cf-beacon='${JSON.stringify({ token: rumToken })}'`));
+  await until(() => observations.some((line) => line.includes(errorPageId)));
+
+  const success = await request("/");
+  assert.equal(success.status, 200);
+  const successId = success.headers.get("x-request-id");
+  assert.match(successId, /^r-[a-f\d]{20}$/);
+  await until(() => observations.some((line) => line.includes(successId) && line.includes("status: 200")));
 
   const fresh = await request("/api");
   assert.match((await fresh.json()).ref, /^r-[a-f\d]{20}$/);
@@ -1099,6 +1114,12 @@ async function assertRequestReferences() {
     assert.equal(response.headers.get("x-request-id"), ray);
     await until(() => observations.some((line) => line.includes(ray) && line.includes(`service: '${service}'`)));
   }
+  const stripe = await (await mf.getWorker("repair")).fetch("https://fixture.internal/stripe", {
+    method: "POST", body: JSON.stringify({ length: 2, outputs: 1, terms: [] }), headers: { "x-request-id": ray },
+  });
+  assert.equal(stripe.status, 200);
+  assert.equal(stripe.headers.get("x-request-id"), ray);
+  assert.deepEqual(new Uint8Array(await stripe.arrayBuffer()), new Uint8Array(2));
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
 }
 
@@ -1232,6 +1253,7 @@ try {
   ));
   assert.doesNotMatch(policy, /nonce|strict-dynamic/);
   const html = await shell.text();
+  assert.ok(html.includes(`data-cf-beacon='${JSON.stringify({ token: rumToken })}'`));
   assert.doesNotMatch(html, /nonce/);
   const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const inlineHash = createHash("sha256").update(inlineScript).digest("base64");
@@ -1245,6 +1267,7 @@ try {
   for (const ifNoneMatch of [etag, `W/${etag}`]) {
     const revalidated = await request("/", { headers: { "If-None-Match": ifNoneMatch } });
     assert.equal(revalidated.status, 304);
+    assert.match(revalidated.headers.get("x-request-id"), /^r-[a-f\d]{20}$/);
     assert.equal(await revalidated.text(), "");
     assert.equal(revalidated.headers.get("etag"), etag);
     assert.equal(revalidated.headers.get("content-security-policy"), policy);
@@ -1349,11 +1372,11 @@ try {
     assert.equal(analyticsRequests.length, 3, "dashboard reads share cached usage for the closed window");
   }
   const unobserved = await mf.getWorker("unobserved");
-  const withoutLogs = await unobserved.fetch("http://localhost/api/benchmarks", {
+  const withoutUsage = await unobserved.fetch("http://localhost/api/benchmarks", {
     headers: { "X-API-Key": key },
   });
-  assert.equal(withoutLogs.status, 200);
-  const partialReport = await withoutLogs.json();
+  assert.equal(withoutUsage.status, 200);
+  const partialReport = await withoutUsage.json();
   assert.equal(partialReport.downloads.measured_jobs, 1);
   assert.equal(partialReport.usage.configured, true);
   assert.equal(partialReport.usage.workers, null);

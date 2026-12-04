@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::VecDeque, future::poll_fn, task::Poll};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::poll_fn,
+    task::Poll,
+};
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::{
@@ -14,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use worker::{Env, FixedLengthStream, Method, Request, RequestInit, Response, Result, State};
 
 use super::{
-    normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase, Pipeline,
+    direct, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase, Pipeline,
     WorkflowStep,
 };
 use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
@@ -26,6 +31,7 @@ const OUTPUT_UPLOADS: usize = 2;
 const DIRECT_PART_SIZE: usize = 32 * 1024 * 1024;
 pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
 pub(crate) const RAR5_DESTINATION_SUFFIX: &str = "-rar5-destination";
+pub(super) const OVERLAP_SUFFIX: &str = "-overlap0";
 
 #[derive(Deserialize, Serialize)]
 struct Catalog {
@@ -77,6 +83,23 @@ struct SliceRequest {
     scope: String,
     index: usize,
     deadline: u64,
+    #[serde(default)]
+    overlap: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) enum Overlap {
+    Unsupported,
+    Abandoned,
+    Finished,
+}
+
+#[derive(Deserialize, Serialize)]
+enum Slice {
+    NeedInput,
+    AwaitingVolume,
+    Continue,
+    Finished,
 }
 
 fn state_scope(scope: &str) -> String {
@@ -88,10 +111,12 @@ fn runner(scope: &str) -> String {
 }
 
 fn job_scope(job: &str, scope: &str) -> bool {
-    scope
-        .strip_prefix(job)
-        .and_then(|suffix| suffix.strip_prefix("-unpack"))
-        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+    scope.strip_prefix(job).is_some_and(|suffix| {
+        suffix == OVERLAP_SUFFIX
+            || suffix.strip_prefix("-unpack").is_some_and(|index| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
 }
 
 pub(crate) async fn cleanup_rar5_dictionary(env: &Env, job: &str, key: &str) -> Result<()> {
@@ -107,6 +132,7 @@ pub(crate) async fn cleanup_rar5_dictionary(env: &Env, job: &str, key: &str) -> 
             scope: scope.to_owned(),
             index: 0,
             deadline: 0,
+            overlap: false,
         };
         request_slice(env, request, "/extract-cleanup").await?;
     }
@@ -144,6 +170,175 @@ impl Phase<'_> {
 }
 
 impl Pipeline {
+    pub(super) async fn overlap_rar5(
+        &self,
+        scope: &str,
+        plan: &direct::PlannedArchive,
+        files: &direct::Ready,
+        inputs_unchanged: &Cell<bool>,
+    ) -> Result<Overlap> {
+        Ok(self
+            .phase("Direct Unpack", async |context| {
+                let catalog_scope = format!("{scope}-catalog");
+                let mut catalog: Option<Catalog> = context.find_checkpoint(&catalog_scope).await?;
+                if crate::scheduler::post_processing_paused(context.db).await? {
+                    // A previous attempt may already own a multipart upload.
+                    return Ok(if catalog.is_some() {
+                        Overlap::Abandoned
+                    } else {
+                        Overlap::Unsupported
+                    });
+                }
+                let state = context
+                    .find_checkpoint::<Checkpoint>(&state_scope(scope))
+                    .await?;
+                let mut initialized = state.is_some();
+                let mut index = state.as_ref().map_or(0, |state| state.next);
+                let mut finished = state.is_some_and(|state| state.finished);
+                let source = direct::DirectVolumes {
+                    context,
+                    files,
+                    plan,
+                };
+                let mut failure = None;
+                let complete = nzb_unpack::stream_rar5_catalog(
+                    &context.store,
+                    &source,
+                    &context.cancel,
+                    async |member| {
+                        let updated = async {
+                            if !inputs_unchanged.get() {
+                                return Ok(false);
+                            }
+                            let full = member.volume_count() == plan.indices.len();
+                            if let Some(previous) = &catalog {
+                                // A retry starts the parser again, keeping the durable catalog
+                                // and cursor when they are already ahead of this prefix.
+                                if !full && previous.member.extends(&member) {
+                                    return Ok(true);
+                                }
+                                if !member.extends(&previous.member) {
+                                    return Ok(false);
+                                }
+                            } else {
+                                let Some(destination) =
+                                    direct_output(context, &plan.archive, &member).await?
+                                else {
+                                    return Ok(false);
+                                };
+                                catalog = Some(Catalog {
+                                    member: member.clone(),
+                                    prefix: plan.archive.prefix.clone(),
+                                    output_planning: true,
+                                    destination: Some(destination),
+                                });
+                            }
+                            let catalog = catalog.as_mut().expect("RAR5 overlap catalog");
+                            catalog.member = member;
+                            if full {
+                                let Some(archive) = plan.ready_archive(files).await else {
+                                    return Ok(false);
+                                };
+                                if let Some(destination) = &mut catalog.destination {
+                                    destination.landed = last_landed(&archive);
+                                }
+                            }
+                            context.write_checkpoint(&catalog_scope, catalog).await?;
+                            if !initialized {
+                                context
+                                    .write_checkpoint(
+                                        &state_scope(scope),
+                                        &Checkpoint {
+                                            local_dictionary: true,
+                                            ..Checkpoint::default()
+                                        },
+                                    )
+                                    .await?;
+                                initialized = true;
+                            }
+                            while inputs_unchanged.get() && !finished && index < MAX_SLICES {
+                                match self.invoke_rar5_slice(scope, index, true).await {
+                                    Ok(Some(Slice::Finished)) => finished = true,
+                                    Ok(Some(Slice::Continue)) => index += 1,
+                                    Ok(Some(Slice::AwaitingVolume)) => {
+                                        index += 1;
+                                        break;
+                                    }
+                                    Ok(Some(Slice::NeedInput)) => break,
+                                    // Verification and the normal extractor can still finish
+                                    // this job. Avoid retrying a corrupt prefix before repair.
+                                    Ok(None) | Err(_) => return Ok(false),
+                                }
+                            }
+                            Ok(inputs_unchanged.get() && (!full || finished))
+                        }
+                        .await;
+                        match updated {
+                            Ok(continue_catalog) => Ok(continue_catalog),
+                            Err(err) => {
+                                failure = Some(err);
+                                Ok(false)
+                            }
+                        }
+                    },
+                )
+                .await;
+                if let Some(err) = failure {
+                    return Err(err);
+                }
+                Ok(if complete.unwrap_or(false) && finished {
+                    Overlap::Finished
+                } else if catalog.is_some() {
+                    Overlap::Abandoned
+                } else {
+                    Overlap::Unsupported
+                })
+            })
+            .await?
+            .unwrap_or(Overlap::Abandoned))
+    }
+
+    pub(super) async fn abandon_rar5_overlap(&self, scope: &str) -> Result<()> {
+        self.phase("Direct Unpack", async |context| {
+            let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
+            if let Some(catalog) = catalog {
+                // A failed RPC can leave a slice running. Drain it before reading the
+                // upload journal so it cannot reserve a new upload during abandonment.
+                cleanup_rar5_dictionary(
+                    &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
+                ).await?;
+                let destination = catalog.destination.ok_or_else(|| error("missing RAR5 overlap destination"))?;
+                let key = destination.key;
+                let db = context.db;
+                let upload: Option<String> = db
+                    .sql(
+                        "SELECT upload_id FROM final_uploads WHERE job_id = ?1 AND object_key = ?2",
+                        &[context.id.into(), key.as_str().into()],
+                    )?
+                    .first(Some("upload_id"))
+                    .await?;
+                if let Some(upload) = upload {
+                    R2Store(self.env.bucket("COMPLETED")?)
+                        .abort(&key, &upload)
+                        .await
+                        .map_err(storage_error)?;
+                }
+                db.sql(
+                    "DELETE FROM final_objects WHERE job_id = ?1 AND object_key = ?2",
+                    &[context.id.into(), key.into()],
+                )?
+                .run()
+                .await?;
+            }
+            context.db.sql(
+                "DELETE FROM staging_uploads WHERE job_id = ?1 AND object_key = '_staging/' || ?1 || ?2",
+                &[context.id.into(), RAR5_DESTINATION_SUFFIX.into()],
+            )?.run().await?;
+            Ok(())
+        }).await?;
+        Ok(())
+    }
+
     pub(super) async fn catalog_rar5(
         &self,
         scope: &str,
@@ -197,7 +392,16 @@ impl Pipeline {
                     let (pipeline, scope) = (self.clone(), scope.to_owned());
                     move || {
                         let (pipeline, scope) = (pipeline.clone(), scope.clone());
-                        async move { pipeline.invoke_rar5_slice(scope, index).await }
+                        async move {
+                            match pipeline.invoke_rar5_slice(&scope, index, false).await? {
+                                None => Ok(None),
+                                Some(Slice::Finished) => Ok(Some(true)),
+                                Some(Slice::Continue) => Ok(Some(false)),
+                                Some(Slice::NeedInput | Slice::AwaitingVolume) => {
+                                    Err(error("incomplete RAR5 catalog"))
+                                }
+                            }
+                        }
                     }
                 },
             )
@@ -210,18 +414,32 @@ impl Pipeline {
         Err(error("RAR5 extraction exceeds the continuation limit"))
     }
 
-    async fn invoke_rar5_slice(&self, scope: String, index: usize) -> Result<Option<bool>> {
+    async fn invoke_rar5_slice(
+        &self,
+        scope: &str,
+        index: usize,
+        overlap: bool,
+    ) -> Result<Option<Slice>> {
         let request = SliceRequest {
             job: self.id.clone(),
-            scope,
+            scope: scope.to_owned(),
             index,
             deadline: crate::meter::deadline()
                 .ok_or_else(|| error("missing RAR5 slice deadline"))?,
+            overlap,
         };
-        request_slice(&self.env, request, "/extract-slice")
-            .await?
-            .json()
-            .await
+        let mut response = request_slice(&self.env, request, "/extract-slice").await?;
+        if overlap {
+            response.json().await
+        } else {
+            Ok(response.json::<Option<bool>>().await?.map(|finished| {
+                if finished {
+                    Slice::Finished
+                } else {
+                    Slice::Continue
+                }
+            }))
+        }
     }
 
     pub(super) async fn publish_rar5_destination(
@@ -338,13 +556,16 @@ async fn direct_output(
         key,
         root,
         large_parts: true,
-        landed: archive
-            .volumes
-            .iter()
-            .map(|volume| volume.landed_ms)
-            .max()
-            .flatten(),
+        landed: last_landed(archive),
     }))
+}
+
+fn last_landed(archive: &Archive) -> Option<u64> {
+    archive
+        .volumes
+        .iter()
+        .filter_map(|volume| volume.landed_ms)
+        .max()
 }
 
 fn archive_path(prefix: &str, path: &str) -> String {
@@ -411,19 +632,44 @@ pub(crate) async fn extract_rar5_slice(
         }),
     )
     .await?;
-    Response::from_json(&done)
+    if request.overlap {
+        Response::from_json(&done)
+    } else {
+        let finished = match done {
+            None => None,
+            Some(Slice::Finished) => Some(true),
+            Some(Slice::Continue) => Some(false),
+            Some(Slice::NeedInput | Slice::AwaitingVolume) => {
+                return Err(error("incomplete RAR5 catalog"));
+            }
+        };
+        Response::from_json(&finished)
+    }
 }
 
-async fn run_slice(context: &Phase<'_>, runner: &State, scope: &str, index: usize) -> Result<bool> {
+async fn run_slice(
+    context: &Phase<'_>,
+    runner: &State,
+    scope: &str,
+    index: usize,
+) -> Result<Slice> {
     let state_scope = state_scope(scope);
     let mut state: Checkpoint = context.read_checkpoint(&state_scope).await?;
     if index < state.next {
-        return Ok(state.finished);
+        return Ok(if state.finished {
+            Slice::Finished
+        } else {
+            Slice::Continue
+        });
     }
     if index != state.next || state.finished {
         return Err(error("RAR5 slice arrived out of order"));
     }
     let catalog: Catalog = context.read_checkpoint(&format!("{scope}-catalog")).await?;
+    if !catalog.member.can_decode(state.progress.as_ref()) {
+        return Ok(Slice::NeedInput);
+    }
+    let prefix = catalog.member.is_prefix().then(|| catalog.member.clone());
     let path = archive_path(&catalog.prefix, &catalog.member.path);
     let key = format!("unpacked/{path}");
     let output_scope = format!("{scope}{RAR5_OUTPUT_SUFFIX}");
@@ -526,7 +772,13 @@ async fn run_slice(context: &Phase<'_>, runner: &State, scope: &str, index: usiz
     state.next += 1;
     // This atomic R2 put commits the dictionary slots and output parts together.
     context.write_checkpoint(&state_scope, &state).await?;
-    Ok(state.finished)
+    Ok(if state.finished {
+        Slice::Finished
+    } else if prefix.is_some_and(|prefix| !prefix.can_decode(state.progress.as_ref())) {
+        Slice::AwaitingVolume
+    } else {
+        Slice::Continue
+    })
 }
 
 fn tail_key(scope: &str, index: usize) -> String {

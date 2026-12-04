@@ -97,7 +97,7 @@ fn malformed_asset_paths_are_unknown() {
 
 #[test]
 fn page_references_current_fingerprints() {
-    let page = render("Fixture &lt;Worker&gt;");
+    let page = render("Fixture &lt;Worker&gt;", None);
     assert!(page.contains(&format!(
         r#"src="./app.{}.js""#,
         Asset::Script.fingerprint()
@@ -119,7 +119,7 @@ fn page_references_current_fingerprints() {
 fn policy_allows_the_inline_script_by_hash() {
     use base64::{engine::general_purpose::STANDARD, Engine};
 
-    let page = render("Fixture");
+    let page = render("Fixture", None);
     let inline = page
         .split("<script>")
         .nth(1)
@@ -151,16 +151,16 @@ fn policy_allows_the_inline_script_by_hash() {
 
 #[test]
 fn etag_tracks_the_rendered_page() {
-    let fixture = etag("Fixture");
+    let fixture = etag("Fixture", None);
     assert!(fixture.starts_with('"') && fixture.ends_with('"'));
-    assert_eq!(fixture, etag("Fixture"));
-    assert_ne!(fixture, etag("Other"));
+    assert_eq!(fixture, etag("Fixture", None));
+    assert_ne!(fixture, etag("Other", None));
     assert!(!fixture.starts_with("W/"));
 }
 
 #[test]
 fn conditional_requests_use_weak_comparison() {
-    let tag = etag("Fixture");
+    let tag = etag("Fixture", None);
     assert!(not_modified(Some(&tag), &tag));
     assert!(not_modified(Some(&format!("W/{tag}")), &tag));
     assert!(not_modified(Some(&format!("\"other\", {tag}")), &tag));
@@ -168,4 +168,19 @@ fn conditional_requests_use_weak_comparison() {
     assert!(!not_modified(Some("\"other\""), &tag));
     assert!(!not_modified(Some(""), &tag));
     assert!(!not_modified(None, &tag));
+}
+
+#[test]
+fn rum_is_added_only_for_a_well_formed_site_token_and_changes_the_etag() {
+    let token = "0123456789abcdef0123456789abcdef";
+    let invalid = "' onclick='invalid";
+    let plain = render("Fixture", None);
+    let instrumented = render("Fixture", Some(token));
+    assert_eq!(plain, render("Fixture", Some(invalid)));
+    assert!(!plain.contains("data-cf-beacon"));
+    assert!(instrumented.contains(&format!(
+        r#"data-cf-beacon='{{"token":"{token}"}}'></script>"#
+    )));
+    assert_ne!(etag("Fixture", None), etag("Fixture", Some(token)));
+    assert_eq!(etag("Fixture", None), etag("Fixture", Some(invalid)));
 }

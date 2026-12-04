@@ -12,7 +12,7 @@ redact_query_string = true
 
 [observability.logs]
 enabled = true
-invocation_logs = true
+invocation_logs = false
 
 [observability.traces]
 # Fetch spans record URL paths, which can contain webhook or download credentials.

@@ -146,11 +146,11 @@ IDs. Completion, failure and cancellation release touched shards, with a
 three-hour alarm to cover interrupted cleanup. RAR PPMd and 7z PPMd keep the
 smaller local memory cap.
 
-Direct Unpack starts from the filenames in NZB subjects and stages output as
-recognized RAR volumes arrive. ZIP and 7z can start once their catalog-bearing
-volumes are available. The queue publishes after PAR2 verification. If repair
-replaces any input to a direct extraction, the workflow extracts the repaired
-archive again.
+Direct Unpack uses NZB subjects to recognize volumes. ZIP and 7z can start
+when their catalog-bearing volumes arrive. Large resumable RAR5 jobs can start
+extracting into an R2 multipart upload on the first volume, which locks the
+job's name and category. Publication waits for verification. If PAR2 replaces
+any extracted input, the workflow extracts the repaired archive again.
 
 History actions can archive a job, permanently remove its history entry, or
 remove the history entry and files. Completed-file removal requires an
@@ -275,6 +275,13 @@ Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
+Create a Cloudflare Web Analytics site for the production hostname with manual
+snippet installation and automatic injection off. Store its public site token in
+the production environment secret `WEB_ANALYTICS_SITE_TOKEN` before the release.
+The protected job installs it with the bundle. On staging, supply a site token
+for the staging hostname when deploying control. Verify that the dashboard and
+HTML errors each contain one beacon, the browser can POST to the
+collector, and a Worker-generated error shows the ID from `X-Request-ID`.
 
 **Deploy production** waits for Rust checks and release authorization. It
 rechecks the tag while verifying the tested bundle, checks the tip of `main`
@@ -724,12 +731,10 @@ usage remains in the numerator.
 
 For live Cloudflare usage, set the `BENCHMARK_ACCOUNT_ID` Worker variable and
 the `BENCHMARK_API_TOKEN` Worker secret. Scope the token to the deployment account
-with Analytics Read and Workers Observability Read access. Set the script and
-bucket variables in the control Wrangler config to the deployed names. Enable
-Workers Logs invocation telemetry on each listed script, with query string
-redaction enabled to protect compatibility API keys. Keep invocation sampling
-at 100% for benchmark comparisons. The API can report download throughput
-before Cloudflare analytics are configured.
+with Analytics Read access. Set the script and bucket variables in the control
+Wrangler config to the deployed names. The report reads aggregate usage from
+Cloudflare GraphQL and can report download throughput before Cloudflare
+analytics are configured.
 
 The cost model uses Workers Paid marginal request and CPU rates, Durable Object
 request and duration rates, and Standard R2 Class A and B rates. Durable Object

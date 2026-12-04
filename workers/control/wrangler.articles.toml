@@ -11,11 +11,11 @@ redact_query_string = true
 
 [observability.logs]
 enabled = true
-invocation_logs = true
+invocation_logs = false
 
 [observability.traces]
 enabled = true
-head_sampling_rate = 1.0
+head_sampling_rate = 0.05
 
 [observability.issues]
 enabled = true
@@ -71,9 +71,7 @@ dataset = "nzb_control_metrics_staging"
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
 
-# Staging repeats production's proof runs. Sample its spans so the shared
-# observability allowance goes to production; invocation logs stay at 100%
-# because benchmark usage sums them.
+# Sample spans from staging proof runs to limit shared ingestion.
 [env.staging.observability]
 enabled = true
 head_sampling_rate = 1.0
@@ -81,11 +79,11 @@ redact_query_string = true
 
 [env.staging.observability.logs]
 enabled = true
-invocation_logs = true
+invocation_logs = false
 
 [env.staging.observability.traces]
 enabled = true
-head_sampling_rate = 0.1
+head_sampling_rate = 0.05
 
 [env.staging.observability.issues]
 enabled = true

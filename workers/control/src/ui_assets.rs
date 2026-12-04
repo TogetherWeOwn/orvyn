@@ -7,14 +7,15 @@ pub const SPANISH_CATALOG: &str = include_str!("../ui/es.json");
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const PAGE_HASH: &str = env!("DASHBOARD_PAGE_HASH");
 
-/// The deterministic inline script is allowed by hash. Cloudflare injects its
-/// analytics script at the edge and receives beacons on the page's origin.
+/// Allow the deterministic inline script by hash and the Web Analytics beacon
+/// by its script and collector paths.
 pub const CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'none'; script-src 'self' 'sha256-",
     env!("DASHBOARD_INLINE_SCRIPT_SHA256"),
     "' https://static.cloudflareinsights.com/beacon.min.js \
      https://static.cloudflareinsights.com/beacon.min.js/; \
-     style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+     style-src 'self'; connect-src 'self' https://cloudflareinsights.com/cdn-cgi/rum; \
+     object-src 'none'; base-uri 'none'; \
      frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'"
 );
 
@@ -102,13 +103,36 @@ pub fn route(path: &str) -> Option<(Asset, &'static str)> {
 }
 
 /// Renders the page; `app_name` must already be HTML-escaped.
-pub fn render(app_name: &str) -> String {
-    PAGE.replace("{{app_name}}", app_name)
+pub fn render(app_name: &str, rum_token: Option<&str>) -> String {
+    let mut page = PAGE.replace("{{app_name}}", app_name);
+    add_rum(&mut page, rum_token);
+    page
 }
 
-/// Strong validator for `render(app_name)` without hashing the whole page per request.
-pub fn etag(app_name: &str) -> String {
-    let digest = Sha256::digest(app_name.as_bytes());
+pub fn valid_rum_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn add_rum(page: &mut String, token: Option<&str>) {
+    if let Some(token) = token.filter(|token| valid_rum_token(token)) {
+        let end = page.rfind("</body>").expect("HTML template has a body");
+        let script = format!(
+            "  <script defer src=\"https://static.cloudflareinsights.com/beacon.min.js\" \
+             data-cf-beacon='{{\"token\":\"{token}\"}}'></script>\n"
+        );
+        page.insert_str(end, &script);
+    }
+}
+
+/// Strong validator for the rendered page without hashing the whole page per request.
+pub fn etag(app_name: &str, rum_token: Option<&str>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(app_name.as_bytes());
+    if let Some(token) = rum_token.filter(|token| valid_rum_token(token)) {
+        hash.update([0]);
+        hash.update(token.as_bytes());
+    }
+    let digest = hash.finalize();
     let name: String = digest[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
