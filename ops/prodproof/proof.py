@@ -7,6 +7,7 @@ journaled in ``state.json`` before it is made; ``restore`` (and ``recover`` afte
 crash) undoes exactly what the journal records and nothing else.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import copy
 import fcntl
@@ -32,6 +33,7 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+READBACK_STREAMS = 4
 
 
 class ProofFailure(Exception):
@@ -383,7 +385,8 @@ class Run:
 
     def readback(self, s3):
         self.guard("readback")
-        bucket, matched, total = self.deployment.completed_bucket, 0, 0
+        bucket, total = self.deployment.completed_bucket, 0
+        outputs = {}
         for label in self.jobs:
             entry = self.receipt["jobs"][label]
             manifest = self.manifests[label]
@@ -394,17 +397,26 @@ class Run:
             extra, missing = sorted(set(listed) - set(expected)), sorted(set(expected) - set(listed))
             check(not extra and not missing, "readback",
                   f"{label}: published keys differ (missing {missing[:3]}, unexpected {extra[:3]})")
-            results = []
-            for key, member in expected.items():
-                total += 1
-                size, digest = s3.sha256(bucket, key)
-                ok = size == member["bytes"] and digest == member["sha256"]
-                results.append({"path": member["path"], "key": key, "bytes": size, "sha256": digest, "ok": ok})
-                matched += ok
-            entry["readback"] = results
-            check(all(r["ok"] for r in results), "readback", f"{label}: SHA-256 mismatch")
-        self.receipt["sha256"] = {"matched": matched, "expected": total}
-        self.step("readback", matched=matched, expected=total)
+            outputs[label] = expected
+
+        def checksum(key, member):
+            size, digest = s3.sha256(bucket, key)
+            ok = size == member["bytes"] and digest == member["sha256"]
+            return {"path": member["path"], "key": key, "bytes": size, "sha256": digest, "ok": ok}
+
+        with ExitStack() as stack:
+            streams = ThreadPoolExecutor(max_workers=READBACK_STREAMS)
+            # Join active readers before cleanup can delete objects or revoke the grant.
+            stack.callback(streams.shutdown, cancel_futures=True)
+            pending = {label: [streams.submit(checksum, key, member) for key, member in expected.items()]
+                       for label, expected in outputs.items()}
+            for label, futures in pending.items():
+                results = [future.result() for future in futures]
+                self.receipt["jobs"][label]["readback"] = results
+                check(all(result["ok"] for result in results), "readback", f"{label}: SHA-256 mismatch")
+                total += len(results)
+        self.receipt["sha256"] = {"matched": total, "expected": total}
+        self.step("readback", matched=total, expected=total)
 
     def delete_history(self, job, row, root):
         """Remove the history entry; delete files only when every journaled key is job-owned."""

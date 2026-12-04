@@ -94,6 +94,19 @@ class SigV4Test(unittest.TestCase):
             "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"))
 
 
+    def test_checksum_streams_one_get(self):
+        data = b"fixture" * (1 << 18)
+        response = io.BytesIO(data)
+        s3 = cloud.S3("https://r2.example", self.KEY, self.SECRET)
+        with patch.object(cloud, "request", return_value=response) as request:
+            self.assertEqual(s3.sha256("bucket", "object"), (len(data), hashlib.sha256(data).hexdigest()))
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[1], "GET")
+        self.assertTrue(request.call_args.kwargs["stream"])
+        self.assertFalse(request.call_args.kwargs["retry"])
+        self.assertTrue(response.closed)
+
+
 class FixtureTest(unittest.TestCase):
     def test_zip_is_deterministic_and_matches_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -927,6 +940,57 @@ class FakeLease:
     def retire(self):
         FakeLease.retired += 1
         return []
+
+
+class ReadbackTest(unittest.TestCase):
+    def setUp(self):
+        plan = deployment.load("staging")
+        world = FakeWorld(plan)
+        self.run = proof.Run(world, world, plan, {}, "a" * 40, [], ".")
+        self.s3 = world.s3
+        self.bucket = plan.completed_bucket
+        self.keys = []
+        self.run.manifests = {}
+        for label in ("first", "second", "third", "fourth"):
+            prefix = f"{label}/"
+            self.run.jobs[label] = label
+            self.run.receipt["jobs"][label] = {"prefix": prefix}
+            members = []
+            for path in ("b.bin", "a.bin"):
+                key = prefix + path
+                data = key.encode()
+                self.keys.append(key)
+                self.s3.objects[self.bucket, key] = data
+                members.append({"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            self.run.manifests[label] = {"members": members}
+
+    def test_streams_across_jobs_with_four_workers_and_keeps_manifest_order(self):
+        wave = threading.Barrier(4, timeout=5)
+        lock = threading.Lock()
+        hashed = []
+        sha256 = self.s3.sha256
+
+        def checksum(bucket, key):
+            with lock:
+                hashed.append(key)
+            wave.wait()
+            return sha256(bucket, key)
+
+        with patch.object(self.run, "guard"), patch.object(self.s3, "sha256", checksum):
+            self.run.readback(self.s3)
+        self.assertCountEqual(hashed, self.keys)
+        self.assertEqual(self.run.receipt["sha256"], {"matched": 8, "expected": 8})
+        results = [result for job in self.run.receipt["jobs"].values() for result in job["readback"]]
+        self.assertEqual([result["key"] for result in results], self.keys)
+        self.assertTrue(all(result["ok"] for result in results))
+
+    def test_reports_missing_and_unexpected_objects_before_streaming(self):
+        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
+        with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
+            with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
+                self.run.readback(self.s3)
+        checksum.assert_not_called()
 
 
 class RunTest(unittest.TestCase):
