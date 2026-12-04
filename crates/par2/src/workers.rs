@@ -81,9 +81,11 @@ impl ServiceExecutor {
     /// ranges. Returns its ETag and the CRC-32 of the bytes it uploaded.
     pub async fn publish_part(
         &self,
-        job: PartJob,
+        mut job: PartJob,
+        coalesce_reads: bool,
         cancel: &CancellationToken,
     ) -> Result<(String, u32)> {
+        job.coalesce_reads = coalesce_reads;
         let body = self
             .call(PUBLISH_PATH, serde_json::to_string(&job), cancel)
             .await?;
@@ -199,7 +201,10 @@ pub async fn serve(
             }
         };
         let result = match target {
-            Ok((total, target)) => stream_part(job, total, store, target).await,
+            Ok((total, target)) => {
+                let coalesce = path == PUBLISH_PATH && job.coalesce_reads;
+                stream_part(job, total, store, target, coalesce).await
+            }
             Err(error) => Err(error),
         };
         return match result {
@@ -221,19 +226,26 @@ pub async fn serve(
     }
 }
 
-/// Upload a part of `target` while its ranges stream in from staging, so a
-/// request holds at most four 1 MiB range reads instead of the whole part.
+/// Upload a part of `target` while its ranges stream in from staging.
 /// Returns the part's ETag and the CRC-32 of the bytes it uploaded.
 async fn stream_part(
-    job: PartJob,
+    mut job: PartJob,
     total: usize,
     store: &R2Store,
     target: &R2Store,
+    coalesce: bool,
 ) -> Result<(String, u32)> {
     // The coordinator uploads layouts with more ranges itself.
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
+    let reads_in_flight = if coalesce {
+        job.coalesce_published_ranges();
+        // Two 4 MiB reads per request, including split-volume parts.
+        2
+    } else {
+        4
+    };
     let reader = R2Store(store.0.clone());
     let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
     let body = futures_util::stream::iter(job.ranges)
@@ -247,7 +259,7 @@ async fn stream_part(
                 }
             }
         })
-        .buffered(4)
+        .buffered(reads_in_flight)
         .inspect({
             let crc = crc.clone();
             move |chunk| {

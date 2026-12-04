@@ -289,6 +289,7 @@ impl Pipeline {
                 .job(context.id)
                 .await?
                 .ok_or_else(|| error("missing job"))?;
+            let job_bytes = job.bytes;
             let policy = &settings.output;
             let root = job.output_prefix.unwrap_or_else(|| {
                 root_path(
@@ -437,6 +438,7 @@ impl Pipeline {
                                     &left,
                                     &context.cancel,
                                     &final_journal,
+                                    false,
                                 )
                                 .await
                                 .map(|()| entries)
@@ -451,6 +453,7 @@ impl Pipeline {
                         &outputs,
                         &context.cancel,
                         &final_journal,
+                        super::stored::coalesce_reads(job_bytes, context.env),
                     )
                     .await
                     .map(|()| entries),

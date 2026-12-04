@@ -8,8 +8,9 @@ use nzb_storage::{
 };
 use nzb_unpack::{StoredMember, StoredZip};
 
-/// The service copies at most 1 MiB per range.
+/// The wire format caps each range at 1 MiB. The service can join them before reading.
 const SPAN: u64 = 1024 * 1024;
+const LARGE_JOB_BYTES: u64 = 1024 * 1024 * 1024;
 /// Part requests in flight, as for repair part copies: below the runtime's
 /// six open connections, leaving headroom for the copier's own reads.
 /// Members are published one at a time, so a failure never drops another
@@ -25,22 +26,36 @@ pub(super) async fn publish(
     outputs: &[(&StoredMember, String)],
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
+    coalesce_reads: bool,
 ) -> nzb_unpack::Result<()> {
-    for (member, key) in outputs {
-        publish_member(destination, executor, layout, member, key, cancel, journal).await?;
-        crate::meter::output(member.size);
+    for output in outputs {
+        publish_member(
+            destination,
+            executor,
+            layout,
+            output,
+            cancel,
+            journal,
+            coalesce_reads,
+        )
+        .await?;
+        crate::meter::output(output.0.size);
     }
     Ok(())
+}
+
+pub(super) fn coalesce_reads(job_bytes: u64, env: &worker::Env) -> bool {
+    job_bytes >= LARGE_JOB_BYTES && !super::compose::switched_on(env)
 }
 
 async fn publish_member(
     destination: &R2Store,
     executor: &ServiceExecutor,
     layout: &StoredZip,
-    member: &StoredMember,
-    key: &str,
+    (member, key): &(&StoredMember, String),
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
+    coalesce_reads: bool,
 ) -> nzb_unpack::Result<()> {
     let damaged = std::cell::Cell::new(false);
     let result = publish_parts(
@@ -58,12 +73,13 @@ async fn publish_member(
                 layout.ranges(member.offset + offset, length as u64, SPAN),
             );
             async move {
-                let (etag, crc32) = executor.publish_part(job, cancel).await.map_err(|error| {
-                    StorageError::Backend {
+                let (etag, crc32) = executor
+                    .publish_part(job, coalesce_reads, cancel)
+                    .await
+                    .map_err(|error| StorageError::Backend {
                         operation: "copy stored ZIP part",
                         message: error.to_string(),
-                    }
-                })?;
+                    })?;
                 Ok((etag, (crc32, length as u64)))
             }
         },

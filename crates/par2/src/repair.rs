@@ -179,6 +179,8 @@ pub struct PartJob {
     pub(crate) upload_id: String,
     pub(crate) number: u16,
     pub(crate) ranges: Vec<Span>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) coalesce_reads: bool,
 }
 
 fn staged_key(key: &str) -> bool {
@@ -213,6 +215,7 @@ impl PartJob {
                     length,
                 })
                 .collect(),
+            coalesce_reads: false,
         }
     }
 
@@ -230,6 +233,28 @@ impl PartJob {
         self.validate_target(|key| {
             !key.is_empty() && !key.starts_with("_staging/") && key.len() <= 1024
         })
+    }
+
+    /// Merge ordered, contiguous reads within one staging object. The wire
+    /// ranges stay at 1 MiB so an older publication service can still copy them.
+    /// Call only after validating the part and applying the service's range cap.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn coalesce_published_ranges(&mut self) {
+        const READ_BYTES: usize = 4 * MAX_STRIPE_BYTES;
+        let mut merged: Vec<Span> = Vec::new();
+        for span in std::mem::take(&mut self.ranges) {
+            if let Some(last) = merged.last_mut() {
+                if last.key == span.key
+                    && last.offset + last.length as u64 == span.offset
+                    && last.length + span.length <= READ_BYTES
+                {
+                    last.length += span.length;
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
+        self.ranges = merged;
     }
 
     fn validate_target(&self, target: impl Fn(&str) -> bool) -> Result<usize> {
@@ -754,6 +779,7 @@ impl<'a> RepairPlan<'a> {
                         upload_id: upload_id.to_owned(),
                         number,
                         ranges,
+                        coalesce_reads: false,
                     };
                     let request: usize = part.ranges.iter().map(|span| span.key.len() + 64).sum();
                     let copied = &copied;
@@ -1126,6 +1152,7 @@ mod tests {
             upload_id: "upload".into(),
             number,
             ranges,
+            coalesce_reads: false,
         };
         let valid = part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES)]);
         assert_eq!(valid.validate().unwrap(), MAX_STRIPE_BYTES);
@@ -1168,6 +1195,44 @@ mod tests {
                 Err(Error::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn published_reads_merge_only_contiguous_spans_of_the_same_object() {
+        let mib = MAX_STRIPE_BYTES as u64;
+        let ranges = (0..5)
+            .map(|index| ("_staging/job/a", 17 + index * mib))
+            .chain([
+                ("_staging/job/b", 0),
+                ("_staging/job/b", mib),
+                ("_staging/job/b", 3 * mib),
+                ("_staging/job/a", 17 + 5 * mib),
+            ])
+            .map(|(key, offset)| (key.into(), offset, MAX_STRIPE_BYTES));
+        let job = PartJob::new("job/file".into(), "upload".into(), 1, ranges);
+
+        let encoded = serde_json::to_value(&job).unwrap();
+        assert!(encoded.get("coalesce_reads").is_none());
+        let mut job: PartJob = serde_json::from_value(encoded).unwrap();
+        assert!(!job.coalesce_reads);
+        assert_eq!(job.validate_published().unwrap(), 9 * MAX_STRIPE_BYTES);
+
+        job.coalesce_published_ranges();
+        let merged: Vec<_> = job
+            .ranges
+            .iter()
+            .map(|span| (span.key.as_str(), span.offset, span.length as u64))
+            .collect();
+        assert_eq!(
+            merged,
+            [
+                ("_staging/job/a", 17, 4 * mib),
+                ("_staging/job/a", 17 + 4 * mib, mib),
+                ("_staging/job/b", 0, 2 * mib),
+                ("_staging/job/b", 3 * mib, mib),
+                ("_staging/job/a", 17 + 5 * mib, mib),
+            ]
+        );
     }
 
     #[test]

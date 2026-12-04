@@ -1256,6 +1256,7 @@ fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
                         length: 2,
                     })
                     .collect(),
+                coalesce_reads: false,
             };
             let (etag, _) = part.execute(&storage, &cancel).await.unwrap();
             storage
