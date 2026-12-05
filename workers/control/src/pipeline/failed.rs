@@ -120,7 +120,21 @@ pub(crate) async fn failed_output(env: &Env, db: &Db, path: &str) -> Result<Resp
     if !valid_id(id) {
         return failure("Failed output was not found", 404);
     }
-    let prefix = format!("{FAILED_PREFIX}{id}/");
+    let mut prefix = format!("{FAILED_PREFIX}{id}");
+    let limit = if let Some(part) = part {
+        if part.contains('/') {
+            return failure("Failed output was not found", 404);
+        }
+        prefix.push('/');
+        prefix.push_str(part);
+        1
+    } else {
+        -1
+    };
+    // Replacing the final slash with '0' gives the exclusive upper bound
+    // of the slash-terminated prefix in the journal's binary key order.
+    let end = format!("{prefix}0");
+    prefix.push('/');
     #[derive(Deserialize)]
     struct Object {
         object_key: String,
@@ -128,27 +142,27 @@ pub(crate) async fn failed_output(env: &Env, db: &Db, path: &str) -> Result<Resp
     let keys: Vec<Object> = db.sql(
         "SELECT object_key FROM final_objects JOIN jobs ON jobs.id = final_objects.job_id
          WHERE jobs.id = ?1 AND state = 'failed' AND failed_output = 1 AND hidden = 0 AND cleanup = 0
-         AND substr(object_key, 1, length(?2)) = ?2 ORDER BY object_key",
-        &[id.into(), prefix.as_str().into()],
+         AND object_key >= ?2 AND object_key < ?3 ORDER BY object_key LIMIT ?4",
+        &[id.into(), prefix.as_str().into(), end.into(), limit.into()],
     )?.all().await?.results()?;
-    if keys.is_empty() {
+    let Some(key) = keys.first() else {
         return failure("Failed output was not found", 404);
-    }
-    let files = keys
-        .iter()
-        .filter_map(|row| row.object_key.strip_prefix(&prefix)?.split_once('/'));
-    let Some(part) = part else {
-        let files = files
+    };
+    if part.is_none() {
+        let files = keys
+            .iter()
+            .filter_map(|row| row.object_key.strip_prefix(&prefix)?.split_once('/'))
             .map(|(part, name)| serde_json::json!({"part": part, "name": name}))
             .collect::<Vec<_>>();
         return Response::from_json(&serde_json::json!({"files": files}));
-    };
-    let Some((_, name)) = files.into_iter().find(|&(key, _)| key == part) else {
-        return failure("Failed output was not found", 404);
-    };
+    }
+    let name = key
+        .object_key
+        .strip_prefix(&prefix)
+        .ok_or_else(|| error("Unexpected failed output key"))?;
     let Some(object) = env
         .bucket("COMPLETED")?
-        .get(format!("{prefix}{part}/{name}"))
+        .get(key.object_key.as_str())
         .execute()
         .await?
     else {
