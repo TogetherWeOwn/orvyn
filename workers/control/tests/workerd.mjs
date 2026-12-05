@@ -509,7 +509,6 @@ async function articles(request) {
       const references = rawYencRejectionReferences.get(fault) ?? [];
       references.push(request.headers.get("x-request-id"));
       rawYencRejectionReferences.set(fault, references);
-      single[single.indexOf("352441c2")] = 0x30;
     }
     const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
     const payloads = stat ? [] : ids.map((id) => rawFrames.get(id) ?? single);
