@@ -446,7 +446,7 @@ async fn extract_encrypted_archives() {
     let cancel = CancellationToken::new();
     let destination = Destination::<support::Memory, _>::ExternalS3(&s3);
     let seven_zip = vec![&SEVEN_ZIP[54..], &SEVEN_ZIP[..54]];
-    let split_zip = split_zip_fixture();
+    let [zip_first, zip_middle, zip_last] = split_zip_fixture();
     let mut split_rar = SPLIT_RAR5.to_vec();
     split_rar.reverse();
     let split_rar_output = TEXT.repeat(5);
@@ -456,7 +456,7 @@ async fn extract_encrypted_archives() {
         (
             "zip-split",
             Format::Zip,
-            split_zip.iter().rev().map(Vec::as_slice).collect(),
+            vec![&zip_middle[..], &zip_last, &zip_first],
             TEXT,
         ),
         ("7z", Format::SevenZip, seven_zip, TEXT),
