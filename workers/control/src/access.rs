@@ -2,6 +2,7 @@ use std::{cell::RefCell, collections::HashMap};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use js_sys::{Array, Date, Object};
+use nzb_core::observability;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -300,8 +301,13 @@ async fn verify(config: &Config, token: &str) -> bool {
     {
         return false;
     }
-    let Ok(Some(key)) = find_key(&config.issuer, &header.kid).await else {
-        return false;
+    let key = match find_key(&config.issuer, &header.kid).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return false,
+        Err(_) => {
+            observability::note("access_signing_keys_failed");
+            return false;
+        }
     };
     rsa_verify(&key, message.as_bytes(), &signature)
         .await
