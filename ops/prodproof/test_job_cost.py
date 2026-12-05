@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import job_cost
 
@@ -31,6 +33,65 @@ class JobCostTest(unittest.TestCase):
         self.assertEqual(small_report["jobs"], 1)
         self.assertEqual(small_report["usagePerJob"]["workerRequests"], 15.00025)
         self.assertEqual(small_report["cpuSecondsPerStagedGb"], 15.00025)
+        self.assertEqual(small_report["accountedUsage"], {})
+        self.assertEqual(report["usageAccounting"]["unattributedByReason"]["rollout"],
+                         analytics[0])
+
+    def test_idle_overlap_and_rollout_reconcile_each_counter(self):
+        rows = [self.row("small", 10000, 40000),
+                self.row("large", 20000, 50000, size=2_000_000_000),
+                self.row("crosses", 65000, 210000),
+                self.row("later", 180000, 210000)]
+        counts = {"workerCpuMs": 11.5, "doCpuMs": 3.2, "d1ReadQueries": 2,
+                  "d1WriteQueries": 3, "d1RowsRead": 9, "d1RowsWritten": 5,
+                  "r2ClassA": 1, "r2ClassB": 2, "r2FreeRequests": 3, "unpricedR2Requests": 4}
+        analytics = dict.fromkeys(range(0, 300000, 60000), counts)
+        releases = [(0, 90000, "a"), (90000, 135000, None), (135000, 300000, "b")]
+        report = job_cost.report(rows, analytics, releases)
+        accounting = report["usageAccounting"]
+        self.assertEqual(report["unassignedJobs"], 1)
+        classes = [item for release in report["releases"] for item in release["classes"]]
+        self.assertEqual([item["jobs"] for item in classes], [1, 1, 1])
+        for name, count in counts.items():
+            with self.subTest(counter=name):
+                for item in classes:
+                    self.assertAlmostEqual(item["accountedUsage"][name], count / 2)
+                self.assertAlmostEqual(accounting["queried"][name], 5 * count)
+                self.assertAlmostEqual(accounting["attributed"][name], 1.5 * count)
+                self.assertAlmostEqual(accounting["unattributed"][name], 3.5 * count)
+                self.assertAlmostEqual(accounting["unattributedByReason"]["rollout"][name], 2 * count)
+                self.assertAlmostEqual(accounting["unattributedByReason"]["noObservedJob"][name], count)
+                self.assertAlmostEqual(accounting["unattributedByReason"]["unassignedJob"][name], count / 2)
+                self.assertAlmostEqual(accounting["reconciledFraction"][name], 1)
+        self.assertNotIn("d1ReadQueries", classes[0]["usagePerJob"])
+        self.assertNotIn("r2FreeRequests", classes[0]["usagePerJob"])
+
+    def test_collect_queries_the_whole_window_without_receipts(self):
+        api = Mock()
+        api.pages.return_value = [{"created_on": job_cost.iso(0),
+                                   "versions": [{"version_id": "v", "percentage": 100}]}]
+        api.rest.side_effect = lambda path: (
+            [{"id": "ns", "script": "worker", "class": "Queue", "use_sqlite": True}]
+            if path.startswith("/workers/durable_objects") else {"annotations": {"workers/tag": "a" * 40}}
+        )
+        api.jobs.return_value = []
+        api.usage.side_effect = lambda kind, names, lo, hi: (
+            [{"dimensions": {"datetimeMinute": job_cost.iso(lo)},
+              "sum": {"cpuTimeUs": 1000, "requests": 1, "errors": 0}}] if kind == "worker" else []
+        )
+        plan = SimpleNamespace(scripts=("worker",), metrics_dataset="dataset", database_id="db",
+                               staging_bucket="input", completed_bucket="output")
+        start, midnight, end = job_cost.DAY - job_cost.MINUTE, job_cost.DAY, job_cost.DAY + job_cost.MINUTE
+        report = job_cost.collect(api, plan, start, end)
+        api.usage.assert_has_calls([
+            call(kind, names, lo, hi)
+            for lo, hi in [(start, midnight), (midnight, end)]
+            for kind, names in {"worker": ["worker"], "doTime": ["ns"], "doCalls": ["ns"],
+                                "d1": ["db"], "r2": ["input", "output"]}.items()
+        ], any_order=True)
+        self.assertEqual(api.usage.call_count, 10)
+        self.assertEqual(report["releases"][0]["classes"], [])
+        self.assertEqual(report["usageAccounting"]["unattributedByReason"]["noObservedJob"]["workerCpuMs"], 2)
 
     def test_sqlite_and_d1_charge_separately_and_unclassified_r2_withholds_total(self):
         namespace = {"ns": {"use_sqlite": True, "class": "DictionaryShard"}}
@@ -53,7 +114,7 @@ class JobCostTest(unittest.TestCase):
         self.assertIsNone(by_class["usdListPerJob"]["total"])
         self.assertEqual(job_cost.usage_counts("r2", {
             "dimensions": {"actionType": "DeleteObjects"}, "sum": {"requests": 10},
-        }, {}), {})
+        }, {}), {"r2FreeRequests": 10})
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ use std::{
     num::NonZeroU16,
     pin::pin,
     rc::{Rc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,6 +24,7 @@ use nzb_transport::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "articles-worker")]
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "articles-worker")]
@@ -38,6 +40,9 @@ use crate::{
 
 const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
+// Three grouped lanes previously held up to four articles each. Let one
+// provider request fill that budget while keeping the isolate-wide bound.
+const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
@@ -67,6 +72,7 @@ struct PendingStats {
 thread_local! {
     static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
+    static GROUPED_ARTICLES: Arc<Semaphore> = Arc::new(Semaphore::new(GROUPED_ARTICLE_SLOTS));
 }
 
 fn add_stats(server: &config::Server, counters: &ServerCounters) {
@@ -476,7 +482,7 @@ fn provider(settings: &config::ArticleSettings, index: usize) -> Result<&config:
         .ok_or_else(|| error("no such provider"))
 }
 
-#[cfg_attr(feature = "articles-worker", durable_object)]
+#[cfg_attr(feature = "articles-worker", durable_object(alarm))]
 pub struct ProviderConnections {
     state: State,
     env: Env,
@@ -485,6 +491,7 @@ pub struct ProviderConnections {
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
     sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
     idle: RefCell<Vec<IdleSession>>,
+    idle_alarm: futures_util::lock::Mutex<Option<u64>>,
 }
 
 struct IdleSession {
@@ -505,6 +512,7 @@ impl DurableObject for ProviderConnections {
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
             idle: RefCell::default(),
+            idle_alarm: futures_util::lock::Mutex::new(None),
         }
     }
 
@@ -609,7 +617,8 @@ impl ProviderConnections {
             Some(fresh) => fresh.saved_server(server).unwrap_or(server),
             None => live,
         };
-        if !live.enabled {
+        let now = worker::Date::now().as_millis();
+        if !live.enabled || !live.policy.eligible(batch.posted_at, now) {
             self.close_idle(server);
             return Ok(Response::empty()?.with_status(204));
         }
@@ -633,9 +642,10 @@ impl ProviderConnections {
             self.close_idle(server);
             return Response::error("Provider transfer quota is reached", 423);
         }
-        if keys
-            .active(&storage, &live.policy, worker::Date::now().as_millis())
-            .await?
+        if (waited || live.policy.quota_bytes != 0)
+            && keys
+                .active(&storage, &live.policy, worker::Date::now().as_millis())
+                .await?
         {
             self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
@@ -750,8 +760,14 @@ impl ProviderConnections {
         keys.record(&storage, &live.policy, failure.as_ref())
             .await?;
         if !idle.is_empty() {
+            let mut scheduled = self.idle_alarm.lock().await;
             let expires = worker::Date::now().as_millis() + hold_ms;
-            if self.schedule_idle_alarm(expires).await.is_ok() && !session.is_cancelled() {
+            if self
+                .schedule_idle_alarm(&mut scheduled, expires)
+                .await
+                .is_ok()
+                && !session.is_cancelled()
+            {
                 self.idle
                     .borrow_mut()
                     .extend(idle.into_iter().map(|client| IdleSession {
@@ -798,14 +814,18 @@ impl ProviderConnections {
     }
 
     async fn expire_idle(&self) -> Result<Response> {
+        let mut scheduled = self.idle_alarm.lock().await;
         let now = worker::Date::now().as_millis();
+        if scheduled.is_some_and(|due| due <= now) {
+            *scheduled = None;
+        }
         let next = {
             let mut idle = self.idle.borrow_mut();
             idle.retain(|entry| entry.expires > now);
             idle.iter().map(|entry| entry.expires).min()
         };
         if let Some(next) = next {
-            self.schedule_idle_alarm(next).await?;
+            self.schedule_idle_alarm(&mut scheduled, next).await?;
         }
         Response::empty()
     }
@@ -840,19 +860,25 @@ impl ProviderConnections {
         None
     }
 
-    async fn schedule_idle_alarm(&self, due: u64) -> Result<()> {
+    async fn schedule_idle_alarm(&self, scheduled: &mut Option<u64>, due: u64) -> Result<()> {
+        if scheduled.is_some_and(|when| when <= due) {
+            return Ok(());
+        }
         let storage = self.state.storage();
-        if !storage
+        if let Some(when) = storage
             .get_alarm()
             .await?
-            .is_some_and(|when| when <= due as i64)
+            .filter(|when| *when <= due as i64)
         {
-            storage
-                .set_alarm(Duration::from_millis(
-                    due.saturating_sub(worker::Date::now().as_millis()),
-                ))
-                .await?;
+            *scheduled = Some(when as u64);
+            return Ok(());
         }
+        storage
+            .set_alarm(Duration::from_millis(
+                due.saturating_sub(worker::Date::now().as_millis()),
+            ))
+            .await?;
+        *scheduled = Some(due);
         Ok(())
     }
 
@@ -1454,7 +1480,19 @@ impl LaneProvider {
         index: usize,
         ids: &[&str],
     ) -> Result<BatchResult> {
-        let current = config::ArticleSettings::current(source.env, source.db).await?;
+        // The wave already checked live controls. A delayed retry can outlive that read.
+        let now = worker::Date::now().as_millis();
+        let current = match &source.controls {
+            Some(controls)
+                if now.saturating_sub(controls.checked_at) < source.control_refresh_ms() =>
+            {
+                controls.settings.clone()
+            }
+            _ => {
+                let live = source.db.live_controls().await?;
+                config::decode_cached(source.env, "live", live.sealed)?
+            }
+        };
         let server = &source.servers[index];
         let Some(live) =
             lane_provider(source.env, &current.servers).filter(|live| live.same_endpoint(server))
@@ -1726,12 +1764,12 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
     batch
 }
 
-#[derive(Clone, Copy)]
 struct DownloadControls {
     checked_at: u64,
     bandwidth: config::Bandwidth,
     available: [bool; config::MAX_SERVERS],
     quota_reached: bool,
+    settings: Rc<config::Settings>,
 }
 
 struct ArticleSource<'a> {
@@ -1739,6 +1777,7 @@ struct ArticleSource<'a> {
     env: &'a Env,
     db: &'a Db,
     id: &'a str,
+    attempt: u32,
     posted_at: u64,
     servers: &'a [config::Server],
     policy: &'a config::DownloadPolicy,
@@ -1749,7 +1788,7 @@ struct ArticleSource<'a> {
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
     local: Option<LaneProvider>,
-    /// Controls read with the phase, used for the first check.
+    /// Controls read with the phase or the latest rate and progress sample.
     seed: Option<crate::db::LiveControls>,
     /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
     /// its share so the job as a whole stays within the configured limits.
@@ -1789,7 +1828,7 @@ impl ArticleSource<'_> {
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
     }
 
-    async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
+    async fn refresh_controls(&mut self) -> nzb_storage::Result<&DownloadControls> {
         let now = worker::Date::now().as_millis();
         let live = match self.seed.take() {
             Some(seed) if now.saturating_sub(seed.read_at) < self.control_refresh_ms() => seed,
@@ -1818,22 +1857,23 @@ impl ArticleSource<'_> {
             .await
             .map_err(|_| download_error("could not read provider transfer quotas"))?;
         let state = DownloadControls {
-            checked_at: now,
+            checked_at: live.read_at,
             bandwidth,
             available,
             quota_reached,
+            settings,
         };
-        self.controls = Some(state);
-        Ok(state)
+        Ok(self.controls.insert(state))
     }
 
     async fn controls(&mut self) -> nzb_storage::Result<(u32, [bool; config::MAX_SERVERS])> {
+        let share = self.share;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
             let now = worker::Date::now().as_millis();
-            let state = match self.controls {
+            let state = match &self.controls {
                 Some(state) if now.saturating_sub(state.checked_at) < self.control_refresh_ms() => {
                     state
                 }
@@ -1841,12 +1881,12 @@ impl ArticleSource<'_> {
             };
             if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
                 return Ok((
-                    shared_limit(state.bandwidth.bytes_per_second, self.share),
+                    shared_limit(state.bandwidth.bytes_per_second, share),
                     state.available,
                 ));
             }
-            self.wait(if state.quota_reached { 15_000 } else { 5_000 })
-                .await?;
+            let wait = if state.quota_reached { 15_000 } else { 5_000 };
+            self.wait(wait).await?;
         }
     }
 
@@ -2125,10 +2165,14 @@ impl ArticleSource<'_> {
                 // Lanes download at about the same rate, so one lane's sample scales to the job.
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
-                self.db
-                    .download_sample(self.id, progress, rate)
+                if let Some(live) = self
+                    .db
+                    .sample_download_controls(self.id, self.attempt, progress, rate, now)
                     .await
-                    .map_err(|_| download_error("could not record download progress"))?;
+                    .map_err(|_| download_error("could not record download progress"))?
+                {
+                    self.seed = Some(live);
+                }
             }
             if delay == 0 {
                 return Ok(());
@@ -2198,6 +2242,8 @@ pub struct FileStream<'a> {
     file: &'a nzb_index::NzbFile,
     pub cursor: Cursor,
     buffered: VecDeque<Option<Article>>,
+    grouped: bool,
+    article_slots: Option<OwnedSemaphorePermit>,
     max_size: u64,
     // Each service wave is bounded by both provider connections and body bytes.
     fetched: usize,
@@ -2253,6 +2299,17 @@ impl FileStream<'_> {
                     return Err(download_error(
                         "too many segments in a single multipart part",
                     ));
+                }
+                if self.grouped {
+                    let slots = GROUPED_ARTICLES.with(Arc::clone);
+                    let permit = slots.acquire_many_owned((end - self.cursor.segment) as u32);
+                    self.article_slots =
+                        match select(pin!(self.source.cancel.cancelled()), pin!(permit)).await {
+                            Either::Left(_) => return Err(StorageError::Cancelled),
+                            Either::Right((permit, _)) => {
+                                Some(permit.expect("article slots stay open"))
+                            }
+                        };
                 }
                 self.buffered = self
                     .source
@@ -2327,6 +2384,9 @@ impl FileStream<'_> {
 
     fn advance(&mut self) {
         self.buffered.pop_front();
+        if let Some(slots) = &mut self.article_slots {
+            drop(slots.split(1));
+        }
         self.cursor.segment += 1;
         self.cursor.consumed = 0;
     }
@@ -2365,15 +2425,19 @@ impl<'a> FileStream<'a> {
                 }
             });
         let lane_reads_here = local.is_some();
+        let source = ArticleSource::new(env, context, settings, file.date, false)?;
+        let grouped = share > 1 && source.providers && !lane_reads_here;
         Ok(Self {
             source: ArticleSource {
                 share: share.max(1),
                 local,
-                ..ArticleSource::new(env, context, settings, file.date, false)?
+                ..source
             },
             file,
             cursor,
             buffered: VecDeque::new(),
+            grouped,
+            article_slots: None,
             max_size: file
                 .total_bytes()
                 .saturating_mul(4)
@@ -2386,6 +2450,8 @@ impl<'a> FileStream<'a> {
                 / ARTICLE_BYTES)
                 .min(if lane_reads_here {
                     MAX_WAVE / 2
+                } else if grouped {
+                    GROUPED_ARTICLE_SLOTS
                 } else if share > 1 {
                     // Lanes can share an isolate, so each holds fewer articles.
                     MAX_WAVE / 4
@@ -2411,6 +2477,7 @@ impl<'a> ArticleSource<'a> {
             env,
             db: context.db,
             id: context.id,
+            attempt: context.attempt(),
             posted_at,
             servers: &settings.servers,
             policy: &settings.download,

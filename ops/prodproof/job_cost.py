@@ -35,6 +35,7 @@ R2_A = set("""ListBuckets PutBucket ListObjects PutObject CopyObject CompleteMul
 R2_B = set("""HeadBucket HeadObject GetObject UsageSummary GetBucketEncryption GetBucketLocation
     GetBucketCors GetBucketLifecycleConfiguration""".split())
 R2_FREE = {"DeleteObject", "DeleteObjects", "DeleteBucket", "AbortMultipartUpload"}
+ACCOUNTING_ONLY = {"d1ReadQueries", "d1WriteQueries", "r2FreeRequests"}
 
 QUERIES = {
     "worker": ("workersInvocationsAdaptive", "scriptName_in:$n", "scriptName",
@@ -188,10 +189,11 @@ def usage_counts(kind, row, namespaces):
         return {"doRequests": values["requests"]}
     if kind == "d1":
         return {"d1Queries": values["readQueries"] + values["writeQueries"],
+                "d1ReadQueries": values["readQueries"], "d1WriteQueries": values["writeQueries"],
                 "d1RowsRead": values["rowsRead"], "d1RowsWritten": values["rowsWritten"]}
     action = row["dimensions"]["actionType"]
     if action in R2_FREE:
-        return {}
+        return {"r2FreeRequests": values["requests"]}
     key = "r2ClassA" if action in R2_A else "r2ClassB" if action in R2_B else "unpricedR2Requests"
     return {key: values["requests"]}
 
@@ -205,40 +207,85 @@ def job_class(job):
     return "large-extract" if int(job["extracted"]) else "large-other"
 
 
-def allocate(jobs, analytics):
-    """Assign each active minute once, splitting it by elapsed overlap when jobs share it."""
+def job_overlaps(jobs, minutes):
+    """Find the elapsed overlap of each observed attempt with each queried minute."""
     active = defaultdict(list)
-    minutes = sorted(analytics)
     for i, job in enumerate(jobs):
         lo, hi = int(job["started"]), int(job["finished"])
         begin = bisect_left(minutes, lo // MINUTE * MINUTE)
         end = bisect_left(minutes, hi)
         for minute in minutes[begin:end]:
             active[minute].append((i, min(minute + MINUTE, hi) - max(minute, lo)))
+    return active
+
+
+def allocate(jobs, analytics, releases, cohorts):
+    """Allocate the legacy estimates and reconcile the same source counters by minute."""
+    starts = [lo for lo, _, _ in releases]
+    active = job_overlaps(jobs, sorted(analytics))
     costs = [Counter() for _ in jobs]
+    classes = defaultdict(Counter)
+    remainder = {reason: Counter() for reason in ("rollout", "noObservedJob", "unassignedJob")}
+    queried = Counter()
     for minute, counts in analytics.items():
+        queried.update(counts)
+        k = bisect_right(starts, minute) - 1
+        stable = k >= 0 and releases[k][2] is not None and minute + MINUTE <= releases[k][1]
         matches = active.get(minute, [])
+        if not stable:
+            remainder["rollout"].update(counts)
+        elif not matches:
+            remainder["noObservedJob"].update(counts)
         elapsed = sum(overlap for _, overlap in matches)
         for i, overlap in matches:
-            costs[i].update({name: count * overlap / elapsed for name, count in counts.items()})
-    return costs
+            share = {name: count * overlap / elapsed for name, count in counts.items()}
+            costs[i].update(share)
+            if stable:
+                cohort = cohorts[i]
+                if cohort is None:
+                    remainder["unassignedJob"].update(share)
+                else:
+                    classes[cohort].update(share)
+
+    attributed, unattributed = Counter(), Counter()
+    for counts in classes.values():
+        attributed.update(counts)
+    for counts in remainder.values():
+        unattributed.update(counts)
+    fractions = {}
+    for name, total in sorted(queried.items()):
+        covered = attributed[name] + unattributed[name]
+        fraction = 1 - abs(covered - total) / total if total else float(covered == 0)
+        if not fraction >= 0.999:
+            raise ValueError(f"{name} usage failed 99.9% reconciliation")
+        fractions[name] = fraction
+    return costs, classes, {
+        "queried": queried,
+        "attributed": attributed,
+        "unattributed": unattributed,
+        "unattributedByReason": remainder,
+        "reconciledFraction": fractions,
+    }
 
 
 def report(rows, analytics, releases):
     jobs = list({(j["job"], j["attempt"]): j for j in rows if int(j["finished"]) > int(j["started"])}.values())
     starts = [lo for lo, _, _ in releases]
-    release_costs = defaultdict(Counter)
-    unassigned = 0
-    for job, usage in zip(jobs, allocate(jobs, analytics)):
+    cohorts = []
+    for job in jobs:
         k = bisect_right(starts, int(job["started"])) - 1
         if k < 0 or int(job["finished"]) >= releases[k][1] or releases[k][2] is None:
-            unassigned += 1
-            continue
-        key = (k, job_class(job), job["state"])
-        release_costs[key].update(usage)
-        release_costs[key].update({"jobs": 1, "sampledReceipts": int(float(job["weight"]) > 1),
-                                   "stagedBytes": int(job["decoded"]),
-                                   "wallMs": int(job["finished"]) - int(job["started"])})
+            cohorts.append(None)
+        else:
+            cohorts.append((k, job_class(job), job["state"]))
+    costs, accounted, accounting = allocate(jobs, analytics, releases, cohorts)
+    release_costs = defaultdict(Counter)
+    for job, key, usage in zip(jobs, cohorts, costs):
+        if key is not None:
+            release_costs[key].update({name: count for name, count in usage.items() if name not in ACCOUNTING_ONLY})
+            release_costs[key].update({"jobs": 1, "sampledReceipts": int(float(job["weight"]) > 1),
+                                       "stagedBytes": int(job["decoded"]),
+                                       "wallMs": int(job["finished"]) - int(job["started"])})
     by_interval = defaultdict(list)
     for (k, workload, state), total in sorted(release_costs.items()):
         n = total.pop("jobs")
@@ -256,12 +303,14 @@ def report(rows, analytics, releases):
             "usagePerJob": average, "cpuSecondsPerJob": round(cpu / n, 6),
             "usdListPerJob": {key: round(cost, 9) if cost is not None else None for key, cost in usd.items()},
             "cpuSecondsPerStagedGb": round(cpu / (bytes_staged / 1e9), 6) if bytes_staged else None,
+            "accountedUsage": accounted[k, workload, state],
         })
     return {
         "schema": "job-cost/v1",
         "attribution": "telemetry in active job minutes, split by overlap",
-        "unassignedJobs": unassigned,
+        "unassignedJobs": cohorts.count(None),
         "jobsWithoutTimedWindow": len({(j["job"], j["attempt"]) for j in rows}) - len(jobs),
+        "usageAccounting": accounting,
         "releases": [{"sha": sha, "from": iso(lo), "until": iso(hi), "classes": by_interval[k]}
                      for k, (lo, hi, sha) in enumerate(releases) if sha is not None],
     }
@@ -272,8 +321,6 @@ def collect(api, plan, start, end):
         histories = list(pool.map(lambda script: deploy_history(api, script, start), plan.scripts))
     releases = release_intervals(histories, start, end)
     jobs = api.jobs(plan.metrics_dataset, start, end)
-    if not jobs:
-        return report([], {}, releases)
     namespaces = api.rest("/workers/durable_objects/namespaces?per_page=1000")
     owned = {ns["id"]: ns for ns in namespaces if ns["script"] in plan.scripts}
     if not owned or len(namespaces) >= 1000:
@@ -282,16 +329,10 @@ def collect(api, plan, start, end):
         "worker": list(plan.scripts), "doTime": list(owned), "doCalls": list(owned),
         "r2": [plan.staging_bucket, plan.completed_bucket], "d1": [plan.database_id],
     }
-    # Query only days with live job receipts and limit each query to that day's active span.
-    days = {}
-    for job in jobs:
-        lo = max(start, int(job["started"]) // MINUTE * MINUTE)
-        hi = min(end, (int(job["finished"]) + MINUTE - 1) // MINUTE * MINUTE)
-        for day in range(lo // DAY * DAY, hi, DAY):
-            a, b = max(day, lo), min(day + DAY, hi)
-            old_a, old_b = days.get(day, (a, b))
-            days[day] = (min(a, old_a), max(b, old_b))
-    queries = [(kind, names, lo, hi) for lo, hi in days.values() if lo < hi for kind, names in resources.items()]
+    # Query every minute even when Analytics Engine has no finished attempt.
+    queries = [(kind, names, max(start, day), min(end, day + DAY))
+               for day in range(start // DAY * DAY, end, DAY)
+               for kind, names in resources.items()]
     analytics = defaultdict(Counter)
     with ThreadPoolExecutor(max_workers=5) as pool:
         futures = [(args[0], pool.submit(api.usage, *args)) for args in queries]

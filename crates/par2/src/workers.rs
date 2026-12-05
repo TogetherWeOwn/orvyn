@@ -1,15 +1,17 @@
 //! Private service-binding transport for independent repair stripes.
 
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CancellationToken, RangeStore, StorageError};
 use worker::{Method, Request, RequestInit, Response};
 
 use crate::{
     repair::{MAX_PART_RANGES, MAX_RESPONSE_BYTES},
-    Error, PartJob, Result, StripeExecutor, StripeJob, VerificationExecutor, VerificationJob,
-    VerificationReply,
+    BlockStatus, Error, PartJob, Result, StripeExecutor, StripeJob, VerificationExecutor,
+    VerificationJob, VerificationReply,
 };
+
+mod publish;
 
 const STRIPE_PATH: &str = "/stripe";
 const VERIFY_PATH: &str = "/verify";
@@ -62,7 +64,7 @@ impl StripeExecutor for ServiceExecutor {
         cancel: &CancellationToken,
     ) -> Result<(String, Option<u32>)> {
         let body = self
-            .call(PART_PATH, serde_json::to_string(&job), cancel)
+            .call(PART_PATH, serde_json::to_string(&job), cancel, None)
             .await?;
         let reply: PartReply = serde_json::from_slice(&body).map_err(worker_error)?;
         Ok((reply.etag, reply.crc32))
@@ -81,11 +83,14 @@ impl ServiceExecutor {
     /// ranges. Returns its ETag and the CRC-32 of the bytes it uploaded.
     pub async fn publish_part(
         &self,
-        job: PartJob,
+        mut job: PartJob,
+        coalesce_reads: bool,
         cancel: &CancellationToken,
+        lane: Option<&worker::Stub>,
     ) -> Result<(String, u32)> {
+        job.coalesce_reads = coalesce_reads;
         let body = self
-            .call(PUBLISH_PATH, serde_json::to_string(&job), cancel)
+            .call(PUBLISH_PATH, serde_json::to_string(&job), cancel, lane)
             .await?;
         let reply: PartReply = serde_json::from_slice(&body).map_err(worker_error)?;
         let crc32 = reply
@@ -100,6 +105,7 @@ impl ServiceExecutor {
         path: &str,
         job: serde_json::Result<String>,
         cancel: &CancellationToken,
+        lane: Option<&worker::Stub>,
     ) -> Result<Vec<u8>> {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
@@ -109,11 +115,15 @@ impl ServiceExecutor {
             .with_headers(observability::headers().map_err(worker_error)?)
             .with_body(Some(job.map_err(worker_error)?.into()));
         (self.1)();
-        let mut response = self
-            .0
-            .fetch(format!("https://internal{path}"), Some(init))
-            .await
-            .map_err(worker_error)?;
+        let url = format!("https://internal{path}");
+        let mut response = match lane {
+            Some(lane) => {
+                let request = Request::new_with_init(&url, &init).map_err(worker_error)?;
+                lane.fetch_with_request(request).await
+            }
+            None => self.0.fetch(url, Some(init)).await,
+        }
+        .map_err(worker_error)?;
         if response.status_code() != 200 {
             return Err(Error::Worker(format!(
                 "PAR2 service {path} returned HTTP {}",
@@ -140,7 +150,7 @@ impl VerificationExecutor for ServiceExecutor {
         cancel: &CancellationToken,
     ) -> Result<VerificationReply> {
         let body = self
-            .call(VERIFY_PATH, serde_json::to_string(&job), cancel)
+            .call(VERIFY_PATH, serde_json::to_string(&job), cancel, None)
             .await?;
         serde_json::from_slice(&body).map_err(worker_error)
     }
@@ -157,6 +167,7 @@ pub async fn serve(
     mut request: Request,
     store: &R2Store,
     completed: Option<&R2Store>,
+    deployment_tag: Option<&str>,
 ) -> worker::Result<Response> {
     let path = request.path();
     if request.method() != Method::Post
@@ -181,7 +192,21 @@ pub async fn serve(
             return Response::error("invalid verification request", 400);
         };
         return match job.execute(store, &CancellationToken::new()).await {
-            Ok(result) => Response::from_json(&result),
+            Ok(result) => {
+                let response = Response::from_json(&result)?;
+                if let VerificationReply::Blocks(blocks) = result {
+                    let mut verdict = observability::Par2BlockVerdict::default();
+                    for block in blocks {
+                        match block {
+                            BlockStatus::Verified => verdict.verified += 1,
+                            BlockStatus::Damaged => verdict.damaged += 1,
+                            BlockStatus::Missing => verdict.missing += 1,
+                        }
+                    }
+                    observability::par2_block_verdict(verdict, deployment_tag);
+                }
+                Ok(response)
+            }
             Err(Error::Invalid(_)) => Response::error("invalid verification stripe", 400),
             Err(_) => Response::error("verification execution failed", 502),
         };
@@ -199,7 +224,10 @@ pub async fn serve(
             }
         };
         let result = match target {
-            Ok((total, target)) => stream_part(job, total, store, target).await,
+            Ok((total, target)) => {
+                let coalesce = path == PUBLISH_PATH && job.coalesce_reads;
+                stream_part(job, total, store, target, coalesce).await
+            }
             Err(error) => Err(error),
         };
         return match result {
@@ -221,53 +249,50 @@ pub async fn serve(
     }
 }
 
-/// Upload a part of `target` while its ranges stream in from staging, so a
-/// request holds at most four 1 MiB range reads instead of the whole part.
+/// Upload a part of `target` while its ranges stream in from staging.
 /// Returns the part's ETag and the CRC-32 of the bytes it uploaded.
 async fn stream_part(
-    job: PartJob,
+    mut job: PartJob,
     total: usize,
     store: &R2Store,
     target: &R2Store,
+    coalesce: bool,
 ) -> Result<(String, u32)> {
     // The coordinator uploads layouts with more ranges itself.
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
+    if coalesce {
+        job.coalesce_published_ranges();
+        return publish::stream_part(job, total, store, target).await;
+    }
+
     let reader = R2Store(store.0.clone());
-    let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
-    let body = futures_util::stream::iter(job.ranges)
+    let ranges = stream::iter(job.ranges)
         .map(move |span| {
             let reader = R2Store(reader.0.clone());
-            async move {
-                // Backend error text stays out of the JavaScript stream.
-                match reader.read_range(&span.key, span.offset, span.length).await {
-                    Ok(bytes) if bytes.len() == span.length => Ok(bytes),
-                    _ => Err(worker::Error::RustError("staging range read failed".into())),
-                }
-            }
+            async move { reader.read_range(&span.key, span.offset, span.length).await }
         })
-        .buffered(4)
-        .inspect({
+        .buffered(4);
+    let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
+    let body = ranges
+        // Backend error text stays out of the JavaScript stream.
+        .map_err(|_| worker::Error::RustError("staging range read failed".into()))
+        .inspect_ok({
             let crc = crc.clone();
-            move |chunk| {
-                if let Ok(bytes) = chunk {
-                    let mut hasher = crc.take();
-                    hasher.update(bytes);
-                    crc.set(hasher);
-                }
+            move |bytes| {
+                let mut hasher = crc.take();
+                hasher.update(bytes);
+                crc.set(hasher);
             }
         });
-    let upload = target
-        .0
-        .resume_multipart_upload(&job.key, &job.upload_id)
-        .map_err(worker_error)?;
-    let part = upload
-        .upload_part(
+    let etag = target
+        .upload_part_body(
+            &job.key,
+            &job.upload_id,
             job.number,
             worker::FixedLengthStream::wrap(body, total as u64),
         )
-        .await
-        .map_err(worker_error)?;
-    Ok((part.etag(), crc.take().finalize()))
+        .await?;
+    Ok((etag, crc.take().finalize()))
 }

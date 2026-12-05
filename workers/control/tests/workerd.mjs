@@ -494,6 +494,7 @@ const par2Requests = [];
 const preflightReferences = new Set();
 const uploads = new Map();
 const final = new Map();
+let historyDeletes;
 const feedRequests = [];
 const indexerKey = randomBytes(24).toString("base64");
 const providerRequests = [];
@@ -791,6 +792,19 @@ async function outbound(request) {
     return new Response("<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>");
   }
   if (request.method === "DELETE") {
+    if (historyDeletes && url.pathname.includes(historyDeletes.job)) {
+      const batch = historyDeletes;
+      batch.paths.push(url.pathname);
+      batch.active += 1;
+      batch.peak = Math.max(batch.peak, batch.active);
+      try {
+        await setTimeout(40);
+        if (url.pathname === batch.failPath) return new Response(null, { status: 503 });
+        return new Response(null, { status: final.delete(url.pathname) ? 204 : 404 });
+      } finally {
+        batch.active -= 1;
+      }
+    }
     if (url.searchParams.has("uploadId")) uploads.delete(url.pathname);
     else final.delete(url.pathname);
     return new Response(null, { status: 204 });
@@ -856,8 +870,31 @@ const inputConfig = {
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
-const retryEntry = `import { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
-export { default } from "./entry.mjs";
+const retryEntry = `import Control, { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+export default class extends Control {
+  fetch(request) {
+    const sealed = request.headers.get("x-fixture-replace-settings");
+    if (sealed === null) return super.fetch(request);
+    const db = this.env.DB;
+    let firstBatch = true;
+    const changing = new Proxy(db, {
+      get(target, property) {
+        if (property === "batch") return async (statements) => {
+          const results = await target.batch(statements);
+          if (firstBatch) {
+            firstBatch = false;
+            await target.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed).run();
+          }
+          return results;
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+      },
+    });
+    const env = Object.assign(Object.create(this.env), { DB: changing });
+    return new Control(this.ctx, env).fetch(request);
+  }
+}
 export { QueueCoordinator, DictionaryShard, DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
@@ -1161,6 +1198,7 @@ async function migrate(db) {
     "0021_first_file_lag.sql",
     "0023_queue_coordinator.sql",
     "0024_benchmark_uploads.sql",
+    "0025_quota_history.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1892,6 +1930,34 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     method: "POST", headers: { "X-API-Key": key }, body: index(["gap"]).replace('number="1"', 'number="2"'),
   });
   assert.equal(incomplete.status, 422);
+  const strict = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
+  await api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ ...intakeSettings, allow_incomplete_nzb: true }),
+  });
+  const permissive = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
+  const changingUpload = (sealed) => request("/api?mode=addfile&name=Settings-race.nzb&priority=-2", {
+    method: "POST",
+    headers: { "X-API-Key": key, "x-fixture-replace-settings": sealed },
+    body: index(["settings-race"]).replace('number="1"', 'number="2"'),
+  });
+  const intakeBucket = await mf.getR2Bucket("STAGING", "control");
+  const priorIndexes = new Set((await intakeBucket.list({ prefix: "_indexes/" })).objects.map(({ key }) => key));
+  try {
+    // The first auth batch returns permissive settings, then a stricter policy wins at admission.
+    assert.equal((await changingUpload(strict)).status, 422);
+    assert.equal(await db.prepare("SELECT id FROM jobs WHERE name = 'Settings-race'").first(), null);
+    const { objects } = await intakeBucket.list({ prefix: "_indexes/" });
+    assert.deepEqual(objects.filter(({ key }) => !priorIndexes.has(key)), []);
+    // A cached rejection also rechecks settings when the new policy allows the same index.
+    const accepted = await changingUpload(permissive);
+    const data = await accepted.json();
+    assert.equal(accepted.status, 200, JSON.stringify(data));
+    const id = data.nzo_ids[0];
+    assert.ok(await intakeBucket.head(`_indexes/${id}.nzb`));
+    await arr("queue", { name: "delete", value: id });
+  } finally {
+    await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(strict).run();
+  }
   // Uploads are admitted by the API Worker itself; a malformed index is still refused on the
   // request, before any job row exists, so an *arr client sees the rejection at once.
   const jobsBefore = await db.prepare("SELECT count(*) AS total FROM jobs").first("total");
@@ -2140,6 +2206,19 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(dashboardPage.queue_total, 1);
   assert.equal(dashboardPage.queue_size, 3);
   assert.equal(dashboardPage.queue[0].id, moved);
+  const dashboardPastEnd = await api("/api/jobs?queue_search=Moving&queue_start=1&history_start=4294967295");
+  assert.deepEqual(dashboardPastEnd.queue, []);
+  assert.equal(dashboardPastEnd.queue_total, 1);
+  assert.equal(dashboardPastEnd.queue_size, 3);
+  assert.deepEqual(dashboardPastEnd.history, []);
+  assert.equal(dashboardPastEnd.history_total, dashboardPage.history_total);
+  assert.equal(dashboardPastEnd.recent_completed, dashboardPage.recent_completed);
+  const dashboardNoMatches = await api("/api/jobs?queue_category=unmatched&history_category=unmatched");
+  assert.deepEqual(dashboardNoMatches.queue, []);
+  assert.deepEqual(dashboardNoMatches.history, []);
+  assert.equal(dashboardNoMatches.queue_total, 0);
+  assert.equal(dashboardNoMatches.history_total, 0);
+  assert.equal(dashboardNoMatches.queue_size, 3);
   await api(`/api?mode=queue&name=priority&value=${low}&value2=-2`);
   await api(`/api?mode=queue&name=switch&value=${moved}&value2=999`);
   const pausedMove = (await api("/api?mode=queue")).queue.slots.at(-1);
@@ -2245,14 +2324,56 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(await (await bucket.get(`_indexes/${external.nzo_ids[0]}.nzb`)).text(), index(["plain"]));
   assert.deepEqual((await staging.list()).objects, []);
 
-  settings.retain_completed_nzbs = false;
+  const externalId = external.nzo_ids[0];
+  const externalRoot = `default/plain-${externalId}`;
+  const extraKeys = Array.from({ length: 23 }, (_, i) => `${externalRoot}/${i.toString().padStart(2, "0")}.txt`);
+  const originalPaths = [...extraKeys, `${externalRoot}/plain.txt`].map((path) => `/fixture-bucket/${path}`);
+  const [failPath, absentPath] = originalPaths;
+  await db.batch(extraKeys.map((path) => db.prepare("INSERT INTO completed_objects VALUES (?, ?)").bind(externalId, path)));
+  for (const path of originalPaths) {
+    if (path !== absentPath) final.set(path, empty);
+  }
+  const unrelatedPath = `/fixture-bucket/default/unrelated-${externalId}/00.txt`;
+  const newDestinationPath = `/switched-bucket/${extraKeys[0]}`;
+  final.set(unrelatedPath, empty);
+  final.set(newDestinationPath, empty);
+  historyDeletes = { job: externalId, failPath, paths: [], active: 0, peak: 0 };
+  const cleanupRow = () => db.prepare(`SELECT output, publication_destination, remove_output_after,
+    (SELECT count(*) FROM completed_objects WHERE job_id = jobs.id) AS journal FROM jobs WHERE id = ?`)
+    .bind(externalId).first();
+  try {
+    settings.retain_completed_nzbs = false;
+    settings.destination.external.bucket = "switched-bucket";
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+    assert.deepEqual((await arr("history", {
+      name: "delete", value: "page", nzo_ids: externalId, del_files: 1,
+    })).nzo_ids, [externalId]);
+    const deferred = await until(async () => {
+      const row = await cleanupRow();
+      return row.remove_output_after > Date.now() / 1000 && row;
+    });
+    assert.equal(deferred.journal, 24);
+    assert.ok(deferred.output && deferred.publication_destination);
+    assert.equal(historyDeletes.peak, 4);
+    assert.equal(historyDeletes.active, 0);
+    assert.deepEqual(historyDeletes.paths.slice().sort(), originalPaths.slice().sort());
+    assert.deepEqual(originalPaths.filter((path) => final.has(path)), [failPath]);
+
+    historyDeletes.failPath = null;
+    historyDeletes.paths.length = 0;
+    await db.prepare("UPDATE jobs SET remove_output_after = unixepoch() WHERE id = ?").bind(externalId).run();
+    await until(async () => (await cleanupRow()).remove_output_after === null);
+    assert.deepEqual(await cleanupRow(), { output: null, publication_destination: null, remove_output_after: null, journal: 0 });
+    assert.deepEqual(historyDeletes.paths.slice().sort(), originalPaths.slice().sort());
+    assert.ok(originalPaths.every((path) => !final.has(path)));
+    assert.ok(final.has(unrelatedPath) && final.has(newDestinationPath));
+  } finally {
+    historyDeletes = undefined;
+    final.delete(unrelatedPath);
+    final.delete(newDestinationPath);
+  }
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  const externalId = external.nzo_ids[0];
-  assert.deepEqual((await arr("history", {
-    name: "delete", value: "page", nzo_ids: externalId, del_files: 1,
-  })).nzo_ids, [externalId]);
-  await until(() => !final.has(`/fixture-bucket/default/plain-${externalId}/plain.txt`));
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
   const repairRoot = `tv/Repair only-${repairOnly}`;
@@ -2945,6 +3066,46 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
   assert.deepEqual(composeCalls, []);
+
+  // The streamed publish route coalesces adjacent ranges and checks each volume's length.
+  const repairWorker = await mf.getWorker("repair");
+  const streamKey = "fixture/streamed-part";
+  const sourceA = "_staging/streamed-part/a";
+  const sourceB = "_staging/streamed-part/b";
+  const upload = await bucket.createMultipartUpload(streamKey);
+  const firstRange = Buffer.concat([Buffer.alloc(1024 * 1024, 0x61), Buffer.from("def")]);
+  await staging.put(sourceA, Buffer.concat([Buffer.from("x"), firstRange]));
+  await staging.put(sourceB, "ghi");
+  const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+  const publishLane = namespace.get(namespace.idFromName("publish/streamed-part/0"));
+  const streamPart = (ranges, worker = repairWorker) => worker.fetch("https://internal/publish", {
+    method: "POST",
+    headers: { "x-request-id": "j-0123456789abcdef0123" },
+    body: JSON.stringify({
+      key: streamKey, upload_id: upload.uploadId, number: 1, ranges, coalesce_reads: true,
+    }),
+  });
+  const ranges = [
+    { key: sourceA, offset: 1, length: 1024 * 1024 },
+    { key: sourceA, offset: 1 + 1024 * 1024, length: 3 },
+    { key: sourceB, offset: 0, length: 3 },
+  ];
+  const shortPart = await streamPart([ranges[0], { ...ranges[1], length: 4 }, ranges[2]]);
+  assert.equal(shortPart.status, 502);
+  await shortPart.text();
+  const streamedPart = await streamPart(ranges, publishLane);
+  assert.equal(streamedPart.status, 200);
+  const { etag: streamedEtag, crc32: streamedCrc } = await streamedPart.json();
+  const expectedPart = Buffer.concat([firstRange, Buffer.from("ghi")]);
+  assert.equal(streamedCrc, crc32(expectedPart));
+  await upload.complete([{ partNumber: 1, etag: streamedEtag }]);
+  assert.deepEqual(Buffer.from(await (await bucket.get(streamKey)).arrayBuffer()), expectedPart);
+  const closedPart = await streamPart(ranges);
+  assert.equal(closedPart.status, 502);
+  await closedPart.text();
+  await staging.delete([sourceA, sourceB]);
+  await bucket.delete(streamKey);
+
   // A split stored ZIP is composed in place: whole parts are copied by R2, and the member's
   // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;

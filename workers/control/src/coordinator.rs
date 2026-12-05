@@ -1653,6 +1653,11 @@ impl Probe {
     }
 }
 
+pub(crate) enum UploadAdmission {
+    Decided(bool),
+    StaleSettings { sealed: Option<String>, xml: String },
+}
+
 /// Admits an uploaded index straight from the API Worker, without a hop to the coordinator's
 /// object. Its job ID is new, so the NZB is staged first and the reservation, notification
 /// and queue release then commit in one batch: a request that stops partway leaves no
@@ -1662,8 +1667,9 @@ pub(crate) async fn admit(
     db: &Db,
     settings: &config::Settings,
     sealed: Option<&str>,
+    prefetched: bool,
     job: NewJob,
-) -> Result<bool> {
+) -> Result<UploadAdmission> {
     let id = job.id.clone();
     let media = settings.media_duplicates.intake(&job.name);
     if media.action != media_duplicates::Action::Allow
@@ -1681,6 +1687,13 @@ pub(crate) async fn admit(
     let (reserved, added) =
         match commit_upload(db, settings, &job, (settings, sealed), true).await? {
             UploadCommit::Decided(reserved, added) => (reserved, added),
+            UploadCommit::ConfigChanged(sealed) if prefetched => {
+                route_io(Binding::R2, staging.delete(index_key(&id))).await?;
+                return Ok(UploadAdmission::StaleSettings {
+                    sealed,
+                    xml: job.xml,
+                });
+            }
             UploadCommit::ConfigChanged(current) => {
                 // This snapshot was read after staging, during the fenced batch. Use it for
                 // notifications while retaining the settings that validated and prepared the job.
@@ -1710,7 +1723,7 @@ pub(crate) async fn admit(
         sort_on_arrival(db, settings).await?;
     }
     link_job(&id, added);
-    Ok(added)
+    Ok(UploadAdmission::Decided(added))
 }
 
 enum UploadCommit {

@@ -6,7 +6,7 @@ use std::{
 
 use worker::{Date, Headers, Request, Response, Result};
 
-use super::{error_class, Event, Reference, HEADER};
+use super::{error_class, Event, Par2BlockVerdict, Reference, HEADER};
 
 const JOB_HEADER: &str = "x-job-reference";
 
@@ -146,7 +146,17 @@ impl Observation {
         job_ref: Option<&Reference>,
         connections: Option<(usize, usize, u16)>,
     ) {
-        let event = Event {
+        log(&self.event(status, error_class, job_ref, connections));
+    }
+
+    fn event<'a>(
+        &'a self,
+        status: u16,
+        error_class: Option<&'static str>,
+        job_ref: Option<&'a Reference>,
+        connections: Option<(usize, usize, u16)>,
+    ) -> Event<'a> {
+        Event {
             reference: &self.reference,
             job_ref,
             service: self.service,
@@ -160,14 +170,18 @@ impl Observation {
             connection_peak: connections.map(|(_, peak, _)| peak),
             server_slot: connections.map(|(slot, _, _)| slot),
             connection_limit: connections.map(|(_, _, limit)| limit),
-        };
-        let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
-        if let Ok(value) = serde::Serialize::serialize(&event, &serializer) {
-            if error_class.is_some() {
-                web_sys::console::error_1(&value);
-            } else {
-                web_sys::console::log_1(&value);
-            }
+            par2_block_verdict: None,
+        }
+    }
+}
+
+fn log(event: &Event<'_>) {
+    let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
+    if let Ok(value) = serde::Serialize::serialize(event, &serializer) {
+        if event.error_class.is_some() {
+            web_sys::console::error_1(&value);
+        } else {
+            web_sys::console::log_1(&value);
         }
     }
 }
@@ -228,6 +242,18 @@ pub fn connection_peak(server_slot: usize, peak: usize, limit: u16) {
             context.job_ref.as_ref(),
             Some((server_slot, peak, limit)),
         );
+    }
+}
+
+pub fn par2_block_verdict(verdict: Par2BlockVerdict, deployment_tag: Option<&str>) {
+    if let Some(context) = current() {
+        let mut event = context.event(200, None, context.job_ref.as_ref(), None);
+        // A release can deploy a tested bundle from an equivalent Git tree.
+        event.commit = deployment_tag
+            .filter(|sha| super::hex(sha, 40))
+            .or(event.commit);
+        event.par2_block_verdict = Some(verdict);
+        log(&event);
     }
 }
 

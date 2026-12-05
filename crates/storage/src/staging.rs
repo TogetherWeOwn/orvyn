@@ -455,7 +455,7 @@ where
         return store.put_empty(key).await;
     }
     publish_multipart(store, key, journal, async |upload_id| {
-        let uploaded: Vec<(Part, T)> = stream::iter(0..count)
+        let mut uploaded: Vec<(Part, T)> = stream::iter(0..count)
             .map(|index| {
                 let offset = index * PART_SIZE as u64;
                 let number = (index + 1) as u16;
@@ -466,9 +466,10 @@ where
                     Ok::<_, StorageError>((Part { number, etag }, result))
                 }
             })
-            .buffered(in_flight.max(1))
+            .buffer_unordered(in_flight.max(1))
             .try_collect()
             .await?;
+        uploaded.sort_unstable_by_key(|(part, _)| part.number);
         let (parts, results): (Vec<_>, Vec<_>) = uploaded.into_iter().unzip();
         accept(results)?;
         check_cancel(cancel)?;

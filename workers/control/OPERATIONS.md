@@ -163,7 +163,12 @@ The compatibility command is `mode=history&name=delete`. Pass job IDs in
 `value`, use `value=filtered` with filters, use `value=page` with the displayed
 `nzo_ids`, or use `value=all` for the whole matching view. Set `archive=1` for
 archived history and `del_files=1` to include completed files. The response
-returns the accepted job IDs. Background cleanup retries storage failures.
+returns the accepted job IDs. Background cleanup processes up to 24 recorded
+keys per job in a batch. For S3 it issues up to four deletes at a time against
+the destination saved at publication, even after a settings change. A missing
+S3 key counts as deleted. If a delete fails, cleanup waits for the batch to
+settle and retries the recorded keys after five minutes. R2 uses a single bulk
+delete for each batch.
 
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
 ties by default. Enable parallel downloads within a tier to share requests among
@@ -323,6 +328,37 @@ with `--expect-span WORKER NAME`, including Egress `outbound.fetch`. Use
 `--forbid-span WORKER fetch` for Egress. Supply encoded credentials sent on the
 wire as separate canaries. Record the scanner summary and delete the test site.
 
+### Dashboard Web Analytics browser check
+
+Deploy the Control bundle to an isolated `ts-*` test site with
+`workers_dev = true`, `routes = []`, and preview URLs disabled. Configure
+`APP_BASE_PATH = "/downloads"`, the fixture host allowlist, a Cloudflare
+Access service-token policy, and a Web Analytics site for the test hostname
+with automatic injection off. Bind its token as `WEB_ANALYTICS_SITE_TOKEN`
+and keep the normal `UI_ASSETS` configuration.
+
+In the fixture bundle, copy `ops/rum-matrix/fixture-entry.mjs` next to
+`entry.mjs`. Set the fixture config's `main` to `fixture-entry.mjs` and add
+`entry.mjs` to its ESModule rule. The fixture entry removes the Access
+assertion for the two 401 navigations after the edge has authenticated them,
+so those navigations reach Control's own HTML error handler.
+
+Supply the fixture's `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`
+through the environment. From the repository root, with Node.js 20 or later:
+
+```sh
+npm --prefix ops/rum-matrix ci
+npm --prefix ops/rum-matrix exec -- playwright-core install chromium
+npm --prefix ops/rum-matrix run check -- "$FIXTURE_ORIGIN"
+```
+
+The JSON receipt covers the 200, 401 and 404 HTML responses at both `/` and
+`/downloads/`. The check exits nonzero if any case fails, including a missing
+or duplicate beacon, a collector status other than 204, a CSP violation, or
+a mismatch between the error's displayed reference and `X-Request-ID`.
+Record the receipt, then delete the fixture Worker, Access app and service
+token, Web Analytics site, and any fixture storage.
+
 ### Release proof harness
 
 `ops/prodproof/prodproof.py` runs the staging and production acceptance proof
@@ -442,9 +478,9 @@ placed queue coordinator, follow the coordinator rollback steps under
 `PLACEMENT_HINT` below; otherwise two coordinators can dispatch at once. Roll control back before
 the PAR2 service: control copies stored ZIP members through the PAR2 service's
 `/publish` route, so an older PAR2 version under a newer control fails those
-publications. Versions before the 4 KiB dictionary rows cannot read pages a
-newer version wrote. After rolling back past that change, a large RAR5
-extraction that is still in progress fails its next slice. Retry that job after
+publications. When rolling back across a dictionary checkpoint layout change
+(4 KiB rows or the version 3 column layout), an active large RAR5 extraction
+using the newer layout fails its next slice. Retry that job after
 the rollback. If a migration needs an
 undo, pause writers and use the rehearsed recovery procedure and the recorded
 bookmark. Time Travel replaces data written after the bookmark, so reconcile
@@ -1199,3 +1235,22 @@ job attempts share it. The estimate can include API traffic, cleanup or
 background work during active minutes. The receipt exposes the count of sampled
 job records and keeps per-job figures based on observed attempts. It reports
 CPU-seconds per staged decimal GB alongside the average per job.
+
+`usageAccounting` covers the full window, including days with no receipts.
+It reports the queried counters, the sum assigned to release classes, and the
+unattributed total. Each class exposes its unrounded `accountedUsage`. A
+minute must be entirely within one serving interval to contribute to that
+class. The existing per-job estimates still use each attempt's overlap
+with queried minutes, including minutes that straddle a cutover.
+
+- `rollout` covers mixed or unknown serving versions and minutes that straddle a release boundary.
+- `noObservedJob` covers stable minutes without a timed receipt in the query, including idle traffic and work that has yet to emit a receipt.
+- `unassignedJob` covers the share of a stable minute allocated to attempts without a single serving interval in the report window.
+
+The collector checks the sum of those amounts and the class totals against
+each queried counter at 99.9% or better. Counters absent from a usage map have
+zero recorded usage there. The accounting includes D1 read and write query counts
+alongside the combined count, and includes free and unpriced R2 operations.
+The scope is the Workers, current Durable Object namespaces, D1 database and
+two R2 buckets configured for the selected target. The fractions reconcile
+Cloudflare Analytics query results, which may be sampled and can arrive late.

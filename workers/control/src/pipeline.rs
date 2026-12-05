@@ -42,6 +42,7 @@ mod lane_plan;
 mod nested;
 mod publication;
 mod rar5;
+mod saved_names;
 mod stored;
 mod volumes;
 
@@ -301,6 +302,9 @@ struct FilePlan {
     early_recovery: bool,
     #[serde(default)]
     output_planning: bool,
+    /// Old ingest checkpoints keep the original publication step names.
+    #[serde(default)]
+    inline_r2_publication: bool,
     #[serde(default)]
     defer_parity: bool,
     #[serde(default)]
@@ -387,6 +391,7 @@ struct Pipeline {
 pub struct Phase<'a> {
     pub db: &'a Db,
     pub id: &'a str,
+    job: &'a crate::db::Job,
     grab_index: Option<&'a str>,
     file_order: Option<Vec<usize>>,
     pub cancel: CancellationToken,
@@ -397,6 +402,10 @@ pub struct Phase<'a> {
 }
 
 impl Phase<'_> {
+    pub(crate) fn attempt(&self) -> u32 {
+        self.job.attempt
+    }
+
     /// The job's configuration snapshot, read when the phase started. A job's
     /// snapshot does not change while it holds the queue slot.
     pub fn settings(&self) -> Result<config::Settings> {
@@ -500,14 +509,13 @@ impl Pipeline {
                 | "Publishing"
                 | "Retaining failed repair files"
         );
-        // Ordinary phases record their name in the same statement that reads the
-        // job, its snapshot and the live download controls.
-        let records_phase = !post_processing && name != "Publishing";
+        // Publishing changes the phase after its pause and notification checks.
+        let records_phase = name != "Publishing";
         // Counters left by an earlier download in this isolate are written once due.
         crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
-                .claim_phase(&self.id, records_phase.then_some(name))
+                .claim_phase(&self.id, records_phase.then_some(name), post_processing)
                 .await?
                 .ok_or_else(|| error("job unavailable"))?;
             let active = &claimed.job;
@@ -517,7 +525,7 @@ impl Pipeline {
             if active.running == 0 {
                 return Err(error("waiting for the job to regain the queue slot"));
             }
-            if !post_processing || !crate::scheduler::post_processing_paused(&db).await? {
+            if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
             if active.phase != "Waiting for post-processing" {
@@ -534,6 +542,7 @@ impl Pipeline {
             job: active,
             snapshot,
             live,
+            ..
         } = claimed;
         crate::meter::started(active.attempt);
         if post_processing {
@@ -545,16 +554,13 @@ impl Pipeline {
                 nzb_core::observability::note("post_processing_event_write_failed");
             }
         }
-        if name == "Publishing" {
-            if !db.begin_publication(&self.id).await? {
-                return Ok(None);
-            }
-        } else if !records_phase {
-            db.progress(&self.id, name, active.done_bytes).await?;
+        if name == "Publishing" && !db.begin_publication(&self.id).await? {
+            return Ok(None);
         }
         let context = Phase {
             db: &db,
             id: &self.id,
+            job: &active,
             grab_index: active.grab_index_key.as_deref(),
             file_order: crate::queue_files::selection(&active)?,
             cancel: CancellationToken::new(),
@@ -618,6 +624,7 @@ impl Pipeline {
                     articles: file.segments().len(),
                     early_recovery: true,
                     output_planning: true,
+                    inline_r2_publication: matches!(&settings.destination, config::Destination::R2),
                     defer_parity: !settings.output.download_all_parity,
                     manual_order: context.file_order.is_some(),
                     opaque_rar_grouping: true,
@@ -988,6 +995,8 @@ impl Pipeline {
             let damaged = download_only && download.cursor.partial;
             let (cursor, digest) = download.checkpoint();
             let done = eof || damaged;
+            let last =
+                done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
             // Hashed while the bytes are in memory, so a stored archive member spanning this
             // part can later be checked without reading it back.
             let crc = (record_crcs && !body.is_empty()).then(|| crc32fast::hash(&body));
@@ -1051,14 +1060,14 @@ impl Pipeline {
                     .file_progress(
                         &self.id,
                         &progress,
-                        prior + receipt.cursor.received,
+                        last.then_some(prior + receipt.cursor.received),
                         &journal,
                     )
                     .await
             };
             // A long transfer yields its file at a journaled part once the invocation nears its
             // D1 query limit; the next step resumes it.
-            if done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET {
+            if last {
                 commit.await?;
                 break;
             }
@@ -1850,28 +1859,11 @@ impl Pipeline {
                 .await?
                 .ok_or_else(|| error("missing job"))?;
             let settings = context.settings()?;
-            crate::history::record_destination(
-                &self.env,
-                context.db,
-                &self.id,
-                &settings.destination,
-            )
-            .await?;
             let directory = settings.category_directory(&job.category);
             let root = job
                 .output_prefix
                 .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
-            if root.starts_with(FAILED_PREFIX) {
-                return Err(error("invalid publication path"));
-            }
-            context
-                .db
-                .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[root.as_str().into(), self.id.as_str().into()],
-                )?
-                .run()
-                .await?;
+            context.record_output(&settings.destination, &root).await?;
             let (r2, s3, current);
             let destination: WorkerDestination<'_, crate::outbound::Client<'_>> =
                 match &settings.destination {
@@ -2206,7 +2198,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         )
         .await;
         ready.finish();
-        db.download_sample(&pipeline.id, 0, 0).await?;
+        db.clear_download_rate(&pipeline.id).await?;
         let downloaded = result?;
         let verified = if let Some(plan) = overlap_plan.as_ref().filter(|_| downloaded) {
             let verified = verify_step(
@@ -2455,7 +2447,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             {
                 return Ok(cancelled);
             }
-            db.download_sample(&pipeline.id, 0, 0).await?;
+            db.clear_download_rate(&pipeline.id).await?;
             round += 1;
         }
     };
@@ -2925,19 +2917,27 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     if output_planning {
-        let Some(prepared) = step_with_timeout(workflow, "prepare publication", "7 days", {
+        let inline = sizes.first().is_some_and(|file| file.inline_r2_publication)
+            && scopes.is_empty()
+            && publication::fits_inline(&singles);
+        let name = if inline {
+            "prepare and publish standalone files"
+        } else {
+            "prepare publication"
+        };
+        let Some(prepared) = step_with_timeout(workflow, name, "7 days", {
             let (pipeline, singles, scopes) = (pipeline.clone(), singles.clone(), scopes.clone());
             move || {
                 let (pipeline, singles, scopes) =
                     (pipeline.clone(), singles.clone(), scopes.clone());
-                async move { pipeline.prepare_output(singles, &scopes).await }
+                async move { pipeline.prepare_output(singles, &scopes, inline).await }
             }
         })
         .await?
         else {
             return Ok(cancelled);
         };
-        if let Some(outcome) = prepared_outcome(prepared, state.bytes)? {
+        if let Some(outcome) = prepared_outcome(name, prepared, state.bytes)? {
             return Ok(outcome);
         }
     }
@@ -3028,16 +3028,22 @@ async fn publish_rar5(
 }
 
 fn prepared_outcome(
+    step_name: &str,
     prepared: publication::Publication,
     download_bytes: u64,
 ) -> Result<Option<Outcome>> {
     let cancelled = Outcome::default();
     Ok(Some(match prepared {
         publication::Publication::Ready => return Ok(None),
+        publication::Publication::Published(output) => Outcome {
+            output: Some(output),
+            download_bytes: Some(download_bytes),
+            ..cancelled
+        },
         publication::Publication::Cancelled => cancelled,
         publication::Publication::NestedRejected => {
             return Err(crate::runtime::checkpoint_failure(
-                "prepare publication",
+                step_name,
                 error("A nested NZB could not be queued because it duplicates another job"),
             ))
         }
@@ -3599,6 +3605,16 @@ impl worker::DurableObject for DownloadLane {
     }
 
     async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
+        // Publication has no lane state. Each part gets its own invocation
+        // before making the R2 calls through the PAR2 binding.
+        if request.path() == "/publish" {
+            let context =
+                nzb_core::observability::Observation::request("lane", "/publish", &request, true);
+            return nzb_core::observability::http(context, async {
+                self.env.service("PAR2")?.fetch_request(request).await
+            })
+            .await;
+        }
         let context =
             nzb_core::observability::Observation::request("lane", "/download", &request, true);
         nzb_core::observability::http(context, async {

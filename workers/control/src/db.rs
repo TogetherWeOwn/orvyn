@@ -154,15 +154,22 @@ impl ServerTotals {
 
 pub struct Db(pub D1Database);
 
-const RECENT_COMPLETED: &str = "SELECT count(*) AS count FROM jobs WHERE state = 'completed'
-    AND hidden = 0 AND finished >= unixepoch() - 86400";
-
 const QUEUE_CONTROLS: &str = "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
     (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
         FROM queue_control WHERE id = 1) AS paused,
     (SELECT pause_until FROM queue_control
         WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
     (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
+
+const QUEUE_STATS: &str = "coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
+    coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
+    coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
+                 THEN download_rate END), 0) AS rate,
+    max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
+    max(CASE WHEN running = 1 AND state = 'active' THEN priority END) AS active_priority,
+    count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
+    count(*) FILTER (WHERE running = 1) AS running,
+    count(*) AS jobs";
 
 #[derive(Deserialize)]
 pub struct QueueControls {
@@ -212,10 +219,30 @@ pub struct LiveControls {
     pub read_at: u64,
 }
 
+const LIVE_CONTROLS: &str = "(SELECT sealed FROM configuration WHERE id = 1) AS sealed,
+    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
+
+#[derive(Deserialize)]
+struct LiveControlsRow {
+    sealed: Option<String>,
+    speed_limit: Option<i64>,
+}
+
+impl LiveControlsRow {
+    fn observed(self, read_at: u64) -> LiveControls {
+        LiveControls {
+            sealed: self.sealed,
+            speed_limit: self.speed_limit,
+            read_at,
+        }
+    }
+}
+
 pub struct ClaimedPhase {
     pub job: Job,
     pub snapshot: Option<String>,
     pub live: LiveControls,
+    pub post_processing_paused: bool,
 }
 
 pub enum HistoryDeletion {
@@ -320,23 +347,32 @@ impl Db {
     }
 
     /// Enters a pipeline phase in one statement: the job row, its configuration
-    /// snapshot and the live download controls. The phase name is only written
-    /// while the job holds the queue slot and is not being cancelled.
-    pub async fn claim_phase(&self, id: &str, phase: Option<&str>) -> Result<Option<ClaimedPhase>> {
+    /// snapshot and the live queue controls. A running job can enter the phase
+    /// while cancellation and any applicable post-processing pause are clear.
+    pub async fn claim_phase(
+        &self,
+        id: &str,
+        phase: Option<&str>,
+        post_processing: bool,
+    ) -> Result<Option<ClaimedPhase>> {
         #[derive(Deserialize)]
         struct Extra {
             snapshot: Option<String>,
             live_sealed: Option<String>,
             live_speed_limit: Option<i64>,
+            post_processing_paused: Option<u8>,
         }
         let result = self
             .sql(
                 "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
-                    AND state <> 'cancelling' THEN ?2 ELSE phase END
+                    AND state <> 'cancelling'
+                    AND (NOT ?3 OR (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1)
+                    THEN ?2 ELSE phase END
                  WHERE id = ?1
                  RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
-                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit",
-                &[id.into(), phase.map_or(JsValue::NULL, Into::into)],
+                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit,
+                    (SELECT post_processing_paused FROM queue_control WHERE id = 1) AS post_processing_paused",
+                &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into()],
             )?
             .all()
             .await?;
@@ -349,6 +385,7 @@ impl Db {
         Ok(Some(ClaimedPhase {
             job,
             snapshot: extra.snapshot,
+            post_processing_paused: extra.post_processing_paused == Some(1),
             live: LiveControls {
                 sealed: extra.live_sealed,
                 speed_limit: extra.live_speed_limit,
@@ -359,24 +396,13 @@ impl Db {
 
     /// Reads the live configuration and the queue speed limit in one statement.
     pub async fn live_controls(&self) -> Result<LiveControls> {
-        #[derive(Deserialize)]
-        struct Row {
-            sealed: Option<String>,
-            speed_limit: Option<i64>,
-        }
-        let row: Option<Row> = self
-            .prepare(
-                "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS sealed,
-                    (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit",
-            )
+        let now = worker::Date::now().as_millis();
+        let row: Option<LiveControlsRow> = self
+            .prepare(format!("SELECT {LIVE_CONTROLS}"))
             .first(None)
             .await?;
-        let row = row.ok_or_else(|| crate::error("missing download controls"))?;
-        Ok(LiveControls {
-            sealed: row.sealed,
-            speed_limit: row.speed_limit,
-            read_at: worker::Date::now().as_millis(),
-        })
+        row.map(|row| row.observed(now))
+            .ok_or_else(|| crate::error("missing download controls"))
     }
 
     pub async fn active(&self) -> Result<Option<Job>> {
@@ -488,24 +514,23 @@ impl Db {
     }
 
     fn queue_stats_statement(&self, filters: &JobFilters) -> Result<D1PreparedStatement> {
+        self.bind_queue_stats(
+            &format!(
+                "SELECT {QUEUE_STATS} FROM jobs
+                 WHERE finished IS NULL AND hidden = 0 AND (?1 IS NULL OR ({FILTER_JOBS}))"
+            ),
+            filters,
+        )
+    }
+
+    fn bind_queue_stats(&self, query: &str, filters: &JobFilters) -> Result<D1PreparedStatement> {
         let filters = if filters.has_conditions() {
             serde_json::to_string(filters)?.into()
         } else {
             JsValue::NULL
         };
         self.sql(
-            &format!(
-                "SELECT coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
-               coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
-               coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
-                            THEN download_rate END), 0) AS rate,
-               max(CASE WHEN running = 1 AND state = 'active' THEN id END) AS active_id,
-               max(CASE WHEN running = 1 AND state = 'active' THEN priority END) AS active_priority,
-               count(*) FILTER (WHERE running = 1 AND state = 'active') AS active,
-               count(*) FILTER (WHERE running = 1) AS running,
-               count(*) AS jobs
-             FROM jobs WHERE finished IS NULL AND hidden = 0 AND (?1 IS NULL OR ({FILTER_JOBS}))"
-            ),
+            query,
             &[
                 filters,
                 (worker::Date::now().as_millis().saturating_sub(10_000) as f64).into(),
@@ -663,11 +688,13 @@ impl Db {
         Ok(())
     }
 
+    /// Always persists the file checkpoint. Job progress is sampled while the range runs
+    /// and advanced to the checkpoint when it ends.
     pub async fn file_progress(
         &self,
         id: &str,
         file: &crate::queue_files::FileProgress,
-        total: u64,
+        step_total: Option<u64>,
         checkpoint: &str,
     ) -> Result<()> {
         let progress = self.sql(
@@ -689,11 +716,15 @@ impl Db {
                 checkpoint.into(),
             ],
         )?;
-        let job = self.sql(
-            "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
-            &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
-        )?;
-        self.0.batch(vec![progress, job]).await?;
+        if let Some(total) = step_total {
+            let job = self.sql(
+                "UPDATE jobs SET phase = 'Downloading', done_bytes = max(done_bytes, min(bytes, ?2)) WHERE id = ?1 AND running = 1",
+                &[id.into(), (total.min(crate::api::MAX_SAFE_INTEGER) as f64).into()],
+            )?;
+            self.0.batch(vec![progress, job]).await?;
+        } else {
+            progress.run().await?;
+        }
         Ok(())
     }
 
@@ -726,20 +757,48 @@ impl Db {
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
     }
 
-    pub async fn download_sample(&self, id: &str, bytes: u64, rate: u64) -> Result<()> {
+    pub async fn clear_download_rate(&self, id: &str) -> Result<()> {
         self.sql(
-            "UPDATE jobs SET done_bytes = max(done_bytes, min(bytes, ?2)),
-                 download_rate = ?3, rate_updated_ms = ?4 WHERE id = ?1 AND running = 1",
-            &[
-                id.into(),
-                (bytes as f64).into(),
-                (rate as f64).into(),
-                (worker::Date::now().as_millis() as f64).into(),
-            ],
+            "UPDATE jobs SET download_rate = 0, rate_updated_ms = ?2 WHERE id = ?1 AND running = 1",
+            &[id.into(), (worker::Date::now().as_millis() as f64).into()],
         )?
         .run()
         .await?;
         Ok(())
+    }
+
+    /// Publishes rate and progress and reads back the live controls in the same statement.
+    pub async fn sample_download_controls(
+        &self,
+        id: &str,
+        attempt: u32,
+        bytes: u64,
+        rate: u64,
+        now: u64,
+    ) -> Result<Option<LiveControls>> {
+        let result = self
+            .sql(
+                &format!(
+                    "UPDATE jobs SET done_bytes = max(done_bytes, min(bytes, ?2)),
+                 download_rate = CASE WHEN ?4 >= rate_updated_ms THEN ?3 ELSE download_rate END,
+                 rate_updated_ms = max(rate_updated_ms, ?4)
+                 WHERE id = ?1 AND attempt = ?5 AND running = 1 AND state <> 'cancelling'
+                 RETURNING {LIVE_CONTROLS}"
+                ),
+                &[
+                    id.into(),
+                    (bytes.min(crate::api::MAX_SAFE_INTEGER) as f64).into(),
+                    (rate as f64).into(),
+                    (now as f64).into(),
+                    attempt.into(),
+                ],
+            )?
+            .all()
+            .await?;
+        Ok(result
+            .results::<LiveControlsRow>()?
+            .pop()
+            .map(|row| row.observed(now)))
     }
 
     pub async fn archive_password(&self, env: &Env, id: &str) -> Result<Option<String>> {
@@ -765,60 +824,64 @@ impl Db {
     /// Reads everything the dashboard's job view needs in one round trip.
     pub async fn dashboard(
         &self,
-        queue: [D1PreparedStatement; 2],
+        queue_list: D1PreparedStatement,
+        queue_filters: &JobFilters,
         history: [D1PreparedStatement; 2],
     ) -> Result<Dashboard> {
         #[derive(Deserialize)]
-        struct Completed {
-            count: u64,
+        struct Totals {
+            #[serde(flatten)]
+            stats: QueueStats,
+            queue_total: u64,
+            recent_completed: u64,
         }
-        let [queue_list, queue_count] = queue;
         let [history_list, history_count] = history;
         let control = self.prepare(QUEUE_CONTROLS);
-        let completed = self.prepare(RECENT_COMPLETED);
-        let stats = self.queue_stats_statement(&JobFilters::default())?;
+        // The dashboard metrics cover the whole visible queue, while the
+        // filtered count covers all matching rows, including off-page rows.
+        let totals = self.bind_queue_stats(
+            &format!(
+                "SELECT {QUEUE_STATS},
+                    count(*) FILTER (WHERE ?1 IS NULL OR ({FILTER_JOBS})) AS queue_total,
+                    (SELECT count(*) FROM jobs WHERE state = 'completed' AND hidden = 0
+                        AND finished >= unixepoch() - 86400) AS recent_completed
+                 FROM jobs WHERE finished IS NULL AND hidden = 0"
+            ),
+            queue_filters,
+        )?;
         let results = self
             .0
             .batch(vec![
                 control,
                 queue_list,
-                queue_count,
                 history_list,
                 history_count,
-                stats,
-                completed,
+                totals,
             ])
             .await?;
         let missing = || crate::error("missing dashboard result");
-        let [control, queue_list, queue_count, history_list, history_count, stats, completed] =
-            <[worker::D1Result; 7]>::try_from(results).map_err(|_| missing())?;
+        let [control, queue_list, history_list, history_count, totals] =
+            <[worker::D1Result; 5]>::try_from(results).map_err(|_| missing())?;
         let control = control
             .results::<QueueControls>()?
             .pop()
             .ok_or_else(missing)?;
+        let totals = totals.results::<Totals>()?.pop().ok_or_else(missing)?;
         Ok(Dashboard {
             sealed: control.sealed,
             paused: control.paused == Some(1),
             pause_until: control.pause_until,
             speed_limit: control.speed_limit,
             queue: queue_list.results()?,
-            queue_total: queue_count
-                .results::<JobCount>()?
-                .pop()
-                .ok_or_else(missing)?
-                .total,
+            queue_total: totals.queue_total,
             history: history_list.results()?,
             history_total: history_count
                 .results::<JobCount>()?
                 .pop()
                 .ok_or_else(missing)?
                 .total,
-            stats: stats.results::<QueueStats>()?.pop().ok_or_else(missing)?,
-            recent_completed: completed
-                .results::<Completed>()?
-                .pop()
-                .ok_or_else(missing)?
-                .count,
+            stats: totals.stats,
+            recent_completed: totals.recent_completed,
         })
     }
 
@@ -1142,24 +1205,38 @@ pub struct FinalJournal<'a> {
 
 impl PublicationJournal for FinalJournal<'_> {
     async fn reserve(&self, key: &str) -> nzb_storage::Result<Option<String>> {
-        self.db
+        #[derive(Deserialize)]
+        struct Previous {
+            upload_id: String,
+        }
+        let args = [self.job_id.into(), key.into()];
+        let reserve = self
+            .db
             .sql(
                 "INSERT OR IGNORE INTO final_objects (job_id, object_key) VALUES (?, ?)",
-                &[self.job_id.into(), key.into()],
+                &args,
             )
-            .map_err(journal_error)?
-            .run()
-            .await
             .map_err(journal_error)?;
-        self.db
+        let read = self
+            .db
             .sql(
                 "SELECT upload_id FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                &[self.job_id.into(), key.into()],
+                &args,
             )
-            .map_err(journal_error)?
-            .first(Some("upload_id"))
+            .map_err(journal_error)?;
+        let results = self
+            .db
+            .0
+            .batch(vec![reserve, read])
             .await
-            .map_err(journal_error)
+            .map_err(journal_error)?;
+        let [_, previous] = <[_; 2]>::try_from(results)
+            .map_err(|_| journal_error(crate::error("missing publication journal result")))?;
+        Ok(previous
+            .results::<Previous>()
+            .map_err(journal_error)?
+            .pop()
+            .map(|row| row.upload_id))
     }
 
     async fn record_upload(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {

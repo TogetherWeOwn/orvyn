@@ -19,6 +19,43 @@ pub type WorkerDestination<'a, H> = Destination<'a, R2Store, S3Store<WorkerHttp<
 pub struct R2Store(pub Bucket);
 
 impl R2Store {
+    async fn range_object(&self, key: &str, offset: u64, length: usize) -> Result<worker::Object> {
+        crate::range::validate_range(offset, length)?;
+        self.0
+            .get(key)
+            .range(Range::OffsetWithLength {
+                offset,
+                length: length as u64,
+            })
+            .execute()
+            .await
+            .map_err(backend("read staged R2 range"))?
+            .ok_or(StorageError::MissingObject)
+    }
+
+    /// Open a nonempty staged range for native streaming. The caller must
+    /// check the length of the consumed body against the requested length.
+    pub async fn open_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<worker::web_sys::ReadableStream> {
+        if length == 0 {
+            return Err(StorageError::Configuration("empty staging stream range"));
+        }
+        let object = self.range_object(key, offset, length).await?;
+        let ResponseBody::Stream(body) = object
+            .body()
+            .ok_or(StorageError::MissingObject)?
+            .response_body()
+            .map_err(backend("read staged R2 range"))?
+        else {
+            return Err(StorageError::MissingObject);
+        };
+        Ok(body)
+    }
+
     /// Starts a final upload that later invocations can continue or clean up.
     pub async fn begin_journaled_publication(
         &self,
@@ -263,24 +300,12 @@ impl StagingStore for R2Store {
 
 impl RangeStore for R2Store {
     async fn read_range(&self, key: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
-        use worker::Range;
-
-        crate::range::validate_range(offset, length)?;
         if length == 0 {
+            crate::range::validate_range(offset, length)?;
             return Ok(Vec::new());
         }
         let error = backend("read staged R2 range");
-        let object = self
-            .0
-            .get(key)
-            .range(Range::OffsetWithLength {
-                offset,
-                length: length as u64,
-            })
-            .execute()
-            .await
-            .map_err(error)?
-            .ok_or(StorageError::MissingObject)?;
+        let object = self.range_object(key, offset, length).await?;
         let body = object.body().ok_or(StorageError::MissingObject)?;
         let bytes = body.bytes().await.map_err(error)?;
         if bytes.len() != length {
