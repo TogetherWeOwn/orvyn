@@ -531,6 +531,8 @@ const replayDownloads = [];
 let replayExtraItems = [];
 let resumeReplayFetch;
 const indexerKey = randomBytes(24).toString("base64");
+const indexerPath = `/indexer-path-${randomBytes(12).toString("hex")}`;
+const emptyIndexerQuery = "Fixture Empty Search Title";
 const providerRequests = [];
 let retryOperator = true;
 const providerHosts = [
@@ -726,15 +728,20 @@ async function outbound(request) {
     if (url.pathname === "/redirect.nzb") {
       return Response.redirect("https://offsite.example.net/redirected.nzb", 302);
     }
-    assert.equal(url.pathname, "/v1/api");
     assert.equal(url.searchParams.get("apikey"), indexerKey);
+    if (url.pathname === `${indexerPath}/rejected`) return new Response(null, { status: 503 });
+    if (url.pathname === `${indexerPath}/invalid`) {
+      return new Response(`<error code="100" description="${indexerKey} ${emptyIndexerQuery}"/>`);
+    }
+    assert.equal(url.pathname, "/v1/api");
     if (url.searchParams.get("t") === "caps") {
       return new Response('<caps><searching><search available="yes"/><tv-search available="no"/></searching><categories><category id="2000" name="Movies"><subcat id="2040" name="HD"/></category></categories></caps>');
     }
     assert.equal(url.searchParams.get("t"), "search");
-    assert.equal(url.searchParams.get("q"), "Fixture & Movies");
     assert.ok(["2040", "2040,2050"].includes(url.searchParams.get("cat")));
     assert.equal(url.searchParams.get("limit"), "25");
+    if (url.searchParams.get("q") === emptyIndexerQuery) return new Response("<rss><channel/></rss>");
+    assert.equal(url.searchParams.get("q"), "Fixture & Movies");
     return new Response(`<rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>
       <newznab:response offset="0" total="42"/>
       <item><title>Fixture Search Release</title><guid>guid-containing-${indexerKey}</guid><enclosure url="/release.nzb?credential=fixture" length="1234"/></item>
@@ -1137,6 +1144,8 @@ const logCanaries = [
   syntheticSecret, key, configKey, validAssertion, analyticsToken, composeSecret,
   journalCanary, abortCanary,
   inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
+  indexerKey, encodeURIComponent(indexerKey), indexerPath, emptyIndexerQuery,
+  "Fixture & Movies", "Fixture+%26+Movies", "Fixture Search Release", "credential=fixture",
 ];
 const observations = [];
 const composeProbeErrors = [];
@@ -2370,6 +2379,53 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(compatibility.total, 2);
   assert.equal(compatibility.total_available, 42);
   assert.ok(!JSON.stringify(compatibility).includes(indexerKey) && !JSON.stringify(compatibility).includes("credential=fixture"));
+  const searchReplies = async (query, expected, jsonReply, compatReply) => {
+    const responses = await Promise.all([
+      request("/api/indexers/search", {
+        method: "POST", headers: { "X-API-Key": key }, body: JSON.stringify({ ...criteria, query }),
+      }),
+      request(`/api?${new URLSearchParams({ mode: "nzbsearch", search: query, cat: "2040,2050" })}`, {
+        headers: { "X-API-Key": key },
+      }),
+    ]);
+    const refs = responses.map((response) => response.headers.get("x-request-id"));
+    assert.notEqual(refs[0], refs[1]);
+    for (const [position, response] of responses.entries()) {
+      assert.equal(response.status, 200);
+      const ref = refs[position];
+      assert.ok(ref);
+      const route = position === 0 ? "/api/indexers/search" : "/api?mode=nzbsearch";
+      const matching = () => observations.filter((line) => line.includes(`ref: '${ref}'`));
+      await until(() => matching().length);
+      const events = matching();
+      assert.equal(events.length, 1);
+      assert.ok(events[0].includes(`route: '${route}'`));
+      assert.match(events[0], /status: 200\b/);
+      assert.ok(events[0].includes(`error_class: ${expected ? `'${expected}'` : "null"}`));
+      const reply = await response.json();
+      if (position === 0) {
+        assert.deepEqual(reply, jsonReply);
+      } else {
+        assert.deepEqual(reply, { nzbsearch: compatReply });
+      }
+    }
+  };
+  const emptyCompat = { query: emptyIndexerQuery, total: 0, results: [], total_available: 0 };
+  await searchReplies(emptyIndexerQuery, null, { releases: [], unavailable: [] }, emptyCompat);
+  const unavailable = ["rejected-search", "invalid-search"];
+  const failingIndexers = unavailable.map((name, position) => ({
+    ...indexer, name, api_path: `${indexerPath}/${["rejected", "invalid"][position]}`,
+  }));
+  const saveIndexers = (indexers) => api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ ...indexerSettings, indexers }),
+  });
+  await saveIndexers([failingIndexers[0], ...indexerSettings.indexers, failingIndexers[1]]);
+  await searchReplies(criteria.query, "indexer_search_partial_failure", { ...results, unavailable }, compatibility);
+  await searchReplies(emptyIndexerQuery, "indexer_search_partial_failure", { releases: [], unavailable }, emptyCompat);
+  await saveIndexers([...indexerSettings.indexers.map((item) => ({ ...item, enabled: false })), ...failingIndexers]);
+  await searchReplies(emptyIndexerQuery, "indexer_search_failed", { releases: [], unavailable }, emptyCompat);
+  await saveIndexers(indexerSettings.indexers);
+  assert.equal(secretLogged, false, "structured logs contain synthetic credentials, URLs or titles");
   const protectedLink = compatibility.results[0].url;
   const download = await request(protectedLink, { headers: { "X-API-Key": key } });
   assert.equal(download.headers.get("content-type"), "application/x-nzb");

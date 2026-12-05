@@ -24,6 +24,7 @@ pub struct Observation {
     step: Option<String>,
     started: u64,
     rss_claim_attempted: Cell<Option<bool>>,
+    application_error_class: Cell<Option<&'static str>>,
 }
 
 thread_local! {
@@ -70,6 +71,7 @@ impl Observation {
             step: None,
             started: now(),
             rss_claim_attempted: Cell::new(None),
+            application_error_class: Cell::new(None),
         })
     }
 
@@ -112,6 +114,7 @@ impl Observation {
             step: Some(step.into()),
             started: now(),
             rss_claim_attempted: Cell::new(None),
+            application_error_class: Cell::new(None),
         })
     }
 
@@ -127,8 +130,14 @@ impl Observation {
         self.rss_claim_attempted.set(Some(attempted));
     }
 
+    /// Classify a failure reported inside a successful HTTP response.
+    pub fn set_application_error_class(&self, class: &'static str) {
+        self.application_error_class.set(Some(class));
+    }
+
     pub fn finish(&self, status: u16) {
-        self.emit(status, error_class(status), self.job_ref.as_ref(), None);
+        let class = error_class(status).or(self.application_error_class.get());
+        self.emit(status, class, self.job_ref.as_ref(), None);
     }
 
     /// Record the execution reference before work that the runtime can interrupt.
