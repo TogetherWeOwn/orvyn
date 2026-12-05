@@ -27,12 +27,24 @@ hyphens. The dashboard is at `/downloads/` and the compatibility API is at
 `/downloads/api`. Root routes remain available to existing clients. The
 Cloudflare Access application must cover both paths.
 
-For the deterministic workerd smoke, build Control and its archive module with
-`bash workers/control/build-control.sh`, then build repair with `worker-build workers/par2-repair --release --no-opt`.
-Build egress with `worker-build workers/egress --release --no-opt`.
-Build Articles with `RUSTFLAGS='-C target-feature=+simd128' worker-build workers/control --profile articles --out-dir articles-build --features articles-worker`.
-Run `workers/control/tests/workerd.mjs` using the command in its header. The
-smoke exercises Direct Unpack before a later RAR volume commits, PAR2
+Before pushing, run `bash ops/workerd-smoke.sh` from the checked-out branch
+with Node 24, the Rust `wasm32-unknown-unknown` target, and the pinned
+`worker-build` on your PATH. The script reuses the local Cargo cache, skips
+the release size-optimization pass, and runs the same three workerd smoke
+shards as CI. To run it automatically, add this line before the existing
+commands in your Git `pre-push` hook (under `core.hooksPath`, or in the Git
+hooks directory when that setting is unset).
+
+```sh
+if test -x ops/workerd-smoke.sh; then
+  bash ops/workerd-smoke.sh </dev/null || exit $?
+fi
+```
+
+For CI artifacts already built from the current source, use
+`bash ops/workerd-smoke.sh --built`. Add `all` after `--built` to run the daily
+CI variant, which runs the sections in sequence on the same fixtures.
+The smoke exercises Direct Unpack before a later RAR volume commits, PAR2
 recovery of damaged and obfuscated volumes, 128 MiB RAR and 1 GiB 7z
 dictionaries, and stubbed NNTP, S3, RSS and webhook endpoints. Set
 `NZB_SMOKE_BYTES=2147483661` for a 2 GiB multipart transfer or
