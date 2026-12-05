@@ -28,6 +28,7 @@ use crate::{
 
 const MAX_FEED_BYTES: usize = 512 * 1024;
 const MAX_FEED_ITEMS: usize = 200;
+const FEED_SOURCES_IN_FLIGHT: usize = 2;
 // Cap the actual JSON bind value, including any expansion from escaped titles.
 const MAX_SKIP_ACTIVITY_BYTES: usize = 256 * 1024;
 const RETRIES: u8 = 5;
@@ -364,8 +365,12 @@ async fn fetch_feed(http: outbound::Client<'_>, feed: &Feed) -> Result<FetchedFe
     let mut identities = HashSet::new();
     let mut links = HashSet::new();
     let mut unavailable = 0;
-    for url in std::iter::once(&feed.url).chain(&feed.alternate_urls) {
-        let Ok(entries) = fetch_source(http, url).await else {
+    // Keep source precedence for IDs and links when a mirror responds first.
+    let mut sources = stream::iter(std::iter::once(&feed.url).chain(&feed.alternate_urls))
+        .map(|url| fetch_source(http, url))
+        .buffered(FEED_SOURCES_IN_FLIGHT);
+    while let Some(result) = sources.next().await {
+        let Ok(entries) = result else {
             unavailable += 1;
             continue;
         };
