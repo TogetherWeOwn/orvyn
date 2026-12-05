@@ -8,7 +8,7 @@ mod analytics;
 #[cfg(target_arch = "wasm32")]
 use nzb_core::observability::{self, Observation};
 #[cfg(target_arch = "wasm32")]
-use worker::{event, Context, Env, Request, Response, Result};
+use worker::{event, Context, Env, Request, Response, Result, WorkerVersionMetadata};
 
 #[cfg(target_arch = "wasm32")]
 #[event(fetch)]
@@ -27,10 +27,15 @@ async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response> {
                     .bucket("COMPLETED")
                     .ok()
                     .map(nzb_storage::workers::R2Store);
+                let deployment_tag = env
+                    .get_binding::<WorkerVersionMetadata>("WORKER_VERSION")
+                    .ok()
+                    .map(|version| version.tag());
                 nzb_par2::workers::serve(
                     request,
                     &nzb_storage::workers::R2Store(bucket),
                     completed.as_ref(),
+                    deployment_tag.as_deref(),
                 )
                 .await
             }

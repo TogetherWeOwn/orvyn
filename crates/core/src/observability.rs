@@ -84,6 +84,14 @@ fn hex(value: &str, len: usize) -> bool {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default, Serialize)]
+pub struct Par2BlockVerdict {
+    pub verified: usize,
+    pub damaged: usize,
+    pub missing: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Serialize)]
 struct Event<'a> {
     #[serde(rename = "ref")]
@@ -97,7 +105,7 @@ struct Event<'a> {
     step: Option<&'a str>,
     version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<&'static str>,
+    commit: Option<&'a str>,
     duration_ms: u64,
     error_class: Option<&'static str>,
     status: u16,
@@ -107,6 +115,8 @@ struct Event<'a> {
     server_slot: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connection_limit: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    par2_block_verdict: Option<Par2BlockVerdict>,
 }
 
 pub fn error_class(status: u16) -> Option<&'static str> {
@@ -173,6 +183,7 @@ mod tests {
             connection_peak: None,
             server_slot: None,
             connection_limit: None,
+            par2_block_verdict: None,
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
@@ -180,6 +191,42 @@ mod tests {
                 "ref": "8a123456789abcde-SEA", "service": "control",
                 "route": "/api/jobs/:id", "version": "0.1.0", "duration_ms": 87,
                 "error_class": "forbidden", "status": 403,
+            }),
+        );
+    }
+
+    #[test]
+    fn par2_block_verdict_serializes_only_counts_and_request_context() {
+        let job_ref = Reference::job("job-123");
+        let reference = job_ref.step("verify");
+        let event = Event {
+            reference: &reference,
+            job_ref: Some(&job_ref),
+            service: "par2",
+            route: Some("/verify"),
+            step: None,
+            version: "0.1.0",
+            commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
+            duration_ms: 12,
+            error_class: None,
+            status: 200,
+            connection_peak: None,
+            server_slot: None,
+            connection_limit: None,
+            par2_block_verdict: Some(Par2BlockVerdict {
+                verified: 2,
+                damaged: 1,
+                missing: 3,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({
+                "ref": reference, "job_ref": job_ref, "service": "par2",
+                "route": "/verify", "version": "0.1.0",
+                "commit": "4894e765d1adb230edcef547f16ac1ce2cc31c4c",
+                "duration_ms": 12, "error_class": null, "status": 200,
+                "par2_block_verdict": {"verified": 2, "damaged": 1, "missing": 3},
             }),
         );
     }
