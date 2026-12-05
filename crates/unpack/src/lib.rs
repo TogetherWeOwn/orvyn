@@ -345,7 +345,11 @@ impl StoredZip {
         &self.volumes
     }
 
-    fn volume_pieces(&self, offset: u64, length: u64) -> impl Iterator<Item = (usize, u64, u64)> {
+    fn volume_pieces(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
         let end = offset.saturating_add(length);
         // Find the first exclusive end above the offset, skipping any empty
         // volumes at that boundary while keeping the original volume indices.
