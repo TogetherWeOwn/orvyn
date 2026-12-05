@@ -698,8 +698,10 @@ the age of the latest verified object before a release.
 
 Use an empty, isolated D1 database and a local private scratch directory to
 recover a backup. Keep Cron, queue runners and external integrations off
-during verification. Use the object key from the backup run summary and the
-temporary database UUID from Cloudflare:
+during verification. Rehearse backups that exceed the disposable D1 cap on
+local D1 with `wrangler d1 execute --local`. For a live recovery, use the
+object key from the backup run summary and the recovery database UUID from
+Cloudflare:
 
 ```sh
 umask 077
@@ -732,11 +734,20 @@ python3 ops/d1_fixture_restore.py
 
 The command uses two fresh D1 databases and one private R2 bucket under a
 unique test-site prefix. It applies the checked-out Control migrations and
-inserts 10,000 synthetic jobs into the source. It reads the gzip export back
+inserts 200 synthetic jobs into the source. It reads the gzip export back
 from R2, verifies the SHA-256 from the object key, and imports into the empty
 restore database. The checks cover job and audit counts, configuration and
 final-object counts, decoded bytes, every migration history row, foreign keys,
 and the restored audit trigger. The command creates no Workers or public routes.
+
+The rehearsal checks both SQL inputs against the 5,000-write cap in local D1
+before applying them remotely. Run `python3 ops/d1_fixture_restore.py --check-budget`
+to check the source fixture locally without Cloudflare credentials.
+
+For isolated parity-name replays, use `ops/prodproof/parity_fixture.py` after
+verifying the signed fixture. It keeps the original ZIP bytes and expected
+output hashes, combines volumes, and rebuilds the PAR2 name index. Check the
+replay budget before submitting jobs. Run the wide matcher benchmark locally.
 
 A pass requires verified Cloudflare deletion of both databases and the bucket,
 removal of the local scratch files, and a total runtime of at most five minutes.
