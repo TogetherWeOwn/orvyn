@@ -24,7 +24,8 @@ const SEGMENT: &str = r#"<segment bytes="9" number="1">part@example</segment>"#;
 fn selects_retry_xml_from_one_parse() {
     let prefix = format!(
         "<?xml version='1.0'?>\r\n<!DOCTYPE n:nzb SYSTEM 'nzb.dtd'>\r\n\
-         <n:nzb xmlns:n='{NZB_NAMESPACE}'><n:head><n:meta type='password'>a&amp;b</n:meta></n:head>\r\n"
+         <n:nzb xmlns:n='{NZB_NAMESPACE}'><n:head><n:meta type='title'>試験 🗃</n:meta>\
+         <n:meta type='password'>a&amp;β</n:meta></n:head>\r\n"
     );
     let suffix = "\r\n<!-- trailer --></n:nzb>\r\n";
     let files: Vec<_> = (0..512)
@@ -41,7 +42,7 @@ fn selects_retry_xml_from_one_parse() {
         "{prefix}{}{suffix}",
         files.join("\r\n<!-- between files -->\r\n")
     );
-    let positions: Vec<_> = (0..512).rev().step_by(2).collect();
+    let positions = [511, 12, 233, 0, 76];
     let expected = format!(
         "{prefix}{}{suffix}",
         positions
@@ -53,14 +54,22 @@ fn selects_retry_xml_from_one_parse() {
     XML_PARSES.with(|count| count.set(0));
     let index = NzbXmlFiles::parse(&input).unwrap();
     assert_eq!(index.file_count(), 512);
-    assert_eq!(index.select(&positions).as_deref(), Some(expected.as_str()));
+    let selected = index.select(&positions).unwrap();
+    assert_eq!(selected, expected);
+    assert_eq!(selected.capacity(), selected.len());
     assert!(index.select(&[]).is_none());
     assert!(index.select(&(0..512).collect::<Vec<_>>()).is_none());
-    assert!(index.select(&[512]).is_none());
-    assert!(index.select(&[0, 0]).is_none());
+    assert!(index.select(&[511, 512]).is_none());
+    assert!(index.select(&[511, 12, 511]).is_none());
     let parses = XML_PARSES.with(Cell::get);
     assert_eq!(parses, 1);
-    eprintln!("retained_files=512 selected_files=256 xml_parses={parses}");
+    eprintln!(
+        "retained_files=512 selected_files={} input_bytes={} output_bytes={} output_capacity={} xml_parses={parses}",
+        positions.len(),
+        input.len(),
+        selected.len(),
+        selected.capacity()
+    );
 
     let invalid = input.replace("part0@example", "invalid message id");
     assert!(matches!(
