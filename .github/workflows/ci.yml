@@ -257,25 +257,12 @@ jobs:
       - name: Run workerd smoke
         if: needs.full.result == 'success'
         run: |
-          # shellcheck disable=SC2016
-          npx --yes --package=wrangler@4.169.0 -- bash -c '
-            wrangler=$(command -v wrangler) || exit 1
-            test=workers/control/tests/workerd.mjs
-            # Keep the chained fixture run on the daily main check.
-            if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-              exec node "$test" "$wrangler"
-            fi
-            pids=()
-            for shard in queue archives operations; do
-              node "$test" "$wrangler" "$shard" &
-              pids+=("$!")
-            done
-            result=0
-            for pid in "${pids[@]}"; do
-              wait "$pid" || result=1
-            done
-            exit "$result"
-          '
+          # Keep the chained fixture run on the daily main check.
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            bash ops/workerd-smoke.sh --built all
+          else
+            bash ops/workerd-smoke.sh --built
+          fi
       - name: Save tested Worker builds
         id: save
         if: >-
