@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Keep `set -e` active inside `$(...)`, so a failed download or checksum stops the build.
+shopt -s inherit_errexit
 
 cd "$(dirname "$0")"
 export RUSTFLAGS='-C target-feature=+simd128'
@@ -48,10 +50,13 @@ find_wasm_opt() {
     trap "rm -rf '$tmp'" EXIT
     curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
       --output "$tmp/binaryen.tar.gz" \
-      "https://github.com/WebAssembly/binaryen/releases/download/version_$binaryen/binaryen-version_$binaryen-$target.tar.gz"
-    echo "$sha256  $tmp/binaryen.tar.gz" | sha256sum --check --status
-    mkdir -p "$root/bin"
-    tar -xzf "$tmp/binaryen.tar.gz" --strip-components=2 -C "$root/bin" "binaryen-version_$binaryen/bin/wasm-opt"
+      "https://github.com/WebAssembly/binaryen/releases/download/version_$binaryen/binaryen-version_$binaryen-$target.tar.gz" || return 1
+    echo "$sha256  $tmp/binaryen.tar.gz" | sha256sum --check --status || return 1
+    # Unpack outside the cache and move the finished file in, so the cache that
+    # worker-build also reads never holds a partial or unchecked binary.
+    tar -xzf "$tmp/binaryen.tar.gz" --strip-components=2 -C "$tmp" "binaryen-version_$binaryen/bin/wasm-opt" || return 1
+    mkdir -p "$root/bin" || return 1
+    mv "$tmp/wasm-opt" "$root/bin/wasm-opt" || return 1
   fi
   echo "$root/bin/wasm-opt"
 }
@@ -63,6 +68,7 @@ optimize_archive() {
   fi
   local wasm_opt wasm=archive-build/index_bg.wasm
   wasm_opt=$(find_wasm_opt)
+  trap "rm -f '$wasm.opt'" EXIT
   "$wasm_opt" "$wasm" -o "$wasm.opt" "${archive_wasm_opt[@]}" "${worker_build_features[@]}"
   mv "$wasm.opt" "$wasm"
 }
