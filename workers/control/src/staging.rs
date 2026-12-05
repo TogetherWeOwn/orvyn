@@ -121,6 +121,10 @@ pub(crate) async fn finish(
             return Ok(());
         }
         staging.delete_multiple(keys).await?;
+        // The writer has stopped, so a deleted final page leaves nothing to list.
+        if !page.truncated() {
+            return Ok(());
+        }
     }
 }
 

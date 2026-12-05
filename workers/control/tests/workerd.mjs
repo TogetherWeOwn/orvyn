@@ -25,6 +25,8 @@ if (shard === "all" || shard === "queue") {
   await import("./queue-observation.mjs");
   await import("./rss-mirrors.mjs");
   await import("./rss-skip.mjs");
+  const { assertStagingFinish } = await import("./staging-finish.mjs");
+  await assertStagingFinish(process.argv[2]);
   await import("./workflow-launch.mjs");
 }
 
