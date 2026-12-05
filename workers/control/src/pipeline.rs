@@ -562,7 +562,7 @@ impl Pipeline {
             id: &self.id,
             job: &active,
             grab_index: active.grab_index_key.as_deref(),
-            file_order: crate::queue_files::selection(&active)?,
+            file_order: crate::queue_files::selection(active.file_order.as_deref())?,
             cancel: CancellationToken::new(),
             store: R2Store(self.env.bucket("STAGING")?),
             env: &self.env,

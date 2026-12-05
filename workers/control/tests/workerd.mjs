@@ -4052,10 +4052,14 @@ try {
 
   await arr("queue", { name: "resume", value: fileJob });
   assert.equal((await finished(fileJob)).status, "Completed");
+  const completedFilesBucket = await mf.getR2Bucket("COMPLETED", "control");
+  const fileIndexKey = `_indexes/${fileJob}.nzb`;
+  await until(async () => !(await staging.head(fileIndexKey)) && !(await completedFilesBucket.head(fileIndexKey)));
   const filesAfter = await listFiles(fileJob);
   assert.equal(filesAfter.editable, false);
-  assert.deepEqual(filesAfter.files.map(({ filename, status, bytes_downloaded }) => [filename, status, bytes_downloaded]),
-    [["compat-third.txt", "finished", 5], ["compat-first.txt", "finished", 5]]);
+  assert.deepEqual(filesAfter.files.map(({ nzf_id, filename, status, transfer_state, bytes_downloaded }) =>
+    [nzf_id, filename, status, transfer_state, bytes_downloaded]),
+    [["file-3", "compat-third.txt", "finished", "Finished", 5], ["file-1", "compat-first.txt", "finished", "Finished", 5]]);
   assert.equal((await request(`/api?mode=queue&name=delete_nzf&nzo_id=${fileJob}&nzf_ids=file-3`,
     { headers: { "X-API-Key": key } })).status, 409);
 
@@ -4065,11 +4069,21 @@ try {
     method: "POST", body: "<invalid>", headers: { "X-API-Key": key, "Content-Type": "application/x-nzb" },
   })).status, 400);
   assert.equal((await finished(replacementJob)).status, "Failed");
+  await db.prepare(
+    `INSERT OR REPLACE INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete)
+     SELECT id, 0, attempt, 0, 'old-attempt.txt', 1, 11, 6, 0 FROM jobs WHERE id = ?`,
+  ).bind(replacementJob).run();
+  await arr("pause");
   parts.set("<compat-replacement>", ["compat-replacement.txt", Buffer.from("replacement")]);
   const replacement = await arr("retry", { value: replacementJob }, {
     method: "POST", body: index(["compat-replacement"]), headers: { "Content-Type": "application/x-nzb" },
   });
   assert.equal(replacement.nzo_id, replacementJob);
+  const replacementFiles = await listFiles(replacementJob);
+  assert.equal(replacementFiles.editable, true);
+  assert.deepEqual(replacementFiles.files.map(({ nzf_id, filename, transfer_state, bytes_downloaded }) =>
+    [nzf_id, filename, transfer_state, bytes_downloaded]), [["file-1", "compat-replacement.txt", "Queued", 0]]);
+  await arr("resume");
   assert.equal((await finished(replacementJob)).status, "Completed");
   assert.deepEqual((await listFiles(replacementJob)).files.map(({ filename }) => filename), ["compat-replacement.txt"]);
   await arr("pause");
