@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use futures_util::lock::Mutex;
+use futures_util::{lock::Mutex, stream, StreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
 use nzb_storage::{RangeStore, StorageError, MAX_RANGE_BYTES, PART_SIZE};
@@ -14,6 +14,7 @@ use super::{parity_name, safe_name, storage_error, Artifact, Phase, Pipeline, MA
 use crate::{error, output};
 
 const MAX_SFV_BYTES: u64 = 256 * 1024;
+const SFV_READS_IN_FLIGHT: usize = 2;
 pub(super) const MAX_RANGE_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const PREFIX_BYTES: usize = 16 * 1024;
 const MAX_EXTRACTED_PARITY_SETS: usize = 24;
@@ -262,19 +263,23 @@ pub(super) async fn verify_sfv(
             .and_modify(|entry| *entry = None)
             .or_insert(Some(name));
     }
-    for (name, manifest) in files {
-        if !output::stem_ext(name).1.eq_ignore_ascii_case("sfv") {
-            continue;
-        }
-        if manifest.bytes == 0 || manifest.bytes > MAX_SFV_BYTES {
-            continue;
-        }
-        let staged = context.open(manifest).await?;
-        let bytes = context
-            .store
-            .read_range(staged.key(), 0, manifest.bytes as usize)
-            .await
-            .map_err(storage_error)?;
+    let candidates = files.iter().filter(|(name, manifest)| {
+        output::stem_ext(name).1.eq_ignore_ascii_case("sfv")
+            && (1..=MAX_SFV_BYTES).contains(&manifest.bytes)
+    });
+    // Apply each manifest and its errors in path order, even if a later read finishes first.
+    let mut manifests = stream::iter(candidates)
+        .map(async |(_, manifest)| {
+            let staged = context.open(manifest).await?;
+            context
+                .store
+                .read_range(staged.key(), 0, manifest.bytes as usize)
+                .await
+                .map_err(storage_error)
+        })
+        .buffered(SFV_READS_IN_FLIGHT);
+    while let Some(bytes) = manifests.next().await {
+        let bytes = bytes?;
         let text = String::from_utf8_lossy(&bytes);
         for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
             if line.is_empty() || line.starts_with(';') {
