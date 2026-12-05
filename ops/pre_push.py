@@ -5,8 +5,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -19,6 +21,8 @@ CONTROL = Path("workers/control")
 REPAIR = Path("workers/par2-repair")
 EGRESS = Path("workers/egress")
 WORKERS = {CONTROL, REPAIR, EGRESS}
+# Shared server tooling. Override the directory with T3_HANDOFF_BIN; a tool missing from it is looked up on PATH.
+HANDOFF_BIN = Path(os.environ.get("T3_HANDOFF_BIN", "/home/ubuntu/t3-handoff/bin"))
 
 
 def git(*args):
@@ -69,6 +73,24 @@ def install():
 
 def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
+
+
+def handoff_tool(name):
+    candidate = HANDOFF_BIN / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return shutil.which(name)
+
+
+def server_busy():
+    """True when t3-server-busy exits 0. A missing or failing tool (CI, other machines) means not busy."""
+    tool = handoff_tool("t3-server-busy")
+    if not tool:
+        return False
+    try:
+        return subprocess.run([tool], capture_output=True, check=False).returncode == 0
+    except OSError:
+        return False
 
 
 def require_clean(head):
@@ -131,7 +153,8 @@ def lock_changes(ranges):
     return names
 
 
-def check_rust(paths, smoke, ranges):
+def plan_rust(paths, smoke, ranges):
+    """Return the changed package names to lint and test, and the Workers to build."""
     lock_changed = Path("Cargo.lock") in paths
     global_rust = any(
         p in {Path("Cargo.toml"), Path("rust-toolchain"), Path("rust-toolchain.toml")}
@@ -146,7 +169,7 @@ def check_rust(paths, smoke, ranges):
              or p.parts[2:3] == ("fixtures",) or CONTROL / "ui" in p.parents)
     }
     if not (global_rust or lock_changed or vendor_paths or rust_paths):
-        return WORKERS if smoke else set()
+        return [], (WORKERS if smoke else set())
 
     resolve = (lock_changed or bool(vendor_paths)) and not global_rust
     metadata = [*CARGO, "metadata", "--locked", "--format-version", "1"]
@@ -180,14 +203,50 @@ def check_rust(paths, smoke, ranges):
         }
         graph = {node["id"]: set(node["dependencies"]) for node in meta["resolve"]["nodes"]}
         changed.update(member_dirs[p] for p in dependents(graph, seeds) & member_dirs.keys())
-    if changed:
-        selection = [arg for path in sorted(changed) for arg in ("-p", packages[path])]
-        run(*CARGO, "clippy", *selection, "--all-targets", "--locked", "--", "-D", "warnings")
-        run(*CARGO, "clippy", *selection, "--all-targets", "--target", WASM, "--locked", "--", "-D", "warnings",
-            env=dict(os.environ, RUSTFLAGS=WASM_FLAGS))
-        run(*CARGO, "test", *selection, "--lib", "--locked")
+    names = [packages[path] for path in sorted(changed)]
+    return names, (WORKERS if smoke else dependents(consumers, changed) & WORKERS)
 
-    return WORKERS if smoke else dependents(consumers, changed) & WORKERS
+
+def check_packages(names):
+    if not names:
+        return
+    selection = [arg for name in names for arg in ("-p", name)]
+    run(*CARGO, "clippy", *selection, "--all-targets", "--locked", "--", "-D", "warnings")
+    run(*CARGO, "clippy", *selection, "--all-targets", "--target", WASM, "--locked", "--", "-D", "warnings",
+        env=dict(os.environ, RUSTFLAGS=WASM_FLAGS))
+    run(*CARGO, "test", *selection, "--lib", "--locked")
+
+
+def articles_build(env, optimize):
+    flags = [] if optimize else ["--no-opt"]
+    run("worker-build", "control", "--profile", "articles", "--out-dir", "articles-build", *flags,
+        "--features", "articles-worker", cwd="workers", env=env)
+
+
+def raw_control_builds(env):
+    """Build Control's three modules without wasm-opt."""
+    run("worker-build", "control", "--profile", "control", "--no-opt", cwd="workers", env=env)
+    run("worker-build", "control", "--profile", "control", "--out-dir", "archive-build", "--no-opt",
+        "--features", "archive-worker", cwd="workers", env=env)
+    articles_build(env, optimize=False)
+
+
+def optimize_bundle(bundle, env):
+    """Rebuild one over-limit bundle with wasm-opt."""
+    if bundle == CONTROL / "build":
+        run("bash", "control/build-control.sh", "control", cwd="workers", env=env)
+    elif bundle == CONTROL / "articles-build":
+        articles_build(env, optimize=True)
+    else:
+        raise ValueError(f"{bundle} has no optimized build.")
+
+
+def wasm_size(bundle):
+    wasm = bundle / "index_bg.wasm"
+    with wasm.open("rb") as stream:
+        if stream.read(8) != b"\0asm\x01\0\0\0":
+            raise ValueError(f"{wasm} is missing the Wasm module header.")
+    return wasm, wasm.stat().st_size
 
 
 def check_workers(workers, smoke):
@@ -202,9 +261,9 @@ def check_workers(workers, smoke):
         for feature in ("archive-worker", "articles-worker"):
             run(*CARGO, "clippy", "-p", "nzb-control-worker", "--features", feature,
                 "--target", WASM, "--locked", "--", "-D", "warnings", env=env)
-        run("bash", "control/build-control.sh", cwd="workers", env=env)
-        run("worker-build", "control", "--profile", "articles", "--out-dir", "articles-build",
-            "--features", "articles-worker", cwd="workers", env=env)
+        # wasm-opt only shrinks a module, so a raw module under its limit passes without it.
+        # CI repeats the optimized build and stays the size gate.
+        raw_control_builds(env)
         # Match the raw Wasm limits in .github/workflows/worker-build.yml.
         bundles.update({CONTROL / "build": 5_000_000, CONTROL / "archive-build": None,
                         CONTROL / "articles-build": 1_048_576})
@@ -212,19 +271,70 @@ def check_workers(workers, smoke):
         run("worker-build", worker.name, "--release", "--no-opt", cwd="workers", env=env)
         bundles[worker / "build"] = None
     for bundle, limit in bundles.items():
-        wasm = bundle / "index_bg.wasm"
-        with wasm.open("rb") as stream:
-            if stream.read(8) != b"\0asm\x01\0\0\0":
-                raise ValueError(f"{wasm} is missing the Wasm module header.")
-        size = wasm.stat().st_size
+        wasm, size = wasm_size(bundle)
         if limit is not None and size > limit:
-            raise ValueError(f"{wasm} is {size:,} bytes and exceeds its {limit:,}-byte limit.")
+            print(f"{wasm} is {size:,} bytes raw, over its {limit:,}-byte limit; running the wasm-opt build.",
+                  flush=True)
+            optimize_bundle(bundle, env)
+            wasm, size = wasm_size(bundle)
+            if size > limit:
+                raise ValueError(f"{wasm} is {size:,} bytes and exceeds its {limit:,}-byte limit.")
+        elif limit is not None:
+            print(f"{wasm} is {size:,} bytes raw, within its {limit:,}-byte limit; skipping wasm-opt.",
+                  flush=True)
         js = bundle / "index.js"
         if not js.stat().st_size:
             raise ValueError(f"{js} is empty.")
         run("node", "--check", str(js))
     if smoke:
         run("bash", "ops/workerd-smoke.sh", "--built")
+
+
+def heavy(names, workers, smoke):
+    check_packages(names)
+    check_workers(workers, smoke)
+
+
+def offload(head, names, workers, smoke):
+    """Run the heavy steps in one Boat session. Return False when no session could be started."""
+    tool = handoff_tool("t3-boat-offload")
+    if not tool:
+        return False
+    label = f"prepush-{head[:8]}-{os.getpid()}"
+    remote = ["python3", "ops/pre_push.py", "--heavy",
+              "--packages", ",".join(names), "--workers", ",".join(sorted(str(w) for w in workers))]
+    if smoke:
+        remote.append("--smoke")
+    started = subprocess.run([tool, "session", "start", label, "--ttl-min", "90"], check=False)
+    if started.returncode:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "src"
+            source.mkdir()
+            # Send the verified commit, not the worktree with its target directory.
+            archive = subprocess.Popen(["git", "archive", head], cwd=ROOT, stdout=subprocess.PIPE)
+            run("tar", "-x", "-C", str(source), stdin=archive.stdout)
+            archive.stdout.close()
+            if archive.wait():
+                raise ValueError("git archive failed.")
+            if subprocess.run([tool, "session", "push", label, str(source)], check=False).returncode:
+                return False
+        run(tool, "session", "exec", label, "--cwd", "src", "--timeout", "7200", "--", *remote)
+        return True
+    finally:
+        subprocess.run([tool, "session", "delete", label], check=False)
+
+
+def run_heavy(head, names, workers, smoke):
+    if not (names or workers):
+        return
+    if server_busy():
+        print("Server is busy; running the heavy checks in a Boat session.", flush=True)
+        if offload(head, names, workers, smoke):
+            return
+        print("Boat offload is unavailable; running the heavy checks here.", flush=True)
+    heavy(names, workers, smoke)
 
 
 def check(head, ranges):
@@ -256,7 +366,8 @@ def check(head, ranges):
         for path in sorted(paths):
             if path.parts[0] == "workers" and path.suffix in {".js", ".mjs"} and path.is_file():
                 run("node", "--check", str(path))
-    check_workers(check_rust(paths, smoke, ranges), smoke)
+    names, workers = plan_rust(paths, smoke, ranges)
+    run_heavy(head, names, workers, smoke)
     require_clean(head)
 
 
@@ -265,9 +376,18 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--install", action="store_true", help="install the Git hook for this worktree")
     mode.add_argument("--hook", nargs=3, metavar=("REMOTE", "URL", "PREVIOUS"), help=argparse.SUPPRESS)
+    mode.add_argument("--heavy", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--base", help="compare HEAD with this commit instead of its origin/main merge base")
+    parser.add_argument("--packages", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--workers", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.chdir(ROOT)
+    if args.heavy:
+        # Runs inside the offload session on the commit that was pushed there.
+        heavy([n for n in args.packages.split(",") if n], {Path(w) for w in args.workers.split(",") if w},
+              args.smoke)
+        return
     if args.install:
         install()
         return

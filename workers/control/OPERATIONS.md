@@ -43,8 +43,15 @@ The hook needs Python 3.11+, Gitleaks, and stable Rust with rustfmt and Clippy. 
 
 The hook scans outgoing commits with Gitleaks and checks Rust formatting.
 It lints and type-checks changed crates for the host and Wasm targets and
-runs their library unit tests. It builds affected Worker bundles and checks
-the same Control and Articles Wasm limits as CI. Worker file changes also
+runs their library unit tests. It builds affected Worker bundles without
+wasm-opt and compares their raw Wasm size with the same Control and Articles
+limits as CI. Because wasm-opt only shrinks a module, a raw size within the limit
+passes. The hook runs the optimized build only for a module whose raw size is over
+its limit, and CI repeats the optimized build as the final size gate.
+When `t3-server-busy` reports a busy server, the hook runs the Clippy, unit test and
+Worker build steps in one `t3-boat-offload` session instead of locally. It falls back
+to local runs when the tool is missing or Boat cannot start a session. Set
+`T3_HANDOFF_BIN` to look for both tools in another directory. Worker file changes also
 run the three workerd smoke shards against the local bundles.
 Run `python3 ops/pre_push.py` before prereview to check the branch against
 its merge base with `origin/main`.
