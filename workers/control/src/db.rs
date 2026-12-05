@@ -1164,6 +1164,25 @@ pub struct Journal<'a> {
     pub job_id: &'a str,
 }
 
+impl Journal<'_> {
+    /// Registers a batch of ordinary R2 objects in one atomic statement.
+    pub async fn track_objects(&self, keys: &[String]) -> nzb_storage::Result<()> {
+        let keys = serde_json::to_string(keys).map_err(|err| journal_error(err.into()))?;
+        self.db
+            .sql(
+                "INSERT INTO staging_uploads (job_id, object_key, upload_id)
+                 SELECT ?1, value, NULL FROM json_each(?2) WHERE true
+                 ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = excluded.upload_id",
+                &[self.job_id.into(), keys.into()],
+            )
+            .map_err(journal_error)?
+            .run()
+            .await
+            .map_err(journal_error)?;
+        Ok(())
+    }
+}
+
 fn journal_error(_: worker::Error) -> StorageError {
     StorageError::Backend {
         operation: "access staging journal",

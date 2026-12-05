@@ -28,6 +28,7 @@ use crate::{
 pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
 const MANIFEST_READS_IN_FLIGHT: usize = 3;
+const MANIFEST_JOURNAL_BATCH: usize = 64;
 const SIGNATURE_READS_IN_FLIGHT: usize = 4;
 const CATALOG_READS_IN_FLIGHT: usize = 2;
 
@@ -685,15 +686,27 @@ impl Pipeline {
                 }
             }
             let journal = context.journal();
-            for (position, batch) in batches.into_iter().enumerate().skip(saved) {
-                let body = serde_json::to_vec(&batch)
-                    .map_err(|_| error("could not record output manifest"))?;
-                if body.len() > MAX_MANIFEST {
-                    return Err(error("oversized output manifest"));
+            for (index, pending) in batches[saved..].chunks(MANIFEST_JOURNAL_BATCH).enumerate() {
+                if context.cancel.is_cancelled() {
+                    return Err(error("output preparation cancelled"));
                 }
-                let key = manifest_key(&scope(context.id, position));
-                journal.track(&key, None).await.map_err(storage_error)?;
-                context.store.0.put(key, body).execute().await?;
+                let offset = saved + index * MANIFEST_JOURNAL_BATCH;
+                let keys: Vec<_> = (offset..offset + pending.len())
+                    .map(|position| manifest_key(&scope(context.id, position)))
+                    .collect();
+                // Cleanup can find every object in this batch even if a put fails partway.
+                journal.track_objects(&keys).await.map_err(storage_error)?;
+                for (key, batch) in keys.into_iter().zip(pending) {
+                    if context.cancel.is_cancelled() {
+                        return Err(error("output preparation cancelled"));
+                    }
+                    let body = serde_json::to_vec(batch)
+                        .map_err(|_| error("could not record output manifest"))?;
+                    if body.len() > MAX_MANIFEST {
+                        return Err(error("oversized output manifest"));
+                    }
+                    context.store.0.put(key, body).execute().await?;
+                }
             }
             context
                 .db

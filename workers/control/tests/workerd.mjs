@@ -12,7 +12,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -732,12 +732,20 @@ async function compose(request, url) {
 }
 
 const nestedReads = new Map();
+const publicationJournalProofs = new Map();
 const catalogProofs = new Map();
 const catalogCancel = { waiting: 0, release: Promise.withResolvers() };
 const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "publication-journal-proof.example.net") {
+    const id = url.pathname.slice(1);
+    const proofs = publicationJournalProofs.get(id) ?? [];
+    proofs.push(await request.json());
+    publicationJournalProofs.set(id, proofs);
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "catalog-proof.example.net") {
     if (request.method === "GET") {
       catalogCancel.waiting++;
@@ -1080,6 +1088,7 @@ const signatureRelease = "Signature reads";
 const signatureRetry = "Signature read retry";
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
+import { publicationJournalFixture } from "./tests/publication-journal-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
@@ -1246,7 +1255,7 @@ const fast = (step, run) => new Proxy(step, {
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
       : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } },
-          () => run(name, callback));
+          (context) => run(name, callback, context));
   },
 });
 export class DownloadPipeline extends Pipeline {
@@ -1254,6 +1263,14 @@ export class DownloadPipeline extends Pipeline {
     const { PipelineRunner } = await import("./archive-build/index.js");
     const { DB, STAGING } = this.env;
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
+    const journalMode = /^Publication journal (paired|journal|write|inline|cancel)(?: |$)/.exec(jobName)?.[1];
+    if (journalMode) {
+      const fixture = publicationJournalFixture(this.env, event.payload, journalMode, (proof) =>
+        fetch("https://publication-journal-proof.example.net/" + event.payload, {
+          method: "POST", body: JSON.stringify(proof),
+        }));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
     if (catalogMode) {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
@@ -1437,6 +1454,8 @@ const controlModules = [
   { type: "ESModule", path: fileURLToPath(new URL("smoke-entry.mjs", root)), contents: retryEntry },
   { type: "ESModule", path: fileURLToPath(new URL("tests/archive-catalog-fixture.mjs", root)),
     contents: await read(root, "tests/archive-catalog-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/publication-journal-fixture.mjs", root)),
+    contents: await read(root, "tests/publication-journal-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/sfv-manifest-fixture.mjs", root)),
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
@@ -4445,6 +4464,85 @@ async function parityNameSmoke(bucket, staging, settings) {
   if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, aliases }));
 }
 
+async function publicationJournalSmoke(db, bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, direct_unpack: false, flat: true, deobfuscate: false };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const baseline = shard === "publication-journal" && process.env.PUBLICATION_JOURNAL_BASELINE === "1";
+  const modes = baseline ? ["paired"] : ["paired", "journal", "write", "inline", "cancel"];
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  let paired;
+  for (const mode of modes) {
+    const inline = mode === "inline";
+    const expected = Object.fromEntries(Array.from({ length: inline ? 1 : 7 }, (_, index) => {
+      const article = `publication-journal-${mode}-${index}`;
+      const path = `member-${index}.txt`;
+      const body = Buffer.from(`Output manifest fixture ${index}\n`);
+      parts.set(`<${article}>`, inline ? [path, body] : [`fixture-${index}.zip`, storedZip([[path, body]])]);
+      return [path, digest(body)];
+    }));
+    const name = `Publication journal ${mode}`;
+    const ids = Object.keys(expected).map((_, index) => `publication-journal-${mode}-${index}`);
+    const id = await add(name, ids, 0, "", { pp: "3" });
+    const root = `tv/${name}-${id}/`;
+    if (mode === "cancel") {
+      await until(() => publicationJournalProofs.get(id)?.some(({ waiting }) => waiting));
+      await arr("cancel_pp", { value: id }, { method: "POST" });
+    }
+    const result = await finished(id);
+    await until(async () => (await db.prepare("SELECT cleanup FROM jobs WHERE id = ?").bind(id).first("cleanup")) === 0);
+    const proofs = publicationJournalProofs.get(id).filter(({ waiting }) => !waiting);
+    const successful = proofs.at(-1);
+    const [first] = proofs;
+    const objects = (await bucket.list({ prefix: root })).objects;
+    const published = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(root.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+    ])));
+    if (mode === "cancel") {
+      assert.equal(result.status, "Failed", result.fail_message);
+      assert.equal(result.fail_message, "Post-processing cancelled");
+      assert.deepEqual(published, {});
+      assert.equal(first.manifests.length, 1);
+      assert.deepEqual(first.pending, paired.pending);
+    } else {
+      assert.equal(result.status, "Completed", result.fail_message);
+      assert.deepEqual(published, expected);
+    }
+    if (mode === "paired") {
+      assert.equal(proofs.length, 1);
+      assert.deepEqual(first.journal, baseline ? Array(8).fill(1) : [8]);
+      assert.equal(first.manifests.length, 8);
+      assert.equal(first.r2.put, 8);
+      assert.deepEqual(first.pending, first.manifests.map(([key]) => [key, null]));
+      paired = first;
+      if (shard === "publication-journal") {
+        console.log(JSON.stringify({ case: "paired", ...paired, published }));
+      }
+    } else if (mode === "inline") {
+      assert.deepEqual(proofs.map(({ journal, completed }) => [journal, completed]), [[[1], false], [[], true]]);
+      assert.equal(first.fault, "checkpoint");
+      assert.equal(first.manifests.length, 1);
+      assert.equal(successful.r2.put, undefined);
+      assert.equal(successful.r2.get > 0, true);
+    } else if (mode !== "cancel") {
+      assert.deepEqual(proofs.map(({ journal, completed }) => [journal, completed]), [[[8], false], [[8], true]]);
+      assert.equal(first.fault, mode);
+      assert.equal(first.r2.put ?? 0, mode === "journal" ? 0 : 3);
+      assert.deepEqual(first.pending, mode === "journal" ? [] : paired.pending);
+      assert.deepEqual(first.manifests, mode === "journal" ? [] : paired.manifests.slice(0, 2));
+      assert.deepEqual(successful.manifests, paired.manifests);
+      assert.deepEqual(successful.r2, paired.r2);
+    }
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+    assert.equal(await db.prepare("SELECT count(*) FROM staging_uploads WHERE job_id = ?").bind(id).first("count(*)"), 0);
+    publicationJournalProofs.delete(id);
+    if (mode !== "paired" && shard === "publication-journal") console.log(JSON.stringify({ case: mode, proofs, published }));
+  }
+  settings.output = saved;
+  await save();
+}
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
@@ -4454,6 +4552,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await signatureSmoke(bucket, settings);
   await sfvManifestSmoke(bucket, staging, settings);
   await parityNameSmoke(bucket, staging, settings);
+  await publicationJournalSmoke(db, bucket, staging, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -5729,6 +5828,7 @@ try {
   if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
   if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
+  if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {
