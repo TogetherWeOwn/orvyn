@@ -1,4 +1,7 @@
 use super::*;
+use std::{cell::RefCell, collections::VecDeque};
+
+use futures_executor::block_on;
 
 fn config(endpoint: &str, style: AddressingStyle) -> Result<S3Config> {
     S3Config::new(
@@ -256,4 +259,171 @@ fn head_returns_unquoted_etags_and_none_for_missing_objects() {
     assert_eq!(head().unwrap(), None);
     assert!(head().is_err());
     assert!(head().is_err());
+}
+
+const PART: usize = 16 * 1024 * 1024;
+
+fn hashed_bytes() -> usize {
+    BODY_BYTES_HASHED.with(std::cell::Cell::get)
+}
+
+#[test]
+fn unsigned_payload_signature_matches_independent_sigv4_vector() {
+    let config = config("https://object.example:8443/api/", AddressingStyle::Path).unwrap();
+    let body = vec![7u8; UNSIGNED_PAYLOAD_MIN + 1];
+    let request = config
+        .sign(
+            Method::Put,
+            "dir/a b+%/雪//data",
+            &[("uploadId", "u+/="), ("partNumber", "2")],
+            (Vec::new(), &body),
+            time(),
+        )
+        .unwrap();
+    assert_eq!(request.payload_hash, "UNSIGNED-PAYLOAD");
+    assert_eq!(
+        request.authorization,
+        "AWS4-HMAC-SHA256 Credential=test-access/20250304/eu-west-2/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=dd6b64b31278972010867954f4c9946718bcd017a86a6aa71eff1e877902a109"
+    );
+}
+
+#[test]
+fn https_parts_hash_no_body_bytes_and_other_bodies_stay_hashed() {
+    let part = vec![1u8; PART];
+    let https = config("https://object.example", AddressingStyle::Path).unwrap();
+    let before = hashed_bytes();
+    let request = https
+        .sign(Method::Put, "k", &[], (Vec::new(), &part), time())
+        .unwrap();
+    assert_eq!(request.payload_hash, "UNSIGNED-PAYLOAD");
+    assert_eq!(hashed_bytes() - before, 0, "was a full pass over 16 MiB");
+
+    // http endpoints keep the body hash.
+    let http = config("http://object.example", AddressingStyle::Path).unwrap();
+    let before = hashed_bytes();
+    let request = http
+        .sign(Method::Put, "k", &[], (Vec::new(), &part), time())
+        .unwrap();
+    assert_eq!(request.payload_hash, hex::encode(Sha256::digest(&part)));
+    assert_eq!(hashed_bytes() - before, PART);
+
+    // Bodies of 64 KiB or less keep the body hash over https.
+    let small = vec![2u8; UNSIGNED_PAYLOAD_MIN];
+    let before = hashed_bytes();
+    let request = https
+        .sign(Method::Put, "k", &[], (Vec::new(), &small), time())
+        .unwrap();
+    assert_eq!(request.payload_hash, hex::encode(Sha256::digest(&small)));
+    assert_eq!(hashed_bytes() - before, small.len());
+}
+
+struct RejectingHttp {
+    replies: RefCell<VecDeque<S3Reply>>,
+    payload_hashes: RefCell<Vec<String>>,
+}
+
+impl S3Http for &RejectingHttp {
+    fn now(&self) -> DateTime<Utc> {
+        time()
+    }
+
+    async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
+        self.payload_hashes.borrow_mut().push(request.payload_hash);
+        Ok(self
+            .replies
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected request"))
+    }
+}
+
+fn reply(status: u16, etag: Option<&str>, body: &str) -> S3Reply {
+    S3Reply {
+        status,
+        etag: etag.map(str::to_owned),
+        body: body.into(),
+    }
+}
+
+const HASH_REJECTED: &str = "<Error><Code>XAmzContentSHA256Mismatch</Code><Message>UNSIGNED-PAYLOAD is not supported</Message></Error>";
+
+#[test]
+fn rejected_unsigned_payload_retries_once_signed_then_remembers_the_host() {
+    let part = vec![3u8; PART];
+    let signed = hex::encode(Sha256::digest(&part));
+    let http = RejectingHttp {
+        replies: RefCell::new(VecDeque::from([
+            reply(400, None, HASH_REJECTED),
+            reply(200, Some("\"one\""), ""),
+            reply(200, Some("\"two\""), ""),
+            reply(200, Some("\"three\""), ""),
+        ])),
+        payload_hashes: RefCell::new(Vec::new()),
+    };
+    let store = S3Store::new(
+        config("https://object.example", AddressingStyle::Path).unwrap(),
+        &http,
+    );
+    let before = hashed_bytes();
+    assert_eq!(
+        block_on(store.upload_part("k", "u", 1, &part)).unwrap(),
+        "\"one\""
+    );
+    assert_eq!(
+        *http.payload_hashes.borrow(),
+        ["UNSIGNED-PAYLOAD".to_owned(), signed.clone()]
+    );
+    assert_eq!(hashed_bytes() - before, PART);
+
+    // The host is remembered: later parts go out signed with no further retry.
+    assert_eq!(
+        block_on(store.upload_part("k", "u", 2, &part)).unwrap(),
+        "\"two\""
+    );
+    assert_eq!(
+        http.payload_hashes.borrow()[2..],
+        [signed],
+        "no UNSIGNED-PAYLOAD attempt after the rejection"
+    );
+    // A different host still starts unsigned.
+    let other = S3Store::new(
+        config("https://other.example", AddressingStyle::Path).unwrap(),
+        &http,
+    );
+    block_on(other.upload_part("k", "u", 1, &part)).unwrap();
+    assert_eq!(http.payload_hashes.borrow()[3], "UNSIGNED-PAYLOAD");
+}
+
+#[test]
+fn unrelated_errors_and_a_failing_signed_retry_are_not_retried_again() {
+    let part = vec![4u8; PART];
+    let http = RejectingHttp {
+        replies: RefCell::new(VecDeque::from([
+            reply(403, None, "<Error><Code>AccessDenied</Code></Error>"),
+            reply(400, None, "<Error><Code>InvalidPart</Code></Error>"),
+            reply(501, None, HASH_REJECTED),
+            reply(501, None, HASH_REJECTED),
+        ])),
+        payload_hashes: RefCell::new(Vec::new()),
+    };
+    let store = S3Store::new(
+        config("https://object.example", AddressingStyle::Path).unwrap(),
+        &http,
+    );
+    for expected in [403, 400] {
+        assert!(matches!(
+            block_on(store.upload_part("k", "u", 1, &part)),
+            Err(StorageError::S3Status { status, .. }) if status == expected
+        ));
+    }
+    assert_eq!(http.payload_hashes.borrow().len(), 2);
+    assert!(matches!(
+        block_on(store.upload_part("k", "u", 1, &part)),
+        Err(StorageError::S3Status { status: 501, .. })
+    ));
+    assert_eq!(
+        http.payload_hashes.borrow().len(),
+        4,
+        "one signed retry, then stop"
+    );
 }

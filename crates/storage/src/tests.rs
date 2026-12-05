@@ -525,7 +525,11 @@ impl S3Http for &TestHttp {
         assert!(request
             .authorization
             .starts_with("AWS4-HMAC-SHA256 Credential=test-access/"));
-        assert_eq!(request.payload_hash.len(), 64);
+        if request.body.len() > 64 * 1024 {
+            assert_eq!(request.payload_hash, "UNSIGNED-PAYLOAD");
+        } else {
+            assert_eq!(request.payload_hash.len(), 64);
+        }
         let part = request
             .url
             .split_once("?partNumber=")
