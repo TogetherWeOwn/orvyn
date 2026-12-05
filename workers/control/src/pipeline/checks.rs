@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
 };
 
@@ -395,7 +395,38 @@ async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
 const MAX_EARLY_INDEXES: usize = 8;
 const MAX_EARLY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
-type ParsedIndex = Option<Rc<RecoverySet<'static>>>;
+struct EarlyIndex {
+    set: RecoverySet<'static>,
+    // An index with a non-UTF-8 name stops early publication, unlike an unreadable index.
+    names: Option<EarlyIndexNames>,
+}
+
+struct EarlyIndexNames {
+    ordered: Vec<Rc<str>>,
+    exact: HashSet<Rc<str>>,
+    folded: BTreeSet<String>,
+}
+
+impl EarlyIndex {
+    fn new(set: RecoverySet<'static>) -> Self {
+        let names = set
+            .files()
+            .iter()
+            .map(|file| std::str::from_utf8(&file.name).ok().map(Rc::from))
+            .collect::<Option<Vec<Rc<str>>>>()
+            .map(|ordered| EarlyIndexNames {
+                exact: ordered.iter().cloned().collect(),
+                folded: ordered
+                    .iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect(),
+                ordered,
+            });
+        Self { set, names }
+    }
+}
+
+type ParsedIndex = Option<Rc<EarlyIndex>>;
 
 /// Lazily load each eligible immutable download once in this pass. Workflow replay
 /// starts with an empty cache and can load indexes even when earlier steps were replayed.
@@ -413,6 +444,7 @@ impl EarlyIndexes {
                     let parsed = RecoverySet::read_index(&context.store, &staged, &context.cancel)
                         .await
                         .ok()
+                        .map(EarlyIndex::new)
                         .map(Rc::new);
                     entry.insert(parsed).clone()
                 }
@@ -462,48 +494,37 @@ pub(super) async fn volumes_match_parity(
         .filter(|artifact| artifact.complete && artifact.bytes <= MAX_EARLY_INDEX_BYTES)
         .take(MAX_EARLY_INDEXES);
     for artifact in candidates {
-        let Some(set) = indexes.read(context, artifact).await? else {
+        let Some(index) = indexes.read(context, artifact).await? else {
             continue;
         };
-        let Some(described) = set
-            .files()
-            .iter()
-            .map(|file| std::str::from_utf8(&file.name).ok().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(names) = &index.names else {
             return Ok(false);
         };
         if !archive
             .volumes
             .iter()
-            .any(|volume| described.contains(&volume.name))
+            .any(|volume| names.exact.contains(volume.name.as_str()))
         {
             continue;
         }
-        // This index covers the archive: it must agree with the job and name each volume once.
-        let folded = described
-            .iter()
-            .map(|name| lower(name))
-            .collect::<BTreeSet<_>>();
-        if folded.len() != described.len()
-            || !folded.iter().all(|name| job_files.contains(name))
-            || archive.volumes.iter().any(|volume| {
-                described
-                    .iter()
-                    .filter(|name| **name == volume.name)
-                    .count()
-                    != 1
-            })
+        // Folded uniqueness rejects exact duplicates too, so membership implies one description.
+        if names.folded.len() != names.ordered.len()
+            || !names.folded.iter().all(|name| job_files.contains(name))
+            || !archive
+                .volumes
+                .iter()
+                .all(|volume| names.exact.contains(volume.name.as_str()))
         {
             return Ok(false);
         }
         let (groups, _) = super::group_archives(
-            described
+            names
+                .ordered
                 .iter()
                 .map(|name| Artifact {
                     scope: String::new(),
                     key: String::new(),
-                    name: name.clone(),
+                    name: name.to_string(),
                     bytes: 0,
                     complete: false,
                     digest: None,
@@ -523,6 +544,7 @@ pub(super) async fn volumes_match_parity(
         }) {
             return Ok(false);
         }
+        let set = &index.set;
         let executor = ServiceExecutor(pipeline.env.service("PAR2")?, crate::meter::service_call);
         let verified = set
             .verify_parallel_with_digests(
