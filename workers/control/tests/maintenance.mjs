@@ -45,24 +45,48 @@ try {
     await db.batch(sql.split(";").filter(statement => statement.trim()).map(statement => db.prepare(statement)));
   }
   const control = await runtime.getWorker("maintenance");
-  const allTasks = ["queue_wake", "d1_binding", "diagnostics_prune", "notifications_prune",
-    "benchmark_cleanup", "staging_sweep"];
+  const staging = await runtime.getR2Bucket("STAGING", "maintenance");
+  const hour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  const quarter = hour + 15 * 60_000;
+  const entry = ["queue_wake", "d1_binding"];
+  const probe = [...entry, "retention_probe"];
+  const sweep = ["benchmark_cleanup", "staging_probe"];
+  const idle = [...probe, ...sweep];
+  const due = [...probe, "diagnostics_prune", "notifications_prune"];
   const cases = [
-    [[], []],
-    [["queue_wake"], ["queue_wake"]],
-    [["d1_binding"], ["d1_binding"]],
-    [["diagnostics_prune"], ["diagnostics_prune"]],
-    [["notifications_prune"], ["notifications_prune"]],
-    [["staging_sweep"], ["staging_sweep"]],
-    [["benchmark_cleanup"], ["staging_sweep"]],
-    [["queue_wake", "metrics_write"], ["queue_wake"]],
+    [[], [], [...probe, "warnings_prune", ...sweep], hour],
+    [["queue_wake"], ["queue_wake"], idle],
+    [["d1_binding"], ["d1_binding"], entry],
+    [["diagnostics_prune"], ["diagnostics_prune"], [...due, ...sweep], quarter, true],
+    [["notifications_prune"], ["notifications_prune"], [...due, ...sweep], quarter, true],
+    [[], [], [...probe, "notifications_prune", ...sweep]],
+    [["warnings_prune"], ["notifications_prune"], [...probe, "warnings_prune", ...sweep], hour],
+    [["staging_sweep"], ["staging_sweep"], [...idle, "staging_sweep"]],
+    [["staging_probe"], [], [...idle, "staging_sweep"]],
+    [["benchmark_cleanup"], ["staging_sweep"], idle],
+    [["retention_probe"], [], [...due, ...sweep]],
+    [["queue_wake", "metrics_write"], ["queue_wake"], idle],
     [["queue_wake", "diagnostics_prune", "notifications_prune", "staging_sweep"],
-      ["queue_wake", "diagnostics_prune", "notifications_prune", "staging_sweep"]],
+      ["queue_wake", "diagnostics_prune", "notifications_prune", "staging_sweep"],
+      [...due, ...sweep, "staging_sweep"], quarter, true],
+    [[], [], [...due, ...sweep], quarter, true],
   ];
+  const seedExpired = () => db.batch([
+    db.prepare("INSERT OR REPLACE INTO diagnostic_events VALUES (1, 'old', 500, 1, 1)"),
+    db.prepare(`INSERT OR REPLACE INTO service_notifications
+      (id,target,message,sealed,priority,finished) VALUES ('old','fixture','{}','',0,1)`),
+  ]);
+  await db.batch([
+    db.prepare("INSERT INTO diagnostic_events VALUES (unixepoch() / 60, 'recent', 200, 1, 1)"),
+    db.prepare(`INSERT INTO service_notifications (id,target,message,sealed,priority,finished)
+      VALUES ('recent','fixture','{}','',0,unixepoch()), ('pending','fixture','{}','',0,0)`),
+    db.prepare("INSERT INTO dismissed_warnings VALUES ('old',1), ('recent',unixepoch())"),
+  ]);
   const references = new Set();
-  for (const [failures, failedTasks] of cases) {
+  async function tick(failures, failedTasks, attempts, at = quarter) {
+    const scenario = failures.join(",") || "successful tick";
     const before = retained.length;
-    await control.scheduled({ cron: failures.join(","), scheduledTime: new Date() });
+    await control.scheduled({ cron: failures.join(","), scheduledTime: new Date(at) });
     for (let attempt = 0; retained.length === before && attempt < 100; attempt++) await setTimeout(20);
     const ticks = retained.slice(before);
     assert.equal(ticks.length, 1, "one retained invocation per tick");
@@ -71,8 +95,8 @@ try {
     assert.equal(tick.outcome, "ok", JSON.stringify({ exceptions: tick.exceptions, logs: tick.logs }));
     const messages = tick.logs.flatMap(log => log.message);
     const report = messages.find(message => message.maintenance_fixture)?.maintenance_fixture;
-    assert.deepEqual(report?.attempts, failures.includes("d1_binding") ? allTasks.slice(0, 2) : allTasks);
-    assert.deepEqual(report.metrics, failedTasks.map(task => ({ task, status: 500 })));
+    assert.deepEqual(report?.attempts, attempts, `${scenario} attempts`);
+    assert.deepEqual(report.metrics, failedTasks.map(task => ({ task, status: 500 })), `${scenario} metrics`);
     assert.match(report.ref, /^r-[0-9a-f]{20}$/);
     assert.ok(!references.has(report.ref), "each tick has its own reference");
     references.add(report.ref);
@@ -85,7 +109,22 @@ try {
     assert.equal(event.error_class, failedTasks.length ? "internal" : null);
     assert.deepEqual(event.failed_tasks, failedTasks);
   }
-  console.log("Scheduled maintenance reports one retained, redacted outcome per tick");
+  await tick([], [], idle);
+  assert.ok(await db.prepare("SELECT id FROM dismissed_warnings WHERE id = 'old'").first());
+  for (const [failures, failedTasks, attempts, at, seed] of cases) {
+    if (seed) await seedExpired();
+    await tick(failures, failedTasks, attempts, at);
+  }
+  await staging.put("_staging/orphan", "fixture");
+  await tick([], [], [...idle, "staging_sweep"]);
+  assert.ok(await staging.head("_staging/orphan"));
+  await tick([], [], [...idle, "staging_sweep"], quarter + 25 * 3_600_000);
+  assert.deepEqual((await db.prepare("SELECT event FROM diagnostic_events").all()).results, [{ event: "recent" }]);
+  assert.deepEqual((await db.prepare("SELECT id FROM service_notifications ORDER BY id").all()).results,
+    [{ id: "pending" }, { id: "recent" }]);
+  assert.deepEqual((await db.prepare("SELECT id FROM dismissed_warnings").all()).results, [{ id: "recent" }]);
+  assert.equal(await staging.head("_staging/orphan"), null);
+  console.log("Scheduled maintenance skips idle prunes, processes due work and retains one redacted outcome per tick");
 } finally {
   await runtime.dispose();
 }

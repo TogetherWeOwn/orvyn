@@ -322,16 +322,33 @@ impl QueueObservation {
     }
 }
 
-pub async fn prune(db: &Db) -> Result<()> {
-    db.prepare(
-        "DELETE FROM service_notifications WHERE sequence IN (
-            SELECT sequence FROM service_notifications WHERE finished > 0 AND finished < unixepoch() - 7776000
-            ORDER BY finished LIMIT 250
-        )",
-    ).run().await?;
-    db.prepare("DELETE FROM dismissed_warnings WHERE created < unixepoch() - 7776000")
+pub(crate) fn retention_cutoff() -> u64 {
+    (worker::Date::now().as_millis() / 1_000).saturating_sub(90 * 24 * 60 * 60)
+}
+
+pub async fn prune(
+    db: &Db,
+    cutoff: u64,
+    notifications_due: bool,
+    warnings_due: bool,
+) -> Result<()> {
+    let args = [(cutoff as f64).into()];
+    if notifications_due {
+        db.sql(
+            "DELETE FROM service_notifications WHERE sequence IN (
+                SELECT sequence FROM service_notifications WHERE finished > 0 AND finished < ?
+                ORDER BY finished LIMIT 250
+            )",
+            &args,
+        )?
         .run()
         .await?;
+    }
+    if warnings_due {
+        db.sql("DELETE FROM dismissed_warnings WHERE created < ?", &args)?
+            .run()
+            .await?;
+    }
     Ok(())
 }
 

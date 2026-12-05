@@ -162,14 +162,59 @@ async fn maintenance(env: &Env, scheduled_at: u64) -> Vec<&'static str> {
         failed.push("d1_binding");
         return failed;
     };
-    if diagnostics::prune(&db).await.is_err() {
+    let diagnostic_cutoff = diagnostics::retention_cutoff();
+    let notification_cutoff = notifications::events::retention_cutoff();
+    // Both ranges are indexed. If the read fails, let the original deletes
+    // determine which tasks failed and keep the two prunes independent.
+    let due = retention_due(&db, diagnostic_cutoff, notification_cutoff).await;
+    if due.as_ref().is_none_or(|due| due.diagnostics_due != 0)
+        && diagnostics::prune(&db, diagnostic_cutoff).await.is_err()
+    {
         failed.push("diagnostics_prune");
     }
-    if notifications::events::prune(&db).await.is_err() {
+    // Warning dismissals have no expiry index. Scan them on the first
+    // scheduled quarter of each hour while keeping notification expiry prompt.
+    let warnings_due = (scheduled_at / (15 * 60 * 1000)).is_multiple_of(4);
+    if notifications::events::prune(
+        &db,
+        notification_cutoff,
+        due.is_none_or(|due| due.notifications_due != 0),
+        warnings_due,
+    )
+    .await
+    .is_err()
+    {
         failed.push("notifications_prune");
     }
     if staging::sweep(env, &db, scheduled_at).await.is_err() {
         failed.push("staging_sweep");
     }
     failed
+}
+
+#[derive(serde::Deserialize)]
+struct RetentionDue {
+    diagnostics_due: u8,
+    notifications_due: u8,
+}
+
+async fn retention_due(
+    db: &db::Db,
+    diagnostic_cutoff: u64,
+    notification_cutoff: u64,
+) -> Option<RetentionDue> {
+    db.sql(
+        "SELECT EXISTS (SELECT 1 FROM diagnostic_events WHERE minute < ?1) AS diagnostics_due,
+                EXISTS (SELECT 1 FROM service_notifications WHERE finished > 0 AND finished < ?2)
+                    AS notifications_due",
+        &[
+            (diagnostic_cutoff as f64).into(),
+            (notification_cutoff as f64).into(),
+        ],
+    )
+    .ok()?
+    .first::<RetentionDue>(None)
+    .await
+    .ok()
+    .flatten()
 }
