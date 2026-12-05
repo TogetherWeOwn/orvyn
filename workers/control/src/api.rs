@@ -2176,7 +2176,7 @@ async fn jobs(
             history.history_statements(db, None)?,
         )
         .await?;
-    let settings = config::decode(env, view.sealed)?;
+    let settings = config::decode_cached(env, "live", view.sealed)?;
     let manual_pause = view.paused;
     let bandwidth = settings.bandwidth(view.speed_limit, worker::Date::now().as_millis());
     let (stats, paused, metrics) =
@@ -2255,7 +2255,7 @@ fn history_response(env: &Env, params: &Params, page: HistoryPage) -> Result<Res
 }
 
 fn queue_response(env: &Env, query: &JobQuery, page: QueuePage) -> Result<Response> {
-    let settings = config::decode(env, page.controls.sealed)?;
+    let settings = config::decode_cached(env, "live", page.controls.sealed)?;
     let (stats, paused, mut queue) = queue_fields(
         &settings,
         page.stats,
@@ -2344,14 +2344,24 @@ fn queue_fields(
 }
 
 async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
-    let settings = config::current(env, db).await?;
     let filters = JobFilters::default();
-    let (stats, controls, quota, counters) = futures_util::try_join!(
+    // The quota window comes from the saved configuration. Query it with the
+    // last decoded settings in the same round as the sealed read, and repeat
+    // it only if the decoded settings change the window.
+    let guess = config::last_decoded("live").unwrap_or_default();
+    let (sealed, stats, controls, mut quota, counters) = futures_util::try_join!(
+        config::sealed_current(db),
         db.queue_stats(&filters),
         db.status_controls(),
-        crate::scheduler::quota_usage(db, &settings),
+        crate::scheduler::quota_usage(db, &guess),
         db.server_stats(),
     )?;
+    let settings = config::decode_cached(env, "live", sealed)?;
+    if guess.quota_period != settings.quota_period
+        || guess.quota_rollover_day != settings.quota_rollover_day
+    {
+        quota = crate::scheduler::quota_usage(db, &settings).await?;
+    }
     let (stats, _, mut report) =
         queue_fields(&settings, stats, controls.paused == 1, controls.speed_limit);
     let servers: Vec<_> = settings
