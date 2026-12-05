@@ -64,7 +64,8 @@ export async function assertCleanupBatch(target, mode = "candidate", controlDir)
       const published = `/failed/${id}/`;
 
       // Per tick: delete calls and journal statements that touched this job's rows.
-      const work = ticks.map(({ r2, d1 }) => {
+      // The tick that hit the injected failure is checked by the interrupted audit instead.
+      const work = ticks.filter(tick => !tick.failed).map(({ r2, d1 }) => {
         const calls = (bucket, prefix) => r2.filter(call => call.bucket === bucket && call.keys.some(k => k.startsWith(prefix)));
         const staging = calls("staging", staged);
         const final = calls("completed", published);
@@ -77,9 +78,7 @@ export async function assertCleanupBatch(target, mode = "candidate", controlDir)
       });
       for (const [stage, size] of [["staging", STAGING_PAGE], ["final", FINAL_PAGE]]) {
         const done = work.map(tick => tick[stage]).filter(tick => tick.keys);
-        if (!(failDelete && mode === "baseline" && stage === "staging")) {
-          assert.deepEqual(done.map(tick => tick.keys), pages(count, size), `${name} ${stage} pages`);
-        }
+        assert.deepEqual(done.map(tick => tick.keys), pages(count, size), `${name} ${stage} pages`);
         for (const tick of done) {
           const expected = mode === "candidate" ? { r2: 1, d1: 1, multiple: true } : { r2: tick.keys, d1: tick.keys, multiple: false };
           assert.deepEqual({ r2: tick.r2, d1: tick.d1, multiple: tick.multiple }, expected, `${name} ${stage} per page`);

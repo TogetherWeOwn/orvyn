@@ -118,6 +118,7 @@ export class QueueCoordinator {
         } catch (error) {
           if (!failDelete || interrupted) throw error;
           interrupted = await audit();
+          this.tickTrace.failed = true;
         }
         ticks.push(this.tickTrace);
         this.tickTrace = null;
