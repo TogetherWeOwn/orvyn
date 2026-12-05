@@ -74,6 +74,10 @@ class Wrappers(unittest.TestCase):
     def test_and_guard_passes(self):
         self.assertEqual(self.errors("command -v sccache >/dev/null && echo 'RUSTC_WRAPPER=sccache' >> \"$GITHUB_ENV\""), [])
 
+    def test_one_line_guard_passes(self):
+        self.assertEqual(
+            self.errors("if command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi"), [])
+
     def test_env_wrapper_fails(self):
         text = "on: [pull_request]\nenv:\n  RUSTC_WRAPPER: sccache\njobs: {}\n"
         self.assertTrue(check.check_wrappers(workflow(text)))

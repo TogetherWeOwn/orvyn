@@ -26,7 +26,7 @@ REPOSITORY = "TogetherWeOwn/orvyn"
 # Keep in step with the repository ruleset for main (checked by --live).
 REQUIRED_CHECKS = ("Rust checks",)
 WRAPPER_KEYS = ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER")
-WRAPPER_SET = re.compile(r"\b(?:%s)=['\"]?([^'\"\s>]+)" % "|".join(WRAPPER_KEYS))
+WRAPPER_SET = re.compile(r"\b(?:%s)=['\"]?([^'\"\s>;|&()]+)" % "|".join(WRAPPER_KEYS))
 
 
 def load(path):
