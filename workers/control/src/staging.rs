@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nzb_index::NzbDocument;
 use serde::Deserialize;
-use worker::{Bucket, Env, Object, Result};
+use worker::{Bucket, Env, Object, ResponseBody, Result};
 
 use crate::{api::valid_id, db::Db, error, pipeline::MAX_INDEX};
 
@@ -96,7 +96,10 @@ pub(crate) async fn finish(
                 return Err(error("Oversized NZB in staging"));
             }
             let body = index.body().ok_or_else(|| error("Missing NZB body"))?;
-            archive.put(&key, body.bytes().await?).execute().await?;
+            let ResponseBody::Stream(stream) = body.response_body()? else {
+                return Err(error("Missing NZB stream"));
+            };
+            archive.put(&key, stream).execute().await?;
         }
     } else {
         archive.delete(&key).await?;
