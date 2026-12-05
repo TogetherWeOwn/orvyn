@@ -97,19 +97,23 @@ impl Pipeline {
             let mut parity = BTreeMap::<_, Vec<_>>::new();
             let mut parity_count = 0;
             let manifest = context.read_manifest(source).await?;
-            // One batched journal read instead of resuming the scope per file. The
-            // target scope is reset below, so its records are left to `open`.
+            let probed =
+                |artifact: &Artifact| parity_name(&artifact.name).is_some() && artifact.bytes >= 64;
+            // One batched journal read instead of resuming the scope per file, and
+            // none without PAR2. The target scope is reset below, so its records
+            // are left to `open`.
+            let any_parity = manifest.iter().any(probed);
             let scopes = StagedScopes::load(
                 &context.journal(),
                 manifest
                     .iter()
-                    .filter(|artifact| artifact.scope != target)
+                    .filter(|artifact| any_parity && artifact.scope != target)
                     .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
             )
             .await
             .map_err(storage_error)?;
             for artifact in manifest {
-                if parity_name(&artifact.name).is_some() && artifact.bytes >= 64 {
+                if probed(&artifact) {
                     let staged = context.open_from(&scopes, &artifact).await?;
                     let prefix = context
                         .store

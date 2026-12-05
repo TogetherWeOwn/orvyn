@@ -4636,6 +4636,8 @@ async function publicationJournalSmoke(db, bucket, staging, settings) {
   await save();
 }
 
+// The archives shard runs 8 files. For the 300-file proof, run this file with the
+// `extracted-scopes` shard after `ops/workerd-smoke.sh` builds the Workers.
 async function extractedScopeSmoke(bucket, staging, settings) {
   const saved = settings.output;
   settings.output = { ...saved, verify_extracted_parity: true };
