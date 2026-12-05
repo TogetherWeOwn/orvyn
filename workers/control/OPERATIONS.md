@@ -27,20 +27,30 @@ hyphens. The dashboard is at `/downloads/` and the compatibility API is at
 `/downloads/api`. Root routes remain available to existing clients. The
 Cloudflare Access application must cover both paths.
 
-Before pushing, run `bash ops/workerd-smoke.sh` from the checked-out branch
-with Node 24, the Rust `wasm32-unknown-unknown` target, and the pinned
-`worker-build` on your PATH. The script reuses the local Cargo cache, skips
-the release size-optimization pass, and runs the same three workerd smoke
-shards as CI. To run it automatically, add this line before the existing
-commands in your Git `pre-push` hook (under `core.hooksPath`, or in the Git
-hooks directory when that setting is unset).
+## Local checks
+
+Install the required pre-push hook from the workspace root in each checkout
+or linked worktree. Setup preserves the existing Git hooks.
 
 ```sh
-if test -x ops/workerd-smoke.sh; then
-  bash ops/workerd-smoke.sh </dev/null || exit $?
-fi
+.githooks/install
 ```
 
+Fetch `origin/main` before pushing from a clean checkout of the commit being sent.
+The hook needs Python 3.11+, Gitleaks, and stable Rust with rustfmt and Clippy. Rust changes also need the
+`wasm32-unknown-unknown` target. For Worker builds and smoke, put Node 24 and
+`worker-build` 0.9.0 on PATH.
+
+The hook scans outgoing commits with Gitleaks and checks Rust formatting.
+It lints and type-checks changed crates for the host and Wasm targets and
+runs their library unit tests. It builds affected Worker bundles and checks
+the same Control and Articles Wasm limits as CI. Worker file changes also
+run the three workerd smoke shards against the local bundles.
+Run `python3 ops/pre_push.py` before prereview to check the branch against
+its merge base with `origin/main`.
+
+To run only smoke, use `bash ops/workerd-smoke.sh` for a local build that
+skips the size-optimization pass.
 For CI artifacts already built from the current source, use
 `bash ops/workerd-smoke.sh --built`. Add `all` after `--built` to run the daily
 CI variant, which runs the sections in sequence on the same fixtures.
