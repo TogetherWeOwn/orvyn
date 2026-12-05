@@ -2,7 +2,7 @@
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
 // Pass queue, archives, or operations after the Wrangler path to run one shard.
 import assert from "node:assert/strict";
-import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
@@ -873,7 +873,7 @@ const inputConfig = {
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
-const retryEntry = `import Control, { QueueCoordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
 export default class extends Control {
   fetch(request) {
     const sealed = request.headers.get("x-fixture-replace-settings");
@@ -898,7 +898,47 @@ export default class extends Control {
     return new Control(this.ctx, env).fetch(request);
   }
 }
-export { QueueCoordinator, DictionaryShard, DownloadLane };
+export class QueueCoordinator extends Coordinator {
+  constructor(ctx, env) {
+    const reads = [];
+    const report = env.HISTORY_READS;
+    const db = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare") return (sql) => {
+          const statement = target.prepare(sql);
+          const selection = sql.startsWith("SELECT id, publication_destination") ||
+            sql.startsWith("SELECT object_key FROM completed_objects");
+          if (!selection) return statement;
+          const observe = (prepared) => ({
+            bind: (...args) => observe(prepared.bind(...args)),
+            async all() {
+              const results = await prepared.all();
+              reads.push({ sql, rows: results.results });
+              return results;
+            },
+          });
+          return observe(statement);
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+      },
+    });
+    super(ctx, report ? Object.assign(Object.create(env), { DB: db }) : env);
+    this.reads = reads;
+    this.report = report;
+  }
+  async alarm() {
+    const result = await super.alarm();
+    if (this.reads.length) {
+      await this.report.fetch("https://fixture/history-reads", {
+        method: "POST",
+        body: JSON.stringify(this.reads.splice(0)),
+      });
+    }
+    return result;
+  }
+}
+export { DictionaryShard, DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
 const scaled = (delay) => {
@@ -953,12 +993,15 @@ const logCanaries = [
 ];
 const observations = [];
 const composeProbeErrors = [];
+const historyReads = [];
 let secretLogged = false;
+let dashboardAssetBindingFailed = false;
 const rumToken = "0".repeat(31) + "f";
 const egressBinding = { name: "egress", entrypoint: "Egress" };
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
+    dashboardAssetBindingFailed ||= message.includes("Dashboard asset binding failed");
     if (/\bref: '[\da-f-]/i.test(message) || /\bref: '[jr]-/.test(message)) observations.push(message);
     if (message.includes("R2 compose probe cleanup failed")) composeProbeErrors.push(message);
   },
@@ -991,6 +1034,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       serviceBindings: {
         ARTICLES: articles,
         EGRESS: egressBinding,
+        HISTORY_READS: async (request) => {
+          historyReads.push(await request.json());
+          return new Response(null, { status: 204 });
+        },
         PAR2: async (request) => {
           par2Requests.push(new URL(request.url).pathname);
           assert.match(request.headers.get("x-request-id"), /^j-[a-f\d]{20}$/);
@@ -1359,6 +1406,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const inlineHash = createHash("sha256").update(inlineScript).digest("base64");
   assert.ok(policy.includes(`'sha256-${inlineHash}'`), "CSP allows the rendered inline script");
   const scriptPath = inlineScript.match(/import\("\.(\/app\.[0-9a-f]{16}\.js)"\)/)[1];
+  const settingsPath = `/settings.${html.match(/data-settings-hash="([0-9a-f]{16})"/)[1]}.js`;
   const stylePath = html.match(/href="\.(\/app\.[0-9a-f]{16}\.css)"/)[1];
   const catalogPath = `/translations/es.${html.match(/data-catalog-hash="([0-9a-f]{16})"/)[1]}.json`;
   const etag = shell.headers.get("etag");
@@ -1376,7 +1424,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await request("/", { headers: { "If-None-Match": '"stale"' } })).status, 200);
   assert.equal((await request("/", { assertion: null, headers: { "If-None-Match": etag } })).status, 401);
   for (const base of ["", "/fixture/downloads"]) {
-    for (const path of [scriptPath, stylePath, catalogPath]) {
+    for (const path of [scriptPath, settingsPath, stylePath, catalogPath]) {
       const hashed = await request(`${base}${path}`);
       assert.equal(hashed.status, 200, path);
       const fingerprint = createHash("sha256").update(await hashed.text()).digest("hex").slice(0, 16);
@@ -1445,6 +1493,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(stylesheet.status, 200);
   assert.match(stylesheet.headers.get("content-type"), /^text\/css/);
   assert.match((await request("/app.js")).headers.get("content-type"), /^text\/javascript/);
+  assert.equal(dashboardAssetBindingFailed, false, "dashboard assets were served from the binding");
   assert.equal(jwksRequests, 1, "valid key is cached and unknown keys are rate-limited");
   assert.equal((await request("/api?mode=version")).status, 401);
   assert.equal((await request(`/api?mode=version&apikey=${key}`)).status, 200);
@@ -2329,7 +2378,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
 
   const externalId = external.nzo_ids[0];
   const externalRoot = `default/plain-${externalId}`;
-  const extraKeys = Array.from({ length: 23 }, (_, i) => `${externalRoot}/${i.toString().padStart(2, "0")}.txt`);
+  const extraKeys = Array.from({ length: 25 }, (_, i) => `${externalRoot}/${i.toString().padStart(2, "0")}.txt`);
   const originalPaths = [...extraKeys, `${externalRoot}/plain.txt`].map((path) => `/fixture-bucket/${path}`);
   const [failPath, absentPath] = originalPaths;
   await db.batch(extraKeys.map((path) => db.prepare("INSERT INTO completed_objects VALUES (?, ?)").bind(externalId, path)));
@@ -2338,42 +2387,92 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   }
   const unrelatedPath = `/fixture-bucket/default/unrelated-${externalId}/00.txt`;
   const newDestinationPath = `/switched-bucket/${extraKeys[0]}`;
+  const wrongR2Key = extraKeys[0];
+  await bucket.put(wrongR2Key, "different destination");
   final.set(unrelatedPath, empty);
   final.set(newDestinationPath, empty);
+  const r2Jobs = new Map();
+  for (let i = 0; i < 3; i++) {
+    const id = `history-r2-${i}`;
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", Buffer.from(configKey, "base64"), nonce);
+    cipher.setAAD(Buffer.from(`publication-destination:${id}`));
+    const sealed = Buffer.concat([nonce, cipher.update('{"kind":"r2"}'), cipher.final(), cipher.getAuthTag()]);
+    const keys = Array.from({ length: 26 }, (_, j) => `${id}/"résumé-${j.toString().padStart(2, "0")}.txt`);
+    await db.batch([
+      db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, finished, output,
+        hidden, history_removed, publication_destination)
+        VALUES (?, ?, 'default', 0, 0, 'completed', unixepoch(), ?, 1, 1, ?)`)
+        .bind(id, id, id, sealed.toString("base64")),
+      ...keys.map((key) => db.prepare("INSERT INTO completed_objects VALUES (?, ?)").bind(id, key)),
+    ]);
+    await Promise.all(keys.map((key) => bucket.put(key, "cleanup fixture")));
+    r2Jobs.set(id, keys);
+  }
+  const cleanupIds = [externalId, ...r2Jobs.keys()];
+  const baseline = await Promise.all(cleanupIds.map(async (id) => {
+    const { results } = await db.prepare("SELECT object_key FROM completed_objects WHERE job_id = ? LIMIT 24")
+      .bind(id).all();
+    return [id, results.map(({ object_key }) => object_key)];
+  }));
+  const firstS3Paths = baseline[0][1].map((key) => `/fixture-bucket/${key}`);
   historyDeletes = { job: externalId, failPath, paths: [], active: 0, peak: 0 };
-  const cleanupRow = () => db.prepare(`SELECT output, publication_destination, remove_output_after,
+  const { QUEUE } = await mf.getBindings("control");
+  const wakeCleanup = async () => {
+    const response = await QUEUE.getByName("queue").fetch("https://queue/commands", {
+      method: "POST", body: JSON.stringify({ action: "wake" }),
+    });
+    assert.equal(response.status, 200);
+  };
+  const cleanupRow = (id) => db.prepare(`SELECT output, publication_destination, remove_output_after,
     (SELECT count(*) FROM completed_objects WHERE job_id = jobs.id) AS journal FROM jobs WHERE id = ?`)
-    .bind(externalId).first();
+    .bind(id).first();
   try {
     settings.retain_completed_nzbs = false;
     settings.destination.external.bucket = "switched-bucket";
     await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-    assert.deepEqual((await arr("history", {
-      name: "delete", value: "page", nzo_ids: externalId, del_files: 1,
-    })).nzo_ids, [externalId]);
+    // Make all four jobs due atomically so the alarm observes them in one pass.
+    await db.prepare(`UPDATE jobs SET hidden = 1, history_removed = 1, remove_output_after = unixepoch()
+      WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(cleanupIds)).run();
+    await wakeCleanup();
+    const firstReads = await until(() => historyReads.find((reads) => reads[0].rows.some(({ id }) => id === externalId)));
+    assert.equal(firstReads.length, 1, "history selection round trips in one alarm");
+    const [{ sql, rows }] = firstReads;
+    assert.equal(rows.reduce((total, row) => total + JSON.parse(row.object_keys).length, 0), 96);
+    assert.deepEqual(rows.map(({ id, object_keys }) => [id, JSON.parse(object_keys)]), baseline);
+    const { results: plan } = await db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all();
+    assert.ok(plan.some(({ detail }) => /SEARCH jobs USING INDEX history_output_cleanup/.test(detail)), JSON.stringify(plan));
+    assert.ok(plan.some(({ detail }) => /SEARCH completed_objects USING PRIMARY KEY \(job_id=\?\)/.test(detail)), JSON.stringify(plan));
+    assert.ok(plan.every(({ detail }) => !/USE TEMP B-TREE/.test(detail)), JSON.stringify(plan));
     const deferred = await until(async () => {
-      const row = await cleanupRow();
+      const row = await cleanupRow(externalId);
       return row.remove_output_after > Date.now() / 1000 && row;
     });
-    assert.equal(deferred.journal, 24);
+    assert.equal(deferred.journal, 26);
     assert.ok(deferred.output && deferred.publication_destination);
     assert.equal(historyDeletes.peak, 4);
     assert.equal(historyDeletes.active, 0);
-    assert.deepEqual(historyDeletes.paths.slice().sort(), originalPaths.slice().sort());
-    assert.deepEqual(originalPaths.filter((path) => final.has(path)), [failPath]);
+    assert.deepEqual(historyDeletes.paths.slice().sort(), firstS3Paths);
+    assert.deepEqual(originalPaths.filter((path) => final.has(path)), [failPath, ...originalPaths.slice(24)]);
 
     historyDeletes.failPath = null;
     historyDeletes.paths.length = 0;
     await db.prepare("UPDATE jobs SET remove_output_after = unixepoch() WHERE id = ?").bind(externalId).run();
-    await until(async () => (await cleanupRow()).remove_output_after === null);
-    assert.deepEqual(await cleanupRow(), { output: null, publication_destination: null, remove_output_after: null, journal: 0 });
+    await wakeCleanup();
+    for (const id of cleanupIds) {
+      await until(async () => (await cleanupRow(id)).remove_output_after === null);
+      assert.deepEqual(await cleanupRow(id), { output: null, publication_destination: null, remove_output_after: null, journal: 0 });
+    }
     assert.deepEqual(historyDeletes.paths.slice().sort(), originalPaths.slice().sort());
     assert.ok(originalPaths.every((path) => !final.has(path)));
     assert.ok(final.has(unrelatedPath) && final.has(newDestinationPath));
+    assert.equal(await (await bucket.get(wrongR2Key)).text(), "different destination");
+    for (const id of r2Jobs.keys()) assert.deepEqual((await bucket.list({ prefix: `${id}/` })).objects, []);
   } finally {
     historyDeletes = undefined;
     final.delete(unrelatedPath);
     final.delete(newDestinationPath);
+    await bucket.delete(wrongR2Key);
   }
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });

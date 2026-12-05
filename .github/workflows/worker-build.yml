@@ -72,7 +72,7 @@ jobs:
               bash control/build-control.sh control
               wc -c control/build/index_bg.wasm
               test "$(wc -c < control/build/index_bg.wasm)" -le 5000000
-              files=(control/build control/ui/app.css control/ui/app.js control/ui/es.json)
+              files=(control/build control/ui/app.css control/ui/app.js control/ui/settings.js control/ui/es.json)
               ;;
             archive)
               bash control/build-control.sh archive

@@ -356,6 +356,7 @@ const WORDS: &[&str] = &[
     "servers",
     "settings",
     "settings-lock",
+    "settings.js",
     "speedlimit",
     "submit",
     "test",

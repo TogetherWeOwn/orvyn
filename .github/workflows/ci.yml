@@ -208,6 +208,7 @@ jobs:
             workers/control/articles-build/
             workers/control/ui/app.css
             workers/control/ui/app.js
+            workers/control/ui/settings.js
             workers/control/ui/es.json
             workers/par2-repair/build/
             workers/egress/build/

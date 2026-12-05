@@ -30,17 +30,24 @@ pub const UNCACHEABLE: &str = "no-store";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset {
     Script,
+    Settings,
     Stylesheet,
     SpanishCatalog,
 }
 
 impl Asset {
-    const ALL: [Self; 3] = [Self::Script, Self::Stylesheet, Self::SpanishCatalog];
+    const ALL: [Self; 4] = [
+        Self::Script,
+        Self::Settings,
+        Self::Stylesheet,
+        Self::SpanishCatalog,
+    ];
 
     /// Path stem and extension around the optional `.<fingerprint>`.
     fn name(self) -> (&'static str, &'static str) {
         match self {
             Self::Script => ("/app", ".js"),
+            Self::Settings => ("/settings", ".js"),
             Self::Stylesheet => ("/app", ".css"),
             Self::SpanishCatalog => ("/translations/es", ".json"),
         }
@@ -49,6 +56,7 @@ impl Asset {
     pub fn fingerprint(self) -> &'static str {
         match self {
             Self::Script => env!("DASHBOARD_SCRIPT_HASH"),
+            Self::Settings => env!("DASHBOARD_SETTINGS_HASH"),
             Self::Stylesheet => env!("DASHBOARD_STYLESHEET_HASH"),
             Self::SpanishCatalog => env!("DASHBOARD_CATALOG_HASH"),
         }
@@ -56,7 +64,7 @@ impl Asset {
 
     pub fn content_type(self) -> &'static str {
         match self {
-            Self::Script => "text/javascript; charset=utf-8",
+            Self::Script | Self::Settings => "text/javascript; charset=utf-8",
             Self::Stylesheet => "text/css; charset=utf-8",
             Self::SpanishCatalog => "application/json; charset=utf-8",
         }
@@ -66,6 +74,7 @@ impl Asset {
     pub fn source_url(self) -> &'static str {
         match self {
             Self::Script => "https://assets.local/app.js",
+            Self::Settings => "https://assets.local/settings.js",
             Self::Stylesheet => "https://assets.local/app.css",
             Self::SpanishCatalog => "https://assets.local/es.json",
         }
@@ -74,6 +83,7 @@ impl Asset {
     pub fn body(self) -> &'static str {
         match self {
             Self::Script => include_str!("../ui/app.js"),
+            Self::Settings => include_str!("../ui/settings.js"),
             Self::Stylesheet => include_str!("../ui/app.css"),
             Self::SpanishCatalog => SPANISH_CATALOG,
         }
