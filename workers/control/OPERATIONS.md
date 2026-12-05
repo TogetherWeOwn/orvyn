@@ -361,7 +361,14 @@ Deploy the Control bundle to an isolated `ts-*` test site with
 `APP_BASE_PATH = "/downloads"`, the fixture host allowlist, a Cloudflare
 Access service-token policy, and a Web Analytics site for the test hostname
 with automatic injection off. Bind its token as `WEB_ANALYTICS_SITE_TOKEN`
-and keep the normal `UI_ASSETS` configuration.
+and keep the normal `UI_ASSETS` configuration. Bind a fresh fixture D1 database
+as `DB` and per-site buckets as `STAGING` and `COMPLETED`. Set fixture-only
+`API_KEY` and `CONFIG_KEY` secrets. Apply the repository's D1 migrations, then
+load the synthetic completed job from the repository root.
+
+```sh
+wrangler d1 execute DB --remote --config "$FIXTURE_CONFIG" --file ops/rum-matrix/fixture-job.sql
+```
 
 In the fixture bundle, copy `ops/rum-matrix/fixture-entry.mjs` next to
 `entry.mjs`. Set the fixture config's `main` to `fixture-entry.mjs` and add
@@ -369,8 +376,9 @@ In the fixture bundle, copy `ops/rum-matrix/fixture-entry.mjs` next to
 assertion for the two 401 navigations after the edge has authenticated them,
 so those navigations reach Control's own HTML error handler.
 
-Supply the fixture's `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`
-through the environment. From the repository root, with Node.js 20 or later:
+Supply the fixture's `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` and
+`RUM_FIXTURE_API_KEY` (the fixture's `API_KEY`) through the environment.
+Run the check from the repository root with Node.js 20 or later.
 
 ```sh
 npm --prefix ops/rum-matrix ci
@@ -379,11 +387,22 @@ npm --prefix ops/rum-matrix run check -- "$FIXTURE_ORIGIN"
 ```
 
 The JSON receipt covers the 200, 401 and 404 HTML responses at both `/` and
-`/downloads/`. The check exits nonzero if any case fails, including a missing
-or duplicate beacon, a collector status other than 204, a CSP violation, or
-a mismatch between the error's displayed reference and `X-Request-ID`.
-Record the receipt, then delete the fixture Worker, Access app and service
-token, Web Analytics site, and any fixture storage.
+`/downloads/`. Each case requires one initial beacon accepted with HTTP 204
+and no enforcing CSP violations. Error pages must display the matching
+`X-Request-ID`. For each dashboard case the check then unlocks the dashboard,
+opens the History job details, waits for audit and file activity, and returns
+to Queue in the same document. It inspects collector POSTs through the final
+tab hide for the probe query value and fixture job identifiers. The receipt
+records statuses and failures without recording collector bodies.
+
+The check verifies the loaded script and stylesheet are immutable and their
+URLs carry fingerprints derived from their bytes. Both mounts must report
+the same asset digests. To verify commit neutrality, deploy the same dashboard
+sources under two different commit tags on the fixture and compare the
+`assets` entries in both receipts.
+
+Record the receipts, then delete the fixture Worker, Access app and service
+token, Web Analytics site, D1 database and R2 buckets.
 
 ### Batch compatible pull requests
 
