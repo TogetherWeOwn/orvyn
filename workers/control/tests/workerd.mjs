@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 await import("./access-key-failures.mjs");
 await import("./queue-handover.mjs");
@@ -338,10 +339,10 @@ let articleFailures = 0;
 let rejectedCooldownBatches = 0;
 let lastPauseManifests;
 
-function largeIndex() {
+function largeIndex(prefix = "large") {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
     const length = Math.min(segmentBytes, largeBytes - i * segmentBytes);
-    return `<segment bytes="${length}" number="${i + 1}">large-${i}</segment>`;
+    return `<segment bytes="${length}" number="${i + 1}">${prefix}-${i}</segment>`;
   });
   return `<nzb><file poster="fixture" date="1" subject="Multipart fixture"><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`;
 }
@@ -392,8 +393,9 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  if (!id.startsWith("<large-")) return parts.get(id);
-  const offset = Number(id.slice(7, -1)) * segmentBytes;
+  const largeSegment = /^<(?:large|abort-fixture)-(\d+)>$/.exec(id);
+  if (!largeSegment) return parts.get(id);
+  const offset = Number(largeSegment[1]) * segmentBytes;
   return ["large.bin", filler.subarray(0, Math.min(segmentBytes, largeBytes - offset)), offset, largeBytes];
 }
 
@@ -931,6 +933,7 @@ const inputConfig = {
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
   fetch(request) {
     const sealed = request.headers.get("x-fixture-replace-settings");
@@ -1028,6 +1031,9 @@ const fast = (step, run) => new Proxy(step, {
 export class DownloadPipeline extends Pipeline {
   async run(event, step) {
     const { PipelineRunner } = await import("./archive-build/index.js");
+    const { DB, STAGING } = this.env;
+    const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
+    const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let activeReads;
     const trace = async (stepName, callback) => {
       const reads = [];
@@ -1086,7 +1092,7 @@ export class DownloadPipeline extends Pipeline {
       }
       return result;
     };
-    const staging = new Proxy(this.env.STAGING, {
+    const staging = new Proxy(stagingBucket, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
         if (property === "get") return (key, options) => {
@@ -1114,6 +1120,8 @@ export class DownloadPipeline extends Pipeline {
 `;
 const controlModules = [
   { type: "ESModule", path: fileURLToPath(new URL("smoke-entry.mjs", root)), contents: retryEntry },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
+    contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
   ...await modules(root, "archive-build/index.js", "archive-build"),
 ];
@@ -1123,6 +1131,7 @@ const webhookQueryCanary = randomBytes(16).toString("hex");
 const logCanaries = [
   webhookPathCanary, webhookQueryCanary,
   syntheticSecret, key, configKey, validAssertion, analyticsToken, composeSecret,
+  journalCanary, abortCanary,
   inputConfig.servers[1].login.username, inputConfig.servers[1].login.password, "file with spaces.txt",
 ];
 const observations = [];
@@ -2894,6 +2903,36 @@ try {
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
   assert.deepEqual((await staging.list()).objects, []);
+  await installStagingAbortFaults(db);
+  const { nzo_ids: [abortJob] } = await api(`/api?mode=addfile&name=${encodeURIComponent(stagingAbortFixture)}.nzb&pp=0`, {
+    method: "POST", body: largeIndex("abort-fixture"),
+  });
+  const abortResult = await finished(abortJob);
+  assert.equal(abortResult.status, "Completed", abortResult.fail_message);
+  assert.equal((await bucket.head(`default/${stagingAbortFixture}-${abortJob}/large.bin`)).size, largeBytes);
+  const jobRef = `j-${createHash("sha256").update(abortJob).update("\0job").digest("hex").slice(0, 20)}`;
+  await until(() => observations.some((line) => line.includes(`job_ref: '${jobRef}'`) && line.includes("staging_multipart_abort_failed")));
+  const jobEvents = observations.filter((line) => line.includes(`job_ref: '${jobRef}'`));
+  assert.equal(jobEvents.filter((line) => line.includes("staging_multipart_abort_failed")).length, 1);
+  assert.equal(jobEvents.filter((line) => line.includes("workflow_attempt_failed")).length, 2);
+  const fileKey = `_staging/${abortJob}-d0/file`;
+  const { results: [aborted, orphan] } = await db.prepare(
+    "SELECT upload_id FROM fixture_staging_aborts ORDER BY attempt",
+  ).all();
+  assert.ok(aborted.upload_id && orphan.upload_id && aborted.upload_id !== orphan.upload_id);
+  const orphanUpload = staging.resumeMultipartUpload(fileKey, orphan.upload_id);
+  try {
+    for (const canary of [fileKey, aborted.upload_id, orphan.upload_id, journalCanary, abortCanary]) {
+      assert.ok(jobEvents.every((line) => !line.includes(canary)), "job events contain fixture storage details");
+    }
+    assert.equal(await db.prepare("SELECT count(*) AS count FROM staging_uploads WHERE job_id = ?")
+      .bind(abortJob).first("count"), 0);
+    assert.deepEqual((await staging.list({ prefix: `_staging/${abortJob}-` })).objects, []);
+    await assert.rejects(staging.resumeMultipartUpload(fileKey, aborted.upload_id).uploadPart(1, "fixture"));
+    await orphanUpload.uploadPart(1, "fixture");
+  } finally {
+    await orphanUpload.abort();
+  }
   console.log("Queue, PAR2, S3 and multipart fixtures passed");
   const direct = await add("Direct RAR", ["rar-first", "rar-last"], 0);
   try {

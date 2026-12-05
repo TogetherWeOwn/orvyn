@@ -922,7 +922,9 @@ impl Pipeline {
         let upload = context.store.begin(&key).await.map_err(storage_error)?;
         if let Err(err) = journal.track(&key, Some(&upload)).await {
             // Cleanup reads the journal, which lacks this ID.
-            let _ = context.store.abort(&key, &upload).await;
+            if context.store.abort(&key, &upload).await.is_err() {
+                nzb_core::observability::note("staging_multipart_abort_failed");
+            }
             return Err(storage_error(err));
         }
         Ok(upload)
