@@ -1709,15 +1709,11 @@ impl Pipeline {
             },
             async |context| {
                 let journal = context.journal();
-                let mut volumes = Vec::new();
-                let prefix = match &archive {
+                let (volumes, prefix) = match &archive {
                     Unpack::Ready(archive) | Unpack::Verify(archive) => {
-                        for volume in &archive.volumes {
-                            volumes.push(context.open(volume).await?);
-                        }
-                        &archive.prefix
+                        (context.open_archive(archive).await?, &archive.prefix)
                     }
-                    Unpack::Rar(plan, _) => &plan.archive.prefix,
+                    Unpack::Rar(plan, _) => (Vec::new(), &plan.archive.prefix),
                 };
                 if direct
                     && matches!(archive, Unpack::Ready(archive) if archive.format == "rar")
