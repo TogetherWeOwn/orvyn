@@ -18,7 +18,7 @@ use crate::{
         Kind, Message,
     },
     pipeline::Hold,
-    runtime::Workflow,
+    runtime::{LaunchFailure, Workflow},
     staging::{self, index_key},
 };
 use nzb_storage::CleanupJournal;
@@ -164,6 +164,23 @@ const SETTLE_FAST_MS: u64 = 2_000;
 /// Staged objects removed per cleanup pass, and how many are removed at once.
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
+
+enum WorkflowSyncFailure {
+    Launch(LaunchFailure),
+    Sync,
+}
+
+impl From<LaunchFailure> for WorkflowSyncFailure {
+    fn from(failure: LaunchFailure) -> Self {
+        Self::Launch(failure)
+    }
+}
+
+impl From<worker::Error> for WorkflowSyncFailure {
+    fn from(_: worker::Error) -> Self {
+        Self::Sync
+    }
+}
 
 pub(crate) fn instance_id(job: &Job) -> String {
     if job.attempt == 0 {
@@ -1094,18 +1111,18 @@ impl QueueCoordinator {
             let yield_slot = (ordinary_pause && !bandwidth.paused)
                 .then_some((eligible, quota_reached || servers_disabled));
             let context = Observation::job("queue", &job.id, "sync Workflow");
-            let started = job.started == 0;
             let result = observability::scope(
                 Some(context.clone()),
                 self.sync(db, job, ordinary_pause || bandwidth.paused, yield_slot),
             )
             .await;
-            if result.is_err() {
-                context.failure("workflow_sync_failed");
-            } else if started {
-                context.finish(200);
+            if let Err(failure) = result {
+                context.failure(match failure {
+                    WorkflowSyncFailure::Launch(failure) => failure.class(),
+                    WorkflowSyncFailure::Sync => "workflow_sync_failed",
+                });
+                return Err(error("Workflow synchronization failed"));
             }
-            result?;
             Ok(true)
         } else {
             if !bandwidth.paused && delay != 0 && (probe.queued != 0 || touched) {
@@ -1154,12 +1171,11 @@ impl QueueCoordinator {
         job: Job,
         paused: bool,
         yield_slot: Option<(u64, bool)>,
-    ) -> Result<()> {
-        let workflow = Workflow::new(&self.env)?;
+    ) -> std::result::Result<(), WorkflowSyncFailure> {
         let instance_id = instance_id(&job);
         let instance = if job.started == 0 {
             // Deterministic instance ID makes a retry after an ambiguous create response safe.
-            let instance = workflow.start(&self.env, &instance_id, &job.id).await?;
+            let instance = Workflow::start(&self.env, &instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
                 &[job.id.as_str().into()],
@@ -1168,9 +1184,15 @@ impl QueueCoordinator {
             .await?;
             instance
         } else {
-            workflow.instance(&instance_id).await?
+            Workflow::new(&self.env)?.instance(&instance_id).await?
         };
-        let status = instance.status().await?;
+        let status = instance.status().await.map_err(|_| {
+            if job.started == 0 {
+                LaunchFailure::Status.into()
+            } else {
+                WorkflowSyncFailure::Sync
+            }
+        })?;
         match status.status.as_str() {
             "complete" | "errored" | "terminated" => {
                 let download_bytes = status

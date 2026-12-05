@@ -18,6 +18,7 @@ if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
   await import("./queue-handover.mjs");
   await import("./queue-observation.mjs");
+  await import("./workflow-launch.mjs");
 }
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
