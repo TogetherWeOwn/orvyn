@@ -24,6 +24,8 @@ use crate::{
 use nzb_storage::CleanupJournal;
 
 pub const ID_PREFIX: &str = "job-";
+const COMMAND_PATH: &str = "/commands";
+const PRIORITY_BATCH_PATH: &str = "/commands/priority";
 
 #[derive(Serialize, Deserialize)]
 pub struct NewJob {
@@ -115,6 +117,10 @@ pub enum Command {
         id: String,
         priority: i32,
     },
+    PriorityBatch {
+        ids: Vec<String>,
+        priority: i32,
+    },
     Rename {
         id: String,
         name: String,
@@ -144,6 +150,12 @@ pub enum Command {
     Settle {
         id: String,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PriorityResult {
+    pub ids: Vec<String>,
+    pub position: Option<u32>,
 }
 
 /// Polls only the Workflow status while a pipeline that announced its exit has not settled.
@@ -194,8 +206,8 @@ impl worker::DurableObject for QueueCoordinator {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let route = if req.path() == "/commands" {
-            "/commands"
+        let route = if matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH) {
+            COMMAND_PATH
         } else {
             "unknown"
         };
@@ -212,7 +224,9 @@ impl worker::DurableObject for QueueCoordinator {
 impl QueueCoordinator {
     #[cfg(not(feature = "articles-worker"))]
     async fn serve(&self, req: &mut Request) -> Result<Response> {
-        if req.method() != Method::Post || req.path() != "/commands" {
+        if req.method() != Method::Post
+            || !matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH)
+        {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
@@ -345,14 +359,13 @@ impl QueueCoordinator {
                         AND object_key = '_staging/' || jobs.id || ?3)",
                 &[category.into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
             )?.run().await?)?,
-            Command::Priority { id, priority } => changed(db.sql(
-                "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
-                 WHEN ?1 = -2 THEN 'paused'
-                 WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
-                 ELSE state END WHERE id = ?2 AND state IN ('queued', 'paused', 'active') AND hidden = 0
-                 AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate')",
-                &[priority.into(), id.into()],
-            )?.run().await?)?,
+            // Older Control invocations can still send the single-job command during a deploy.
+            Command::Priority { id, priority } => !set_priority(&db, vec![id], priority).await?.ids.is_empty(),
+            Command::PriorityBatch { ids, priority } => {
+                let result = set_priority(&db, ids, priority).await?;
+                self.wake(Duration::from_millis(100)).await?;
+                return Response::from_json(&result);
+            }
             Command::Rename { id, name, update_password, sealed_password } => changed(db.sql(
                 "UPDATE jobs SET name = ?2, sealed_password = CASE WHEN ?3 THEN ?4 ELSE sealed_password END
                  WHERE id = ?1 AND state IN ('queued', 'paused') AND hidden = 0
@@ -2070,6 +2083,64 @@ async fn sort_on_arrival(db: &Db, settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "articles-worker"))]
+async fn set_priority(db: &Db, ids: Vec<String>, priority: i32) -> Result<PriorityResult> {
+    #[derive(Deserialize)]
+    struct Updated {
+        id: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Position {
+        id: String,
+        position: u32,
+    }
+
+    let requested = JsValue::from(serde_json::to_string(&ids)?);
+    let update = db.sql(
+        "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
+         WHEN ?1 = -2 THEN 'paused'
+         WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
+         ELSE state END
+         WHERE id IN (SELECT value FROM json_each(?2))
+         AND state IN ('queued', 'paused', 'active') AND hidden = 0
+         AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate')
+         RETURNING id",
+        &[priority.into(), requested.clone()],
+    )?;
+    let positions = db.sql(
+        &format!(
+            "SELECT id, position FROM (
+                SELECT id, row_number() OVER (ORDER BY running DESC, {QUEUE_ORDER}) - 1 AS position
+                FROM jobs WHERE hidden = 0 AND finished IS NULL
+             ) WHERE id IN (SELECT value FROM json_each(?1))"
+        ),
+        &[requested],
+    )?;
+    // Rank the updated queue in the same transaction so competing writes cannot
+    // change the position between the mutation and the read.
+    let results = db.0.batch(vec![update, positions]).await?;
+    let [updated, positions] = <[worker::D1Result; 2]>::try_from(results)
+        .map_err(|_| error("missing queue priority result"))?;
+
+    // SQLite does not guarantee RETURNING order. Each updated ID is consumed once.
+    let mut updated: std::collections::HashSet<_> = updated
+        .results::<Updated>()?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    let ids: Vec<_> = ids.into_iter().filter(|id| updated.remove(id)).collect();
+    let position = match ids.first() {
+        Some(first) => positions
+            .results::<Position>()?
+            .into_iter()
+            .find(|row| &row.id == first)
+            .map(|row| row.position),
+        None => None,
+    };
+    Ok(PriorityResult { ids, position })
+}
+
 fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
 }
@@ -2111,6 +2182,30 @@ pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await
 }
 
+pub(crate) async fn priority_batch(
+    env: &Env,
+    ids: &[&str],
+    priority: i32,
+) -> Result<Option<PriorityResult>> {
+    let mut response = send_command(
+        env,
+        &coordinator_name(env),
+        crate::runtime::placement_hint(env),
+        PRIORITY_BATCH_PATH,
+        Command::PriorityBatch {
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            priority,
+        },
+    )
+    .await?;
+    match response.status_code() {
+        200 => response.json().await.map(Some),
+        // A coordinator still on the previous deployment rejects this path before any write.
+        404 => Ok(None),
+        _ => Err(error("queue coordinator unavailable")),
+    }
+}
+
 pub async fn command_result<T: serde::de::DeserializeOwned>(
     env: &Env,
     command: Command,
@@ -2125,21 +2220,31 @@ async fn command_to<T: serde::de::DeserializeOwned>(
     hint: Option<&str>,
     command: Command,
 ) -> Result<T> {
+    let mut response = send_command(env, name, hint, COMMAND_PATH, command).await?;
+    if response.status_code() != 200 {
+        return Err(error("queue coordinator unavailable"));
+    }
+    response.json().await
+}
+
+async fn send_command(
+    env: &Env,
+    name: &str,
+    hint: Option<&str>,
+    path: &str,
+    command: Command,
+) -> Result<worker::Response> {
     use worker::{wasm_bindgen::JsValue, RequestInit};
     let body = serde_json::to_string(&command).map_err(|_| error("invalid queue command"))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(observability::headers()?)
         .with_body(Some(JsValue::from(body)));
-    let request = Request::new_with_init("https://queue.internal/commands", &init)?;
+    let request = Request::new_with_init(&format!("https://queue.internal{path}"), &init)?;
     let namespace = env.durable_object("QUEUE")?;
     let stub = match hint {
         Some(hint) => namespace.get_by_name_with_location_hint(name, hint)?,
         None => namespace.get_by_name(name)?,
     };
-    let mut response = stub.fetch_with_request(request).await?;
-    if response.status_code() != 200 {
-        return Err(error("queue coordinator unavailable"));
-    }
-    response.json().await
+    stub.fetch_with_request(request).await
 }
