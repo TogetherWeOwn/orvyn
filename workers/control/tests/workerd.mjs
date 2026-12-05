@@ -12,7 +12,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -4369,6 +4369,64 @@ async function sfvManifestSmoke(bucket, staging, settings) {
   if (standalone) console.log(JSON.stringify({ delayMs: manifestDelayMs, timings, published, verdicts }));
 }
 
+async function parityNameSmoke(bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const published = async (name, articles, expected) => {
+    const id = await add(name, articles, 0, "", { pp: "1" });
+    const result = await finished(id);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const prefix = `tv/${name}-${id}/`;
+    const { objects } = await bucket.list({ prefix });
+    const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+    ])));
+    assert.deepEqual(actual, Object.fromEntries(expected.map(([path, body]) => [path, digest(body)])));
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+    return actual;
+  };
+
+  const files = Array.from({ length: shard === "parity-names" ? 128 : 8 }, (_, position) => {
+    const body = Buffer.alloc(20_000, 0x61);
+    body.writeUInt32LE(position);
+    return [`payload-${String(position).padStart(3, "0")}.bin`, body];
+  });
+  const articles = files.map(([, body], position) => {
+    const article = `parity-name-${position}`;
+    parts.set(`<${article}>`, [`masked-${String(files.length - position).padStart(3, "0")}.bin`, body]);
+    return article;
+  });
+  parts.set("<parity-names-index>", ["names.par2", par2Index(files)]);
+  const wide = await published("PAR2 digest names", [...articles, "parity-names-index"], files);
+
+  // Both absent names describe the same bytes. With two recovery blocks the set
+  // can restore both files, and must leave the ambiguous download under its old name.
+  // Generated with par2 create -s16 -c2 -n1 and concatenated index and recovery packets.
+  const identical = Buffer.from("ambiguous bytes!");
+  parts.set("<parity-ambiguous-input>", ["opaque.bin", identical]);
+  parts.set("<parity-ambiguous-index>", ["ambiguous.par2", await read(root, "tests/fixtures/ambiguous-names.par2")]);
+  const ambiguous = await published("PAR2 ambiguous names", ["parity-ambiguous-input", "parity-ambiguous-index"],
+    [["left.bin", identical], ["right.bin", identical], ["opaque.bin", identical]]);
+
+  // This set sorts after swap.par2, so the only matching input is the repaired output.
+  const copy = ["film-copy-21.bin", film];
+  const copyIndex = par2Index([copy]);
+  assert.ok(Buffer.compare(copyIndex.subarray(32, 48), parts.get("<swap-par2>")[1].subarray(32, 48)) > 0);
+  parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
+  const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
+    [["film.bin", film], copy]);
+  const aliases = await published("PAR2 aliased names",
+    ["alias-a2-par2", "alias-b2-par2", "alias-c2-par2", "alias-a2", "alias-obfuscated"],
+    [["a2.bin", aliasX], ["b2.bin", aliasX], ["c2.bin", aliasY], ["obfuscated.bin", aliasY]]);
+
+  settings.output = saved;
+  await save();
+  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, aliases }));
+}
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
@@ -4377,6 +4435,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await signatureSmoke(bucket, settings);
   await sfvManifestSmoke(bucket, staging, settings);
+  await parityNameSmoke(bucket, staging, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -5651,6 +5710,7 @@ try {
   }
   if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
+  if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {

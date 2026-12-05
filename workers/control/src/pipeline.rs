@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::AsyncFnOnce,
     pin::pin,
     rc::Rc,
@@ -3997,7 +3997,9 @@ async fn match_parity_names(
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
-    let mut expected = BTreeMap::<_, Vec<_>>::new();
+    // Keep length separate to skip probing staged objects of unrelated sizes.
+    // A present digest with no name is ambiguous within that length.
+    let mut expected = BTreeMap::<_, HashMap<_, Option<_>>>::new();
     let mut named = BTreeSet::new();
     for file in set.files() {
         if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -4006,7 +4008,9 @@ async fn match_parity_names(
                 expected
                     .entry(file.length)
                     .or_default()
-                    .push((file.first_16k_md5, name));
+                    .entry(file.first_16k_md5)
+                    .and_modify(|target| *target = None)
+                    .or_insert(Some(name));
             }
         }
     }
@@ -4041,8 +4045,7 @@ async fn match_parity_names(
                 Md5::digest(&bytes).into()
             }
         };
-        let mut matching = wanted.iter().filter(|(hash, _)| *hash == digest);
-        if let (Some((_, target)), None) = (matching.next(), matching.next()) {
+        if let Some(Some(target)) = wanted.get(&digest) {
             matches.entry(*target).or_default().push(name.clone());
         }
     }
