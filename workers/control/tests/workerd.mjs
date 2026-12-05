@@ -137,6 +137,8 @@ parts.set("<policy-outage-required>", ["policy-outage-required.txt", empty]);
 parts.set("<policy-outage-optional>", ["policy-outage-optional.txt", empty]);
 parts.set("<policy-retry-limit>", ["policy-retry-limit.txt", empty]);
 parts.set("<download-raw>", ["raw.txt", Buffer.from("abc")]);
+parts.set("<download-raw-corrupt>", ["raw.txt", Buffer.from("abc")]);
+const rawCorruptReferences = [];
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
   parts.set(`<${segment}>`, ["cooldown.bin", Buffer.from([position]), position, cooldownSegments.length]);
@@ -427,10 +429,15 @@ async function articles(request) {
     await setTimeout(50);
     activePeerBatches -= 1;
   }
-  if (stat || ids.includes("<download-raw>")) {
+  const rawCorrupt = ids.includes("<download-raw-corrupt>");
+  if (stat || rawCorrupt || ids.includes("<download-raw>")) {
     if (stat) for (const id of ids) statCalls.push([id, server]);
     else for (const id of ids) calls.push([id, server]);
     const body = Buffer.from("=ybegin line=128 size=3 name=raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1");
+    if (!stat && rawCorrupt) {
+      rawCorruptReferences.push(request.headers.get("x-request-id"));
+      body[body.indexOf("352441c2")] = 0x30;
+    }
     const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
     const payloads = stat ? [] : [body];
     const header = Buffer.from(JSON.stringify({
@@ -2799,6 +2806,13 @@ try {
   assert.equal((await finished(raw)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");
   assert.deepEqual(statCalls.filter(([id]) => id === "<download-raw>"), [["<download-raw>", 1]]);
+  const corruptRaw = await add("Corrupt raw body", ["download-raw-corrupt"], 0, "", { pp: "0" });
+  assert.equal((await finished(corruptRaw)).status, "Failed");
+  assert.ok(rawCorruptReferences.length > 0);
+  const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
+    && rawCorruptReferences.some((ref) => line.includes(`ref: '${ref}'`)));
+  assert.equal(rawOutcomes.length, rawCorruptReferences.length);
+  for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
   const missingPreflight = (await arr("addfile", { name: "Missing preflight.nzb", proof_fixture: "damaged" }, {
     method: "POST", body: index(["missing-preflight"], ""),
   })).nzo_ids[0];
@@ -3158,9 +3172,7 @@ try {
   await db.batch(replayItems.map((id) => replayRow.bind(replayKey, digest(id), 0, null)));
   const replaySettings = structuredClone(settings);
   replaySettings.feeds = [{ name: "replay", url: replayUrl, category: "movies", priority: -2, filters: [{}] }];
-  const queueNamespace = await mf.getDurableObjectNamespace("QUEUE", "control");
-  const queueObject = queueNamespace.get(queueNamespace.idFromName("queue"));
-  const takeFeedQueries = async () => (await queueObject.fetch("http://queue.internal/fixture-feed-queries")).json();
+  const takeFeedQueries = async () => (await coordinator.fetch("http://queue.internal/fixture-feed-queries")).json();
   await takeFeedQueries();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(replaySettings) });
   await arr("rss_now", {});
