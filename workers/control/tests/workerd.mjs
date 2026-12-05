@@ -3193,9 +3193,7 @@ try {
   await db.batch(replayItems.map((id) => replayRow.bind(replayKey, digest(id), 0, null)));
   const replaySettings = structuredClone(settings);
   replaySettings.feeds = [{ name: "replay", url: replayUrl, category: "movies", priority: -2, filters: [{}] }];
-  const queueNamespace = await mf.getDurableObjectNamespace("QUEUE", "control");
-  const queueObject = queueNamespace.get(queueNamespace.idFromName("queue"));
-  const takeFeedQueries = async () => (await queueObject.fetch("http://queue.internal/fixture-feed-queries")).json();
+  const takeFeedQueries = async () => (await coordinator.fetch("http://queue.internal/fixture-feed-queries")).json();
   await takeFeedQueries();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(replaySettings) });
   await arr("rss_now", {});
