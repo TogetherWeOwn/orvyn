@@ -313,8 +313,15 @@ parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
   ["content/set.par2", parts.get("<par2>")[1]],
   ["content/set.vol1+3.par2", parts.get("<recovery>")[1]],
 ])]);
-parts.set("<direct-pause-first>", ["first.zip", storedZip([["message.txt", empty]])]);
-parts.set("<direct-pause-second>", ["second.zip", storedZip([["message.txt", empty]])]);
+const directPauseMembers = new Map([
+  ["first", Buffer.from("first archive crosses a volume boundary")],
+  ["second", Buffer.from("second archive crosses a volume boundary")],
+]);
+for (const [stem, member] of directPauseMembers) {
+  for (const [name, data] of splitZip(stem, member, 50)) {
+    parts.set(`<direct-pause-${name}>`, [name, data]);
+  }
+}
 parts.set("<direct-pause-tail>", ["tail.txt", empty]);
 parts.set("<nested-leaf>", ["leaf.txt", empty]);
 
@@ -387,7 +394,7 @@ const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
 let rejectedCooldownBatches = 0;
-let lastPauseManifests;
+const pauseManifests = new Map();
 
 function largeIndex(prefix = "large") {
   const segments = Array.from({ length: segmentCount }, (_, i) => {
@@ -511,9 +518,10 @@ async function articles(request) {
     return new Response(body, { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
-  if (ids.includes("<direct-pause-tail>")) {
+  const pauseBoundary = ids.find((id) => id === "<direct-pause-second.zip>" || id === "<direct-pause-tail>");
+  if (pauseBoundary) {
     const bucket = await mf.getR2Bucket("STAGING", "control");
-    lastPauseManifests = (await bucket.list()).objects.filter(({ key }) => /-direct[01]\/manifest\.json$/.test(key));
+    pauseManifests.set(pauseBoundary, (await bucket.list()).objects.map(({ key }) => key));
   }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
   if (ids.includes("<early-second>")) {
@@ -4563,14 +4571,37 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settled = await coordinator.fetch(`https://queue.internal/fixture-settled?id=${early}`);
   assert.equal(await settled.json(), true, "the pipeline announced its exit to the queue coordinator");
   settings.passwords = savedPasswords;
-  settings.output = { ...defaults, direct_unpack_concurrency: 2, pause_download_during_processing: true, resubmit_nzb_only: true };
+  settings.output = { ...defaults, direct_unpack_concurrency: 1, pause_download_during_processing: true, resubmit_nzb_only: true };
   await saveSettings();
-  const stagedSets = await add("Archive boundary pause", ["direct-pause-first", "direct-pause-second", "direct-pause-tail"], 0);
-  assert.equal((await finished(stagedSets)).status, "Completed");
-  assert.equal(lastPauseManifests.filter(({ key }) => key.includes(stagedSets)).length, 2);
+  const stagedSets = await add("Archive boundary pause", [
+    "direct-pause-first.z01", "direct-pause-first.zip", "direct-pause-second.z01", "direct-pause-second.zip", "direct-pause-tail",
+  ], -2);
+  // Start the second archive first, but finish the first archive first. With one
+  // extraction slot, the pause at first.zip must let the first archive unpack.
+  await arr("move_nzf_bulk", { name: "top", value: stagedSets, nzf_ids: "file-3" });
+  await arr("queue", { name: "resume", value: stagedSets });
+  const stagedResult = await finished(stagedSets);
+  assert.equal(stagedResult.status, "Completed", stagedResult.fail_message);
+  for (const [article, count] of [["<direct-pause-second.zip>", 1], ["<direct-pause-tail>", 2]]) {
+    const manifests = pauseManifests.get(article).filter((key) => key.endsWith("/manifest.json") && key.includes(`${stagedSets}-direct`));
+    assert.deepEqual(manifests, Array.from({ length: count }, (_, n) => `_staging/${stagedSets}-direct${n}/manifest.json`));
+  }
+  const prefix = `tv/Archive boundary pause-${stagedSets}/`;
+  const expected = new Map([["tail.txt", empty]]);
+  for (const [stem, bytes] of directPauseMembers) {
+    expected.set(`${stem}/${stem}.bin`, bytes);
+    expected.set(`${stem}/after.txt`, empty);
+  }
+  const actual = new Map(await Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => [
+    key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()),
+  ])));
+  assert.deepEqual(actual, expected);
   settings.output.pause_download_during_processing = false;
+  settings.output.direct_unpack_concurrency = 2;
   await saveSettings();
-  const overlappingSets = await add("Two Direct Unpack archives", ["direct-pause-second", "direct-pause-first"], 0);
+  const overlappingSets = await add("Two Direct Unpack archives", [
+    "direct-pause-second.z01", "direct-pause-first.z01", "direct-pause-second.zip", "direct-pause-first.zip",
+  ], 0);
   assert.equal((await finished(overlappingSets)).status, "Completed");
   const malformedNested = await add("Malformed NZB wrapper", ["nested-malformed"], 0);
   assert.equal((await finished(malformedNested)).status, "Completed");

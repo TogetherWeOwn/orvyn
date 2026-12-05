@@ -102,7 +102,7 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
 }
 
 pub(super) fn pause_after(
-    plans: &mut [PlannedArchive],
+    plans: &mut Vec<PlannedArchive>,
     order: &[usize],
 ) -> BTreeMap<usize, oneshot::Receiver<()>> {
     let positions: BTreeMap<_, _> = order
@@ -110,22 +110,28 @@ pub(super) fn pause_after(
         .enumerate()
         .map(|(position, &index)| (index, position))
         .collect();
-    let last = |plan: &PlannedArchive| {
-        plan.indices
-            .iter()
-            .copied()
-            .max_by_key(|index| positions[index])
-            .expect("nonempty archive plan")
-    };
+    let mut positioned = plans
+        .drain(..)
+        .map(|plan| {
+            let last_position = plan
+                .indices
+                .iter()
+                .map(|index| positions[index])
+                .max()
+                .expect("nonempty archive plan");
+            (last_position, plan)
+        })
+        .collect::<Vec<_>>();
     // A later-finishing set must not occupy the extraction slot while the
     // downloader is paused behind an earlier, complete set.
-    plans.sort_by_key(|plan| positions[&last(plan)]);
-    plans
-        .iter_mut()
-        .map(|plan| {
+    positioned.sort_by_key(|(last_position, _)| *last_position);
+    positioned
+        .into_iter()
+        .map(|(last_position, mut plan)| {
             let (sender, receiver) = oneshot::channel();
             plan.resume_download = Some(sender);
-            (last(plan), receiver)
+            plans.push(plan);
+            (order[last_position], receiver)
         })
         .collect()
 }
