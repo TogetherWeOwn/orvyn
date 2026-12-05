@@ -35,6 +35,7 @@ use crate::{
     bounded, config,
     db::{Db, ServerCounters},
     error,
+    part_crc::PartCrc,
     pipeline::{DigestCheckpoint, DownloadHash},
 };
 
@@ -173,6 +174,10 @@ pub struct ArticleMeta {
     pub offset: u64,
     pub size: u64,
     pub bytes: usize,
+    /// CRC32 of the decoded body from its yEnc decode. Absent from an older Articles
+    /// Worker, in which case the body is hashed again when its part is assembled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
 }
 
 struct Article {
@@ -1512,6 +1517,7 @@ fn decode(body: &[u8]) -> Option<Article> {
             offset: info.offset,
             size: info.file_size,
             bytes: info.bytes_written,
+            crc32: Some(info.crc32),
         },
         body: decoded,
     })
@@ -2345,14 +2351,21 @@ pub struct FileStream<'a> {
 }
 
 impl FileStream<'_> {
-    pub async fn part(&mut self, more_parts: usize) -> Result<(Vec<u8>, bool)> {
+    /// Returns the next part's bytes, whether the file ended, and the part's CRC32.
+    /// `tracked` is false for a legacy receipt, whose parts never record a CRC.
+    pub async fn part(
+        &mut self,
+        more_parts: usize,
+        tracked: bool,
+    ) -> Result<(Vec<u8>, bool, PartCrc)> {
         self.fetched = 0;
         let mut body = Vec::with_capacity(PART_SIZE);
-        let appended = self.append(&mut body, more_parts).await;
+        let mut crc = PartCrc::new(tracked && !self.cursor.partial);
+        let appended = self.append(&mut body, &mut crc, more_parts).await;
         // A finished, failed or cancelled file writes its counters now.
         flush_stats(self.source.db, !matches!(appended, Ok(false))).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
-        Ok((body, done))
+        Ok((body, done, crc))
     }
 
     pub fn checkpoint(&self) -> (Cursor, Option<DigestCheckpoint>) {
@@ -2364,7 +2377,12 @@ impl FileStream<'_> {
         (self.cursor.clone(), digest)
     }
 
-    async fn append(&mut self, body: &mut Vec<u8>, more_parts: usize) -> nzb_storage::Result<bool> {
+    async fn append(
+        &mut self,
+        body: &mut Vec<u8>,
+        crc: &mut PartCrc,
+        more_parts: usize,
+    ) -> nzb_storage::Result<bool> {
         let segments = self.file.segments();
         while body.len() < PART_SIZE {
             if self.source.cancel.is_cancelled() {
@@ -2374,7 +2392,7 @@ impl FileStream<'_> {
             if self.buffered.is_empty() {
                 if self.cursor.segment == segments.len() {
                     if let Some(meta) = &self.cursor.meta {
-                        self.fill_gap(meta.size, remaining, body);
+                        self.fill_gap(meta.size, remaining, body, crc);
                     }
                     break;
                 }
@@ -2418,6 +2436,7 @@ impl FileStream<'_> {
                     ));
                 }
                 self.cursor.partial = true;
+                crc.skip();
                 self.cursor.missing_articles += 1;
                 self.advance();
                 continue;
@@ -2435,7 +2454,11 @@ impl FileStream<'_> {
                         "decoded file exceeds the size advertised by its index",
                     ));
                 }
-                self.cursor.meta = Some(meta.clone());
+                // The cursor is journaled with every part and needs no article CRC.
+                self.cursor.meta = Some(ArticleMeta {
+                    crc32: None,
+                    ..meta.clone()
+                });
                 if self.output.quick_verify_ignored(&meta.name)
                     || crate::pipeline::parity_name(&meta.name).is_some()
                 {
@@ -2447,7 +2470,7 @@ impl FileStream<'_> {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
             }
             if accounted > self.cursor.offset {
-                self.fill_gap(accounted, remaining, body);
+                self.fill_gap(accounted, remaining, body, crc);
                 continue;
             }
             let start = self.cursor.consumed;
@@ -2456,6 +2479,7 @@ impl FileStream<'_> {
             if let Some(hash) = self.hash.as_mut().filter(|_| !self.cursor.partial) {
                 hash.append(self.cursor.offset, decoded);
             }
+            crc.article(&article.body, meta.crc32, start..end);
             body.extend_from_slice(decoded);
             let added = (end - start) as u64;
             self.cursor.offset += added;
@@ -2482,10 +2506,13 @@ impl FileStream<'_> {
         self.cursor.consumed = 0;
     }
 
-    fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>) {
+    fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>, crc: &mut PartCrc) {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
         self.cursor.partial |= count != 0;
         self.cursor.offset += count;
+        if count != 0 {
+            crc.skip();
+        }
         body.resize(body.len() + count as usize, 0);
     }
 }
