@@ -13,10 +13,13 @@ on:
 permissions:
   contents: read
 
-# A ready run supersedes queued draft work for the same PR. Give each non-PR
-# run its own group so GitHub also retains every pending main release gate.
+# A ready run supersedes queued draft work for the same PR. First-attempt main
+# pushes share one group: one runs, and a newer push replaces the one waiting,
+# so a burst of merges tests the newest main once instead of every commit.
+# The pinned production release SHA, reruns, the daily run and manual runs keep
+# their own group so a release gate is never replaced.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.sha != vars.PRODUCTION_RELEASE_SHA) && 'main-push' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
