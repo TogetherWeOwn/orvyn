@@ -4,7 +4,8 @@ Every payload byte is SHAKE-256 of a seed, so the expected member digests are kn
 before anything is uploaded. A fixture directory holds the posted files plus
 ``expected.json``::
 
-    {"case": str, "root": str (optional), "files": [{"name", "bytes", "sha256"}],
+    {"case": str, "root": str (optional), "proof_fixture": str (optional),
+     "files": [{"name", "bytes", "sha256"}],
      "members": [{"path", "bytes", "sha256"}]}
 
 ``members`` are the paths the pipeline must publish, relative to the job output
@@ -92,6 +93,8 @@ def build(case, directory, seed="prodproof v1"):
         "members": [{"path": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                     for name, data in sorted(members.items())],
     }
+    if case == "repair":
+        manifest["proof_fixture"] = "damaged"
     (directory / "expected.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

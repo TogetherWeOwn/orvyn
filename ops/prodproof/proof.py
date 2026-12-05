@@ -344,7 +344,8 @@ class Run:
         for label, nzb in self.indexes.items():
             name = f"{self.tag}-{label}.nzb"
             self.journal(submitting={**self.state.get("submitting", {}), label: name})
-            job = self.target.submit(name, nzb.read_bytes(), priority=FORCE)
+            fixture = self.manifests[label].get("proof_fixture")
+            job = self.target.submit(name, nzb.read_bytes(), priority=FORCE, proof_fixture=fixture)
             check(JOB.fullmatch(job), "submit", f"unexpected job id {job!r}")
             pending = dict(self.state["submitting"])
             pending.pop(label)

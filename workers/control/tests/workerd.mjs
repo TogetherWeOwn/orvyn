@@ -1344,6 +1344,7 @@ try {
     "0023_queue_coordinator.sql",
     "0024_benchmark_uploads.sql",
     "0025_quota_history.sql",
+    "0026_proof_fixtures.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1691,6 +1692,8 @@ try {
   assert.equal((await request("/api/submit", { ...withSubmit, assertion: null, method: "POST" })).status, 401);
   assert.equal((await request("/api/submit", { ...withSubmit, method: "POST" })).status, 400, "invalid NZB reaches submit validation");
   assert.equal((await request(`/api?mode=addfile&nzbkey=${submitKey}`, { method: "POST" })).status, 400);
+  assert.equal((await request("/api?mode=addfile&proof_fixture=damaged", { ...withSubmit, method: "POST" })).status, 403);
+  assert.equal((await request("/api/submit?proof_fixture=cancel", { ...withSubmit, method: "POST" })).status, 403);
   assert.equal((await protectedRequest("/api/submit", { apiKey: submitKey, subject: "reader-fixture", method: "POST" })).status, 403);
   assert.equal((await protectedRequest("/api/submit", { apiKey: submitKey, service: "fixture.service", method: "POST" })).status, 400);
   await api("/api/admin/credentials/submit", { method: "DELETE" });
@@ -1987,7 +1990,7 @@ try {
     method: "PUT", body: JSON.stringify({ ...intakeSettings, allow_incomplete_nzb: true }),
   });
   const permissive = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
-  const changingUpload = (sealed) => request("/api?mode=addfile&name=Settings-race.nzb&priority=-2", {
+  const changingUpload = (sealed) => request("/api?mode=addfile&name=Settings-race.nzb&priority=-2&proof_fixture=damaged", {
     method: "POST",
     headers: { "X-API-Key": key, "x-fixture-replace-settings": sealed },
     body: index(["settings-race"]).replace('number="1"', 'number="2"'),
@@ -2006,6 +2009,7 @@ try {
     assert.equal(accepted.status, 200, JSON.stringify(data));
     const id = data.nzo_ids[0];
     assert.ok(await intakeBucket.head(`_indexes/${id}.nzb`));
+    assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(id).first("proof_fixture"), "damaged");
     await arr("queue", { name: "delete", value: id });
   } finally {
     await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(strict).run();
@@ -2706,14 +2710,19 @@ try {
   assert.equal((await finished(raw)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");
   assert.deepEqual(statCalls.filter(([id]) => id === "<download-raw>"), [["<download-raw>", 1]]);
-  const missingPreflight = await add("Missing preflight", ["missing-preflight"], 0, "");
+  const missingPreflight = (await arr("addfile", { name: "Missing preflight.nzb", proof_fixture: "damaged" }, {
+    method: "POST", body: index(["missing-preflight"], ""),
+  })).nzo_ids[0];
   const failedPreflight = await finished(missingPreflight);
   assert.equal(failedPreflight.status, "Failed");
   assert.match(failedPreflight.fail_message, /completion threshold/);
   assert.match(failedPreflight.failure_ref, /^j-[a-f\d]{20}$/);
   assert.ok(preflightReferences.has(failedPreflight.failure_ref));
+  const { PIPELINE: failurePipeline } = await mf.getBindings("control");
+  assert.equal((await (await failurePipeline.get(missingPreflight)).status()).status, "complete");
+  assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(missingPreflight).first("proof_fixture"), "damaged");
   await until(() => observations.some((line) => line.includes(failedPreflight.failure_ref)
-    && line.includes("error_class: 'workflow_step_failed'")));
+    && line.includes("error_class: 'completion_threshold'")));
   const dashboardFailure = (await api("/api/jobs")).history.find((job) => job.id === missingPreflight);
   assert.equal(dashboardFailure.failure_ref, failedPreflight.failure_ref);
   assert.equal(dashboardFailure.failure, failedPreflight.fail_message);

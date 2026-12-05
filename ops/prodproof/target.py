@@ -57,8 +57,11 @@ class Target:
         if json.loads(raw).get("status") is not True:
             raise RuntimeError(f"{self.name}: settings update was rejected")
 
-    def submit(self, name, nzb, pp=3, priority=0):
-        query = urllib.parse.urlencode({"mode": "addfile", "name": name, "pp": pp, "priority": priority})
+    def submit(self, name, nzb, pp=3, priority=0, proof_fixture=None):
+        params = {"mode": "addfile", "name": name, "pp": pp, "priority": priority}
+        if proof_fixture is not None:
+            params["proof_fixture"] = proof_fixture
+        query = urllib.parse.urlencode(params)
         result = self.json(f"/api?{query}", "POST", nzb, "application/x-nzb")
         [job] = result["nzo_ids"]
         return job

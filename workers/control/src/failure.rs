@@ -2,6 +2,32 @@
 //! webhooks and *arr responses. Host-tested in `tests/failure.rs`.
 
 use nzb_core::observability::split_failure;
+use serde::{Deserialize, Serialize};
+
+/// An operator's explicit test intent, fixed at admission and retained on retries.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofFixture {
+    Damaged,
+    Cancel,
+}
+
+impl ProofFixture {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "damaged" => Some(Self::Damaged),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Damaged => "damaged",
+            Self::Cancel => "cancel",
+        }
+    }
+}
 
 /// Platform Workflow exceptions can be collected by Workers Logs. Only send
 /// fixed messages, with numeric substitutions where the shape is known.
@@ -39,6 +65,14 @@ pub fn safe_failure(message: &str) -> String {
         | "a required provider is unavailable"
         | "provider connection capacity is busy"
         | "article service unavailable"
+        | "Post-processing cancelled"
+        | "Workflow terminated"
+        | "Workflow completed without publishing output"
+        | "Aborted because output contains an unwanted file extension"
+        | "Not all nested NZBs were ready to queue"
+        | "Worker exceeded CPU time limit."
+        | "Worker exceeded memory limit."
+        | "Worker exceeded memory limits."
         | "Pipeline step failed" => message.into(),
         "archive I/O failed: Invalid checksum" | "Archive checksum mismatch" => {
             "Archive checksum mismatch".into()
@@ -59,6 +93,60 @@ pub fn safe_failure(message: &str) -> String {
         }
         _ => recovery_counts(message).unwrap_or_else(|| "Pipeline step failed".into()),
     }
+}
+
+/// Stable labels for telemetry. Unknown errors stay visible as unattributed.
+pub fn cause(message: &str) -> Option<&'static str> {
+    let (_, message) = split_failure(message);
+    Some(match message {
+        "job unavailable" => "job_unavailable",
+        "waiting for the job to regain the queue slot" => "queue_slot_unavailable",
+        "NZB exceeds the workflow step budget" => "workflow_step_budget",
+        "Too many missing articles to meet the completion threshold" => "completion_threshold",
+        "provider errors prevented confirming whether some articles are missing"
+        | "a required provider is unavailable" => "provider_unavailable",
+        "provider connection capacity is busy" => "provider_capacity",
+        "article service unavailable" => "article_service_unavailable",
+        "Download has missing or damaged articles and recovery is disabled" => "recovery_disabled",
+        "Download has missing or damaged files and no PAR2 recovery data"
+        | "download has missing or damaged files without usable recovery data" => {
+            "no_recovery_data"
+        }
+        "download has missing or damaged files or invalid filenames" => "invalid_download",
+        "PAR2 repair needs more recovery data" => "insufficient_recovery",
+        "PAR2 found damage outside its recoverable files"
+        | "extracted PAR2 found damage outside its recoverable files" => "uncovered_damage",
+        "repaired file checksum did not match" => "repair_checksum",
+        "No supplied archive password worked" => "archive_password",
+        "Archive read failed" => "archive_read",
+        "invalid archive or checksum"
+        | "Archive checksum mismatch"
+        | "SFV checksum mismatch"
+        | "ZIP extraction or checksum verification failed" => "archive_integrity",
+        "A nested NZB could not be queued because it duplicates another job" => {
+            "duplicate_nested_nzb"
+        }
+        "Not all nested NZBs were ready to queue" => "nested_nzb_intake",
+        "too many nested archives" | "too many files from nested archives" => {
+            "nested_archive_limit"
+        }
+        "output contains an unwanted file extension"
+        | "Aborted because output contains an unwanted file extension"
+        | "no files remain after output filtering" => "output_filter",
+        "output filenames collide" | "two files claim the same archive volume" => {
+            "filename_conflict"
+        }
+        "file exceeds the R2 multipart part limit"
+        | "multipart upload exceeds the destination part limit" => "multipart_part_limit",
+        "S3 destination returned HTTP 507" => "destination_full",
+        "Post-processing cancelled" => "user_cancelled",
+        "Workflow terminated" => "workflow_terminated",
+        "Workflow completed without publishing output" => "missing_workflow_output",
+        "Worker exceeded CPU time limit." => "cpu_limit",
+        "Worker exceeded memory limit." | "Worker exceeded memory limits." => "memory_limit",
+        message if recovery_counts(message).is_some() => "insufficient_recovery",
+        _ => return None,
+    })
 }
 
 fn recovery_counts(message: &str) -> Option<String> {

@@ -1200,6 +1200,35 @@ use HMAC-SHA-256 with a domain-separated key from `CONFIG_KEY`. The signed
 data contains an opaque Access actor ID, action label, timestamp and outcome.
 Database row deletion is outside per-record signature verification.
 
+### Job reliability
+
+Operators using an admin Access identity and the current full key can set the
+`proof_fixture` query parameter to `damaged` or `cancel` on NZB upload or URL
+grab. Set it at submission so it follows the job through retries, replacement
+NZBs and nested submissions. The release proof sets it for the damaged ZIP
+case and honors the same field in custom fixture manifests.
+
+Use the `job-outcome` Analytics Engine points for the job success rate. Each
+settled Workflow attempt has its job ID in `index1`, final state in `blob2`,
+fixture tag or `ordinary` in `blob3`, cause in `blob4`, request reference in
+`blob5`, Workflow instance ID in `blob6`, and attempt number in `double1`.
+Filter to `blob3 = 'ordinary'`, count `completed` as successes, and report
+`failed` and `deleted` separately. Use the same half-open UTC window for
+before and after comparisons and weight counts by `_sample_interval`. Held
+jobs appear when they settle. A rate with no ordinary attempts has no
+denominator.
+
+A Workflow can finish normally while its job fails for a known input or
+recovery issue. Compare the job outcome points with the Workflow instance
+statuses and inspect step attempts for CPU-limit errors, including those
+followed by a successful retry. Reconcile Control, Articles, PAR2 and Egress
+`scriptThrewException` and `exceededResources` counts against Workflow step
+attempts and Workers Logs. Workflow step logs with status `0` carry the
+execution reference before the step starts. Look up the reference with the
+invocation's platform request ID, which groups start, failure and exception
+records even if the Worker was interrupted. Report unmatched errors or job
+failures with `unattributed` as gaps.
+
 ### Per-release job costs
 
 The optloop collector reads finished attempts from Analytics Engine and joins
