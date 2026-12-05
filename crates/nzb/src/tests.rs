@@ -226,6 +226,33 @@ fn preserves_missing_segment_numbers_for_downstream_repair() {
 }
 
 #[test]
+fn ordered_and_shuffled_large_indexes_have_the_same_plan() {
+    const SEGMENTS: u32 = 20_000;
+    let segments: Vec<_> = (1..=SEGMENTS)
+        .map(|index| {
+            // Deliberately leave gaps between segment numbers.
+            let number = index * 2;
+            format!(r#"<segment number="{number}" bytes="9">part{number}@example</segment>"#)
+        })
+        .collect();
+    let ordered = parse_files(&file(&segments.concat())).unwrap();
+    let shuffled: String = segments
+        .iter()
+        .step_by(2)
+        .chain(segments.iter().skip(1).step_by(2))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(ordered, parse_files(&file(&shuffled)).unwrap());
+    assert_eq!(ordered.segment_count(), SEGMENTS as usize);
+    assert_eq!(ordered.total_bytes(), u64::from(SEGMENTS) * 9);
+    assert!(ordered.is_incomplete());
+    for (index, segment) in (1..=SEGMENTS).zip(ordered.files()[0].segments()) {
+        assert_eq!(segment.number, index * 2);
+        assert_eq!(segment.message_id, format!("<part{}@example>", index * 2));
+    }
+}
+
+#[test]
 fn preserves_zero_size_hints_and_empty_files_for_parity() {
     let zero = SEGMENT.replace("bytes=\"9\"", "bytes=\"0\"");
     let unindexed = file("").replace(
@@ -344,6 +371,22 @@ fn rejects_duplicate_numbers_and_checked_byte_overflow() {
     assert!(matches!(
         parse_files(&format!("{max}{}", file(SEGMENT))),
         Err(NzbError::TotalsOverflow)
+    ));
+}
+
+#[test]
+fn preserves_error_precedence_when_segments_are_unordered() {
+    let fourth = SEGMENT.replace("number=\"1\"", "number=\"4\"");
+    let duplicates = format!("{fourth}{fourth}{SEGMENT}{SEGMENT}");
+    assert!(matches!(
+        parse_files(&file(&duplicates)),
+        Err(NzbError::DuplicateSegment { number: 1, .. })
+    ));
+
+    let invalid = SEGMENT.replace("part@example", "invalid message id");
+    assert!(matches!(
+        parse_files(&file(&format!("{duplicates}{invalid}"))),
+        Err(NzbError::MessageId(_))
     ));
 }
 
