@@ -49,7 +49,10 @@ export default class extends WorkerEntrypoint {
     });
     const STAGING = new Proxy(this.env.STAGING, {
       get(target, property) {
-        if (property !== "list") return Reflect.get(target, property);
+        if (property !== "list") {
+          const value = Reflect.get(target, property);
+          return property !== "constructor" && typeof value === "function" ? value.bind(target) : value;
+        }
         return (options) => {
           const task = options.prefix ? "staging_sweep" : "staging_probe";
           attempts.add(task);
