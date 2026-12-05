@@ -537,13 +537,18 @@ impl DurableObject for ProviderConnections {
     }
 
     async fn fetch(&self, mut request: Request) -> Result<Response> {
-        let context = Observation::request(
-            "provider_connections",
-            article_route(&request),
-            &request,
-            true,
-        );
-        observability::http(context, self.serve(&mut request)).await
+        let operation = article_route(&request);
+        let context = Observation::request("provider_connections", operation, &request, true);
+        let response = observability::http(context, self.serve(&mut request)).await?;
+        if let Ok(metrics) = self.env.analytics_engine(crate::analytics::METRICS) {
+            let _ = worker::AnalyticsEngineDataPointBuilder::new()
+                .indexes([operation])
+                .add_blob("provider_request")
+                .add_blob(operation)
+                .add_double(response.status_code())
+                .write_to(&metrics);
+        }
+        Ok(response)
     }
 
     async fn alarm(&self) -> Result<Response> {
