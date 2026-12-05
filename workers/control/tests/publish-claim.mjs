@@ -24,6 +24,9 @@ export async function publishClaimSmoke(context) {
   const claim = baseline ? separate : claimed;
   const savedOutput = settings.output;
   const savedDestination = settings.destination;
+  const savedPasswords = settings.passwords;
+  // A configured password list keeps archives off the streaming route this proof measures.
+  settings.passwords = [];
   settings.output = { ...savedOutput, direct_unpack: true, deobfuscate: true };
   const external = {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
@@ -90,7 +93,10 @@ export async function publishClaimSmoke(context) {
     }
     if (process.env.PUBLISH_CLAIM_DEBUG) console.log(JSON.stringify({ mode, observed: observed.map(({ row, ...step }) => step) }));
     proofs.delete(id);
-    for (const [key, value] of Object.entries(expect)) assert.deepEqual(value(observed, job, id), true, `${mode}: ${key}`);
+    for (const [key, value] of Object.entries(expect)) {
+      if (value(observed, job, id) !== true) console.log(JSON.stringify({ mode, key, observed }));
+      assert.deepEqual(value(observed, job, id), true, `${mode}: ${key}`);
+    }
     return { id, observed, job, members };
   };
 
@@ -197,6 +203,7 @@ export async function publishClaimSmoke(context) {
 
   settings.output = savedOutput;
   settings.destination = savedDestination;
+  settings.passwords = savedPasswords;
   await save();
   if (shard === "publish-claim") console.log(JSON.stringify({ baseline, summary }));
 }

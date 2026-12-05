@@ -9,7 +9,8 @@ const publishing = "UPDATE jobs SET phase = 'Publishing' WHERE id = ?";
 // begin_publication, which runs after the phase claim and before the claim of the destination.
 
 export const renamed = "Publish claim rename renamed";
-export const moved = "movies";
+// A category no other fixture configures, so its directory is its own name.
+export const moved = "publish-claim-moved";
 export const failedPrefix = "/failed/publish-claim";
 
 export function publishClaimFixture(env, id, mode, report) {
