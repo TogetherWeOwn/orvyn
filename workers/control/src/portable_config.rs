@@ -77,7 +77,14 @@ pub async fn transfer(mut req: Request, env: &Env, db: &Db, importing: bool) -> 
         if let Err(message) = settings.validate() {
             return failure(message, 400);
         }
-        return crate::admin::save(env, db, previous.as_deref(), &settings, true).await;
+        return crate::admin::save(
+            env,
+            db,
+            previous.as_deref(),
+            &settings,
+            crate::admin::SettingsChange::Schedule,
+        )
+        .await;
     }
 
     let mut salt = [0; 16];

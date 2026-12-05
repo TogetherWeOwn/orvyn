@@ -1044,6 +1044,7 @@ export class QueueCoordinator extends Coordinator {
     this.report = report;
     this.feedQueries = feedQueries;
     this.fixtureStorage = ctx.storage;
+    this.commands = 0;
   }
   async fetch(request) {
     const path = new URL(request.url).pathname;
@@ -1062,7 +1063,13 @@ export class QueueCoordinator extends Coordinator {
       this.legacyPriority = false;
       return new Response(null, { status: 404 });
     }
+    if (path === "/fixture-command-count") {
+      const count = this.commands;
+      this.commands = 0;
+      return Response.json(count);
+    }
     if (path === "/commands") {
+      this.commands++;
       const { action, id } = await request.clone().json();
       if (action === "settle") {
         const response = await super.fetch(request);
@@ -2138,6 +2145,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const configuration = await request("/api/settings", { headers: { "X-API-Key": key } });
   const revision = configuration.headers.get("x-settings-revision");
   assert.ok(revision);
+  const settingsQueue = (await mf.getDurableObjectNamespace("QUEUE", "control")).getByName("queue");
+  const takeSettingsCommands = async () =>
+    (await settingsQueue.fetch("https://queue.internal/fixture-command-count")).json();
   const proxyPassword = randomBytes(12).toString("base64url");
   const storageSecret = randomBytes(24).toString("base64url");
   const scheduled = {
@@ -2166,7 +2176,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     scheduled_actions: [{ days: [2], minute: 85, action: "enable_server", host: "news.example.net", port: 563, enabled: false }],
     alerts: { failures: true, completions: true, categories: ["tv"] },
   };
+  await takeSettingsCommands();
   await api("/api/settings", { method: "PUT", headers: { "X-Settings-Revision": revision }, body: JSON.stringify(scheduled) });
+  assert.equal(await takeSettingsCommands(), 1, "an operational settings edit wakes the queue");
   let redacted = await api("/api/settings");
   assert.deepEqual(redacted.destination, {
     ...scheduled.destination, external: { ...scheduled.destination.external, secret_key: "" },
@@ -2196,12 +2208,29 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await putDashboard(latest, { ...dashboardSettings, refresh_seconds: 0 })).status, 400);
   const updatedDashboard = await putDashboard(latest);
   assert.equal(updatedDashboard.status, 200);
+  assert.equal(await takeSettingsCommands(), 0, "dashboard preferences never contact the queue");
   assert.notEqual(updatedDashboard.headers.get("x-settings-revision"), latest);
   assert.deepEqual(await api("/api/settings"), { ...redacted, dashboard: dashboardSettings, interface_language: "es" });
   assert.deepEqual(await arr("translate", { value: "Queue" }), { language: "es", translation: "Cola" });
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key, "X-Settings-Revision": revision }, body: JSON.stringify(settings),
   })).status, 412);
+  const displayEdit = {
+    ...redacted,
+    interface_language: "es",
+    dashboard: dashboardSettings,
+    helpful_warnings: !redacted.helpful_warnings,
+    servers: redacted.servers.map((server) => ({ ...server, notes: "Fixture notes" })),
+  };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(displayEdit) });
+  assert.equal(await takeSettingsCommands(), 0, "display edits through the full route never contact the queue");
+  assert.deepEqual(await api("/api/settings"), displayEdit);
+  redacted = { ...displayEdit, helpful_warnings: redacted.helpful_warnings, servers: redacted.servers };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
+  await arr("set_config", { section: "misc", keyword: "language", value: "en" });
+  assert.equal((await api("/api/settings")).interface_language, "en");
+  await arr("set_config", { section: "misc", keyword: "language", value: "es" });
+  assert.equal(await takeSettingsCommands(), 0, "compatibility language edits never contact the queue");
   // An older settings client omits the preferences property.
   delete redacted.dashboard;
   delete redacted.interface_language;
@@ -2218,6 +2247,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   assert.equal((await api("/api/admin")).settings_locked, true);
   const lockedRevision = (await request("/api/settings", { headers: { "X-API-Key": key } })).headers.get("x-settings-revision");
+  await takeSettingsCommands();
   assert.equal((await putDashboard(lockedRevision)).status, 423);
   assert.equal((await request("/api/settings", {
     method: "PUT", headers: { "X-API-Key": key }, body: JSON.stringify(settings),
@@ -2225,6 +2255,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await request("/api/admin/restore", {
     method: "POST", headers: { "X-API-Key": key },
   })).status, 423);
+  assert.equal(await takeSettingsCommands(), 0, "rejected settings writes never contact the queue");
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: false }) });
   // Keep the NNTP credential available while changing the rest of the settings.
   await api("/api/settings", { method: "PUT", body: JSON.stringify({

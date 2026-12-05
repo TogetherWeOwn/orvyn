@@ -23,7 +23,7 @@ use crate::{
 const MAX_RESPONSE: usize = 512 * 1024;
 const MAX_RESULTS: usize = 25;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Indexer {
     pub name: String,
     pub endpoint: String,

@@ -65,7 +65,7 @@ pub enum Transport {
     Socks5 { proxy: Proxy },
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Server {
     pub host: String,
     pub port: u16,
@@ -87,7 +87,7 @@ pub struct Server {
     pub transport: Transport,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct ProviderPolicy {
     pub pipeline_depth: u8,
@@ -134,7 +134,7 @@ impl Default for ProviderPolicy {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct DownloadPolicy {
     pub preflight: bool,
@@ -286,7 +286,7 @@ impl Server {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct External {
     pub endpoint: String,
     pub bucket: String,
@@ -320,14 +320,14 @@ impl External {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Destination {
     R2,
     S3 { external: External },
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct CategoryRule {
     pub priority: i32,
@@ -336,7 +336,7 @@ pub struct CategoryRule {
     pub aliases: Vec<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Feed {
     pub name: String,
     #[serde(default)]
@@ -360,7 +360,7 @@ pub struct Feed {
     pub filters: Vec<FeedFilter>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct FeedFilter {
     pub action: FeedAction,
@@ -380,7 +380,7 @@ pub struct FeedFilter {
     pub post_processing: Option<u8>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct EpisodeFloor {
     pub season: u16,
     pub episode: u16,
@@ -415,7 +415,7 @@ pub(crate) fn feed_pattern(
         .map_err(|_| "Use a valid, bounded regular expression for RSS titles and categories")
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Webhook {
     pub name: String,
     #[serde(default)]
@@ -459,7 +459,7 @@ impl Webhook {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleAction {
     Throttle,
@@ -467,7 +467,7 @@ pub enum ScheduleAction {
     Resume,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct BandwidthSchedule {
     pub days: Vec<u8>,
     #[serde(default = "enabled")]
@@ -535,7 +535,7 @@ const fn default_feed_poll_minutes() -> u16 {
     15
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Settings {
     pub servers: Vec<Server>,
     #[serde(default)]
@@ -621,7 +621,7 @@ pub struct Settings {
     pub interface_language: crate::locale::Language,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DashboardPreferences {
     pub refresh_seconds: u16,
@@ -640,7 +640,7 @@ pub struct DashboardPreferences {
     pub confirm_history: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum DateStyle {
     Short,
@@ -649,7 +649,7 @@ pub enum DateStyle {
     Long,
 }
 
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Clock {
     #[default]
@@ -658,7 +658,7 @@ pub enum Clock {
     H24,
 }
 
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
     #[default]
@@ -689,7 +689,7 @@ impl Default for DashboardPreferences {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct DashboardAlerts {
     pub failures: bool,

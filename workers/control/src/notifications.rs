@@ -79,7 +79,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Target {
     pub name: String,
     pub enabled: bool,

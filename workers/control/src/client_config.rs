@@ -86,8 +86,9 @@ pub async fn get(env: &Env, db: &Db, params: &Params) -> Result<Response> {
 }
 
 pub async fn edit(env: &Env, db: &Db, params: &Params) -> Result<Response> {
-    let previous = config::sealed_current(db).await?;
-    let mut settings = config::decode(env, previous.clone())?;
+    let sealed = config::sealed_current(db).await?;
+    let previous = config::decode(env, sealed.clone())?;
+    let mut settings = previous.clone();
     let section = arg(params, "section");
     let keyword = arg(params, "keyword");
     let mode = arg(params, "mode");
@@ -129,7 +130,14 @@ pub async fn edit(env: &Env, db: &Db, params: &Params) -> Result<Response> {
     if let Err(message) = result.and_then(|()| settings.validate()) {
         return failure(message, 400);
     }
-    crate::admin::save(env, db, previous.as_deref(), &settings, false).await
+    crate::admin::save(
+        env,
+        db,
+        sealed.as_deref(),
+        &settings,
+        crate::admin::SettingsChange::edit(&settings, previous),
+    )
+    .await
 }
 
 fn read_bool(value: &str) -> std::result::Result<bool, &'static str> {
