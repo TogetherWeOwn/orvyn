@@ -19,6 +19,8 @@ FULL_JOBS = {
 FULL_STEPS = {
     # Main runs its own audit even when it reuses a PR bundle.
     "Rust preflight": {"Scan for secrets", "Format", "Lint native Rust"},
+    # A pull request that tested only its affected packages is not a full suite.
+    "Full suite / Native Rust": {"Test"},
     "Full suite / WebAssembly lint and tests": {"Lint WebAssembly", "Run WebAssembly tests"},
     "Rust checks": {"Run workerd smoke", "Save tested Worker builds"},
 }

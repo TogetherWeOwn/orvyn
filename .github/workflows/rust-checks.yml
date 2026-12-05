@@ -2,6 +2,17 @@ name: Full Rust suite
 
 on:
   workflow_call:
+    inputs:
+      # "workspace", "none", or the space-separated workspace packages to test.
+      packages:
+        type: string
+        default: workspace
+      workers:
+        type: boolean
+        default: true
+      tooling:
+        type: boolean
+        default: true
     outputs:
       control:
         value: ${{ jobs.control.outputs.artifact }}
@@ -23,12 +34,22 @@ jobs:
     name: Native Rust
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
+    env:
+      PACKAGES: ${{ inputs.packages }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Test production release tooling
+        if: inputs.tooling
+        run: |
+          for test in .github/workflows/ops/test-*.py; do
+            python3 "$test"
+          done
+          python3 -m unittest discover -s tools
       - name: Set up Rust
+        if: inputs.packages != 'none'
         run: |
           components=()
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
@@ -38,6 +59,7 @@ jobs:
       # Only main saves build caches; PRs restore main's entries read-only, so an
       # earlier PR revision can never write an entry a later attempt reads.
       - name: Restore dependency builds
+        if: inputs.packages != 'none'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-checks
@@ -45,21 +67,29 @@ jobs:
       - name: Format
         if: github.event_name != 'pull_request'
         run: cargo +stable fmt --all --check
-      - name: Test production release tooling
-        run: |
-          python3 .github/workflows/ops/test-production-authorization.py
-          python3 .github/workflows/ops/test-pr-bundle.py
-          python3 -m unittest discover -s tools
       - name: Lint
         if: github.event_name != 'pull_request'
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test
-        run: cargo +stable test --workspace --locked
+      # Main reuses a pull request bundle only after these steps ran under
+      # their whole-workspace names.
+      - name: ${{ inputs.packages == 'workspace' && 'Test' || 'Test affected packages' }}
+        if: inputs.packages != 'none'
+        run: |
+          if [[ "$PACKAGES" == workspace ]]; then
+            cargo +stable test --workspace --locked
+          else
+            read -ra packages <<< "$PACKAGES"
+            cargo +stable test --locked "${packages[@]/#/--package=}"
+          fi
 
   wasm:
     name: WebAssembly lint and tests
+    if: inputs.packages != 'none'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
+    env:
+      PACKAGES: ${{ inputs.packages }}
+      WASM_TESTS: nzb-transport nzb-storage nzb-par2 nzb-unpack
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -82,9 +112,10 @@ jobs:
           cargo +stable clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable clippy -p nzb-control-worker --features archive-worker --target wasm32-unknown-unknown --locked -- -D warnings
           cargo +stable clippy -p nzb-control-worker --features articles-worker --target wasm32-unknown-unknown --locked -- -D warnings
-      - name: Build the release workspace on main
-        # Pull requests already compile the release Worker components used by smoke.
-        if: github.event_name != 'pull_request'
+      - name: Build the release workspace daily
+        # Pull requests and main pushes already compile the release Worker
+        # components used by smoke.
+        if: github.event_name != 'pull_request' && github.event_name != 'push'
         env:
           RUSTFLAGS: -C target-feature=+simd128
         run: cargo +stable build --workspace --release --target wasm32-unknown-unknown --locked
@@ -109,7 +140,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/${{ steps.bindgen.outputs.archive }}
           key: ${{ steps.bindgen.outputs.archive }}
-      - name: Run WebAssembly tests
+      - name: ${{ inputs.packages == 'workspace' && 'Run WebAssembly tests' || 'Run affected WebAssembly tests' }}
         env:
           RUSTFLAGS: -C target-feature=+simd128
           BINDGEN_ARCHIVE: ${{ steps.bindgen.outputs.archive }}
@@ -123,25 +154,29 @@ jobs:
             tar -xzf "$RUNNER_TEMP/$BINDGEN_ARCHIVE.tar.gz" -C "$RUNNER_TEMP"
           fi
           export PATH="$RUNNER_TEMP/$BINDGEN_ARCHIVE:$PATH"
-          cargo +stable test -p nzb-transport --lib --target wasm32-unknown-unknown --locked
-          cargo +stable test -p nzb-storage --lib --target wasm32-unknown-unknown --locked
-          cargo +stable test -p nzb-par2 --lib --target wasm32-unknown-unknown --locked
-          cargo +stable test -p nzb-unpack --lib --target wasm32-unknown-unknown --locked
+          for package in $WASM_TESTS; do
+            if [[ "$PACKAGES" == workspace || " $PACKAGES " == *" $package "* ]]; then
+              cargo +stable test -p "$package" --lib --target wasm32-unknown-unknown --locked
+            fi
+          done
 
   control:
     name: Control
+    if: inputs.workers
     uses: ./.github/workflows/worker-build.yml
     with:
       component: control
 
   archive:
     name: Archive
+    if: inputs.workers
     uses: ./.github/workflows/worker-build.yml
     with:
       component: archive
 
   services:
     name: Articles, PAR2 and egress
+    if: inputs.workers
     uses: ./.github/workflows/worker-build.yml
     with:
       component: services

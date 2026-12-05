@@ -27,8 +27,15 @@ jobs:
     name: Rust preflight
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
+      workers: ${{ steps.paths.outputs.workers }}
+      packages: ${{ steps.paths.outputs.packages }}
+      tooling: ${{ steps.paths.outputs.tooling }}
+      proof: ${{ steps.green.outputs.proof }}
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -38,6 +45,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      # A rerun, reopen or second ready event for the same merge content
+      # reuses the passed Rust checks instead of testing it again.
+      - name: Find a passed run for this merge commit
+        id: green
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/workflows/ops/green-run.py
       - name: Compare the PR merge tree with its base
         id: paths
         if: github.event_name == 'pull_request'
@@ -45,30 +61,24 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           paths="$RUNNER_TEMP/changed-paths"
-          rust=false
+          metadata="$RUNNER_TEMP/cargo-metadata.json"
           deps=false
           # Include both sides of renames. Fall back to the full suite if we
           # cannot verify the base parent of the tested merge commit.
           if [[ "$(git rev-parse --verify "${GITHUB_SHA}^1")" != "$BASE" ]] ||
-             ! git diff --name-only --no-renames -z "$BASE" "$GITHUB_SHA" -- > "$paths"; then
+             ! git diff --name-only --no-renames -z "$BASE" "$GITHUB_SHA" -- > "$paths" ||
+             ! cargo metadata --no-deps --format-version 1 --offline > "$metadata"; then
             echo "::warning::Could not verify the PR diff. Running the full Rust checks."
-            rust=true
-            deps=true
-          else
-            if grep -zqE '(^|/)(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain(\.toml)?$|deny\.toml$|audit\.toml$)' "$paths"; then
-              deps=true
-            fi
-            while IFS= read -r -d '' path; do
-              case "$path" in
-                .github/*|*/migrations/*) rust=true; break ;;
-                docs/*|*.[Mm][Dd]|*.[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn]) ;;
-                ops/prodproof/*|ops/rum-matrix/*) ;;
-                # Workspace, build inputs, and any path without an explicit exemption.
-                *) rust=true; break ;;
-              esac
-            done < "$paths"
+            printf 'rust=true\nworkers=true\npackages=workspace\ntooling=true\ndeps=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          printf 'rust=%s\ndeps=%s\n' "$rust" "$deps" >> "$GITHUB_OUTPUT"
+          if grep -zqE '(^|/)(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain(\.toml)?$|deny\.toml$|audit\.toml$)' "$paths"; then
+            deps=true
+          fi
+          # Docs run nothing heavy; tooling runs only its Python tests; a
+          # workspace package selects itself and every package depending on it.
+          python3 .github/workflows/ops/change-scope.py "$metadata" < "$paths" | tee -a "$GITHUB_OUTPUT"
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
       - name: Scan for secrets
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: |
@@ -78,20 +88,20 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" dir --redact .
       - name: Set up Rust
-        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
+        if: github.event_name == 'pull_request' && !steps.green.outputs.proof && steps.paths.outputs.packages != 'none'
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Format
-        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
+        if: github.event_name == 'pull_request' && !steps.green.outputs.proof && steps.paths.outputs.packages != 'none'
         run: cargo +stable fmt --all --check
       # PR preflight restores build caches read-only, including on ready runs.
       - name: Restore dependency builds for PR lint
-        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
+        if: github.event_name == 'pull_request' && !steps.green.outputs.proof && steps.paths.outputs.packages != 'none'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-checks
           save-if: false
       - name: Lint native Rust
-        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
+        if: github.event_name == 'pull_request' && !steps.green.outputs.proof && steps.paths.outputs.packages != 'none'
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Restore cargo-audit archive
         if: >-
@@ -152,9 +162,16 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.preflight.result == 'success' &&
           (github.event_name != 'pull_request' ||
-           (!github.event.pull_request.draft && needs.preflight.outputs.rust != 'false')) &&
+           (!github.event.pull_request.draft && needs.preflight.outputs.rust != 'false' &&
+            !needs.preflight.outputs.proof)) &&
           (needs.reuse.result != 'success' || !needs.reuse.outputs.artifact) }}
     uses: ./.github/workflows/rust-checks.yml
+    # Pull requests test only what their diff can affect. Other events have no
+    # path outputs and run everything.
+    with:
+      packages: ${{ needs.preflight.outputs.packages || 'workspace' }}
+      workers: ${{ needs.preflight.outputs.workers != 'false' }}
+      tooling: ${{ needs.preflight.outputs.tooling != 'false' }}
 
   rust:
     # Preserve the protected check name. A skipped draft check has a different name.
@@ -178,19 +195,22 @@ jobs:
           FULL: ${{ needs.full.result }}
           REUSE: ${{ needs.reuse.result }}
           PROOF: ${{ needs.reuse.outputs.proof }}
+          PR_PROOF: ${{ needs.preflight.outputs.proof }}
         run: |
           test "$PREFLIGHT" = success
-          if [[ "$FULL" != success && ( "$FULL" != skipped || "$REUSE" != success || -z "$PROOF" ) ]]; then
+          if [[ "$FULL" == skipped && "$GITHUB_EVENT_NAME" == pull_request && -n "$PR_PROOF" ]]; then
+            printf '%s\n' "$PR_PROOF" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FULL" != success && ( "$FULL" != skipped || "$REUSE" != success || -z "$PROOF" ) ]]; then
             echo '::error::No successful full suite for this tree'
             exit 1
           fi
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        if: needs.full.result == 'success'
+        if: needs.full.result == 'success' && needs.preflight.outputs.workers != 'false'
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require all Worker component artifacts
-        if: needs.full.result == 'success'
+        if: needs.full.result == 'success' && needs.preflight.outputs.workers != 'false'
         id: components
         env:
           CONTROL: ${{ needs.full.outputs.control }}
@@ -201,14 +221,14 @@ jobs:
           [[ "$CONTROL" != "$ARCHIVE" && "$CONTROL" != "$SERVICES" && "$ARCHIVE" != "$SERVICES" ]]
           echo "ids=$CONTROL,$ARCHIVE,$SERVICES" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: needs.full.result == 'success'
+        if: needs.full.result == 'success' && needs.preflight.outputs.workers != 'false'
         with:
           artifact-ids: ${{ steps.components.outputs.ids }}
           merge-multiple: true
           digest-mismatch: error
           path: workers
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        if: needs.full.result == 'success'
+        if: needs.full.result == 'success' && needs.preflight.outputs.workers != 'false'
         with:
           node-version: '24'
       - name: Restore Wrangler
@@ -218,7 +238,7 @@ jobs:
           path: ~/.npm/_npx
           key: wrangler-${{ runner.os }}-4.169.0
       - name: Run workerd smoke
-        if: needs.full.result == 'success'
+        if: needs.full.result == 'success' && needs.preflight.outputs.workers != 'false'
         run: |
           # Keep the chained fixture run on the daily main check.
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -229,7 +249,7 @@ jobs:
       - name: Save tested Worker builds
         id: save
         if: >-
-          needs.full.result == 'success' &&
+          needs.full.result == 'success' && needs.preflight.outputs.workers != 'false' &&
           ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
            (github.event_name == 'pull_request' && github.base_ref == 'main' &&
             github.event.pull_request.head.repo.full_name == github.repository))
@@ -249,7 +269,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Record tested Worker bundle selection
-        if: needs.full.result == 'success' || needs.reuse.result == 'success'
+        if: >-
+          (needs.full.result == 'success' && needs.preflight.outputs.workers != 'false') ||
+          needs.reuse.result == 'success'
         id: passed
         env:
           FULL: ${{ needs.full.result }}
