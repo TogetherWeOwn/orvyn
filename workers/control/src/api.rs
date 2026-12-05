@@ -231,8 +231,9 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let db = Db::new(env)?;
     let method = req.method();
     let upload = path == "/api" && method == Method::Post && arg(&params, "mode") == "addfile";
-    let (keys, sealed) = if upload {
-        route_io(Binding::D1, Keys::load_with_upload_settings(env, &db)).await?
+    let media_client = method == Method::Get && path == "/api/media-client";
+    let (keys, sealed) = if upload || media_client {
+        route_io(Binding::D1, Keys::load_with_settings(env, &db)).await?
     } else {
         (route_io(Binding::D1, Keys::load(env, &db)).await?, None)
     };
@@ -264,6 +265,12 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     ) {
         return failure("Credential or Access role does not allow this action", 403);
     }
+    if path == "/api/admin/egress-probe" {
+        return match method {
+            Method::Get => crate::outbound::probe_egress(env).await,
+            _ => failure("Unsupported method", 405),
+        };
+    }
     let entry = if let Some(action) = permissions::audit_action(method.clone(), path, &params) {
         Some(
             route_io(
@@ -291,6 +298,8 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             Some(UploadContext { context, sealed }),
         )
         .await
+    } else if media_client {
+        media_client_mapping(env, base, sealed)
     } else if path == "/api" {
         compatible(req, env, context, params).await
     } else {
@@ -519,16 +528,25 @@ async fn compatible(
             let Ok(priority @ -2..=3) = first_arg(&params, &["value2", "priority"]).parse() else {
                 return failure("Invalid priority", 400);
             };
-            let value = arg(&params, "value");
-            let Some(ids) =
-                handle_jobs(env, value, |id| Command::Priority { id, priority }).await?
-            else {
+            let Some(ids) = job_ids(arg(&params, "value")) else {
                 return failure("Invalid job ID", 400);
             };
+            let coordinator::PriorityResult { ids, position } =
+                match coordinator::priority_batch(env, &ids, priority).await? {
+                    Some(result) => result,
+                    None => {
+                        let ids = handle_job_ids(env, ids, |id| Command::Priority { id, priority })
+                            .await?;
+                        let position = match ids.first() {
+                            Some(id) => db.queue_position(id).await?,
+                            None => None,
+                        };
+                        coordinator::PriorityResult { ids, position }
+                    }
+                };
             if ids.is_empty() {
                 return failure("Job is unavailable for this operation", 409);
             }
-            let position = db.queue_position(&ids[0]).await?;
             Response::from_json(&json!({"status": true, "nzo_ids": ids, "position": position}))
         }
         ("queue", "rename") => {
@@ -768,6 +786,14 @@ pub(crate) fn client_categories(settings: &Settings) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn media_client_mapping(env: &Env, base: &str, sealed: Option<String>) -> Result<Response> {
+    let settings = config::decode(env, sealed)?;
+    Response::from_json(&json!({
+        "api_path": format!("{base}/api"), "completed_path": settings.completed_path,
+        "categories": client_categories(&settings),
+    }))
 }
 
 async fn native(
@@ -1256,16 +1282,6 @@ async fn native(
         | (Method::Delete, "/api/feeds/activity") => {
             integrations::serve_feed(request, env, &db, path).await
         }
-        (Method::Get, "/api/media-client") => {
-            let settings = config::current(env, &db).await?;
-            let mount = base_path(env)?;
-            let request_url = request.url()?;
-            let base = mounted_base(request_url.path(), &mount);
-            Response::from_json(&json!({
-                "api_path": format!("{base}/api"), "completed_path": settings.completed_path,
-                "categories": client_categories(&settings),
-            }))
-        }
         (Method::Post, "/api/indexers/caps" | "/api/indexers/search" | "/api/indexers/grab") => {
             crate::indexers::serve(request, env, &db, path).await
         }
@@ -1747,15 +1763,27 @@ async fn timed_pause(env: &Env, value: &str) -> Result<Response> {
     success()
 }
 
+fn job_ids(value: &str) -> Option<Vec<&str>> {
+    let ids: Vec<_> = value.split(',').map(str::trim).collect();
+    (ids.len() <= 40 && ids.iter().all(|id| valid_id(id))).then_some(ids)
+}
+
 async fn handle_jobs(
     env: &Env,
     value: &str,
     command: impl Fn(String) -> Command,
 ) -> Result<Option<Vec<String>>> {
-    let ids: Vec<_> = value.split(',').map(str::trim).collect();
-    if ids.len() > 40 || !ids.iter().all(|id| valid_id(id)) {
+    let Some(ids) = job_ids(value) else {
         return Ok(None);
-    }
+    };
+    Ok(Some(handle_job_ids(env, ids, command).await?))
+}
+
+async fn handle_job_ids(
+    env: &Env,
+    ids: Vec<&str>,
+    command: impl Fn(String) -> Command,
+) -> Result<Vec<String>> {
     let mut handled = Vec::new();
     for id in ids {
         if !handled.iter().any(|entry| entry == id)
@@ -1764,7 +1792,7 @@ async fn handle_jobs(
             handled.push(id.to_owned());
         }
     }
-    Ok(Some(handled))
+    Ok(handled)
 }
 
 async fn mutate(env: &Env, value: &str, command: impl Fn(String) -> Command) -> Result<Response> {
@@ -2397,6 +2425,13 @@ async fn ingest(
     remote: bool,
     upload: Option<UploadContext<'_>>,
 ) -> Result<Response> {
+    let proof_fixture = match params.remove("proof_fixture") {
+        Some(value) => match crate::failure::ProofFixture::parse(&value) {
+            Some(fixture) => Some(fixture),
+            None => return failure("Invalid proof fixture", 400),
+        },
+        None => None,
+    };
     if remote {
         if req.method() == Method::Post
             && req
@@ -2424,7 +2459,7 @@ async fn ingest(
                 params.entry("name".into()).or_insert(name);
             }
         }
-        return enqueue_grab(env, &params).await;
+        return enqueue_grab(env, &params, proof_fixture).await;
     }
     let Ok(files) = upload_indexes(req, &mut params).await else {
         return failure(
@@ -2432,7 +2467,7 @@ async fn ingest(
             400,
         );
     };
-    register_indexes(env, &params, files, upload).await
+    register_indexes(env, &params, files, upload, proof_fixture).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2441,7 +2476,11 @@ pub(crate) struct Grab {
     pub options: Params,
 }
 
-async fn enqueue_grab(env: &Env, params: &Params) -> Result<Response> {
+async fn enqueue_grab(
+    env: &Env,
+    params: &Params,
+    proof_fixture: Option<crate::failure::ProofFixture>,
+) -> Result<Response> {
     let url = arg(params, "name");
     if !crate::outbound::valid_url(url) {
         return failure("Enter a public HTTPS URL", 400);
@@ -2484,6 +2523,7 @@ async fn enqueue_grab(env: &Env, params: &Params) -> Result<Response> {
             id: id.clone(),
             name,
             sealed,
+            proof_fixture,
         },
     )
     .await?;
@@ -2496,7 +2536,7 @@ pub(crate) async fn register_index(
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<Response> {
-    register_indexes(env, params, vec![(filename, bytes)], None).await
+    register_indexes(env, params, vec![(filename, bytes)], None, None).await
 }
 
 async fn unpack_indexes(
@@ -2532,6 +2572,7 @@ async fn register_indexes(
     params: &Params,
     uploads: Vec<(String, Vec<u8>)>,
     upload: Option<UploadContext<'_>>,
+    proof_fixture: Option<crate::failure::ProofFixture>,
 ) -> Result<Response> {
     let mut files = Vec::new();
     let password = arg(params, "password");
@@ -2555,9 +2596,10 @@ async fn register_indexes(
     let db = Db::new(env)?;
     let context = upload.as_ref().map(|upload| upload.context);
     if files.len() == 1 {
-        let (filename, bytes) = files.pop().expect("one file");
+        let file = files.pop().expect("one file");
         let prefetched = upload.map(|upload| upload.sealed);
-        return register_single_index(env, &db, params, filename, bytes, context, prefetched).await;
+        return register_single_index(env, &db, params, file, context, prefetched, proof_fixture)
+            .await;
     }
     if !arg(params, "nzbname").is_empty() {
         return failure("A job name can only override a single NZB", 400);
@@ -2565,8 +2607,16 @@ async fn register_indexes(
     let mut ids = Vec::new();
     let mut errors = Vec::new();
     for (name, bytes) in files {
-        let mut response =
-            register_single_index(env, &db, params, name.clone(), bytes, context, None).await?;
+        let mut response = register_single_index(
+            env,
+            &db,
+            params,
+            (name.clone(), bytes),
+            context,
+            None,
+            proof_fixture,
+        )
+        .await?;
         let result: Value = response.json().await?;
         if let Some(id) = result["nzo_ids"][0].as_str() {
             ids.push(id.to_owned());
@@ -2597,10 +2647,10 @@ async fn register_single_index(
     env: &Env,
     db: &Db,
     params: &Params,
-    filename: String,
-    bytes: Vec<u8>,
+    file: (String, Vec<u8>),
     context: Option<&Context>,
     prefetched: Option<Option<String>>,
+    proof_fixture: Option<crate::failure::ProofFixture>,
 ) -> Result<Response> {
     let mut refresh_if_stale = prefetched.is_some();
     let mut sealed = match prefetched {
@@ -2609,6 +2659,7 @@ async fn register_single_index(
     };
     let mut settings = config::decode(env, sealed.clone())?;
     let id = job_id()?;
+    let (filename, bytes) = file;
     let (filename, mut xml) = match decode_upload(params, filename, bytes) {
         Ok(decoded) => decoded,
         Err(error) => return error.response(),
@@ -2618,26 +2669,29 @@ async fn register_single_index(
 
         let current =
             match prepare_decoded_index(env, &settings, params, &filename, &mut xml, id.clone()) {
-                Ok(job) => match coordinator::admit(
-                    env,
-                    db,
-                    &settings,
-                    sealed.as_deref(),
-                    refresh_if_stale,
-                    job,
-                )
-                .await
-                {
-                    Ok(UploadAdmission::Decided(added)) => break Ok(added),
-                    Ok(UploadAdmission::StaleSettings {
-                        sealed,
-                        xml: staged,
-                    }) => {
-                        xml = staged;
-                        sealed
+                Ok(mut job) => {
+                    job.proof_fixture = proof_fixture;
+                    match coordinator::admit(
+                        env,
+                        db,
+                        &settings,
+                        sealed.as_deref(),
+                        refresh_if_stale,
+                        job,
+                    )
+                    .await
+                    {
+                        Ok(UploadAdmission::Decided(added)) => break Ok(added),
+                        Ok(UploadAdmission::StaleSettings {
+                            sealed,
+                            xml: staged,
+                        }) => {
+                            xml = staged;
+                            sealed
+                        }
+                        Err(error) => break Err(error),
                     }
-                    Err(error) => break Err(error),
-                },
+                }
                 Err(error) if refresh_if_stale => {
                     let current = route_io(Binding::D1, config::sealed_current(db)).await?;
                     if current == sealed {
@@ -2912,6 +2966,7 @@ fn index_job(
         fingerprint: reject_duplicates.then(|| fingerprint(index)),
         post_processing: coordinator::default_post_processing(),
         sealed_password: None,
+        proof_fixture: None,
         xml,
     }
 }

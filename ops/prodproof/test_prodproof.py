@@ -1,8 +1,10 @@
 """Offline tests: python3 -m unittest discover -s ops/prodproof"""
 
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,7 +18,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 import urllib.parse
 from zipfile import ZipFile
 
@@ -88,6 +92,19 @@ class SigV4Test(unittest.TestCase):
                                 cloud.EMPTY, self.KEY, self.SECRET, "us-east-1", now=self.WHEN)
         self.assertTrue(headers["authorization"].endswith(
             "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"))
+
+
+    def test_checksum_streams_one_get(self):
+        data = b"fixture" * (1 << 18)
+        response = io.BytesIO(data)
+        s3 = cloud.S3("https://r2.example", self.KEY, self.SECRET)
+        with patch.object(cloud, "request", return_value=response) as request:
+            self.assertEqual(s3.sha256("bucket", "object"), (len(data), hashlib.sha256(data).hexdigest()))
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[1], "GET")
+        self.assertTrue(request.call_args.kwargs["stream"])
+        self.assertFalse(request.call_args.kwargs["retry"])
+        self.assertTrue(response.closed)
 
 
 class FixtureTest(unittest.TestCase):
@@ -790,7 +807,7 @@ class FakeWorld:
                     self.s3.delete(self.plan.completed_bucket, key)
         return {}
 
-    def submit(self, name, nzb, priority=0):
+    def submit(self, name, nzb, priority=0, proof_fixture=None):
         enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
         assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
@@ -925,7 +942,73 @@ class FakeLease:
         return []
 
 
+class ReadbackTest(unittest.TestCase):
+    def setUp(self):
+        plan = deployment.load("staging")
+        world = FakeWorld(plan)
+        self.run = proof.Run(world, world, plan, {}, "a" * 40, [], ".")
+        self.s3 = world.s3
+        self.bucket = plan.completed_bucket
+        self.keys = []
+        self.run.manifests = {}
+        for label in ("first", "second", "third", "fourth"):
+            prefix = f"{label}/"
+            self.run.jobs[label] = label
+            self.run.receipt["jobs"][label] = {"prefix": prefix}
+            members = []
+            for path in ("b.bin", "a.bin"):
+                key = prefix + path
+                data = key.encode()
+                self.keys.append(key)
+                self.s3.objects[self.bucket, key] = data
+                members.append({"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            self.run.manifests[label] = {"members": members}
+
+    def test_streams_across_jobs_with_four_workers_and_keeps_manifest_order(self):
+        wave = threading.Barrier(4, timeout=5)
+        lock = threading.Lock()
+        active = peak = 0
+        hashed = []
+        sha256 = self.s3.sha256
+
+        def checksum(bucket, key):
+            nonlocal active, peak
+            with lock:
+                hashed.append(key)
+                active += 1
+                peak = max(peak, active)
+            try:
+                wave.wait()
+                return sha256(bucket, key)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(self.run, "guard"), patch.object(self.s3, "sha256", checksum):
+            with ExitStack() as readers:
+                self.run.readback(self.s3, readers)
+        self.assertEqual(peak, 4)
+        self.assertCountEqual(hashed, self.keys)
+        self.assertEqual(self.run.receipt["sha256"], {"matched": 8, "expected": 8})
+        results = [result for job in self.run.receipt["jobs"].values() for result in job["readback"]]
+        self.assertEqual([result["key"] for result in results], self.keys)
+        self.assertTrue(all(result["ok"] for result in results))
+
+    def test_reports_missing_and_unexpected_objects_before_streaming(self):
+        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
+        with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
+            with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
+                with ExitStack() as readers:
+                    self.run.readback(self.s3, readers)
+        checksum.assert_not_called()
+
+
 class RunTest(unittest.TestCase):
+    def setUp(self):
+        # Match the CLI's journal creation mode for runs driven directly by tests.
+        self.addCleanup(os.umask, os.umask(0o077))
+
     def run_proof(self, world, cases=("zip",)):
         with tempfile.TemporaryDirectory() as tmp:
             operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
@@ -988,6 +1071,22 @@ class RunTest(unittest.TestCase):
         self.assertEqual(world.s3.objects, {})
         self.assertEqual(receipt["cleanup_errors"], [])
 
+    def test_signals_during_reader_shutdown_preserve_cleanup(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        shutdown = proof.ThreadPoolExecutor.shutdown
+
+        def noisy_shutdown(executor, **kwargs):
+            signal.raise_signal(signal.SIGHUP)
+            signal.raise_signal(signal.SIGINT)
+            shutdown(executor, **kwargs)
+
+        with patch.object(proof.ThreadPoolExecutor, "shutdown", noisy_shutdown):
+            receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "readback")
+        self.assertIn("SHA-256 mismatch", receipt["failure"]["reason"])
+        self.assertEqual(receipt["cleanup_errors"], [])
+        self.assertEqual(world.s3.objects, {})
+
     def test_journal_leftover_fails_cleanup_audit(self):
         receipt = self.run_proof(FakeWorld(deployment.load("staging"), leave_staging=True))
         self.assertFalse(receipt["ok"])
@@ -1035,6 +1134,162 @@ class RunTest(unittest.TestCase):
         self.assertEqual([s["host"] for s in world.config["servers"]], ["real", "new"])
         self.assertEqual({k: v for k, v in world.config.items() if k != "servers"},
                          {k: v for k, v in baseline.items() if k != "servers"})
+
+
+class RecoveryJournalTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def crashed_run(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        operator = {"targets": {"staging": {"lock": str(root / "lock")}}, "origin": {}, "cloudflare": {}}
+        world = FakeWorld(deployment.load("staging"))
+        run = proof.Run(world, world, world.plan, operator, "a" * 40, ["zip"], root / "proof")
+        run.preflight()
+        run.hold_queue()
+        run.configure(FakeLease(None, None, None).open({}, 1))
+        job = world.submit(f"{run.tag}-zip.nzb", b"", priority=proof.FORCE)
+        run.state.pop("prefixes")  # The legacy format did not record output prefixes.
+        run.journal(jobs={"zip": job})
+        world.calls.clear()
+        world.r2_grant = Mock(wraps=world.r2_grant)
+        return run, world
+
+    def recover(self, entry, crashed, world):
+        if entry == "locked":
+            run = proof.Run(world, world, world.plan, crashed.operator, crashed.sha, [], crashed.directory)
+            receipt = run.recover()
+            self.assertTrue(receipt["ok"], receipt.get("failure"))
+            return receipt
+        output = io.StringIO()
+        with (patch.object(deployment, "operator", return_value=crashed.operator),
+              patch.object(prodproof.cloud_api, "Cloudflare", return_value=world),
+              patch.object(prodproof.target_api, "Target", return_value=world), redirect_stdout(output)):
+            status = prodproof.main(["recover", str(crashed.directory.parent)])
+        return status, output.getvalue()
+
+    def test_recovers_legacy_journal_twice(self):
+        for entry in ("cli", "locked"):
+            with self.subTest(entry=entry):
+                run, world = self.crashed_run()
+                lease = Mock(state={})
+                lease.retire.return_value = []
+                with patch.object(origin, "Lease", return_value=lease):
+                    for _ in range(2):
+                        result = self.recover(entry, run, world)
+                        if entry == "cli":
+                            status, output = result
+                            self.assertEqual(status, 0, output)
+                            result = json.loads((run.directory / "recovery.json").read_text())["proof"]
+                        self.assertEqual(result["jobs"]["zip"]["cleanup"], {})
+                        self.assertEqual(world.s3.objects, {})
+                        self.assertEqual(world.settings()[0], run.baseline)
+                        self.assertEqual(world.paused, 0)
+                        self.assertTrue(world.jobs[run.jobs["zip"]]["history_removed"])
+                self.assertEqual(world.calls.count(("settings", ["real"])), 1)
+                self.assertEqual(world.calls.count(("resume", None)), 1)
+                self.assertEqual(world.calls.count(("history", "delete")), 1)
+                self.assertEqual(world.calls.count(("revoke", f"proof {run.tag}")), 2)
+                self.assertEqual(world.r2_grant.call_count, 2)
+                self.assertEqual(lease.retire.call_count, 2)
+
+    def assert_recovery_rejected(self, entry, run, world):
+        settings, paused = world.settings()[0], world.paused
+        jobs = {job: row.copy() for job, row in world.jobs.items()}
+        objects = world.s3.objects.copy()
+        with patch.object(origin, "Lease") as lease:
+            if entry == "cli":
+                status, output = self.recover(entry, run, world)
+                self.assertEqual(status, 2, output)
+                self.assertIn("FAIL prodproof recover config", output)
+            else:
+                with self.assertRaises(OSError):
+                    self.recover(entry, run, world)
+            lease.assert_not_called()
+        world.r2_grant.assert_not_called()
+        self.assertEqual(world.calls, [])
+        self.assertEqual(world.settings()[0], settings)
+        self.assertEqual(world.paused, paused)
+        self.assertEqual(world.jobs, jobs)
+        self.assertEqual(world.s3.objects, objects)
+        self.assertFalse((run.directory / "recovery.json").exists())
+        self.assertFalse((run.directory / "receipt.json").exists())
+
+    def test_rejects_bad_file_types_and_permissions(self):
+        for entry in ("cli", "locked"):
+            for kind in ("symlink", "dangling symlink", "directory", "fifo", "file mode", "directory mode",
+                         "directory symlink"):
+                with self.subTest(entry=entry, kind=kind):
+                    run, world = self.crashed_run()
+                    journal = run.directory / "state.json"
+                    if kind in ("symlink", "dangling symlink"):
+                        original = journal.with_name("original.json")
+                        journal.rename(original)
+                        journal.symlink_to(original if kind == "symlink" else journal.with_name("missing.json"))
+                    elif kind == "directory":
+                        journal.unlink()
+                        journal.mkdir()
+                    elif kind == "fifo":
+                        journal.unlink()
+                        os.mkfifo(journal, 0o600)
+                    elif kind == "file mode":
+                        journal.chmod(0o644)
+                    elif kind == "directory mode":
+                        run.directory.chmod(0o770)
+                    else:
+                        original = run.directory.with_name("original")
+                        run.directory.rename(original)
+                        run.directory.symlink_to(original, target_is_directory=True)
+                    self.assert_recovery_rejected(entry, run, world)
+
+    def test_rejects_wrong_owner_on_file_and_directory(self):
+        for entry in ("cli", "locked"):
+            for name in (".", "state.json"):
+                with self.subTest(entry=entry, name=name):
+                    run, world = self.crashed_run()
+                    expected = (run.directory / name).stat()
+                    fstat = os.fstat
+
+                    def wrong_owner(fd):
+                        info = fstat(fd)
+                        if os.path.samestat(info, expected):
+                            return SimpleNamespace(st_uid=os.getuid() + 1, st_mode=info.st_mode)
+                        return info
+
+                    with patch.object(os, "fstat", side_effect=wrong_owner):
+                        self.assert_recovery_rejected(entry, run, world)
+
+    def test_cli_rechecks_journal_after_locking(self):
+        run, world = self.crashed_run()
+        lock = proof.Run.lock
+
+        def lock_then_change_mode(recovery, stack):
+            lock(recovery, stack)
+            (run.directory / "state.json").chmod(0o644)
+
+        # The CLI may read the lease for its label, but the recovery must never retire it.
+        lease = Mock(state={})
+        with patch.object(proof.Run, "lock", lock_then_change_mode), patch.object(origin, "Lease", return_value=lease):
+            status, output = self.recover("cli", run, world)
+        self.assertEqual(status, 2, output)
+        lease.retire.assert_not_called()
+        world.r2_grant.assert_not_called()
+        self.assertEqual(world.calls, [])
+
+    def test_cli_recovers_origin_when_journal_is_absent(self):
+        run, world = self.crashed_run()
+        (run.directory / "state.json").unlink()
+        lease = Mock()
+        lease.retire.return_value = []
+        with patch.object(origin, "Lease", return_value=lease):
+            status, output = self.recover("cli", run, world)
+        self.assertEqual(status, 0, output)
+        self.assertIn("PASS prodproof recover origin", output)
+        lease.retire.assert_called_once_with()
+        world.r2_grant.assert_not_called()
+        self.assertEqual(world.calls, [])
 
 
 class SafetyTest(unittest.TestCase):

@@ -564,6 +564,7 @@
   "Remove webhook": "Eliminar webhook",
   "Interface language": "Idioma de la interfaz",
   "Could not load the interface language.": "No se pudo cargar el idioma de la interfaz.",
+  "Could not load settings. Reload the page to try again.": "No se pudo cargar la configuración. Recarga la página para volver a intentarlo.",
   "The request failed.": "No se pudo completar la solicitud.",
   "Dashboard preferences saved.": "Se guardaron las preferencias del panel.",
   "This browser is using shared defaults.": "Este navegador usa los valores compartidos.",

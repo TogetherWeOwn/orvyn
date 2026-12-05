@@ -1,12 +1,33 @@
-use std::pin::{pin, Pin};
+use std::{
+    future::{poll_fn, Future},
+    pin::{pin, Pin},
+    task::Poll,
+};
 
-use futures_util::{future::select, stream::Stream, StreamExt};
+use futures_util::{
+    future::{select, Either},
+    stream::{FuturesUnordered, Stream},
+    StreamExt,
+};
 
 use crate::{CancellationToken, Result, StorageError};
 
 /// All parts except the final remainder have the same size, as R2 requires.
 pub const PART_SIZE: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_PARTS: usize = 10_000;
+
+#[derive(Clone, Copy)]
+pub(crate) struct TransferWindow {
+    pub part_size: usize,
+    pub buffers: usize,
+}
+
+impl TransferWindow {
+    pub const SERIAL: Self = Self {
+        part_size: PART_SIZE,
+        buffers: 1,
+    };
+}
 
 pub type ByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Vec<u8>>> + 'a>>;
 
@@ -48,7 +69,8 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
-/// Transfer one stream with backpressure. The caller owns aborting on error.
+/// Transfer one stream with backpressure. The caller owns aborting on error,
+/// after every submitted request has settled.
 pub(crate) async fn transfer(
     store: &impl MultipartStore,
     key: &str,
@@ -56,81 +78,126 @@ pub(crate) async fn transfer(
     input: impl Stream<Item = Result<Vec<u8>>>,
     expected_bytes: Option<u64>,
     cancel: &CancellationToken,
+    window: TransferWindow,
 ) -> Result<u64> {
     let mut input = pin!(input);
+    let mut uploads = FuturesUnordered::new();
+    let mut available = Vec::new();
     let mut buffer = Vec::new();
     let mut parts = Vec::new();
     let mut total_bytes = 0;
+    let mut next_number = 1;
 
-    loop {
-        // Only interrupt waiting for input. Let storage operations settle before cleanup.
-        let item = match select(pin!(cancel.cancelled()), pin!(input.next())).await {
-            futures_util::future::Either::Left(_) => return Err(StorageError::Cancelled),
-            futures_util::future::Either::Right((item, _)) => item,
+    let upload = async |number, bytes: Vec<u8>| {
+        let part = match check_cancel(cancel) {
+            Ok(()) => store
+                .upload_part(key, upload_id, number, &bytes)
+                .await
+                .map(|etag| Part { number, etag }),
+            Err(error) => Err(error),
         };
-        let Some(chunk) = item else { break };
-        let chunk = chunk?;
-        total_bytes += chunk.len() as u64;
+        (bytes, part)
+    };
+
+    let mut result = async {
+        loop {
+            // Drive the submitted requests even when the source waits for more bytes.
+            let cancelled = pin!(cancel.cancelled());
+            let next_chunk = pin!(input.next());
+            let mut read = pin!(select(cancelled, next_chunk));
+            let item = poll_fn(|cx| {
+                while let Poll::Ready(Some(uploaded)) = uploads.poll_next_unpin(cx) {
+                    let (mut bytes, part): (Vec<u8>, Result<Part>) = uploaded;
+                    parts.push(part?);
+                    bytes.clear();
+                    available.push(bytes);
+                }
+                read.as_mut().poll(cx).map(Ok)
+            })
+            .await?;
+            let chunk = match item {
+                Either::Left(_) => return Err(StorageError::Cancelled),
+                Either::Right((Some(chunk), _)) => chunk?,
+                Either::Right((None, _)) => break,
+            };
+            total_bytes += chunk.len() as u64;
+            if let Some(expected) = expected_bytes {
+                if total_bytes > expected {
+                    return Err(StorageError::SizeMismatch {
+                        expected,
+                        actual: total_bytes,
+                    });
+                }
+            }
+
+            let mut bytes = chunk.as_slice();
+            while !bytes.is_empty() {
+                if buffer.capacity() == 0 {
+                    buffer = available.pop().unwrap_or_default();
+                    buffer.reserve_exact(window.part_size);
+                }
+                let count = bytes.len().min(window.part_size - buffer.len());
+                buffer.extend_from_slice(&bytes[..count]);
+                bytes = &bytes[count..];
+                if buffer.len() == window.part_size {
+                    check_cancel(cancel)?;
+                    uploads.push(upload(
+                        part_number(&mut next_number)?,
+                        std::mem::take(&mut buffer),
+                    ));
+                    if uploads.len() == window.buffers {
+                        let (mut bytes, part) =
+                            uploads.next().await.expect("an upload was pending");
+                        parts.push(part?);
+                        bytes.clear();
+                        available.push(bytes);
+                    }
+                    buffer = available.pop().unwrap_or_default();
+                }
+            }
+        }
+
+        check_cancel(cancel)?;
         if let Some(expected) = expected_bytes {
-            if total_bytes > expected {
+            if expected != total_bytes {
                 return Err(StorageError::SizeMismatch {
                     expected,
                     actual: total_bytes,
                 });
             }
         }
+        if !buffer.is_empty() {
+            uploads.push(upload(part_number(&mut next_number)?, buffer));
+        }
+        Ok(())
+    }
+    .await;
 
-        let mut bytes = chunk.as_slice();
-        while !bytes.is_empty() {
-            if buffer.capacity() == 0 {
-                buffer.reserve_exact(PART_SIZE);
-            }
-            let count = bytes.len().min(PART_SIZE - buffer.len());
-            buffer.extend_from_slice(&bytes[..count]);
-            bytes = &bytes[count..];
-            if buffer.len() == PART_SIZE {
-                check_cancel(cancel)?;
-                upload_part(store, key, upload_id, &buffer, &mut parts).await?;
-                buffer.clear();
-            }
+    // Keep the first error but always drain the requests before the caller
+    // aborts. An outstanding UploadPart can otherwise race the abort.
+    while let Some((_, part)) = uploads.next().await {
+        if result.is_ok() {
+            result = part.map(|part| parts.push(part));
         }
     }
-
-    check_cancel(cancel)?;
-    if let Some(expected) = expected_bytes {
-        if expected != total_bytes {
-            return Err(StorageError::SizeMismatch {
-                expected,
-                actual: total_bytes,
-            });
-        }
-    }
-    if !buffer.is_empty() {
-        upload_part(store, key, upload_id, &buffer, &mut parts).await?;
-    }
+    result?;
     check_cancel(cancel)?;
     if parts.is_empty() {
         store.abort(key, upload_id).await?;
         check_cancel(cancel)?;
         store.put_empty(key).await?;
     } else {
+        parts.sort_unstable_by_key(|part| part.number);
         store.complete(key, upload_id, &parts).await?;
     }
     Ok(total_bytes)
 }
 
-async fn upload_part(
-    store: &impl MultipartStore,
-    key: &str,
-    upload_id: &str,
-    bytes: &[u8],
-    parts: &mut Vec<Part>,
-) -> Result<()> {
-    if parts.len() == MAX_PARTS {
+fn part_number(next: &mut usize) -> Result<u16> {
+    if *next > MAX_PARTS {
         return Err(StorageError::PartLimit(MAX_PARTS));
     }
-    let number = (parts.len() + 1) as u16;
-    let etag = store.upload_part(key, upload_id, number, bytes).await?;
-    parts.push(Part { number, etag });
-    Ok(())
+    let number = *next as u16;
+    *next += 1;
+    Ok(number)
 }

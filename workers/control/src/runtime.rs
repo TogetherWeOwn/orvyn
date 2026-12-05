@@ -32,9 +32,13 @@ const LOCATION_HINTS: [&str; 10] = [
 /// The region named by the optional `PLACEMENT_HINT` var, normally where the deployment's D1
 /// primary and R2 buckets live. Pipelines and provider sessions are created there.
 pub fn placement_hint(env: &Env) -> Option<&'static str> {
+    configured_placement_hint(env, true)
+}
+
+fn configured_placement_hint(env: &Env, report_invalid: bool) -> Option<&'static str> {
     let value = env.var("PLACEMENT_HINT").ok()?.to_string();
     let hint = LOCATION_HINTS.into_iter().find(|hint| *hint == value);
-    if hint.is_none() && !value.is_empty() {
+    if report_invalid && hint.is_none() && !value.is_empty() {
         observability::note("placement_hint_invalid");
     }
     hint
@@ -54,6 +58,28 @@ struct Launch {
     job: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchFailure {
+    Binding,
+    Placement,
+    CreateUnconfirmed,
+    Lookup,
+    Status,
+}
+
+impl LaunchFailure {
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            Self::Binding => "workflow_launch_binding_failed",
+            Self::Placement => "workflow_launch_placement_failed",
+            Self::CreateUnconfirmed => "workflow_launch_create_unconfirmed",
+            Self::Lookup => "workflow_launch_lookup_failed",
+            Self::Status => "workflow_launch_status_failed",
+        }
+    }
+}
+
 /// Creates Workflow instances from its own location. One object exists per placement hint.
 #[cfg_attr(
     not(any(feature = "articles-worker", feature = "archive-worker")),
@@ -71,17 +97,25 @@ impl worker::DurableObject for PipelineLauncher {
 
     async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
         let context = Observation::request("launcher", "/start", &request, true);
-        observability::http(context, async {
-            let launch: Launch = request
-                .json()
-                .await
-                .map_err(|_| error("invalid pipeline launch"))?;
-            Workflow::new(&self.env)?
+        let Ok(launch) = request.json::<Launch>().await else {
+            return context.with_reference(worker::Response::error(
+                "Internal service unavailable",
+                500,
+            )?);
+        };
+        let result = async {
+            Workflow::new(&self.env)
+                .map_err(|_| LaunchFailure::Binding)?
                 .ensure_started(&launch.id, &launch.job)
-                .await?;
-            worker::Response::empty()
-        })
-        .await
+                .await
+        }
+        .await;
+        // The queue reports the outcome once, including failures before or after this RPC.
+        let response = match result {
+            Ok(_) => worker::Response::empty()?,
+            Err(failure) => worker::Response::from_json(&failure)?.with_status(500),
+        };
+        context.with_reference(response)
     }
 }
 
@@ -152,10 +186,35 @@ impl Workflow {
     /// Starts the job's pipeline next to the deployment's data. A Workflow instance runs near
     /// the caller that creates it, so with `PLACEMENT_HINT` set the instance is created by a
     /// launcher object placed in that region rather than wherever the queue object lives.
-    pub async fn start(&self, env: &Env, id: &str, job_id: &str) -> Result<Instance> {
-        let Some(hint) = placement_hint(env) else {
-            return self.ensure_started(id, job_id).await;
+    pub(crate) async fn start(
+        env: &Env,
+        id: &str,
+        job_id: &str,
+    ) -> std::result::Result<Instance, LaunchFailure> {
+        let workflow = Self::new(env).map_err(|_| LaunchFailure::Binding)?;
+        // The coordinator already checks the hint when choosing its object name.
+        let Some(hint) = configured_placement_hint(env, false) else {
+            return workflow.ensure_started(id, job_id).await;
         };
+        let mut response = Self::request_launch(env, id, job_id, hint)
+            .await
+            .map_err(|_| LaunchFailure::Placement)?;
+        match response.status_code() {
+            200 => workflow
+                .instance(id)
+                .await
+                .map_err(|_| LaunchFailure::Lookup),
+            500 => Err(response.json().await.unwrap_or(LaunchFailure::Placement)),
+            _ => Err(LaunchFailure::Placement),
+        }
+    }
+
+    async fn request_launch(
+        env: &Env,
+        id: &str,
+        job_id: &str,
+        hint: &str,
+    ) -> Result<worker::Response> {
         let body = serde_json::to_string(&Launch {
             id: id.into(),
             job: job_id.into(),
@@ -165,34 +224,34 @@ impl Workflow {
         init.with_method(worker::Method::Post)
             .with_headers(observability::headers()?)
             .with_body(Some(body.into()));
-        let response = env
-            .durable_object("LAUNCHER")?
+        env.durable_object("LAUNCHER")?
             .get_by_name_with_location_hint(&format!("pipeline-{hint}"), hint)?
             .fetch_with_request(worker::Request::new_with_init(
                 "https://launcher.internal/start",
                 &init,
             )?)
-            .await?;
-        if response.status_code() != 200 {
-            return Err(error("workflow creation unavailable"));
-        }
-        self.instance(id).await
+            .await
     }
 
-    pub async fn ensure_started(&self, id: &str, job_id: &str) -> Result<Instance> {
+    async fn ensure_started(
+        &self,
+        id: &str,
+        job_id: &str,
+    ) -> std::result::Result<Instance, LaunchFailure> {
         #[derive(Serialize)]
         struct Options<'a> {
             id: &'a str,
             params: &'a str,
         }
-        let options = serde_wasm_bindgen::to_value(&Options { id, params: job_id })?;
+        let options = serde_wasm_bindgen::to_value(&Options { id, params: job_id })
+            .map_err(|_| LaunchFailure::CreateUnconfirmed)?;
         match await_call(self.0.create(&options)).await {
             Ok(instance) => Ok(instance.unchecked_into()),
             Err(_) => {
-                let instance = self.instance(id).await?;
-                let status = instance.status().await?;
+                let instance = self.instance(id).await.map_err(|_| LaunchFailure::Lookup)?;
+                let status = instance.status().await.map_err(|_| LaunchFailure::Status)?;
                 if status.status == "unknown" {
-                    return Err(error("workflow creation unavailable"));
+                    return Err(LaunchFailure::CreateUnconfirmed);
                 }
                 Ok(instance)
             }
@@ -263,8 +322,22 @@ where
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
-    let action = Box::new(move || {
-        let future = action();
+    step_with_timeout_and_attempt(workflow, name, timeout, move |_| action()).await
+}
+
+pub async fn step_with_timeout_and_attempt<T, F, Fut>(
+    workflow: &WorkflowStep,
+    name: &str,
+    timeout: &str,
+    action: F,
+) -> Result<T>
+where
+    T: Serialize + DeserializeOwned + 'static,
+    F: Fn(bool) -> Fut + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
+{
+    let action = Box::new(move |first_attempt| {
+        let future = action(first_attempt);
         Box::pin(async move { Ok(serde_wasm_bindgen::to_value(&future.await?)?) })
             as LocalBoxFuture<'static, Result<JsValue>>
     });
@@ -276,7 +349,7 @@ where
         .map_err(|err| traced_failure(&context, &err.to_string()))
 }
 
-type StepAction = dyn Fn() -> LocalBoxFuture<'static, Result<JsValue>>;
+type StepAction = dyn Fn(bool) -> LocalBoxFuture<'static, Result<JsValue>>;
 
 async fn run_step(
     workflow: &WorkflowStep,
@@ -287,10 +360,17 @@ async fn run_step(
 ) -> Result<JsValue> {
     let timeout_ms = duration_ms(timeout);
     let step_name = name.to_owned();
-    let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
+    let callback: Closure<dyn Fn(JsValue) -> Promise> = Closure::new(move |step_context| {
         let context = parent.step(&step_name);
-        let future =
-            crate::meter::deadline_scope(crate::meter::now().saturating_add(timeout_ms), action());
+        context.start();
+        let first_attempt = Reflect::get(&step_context, &"attempt".into())
+            .ok()
+            .and_then(|value| value.as_f64())
+            == Some(1.0);
+        let future = crate::meter::deadline_scope(
+            crate::meter::now().saturating_add(timeout_ms),
+            action(first_attempt),
+        );
         future_to_promise(async move {
             match observability::scope(Some(context.clone()), future).await {
                 Ok(value) => {
@@ -298,8 +378,11 @@ async fn run_step(
                     Ok(value)
                 }
                 Err(err) => {
-                    context.failure("workflow_attempt_failed");
-                    Err(js_sys::Error::new(&safe_failure(&err.to_string())).into())
+                    let message = safe_failure(&err.to_string());
+                    context.failure(
+                        crate::failure::cause(&message).unwrap_or("workflow_attempt_failed"),
+                    );
+                    Err(js_sys::Error::new(&message).into())
                 }
             }
         })
@@ -323,6 +406,7 @@ pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
 }
 
 fn traced_failure(context: &Observation, message: &str) -> worker::Error {
-    context.failure("workflow_step_failed");
-    error(context.reference().failure(&safe_failure(message)))
+    let message = safe_failure(message);
+    context.failure(crate::failure::cause(&message).unwrap_or("workflow_step_failed"));
+    error(context.reference().failure(&message))
 }

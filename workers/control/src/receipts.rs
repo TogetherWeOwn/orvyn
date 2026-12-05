@@ -133,6 +133,39 @@ pub async fn list(db: &Db, since_ms: u64, limit: u32) -> Result<Response> {
     Response::from_json(&serde_json::json!({ "receipts": receipts }))
 }
 
+/// Record each settled Workflow attempt even when the stage receipt cannot be read.
+pub fn job_outcome(env: &Env, job: &crate::db::Job) {
+    let Ok(metrics) = env.analytics_engine(METRICS) else {
+        return;
+    };
+    let cause = job
+        .failure_message()
+        .and_then(crate::failure::cause)
+        .unwrap_or(match job.state.as_str() {
+            "completed" => "",
+            "deleted" if job.failure.is_none() => "user_cancelled",
+            _ => "unattributed",
+        });
+    let reference = job.failure_ref().unwrap_or_else(|| {
+        nzb_core::observability::Reference::job(&job.id).step("download pipeline")
+    });
+    let fixture = job.proof_fixture.map(crate::failure::ProofFixture::as_str);
+    if AnalyticsEngineDataPointBuilder::new()
+        .indexes([job.id.as_str()])
+        .add_blob("job-outcome")
+        .add_blob(job.state.as_str())
+        .add_blob(fixture.unwrap_or("ordinary"))
+        .add_blob(cause)
+        .add_blob(reference.as_str())
+        .add_blob(crate::coordinator::instance_id(job))
+        .add_double(f64::from(job.attempt))
+        .write_to(&metrics)
+        .is_err()
+    {
+        nzb_core::observability::note("job_outcome_write_failed");
+    }
+}
+
 /// Emits the finished job's receipt to Analytics Engine from the terminal snapshot, so a retry that
 /// starts meanwhile cannot mix attempts. D1 keeps the receipt itself.
 pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64) {

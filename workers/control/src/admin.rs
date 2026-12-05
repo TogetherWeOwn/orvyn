@@ -11,8 +11,44 @@ use crate::{
     config::{self, Settings},
     coordinator::{self, Command},
     db::Db,
-    scheduler,
+    error, scheduler,
 };
+
+#[derive(Deserialize)]
+struct SealedSettings {
+    sealed: String,
+}
+
+#[derive(Deserialize)]
+struct BackupTimestamp {
+    created: u64,
+}
+
+async fn snapshot(env: &Env, db: &Db) -> Result<(scheduler::State, Settings, Option<u64>)> {
+    let [state, settings, backup]: [worker::D1Result; 3] =
+        db.0.batch(vec![
+            scheduler::state_statement(db),
+            config::sealed_current_statement(db),
+            db.prepare("SELECT created FROM configuration_backup WHERE id = 1"),
+        ])
+        .await?
+        .try_into()
+        .map_err(|_| error("missing admin snapshot results"))?;
+    let state = state
+        .results::<scheduler::State>()?
+        .pop()
+        .ok_or_else(|| error("missing queue controls"))?;
+    let sealed = settings
+        .results::<SealedSettings>()?
+        .pop()
+        .map(|row| row.sealed);
+    let settings = config::decode(env, sealed)?;
+    let backup_at = backup
+        .results::<BackupTimestamp>()?
+        .pop()
+        .map(|row| row.created);
+    Ok((state, settings, backup_at))
+}
 
 pub async fn save(
     env: &Env,
@@ -65,12 +101,7 @@ pub async fn serve(
             crate::portable_config::transfer(req, env, db, path.ends_with("/import")).await
         }
         (Method::Get, "/api/admin") => {
-            let (state, settings, backup_at) =
-                futures_util::try_join!(scheduler::state(db), config::current(env, db), async {
-                    db.prepare("SELECT created FROM configuration_backup WHERE id = 1")
-                        .first::<u64>(Some("created"))
-                        .await
-                },)?;
+            let (state, settings, backup_at) = snapshot(env, db).await?;
             let bytes = if settings.monthly_quota_bytes > 0 {
                 scheduler::quota_bytes(db, &settings).await?
             } else {
@@ -190,6 +221,22 @@ struct Alert {
     finished: u64,
 }
 
+impl Alert {
+    fn system(id: &str, dismiss_id: String, name: &str, finished: u64) -> Self {
+        Self {
+            id: id.into(),
+            dismiss_id,
+            name: name.into(),
+            category: "System".into(),
+            state: "warning".into(),
+            failure: None,
+            phase: String::new(),
+            failure_ref: None,
+            finished,
+        }
+    }
+}
+
 async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
     let alerts = &settings.alerts;
     let categories = serde_json::to_string(&alerts.categories)?;
@@ -212,6 +259,7 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
             }
         }
     }
+    let mut system = Vec::new();
     if settings.helpful_warnings {
         let now = worker::Date::now().as_millis();
         let quota =
@@ -239,58 +287,46 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
             ),
         ];
         for (present, id, name, period) in conditions {
-            if !present {
-                continue;
-            }
-            let dismiss_id = format!("system-{id}-{period}");
-            if db
-                .sql(
-                    "SELECT id FROM dismissed_warnings WHERE id = ?",
-                    &[dismiss_id.as_str().into()],
-                )?
-                .first::<String>(Some("id"))
-                .await?
-                .is_none()
-            {
-                items.push(Alert {
-                    id: id.into(),
-                    dismiss_id,
-                    name: name.into(),
-                    category: "System".into(),
-                    state: "warning".into(),
-                    failure: None,
-                    phase: String::new(),
-                    failure_ref: None,
-                    finished: now / 1000,
-                });
+            if present {
+                system.push(Alert::system(
+                    id,
+                    format!("system-{id}-{period}"),
+                    name,
+                    now / 1000,
+                ));
             }
         }
     }
     if settings.api_warnings && settings.log_level >= crate::diagnostics::Level::Warn {
         if let Some(event) = crate::diagnostics::recent(db, true).await?.pop() {
-            let dismiss_id = format!("system-api-credentials-{}", event.minute);
-            if db
-                .sql(
-                    "SELECT id FROM dismissed_warnings WHERE id = ?",
-                    &[dismiss_id.as_str().into()],
-                )?
-                .first::<String>(Some("id"))
-                .await?
-                .is_none()
-            {
-                items.push(Alert {
-                    id: "api-credentials".into(),
-                    dismiss_id,
-                    name: "API credential rejected".into(),
-                    category: "System".into(),
-                    state: "warning".into(),
-                    failure: None,
-                    phase: String::new(),
-                    failure_ref: None,
-                    finished: event.minute * 60,
-                });
-            }
+            system.push(Alert::system(
+                "api-credentials",
+                format!("system-api-credentials-{}", event.minute),
+                "API credential rejected",
+                event.minute * 60,
+            ));
         }
+    }
+    if !system.is_empty() {
+        #[derive(Deserialize)]
+        struct Dismissed {
+            id: String,
+        }
+
+        let ids: Vec<_> = system.iter().map(|item| &item.dismiss_id).collect();
+        let dismissed: Vec<Dismissed> = db
+            .sql(
+                "SELECT id FROM dismissed_warnings WHERE id IN (SELECT value FROM json_each(?))",
+                &[serde_json::to_string(&ids)?.into()],
+            )?
+            .all()
+            .await?
+            .results()?;
+        items.extend(
+            system
+                .into_iter()
+                .filter(|item| !dismissed.iter().any(|entry| entry.id == item.dismiss_id)),
+        );
     }
     Ok(items)
 }

@@ -22,9 +22,11 @@ pub struct Grouped<T> {
 pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     let mut found = BTreeMap::<(String, &'static str), Vec<(u32, T)>>::new();
     let mut singles = Vec::new();
+    let mut occupied = BTreeSet::new();
     for file in files {
         let lower = name(&file).to_ascii_lowercase();
         let Some((base, format, number)) = archive_volume(&lower) else {
+            occupied.insert(lower);
             singles.push(file);
             continue;
         };
@@ -38,34 +40,27 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     for (key, mut volumes) in found {
         volumes.sort_by_key(|entry| entry.0);
         if volumes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            // Callers may publish ambiguous files under their own names.
+            occupied.extend(
+                volumes
+                    .iter()
+                    .map(|(_, file)| name(file).to_ascii_lowercase()),
+            );
             ambiguous.push((key.1, volumes.into_iter().map(|entry| entry.1).collect()));
         } else {
             ordered.push((key, volumes));
         }
     }
-    // Callers may publish ambiguous files as singles, so prefixes avoid them too.
-    let taken = |prefixes: &BTreeSet<String>, singles: &[T], prefix: &str| {
-        prefixes.contains(prefix)
-            || singles
-                .iter()
-                .chain(ambiguous.iter().flat_map(|entry| &entry.1))
-                .any(|file| name(file).eq_ignore_ascii_case(prefix))
-    };
-    let mut prefixes = BTreeSet::new();
     let mut groups = Vec::new();
     for ((base, format), volumes) in ordered {
         let mut prefix = base;
-        if prefix.is_empty()
-            || prefix == "."
-            || prefix == ".."
-            || taken(&prefixes, &singles, &prefix)
-        {
+        if prefix.is_empty() || prefix == "." || prefix == ".." || occupied.contains(&prefix) {
             prefix = format!("archive-{}-{format}", groups.len());
-            while taken(&prefixes, &singles, &prefix) {
+            while occupied.contains(&prefix) {
                 prefix.push('_');
             }
         }
-        prefixes.insert(prefix.clone());
+        occupied.insert(prefix.clone());
         groups.push(Group {
             prefix,
             format,

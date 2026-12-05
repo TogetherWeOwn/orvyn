@@ -6,6 +6,7 @@ use futures_util::{
     future::{select, Either},
     stream, StreamExt,
 };
+use nzb_core::observability::{self, FeedPreviewDegradation};
 use nzb_index::NzbDocument;
 use regex::Regex;
 use serde::Deserialize;
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::JsFuture;
-use worker::{Delay, Env, Method, Request, Response, Result};
+use worker::{Delay, Env, Method, Request, Response, Result, WorkerVersionMetadata};
 
 use crate::{
     api::{clean_name, decode_index, failure, fetch_index, new_job, success},
@@ -335,7 +336,27 @@ async fn fetch_source(http: outbound::Client<'_>, url: &str) -> Result<Vec<FeedI
     .await
 }
 
-async fn fetch_feed(http: outbound::Client<'_>, feed: &Feed) -> Result<(Vec<FeedItem>, usize)> {
+struct FetchedFeed {
+    items: Vec<FeedItem>,
+    total_sources: usize,
+    unavailable_sources: usize,
+}
+
+impl FetchedFeed {
+    fn require_available(&self) -> Result<()> {
+        if self.unavailable_sources == self.total_sources {
+            return Err(error("saved feed sources unavailable"));
+        }
+        Ok(())
+    }
+
+    fn into_items(self) -> Result<Vec<FeedItem>> {
+        self.require_available()?;
+        Ok(self.items)
+    }
+}
+
+async fn fetch_feed(http: outbound::Client<'_>, feed: &Feed) -> Result<FetchedFeed> {
     let cleanup = config::feed_pattern(&feed.title_cleanup).map_err(error)?;
     let mut items = Vec::new();
     let mut identities = HashSet::new();
@@ -360,10 +381,11 @@ async fn fetch_feed(http: outbound::Client<'_>, feed: &Feed) -> Result<(Vec<Feed
             items.push(item);
         }
     }
-    if unavailable > feed.alternate_urls.len() {
-        return Err(error("saved feed sources unavailable"));
-    }
-    Ok((items, unavailable))
+    Ok(FetchedFeed {
+        items,
+        total_sources: 1 + feed.alternate_urls.len(),
+        unavailable_sources: unavailable,
+    })
 }
 
 fn feed_rules(feed: &Feed) -> Result<Vec<FeedRule<'_>>> {
@@ -394,12 +416,11 @@ pub(crate) fn source_job_id(source: &str, item: &[u8]) -> String {
     )
 }
 
-async fn preview_feed(env: &Env, settings: &Settings, feed: &Feed) -> Result<Value> {
-    let (items, unavailable_sources) =
-        fetch_feed(outbound::Client::new(env, settings), feed).await?;
+fn preview_entries(fetched: &FetchedFeed, settings: &Settings, feed: &Feed) -> Result<Value> {
+    fetched.require_available()?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
-    let entries: Vec<_> = items
+    let entries: Vec<_> = fetched.items
         .iter()
         .take(25)
         .map(|item| {
@@ -412,8 +433,33 @@ async fn preview_feed(env: &Env, settings: &Settings, feed: &Feed) -> Result<Val
         })
         .collect();
     Ok(
-        json!({"entries": entries, "truncated": items.len() > entries.len(), "unavailable_sources": unavailable_sources}),
+        json!({"entries": entries, "truncated": fetched.items.len() > entries.len(), "unavailable_sources": fetched.unavailable_sources}),
     )
+}
+
+async fn preview_feed(env: &Env, settings: &Settings, feed: &Feed) -> Result<Response> {
+    let Ok(fetched) = fetch_feed(outbound::Client::new(env, settings), feed).await else {
+        return failure("Could not read the saved RSS or Atom feed", 502);
+    };
+    let response = match preview_entries(&fetched, settings, feed) {
+        Ok(preview) => Response::from_json(&preview),
+        Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
+    }?;
+    if fetched.unavailable_sources > 0 {
+        let deployment_tag = env
+            .get_binding::<WorkerVersionMetadata>("WORKER_VERSION")
+            .ok()
+            .map(|version| version.tag());
+        observability::feed_preview_degradation(
+            FeedPreviewDegradation {
+                total_sources: fetched.total_sources,
+                unavailable_sources: fetched.unavailable_sources,
+            },
+            response.status_code(),
+            deployment_tag.as_deref(),
+        );
+    }
+    Ok(response)
 }
 
 fn feed_job(
@@ -478,10 +524,7 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
     };
     let key = feed_id(feed);
     match path {
-        "/api/feeds/preview" => match preview_feed(env, &settings, feed).await {
-            Ok(preview) => Response::from_json(&preview),
-            Err(_) => failure("Could not read the saved RSS or Atom feed", 502),
-        },
+        "/api/feeds/preview" => preview_feed(env, &settings, feed).await,
         "/api/feeds/activity" if req.method() == Method::Delete => {
             let args = [key.into()];
             db.0.batch(vec![
@@ -513,7 +556,9 @@ pub async fn serve_feed(mut req: Request, env: &Env, db: &Db, path: &str) -> Res
             if input.id.len() != 43 {
                 return failure("Select an entry from the saved feed preview", 400);
             }
-            let Ok((items, _)) = fetch_feed(outbound::Client::new(env, &settings), feed).await
+            let Ok(items) = fetch_feed(outbound::Client::new(env, &settings), feed)
+                .await
+                .and_then(FetchedFeed::into_items)
             else {
                 return failure("Could not read the saved RSS or Atom feed", 502);
             };
@@ -583,25 +628,63 @@ async fn poll_feed(
     feed: &Feed,
 ) -> Result<()> {
     let feed_id = feed_id(feed);
-    let (items, _) = fetch_feed(outbound::Client::new(env, settings), feed).await?;
+    let items = fetch_feed(outbound::Client::new(env, settings), feed)
+        .await?
+        .into_items()?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
-    let mut fetched = 0;
+    let mut candidates = Vec::new();
     let mut skipped = Vec::new();
     for item in items {
         let selection = select_item(&item, &rules, item.size, now);
         if let FeedSelection::Skip(reason) = selection {
             skipped.push((item.identity, item.title, reason));
-            continue;
+        } else {
+            candidates.push((item, selection));
         }
+    }
+
+    // Only zero is terminal. A soft rejection can become eligible, and a
+    // pending retry can become due while earlier entries are being fetched.
+    let consumed = if candidates.is_empty() {
+        HashSet::new()
+    } else {
+        #[derive(Deserialize)]
+        struct ConsumedItem {
+            item: String,
+        }
+
+        let ids: Vec<_> = candidates
+            .iter()
+            .map(|(item, _)| item.identity.as_str())
+            .collect();
+        let ids = serde_json::to_string(&ids).map_err(|_| error("could not encode feed items"))?;
+        db.sql(
+            "SELECT item FROM feed_items
+             WHERE feed = ?1 AND retry_after = 0 AND item IN (SELECT value FROM json_each(?2))",
+            &[feed_id.as_str().into(), ids.into()],
+        )?
+        .all()
+        .await?
+        .results::<ConsumedItem>()?
+        .into_iter()
+        .map(|row| row.item)
+        .collect()
+    };
+
+    let mut fetched = 0;
+    for (item, selection) in candidates {
         if fetched == 6 {
+            break;
+        }
+        if consumed.contains(&item.identity) {
             continue;
         }
         let item_key = [
             wasm_bindgen::JsValue::from_str(&feed_id),
             item.identity.as_str().into(),
         ];
-        // A soft rejection is evaluated again because publication-age thresholds can change.
+        // The atomic reservation also covers grabs that finish after the lookup.
         let reserved: Option<u64> = db
             .sql(
                 "INSERT INTO feed_items (feed, item, retry_after, title, outcome)
@@ -707,13 +790,26 @@ pub async fn poll(
     env: &Env,
     db: &Db,
     settings: &Settings,
+    next_poll: Option<i64>,
+    observed_at: i64,
 ) -> Result<bool> {
     if !settings.feeds.iter().any(|feed| feed.enabled) {
         return Ok(false);
     }
     // Claim the latest interval boundary to catch up if its cron wake was missed.
     // An explicit poll sets next_poll to zero, which is due at any time.
-    let interval = u32::from(settings.feed_poll_minutes.max(15)) * 60;
+    let interval = i32::from(settings.feed_poll_minutes.max(15)) * 60;
+    let interval_seconds = i64::from(interval);
+    let boundary = observed_at / interval_seconds * interval_seconds;
+    let should_claim = next_poll.is_some_and(|next| next <= boundary);
+    if let Some(observation) = nzb_core::observability::current() {
+        observation.set_rss_claim_attempted(should_claim);
+    }
+    if !should_claim {
+        return Ok(false);
+    }
+    // Recheck with D1's current clock and deadline. Concurrent wakes can share
+    // the same snapshot, but only the UPDATE winner polls the feeds.
     let due: Option<u64> = db
         .sql(
             "UPDATE feed_poll SET next_poll = (unixepoch() / 900 + 1) * 900

@@ -104,3 +104,92 @@ fn prefixes_avoid_ambiguous_files() {
     );
     assert_eq!(grouped.ambiguous, ["x.rar", "X.rar"]);
 }
+
+#[test]
+fn preserves_mixed_archive_order_and_collision_suffixes() {
+    let grouped = volumes::group(
+        vec![
+            "X.rar.part2.rar",
+            "SHOW.zip",
+            "Show.r00",
+            "ARCHIVE-0-RAR_",
+            "Z.7Z.002",
+            "x.part01.rar",
+            "É",
+            "X.r00",
+            "é.tar",
+            "archive-0-rar__.tar",
+            "ARCHIVE-0-RAR",
+            "Z.7z.001",
+            "z.7z.000",
+            "Z.7Z",
+            "show.rar",
+            "X.rar",
+            "x.RAR",
+            "x.rar.part1.rar",
+            ".rar",
+            "É.tar",
+        ],
+        |name| name,
+    );
+    let groups: Vec<_> = grouped
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.prefix.as_str(),
+                group.format,
+                group.volumes.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("archive-0-rar__", "rar", &[".rar"][..]),
+            ("archive-1-tar", "tar", &["archive-0-rar__.tar"]),
+            ("show", "rar", &["show.rar", "Show.r00"]),
+            ("archive-3-zip", "zip", &["SHOW.zip"]),
+            (
+                "archive-4-rar",
+                "rar",
+                &["x.rar.part1.rar", "X.rar.part2.rar"]
+            ),
+            ("archive-5-tar", "tar", &["É.tar"]),
+            ("é", "tar", &["é.tar"]),
+        ]
+    );
+    assert_eq!(grouped.singles, ["ARCHIVE-0-RAR_", "É", "ARCHIVE-0-RAR"]);
+    assert_eq!(
+        grouped.ambiguous,
+        [
+            ("rar", vec!["X.rar", "x.RAR", "x.part01.rar", "X.r00"]),
+            ("7z", vec!["z.7z.000", "Z.7Z", "Z.7z.001", "Z.7Z.002"]),
+        ]
+    );
+}
+
+#[test]
+fn reads_each_unambiguous_name_once() {
+    use std::cell::Cell;
+
+    let files: Vec<_> = (0..256)
+        .map(|index| format!("Group-{index:03}.zip"))
+        .chain((0..1024).map(|index| format!("Single-{index:04}.txt")))
+        .collect();
+    let reads = Cell::new(0);
+    let grouped = volumes::group(files.clone(), |name| {
+        reads.set(reads.get() + 1);
+        name
+    });
+
+    assert_eq!(grouped.groups.len(), 256);
+    for (index, group) in grouped.groups.iter().enumerate() {
+        assert_eq!(group.prefix, format!("group-{index:03}"));
+        assert_eq!(group.format, "zip");
+        assert_eq!(group.volumes, files[index..=index]);
+    }
+    assert_eq!(grouped.singles, files[256..]);
+    assert!(grouped.ambiguous.is_empty());
+    assert_eq!(reads.get(), files.len(), "filename reads");
+}

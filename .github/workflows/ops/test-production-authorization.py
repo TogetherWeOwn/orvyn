@@ -266,6 +266,12 @@ class ProductionAuthorization(unittest.TestCase):
                 self.assertIn("production-authorized", result.stderr)
                 self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES[:completed])
 
+    def test_articles_version_metadata_in_both_environments(self):
+        root = OPS.parents[2]
+        articles = tomllib.loads((root / WRITES[2]).read_text())
+        for config in (articles, articles["env"]["staging"]):
+            self.assertEqual(config["version_metadata"]["binding"], "WORKER_VERSION")
+
     def test_egress_is_private_with_traces_and_no_invocation_logs(self):
         root = OPS.parents[2]
         control, egress = (tomllib.loads((root / path).read_text()) for path in (WRITES[-1], WRITES[1]))

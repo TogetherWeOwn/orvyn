@@ -27,6 +27,7 @@ use crate::{
 
 pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
+const MANIFEST_READS_IN_FLIGHT: usize = 3;
 
 /// Paths of an archive published in the step that checks them, which bounds that step's D1
 /// queries for its outputs.
@@ -198,6 +199,7 @@ impl Pipeline {
         parity: &[Artifact],
         completed: &[String],
         job_files: &BTreeSet<String>,
+        indexes: &checks::EarlyIndexes,
     ) -> Result<Option<Option<String>>> {
         self.phase("Publishing", async |context| {
             let settings = context.settings()?;
@@ -208,6 +210,7 @@ impl Pipeline {
                 archive,
                 parity,
                 job_files,
+                indexes,
             )
             .await?
                 || (settings.output.deobfuscate
@@ -304,14 +307,7 @@ impl Pipeline {
         archive: &Archive,
         completed: &[String],
     ) -> Result<String> {
-        crate::meter::inputs_landed(
-            archive
-                .volumes
-                .iter()
-                .map(|volume| volume.landed_ms)
-                .max()
-                .flatten(),
-        );
+        crate::meter::inputs_landed(archive.last_volume_landed_ms());
         {
             let job = context
                 .db
@@ -376,10 +372,7 @@ impl Pipeline {
                 db: context.db,
                 job_id: context.id,
             };
-            let mut volumes = Vec::new();
-            for artifact in &archive.volumes {
-                volumes.push(context.open(artifact).await?);
-            }
+            let volumes = context.open_archive(archive).await?;
             let volumes = volumes.iter().collect::<Vec<_>>();
             let mut claim = |path: &str| {
                 let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
@@ -580,8 +573,12 @@ impl Pipeline {
             let mut batches = vec![singles];
             let mut files = batches[0].len();
             let mut bytes = 0;
-            for scope in scopes {
-                let batch = context.read_manifest(scope).await?;
+            // Apply the aggregate limits and resolve collisions in archive order.
+            let mut manifests = stream::iter(scopes)
+                .map(|scope| context.read_manifest(scope))
+                .buffered(MANIFEST_READS_IN_FLIGHT);
+            while let Some(batch) = manifests.next().await {
+                let batch = batch?;
                 files += batch.len();
                 bytes += batch
                     .iter()
@@ -1056,10 +1053,7 @@ async fn static_paths(
     policy: &Policy,
     archive: &Archive,
 ) -> Result<Option<usize>> {
-    let mut volumes = Vec::new();
-    for artifact in &archive.volumes {
-        volumes.push(context.open(artifact).await?);
-    }
+    let volumes = context.open_archive(archive).await?;
     let volumes = volumes.iter().collect::<Vec<_>>();
     let Ok(paths) = nzb_unpack::catalog_paths(&context.store, &volumes, &context.cancel).await
     else {

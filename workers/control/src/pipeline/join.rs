@@ -43,6 +43,7 @@ impl Pipeline {
             let scope = format!("{}-joined", context.id);
             let mut stage = context.fresh(&journal, &scope).await?;
             for ((name, _), mut group) in candidates {
+                let transport_stream = is_ts(&name);
                 if group.len() < 2 {
                     continue;
                 }
@@ -63,22 +64,12 @@ impl Pipeline {
                         return Err(error("Numbered parts exceed the range-read budget"));
                     }
                     let staged = context.open(file).await?;
-                    if is_ts(&name) {
-                        let bytes = context
-                            .store
-                            .read_range(staged.key(), 0, file.bytes.min(TS_PACKET * 2) as usize)
-                            .await
-                            .map_err(storage_error)?;
-                        if !file.bytes.is_multiple_of(TS_PACKET)
-                            || bytes
-                                .chunks(TS_PACKET as usize)
-                                .any(|packet| packet[0] != 0x47)
-                            || bytes.is_empty()
-                        {
-                            return Err(error(format!(
-                                "Invalid MPEG transport stream part for {name}"
-                            )));
-                        }
+                    if transport_stream
+                        && (file.bytes == 0 || !file.bytes.is_multiple_of(TS_PACKET))
+                    {
+                        return Err(error(format!(
+                            "Invalid MPEG transport stream part for {name}"
+                        )));
                     }
                     if !file.complete || file.bytes == 0 {
                         return Err(error(format!("Incomplete numbered part for {name}")));
@@ -100,6 +91,19 @@ impl Pipeline {
                             .store
                             .read_range(input.key(), offset, length)
                             .await?;
+                        // Validate the same prefix as before, using the bytes about to be staged.
+                        if transport_stream
+                            && offset == 0
+                            && bytes
+                                .chunks(TS_PACKET as usize)
+                                .take(2)
+                                .any(|packet| packet[0] != 0x47)
+                        {
+                            return Err(StorageError::Backend {
+                                operation: "validate MPEG transport stream",
+                                message: "invalid sync byte".into(),
+                            });
+                        }
                         let mut offset = offset + length as u64;
                         if offset == input.bytes() {
                             index += 1;

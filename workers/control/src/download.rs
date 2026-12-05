@@ -257,6 +257,17 @@ impl RawEnvelope {
             counters: None,
         }
     }
+
+    fn outcome(&self) -> observability::ArticleBatchOutcome {
+        let count = self.batch.articles.len();
+        // A failed pipeline can leave several article positions unresolved.
+        // The server counters count the failure once and can include QUIT errors.
+        observability::ArticleBatchOutcome {
+            missing: (self.counters.articles_missing as usize).min(count),
+            provider_errors: self.batch.errors.len().min(count),
+            rejected_yenc: 0,
+        }
+    }
 }
 
 // This handler is exported by a service-only Worker with no public route.
@@ -342,13 +353,16 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
 }
 
 async fn decode_batch(
+    env: &Env,
     payload: &mut BatchBody,
     count: usize,
+    stat: bool,
 ) -> Result<(Envelope<ArticleMeta>, Vec<Vec<u8>>, ServerCounters)> {
     let raw = payload.header::<RawEnvelope>().await?;
     if raw.batch.articles.len() != count {
         return Err(error("invalid raw article count"));
     }
+    let mut outcome = raw.outcome();
     let mut envelope = raw.decoded();
     let mut counters = raw.counters;
     let mut output = Vec::new();
@@ -361,10 +375,16 @@ async fn decode_batch(
                 counters.articles_ok += 1;
             } else {
                 counters.errors += 1;
+                outcome.rejected_yenc += 1;
             }
         }
     }
     payload.finish().await?;
+    // The provider observes STAT results and decodes the usual BODY response.
+    // For raw BODY frames, only the consumer knows which bodies were rejected.
+    if !stat {
+        observability::article_batch_outcome(env, outcome);
+    }
     Ok((envelope, output, counters))
 }
 
@@ -482,7 +502,7 @@ fn provider(settings: &config::ArticleSettings, index: usize) -> Result<&config:
         .ok_or_else(|| error("no such provider"))
 }
 
-#[cfg_attr(feature = "articles-worker", durable_object)]
+#[cfg_attr(feature = "articles-worker", durable_object(alarm))]
 pub struct ProviderConnections {
     state: State,
     env: Env,
@@ -545,15 +565,13 @@ impl ProviderConnections {
         }
         let batch = parse_batch(&bounded(request.stream()?, MAX_METADATA).await?)?;
         let db = Db::new(&self.env)?;
-        let (snapshot, current) = futures_util::try_join!(
-            config::ArticleSettings::snapshot(
-                &self.env,
-                &db,
-                &batch.job,
-                batch.snapshot.as_deref()
-            ),
-            config::ArticleSettings::current(&self.env, &db),
-        )?;
+        let (snapshot, current) = config::ArticleSettings::for_batch(
+            &self.env,
+            &db,
+            &batch.job,
+            batch.snapshot.as_deref(),
+        )
+        .await?;
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let saved = current.saved_server(server);
@@ -777,9 +795,13 @@ impl ProviderConnections {
                     }));
             }
         }
+        let mut outcome = combined.outcome();
         if batch.stat || !snapshot.download.direct_decode {
             let mut response = encode_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
+            if batch.stat {
+                observability::article_batch_outcome(&self.env, outcome);
+            }
             return Ok(response);
         }
         // Decode where the sockets read their frames. This avoids copying all
@@ -801,6 +823,7 @@ impl ProviderConnections {
                     Some(article.body)
                 } else {
                     counters.errors += 1;
+                    outcome.rejected_yenc += 1;
                     None
                 }
             })
@@ -810,7 +833,9 @@ impl ProviderConnections {
         } else {
             record_stats(&db, server, &counters).await;
         }
-        encode_batch(&envelope, decoded, reservation)
+        let response = encode_batch(&envelope, decoded, reservation)?;
+        observability::article_batch_outcome(&self.env, outcome);
+        Ok(response)
     }
 
     async fn expire_idle(&self) -> Result<Response> {
@@ -1039,20 +1064,27 @@ impl ProviderConnections {
                             failure("Provider connection capacity is busy", 429)
                         }
                         Err(err) => {
+                            let secure_session_failed = "Could not establish a secure NNTP session";
+                            let (message, class) = match &err {
+                                ConnectError::Nntp(NntpError::Authentication(_)) => (
+                                    "Provider rejected the saved credentials",
+                                    "provider_test_authentication",
+                                ),
+                                ConnectError::Nntp(NntpError::ServerConnectionLimit(_)) => (
+                                    "Provider reported its connection limit",
+                                    "provider_test_connection_limit",
+                                ),
+                                ConnectError::Proxy(nzb_transport::Socks5Error::Tls) => {
+                                    (secure_session_failed, "provider_test_tls")
+                                }
+                                _ => (secure_session_failed, "provider_test_connection"),
+                            };
                             let reason = match err {
                                 ConnectError::Nntp(reason) => reason,
                                 _ => NntpError::Closed,
                             };
                             keys.record(&storage, &server.policy, Some(&reason)).await?;
-                            let message = match reason {
-                                NntpError::Authentication(_) => {
-                                    "Provider rejected the saved credentials"
-                                }
-                                NntpError::ServerConnectionLimit(_) => {
-                                    "Provider reported its connection limit"
-                                }
-                                _ => "Could not establish a secure NNTP session",
-                            };
+                            observability::deployed_failure(&self.env, 502, class);
                             failure(message, 502)
                         }
                     }
@@ -1480,7 +1512,19 @@ impl LaneProvider {
         index: usize,
         ids: &[&str],
     ) -> Result<BatchResult> {
-        let current = config::ArticleSettings::current(source.env, source.db).await?;
+        // The wave already checked live controls. A delayed retry can outlive that read.
+        let now = worker::Date::now().as_millis();
+        let current = match &source.controls {
+            Some(controls)
+                if now.saturating_sub(controls.checked_at) < source.control_refresh_ms() =>
+            {
+                controls.settings.clone()
+            }
+            _ => {
+                let live = source.db.live_controls().await?;
+                config::decode_cached(source.env, "live", live.sealed)?
+            }
+        };
         let server = &source.servers[index];
         let Some(live) =
             lane_provider(source.env, &current.servers).filter(|live| live.same_endpoint(server))
@@ -1654,7 +1698,8 @@ async fn fetch_batch(
     }
     let mut payload = BatchBody::new(&mut result, source.byob)?;
     let (envelope, mut bodies) = if raw {
-        let (envelope, bodies, counters) = decode_batch(&mut payload, ids.len()).await?;
+        let (envelope, bodies, counters) =
+            decode_batch(source.env, &mut payload, ids.len(), batch.stat).await?;
         if !batch.stat {
             add_stats(&source.servers[server], &counters);
         }
@@ -1752,12 +1797,12 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
     batch
 }
 
-#[derive(Clone, Copy)]
 struct DownloadControls {
     checked_at: u64,
     bandwidth: config::Bandwidth,
     available: [bool; config::MAX_SERVERS],
     quota_reached: bool,
+    settings: Rc<config::Settings>,
 }
 
 struct ArticleSource<'a> {
@@ -1765,6 +1810,7 @@ struct ArticleSource<'a> {
     env: &'a Env,
     db: &'a Db,
     id: &'a str,
+    attempt: u32,
     posted_at: u64,
     servers: &'a [config::Server],
     policy: &'a config::DownloadPolicy,
@@ -1775,7 +1821,7 @@ struct ArticleSource<'a> {
     /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
     local: Option<LaneProvider>,
-    /// Controls read with the phase, used for the first check.
+    /// Controls read with the phase or the latest rate and progress sample.
     seed: Option<crate::db::LiveControls>,
     /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
     /// its share so the job as a whole stays within the configured limits.
@@ -1815,7 +1861,7 @@ impl ArticleSource<'_> {
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
     }
 
-    async fn refresh_controls(&mut self) -> nzb_storage::Result<DownloadControls> {
+    async fn refresh_controls(&mut self) -> nzb_storage::Result<&DownloadControls> {
         let now = worker::Date::now().as_millis();
         let live = match self.seed.take() {
             Some(seed) if now.saturating_sub(seed.read_at) < self.control_refresh_ms() => seed,
@@ -1844,22 +1890,23 @@ impl ArticleSource<'_> {
             .await
             .map_err(|_| download_error("could not read provider transfer quotas"))?;
         let state = DownloadControls {
-            checked_at: now,
+            checked_at: live.read_at,
             bandwidth,
             available,
             quota_reached,
+            settings,
         };
-        self.controls = Some(state);
-        Ok(state)
+        Ok(self.controls.insert(state))
     }
 
     async fn controls(&mut self) -> nzb_storage::Result<(u32, [bool; config::MAX_SERVERS])> {
+        let share = self.share;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
             let now = worker::Date::now().as_millis();
-            let state = match self.controls {
+            let state = match &self.controls {
                 Some(state) if now.saturating_sub(state.checked_at) < self.control_refresh_ms() => {
                     state
                 }
@@ -1867,12 +1914,12 @@ impl ArticleSource<'_> {
             };
             if !state.quota_reached && !state.bandwidth.paused && state.available.contains(&true) {
                 return Ok((
-                    shared_limit(state.bandwidth.bytes_per_second, self.share),
+                    shared_limit(state.bandwidth.bytes_per_second, share),
                     state.available,
                 ));
             }
-            self.wait(if state.quota_reached { 15_000 } else { 5_000 })
-                .await?;
+            let wait = if state.quota_reached { 15_000 } else { 5_000 };
+            self.wait(wait).await?;
         }
     }
 
@@ -2151,10 +2198,14 @@ impl ArticleSource<'_> {
                 // Lanes download at about the same rate, so one lane's sample scales to the job.
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
-                self.db
-                    .download_sample(self.id, progress, rate)
+                if let Some(live) = self
+                    .db
+                    .sample_download_controls(self.id, self.attempt, progress, rate, now)
                     .await
-                    .map_err(|_| download_error("could not record download progress"))?;
+                    .map_err(|_| download_error("could not record download progress"))?
+                {
+                    self.seed = Some(live);
+                }
             }
             if delay == 0 {
                 return Ok(());
@@ -2459,6 +2510,7 @@ impl<'a> ArticleSource<'a> {
             env,
             db: context.db,
             id: context.id,
+            attempt: context.attempt(),
             posted_at,
             servers: &settings.servers,
             policy: &settings.download,

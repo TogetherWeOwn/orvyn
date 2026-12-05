@@ -11,6 +11,7 @@ use futures_util::{
     future::{select, Either},
     StreamExt, TryStreamExt,
 };
+use nzb_core::observability::{self, Par2RecoveryDispatch};
 use nzb_index::NzbDocument;
 use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, FileNames, RecoverySet};
 use nzb_storage::{
@@ -23,13 +24,13 @@ use nzb_storage::{
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "archive-worker")]
 use wasm_bindgen::prelude::*;
-use worker::{Delay, Env, Result};
+use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
-    runtime::{step, step_with_timeout, WorkflowStep},
+    runtime::{step, step_with_timeout, step_with_timeout_and_attempt, WorkflowStep},
     staging,
 };
 
@@ -81,7 +82,7 @@ const STEP_D1_BUDGET: u32 = 400;
 /// File probes in flight while verification sorts parity from data, below
 /// the runtime's six open connections per invocation.
 const PROBES_IN_FLIGHT: usize = 6;
-/// Archives a job may publish early; each one reads the job's PAR2 indexes again.
+/// Archives a job may publish early, each in its own Workflow step.
 const MAX_EARLY_ARCHIVES: usize = 32;
 /// Volumes of a lone archive whose paths are checked in its publication step, which bounds
 /// the catalog's D1 queries added to that step.
@@ -114,6 +115,24 @@ struct PartReceipt {
     /// receipt journaled before part CRCs were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<Vec<u32>>,
+    /// Identity returned by the single put that wrote this receipt's bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    single_put: Option<StagedGeneration>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StagedGeneration {
+    etag: String,
+    version: String,
+}
+
+impl From<worker::Object> for StagedGeneration {
+    fn from(object: worker::Object) -> Self {
+        Self {
+            etag: object.etag(),
+            version: object.version(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -259,8 +278,7 @@ struct Artifact {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
-    /// CRC-32 of each `PART_SIZE` slice of a complete download and the ETag of the object
-    /// they describe, so stored archive members can be checked without reading them back.
+    /// CRC-32 of each `PART_SIZE` slice of a complete download and its staged object identity.
     /// Absent for repaired or adopted files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<compose::PartCrcs>,
@@ -337,8 +355,8 @@ pub struct Outcome {
     pub discard: bool,
     #[serde(default)]
     pub nested_jobs: u8,
-    #[serde(default)]
-    pub repair_failure: Option<failed::RepairFailure>,
+    #[serde(default, rename = "repair_failure")]
+    pub failure: Option<failed::OutcomeFailure>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -402,6 +420,10 @@ pub struct Phase<'a> {
 }
 
 impl Phase<'_> {
+    pub(crate) fn attempt(&self) -> u32 {
+        self.job.attempt
+    }
+
     /// The job's configuration snapshot, read when the phase started. A job's
     /// snapshot does not change while it holds the queue slot.
     pub fn settings(&self) -> Result<config::Settings> {
@@ -456,6 +478,24 @@ impl Phase<'_> {
             Some(staged) => staged.map_err(storage_error),
             None => self.open(artifact).await,
         }
+    }
+
+    /// Validate the archive's staged keys in batches, preserving volume order.
+    async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
+        let scopes = StagedScopes::load(
+            &self.journal(),
+            archive
+                .volumes
+                .iter()
+                .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
+        )
+        .await
+        .map_err(storage_error)?;
+        let mut volumes = Vec::with_capacity(archive.volumes.len());
+        for artifact in &archive.volumes {
+            volumes.push(self.open_from(&scopes, artifact).await?);
+        }
+        Ok(volumes)
     }
 
     async fn index(&self) -> Result<NzbDocument> {
@@ -558,7 +598,7 @@ impl Pipeline {
             id: &self.id,
             job: &active,
             grab_index: active.grab_index_key.as_deref(),
-            file_order: crate::queue_files::selection(&active)?,
+            file_order: crate::queue_files::selection(active.file_order.as_deref())?,
             cancel: CancellationToken::new(),
             store: R2Store(self.env.bucket("STAGING")?),
             env: &self.env,
@@ -769,7 +809,14 @@ impl Pipeline {
                 }
                 let received = file.cursor.received;
                 let artifact = self
-                    .commit_download(context, &nzb, index, scope, &file, prior + bytes)
+                    .commit_download(
+                        context,
+                        &nzb,
+                        index,
+                        scope,
+                        (&file, part.single_put),
+                        prior + bytes,
+                    )
                     .await?;
                 // Direct Unpack and early publication may start on this file while the step
                 // continues. A replayed step signals the same file again from its receipt.
@@ -876,7 +923,9 @@ impl Pipeline {
         let upload = context.store.begin(&key).await.map_err(storage_error)?;
         if let Err(err) = journal.track(&key, Some(&upload)).await {
             // Cleanup reads the journal, which lacks this ID.
-            let _ = context.store.abort(&key, &upload).await;
+            if context.store.abort(&key, &upload).await.is_err() {
+                nzb_core::observability::note("staging_multipart_abort_failed");
+            }
             return Err(storage_error(err));
         }
         Ok(upload)
@@ -925,8 +974,6 @@ impl Pipeline {
             .get(number)
             .ok_or_else(|| error("missing indexed file"))?;
         let file_id = context.file_id(number);
-        // Part CRCs serve only composed publication, so they cost nothing while it is off.
-        let record_crcs = compose::switched_on(&self.env);
         let stored =
             stored.filter(|stored| stored.upload == upload.as_str() && stored.first == parts.start);
         let (mut part, mut receipt) = if let Some(stored) = stored {
@@ -944,7 +991,8 @@ impl Pipeline {
                     next_etags: Vec::new(),
                     done: false,
                     digest,
-                    crcs: record_crcs.then(Vec::new),
+                    crcs: Some(Vec::new()),
+                    single_put: None,
                 },
             )
         };
@@ -991,9 +1039,12 @@ impl Pipeline {
             let damaged = download_only && download.cursor.partial;
             let (cursor, digest) = download.checkpoint();
             let done = eof || damaged;
-            // Hashed while the bytes are in memory, so a stored archive member spanning this
-            // part can later be checked without reading it back.
-            let crc = (record_crcs && !body.is_empty()).then(|| crc32fast::hash(&body));
+            let last =
+                done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
+            // Hash complete bytes before handing them to R2. Legacy receipts never gain
+            // a partial list of CRCs on resume.
+            let crc = (receipt.crcs.is_some() && !cursor.partial && !body.is_empty())
+                .then(|| crc32fast::hash(&body));
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
@@ -1005,7 +1056,8 @@ impl Pipeline {
                     // no multipart upload, so none is opened before its articles arrive.
                     let body = if damaged { Vec::new() } else { body };
                     let bytes = body.len() as u64;
-                    context.store.put(&key, body).await.map_err(storage_error)?;
+                    let object = context.store.put(&key, body).await.map_err(storage_error)?;
+                    receipt.single_put = Some(object.into());
                     crate::meter::processed(bytes);
                     None
                 } else if body.is_empty() || damaged {
@@ -1054,14 +1106,14 @@ impl Pipeline {
                     .file_progress(
                         &self.id,
                         &progress,
-                        prior + receipt.cursor.received,
+                        last.then_some(prior + receipt.cursor.received),
                         &journal,
                     )
                     .await
             };
             // A long transfer yields its file at a journaled part once the invocation nears its
             // D1 query limit; the next step resumes it.
-            if done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET {
+            if last {
                 commit.await?;
                 break;
             }
@@ -1090,7 +1142,7 @@ impl Pipeline {
         index: &NzbDocument,
         number: usize,
         scope: String,
-        file: &OpenFile,
+        (file, single_put): (&OpenFile, Option<StagedGeneration>),
         progress: u64,
     ) -> Result<Artifact> {
         let cursor = &file.cursor;
@@ -1101,9 +1153,9 @@ impl Pipeline {
         let single = file.upload.is_empty();
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
-        // The ETag returned by the completion that wrote these bytes, which ties the part CRCs
-        // to them. A file staged by a single put, or completed by an earlier attempt, has none.
-        let mut etag = None;
+        // Only a write response can bind CRCs to an object. A HEAD after an already
+        // completed multipart upload can confirm its size but cannot supply that binding.
+        let mut generation = single_put;
         if single {
             match context.store.0.head(&key).await? {
                 Some(object) if object.size() == cursor.offset => {
@@ -1144,12 +1196,13 @@ impl Pipeline {
             // Completing first replaces any object an earlier attempt's single put left at the
             // key, even one of the same size. Only an upload this job already completed fails,
             // and its object must then match the checkpoint.
-            etag = context
+            generation = context
                 .store
                 .complete_if_open(&key, &file.upload, &parts)
                 .await
-                .map_err(storage_error)?;
-            if etag.is_none() {
+                .map_err(storage_error)?
+                .map(StagedGeneration::from);
+            if generation.is_none() {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
@@ -1192,14 +1245,18 @@ impl Pipeline {
                 .clone()
                 .filter(|_| complete)
                 .map(checks::DigestCheckpoint::finish),
-            crcs: etag
+            crcs: generation
                 .zip(file.crcs.clone())
                 .filter(|(_, parts)| {
                     complete
                         && parts.len() as u64
                             == cursor.offset.div_ceil(nzb_storage::PART_SIZE as u64)
                 })
-                .map(|(etag, parts)| compose::PartCrcs { etag, parts }),
+                .map(|(generation, parts)| compose::PartCrcs {
+                    etag: generation.etag,
+                    version: Some(generation.version),
+                    parts,
+                }),
             landed_ms: Some(landed),
         })
     }
@@ -1961,6 +2018,7 @@ impl PipelineRunner {
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
         let context = Observation::job("control", &id, "download pipeline");
+        context.start();
         let pipeline = Pipeline {
             env: env.clone(),
             id: id.clone(),
@@ -1984,9 +2042,31 @@ impl PipelineRunner {
                 let message = if let Some(reference) = reference {
                     format!("[{reference}] {safe}")
                 } else {
-                    context.failure("pipeline_failed");
+                    context.failure(crate::failure::cause(&safe).unwrap_or("pipeline_failed"));
                     context.reference().failure(&safe)
                 };
+                // A definitive input or recovery failure is a job outcome. The
+                // Workflow runtime should reserve exceptions for execution failures.
+                if matches!(
+                    crate::failure::cause(&safe),
+                    Some(
+                        "completion_threshold"
+                            | "recovery_disabled"
+                            | "no_recovery_data"
+                            | "insufficient_recovery"
+                            | "uncovered_damage"
+                            | "repair_checksum"
+                    )
+                ) {
+                    let outcome = Outcome {
+                        failure: Some(failed::OutcomeFailure {
+                            message,
+                            retained: false,
+                        }),
+                        ..Outcome::default()
+                    };
+                    return serde_wasm_bindgen::to_value(&outcome).map_err(Into::into);
+                }
                 Err(worker::js_sys::Error::new(&message).into())
             }
         }
@@ -2012,7 +2092,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         hold: None,
         discard: false,
         nested_jobs: 0,
-        repair_failure: None,
+        failure: None,
     };
     let db = Db::new(&pipeline.env)?;
     let pp = db
@@ -2179,6 +2259,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             &mut state,
             Batch {
                 order: &primary,
+                recovery: None,
                 concurrent: !plans_empty && policy.direct_unpack_concurrency > 1,
                 early_recovery: early_recovery
                     && policy.fast_fail
@@ -2192,7 +2273,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         )
         .await;
         ready.finish();
-        db.download_sample(&pipeline.id, 0, 0).await?;
+        db.clear_download_rate(&pipeline.id).await?;
         let downloaded = result?;
         let verified = if let Some(plan) = overlap_plan.as_ref().filter(|_| downloaded) {
             let verified = verify_step(
@@ -2429,6 +2510,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 &mut state,
                 Batch {
                     order: &batch,
+                    recovery: Some(Par2RecoveryDispatch {
+                        round: round + 1,
+                        requested_blocks: blocks,
+                        selected_volumes: batch.len(),
+                    }),
                     concurrent: false,
                     early_recovery: false,
                     abort_download_only: false,
@@ -2441,7 +2527,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             {
                 return Ok(cancelled);
             }
-            db.download_sample(&pipeline.id, 0, 0).await?;
+            db.clear_download_rate(&pipeline.id).await?;
             round += 1;
         }
     };
@@ -2771,12 +2857,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     // When each extracted archive's last volume landed, for the first-file lag.
     let mut scope_landed = Vec::with_capacity(archives.len());
     for (position, archive) in archives.into_iter().enumerate() {
-        let landed = archive
-            .volumes
-            .iter()
-            .map(|volume| volume.landed_ms)
-            .max()
-            .flatten();
+        let landed = archive.last_volume_landed_ms();
         if let Some((_, scope)) = extracted
             .iter()
             .find(|(candidate, _)| candidate == &archive)
@@ -2985,7 +3066,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         hold: None,
         discard: false,
         nested_jobs: 0,
-        repair_failure: None,
+        failure: None,
     })
 }
 
@@ -3137,6 +3218,7 @@ struct DownloadState {
 
 struct Batch<'a> {
     order: &'a [usize],
+    recovery: Option<Par2RecoveryDispatch>,
     concurrent: bool,
     early_recovery: bool,
     abort_download_only: bool,
@@ -3190,6 +3272,7 @@ async fn download_batch(
     let mut check_after = 0u64;
     let Batch {
         order,
+        mut recovery,
         concurrent,
         early_recovery,
         abort_download_only,
@@ -3257,14 +3340,25 @@ async fn download_batch(
             };
             request.lanes(lanes, files)
         });
-        let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
+        // The first download checkpoint owns the dispatch event. Workflow replays
+        // skip its callback and download retries carry a later attempt number.
+        let recovery = recovery.take();
+        let Some(receipt) = step_with_timeout_and_attempt(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
             let proof_slots = proof_slots.clone();
-            move || {
+            move |first_attempt| {
                 let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
                 let lane_requests = lane_requests.clone();
                 let proof_slots = proof_slots.clone();
                 async move {
+                    if let Some(dispatch) = recovery.filter(|_| first_attempt) {
+                        let tag = pipeline
+                            .env
+                            .get_binding::<WorkerVersionMetadata>("WORKER_VERSION")
+                            .ok()
+                            .map(|version| version.tag());
+                        observability::par2_recovery_dispatch(dispatch, tag.as_deref());
+                    }
                     // A speed limit or pause keeps the step serial, so waves stay paced.
                     let paced = match &lane_requests {
                         Some(_) => download::paced(&pipeline.env, &Db::new(&pipeline.env)?).await?,
@@ -3728,6 +3822,16 @@ struct Archive {
     prefix: String,
     format: String,
     volumes: Vec<Artifact>,
+}
+
+impl Archive {
+    fn last_volume_landed_ms(&self) -> Option<u64> {
+        let mut landed = None;
+        for volume in &self.volumes {
+            landed = landed.max(Some(volume.landed_ms?));
+        }
+        landed
+    }
 }
 
 /// Groups archive volumes. Files that claim another file's volume stay single.

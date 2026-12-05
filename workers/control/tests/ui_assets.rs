@@ -18,7 +18,12 @@ fn short_hash(text: &str) -> String {
 
 #[test]
 fn fingerprints_follow_asset_content() {
-    for asset in [Asset::Script, Asset::Stylesheet, Asset::SpanishCatalog] {
+    for asset in [
+        Asset::Script,
+        Asset::Settings,
+        Asset::Stylesheet,
+        Asset::SpanishCatalog,
+    ] {
         assert_eq!(asset.fingerprint(), short_hash(asset.body()));
     }
     assert_eq!(Asset::SpanishCatalog.body(), SPANISH_CATALOG);
@@ -27,12 +32,14 @@ fn fingerprints_follow_asset_content() {
 #[test]
 fn current_fingerprints_are_immutable() {
     let script = format!("/app.{}.js", Asset::Script.fingerprint());
+    let settings = format!("/settings.{}.js", Asset::Settings.fingerprint());
     let stylesheet = format!("/app.{}.css", Asset::Stylesheet.fingerprint());
     let catalog = format!(
         "/translations/es.{}.json",
         Asset::SpanishCatalog.fingerprint()
     );
     assert_eq!(route(&script), Some((Asset::Script, IMMUTABLE)));
+    assert_eq!(route(&settings), Some((Asset::Settings, IMMUTABLE)));
     assert_eq!(route(&stylesheet), Some((Asset::Stylesheet, IMMUTABLE)));
     assert_eq!(route(&catalog), Some((Asset::SpanishCatalog, IMMUTABLE)));
     assert_eq!(
@@ -40,6 +47,7 @@ fn current_fingerprints_are_immutable() {
         "text/javascript; charset=utf-8"
     );
     assert_eq!(Asset::Stylesheet.content_type(), "text/css; charset=utf-8");
+    assert_eq!(Asset::Settings.content_type(), Asset::Script.content_type());
     assert_eq!(
         Asset::SpanishCatalog.content_type(),
         "application/json; charset=utf-8"
@@ -110,6 +118,10 @@ fn page_references_current_fingerprints() {
     assert!(page.contains(&format!(
         r#"data-catalog-hash="{}""#,
         Asset::SpanishCatalog.fingerprint()
+    )));
+    assert!(page.contains(&format!(
+        r#"data-settings-hash="{}""#,
+        Asset::Settings.fingerprint()
     )));
     assert!(page.contains("<title>Fixture &lt;Worker&gt;</title>"));
     assert!(!page.contains("{{"));

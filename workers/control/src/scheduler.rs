@@ -121,14 +121,18 @@ pub struct State {
 }
 
 pub async fn state(db: &Db) -> Result<State> {
+    state_statement(db)
+        .first(None)
+        .await?
+        .ok_or_else(|| error("missing queue controls"))
+}
+
+pub(crate) fn state_statement(db: &Db) -> D1PreparedStatement {
     db.prepare(
         "SELECT scheduled_minute, schedule_revision_minute,
                 post_processing_paused, quota_enabled, settings_locked
          FROM queue_control WHERE id = 1",
     )
-    .first(None)
-    .await?
-    .ok_or_else(|| error("missing queue controls"))
 }
 
 pub async fn post_processing_paused(db: &Db) -> Result<bool> {
@@ -232,21 +236,27 @@ pub async fn save(
         != 0)
 }
 
-/// Applies due scheduled actions. Returns the delay until the next action and
-/// whether any action was applied in this call.
-pub async fn run(
+#[derive(Default)]
+pub(crate) struct RunOutcome {
+    pub wait: Option<u64>,
+    pub changed: bool,
+    pub feed_poll_requested: bool,
+}
+
+/// Applies due scheduled actions and reports their effects on the queue snapshot.
+pub(crate) async fn run(
     db: &Db,
     env: &Env,
     now: u64,
     settings: &mut Settings,
     sealed: Option<String>,
-) -> Result<(Option<u64>, bool)> {
+) -> Result<RunOutcome> {
+    let mut outcome = RunOutcome::default();
     let Some(mut sealed) =
         sealed.filter(|_| settings.scheduled_actions.iter().any(|rule| rule.enabled))
     else {
-        return Ok((None, false));
+        return Ok(outcome);
     };
-    let mut applied = false;
     let state = state(db).await?;
     let mut cursor = state.scheduled_minute;
     let minute = now / MINUTE_MS;
@@ -261,7 +271,8 @@ pub async fn run(
         .min()
     {
         if due > minute {
-            return Ok((Some(due * MINUTE_MS - now), applied));
+            outcome.wait = Some(due * MINUTE_MS - now);
+            return Ok(outcome);
         }
         let actions: Vec<_> = settings
             .scheduled_actions
@@ -270,16 +281,20 @@ pub async fn run(
             .map(|rule| rule.action.clone())
             .collect();
         let next = apply(db, env, settings, &sealed, cursor, due, &actions).await?;
-        applied = true;
+        // A losing batch also invalidates the probe: another invocation may
+        // have applied the action or changed settings since it was read.
+        outcome.changed = true;
         let Some(next) = next else {
             *settings = config::current(env, db).await?;
-            return Ok((Some(100), true));
+            outcome.wait = Some(100);
+            return Ok(outcome);
         };
+        outcome.feed_poll_requested |= actions.contains(&Action::PollFeeds);
         sealed = next;
         cursor = due as i64;
         from = due + 1;
     }
-    Ok((None, applied))
+    Ok(outcome)
 }
 
 async fn apply(

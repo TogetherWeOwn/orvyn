@@ -3,7 +3,35 @@
 #[path = "../src/failure.rs"]
 mod failure;
 
-use failure::{safe_failure, storage_limit};
+use failure::{cause, safe_failure, storage_limit, ProofFixture};
+
+#[test]
+fn proof_tags_are_explicit_and_bounded() {
+    for tag in ["damaged", "cancel"] {
+        let fixture = ProofFixture::parse(tag).unwrap();
+        assert_eq!(fixture.as_str(), tag);
+        assert_eq!(serde_json::to_value(fixture).unwrap(), tag);
+    }
+    assert!(ProofFixture::parse("damaged archive").is_none());
+}
+
+#[test]
+fn terminal_causes_survive_sanitizing_and_correlation() {
+    for (message, class) in [
+        ("Error: Worker exceeded CPU time limit.", Some("cpu_limit")),
+        ("Workflow terminated", Some("workflow_terminated")),
+        ("Post-processing cancelled", Some("user_cancelled")),
+        (
+            "Insufficient PAR2 recovery: 15 missing or damaged blocks, 0 recovery blocks available",
+            Some("insufficient_recovery"),
+        ),
+        ("archive title with a password", None),
+    ] {
+        let message = safe_failure(message);
+        let reference = nzb_core::observability::Reference::job("job").step("verify");
+        assert_eq!(cause(&reference.failure(&message)), class);
+    }
+}
 
 #[test]
 fn storage_limit_failures_stay_detectable_after_sanitising() {

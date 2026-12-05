@@ -4,6 +4,7 @@ use std::{
 };
 
 use futures_util::{stream, StreamExt};
+use nzb_core::observability;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::{form_urlencoded::Serializer, Url};
@@ -245,11 +246,32 @@ async fn search_all<'a>(
     query: &Search,
 ) -> Vec<(&'a Indexer, Result<(Vec<FeedItem>, u64)>)> {
     let http = outbound::Client::new(env, settings);
-    stream::iter(settings.indexers.iter().filter(|indexer| indexer.enabled))
-        .map(|indexer| async move { (indexer, search(http, indexer, query).await) })
-        .buffered(3)
+    let enabled = settings.indexers.iter().filter(|indexer| indexer.enabled);
+    let mut results: Vec<_> = stream::iter(enabled.enumerate())
+        .map(|(position, indexer)| async move {
+            (position, indexer, search(http, indexer, query).await)
+        })
+        .buffer_unordered(3)
         .collect()
-        .await
+        .await;
+    let failed = results
+        .iter()
+        .filter(|(_, _, result)| result.is_err())
+        .count();
+    if failed > 0 {
+        if let Some(context) = observability::current() {
+            context.set_application_error_class(if failed == results.len() {
+                "indexer_search_failed"
+            } else {
+                "indexer_search_partial_failure"
+            });
+        }
+    }
+    results.sort_unstable_by_key(|(position, _, _)| *position);
+    results
+        .into_iter()
+        .map(|(_, indexer, result)| (indexer, result))
+        .collect()
 }
 
 async fn download(

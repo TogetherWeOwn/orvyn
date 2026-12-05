@@ -18,12 +18,14 @@ use crate::{
         Kind, Message,
     },
     pipeline::Hold,
-    runtime::Workflow,
+    runtime::{LaunchFailure, Workflow},
     staging::{self, index_key},
 };
 use nzb_storage::CleanupJournal;
 
 pub const ID_PREFIX: &str = "job-";
+const COMMAND_PATH: &str = "/commands";
+const PRIORITY_BATCH_PATH: &str = "/commands/priority";
 
 #[derive(Serialize, Deserialize)]
 pub struct NewJob {
@@ -40,6 +42,8 @@ pub struct NewJob {
     pub sealed_password: Option<String>,
     #[serde(default = "default_post_processing")]
     pub post_processing: u8,
+    #[serde(default)]
+    pub proof_fixture: Option<crate::failure::ProofFixture>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +70,8 @@ pub enum Command {
         id: String,
         name: String,
         sealed: String,
+        #[serde(default)]
+        proof_fixture: Option<crate::failure::ProofFixture>,
     },
     TimedPause {
         minutes: u32,
@@ -111,6 +117,10 @@ pub enum Command {
         id: String,
         priority: i32,
     },
+    PriorityBatch {
+        ids: Vec<String>,
+        priority: i32,
+    },
     Rename {
         id: String,
         name: String,
@@ -142,6 +152,12 @@ pub enum Command {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PriorityResult {
+    pub ids: Vec<String>,
+    pub position: Option<u32>,
+}
+
 /// Polls only the Workflow status while a pipeline that announced its exit has not settled.
 const SETTLE_WINDOW_MS: u64 = 30_000;
 const SETTLE_FAST_MS: u64 = 2_000;
@@ -149,7 +165,24 @@ const SETTLE_FAST_MS: u64 = 2_000;
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
 
-fn instance_id(job: &Job) -> String {
+enum WorkflowSyncFailure {
+    Launch(LaunchFailure),
+    Sync,
+}
+
+impl From<LaunchFailure> for WorkflowSyncFailure {
+    fn from(failure: LaunchFailure) -> Self {
+        Self::Launch(failure)
+    }
+}
+
+impl From<worker::Error> for WorkflowSyncFailure {
+    fn from(_: worker::Error) -> Self {
+        Self::Sync
+    }
+}
+
+pub(crate) fn instance_id(job: &Job) -> String {
     if job.attempt == 0 {
         job.id.clone()
     } else {
@@ -190,8 +223,8 @@ impl worker::DurableObject for QueueCoordinator {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let route = if req.path() == "/commands" {
-            "/commands"
+        let route = if matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH) {
+            COMMAND_PATH
         } else {
             "unknown"
         };
@@ -208,7 +241,9 @@ impl worker::DurableObject for QueueCoordinator {
 impl QueueCoordinator {
     #[cfg(not(feature = "articles-worker"))]
     async fn serve(&self, req: &mut Request) -> Result<Response> {
-        if req.method() != Method::Post || req.path() != "/commands" {
+        if req.method() != Method::Post
+            || !matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH)
+        {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
@@ -225,11 +260,11 @@ impl QueueCoordinator {
                 link_job(&id, accepted);
                 accepted
             }
-            Command::Grab { id, name, sealed } => {
+            Command::Grab { id, name, sealed, proof_fixture } => {
                 let accepted = changed(db.sql(
-                    "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload)
-                 VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?)",
-                &[id.as_str().into(), name.into(), sealed.into()],
+                    "INSERT INTO jobs (id, name, category, priority, bytes, state, phase, grab_payload, proof_fixture)
+                 VALUES (?, ?, 'default', 0, 0, 'ingesting', 'Fetching NZB', ?, ?)",
+                &[id.as_str().into(), name.into(), sealed.into(), fixture_binding(proof_fixture)],
                 )?.run().await?)?;
                 link_job(&id, accepted);
                 accepted
@@ -341,14 +376,13 @@ impl QueueCoordinator {
                         AND object_key = '_staging/' || jobs.id || ?3)",
                 &[category.into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
             )?.run().await?)?,
-            Command::Priority { id, priority } => changed(db.sql(
-                "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
-                 WHEN ?1 = -2 THEN 'paused'
-                 WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
-                 ELSE state END WHERE id = ?2 AND state IN ('queued', 'paused', 'active') AND hidden = 0
-                 AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate')",
-                &[priority.into(), id.into()],
-            )?.run().await?)?,
+            // Older Control invocations can still send the single-job command during a deploy.
+            Command::Priority { id, priority } => !set_priority(&db, vec![id], priority).await?.ids.is_empty(),
+            Command::PriorityBatch { ids, priority } => {
+                let result = set_priority(&db, ids, priority).await?;
+                self.wake(Duration::from_millis(100)).await?;
+                return Response::from_json(&result);
+            }
             Command::Rename { id, name, update_password, sealed_password } => changed(db.sql(
                 "UPDATE jobs SET name = ?2, sealed_password = CASE WHEN ?3 THEN ?4 ELSE sealed_password END
                  WHERE id = ?1 AND state IN ('queued', 'paused') AND hidden = 0
@@ -631,6 +665,7 @@ impl QueueCoordinator {
                         db,
                         &id,
                         lease,
+                        "grab_source_unreadable",
                         "Could not open the stored URL. Submit the source URL again.",
                     )
                     .await
@@ -649,6 +684,7 @@ impl QueueCoordinator {
                         db,
                         &id,
                         lease,
+                        "grab_source_fetch_exhausted",
                         "Could not fetch the NZB after three attempts",
                     )
                     .await;
@@ -662,11 +698,12 @@ impl QueueCoordinator {
                 return Ok(expired);
             }
         };
-        let (filename, bytes) =
-            match api::grab_index(&self.env, filename, bytes, &options.options).await {
-                Ok(index) => index,
-                Err(message) => return self.fail_grab(db, &id, lease, message).await,
-            };
+        let (filename, bytes) = match api::grab_index(&self.env, filename, bytes, &options.options)
+            .await
+        {
+            Ok(index) => index,
+            Err(message) => return self.fail_grab(db, &id, lease, "grab_failed", message).await,
+        };
         let job = match api::prepare_index(
             &self.env,
             settings,
@@ -676,7 +713,11 @@ impl QueueCoordinator {
             id.clone(),
         ) {
             Ok(job) => job,
-            Err(error) => return self.fail_grab(db, &id, lease, &error.message).await,
+            Err(error) => {
+                return self
+                    .fail_grab(db, &id, lease, "grab_failed", &error.message)
+                    .await;
+            }
         };
         let staging = self.env.bucket("STAGING")?;
         let key = staging::grab_index_key(&id, lease.0, lease.1);
@@ -687,7 +728,13 @@ impl QueueCoordinator {
             .is_err()
         {
             return self
-                .fail_grab(db, &id, lease, "Could not store the NZB. Retry the grab.")
+                .fail_grab(
+                    db,
+                    &id,
+                    lease,
+                    "grab_failed",
+                    "Could not store the NZB. Retry the grab.",
+                )
                 .await;
         }
         let media = settings.media_duplicates.intake(&job.name);
@@ -766,6 +813,7 @@ impl QueueCoordinator {
                 db,
                 &id,
                 lease,
+                "grab_failed",
                 "This download is already queued or completed",
             )
             .await?;
@@ -775,7 +823,14 @@ impl QueueCoordinator {
         Ok(expired || duplicate)
     }
 
-    async fn fail_grab(&self, db: &Db, id: &str, lease: (u32, u32), message: &str) -> Result<bool> {
+    async fn fail_grab(
+        &self,
+        db: &Db,
+        id: &str,
+        lease: (u32, u32),
+        class: &'static str,
+        message: &str,
+    ) -> Result<bool> {
         let failed = changed(db.sql(
             "UPDATE jobs SET state = 'failed', phase = 'Grab failed', failure = ?,
              finished = unixepoch(), grab_after = 0
@@ -783,7 +838,7 @@ impl QueueCoordinator {
             &[message.into(), id.into(), lease.0.into(), lease.1.into()],
         )?.run().await?)?;
         if failed {
-            observability::note("grab_failed");
+            observability::note(class);
         }
         Ok(failed)
     }
@@ -855,9 +910,9 @@ impl QueueCoordinator {
         let sealed = probe.sealed.clone();
         let mut settings = config::decode(&self.env, sealed.clone())?;
         let schedule_time = worker::Date::now().as_millis();
-        let (wait, scheduled) =
+        let schedule =
             crate::scheduler::run(db, &self.env, schedule_time, &mut settings, sealed).await?;
-        if let Some(wait) = wait {
+        if let Some(wait) = schedule.wait {
             self.wake(Duration::from_millis(
                 wait.saturating_sub(
                     worker::Date::now()
@@ -871,7 +926,7 @@ impl QueueCoordinator {
         // Each step below runs only when the probe, or an earlier step of this
         // tick, shows it has work. `touched` records job changes made by this tick;
         // applied scheduled actions can change any job or queue control.
-        let mut touched = scheduled;
+        let mut touched = schedule.changed;
         if probe.stale_intake != 0 || touched {
             touched |= changed(
                 db.prepare(
@@ -928,7 +983,7 @@ impl QueueCoordinator {
         }
         self.applied_history_limit.set(history_limit);
         // Applied scheduled actions can change the pause state and speed limit.
-        let control = if scheduled {
+        let control = if schedule.changed {
             let (paused, limit, until) =
                 futures_util::try_join!(db.paused(), db.speed_limit(), db.pause_until())?;
             (paused, limit, until)
@@ -949,7 +1004,15 @@ impl QueueCoordinator {
             false
         };
         let (polled, inbox_pending) = if media_ready {
-            let polled = integrations::poll(self, &self.env, db, &settings).await?;
+            // A scheduled poll can reset the deadline after the snapshot was read.
+            let next_poll = if schedule.feed_poll_requested {
+                Some(0)
+            } else {
+                probe.next_feed_poll
+            };
+            let polled =
+                integrations::poll(self, &self.env, db, &settings, next_poll, probe.observed_at)
+                    .await?;
             let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
                 Ok(scanned) => {
                     // A scanned page may have added jobs even when it was the last one.
@@ -970,6 +1033,14 @@ impl QueueCoordinator {
             (false, false)
         };
         touched |= polled || inbox_pending;
+        // Read the prior revision before the quota check so competing observations
+        // cannot use an older quota result to advance a newer revision.
+        let observed = events::watches_queue(&settings);
+        let observation = if observed {
+            events::QueueObservation::read(db).await
+        } else {
+            Ok(None)
+        };
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
             && crate::scheduler::quota_bytes(db, &settings).await? >= settings.monthly_quota_bytes;
@@ -986,20 +1057,16 @@ impl QueueCoordinator {
         let bandwidth = settings.bandwidth(limit, now);
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
-        let paused = manual_pause || bandwidth.paused;
-        let observed = events::watches_queue(&settings);
         let observation = async {
-            if observed {
-                if let Some(sealed) = config::sealed_current(db).await? {
-                    let busy = db.count(false, &JobFilters::default()).await? != 0;
-                    let no_providers = !settings.servers.iter().any(|server| server.enabled);
-                    let state = events::QueueState {
-                        paused,
-                        busy,
-                        quota: quota_reached,
-                        no_providers,
-                    };
-                    events::observe(db, &settings, &sealed, state).await?;
+            if let Some(snapshot) = observation? {
+                // A settings save or scheduled action can change the sealed settings
+                // mid-tick. Retry with queue controls computed from the new settings.
+                if probe.sealed.as_deref() != Some(snapshot.sealed.as_str())
+                    || !snapshot
+                        .record(db, &settings, bandwidth.paused, quota_reached)
+                        .await?
+                {
+                    self.wake(Duration::from_millis(100)).await?;
                 }
             }
             Ok::<(), worker::Error>(())
@@ -1044,18 +1111,18 @@ impl QueueCoordinator {
             let yield_slot = (ordinary_pause && !bandwidth.paused)
                 .then_some((eligible, quota_reached || servers_disabled));
             let context = Observation::job("queue", &job.id, "sync Workflow");
-            let started = job.started == 0;
             let result = observability::scope(
                 Some(context.clone()),
                 self.sync(db, job, ordinary_pause || bandwidth.paused, yield_slot),
             )
             .await;
-            if result.is_err() {
-                context.failure("workflow_sync_failed");
-            } else if started {
-                context.finish(200);
+            if let Err(failure) = result {
+                context.failure(match failure {
+                    WorkflowSyncFailure::Launch(failure) => failure.class(),
+                    WorkflowSyncFailure::Sync => "workflow_sync_failed",
+                });
+                return Err(error("Workflow synchronization failed"));
             }
-            result?;
             Ok(true)
         } else {
             if !bandwidth.paused && delay != 0 && (probe.queued != 0 || touched) {
@@ -1104,12 +1171,11 @@ impl QueueCoordinator {
         job: Job,
         paused: bool,
         yield_slot: Option<(u64, bool)>,
-    ) -> Result<()> {
-        let workflow = Workflow::new(&self.env)?;
+    ) -> std::result::Result<(), WorkflowSyncFailure> {
         let instance_id = instance_id(&job);
         let instance = if job.started == 0 {
             // Deterministic instance ID makes a retry after an ambiguous create response safe.
-            let instance = workflow.start(&self.env, &instance_id, &job.id).await?;
+            let instance = Workflow::start(&self.env, &instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
                 &[job.id.as_str().into()],
@@ -1118,9 +1184,15 @@ impl QueueCoordinator {
             .await?;
             instance
         } else {
-            workflow.instance(&instance_id).await?
+            Workflow::new(&self.env)?.instance(&instance_id).await?
         };
-        let status = instance.status().await?;
+        let status = instance.status().await.map_err(|_| {
+            if job.started == 0 {
+                LaunchFailure::Status.into()
+            } else {
+                WorkflowSyncFailure::Sync
+            }
+        })?;
         match status.status.as_str() {
             "complete" | "errored" | "terminated" => {
                 let download_bytes = status
@@ -1136,25 +1208,30 @@ impl QueueCoordinator {
                     .output
                     .as_ref()
                     .map_or(0, |outcome| outcome.nested_jobs);
-                let (output, repair_failure) = status
+                let (output, outcome_failure) = status
                     .output
-                    .map(|outcome| (outcome.output, outcome.repair_failure))
+                    .map(|outcome| (outcome.output, outcome.failure))
                     .unwrap_or_default();
                 let retained = status.status == "complete"
-                    && repair_failure
+                    && outcome_failure
                         .as_ref()
                         .is_some_and(|failure| failure.retained);
-                let failure = repair_failure
+                let failure = outcome_failure
                     .map(|failure| failure.message)
                     .or_else(|| status.error.map(|error| error.message))
-                    .and_then(|message| {
-                        let message: String = message
-                            .chars()
-                            .filter(|ch| !ch.is_control())
-                            .take(320)
-                            .collect();
-                        (!message.is_empty()).then_some(message)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or_else(|| {
+                        match status.status.as_str() {
+                            "terminated" => "Workflow terminated",
+                            "complete" => "Workflow completed without publishing output",
+                            _ => "Pipeline step failed",
+                        }
+                        .into()
                     });
+                let raw = failure.strip_prefix("Error: ").unwrap_or(&failure);
+                let reference = Reference::from_failure(raw)
+                    .unwrap_or_else(|| Reference::job(&job.id).step("download pipeline"));
+                let failure = reference.failure(&crate::failure::safe_failure(raw));
                 let nested = db.sql(
                     "WITH intake AS MATERIALIZED (
                        SELECT id, ?2 > 0 AND phase = 'Nested NZB ready' AND EXISTS (
@@ -1179,7 +1256,7 @@ impl QueueCoordinator {
                      WHEN ?1 IS NOT NULL OR ?5 IS NOT NULL OR (SELECT complete FROM nested_ready) THEN NULL
                      WHEN ?6 = 1 THEN 'Aborted because output contains an unwanted file extension'
                      WHEN ?7 > 0 THEN 'Not all nested NZBs were ready to queue'
-                     ELSE coalesce(?3, 'Pipeline failed during ' || phase) END,
+                     ELSE ?3 END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
                      cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      failed_output = CASE WHEN state <> 'cancelling' THEN ?8 ELSE 0 END,
@@ -1193,9 +1270,7 @@ impl QueueCoordinator {
                             .as_deref()
                             .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
                         job.id.as_str().into(),
-                        failure
-                            .as_deref()
-                            .map_or(worker::wasm_bindgen::JsValue::NULL, Into::into),
+                        failure.into(),
                         download_bytes.map_or(worker::wasm_bindgen::JsValue::NULL, |bytes| {
                             (bytes as f64).into()
                         }),
@@ -1462,11 +1537,13 @@ impl QueueCoordinator {
         if first_finish && !held && job.started == 1 && job.finished.is_none() {
             // The finish time in milliseconds: the stored column holds seconds, which would cut
             // up to a second from a short job's wall and its time outside steps.
+            crate::receipts::job_outcome(&self.env, &job);
             crate::receipts::finished(&self.env, db, &job, finished).await;
         }
         if first_finish && job.state == "failed" && job.finished.is_none() {
-            let reference = job.failure.as_deref().and_then(Reference::from_failure);
-            Observation::job_outcome("queue", id, "finish job", reference).failure("job_failed");
+            let cause = job.failure_message().and_then(crate::failure::cause);
+            Observation::job_outcome("queue", id, "finish job", job.failure_ref())
+                .failure(cause.unwrap_or("job_failed"));
         }
         Ok(())
     }
@@ -1569,6 +1646,8 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
 /// What the queue has to do, read in one statement at the start of a tick.
 struct Probe {
     sealed: Option<String>,
+    observed_at: i64,
+    next_feed_poll: Option<i64>,
     paused: u8,
     pause_until: Option<u64>,
     speed_limit: Option<i64>,
@@ -1588,6 +1667,8 @@ impl Probe {
         #[derive(Deserialize)]
         struct Row {
             probe_sealed: Option<String>,
+            probe_observed_at: i64,
+            probe_next_feed_poll: Option<i64>,
             probe_paused: Option<u8>,
             probe_pause_until: Option<u64>,
             probe_speed_limit: Option<i64>,
@@ -1604,6 +1685,8 @@ impl Probe {
         let result = db
             .prepare(
                 "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS probe_sealed,
+                unixepoch() AS probe_observed_at,
+                (SELECT next_poll FROM feed_poll WHERE id = 1) AS probe_next_feed_poll,
                 (SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch())
                     FROM queue_control WHERE id = 1) AS probe_paused,
                 (SELECT pause_until FROM queue_control
@@ -1637,6 +1720,8 @@ impl Probe {
         };
         Ok(Self {
             sealed: row.probe_sealed,
+            observed_at: row.probe_observed_at,
+            next_feed_poll: row.probe_next_feed_poll,
             paused: row.probe_paused.unwrap_or(0),
             pause_until: row.probe_pause_until,
             speed_limit: row.probe_speed_limit,
@@ -1895,6 +1980,7 @@ fn reservation(
     ];
     bindings.extend(media.bindings());
     bindings.extend(fence.bindings());
+    bindings.push(fixture_binding(job.proof_fixture));
     let verdict = media_duplicates::VERDICT;
     db.sql(
         &format!("WITH incoming(id, parent, media_key, media_revision, minimum_revision, action) AS
@@ -1902,8 +1988,9 @@ fn reservation(
          admission AS MATERIALIZED (SELECT incoming.*, {verdict} AS duplicate FROM incoming
              WHERE NOT ?16 OR (SELECT sealed FROM configuration WHERE id = 1) IS ?17)
          INSERT OR IGNORE INTO jobs (id, name, category, priority, bytes, state, hidden, fingerprint,
-             sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate)
-         SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate
+             sealed_password, post_processing, posted_at, nested_parent, media_key, media_revision, media_duplicate, proof_fixture)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'ingesting', 1, ?6, ?7, ?8, ?9, ?11, media_key, media_revision, duplicate,
+             CASE WHEN ?11 IS NULL THEN ?18 ELSE (SELECT proof_fixture FROM jobs WHERE id = ?11) END
          FROM admission WHERE duplicate <> 3
          AND (?11 IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id = ?11 AND running = 1
              AND phase = 'Publishing' AND state <> 'cancelling' AND nested_parent IS NULL))
@@ -1920,7 +2007,8 @@ fn reservation(
             priority = excluded.priority, bytes = excluded.bytes, fingerprint = excluded.fingerprint,
             sealed_password = excluded.sealed_password, post_processing = excluded.post_processing,
             posted_at = excluded.posted_at, nested_parent = excluded.nested_parent,
-            media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate
+            media_key = excluded.media_key, media_revision = excluded.media_revision, media_duplicate = excluded.media_duplicate,
+            proof_fixture = excluded.proof_fixture
          WHERE ((jobs.state = 'deleted' AND jobs.cleanup = 0 AND jobs.phase = 'Intake failed')
             OR (jobs.nested_parent = ?11 AND jobs.state = 'ingesting' AND jobs.hidden = 1))
             AND (excluded.fingerprint IS NULL OR NOT EXISTS (
@@ -1930,6 +2018,10 @@ fn reservation(
             ))"),
         &bindings,
     )
+}
+
+fn fixture_binding(fixture: Option<crate::failure::ProofFixture>) -> JsValue {
+    fixture.map_or(JsValue::NULL, |fixture| fixture.as_str().into())
 }
 
 /// The statement that releases a reserved row to the queue.
@@ -2013,6 +2105,64 @@ async fn sort_on_arrival(db: &Db, settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "articles-worker"))]
+async fn set_priority(db: &Db, ids: Vec<String>, priority: i32) -> Result<PriorityResult> {
+    #[derive(Deserialize)]
+    struct Updated {
+        id: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Position {
+        id: String,
+        position: u32,
+    }
+
+    let requested = JsValue::from(serde_json::to_string(&ids)?);
+    let update = db.sql(
+        "UPDATE jobs SET priority = ?1, queue_position = NULL, state = CASE
+         WHEN ?1 = -2 THEN 'paused'
+         WHEN state = 'paused' AND priority = -2 THEN CASE running WHEN 1 THEN 'active' ELSE 'queued' END
+         ELSE state END
+         WHERE id IN (SELECT value FROM json_each(?2))
+         AND state IN ('queued', 'paused', 'active') AND hidden = 0
+         AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy', 'Possible media duplicate')
+         RETURNING id",
+        &[priority.into(), requested.clone()],
+    )?;
+    let positions = db.sql(
+        &format!(
+            "SELECT id, position FROM (
+                SELECT id, row_number() OVER (ORDER BY running DESC, {QUEUE_ORDER}) - 1 AS position
+                FROM jobs WHERE hidden = 0 AND finished IS NULL
+             ) WHERE id IN (SELECT value FROM json_each(?1))"
+        ),
+        &[requested],
+    )?;
+    // Rank the updated queue in the same transaction so competing writes cannot
+    // change the position between the mutation and the read.
+    let results = db.0.batch(vec![update, positions]).await?;
+    let [updated, positions] = <[worker::D1Result; 2]>::try_from(results)
+        .map_err(|_| error("missing queue priority result"))?;
+
+    // SQLite does not guarantee RETURNING order. Each updated ID is consumed once.
+    let mut updated: std::collections::HashSet<_> = updated
+        .results::<Updated>()?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    let ids: Vec<_> = ids.into_iter().filter(|id| updated.remove(id)).collect();
+    let position = match ids.first() {
+        Some(first) => positions
+            .results::<Position>()?
+            .into_iter()
+            .find(|row| &row.id == first)
+            .map(|row| row.position),
+        None => None,
+    };
+    Ok(PriorityResult { ids, position })
+}
+
 fn changed(result: worker::D1Result) -> Result<bool> {
     Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
 }
@@ -2054,6 +2204,30 @@ pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await
 }
 
+pub(crate) async fn priority_batch(
+    env: &Env,
+    ids: &[&str],
+    priority: i32,
+) -> Result<Option<PriorityResult>> {
+    let mut response = send_command(
+        env,
+        &coordinator_name(env),
+        crate::runtime::placement_hint(env),
+        PRIORITY_BATCH_PATH,
+        Command::PriorityBatch {
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            priority,
+        },
+    )
+    .await?;
+    match response.status_code() {
+        200 => response.json().await.map(Some),
+        // A coordinator still on the previous deployment rejects this path before any write.
+        404 => Ok(None),
+        _ => Err(error("queue coordinator unavailable")),
+    }
+}
+
 pub async fn command_result<T: serde::de::DeserializeOwned>(
     env: &Env,
     command: Command,
@@ -2068,21 +2242,31 @@ async fn command_to<T: serde::de::DeserializeOwned>(
     hint: Option<&str>,
     command: Command,
 ) -> Result<T> {
+    let mut response = send_command(env, name, hint, COMMAND_PATH, command).await?;
+    if response.status_code() != 200 {
+        return Err(error("queue coordinator unavailable"));
+    }
+    response.json().await
+}
+
+async fn send_command(
+    env: &Env,
+    name: &str,
+    hint: Option<&str>,
+    path: &str,
+    command: Command,
+) -> Result<worker::Response> {
     use worker::{wasm_bindgen::JsValue, RequestInit};
     let body = serde_json::to_string(&command).map_err(|_| error("invalid queue command"))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(observability::headers()?)
         .with_body(Some(JsValue::from(body)));
-    let request = Request::new_with_init("https://queue.internal/commands", &init)?;
+    let request = Request::new_with_init(&format!("https://queue.internal{path}"), &init)?;
     let namespace = env.durable_object("QUEUE")?;
     let stub = match hint {
         Some(hint) => namespace.get_by_name_with_location_hint(name, hint)?,
         None => namespace.get_by_name(name)?,
     };
-    let mut response = stub.fetch_with_request(request).await?;
-    if response.status_code() != 200 {
-        return Err(error("queue coordinator unavailable"));
-    }
-    response.json().await
+    stub.fetch_with_request(request).await
 }

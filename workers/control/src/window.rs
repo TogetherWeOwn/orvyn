@@ -41,6 +41,8 @@ const CHECKPOINT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CHECKPOINT_HEADER: &str = "x-dictionary-checkpoint";
 const PACKED_CHECKPOINT_VERSION: u8 = 1;
 const WIDE_CHECKPOINT_VERSION: u8 = 2;
+const COLUMN_CHECKPOINT_VERSION: u8 = 3;
+const CHECKPOINT_COLUMN_BYTES: usize = 8 * 1024;
 const CREATE_PAGES: &str = "CREATE TABLE IF NOT EXISTS pages (
     page INTEGER, chunk INTEGER, data BLOB NOT NULL,
     PRIMARY KEY (page, chunk)
@@ -60,6 +62,7 @@ static PACKED_CHECKPOINT: LazyLock<CheckpointQueries> =
 // across the Wasm boundary. Keep the 16 KiB table for in-flight checkpoints.
 static WIDE_CHECKPOINT: LazyLock<CheckpointQueries> =
     LazyLock::new(|| CheckpointQueries::new("checkpoint_blocks", WIDE_CHUNK_BYTES));
+static COLUMN_CHECKPOINT: LazyLock<CheckpointQueries> = LazyLock::new(CheckpointQueries::columns);
 
 struct CheckpointQueries {
     create: String,
@@ -95,11 +98,73 @@ impl CheckpointQueries {
             ),
         }
     }
+
+    fn columns() -> Self {
+        // Keep 64 KiB writes while SQLite loads only the 8 KiB column
+        // containing each history fragment.
+        let table = "checkpoint_columns";
+        let columns_per_row = WIDE_CHUNK_BYTES / CHECKPOINT_COLUMN_BYTES;
+        let fragments_per_column = CHECKPOINT_COLUMN_BYTES / FRAGMENT_BYTES;
+        let fragments_per_row = WIDE_CHUNK_BYTES / FRAGMENT_BYTES;
+        let rows_per_page = PAGE_BYTES / WIDE_CHUNK_BYTES;
+        let columns: Vec<_> = (0..columns_per_row).map(|i| format!("f{i}")).collect();
+        let definitions = columns
+            .iter()
+            .map(|name| format!("{name} BLOB NOT NULL"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let select = columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("WHEN {i} THEN pages.{name}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let row_data = format!("CAST({} AS BLOB)", columns.join(" || "));
+        let read_page = checkpoint_page_query(table, &row_data, rows_per_page);
+        let read_fragments = format!(
+            "SELECT CAST(group_concat(substr(
+                CASE requested.value / {fragments_per_column} % {columns_per_row} {select} END,
+                requested.value % {fragments_per_column} * {FRAGMENT_BYTES} + 1,
+                {FRAGMENT_BYTES}), '' ORDER BY CAST(requested.key AS INTEGER)) AS BLOB)
+             FROM json_each(?1) AS requested
+             JOIN {table} AS pages ON pages.address = requested.value / {fragments_per_row}"
+        );
+        let half = LEGACY_CHUNK_BYTES / WIDE_CHUNK_BYTES;
+        let write_columns = (0..columns_per_row)
+            .map(|column| {
+                let offset = column * CHECKPOINT_COLUMN_BYTES + 1;
+                format!(
+                    "substr(CASE WHEN n < {half} THEN ?2 ELSE ?3 END,
+                    (n % {half}) * {WIDE_CHUNK_BYTES} + {offset}, {CHECKPOINT_COLUMN_BYTES})"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let column_list = columns.join(", ");
+        Self {
+            create: format!(
+                "CREATE TABLE IF NOT EXISTS {table} (address INTEGER PRIMARY KEY, {definitions})"
+            ),
+            read_page,
+            read_fragments,
+            write_page: format!(
+                "WITH RECURSIVE chunks(n) AS (
+                    SELECT 0 UNION ALL SELECT n + 1 FROM chunks WHERE n + 1 < {rows_per_page}
+                 )
+                 INSERT OR REPLACE INTO {table} (address, {column_list})
+                 SELECT ?1 * {rows_per_page} + n, {write_columns} FROM chunks"
+            ),
+        }
+    }
 }
 
 fn read_checkpoint_page(table: &str, chunks_per_page: usize) -> String {
+    checkpoint_page_query(table, "data", chunks_per_page)
+}
+
+fn checkpoint_page_query(table: &str, data: &str, chunks_per_page: usize) -> String {
     format!(
-        "SELECT data FROM {table}
+        "SELECT {data} FROM {table}
          WHERE address >= ?1 * {chunks_per_page}
            AND address < (?1 + 1) * {chunks_per_page}
          ORDER BY address"
@@ -563,6 +628,7 @@ enum CheckpointLayout {
     Rowid,
     Packed,
     Wide,
+    Columns,
 }
 
 impl CheckpointLayout {
@@ -570,6 +636,7 @@ impl CheckpointLayout {
         match version {
             PACKED_CHECKPOINT_VERSION => Ok(Self::Packed),
             WIDE_CHECKPOINT_VERSION => Ok(Self::Wide),
+            COLUMN_CHECKPOINT_VERSION => Ok(Self::Columns),
             _ => Err(error("invalid dictionary checkpoint version")),
         }
     }
@@ -579,6 +646,7 @@ impl CheckpointLayout {
             Self::Legacy | Self::Rowid => None,
             Self::Packed => Some(PACKED_CHECKPOINT_VERSION),
             Self::Wide => Some(WIDE_CHECKPOINT_VERSION),
+            Self::Columns => Some(COLUMN_CHECKPOINT_VERSION),
         }
     }
 
@@ -622,6 +690,7 @@ impl CheckpointLayout {
             Self::Rowid => &READ_CHECKPOINT_PAGE,
             Self::Packed => &PACKED_CHECKPOINT.read_page,
             Self::Wide => &WIDE_CHECKPOINT.read_page,
+            Self::Columns => &COLUMN_CHECKPOINT.read_page,
         }
     }
 
@@ -631,6 +700,7 @@ impl CheckpointLayout {
             Self::Rowid => &READ_CHECKPOINT_FRAGMENTS,
             Self::Packed => &PACKED_CHECKPOINT.read_fragments,
             Self::Wide => &WIDE_CHECKPOINT.read_fragments,
+            Self::Columns => &COLUMN_CHECKPOINT.read_fragments,
         }
     }
 
@@ -640,6 +710,7 @@ impl CheckpointLayout {
             Self::Rowid => &WRITE_CHECKPOINT_PAGE,
             Self::Packed => &PACKED_CHECKPOINT.write_page,
             Self::Wide => &WIDE_CHECKPOINT.write_page,
+            Self::Columns => &COLUMN_CHECKPOINT.write_page,
         }
     }
 }
@@ -667,8 +738,8 @@ impl CheckpointPool {
                 storage.set_alarm(CHECKPOINT_LIFETIME).await?;
             }
             let layout = if fresh {
-                storage.sql().exec(&WIDE_CHECKPOINT.create, None)?;
-                CheckpointLayout::Wide
+                storage.sql().exec(&COLUMN_CHECKPOINT.create, None)?;
+                CheckpointLayout::Columns
             } else if let Some(layout) = versioned {
                 layout
             } else {

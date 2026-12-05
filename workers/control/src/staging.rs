@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nzb_index::NzbDocument;
+use serde::Deserialize;
 use worker::{Bucket, Env, Object, Result};
 
 use crate::{api::valid_id, db::Db, error, pipeline::MAX_INDEX};
@@ -139,57 +140,26 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
                 list = list.cursor(cursor);
             }
             let page = list.execute().await?;
-            let mut protected_jobs = BTreeMap::new();
-            let mut expired = Vec::new();
-            for object in page.objects() {
-                if object.uploaded().as_millis() >= cutoff {
-                    continue;
+            let mut expired: Vec<_> = page
+                .objects()
+                .iter()
+                .filter(|object| object.uploaded().as_millis() < cutoff)
+                .map(Object::key)
+                .collect();
+            let ids = expired
+                .iter()
+                .filter_map(|key| grab_index_owner(key).or_else(|| staging_owner(key)))
+                .collect();
+            let jobs = sweep_owners(&db, ids).await?;
+            expired.retain(|key| {
+                if let Some(id) = grab_index_owner(key) {
+                    return jobs.get(id).and_then(|job| job.grab_index.as_deref())
+                        != Some(key.as_str());
                 }
-                let key = object.key();
-                if let Some(id) = key
-                    .strip_prefix(GRAB_INDEX_PREFIX)
-                    .and_then(|tail| tail.split_once('/'))
-                    .map(|(id, _)| id)
-                {
-                    let current = db
-                        .sql(
-                            "SELECT 1 AS retained FROM jobs WHERE id = ? AND grab_index_key = ?
-                           AND (finished IS NULL OR cleanup = 1)",
-                            &[id.into(), key.as_str().into()],
-                        )?
-                        .first::<u8>(Some("retained"))
-                        .await?
-                        .is_some();
-                    if !current {
-                        expired.push(key);
-                    }
-                    continue;
-                }
-                if let Some(id) = staging_owner(&key) {
-                    let owned = match protected_jobs.get(id) {
-                        Some(owned) => *owned,
-                        None => {
-                            // Failed jobs can be retried with the same ID. Their artifacts
-                            // are removed under the coordinator's terminal cleanup fence.
-                            let owned = db
-                                .sql(
-                                    "SELECT 1 AS owned FROM jobs WHERE id = ? AND
-                                 (cleanup = 1 OR state NOT IN ('completed', 'deleted'))",
-                                    &[id.into()],
-                                )?
-                                .first::<u8>(Some("owned"))
-                                .await?
-                                .is_some();
-                            protected_jobs.insert(id.to_owned(), owned);
-                            owned
-                        }
-                    };
-                    if owned {
-                        continue;
-                    }
-                }
-                expired.push(key);
-            }
+                !staging_owner(key)
+                    .and_then(|id| jobs.get(id))
+                    .is_some_and(|job| job.keep_artifacts == 1)
+            });
             if !expired.is_empty() {
                 staging.delete_multiple(expired).await?;
             }
@@ -202,9 +172,48 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct SweepOwner {
+    id: String,
+    keep_artifacts: u8,
+    grab_index: Option<String>,
+}
+
+async fn sweep_owners(db: &Db, ids: BTreeSet<&str>) -> Result<BTreeMap<String, SweepOwner>> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // Failed jobs can retry with the same ID. Their artifacts are removed under
+    // the coordinator's terminal cleanup fence. Grab indexes use their own rule.
+    // The JSON parameter lets a full page fit in one D1 statement.
+    let result = db
+        .sql(
+            "SELECT id,
+                    CASE WHEN cleanup = 1 OR state NOT IN ('completed', 'deleted')
+                         THEN 1 ELSE 0 END AS keep_artifacts,
+                    CASE WHEN finished IS NULL OR cleanup = 1 THEN grab_index_key END AS grab_index
+             FROM jobs WHERE id IN (SELECT value FROM json_each(?1))",
+            &[serde_json::to_string(&ids)?.into()],
+        )?
+        .all()
+        .await?;
+    if !result.success() {
+        return Err(error("Staging ownership lookup failed"));
+    }
+    Ok(result
+        .results::<SweepOwner>()?
+        .into_iter()
+        .map(|owner| (owner.id.clone(), owner))
+        .collect())
+}
+
+fn grab_index_owner(key: &str) -> Option<&str> {
+    Some(key.strip_prefix(GRAB_INDEX_PREFIX)?.split_once('/')?.0)
+}
+
 pub(crate) fn staging_owner(key: &str) -> Option<&str> {
-    let id = if let Some(grab) = key.strip_prefix(GRAB_INDEX_PREFIX) {
-        grab.split_once('/')?.0
+    let id = if key.starts_with(GRAB_INDEX_PREFIX) {
+        grab_index_owner(key)?
     } else if let Some(index) = key.strip_prefix(INDEX_PREFIX) {
         index.strip_suffix(".nzb")?
     } else {

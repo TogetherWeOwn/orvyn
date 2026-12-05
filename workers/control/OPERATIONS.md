@@ -163,7 +163,12 @@ The compatibility command is `mode=history&name=delete`. Pass job IDs in
 `value`, use `value=filtered` with filters, use `value=page` with the displayed
 `nzo_ids`, or use `value=all` for the whole matching view. Set `archive=1` for
 archived history and `del_files=1` to include completed files. The response
-returns the accepted job IDs. Background cleanup retries storage failures.
+returns the accepted job IDs. Background cleanup processes up to 24 recorded
+keys per job in a batch. For S3 it issues up to four deletes at a time against
+the destination saved at publication, even after a settings change. A missing
+S3 key counts as deleted. If a delete fails, cleanup waits for the batch to
+settle and retries the recorded keys after five minutes. R2 uses a single bulk
+delete for each batch.
 
 Server tiers run from 0 through 7. Within a tier, the configured order breaks
 ties by default. Enable parallel downloads within a tier to share requests among
@@ -306,12 +311,26 @@ revision. Follow the production hostname and Worker Issues for 30 minutes
 after release and record the run and observed health.
 
 Control passes opaque integration and S3 requests to the private `EGRESS`
-service as RPC arguments. Egress records latency and HTTP status or a fixed
-error type in `outbound.fetch`. The Worker Loader runs the native HTTP fetch
+service as RPC arguments. Each Egress call writes a structured log with
+`ref`, `route`, `status`, `outcome` and `duration_ms`. Retained
+`outbound.fetch` spans carry the same reference in `request.id`. A status
+of 400 with `invalid_request` means Egress rejected the request before
+dispatch. A status of 502 with `transport_error` means no upstream response
+arrived. The Worker Loader runs the native HTTP fetch
 in a fixed transport isolate with no telemetry destination or tail. Keep
 requests in RPC arguments across both boundaries so opaque URLs never appear
 as invocation URLs. Keep the relay private, keep redirects manual, and use
 fixed messages for runtime errors that could contain a destination URL.
+
+Run `GET /api/admin/egress-probe` with an admin Cloudflare Access identity
+and the active full API key in `X-API-Key`. The probe sends a fixed HEAD
+request to Cloudflare's public robots.txt through the same relay, with no
+member data or caller headers. HTTP 200 means the target returned 2xx.
+HTTP 502 means the probe failed. A 503 from Control means the relay did not
+return a probe result. Match the response body's `egress_ref`
+to the Egress log's `ref` and the span's `request.id` on the serving
+version. Production traces are sampled at 5%, so repeat the probe with
+fresh HTTP requests to obtain a retained span.
 
 Verify changes on an isolated site with distinct synthetic values in the URL
 path, query, credential headers and body. Confirm the fixture received every
@@ -322,6 +341,100 @@ Cloudflare. Keep raw exports and canaries in private scratch storage. Run
 with `--expect-span WORKER NAME`, including Egress `outbound.fetch`. Use
 `--forbid-span WORKER fetch` for Egress. Supply encoded credentials sent on the
 wire as separate canaries. Record the scanner summary and delete the test site.
+
+### Dashboard Web Analytics browser check
+
+Deploy the Control bundle to an isolated `ts-*` test site with
+`workers_dev = true`, `routes = []`, and preview URLs disabled. Configure
+`APP_BASE_PATH = "/downloads"`, the fixture host allowlist, a Cloudflare
+Access service-token policy, and a Web Analytics site for the test hostname
+with automatic injection off. Bind its token as `WEB_ANALYTICS_SITE_TOKEN`
+and keep the normal `UI_ASSETS` configuration.
+
+In the fixture bundle, copy `ops/rum-matrix/fixture-entry.mjs` next to
+`entry.mjs`. Set the fixture config's `main` to `fixture-entry.mjs` and add
+`entry.mjs` to its ESModule rule. The fixture entry removes the Access
+assertion for the two 401 navigations after the edge has authenticated them,
+so those navigations reach Control's own HTML error handler.
+
+Supply the fixture's `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`
+through the environment. From the repository root, with Node.js 20 or later:
+
+```sh
+npm --prefix ops/rum-matrix ci
+npm --prefix ops/rum-matrix exec -- playwright-core install chromium
+npm --prefix ops/rum-matrix run check -- "$FIXTURE_ORIGIN"
+```
+
+The JSON receipt covers the 200, 401 and 404 HTML responses at both `/` and
+`/downloads/`. The check exits nonzero if any case fails, including a missing
+or duplicate beacon, a collector status other than 204, a CSP violation, or
+a mismatch between the error's displayed reference and `X-Request-ID`.
+Record the receipt, then delete the fixture Worker, Access app and service
+token, Web Analytics site, and any fixture storage.
+
+### Batch compatible pull requests
+
+1. Select compatible PRs for the same release. Check their diffs and staging
+   receipts together for conflicts in behavior and rollback. Give schema,
+   credential, and release-gate changes separate cuts. Before each squash,
+   verify the exact head, required checks, tier approvals (both T0 approvals
+   for T0 changes), clean mergeability, and resolved review conversations.
+2. With strict status checks disabled, ordinary merges do not acquire a lease.
+   Check for an active protected cut before advancing `main` and coordinate
+   with its writer if one is active. Squash independent eligible PRs in
+   parallel through the repository's GitHub App, with a pinned head for each
+   PR: `gh pr merge <number> -R "$REPO" --squash --match-head-commit <reviewed-sha>`.
+   Verify each squash on `main` and record its SHA and merge time. Recheck any
+   rejected merge against the new tip before retrying.
+3. Coordinate with the current release writer. After the eligible PRs land,
+   take one protected cut from the newest `main`. Check the live lease with
+   `t3-reconcile --merge-window-status --json`, wait for the holder to release
+   it, then use `--acquire-merge-window <product> <draft-pr> --ttl-min 60
+   --reason <batch-identifier>`. Anchor the lease on a separate positive-number
+   PR and keep it open and in draft through release of the lease. The
+   reconciler pauses other auto-merges while the lease is active. Coordinate
+   manual merges with the cut writer. Record the original acquisition time and
+   renew before the 60-minute maximum expires using the same PR and reason.
+   If the lease lapses, stop and recheck `main` and the release state.
+4. Confirm the tip contains the intended squashes and has its own main push
+   run. Cancel superseded Rust CI runs still queued for older main push SHAs,
+   after confirming they belong to the same workflow and none owns a protected
+   attempt. Record the final main SHA, run, build attempt, artifact ID, and
+   digest selected by green CI. Stage that bundle for the release smoke.
+   Repeat affected acceptance checks when the merged tree changes what the
+   PRs exercised. Use isolated `workers.dev` sites with fixture-only resources
+   for those checks and verify their cleanup. Record rollback versions and
+   obtain independent release approval for the pinned SHA and digest. Once the
+   previous writer finishes its watch, recheck the tip, authorize only that
+   pair, and rerun **Check production release SHA** and its dependents. If
+   `main` advances before deployment, revoke any authorization, cancel any
+   pending protected attempt, and reverify the new cut before authorizing it.
+5. After the protected deploy succeeds, verify all four Workers serve the
+   pinned SHA at 100%. Revoke authorization and verify on GitHub that the tag
+   and both release variables are absent. Record the readback and revocation
+   times before releasing the batch lease with `--release-merge-window
+   <product> <draft-pr>`. Record the release time and verify the batch lease
+   is gone.
+   If deployment, readback, or revocation fails, resolve the production state
+   before handing the lease over. Revoke authorization, stop pending writes,
+   and follow the rollback plan for a partial or unhealthy rollout.
+6. The same writer owns production through at least 30 minutes of dashboard,
+   authenticated API, and Worker health monitoring and one successful run of
+   each scheduled job that runs on the deployed version, including Control's
+   15-minute maintenance cron. Ordinary merges can resume once the cut lease
+   is released. The next production deploy waits for this watch to pass.
+   Roll back on a regression and record the outcome.
+
+Record the reviewed heads, their merge times and squash SHAs, the final
+bundle identity, staging and approval receipts, protected run and attempt,
+serving versions, revocation readback, and watch outcome. To measure time
+saved, record when the next PR is ready and when its merge can start given
+the lease and any other merge blockers. Compare that time with the later of
+the watch completion and the same PR's readiness under a watch-held lease.
+For the first exercise, confirm the next PR is ready at lease release and
+require at least 30 minutes between the two times. Record the next lease
+acquisition or merge timestamp when available.
 
 ### Release proof harness
 
@@ -442,9 +555,9 @@ placed queue coordinator, follow the coordinator rollback steps under
 `PLACEMENT_HINT` below; otherwise two coordinators can dispatch at once. Roll control back before
 the PAR2 service: control copies stored ZIP members through the PAR2 service's
 `/publish` route, so an older PAR2 version under a newer control fails those
-publications. Versions before the 4 KiB dictionary rows cannot read pages a
-newer version wrote. After rolling back past that change, a large RAR5
-extraction that is still in progress fails its next slice. Retry that job after
+publications. When rolling back across a dictionary checkpoint layout change
+(4 KiB rows or the version 3 column layout), an active large RAR5 extraction
+using the newer layout fails its next slice. Retry that job after
 the rollback. If a migration needs an
 undo, pause writers and use the rehearsed recovery procedure and the recorded
 bookmark. Time Travel replaces data written after the bookmark, so reconcile
@@ -513,6 +626,30 @@ article reads with their normal bindings and retain access to the original
 encryption key. Plan how to resume queue and R2 state before switching both
 Workers to the recovered database. Delete rehearsal resources and temporary
 files, and confirm deletion in Cloudflare.
+
+### Synthetic recovery rehearsal
+
+With Python 3.11+, Node.js 24 and npm, export `CLOUDFLARE_ACCOUNT_ID` and
+`CLOUDFLARE_API_TOKEN` for an account where the token can create, read, write
+and delete test D1 databases, R2 buckets and R2 objects. Run from the repository
+root:
+
+```sh
+python3 ops/d1_fixture_restore.py
+```
+
+The command uses two fresh D1 databases and one private R2 bucket under a
+unique test-site prefix. It applies the checked-out Control migrations and
+inserts 10,000 synthetic jobs into the source. It reads the gzip export back
+from R2, verifies the SHA-256 from the object key, and imports into the empty
+restore database. The checks cover job and audit counts, configuration and
+final-object counts, decoded bytes, every migration history row, foreign keys,
+and the restored audit trigger. The command creates no Workers or public routes.
+
+A pass requires verified Cloudflare deletion of both databases and the bucket,
+removal of the local scratch files, and a total runtime of at most five minutes.
+On failure or interruption the command still attempts cleanup and reports the
+test-site names. The hourly test-site sweep covers any resources left behind.
 
 **Rehearsal on 2026-11-30.** With Wrangler 4.169.0, applied the five migrations
 to a synthetic source on Cloudflare. Exported to a temporary R2 bucket,
@@ -794,7 +931,12 @@ stage records:
 `GET /api/receipts/<job-id>` returns the receipt (`job-receipt/v1`) for the
 job's latest attempt. It includes:
 
-- time to first published file;
+- time to first published file from the start of the attempt;
+- `first_file`, with the publication time and the landing time of the last
+  archive volume needed for that file in Unix milliseconds. For standalone files,
+  this uses the landing time of the downloaded file itself. `latency_ms` is the
+  difference. The landing time and latency are null when an input has no recorded
+  landing time. Historical receipts may use the latest available input timestamp;
 - pipeline and fetch rates;
 - `origin_mb_s_per_connection`, the article server's throughput per
   connection, without decode, R2 or D1 time.
@@ -1083,6 +1225,13 @@ settings control the log threshold, API request logging and credential warnings
 after Cloudflare Access. Provider tests share the same connection cap as
 downloads. For a transfer measurement use the Message-ID of a known small
 article on a saved provider. A test reads at most 2 MiB and retains no article.
+For a saved-provider connection failure, search Workers Logs by the API
+response's `X-Request-ID` and service `provider_connections`. The extra event
+classifies credential rejection (`provider_test_authentication`), a provider
+connection limit (`provider_test_connection_limit`), an identified TLS handshake
+failure (`provider_test_tls`), or another connection failure
+(`provider_test_connection`). The last class includes native socket failures
+where the runtime groups TCP and TLS errors together.
 
 An optional `RELEASE_AVAILABLE_VERSION` Worker variable advertises an approved
 stable version as three decimal components. The dashboard compares it with the
@@ -1164,6 +1313,35 @@ use HMAC-SHA-256 with a domain-separated key from `CONFIG_KEY`. The signed
 data contains an opaque Access actor ID, action label, timestamp and outcome.
 Database row deletion is outside per-record signature verification.
 
+### Job reliability
+
+Operators using an admin Access identity and the current full key can set the
+`proof_fixture` query parameter to `damaged` or `cancel` on NZB upload or URL
+grab. Set it at submission so it follows the job through retries, replacement
+NZBs and nested submissions. The release proof sets it for the damaged ZIP
+case and honors the same field in custom fixture manifests.
+
+Use the `job-outcome` Analytics Engine points for the job success rate. Each
+settled Workflow attempt has its job ID in `index1`, final state in `blob2`,
+fixture tag or `ordinary` in `blob3`, cause in `blob4`, request reference in
+`blob5`, Workflow instance ID in `blob6`, and attempt number in `double1`.
+Filter to `blob3 = 'ordinary'`, count `completed` as successes, and report
+`failed` and `deleted` separately. Use the same half-open UTC window for
+before and after comparisons and weight counts by `_sample_interval`. Held
+jobs appear when they settle. A rate with no ordinary attempts has no
+denominator.
+
+A Workflow can finish normally while its job fails for a known input or
+recovery issue. Compare the job outcome points with the Workflow instance
+statuses and inspect step attempts for CPU-limit errors, including those
+followed by a successful retry. Reconcile Control, Articles, PAR2 and Egress
+`scriptThrewException` and `exceededResources` counts against Workflow step
+attempts and Workers Logs. Workflow step logs with status `0` carry the
+execution reference before the step starts. Look up the reference with the
+invocation's platform request ID, which groups start, failure and exception
+records even if the Worker was interrupted. Report unmatched errors or job
+failures with `unattributed` as gaps.
+
 ### Per-release job costs
 
 The optloop collector reads finished attempts from Analytics Engine and joins
@@ -1199,3 +1377,22 @@ job attempts share it. The estimate can include API traffic, cleanup or
 background work during active minutes. The receipt exposes the count of sampled
 job records and keeps per-job figures based on observed attempts. It reports
 CPU-seconds per staged decimal GB alongside the average per job.
+
+`usageAccounting` covers the full window, including days with no receipts.
+It reports the queried counters, the sum assigned to release classes, and the
+unattributed total. Each class exposes its unrounded `accountedUsage`. A
+minute must be entirely within one serving interval to contribute to that
+class. The existing per-job estimates still use each attempt's overlap
+with queried minutes, including minutes that straddle a cutover.
+
+- `rollout` covers mixed or unknown serving versions and minutes that straddle a release boundary.
+- `noObservedJob` covers stable minutes without a timed receipt in the query, including idle traffic and work that has yet to emit a receipt.
+- `unassignedJob` covers the share of a stable minute allocated to attempts without a single serving interval in the report window.
+
+The collector checks the sum of those amounts and the class totals against
+each queried counter at 99.9% or better. Counters absent from a usage map have
+zero recorded usage there. The accounting includes D1 read and write query counts
+alongside the combined count, and includes free and unpriced R2 operations.
+The scope is the Workers, current Durable Object namespaces, D1 database and
+two R2 buckets configured for the selected target. The fractions reconcile
+Cloudflare Analytics query results, which may be sampled and can arrive late.

@@ -1,8 +1,11 @@
+use futures_util::{stream, StreamExt};
 use nzb_storage::{s3::S3Store, workers::WorkerHttp};
 use serde::Deserialize;
 use worker::{Env, Result};
 
 use crate::{config, db::Db, error, outbound};
+
+const S3_DELETE_CONCURRENCY: usize = 4;
 
 fn destination_context(id: &str) -> String {
     format!("publication-destination:{id}")
@@ -42,11 +45,18 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
     struct Pending {
         id: String,
         publication_destination: String,
+        object_keys: String,
     }
     let completed = env.bucket("COMPLETED")?;
+    // The correlated LIMIT walks the (job_id, object_key) primary key for each due job.
     let jobs: Vec<Pending> = db
         .prepare(
-            "SELECT id, publication_destination FROM jobs
+            "SELECT id, publication_destination,
+                (SELECT json_group_array(object_key) FROM (
+                    SELECT object_key FROM completed_objects WHERE job_id = jobs.id
+                    ORDER BY object_key LIMIT 24
+                )) AS object_keys
+             FROM jobs
              WHERE remove_output_after <= unixepoch()
              ORDER BY remove_output_after, sequence LIMIT 4",
         )
@@ -61,14 +71,8 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
                 &job.publication_destination,
                 destination_context(id).as_bytes(),
             )?)?;
-            #[derive(Deserialize)]
-            struct Published {
-                object_key: String,
-            }
-            let objects: Vec<Published> = db
-                .sql("SELECT object_key FROM completed_objects WHERE job_id = ? LIMIT 24", &[id.into()])?
-                .all().await?.results()?;
-            if objects.is_empty() {
+            let keys: Vec<String> = serde_json::from_str(&job.object_keys)?;
+            if keys.is_empty() {
                 db.sql(
                     "UPDATE jobs SET output = NULL, remove_output_after = NULL, publication_destination = NULL
                      WHERE id = ? AND remove_output_after IS NOT NULL",
@@ -78,23 +82,29 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
             }
             match destination {
                 config::Destination::R2 => {
-                    completed.delete_multiple(objects.iter().map(|object| object.object_key.clone()).collect()).await?;
+                    completed.delete_multiple(keys).await?;
                 }
                 config::Destination::S3 { external } => {
                     let store = S3Store::new(
                         external.config().map_err(|err| error(err.to_string()))?,
                         WorkerHttp(outbound::Client::new(env, settings)),
                     );
-                    for object in &objects {
-                        store.delete(&object.object_key).await.map_err(|err| error(err.to_string()))?;
+                    let mut deletes = stream::iter(&keys)
+                        .map(|key| store.delete(key))
+                        .buffer_unordered(S3_DELETE_CONCURRENCY);
+                    // Settle all requests before retrying. Keep the whole batch journaled
+                    // if any delete failed so a later pass can retry it idempotently.
+                    let mut result = Ok(());
+                    while let Some(deleted) = deletes.next().await {
+                        result = result.and(deleted);
                     }
+                    result.map_err(|err| error(err.to_string()))?;
                 }
             }
-            let keys = serde_json::to_string(&objects.iter().map(|object| &object.object_key).collect::<Vec<_>>())?;
             db.sql(
                 "DELETE FROM completed_objects WHERE job_id = ?1
                  AND object_key IN (SELECT value FROM json_each(?2))",
-                &[id.into(), keys.into()],
+                &[id.into(), job.object_keys.as_str().into()],
             )?.run().await?;
             Ok::<(), worker::Error>(())
         }.await;

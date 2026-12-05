@@ -3,7 +3,10 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use futures_channel::oneshot;
 use futures_util::{stream, StreamExt};
 
-use super::{group_archives, Archive, Artifact, FilePlan, Phase, Pipeline, WorkflowStep};
+use super::{
+    checks::EarlyIndexes, group_archives, Archive, Artifact, FilePlan, Phase, Pipeline,
+    WorkflowStep,
+};
 use crate::runtime::step;
 
 #[derive(Default)]
@@ -281,6 +284,7 @@ pub(super) async fn publish_verified(
 ) -> (Vec<Published>, bool) {
     let parity = Rc::new(parity);
     let job_files = Rc::new(job_files);
+    let indexes = Rc::new(EarlyIndexes::default());
     let mut published: Vec<Published> = Vec::new();
     for (number, plan) in plans.into_iter().enumerate() {
         let plan = Rc::new(plan);
@@ -290,16 +294,17 @@ pub(super) async fn publish_verified(
             .map(|entry| entry.scope.clone())
             .collect::<Vec<_>>();
         let early = step(workflow, &format!("publish verified archive {number}"), {
-            let (pipeline, files, plan, parity, scope, job_files) = (
+            let (pipeline, files, plan, parity, scope, job_files, indexes) = (
                 pipeline.clone(),
                 files.clone(),
                 plan.clone(),
                 parity.clone(),
                 scope.clone(),
                 job_files.clone(),
+                indexes.clone(),
             );
             move || {
-                let (pipeline, files, plan, parity, scope, completed, job_files) = (
+                let (pipeline, files, plan, parity, scope, completed, job_files, indexes) = (
                     pipeline.clone(),
                     files.clone(),
                     plan.clone(),
@@ -307,19 +312,27 @@ pub(super) async fn publish_verified(
                     scope.clone(),
                     completed.clone(),
                     job_files.clone(),
+                    indexes.clone(),
                 );
                 async move {
                     let Some(archive) = plan.ready_archive(&files).await else {
                         return Ok(Early::Skipped);
                     };
-                    let mut indexes = Vec::new();
+                    let mut parity_files = Vec::new();
                     for &index in parity.iter() {
-                        indexes.extend(files.wait(index).await);
+                        parity_files.extend(files.wait(index).await);
                     }
                     // Early publication never fails a job the regular path could finish.
                     Ok(
                         match pipeline
-                            .publish_verified(&scope, &archive, &indexes, &completed, &job_files)
+                            .publish_verified(
+                                &scope,
+                                &archive,
+                                &parity_files,
+                                &completed,
+                                &job_files,
+                                &indexes,
+                            )
                             .await
                         {
                             Ok(Some(Some(path))) => Early::Published(path),

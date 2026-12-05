@@ -84,6 +84,37 @@ fn hex(value: &str, len: usize) -> bool {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default, Serialize)]
+pub struct Par2BlockVerdict {
+    pub verified: usize,
+    pub damaged: usize,
+    pub missing: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Serialize)]
+pub struct Par2RecoveryDispatch {
+    pub round: usize,
+    pub requested_blocks: usize,
+    pub selected_volumes: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Serialize)]
+pub struct ArticleBatchOutcome {
+    pub missing: usize,
+    pub provider_errors: usize,
+    pub rejected_yenc: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Serialize)]
+pub struct FeedPreviewDegradation {
+    pub total_sources: usize,
+    pub unavailable_sources: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Serialize)]
 struct Event<'a> {
     #[serde(rename = "ref")]
@@ -97,18 +128,28 @@ struct Event<'a> {
     step: Option<&'a str>,
     version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    commit: Option<&'static str>,
+    commit: Option<&'a str>,
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'static str>,
     error_class: Option<&'static str>,
     status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
+    rss_claim_attempted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     connection_peak: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_slot: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connection_limit: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    par2_block_verdict: Option<Par2BlockVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_batch: Option<ArticleBatchOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    par2_recovery_dispatch: Option<Par2RecoveryDispatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feed_preview_degradation: Option<FeedPreviewDegradation>,
 }
 
 pub fn error_class(status: u16) -> Option<&'static str> {
@@ -173,16 +214,124 @@ mod tests {
             result: None,
             error_class: error_class(403),
             status: 403,
+            rss_claim_attempted: None,
             connection_peak: None,
             server_slot: None,
             connection_limit: None,
+            par2_block_verdict: None,
+            article_batch: None,
+            par2_recovery_dispatch: None,
+            feed_preview_degradation: None,
         };
         assert_eq!(
-            serde_json::to_value(event).unwrap(),
+            serde_json::to_value(&event).unwrap(),
             json!({
                 "ref": "8a123456789abcde-SEA", "service": "control",
                 "route": "/api/jobs/:id", "version": "0.1.0", "duration_ms": 87,
                 "error_class": "forbidden", "status": 403,
+            }),
+        );
+
+        let degraded = Event {
+            route: Some("/api/feeds/preview"),
+            error_class: Some("feed_sources_unavailable"),
+            status: 200,
+            feed_preview_degradation: Some(FeedPreviewDegradation {
+                total_sources: 3,
+                unavailable_sources: 1,
+            }),
+            ..event
+        };
+        assert_eq!(
+            serde_json::to_value(degraded).unwrap(),
+            json!({
+                "ref": ray, "service": "control", "route": "/api/feeds/preview",
+                "version": "0.1.0", "duration_ms": 87,
+                "error_class": "feed_sources_unavailable", "status": 200,
+                "feed_preview_degradation": {"total_sources": 3, "unavailable_sources": 1},
+            }),
+        );
+    }
+
+    #[test]
+    fn par2_block_verdict_serializes_only_counts_and_request_context() {
+        let job_ref = Reference::job("job-123");
+        let reference = job_ref.step("verify");
+        let event = Event {
+            reference: &reference,
+            job_ref: Some(&job_ref),
+            service: "par2",
+            route: Some("/verify"),
+            step: None,
+            version: "0.1.0",
+            commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
+            duration_ms: 12,
+            result: None,
+            error_class: None,
+            status: 200,
+            rss_claim_attempted: None,
+            connection_peak: None,
+            server_slot: None,
+            connection_limit: None,
+            par2_block_verdict: Some(Par2BlockVerdict {
+                verified: 2,
+                damaged: 1,
+                missing: 3,
+            }),
+            article_batch: None,
+            par2_recovery_dispatch: None,
+            feed_preview_degradation: None,
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({
+                "ref": reference, "job_ref": job_ref, "service": "par2",
+                "route": "/verify", "version": "0.1.0",
+                "commit": "4894e765d1adb230edcef547f16ac1ce2cc31c4c",
+                "duration_ms": 12, "error_class": null, "status": 200,
+                "par2_block_verdict": {"verified": 2, "damaged": 1, "missing": 3},
+            }),
+        );
+    }
+
+    #[test]
+    fn par2_recovery_dispatch_serializes_only_counts_and_workflow_context() {
+        let job_ref = Reference::job("job-123");
+        let step = "download from file 3 part 1";
+        let reference = job_ref.step(step);
+        let event = Event {
+            reference: &reference,
+            job_ref: Some(&job_ref),
+            service: "control",
+            route: None,
+            step: Some(step),
+            version: "0.1.0",
+            commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
+            duration_ms: 0,
+            result: None,
+            error_class: None,
+            status: 200,
+            rss_claim_attempted: None,
+            connection_peak: None,
+            server_slot: None,
+            connection_limit: None,
+            par2_block_verdict: None,
+            article_batch: None,
+            par2_recovery_dispatch: Some(Par2RecoveryDispatch {
+                round: 2,
+                requested_blocks: 3,
+                selected_volumes: 1,
+            }),
+            feed_preview_degradation: None,
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({
+                "ref": reference, "job_ref": job_ref, "service": "control",
+                "step": step, "version": "0.1.0",
+                "commit": "4894e765d1adb230edcef547f16ac1ce2cc31c4c",
+                "duration_ms": 0, "error_class": null, "status": 200,
+                "par2_recovery_dispatch": {"round": 2, "requested_blocks": 3, "selected_volumes": 1},
             }),
         );
     }
