@@ -18,6 +18,7 @@ if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs",
 }
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
+  await import("./warnings-batch.mjs");
   await import("../../par2-repair/tests/analytics.mjs");
 }
 if (shard === "all" || shard === "queue") {

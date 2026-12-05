@@ -146,6 +146,10 @@ pub async fn prune(db: &Db, cutoff: u64) -> Result<()> {
 }
 
 pub async fn recent(db: &Db, only_auth: bool) -> Result<Vec<Event>> {
+    recent_statement(db, only_auth)?.all().await?.results()
+}
+
+pub(crate) fn recent_statement(db: &Db, only_auth: bool) -> Result<worker::D1PreparedStatement> {
     db.sql(
         "SELECT minute,event,status,elapsed_ms,hits FROM diagnostic_events
          WHERE minute >= ? AND (?2 = 0 OR event = 'credential_rejected')
@@ -154,10 +158,7 @@ pub async fn recent(db: &Db, only_auth: bool) -> Result<Vec<Event>> {
             (retention_cutoff() as f64).into(),
             u8::from(only_auth).into(),
         ],
-    )?
-    .all()
-    .await?
-    .results()
+    )
 }
 
 pub async fn export(db: &Db, attachment: bool) -> Result<Response> {
