@@ -107,15 +107,47 @@ impl Phase<'_> {
         if root.starts_with(super::FAILED_PREFIX) {
             return Err(error("invalid publication path"));
         }
-        crate::history::record_destination(self.env, self.db, self.id, destination).await?;
+        self.claim_output(destination, root, None).await?;
+        Ok(())
+    }
+
+    /// Records the destination and the output prefix of this job in one statement, keeping a
+    /// value an earlier step or attempt already saved, and returns the prefix now stored.
+    /// `claimed` is the job row the root was derived from: the write only matches while that
+    /// row still has the category, name and prefix the root came from, because a category or
+    /// name change can land between the phase claim and publication. `None` means the root
+    /// came from a fresh read of the row, so the write needs no guard.
+    async fn claim_output(
+        &self,
+        destination: &config::Destination,
+        root: &str,
+        claimed: Option<&Job>,
+    ) -> Result<Option<String>> {
+        use worker::wasm_bindgen::JsValue;
+        let sealed = crate::history::seal_destination(self.env, self.id, destination)?;
+        let mut args: Vec<JsValue> = vec![sealed.into(), root.into(), self.id.into()];
+        let mut guard = "";
+        if let Some(job) = claimed {
+            guard = " AND category = ?4 AND name = ?5 AND output_prefix IS ?6";
+            args.push(job.category.as_str().into());
+            args.push(job.name.as_str().into());
+            args.push(
+                job.output_prefix
+                    .as_deref()
+                    .map_or(JsValue::NULL, Into::into),
+            );
+        }
         self.db
             .sql(
-                "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                &[root.into(), self.id.into()],
+                &format!(
+                    "UPDATE jobs SET publication_destination = coalesce(publication_destination, ?1),
+                         output_prefix = coalesce(output_prefix, ?2)
+                     WHERE id = ?3{guard} RETURNING output_prefix"
+                ),
+                &args,
             )?
-            .run()
-            .await?;
-        Ok(())
+            .first(Some("output_prefix"))
+            .await
     }
 
     pub(super) async fn write_manifest(&self, scope: &str, files: &[Artifact]) -> Result<()> {
@@ -317,40 +349,52 @@ impl Pipeline {
     ) -> Result<String> {
         crate::meter::inputs_landed(archive.last_volume_landed_ms());
         {
-            let job = context
-                .db
-                .job(context.id)
-                .await?
-                .ok_or_else(|| error("missing job"))?;
-            let job_bytes = job.bytes;
             let policy = &settings.output;
-            let root = job.output_prefix.unwrap_or_else(|| {
-                root_path(
-                    policy,
-                    None,
-                    settings.category_directory(&job.category),
-                    &job.name,
-                    context.id,
-                )
-            });
+            let derive = |job: &Job| {
+                job.output_prefix.clone().unwrap_or_else(|| {
+                    root_path(
+                        policy,
+                        None,
+                        settings.category_directory(&job.category),
+                        &job.name,
+                        context.id,
+                    )
+                })
+            };
+            // The phase claim already returned this job's row, so one statement records the
+            // destination and the prefix without reading it again.
+            let claimed = context.job;
+            let root = derive(claimed);
             if root.starts_with(super::FAILED_PREFIX) {
                 return Err(error("invalid publication path"));
             }
-            crate::history::record_destination(
-                context.env,
-                context.db,
-                context.id,
-                &settings.destination,
-            )
-            .await?;
-            context
-                .db
-                .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[root.as_str().into(), context.id.into()],
-                )?
-                .run()
-                .await?;
+            let (root, job_bytes) = match context
+                .claim_output(&settings.destination, &root, Some(claimed))
+                .await?
+            {
+                Some(stored) => (stored, claimed.bytes),
+                None => {
+                    // A category or name change landed after the claim: derive the root from
+                    // the current row, as a read in this step would have.
+                    let job = context
+                        .db
+                        .job(context.id)
+                        .await?
+                        .ok_or_else(|| error("missing job"))?;
+                    let root = derive(&job);
+                    if root.starts_with(super::FAILED_PREFIX) {
+                        return Err(error("invalid publication path"));
+                    }
+                    let stored = context
+                        .claim_output(&settings.destination, &root, None)
+                        .await?
+                        .ok_or_else(|| error("missing job"))?;
+                    (stored, job.bytes)
+                }
+            };
+            if root.starts_with(super::FAILED_PREFIX) {
+                return Err(error("invalid publication path"));
+            }
 
             let mut used = BTreeSet::new();
             let mut metadata_bytes = 0;
