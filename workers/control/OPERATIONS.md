@@ -361,38 +361,41 @@ token, Web Analytics site, and any fixture storage.
 
 ### Batch compatible pull requests
 
-1. Pick three independently mergeable PRs for the same cut. Check their diffs
-   and staging receipts together for conflicts in behavior and rollback. Give
-   schema, credential, and release-gate changes separate cuts. Line up the
-   first eligible PR outside the batch so its readiness can be measured.
-2. Coordinate the handoff with the current merge-window holder. Check the live
-   lease with `t3-reconcile --merge-window-status --json`. After the holder
-   releases it, acquire the lease against a separate draft PR in this repository.
-   Keep that PR open and in draft until the lease is released. The reconciler
-   excludes every other PR from auto-merge while the lease is active. Coordinate
-   manual merges with the batch writer too. Use `--acquire-merge-window
-   <product> <draft-pr> --ttl-min 60 --reason <batch-identifier>` and record
-   the original acquisition time in UTC. The number must be positive for the
-   auto-merge exclusion to apply. The maximum term is 60 minutes. Renew before
-   expiry with the same PR and reason after checking the live entry. If the
-   lease lapses, stop and recheck `main` and the release state. Track the release
-   writer separately from the merge lease.
-3. Before each squash, recheck the exact head, its tier approvals, required
-   checks, clean mergeability, and resolved review conversations. Merge one PR
-   at a time with the reviewed head as `expectedHeadSha`. Verify its squash SHA
-   and parent on `main` and record the merge time. Stop if a head moves, an
-   unexpected change lands, or any verification fails. Reconcile what landed
-   and recheck the resulting cut before continuing.
-4. Pin the third squash SHA. Record the final main run and build attempt,
-   artifact ID, and digest selected by CI. Deploy that bundle to main staging
-   for the release smoke. Repeat affected acceptance checks when the merged
-   tree changes what the PRs exercised. Use an isolated `workers.dev` site
-   with fixture-only resources for those checks and verify its cleanup after
-   recording the proof. Keep the intermediate SHAs unauthorized. Record rollback
-   versions and obtain the
-   independent release approval for the final SHA and digest. Once the previous
-   writer finishes its watch, authorize only that pair and rerun **Check
-   production release SHA** and its dependents as described above.
+1. Select compatible PRs for the same release. Check their diffs and staging
+   receipts together for conflicts in behavior and rollback. Give schema,
+   credential, and release-gate changes separate cuts. Before each squash,
+   verify the exact head, required checks, tier approvals (both T0 approvals
+   for T0 changes), clean mergeability, and resolved review conversations.
+2. With strict status checks disabled, ordinary merges do not acquire a lease.
+   Check for an active protected cut before advancing `main` and coordinate
+   with its writer if one is active. Squash independent eligible PRs in
+   parallel through the repository's GitHub App, with a pinned head for each
+   PR: `gh pr merge <number> -R "$REPO" --squash --match-head-commit <reviewed-sha>`.
+   Verify each squash on `main` and record its SHA and merge time. Recheck any
+   rejected merge against the new tip before retrying.
+3. Coordinate with the current release writer. After the eligible PRs land,
+   take one protected cut from the newest `main`. Check the live lease with
+   `t3-reconcile --merge-window-status --json`, wait for the holder to release
+   it, then use `--acquire-merge-window <product> <draft-pr> --ttl-min 60
+   --reason <batch-identifier>`. Anchor the lease on a separate positive-number
+   PR and keep it open and in draft through release of the lease. The
+   reconciler pauses other auto-merges while the lease is active. Coordinate
+   manual merges with the cut writer. Record the original acquisition time and
+   renew before the 60-minute maximum expires using the same PR and reason.
+   If the lease lapses, stop and recheck `main` and the release state.
+4. Confirm the tip contains the intended squashes and has its own main push
+   run. Cancel superseded Rust CI runs still queued for older main push SHAs,
+   after confirming they belong to the same workflow and none owns a protected
+   attempt. Record the final main SHA, run, build attempt, artifact ID, and
+   digest selected by green CI. Stage that bundle for the release smoke.
+   Repeat affected acceptance checks when the merged tree changes what the
+   PRs exercised. Use isolated `workers.dev` sites with fixture-only resources
+   for those checks and verify their cleanup. Record rollback versions and
+   obtain independent release approval for the pinned SHA and digest. Once the
+   previous writer finishes its watch, recheck the tip, authorize only that
+   pair, and rerun **Check production release SHA** and its dependents. If
+   `main` advances before deployment, revoke any authorization, cancel any
+   pending protected attempt, and reverify the new cut before authorizing it.
 5. After the protected deploy succeeds, verify all four Workers serve the
    pinned SHA at 100%. Revoke authorization and verify on GitHub that the tag
    and both release variables are absent. Record the readback and revocation
@@ -405,11 +408,11 @@ token, Web Analytics site, and any fixture storage.
 6. The same writer owns production through at least 30 minutes of dashboard,
    authenticated API, and Worker health monitoring and one successful run of
    each scheduled job that runs on the deployed version, including Control's
-   15-minute maintenance cron. Next-window merges can
-   start once the batch lease is released. The next production deploy waits
-   for this watch to pass. Roll back on a regression and record the outcome.
+   15-minute maintenance cron. Ordinary merges can resume once the cut lease
+   is released. The next production deploy waits for this watch to pass.
+   Roll back on a regression and record the outcome.
 
-Record the three reviewed heads, their merge times and squash SHAs, the final
+Record the reviewed heads, their merge times and squash SHAs, the final
 bundle identity, staging and approval receipts, protected run and attempt,
 serving versions, revocation readback, and watch outcome. To measure time
 saved, record when the next PR is ready and when its merge can start given
