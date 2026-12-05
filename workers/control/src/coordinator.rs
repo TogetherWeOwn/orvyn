@@ -163,7 +163,6 @@ const SETTLE_FAST_MS: u64 = 2_000;
 /// Staged objects removed per cleanup pass, and how many are removed at once.
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
-const OUTPUT_S3_DELETE_CONCURRENCY: usize = 4;
 
 enum WorkflowSyncFailure {
     Launch(LaunchFailure),
@@ -1655,7 +1654,7 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
             use futures_util::{stream, StreamExt};
             let mut deletes = stream::iter(&external)
                 .map(|key| store.delete(key))
-                .buffer_unordered(OUTPUT_S3_DELETE_CONCURRENCY);
+                .buffer_unordered(crate::history::S3_DELETE_CONCURRENCY);
             // Settle every request before failing so the whole page stays journaled for retry.
             let mut result = Ok(());
             while let Some(deleted) = deletes.next().await {
