@@ -1214,6 +1214,46 @@ pub struct Upload {
     pub upload_id: Option<String>,
 }
 
+impl Journal<'_> {
+    /// Journals an object staged without a multipart upload in one D1 round trip. A row that
+    /// already holds an upload ID keeps it and the ID is returned, so the caller can abort that
+    /// upload before clearing the row.
+    pub async fn stage(&self, key: &str) -> nzb_storage::Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Live {
+            upload_id: String,
+        }
+        let args = [self.job_id.into(), key.into()];
+        let track = self
+            .db
+            .sql(
+                "INSERT INTO staging_uploads VALUES (?, ?, NULL) ON CONFLICT(job_id, object_key) DO NOTHING",
+                &args,
+            )
+            .map_err(journal_error)?;
+        let read = self
+            .db
+            .sql(
+                "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
+                &args,
+            )
+            .map_err(journal_error)?;
+        let results = self
+            .db
+            .0
+            .batch(vec![track, read])
+            .await
+            .map_err(journal_error)?;
+        let [_, live] = <[_; 2]>::try_from(results)
+            .map_err(|_| journal_error(crate::error("missing staging journal result")))?;
+        Ok(live
+            .results::<Live>()
+            .map_err(journal_error)?
+            .pop()
+            .map(|row| row.upload_id))
+    }
+}
+
 impl CleanupJournal for Journal<'_> {
     async fn pending(&self, prefix: &str) -> nzb_storage::Result<BTreeMap<String, Option<String>>> {
         let mut end = prefix.to_owned();
