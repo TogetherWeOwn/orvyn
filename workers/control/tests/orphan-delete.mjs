@@ -26,7 +26,7 @@ const remaining = fixtureKeys.filter(key =>
     key.startsWith(artifacts(id)) || key.startsWith(grabs(id))),
 ).sort();
 
-function fixtureEntry(Control, RustQueue) {
+function fixtureEntry(Control, RustQueue, DurableObject) {
   function binding(target, overrides) {
     return new Proxy(target, {
       get(source, property) {
@@ -39,12 +39,7 @@ function fixtureEntry(Control, RustQueue) {
     });
   }
 
-  class QueueCoordinator {
-    constructor(state, env) {
-      this.state = state;
-      this.env = env;
-    }
-
+  class QueueCoordinator extends DurableObject {
     // Only the explicit reconciliation command should touch fixture data.
     async alarm() {}
 
@@ -78,6 +73,7 @@ function fixtureEntry(Control, RustQueue) {
           return read(selected.find(id => prefix(id) === options.prefix), name, () => bucket.list(options));
         },
         delete: keys => {
+          if (active) throw new Error("Attempted deletion before metadata settled");
           events.push(["delete", selected.find(id => keys.includes(index(id)))]);
           return bucket.delete(keys);
         },
@@ -100,7 +96,7 @@ function fixtureEntry(Control, RustQueue) {
           });
         },
       });
-      const coordinator = new RustQueue(this.state, { ...this.env, DB, STAGING });
+      const coordinator = new RustQueue(this.ctx, { ...this.env, DB, STAGING });
       const response = await coordinator.fetch(request);
       const metadataMs = Object.values(times).reduce((sum, { start, end }) => sum + end - start, 0);
       const headers = new Headers(response.headers);
@@ -153,7 +149,7 @@ function fixtureEntry(Control, RustQueue) {
         });
         const url = new URL("http://localhost/api");
         url.search = new URLSearchParams({
-          mode: "queue", name: "delete_all_orphan", value: selected.slice().reverse().join(","),
+          mode: "status", name: "delete_all_orphan", value: selected.slice().reverse().join(","),
         });
         const response = await control.fetch(new Request(url, { method: "POST", headers: request.headers }));
         const after = await bucket.list();
@@ -178,8 +174,9 @@ function emitEntry() {
   for (const [name, fn] of Object.entries({ index, artifacts, grabs, fixtureEntry })) {
     console.log("const " + name + " = " + fn.toString() + ";");
   }
+  console.log('import { DurableObject } from "cloudflare:workers";');
   console.log('import Control, { QueueCoordinator as RustQueue } from "./build/index.js";');
-  console.log("const fixture = fixtureEntry(Control, RustQueue);");
+  console.log("const fixture = fixtureEntry(Control, RustQueue, DurableObject);");
   console.log("export const QueueCoordinator = fixture.QueueCoordinator;");
   console.log("export default { fetch: fixture.fetch };");
 }
@@ -206,6 +203,8 @@ function assertSuccess(result, expectedPeak) {
 
 function assertFailed(result, fail, expectedPeak) {
   assert.equal(result.status, 503);
+  assert.equal(result.body.status, false);
+  assert.equal(result.body.error, "Request could not be processed");
   assert.deepEqual(result.keys, fixtureKeys.slice().sort());
   assert.equal(result.trace.active, 0);
   assert.equal(result.trace.peak, expectedPeak);
