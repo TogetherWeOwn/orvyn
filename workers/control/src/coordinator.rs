@@ -970,6 +970,14 @@ impl QueueCoordinator {
             (false, false)
         };
         touched |= polled || inbox_pending;
+        // Read the prior revision before the quota check so competing observations
+        // cannot use an older quota result to advance a newer revision.
+        let observed = events::watches_queue(&settings);
+        let observation = if observed {
+            events::QueueObservation::read(db).await
+        } else {
+            Ok(None)
+        };
         let quota_reached = settings.monthly_quota_bytes != 0
             && crate::scheduler::state(db).await?.quota_enabled != 0
             && crate::scheduler::quota_bytes(db, &settings).await? >= settings.monthly_quota_bytes;
@@ -986,20 +994,16 @@ impl QueueCoordinator {
         let bandwidth = settings.bandwidth(limit, now);
         let delay = u64::from(settings.propagation_delay_seconds);
         let eligible = (now / 1_000).saturating_sub(delay);
-        let paused = manual_pause || bandwidth.paused;
-        let observed = events::watches_queue(&settings);
         let observation = async {
-            if observed {
-                if let Some(sealed) = config::sealed_current(db).await? {
-                    let busy = db.count(false, &JobFilters::default()).await? != 0;
-                    let no_providers = !settings.servers.iter().any(|server| server.enabled);
-                    let state = events::QueueState {
-                        paused,
-                        busy,
-                        quota: quota_reached,
-                        no_providers,
-                    };
-                    events::observe(db, &settings, &sealed, state).await?;
+            if let Some(snapshot) = observation? {
+                // A settings save or scheduled action can change the sealed settings
+                // mid-tick. Retry with queue controls computed from the new settings.
+                if probe.sealed.as_deref() != Some(snapshot.sealed.as_str())
+                    || !snapshot
+                        .record(db, &settings, bandwidth.paused, quota_reached)
+                        .await?
+                {
+                    self.wake(Duration::from_millis(100)).await?;
                 }
             }
             Ok::<(), worker::Error>(())
