@@ -1,6 +1,6 @@
 //! Parse NZB indexes and normalize each file's segments into download order.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 mod names;
 pub mod postprocess;
@@ -94,7 +94,7 @@ impl<'a> NzbXmlFiles<'a> {
     pub fn parse(xml: &'a str) -> Result<Self, NzbError> {
         let doc = xml_document(xml)?;
         let root = doc.root_element();
-        NzbDocument::from_root(root)?;
+        validate_root(root)?;
         let ranges = root
             .children()
             .filter(|node| node.has_tag_name("file"))
@@ -164,7 +164,7 @@ impl NzbDocument {
                         let meta = expect(meta?, "meta")?;
                         metadata.push(NzbMeta {
                             kind: text_attribute(meta, "meta", "type")?.into(),
-                            value: leaf_text(meta)?,
+                            value: leaf_text(meta)?.into_owned(),
                         });
                     }
                 }
@@ -230,6 +230,99 @@ impl NzbDocument {
     }
 }
 
+/// Apply every check of [`NzbDocument::from_root`] without collecting
+/// metadata, groups or segments.
+fn validate_root(root: Node<'_, '_>) -> Result<(), NzbError> {
+    let namespace = root.tag_name().namespace();
+    if root.tag_name().name() != "nzb" || !matches!(namespace, None | Some(NZB_NAMESPACE)) {
+        return Err(NzbError::Root);
+    }
+
+    let mut files = 0usize;
+    let mut total_bytes = 0u64;
+    let mut total_segments = 0usize;
+    let mut seen_head = false;
+
+    for child in structural_children(root) {
+        let child = child?;
+        match child.tag_name().name() {
+            "head" if !seen_head && files == 0 => {
+                seen_head = true;
+                for meta in structural_children(child) {
+                    let meta = expect(meta?, "meta")?;
+                    text_attribute(meta, "meta", "type")?;
+                    leaf_text(meta)?;
+                }
+            }
+            "file" => {
+                let (bytes, segments) = validate_file(child)?;
+                total_bytes = add_bytes(total_bytes, bytes)?;
+                total_segments = total_segments
+                    .checked_add(segments)
+                    .ok_or(NzbError::TotalsOverflow)?;
+                files += 1;
+            }
+            _ => return Err(structure(child, "<file> or an initial <head>")),
+        }
+    }
+    if files == 0 {
+        return Err(structure(root, "at least one <file>"));
+    }
+    Ok(())
+}
+
+/// Validate one `<file>`; returns its advertised byte total and segment count.
+fn validate_file(node: Node<'_, '_>) -> Result<(u64, usize), NzbError> {
+    text_attribute(node, "file", "subject")?;
+    text_attribute(node, "file", "poster")?;
+    number_attribute::<u64>(node, "file", "date")?;
+    let mut children = structural_children(node);
+    let groups_node = expect(next_child(&mut children, node, "<groups>")?, "groups")?;
+    let segments_node = expect(next_child(&mut children, node, "<segments>")?, "segments")?;
+    if let Some(child) = children.next() {
+        return Err(structure(child?, "the end of <file>"));
+    }
+
+    let mut groups = 0usize;
+    for group in structural_children(groups_node) {
+        group_name(expect(group?, "group")?)?;
+        groups += 1;
+    }
+    if groups == 0 {
+        return Err(structure(groups_node, "at least one <group>"));
+    }
+
+    let mut total_bytes = 0;
+    let mut count = 0usize;
+    let mut ordered = true;
+    let mut previous_number = 0;
+    for segment in structural_children(segments_node) {
+        let (number, bytes, _) = segment_parts(expect(segment?, "segment")?)?;
+        total_bytes = add_bytes(total_bytes, bytes)?;
+        ordered &= previous_number < number;
+        previous_number = number;
+        count += 1;
+    }
+    if !ordered {
+        // Rare: out-of-order segments. Collect only the numbers to find a
+        // duplicate; every segment was already validated above.
+        let mut numbers: Vec<u32> = Vec::with_capacity(count);
+        numbers.extend(structural_children(segments_node).filter_map(|segment| {
+            segment
+                .ok()
+                .and_then(|segment| number_attribute::<u32>(segment, "segment", "number").ok())
+        }));
+        numbers.sort_unstable();
+        if let Some(pair) = numbers.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(NzbError::DuplicateSegment {
+                number: pair[0],
+                position: position(node),
+            });
+        }
+    }
+    Ok((total_bytes, count))
+}
+
 fn xml_document(xml: &str) -> Result<roxmltree::Document<'_>, NzbError> {
     #[cfg(test)]
     tests::XML_PARSES.with(|count| count.set(count.get() + 1));
@@ -257,11 +350,7 @@ impl NzbFile {
         let mut groups = Vec::new();
         for group in structural_children(groups_node) {
             let group = expect(group?, "group")?;
-            let name = leaf_text(group)?;
-            if name.is_empty() || name.chars().any(char::is_whitespace) {
-                return Err(structure(group, "a newsgroup name"));
-            }
-            groups.push(name);
+            groups.push(group_name(group)?.into_owned());
         }
         if groups.is_empty() {
             return Err(structure(groups_node, "at least one <group>"));
@@ -321,33 +410,10 @@ impl NzbFile {
 
 impl NzbSegment {
     fn parse(node: Node<'_, '_>) -> Result<Self, NzbError> {
-        let number = number_attribute::<std::num::NonZeroU32>(node, "segment", "number")?.get();
-        let bytes = number_attribute(node, "segment", "bytes")?;
-        let joined;
-        let text = match node.first_child() {
-            Some(child) if child.is_text() && child.next_sibling().is_none() => {
-                child.text().unwrap_or_default().trim()
-            }
-            _ => {
-                joined = leaf_text(node)?;
-                &joined
-            }
-        };
-        let id = text
-            .strip_prefix('<')
-            .and_then(|id| id.strip_suffix('>'))
-            .unwrap_or(text);
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>'))
-        {
-            return Err(NzbError::MessageId(position(node)));
-        }
-
+        let (number, bytes, id) = segment_parts(node)?;
         let mut message_id = String::with_capacity(id.len() + 2);
         message_id.push('<');
-        message_id.push_str(id);
+        message_id.push_str(&id);
         message_id.push('>');
         Ok(Self {
             number,
@@ -355,6 +421,47 @@ impl NzbSegment {
             message_id,
         })
     }
+}
+
+/// Validate one `<segment>` and return its number, byte count and bare
+/// message ID, borrowing the text in the common single-text-node case.
+fn segment_parts<'a>(node: Node<'a, '_>) -> Result<(u32, u64, Cow<'a, str>), NzbError> {
+    let number = number_attribute::<std::num::NonZeroU32>(node, "segment", "number")?.get();
+    let bytes = number_attribute(node, "segment", "bytes")?;
+    let text = match node.first_child() {
+        Some(child) if child.is_text() && child.next_sibling().is_none() => {
+            Cow::Borrowed(child.text().unwrap_or_default().trim())
+        }
+        _ => leaf_text(node)?,
+    };
+    let id = strip_brackets(&text);
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>'))
+    {
+        return Err(NzbError::MessageId(position(node)));
+    }
+    let id = match text {
+        Cow::Borrowed(text) => Cow::Borrowed(strip_brackets(text)),
+        Cow::Owned(text) => Cow::Owned(strip_brackets(&text).to_owned()),
+    };
+    Ok((number, bytes, id))
+}
+
+fn strip_brackets(text: &str) -> &str {
+    text.strip_prefix('<')
+        .and_then(|id| id.strip_suffix('>'))
+        .unwrap_or(text)
+}
+
+/// Validate one `<group>` and return its trimmed newsgroup name.
+fn group_name<'a>(group: Node<'a, '_>) -> Result<Cow<'a, str>, NzbError> {
+    let name = leaf_text(group)?;
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return Err(structure(group, "a newsgroup name"));
+    }
+    Ok(name)
 }
 
 fn has_external_doctype(xml: &str) -> Result<bool, NzbError> {
@@ -405,21 +512,28 @@ fn expect<'a, 'input>(
     }
 }
 
-fn leaf_text(node: Node<'_, '_>) -> Result<String, NzbError> {
-    let mut value = String::new();
+fn leaf_text<'a>(node: Node<'a, '_>) -> Result<Cow<'a, str>, NzbError> {
+    let mut value = Cow::Borrowed("");
+    let mut seen = false;
     for child in node.children() {
         if let Some(text) = child.text().filter(|_| child.is_text()) {
-            value.push_str(text);
+            if seen {
+                value.to_mut().push_str(text);
+            } else {
+                value = Cow::Borrowed(text);
+                seen = true;
+            }
         } else if child.is_element() {
             return Err(structure(child, "text"));
         }
     }
-    let trimmed = value.trim();
-    if trimmed.len() == value.len() {
-        Ok(value)
-    } else {
-        Ok(trimmed.into())
-    }
+    Ok(match value {
+        Cow::Borrowed(value) => Cow::Borrowed(value.trim()),
+        Cow::Owned(value) => match value.trim() {
+            trimmed if trimmed.len() == value.len() => Cow::Owned(value),
+            trimmed => Cow::Owned(trimmed.into()),
+        },
+    })
 }
 
 fn text_attribute<'a>(
