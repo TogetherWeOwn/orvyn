@@ -318,31 +318,71 @@ pub struct StoredMember {
 /// The volumes of a ZIP archive whose members can be copied without decoding.
 #[derive(Debug)]
 pub struct StoredZip {
-    /// Staged volume keys and sizes in archive order.
-    pub volumes: Vec<(String, u64)>,
+    volumes: Vec<(String, u64)>,
+    volume_offsets: Vec<u64>,
     /// Members in catalog order, with the output prefix applied to each path.
     pub members: Vec<StoredMember>,
 }
 
 impl StoredZip {
+    fn new(volumes: Vec<(String, u64)>, members: Vec<StoredMember>) -> Self {
+        let mut volume_offsets = Vec::with_capacity(volumes.len() + 1);
+        let mut end = 0u64;
+        volume_offsets.push(end);
+        for (_, size) in &volumes {
+            end = end.saturating_add(*size);
+            volume_offsets.push(end);
+        }
+        Self {
+            volumes,
+            volume_offsets,
+            members,
+        }
+    }
+
+    /// Staged volume keys and sizes in archive order.
+    pub fn volumes(&self) -> &[(String, u64)] {
+        &self.volumes
+    }
+
+    fn volume_pieces(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        let end = offset.saturating_add(length);
+        // Find the first exclusive end above the offset, skipping any empty
+        // volumes at that boundary while keeping the original volume indices.
+        let first = self.volume_offsets[1..].partition_point(|&stop| stop <= offset);
+        let mut position = offset;
+        self.volume_offsets[first..]
+            .windows(2)
+            .enumerate()
+            .map_while(move |(index, bounds)| {
+                if position == end {
+                    return None;
+                }
+                let next = end.min(bounds[1]);
+                let piece = (first + index, position - bounds[0], next - position);
+                position = next;
+                Some(piece)
+            })
+            .filter(|&(_, _, length)| length != 0)
+    }
+
     /// Split `length` bytes at logical `offset` of the concatenated volumes
     /// into `(key, offset, length)` ranges of at most `limit` bytes that do
     /// not cross a volume boundary.
     pub fn ranges(&self, offset: u64, length: u64, limit: u64) -> Vec<(String, u64, usize)> {
         let mut ranges = Vec::new();
-        let (mut position, end) = (offset, offset.saturating_add(length));
-        let mut start = 0;
-        for (key, size) in &self.volumes {
-            let stop = start + size;
-            while position < end && position < stop {
-                let length = (end.min(stop) - position).min(limit.max(1));
-                ranges.push((key.clone(), position - start, length as usize));
-                position += length;
+        let limit = limit.max(1);
+        for (index, mut start, mut remaining) in self.volume_pieces(offset, length) {
+            while remaining != 0 {
+                let length = remaining.min(limit);
+                ranges.push((self.volumes[index].0.clone(), start, length as usize));
+                start += length;
+                remaining -= length;
             }
-            if position == end {
-                break;
-            }
-            start = stop;
         }
         ranges
     }
@@ -350,22 +390,7 @@ impl StoredZip {
     /// Split `length` bytes at logical `offset` of the concatenated volumes
     /// into one `(volume index, offset, length)` piece per volume they touch.
     pub fn pieces(&self, offset: u64, length: u64) -> Vec<(usize, u64, u64)> {
-        let mut pieces = Vec::new();
-        let (mut position, end) = (offset, offset.saturating_add(length));
-        let mut start = 0u64;
-        for (index, (_, size)) in self.volumes.iter().enumerate() {
-            let stop = start.saturating_add(*size);
-            if position < end && position < stop {
-                let next = end.min(stop);
-                pieces.push((index, position - start, next - position));
-                position = next;
-            }
-            if position == end {
-                break;
-            }
-            start = stop;
-        }
-        pieces
+        self.volume_pieces(offset, length).collect()
     }
 }
 
@@ -494,13 +519,13 @@ pub async fn stored_zip(
             member.path = format!("{prefix}/{}", member.path);
         }
     }
-    Ok(Some(StoredZip {
-        volumes: volumes
+    Ok(Some(StoredZip::new(
+        volumes
             .iter()
             .map(|volume| (volume.key().to_owned(), volume.bytes()))
             .collect(),
         members,
-    }))
+    )))
 }
 
 fn signature_format(signature: &[u8]) -> Option<Format> {
