@@ -1055,11 +1055,34 @@ in `double1`, success in `double2`, and retry in `double3`.
 
 Article and PAR2 service failures and scheduled control failures write to the
 same dataset as `blob1 = 'worker_error'`, with the operation in `blob2` and
-the status in `double1`. Chart counts with `SUM(_sample_interval)` so Analytics
-Engine's query sampling is accounted for. Article 5xx responses count as
-failures, while the provider capacity, quota, and disconnect responses are
-handled by the caller. Platform terminations remain visible in Worker
-invocation analytics.
+the status in `double1`. The Articles service writes these failure points for
+5xx responses other than provider cooldown (503). Platform terminations remain
+visible in Worker invocation analytics.
+
+Each completed HTTP request at the Articles `ProviderConnections` Durable
+Object writes one `provider_request` point. `blob2` and `index1` contain the
+allowlisted operation (`/articles`, `/provider`, or `unknown`) and `double1`
+contains the final HTTP status. These points carry only the operation and status.
+They cover both direct calls from Control and calls forwarded through the
+Articles service. Scheduled alarms are tracked by Worker invocation analytics.
+
+Run this query against the environment's `METRICS` dataset. Use
+`SUM(_sample_interval)` for both request and failure counts to account for
+Analytics Engine sampling.
+
+```sql
+SELECT blob2 AS operation, double1 AS status, SUM(_sample_interval) AS requests
+FROM nzb_control_metrics
+WHERE blob1 = 'provider_request' AND timestamp >= NOW() - INTERVAL '1' HOUR
+GROUP BY blob2, double1
+ORDER BY operation, status
+```
+
+For `/articles`, a 200 is a completed batch envelope. Inspect the batch-outcome
+logs for missing articles, provider errors, or rejected yEnc within that
+envelope. Status 429 indicates local capacity pressure, 423 an exhausted provider
+quota, 409 a disconnected session, and 503 provider cooldown. Other 5xx values
+indicate service errors.
 
 ## Media duplicate policy
 

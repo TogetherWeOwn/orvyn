@@ -1,6 +1,9 @@
 // Build the Articles Worker with GITHUB_SHA set to the revision under test.
 // prepare DIR writes an isolated Worker entry, a sealed D1 seed and fixture secrets.
 // probe URL DIR checks HTTP envelopes. verify TAIL_JSON DIR SHA [BUILD_SHA] checks Workers logs.
+// probe-counts URL DIR checks HTTP statuses. On a fresh Analytics Engine dataset,
+// run the operations guide's weighted query and its equivalent for worker_error,
+// then pass both JSON results to verify-counts COUNTS_JSON FAILURES_JSON.
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -53,6 +56,7 @@ function fixtureSocket(origin) {
           else if (authenticated && /^(BODY|STAT) /.test(line)) {
             const [verb, id] = line.split(" ");
             switch (origin.ids[id]) {
+              case "hold": break; // Hold the only connection until a disconnect command.
               case "missing": send("430 missing\r\n"); break;
               case "protocol": send("300 unexpected reply\r\n"); break;
               case "clean":
@@ -87,14 +91,18 @@ async function prepare(directory) {
   ]);
   const origin = {
     host: `fixture-origin-${hex()}.invalid`, username: `fixture-user-${hex()}`, password: `fixture-password-${hex()}`,
-    ids: Object.fromEntries(["missing", "protocol", "corrupt", "clean"].map((kind) => [`<${hex()}@fixture.invalid>`, kind])),
+    ids: Object.fromEntries(["missing", "protocol", "corrupt", "clean", "hold"].map((kind) => [`<${hex()}@fixture.invalid>`, kind])),
     bodies: { clean: [...body(crc32(clean).toString(16).padStart(8, "0"))], corrupt: [...body("00000000")] },
   };
   const id = Object.fromEntries(Object.entries(origin.ids).map(([id, kind]) => [kind, id]));
   const job = { decoded: hex(), raw: hex() };
-  const settings = { servers: [{
+  const server = {
     host: origin.host, port: 563, connections: 1, login: { username: origin.username, password: origin.password },
     transport: { mode: "direct_tls" }, policy: { pipeline_depth: 4, disable_penalties: true },
+  };
+  const quotaHost = `fixture-quota-${hex()}.invalid`;
+  const settings = { servers: [server, {
+    ...server, host: quotaHost, policy: { quota_bytes: 1, quota_starting_bytes: 1 },
   }] };
   function seal(direct_decode) {
     const nonce = randomBytes(12);
@@ -121,10 +129,15 @@ export default {
     if (!env.FIXTURE_KEY || request.headers.get("x-fixture-key") !== env.FIXTURE_KEY) {
       return new Response(null, { status: 401 });
     }
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/direct/")) {
+      url.pathname = url.pathname.slice("/direct".length);
+      return env.PROVIDERS.getByName("direct-fixture").fetch(new Request(url, request));
+    }
     return articles.fetch(request, env);
   },
 };\n`);
-  const canaries = [gate, key.toString("base64"), origin.host, origin.username, origin.password, filename, clean,
+  const canaries = [gate, key.toString("base64"), origin.host, quotaHost, origin.username, origin.password, filename, clean,
     encoded.toString("latin1"), encoded.toString("base64"), ...Object.keys(origin.ids).map((id) => id.slice(1, -1))];
   await writeFile(join(directory, "fixtures.json"), JSON.stringify({ gate, id, job, origin, filename, clean, canaries }), { mode: 0o600 });
 }
@@ -209,4 +222,54 @@ async function verify(path, directory, commit, buildCommit = commit) {
   console.log(`Verified ${outcomes.length} bounded, correlated outcomes and zero fixture data in logs for ${commit}`);
 }
 
-await { prepare, probe, verify }[command](...args);
+async function probeCounts(url, directory) {
+  const { gate, id, job, origin } = JSON.parse(await readFile(join(directory, "fixtures.json")));
+  const post = async (path, body) => {
+    const response = await fetch(`${url}${path}`, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(45_000),
+      headers: { "x-fixture-key": gate }, body: JSON.stringify(body),
+    });
+    await response.arrayBuffer();
+    return response.status;
+  };
+  const batch = (kind, server = 0) => post("/articles", { job: job.decoded, server, ids: [id[kind]] });
+  const manage = (action, fields) => post("/provider", { host: origin.host, port: 563, action, ...fields });
+  assert.equal(await batch("clean"), 200);
+  assert.equal(await batch("clean", 1), 423);
+  assert.equal(await manage("block", { seconds: 60 }), 200);
+  assert.equal(await batch("clean"), 503);
+  assert.equal(await manage("unblock"), 200);
+  const held = [batch("hold"), batch("hold")];
+  const capacity = await Promise.race(held);
+  assert.equal(await manage("disconnect"), 200);
+  assert.equal(capacity, 429);
+  assert.deepEqual((await Promise.all(held)).sort(), [409, 429]);
+  assert.equal(await post(`/direct/${origin.host}`, {}), 404);
+  assert.equal(await post("/direct/articles", {}), 500);
+  assert.equal(await post("/articles", {}), 502); // The outer handler's legacy failure point.
+  console.log("Verified provider and service HTTP responses");
+}
+
+async function verifyCounts(path, failuresPath) {
+  const rows = async (file) => {
+    const { data } = JSON.parse(await readFile(file, "utf8"));
+    // The SQL API serializes UInt64 totals as JSON strings.
+    return data.map((row) => ({
+      ...row, requests: typeof row.requests === "string" ? Number(row.requests) : row.requests,
+    }));
+  };
+  assert.deepEqual(await rows(path), [
+    { operation: "/articles", status: 200, requests: 1 },
+    { operation: "/articles", status: 409, requests: 1 },
+    { operation: "/articles", status: 423, requests: 1 },
+    { operation: "/articles", status: 429, requests: 1 },
+    { operation: "/articles", status: 500, requests: 1 },
+    { operation: "/articles", status: 503, requests: 1 },
+    { operation: "/provider", status: 200, requests: 3 },
+    { operation: "unknown", status: 404, requests: 1 },
+  ]);
+  assert.deepEqual(await rows(failuresPath), [{ operation: "articles", status: 502, requests: 1 }]);
+  console.log("Verified weighted ProviderConnections counts and legacy failure counts");
+}
+
+await { prepare, probe, verify, "probe-counts": probeCounts, "verify-counts": verifyCounts }[command](...args);
