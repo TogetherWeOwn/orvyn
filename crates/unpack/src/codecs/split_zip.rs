@@ -1,8 +1,9 @@
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use crate::{input::Reader, Error, Result, MAX_ENTRIES};
 
 const CENTRAL_LIMIT: u64 = 8 * 1024 * 1024;
+const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
 const EOCD: &[u8; 4] = b"PK\x05\x06";
 const ZIP64_END: &[u8; 4] = b"PK\x06\x06";
 const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
@@ -50,10 +51,12 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
     }
     reader.seek(SeekFrom::Start(end.offset))?;
     let mut directory = Vec::with_capacity(end.size as usize);
+    // Keep read-ahead inside the declared directory, even when it spans volumes.
+    let mut scan = BufReader::with_capacity(DIRECTORY_BUFFER_BYTES, reader.by_ref().take(end.size));
     let mut remaining = end.size;
     for _ in 0..end.entries {
         let mut entry = [0; 46];
-        reader.read_exact(&mut entry)?;
+        scan.read_exact(&mut entry)?;
         if &entry[..4] != CENTRAL {
             return Err(Error::Invalid("ZIP central header signature"));
         }
@@ -64,15 +67,16 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
             .checked_sub((46 + name_len + extra_len + comment_len) as u64)
             .ok_or(Error::Invalid("truncated ZIP directory"))?;
         let mut variable = vec![0; name_len + extra_len + comment_len];
-        reader.read_exact(&mut variable)?;
+        scan.read_exact(&mut variable)?;
         let (name, rest) = variable.split_at(name_len);
         let (extra, comment) = rest.split_at(extra_len);
-        let extra = rebase_entry(&reader, &mut entry, extra, end.offset)?;
+        let extra = rebase_entry(scan.get_ref().get_ref(), &mut entry, extra, end.offset)?;
         directory.extend(entry);
         directory.extend(name);
         directory.extend(extra);
         directory.extend(comment);
     }
+    drop(scan);
     let directory_size = directory.len() as u64;
     directory.extend(ZIP64_END);
     directory.extend(44u64.to_le_bytes());
