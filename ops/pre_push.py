@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -295,34 +296,77 @@ def heavy(names, workers, smoke):
     check_workers(workers, smoke)
 
 
+def check_toolchain(workers):
+    """Fail when this machine cannot run the heavy steps. Used to vet an offload box."""
+    missing = [tool for tool in ("cargo", "rustup", "node", "worker-build") if not shutil.which(tool)]
+    if missing:
+        raise ValueError(f"Missing {', '.join(missing)}.")
+    targets = subprocess.check_output(["rustup", "target", "list", "--installed"], text=True).split()
+    if WASM not in targets:
+        raise ValueError(f"Missing the {WASM} target.")
+    if workers:
+        version = subprocess.check_output(["worker-build", "--version"], text=True).strip()
+        if version != "0.9.0":
+            raise ValueError(f"worker-build is {version}, not 0.9.0.")
+
+
+KEEPALIVE_SECONDS = 600
+SESSION_MINUTES = 180
+EXEC_SECONDS = 9000
+
+
 def offload(head, names, workers, smoke):
-    """Run the heavy steps in one Boat session. Return False when no session could be started."""
+    """Run the heavy steps in one Boat session. Return False when the box is unusable (nothing was checked)."""
     tool = handoff_tool("t3-boat-offload")
     if not tool:
         return False
     label = f"prepush-{head[:8]}-{os.getpid()}"
-    remote = ["python3", "ops/pre_push.py", "--heavy",
-              "--packages", ",".join(names), "--workers", ",".join(sorted(str(w) for w in workers))]
+    workers_arg = ",".join(sorted(str(w) for w in workers))
+    remote = ["python3", "ops/pre_push.py", "--heavy"]
+    if names:
+        remote += ["--packages", ",".join(names)]
+    if workers_arg:
+        remote += ["--workers", workers_arg]
     if smoke:
         remote.append("--smoke")
-    started = subprocess.run([tool, "session", "start", label, "--ttl-min", "90"], check=False)
+    probe = ["python3", "ops/pre_push.py", "--toolchain"]
+    if workers_arg:
+        probe += ["--workers", workers_arg]
+    exec_args = [tool, "session", "exec", label, "--cwd", "src"]
+    started = subprocess.run([tool, "session", "start", label, "--ttl-min", str(SESSION_MINUTES)], check=False)
     if started.returncode:
         return False
+    stop = threading.Event()
+
+    def keepalive():
+        # The sweep deletes sessions idle for 30 minutes, and a long exec only counts as use when it starts.
+        while not stop.wait(KEEPALIVE_SECONDS):
+            subprocess.run([*exec_args, "--timeout", "60", "--", "true"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     try:
         with tempfile.TemporaryDirectory() as scratch:
             source = Path(scratch) / "src"
             source.mkdir()
             # Send the verified commit, not the worktree with its target directory.
             archive = subprocess.Popen(["git", "archive", head], cwd=ROOT, stdout=subprocess.PIPE)
-            run("tar", "-x", "-C", str(source), stdin=archive.stdout)
-            archive.stdout.close()
-            if archive.wait():
+            try:
+                run("tar", "-x", "-C", str(source), stdin=archive.stdout)
+            finally:
+                archive.stdout.close()
+                archive.wait()
+            if archive.returncode:
                 raise ValueError("git archive failed.")
             if subprocess.run([tool, "session", "push", label, str(source)], check=False).returncode:
                 return False
-        run(tool, "session", "exec", label, "--cwd", "src", "--timeout", "7200", "--", *remote)
+        if subprocess.run([*exec_args, "--timeout", "600", "--", *probe], check=False).returncode:
+            return False
+        thread = threading.Thread(target=keepalive, daemon=True)
+        thread.start()
+        run(*exec_args, "--timeout", str(EXEC_SECONDS), "--", *remote)
         return True
     finally:
+        stop.set()
         subprocess.run([tool, "session", "delete", label], check=False)
 
 
@@ -377,12 +421,16 @@ def main():
     mode.add_argument("--install", action="store_true", help="install the Git hook for this worktree")
     mode.add_argument("--hook", nargs=3, metavar=("REMOTE", "URL", "PREVIOUS"), help=argparse.SUPPRESS)
     mode.add_argument("--heavy", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--toolchain", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--base", help="compare HEAD with this commit instead of its origin/main merge base")
     parser.add_argument("--packages", default="", help=argparse.SUPPRESS)
     parser.add_argument("--workers", default="", help=argparse.SUPPRESS)
     parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.chdir(ROOT)
+    if args.toolchain:
+        check_toolchain({Path(w) for w in args.workers.split(",") if w})
+        return
     if args.heavy:
         # Runs inside the offload session on the commit that was pushed there.
         heavy([n for n in args.packages.split(",") if n], {Path(w) for w in args.workers.split(",") if w},

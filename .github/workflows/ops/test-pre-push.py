@@ -142,28 +142,70 @@ class ToolTest(unittest.TestCase):
                 mock.patch.object(pre_push.shutil, "which", return_value=None):
             self.assertFalse(pre_push.server_busy())
 
+    def boat(self, probe_status=0, heavy_status=0, push_status=0):
+        directory = self.tool_dir()
+        log = directory / "calls.log"
+        script = directory / "t3-boat-offload"
+        script.write_text(
+            f'#!/bin/sh\necho "$@" >> "{log}"\n'
+            f'case "$*" in\n'
+            f'  *" push "*|"session push"*) exit {push_status};;\n'
+            f'  *--toolchain*) exit {probe_status};;\n'
+            f'  *--heavy*) exit {heavy_status};;\n'
+            f'esac\n')
+        script.chmod(0o755)
+        return directory, log
+
+    def offload(self, directory, workers, smoke, names=("core", "store")):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        with mock.patch.object(pre_push, "HANDOFF_BIN", directory):
+            return pre_push.offload(head, list(names), workers, smoke)
+
+    def verbs(self, log):
+        return [" ".join(line.split()[:2]) for line in log.read_text().splitlines()]
+
     def test_offload_runs_one_session_and_always_deletes_it(self):
-        for exec_status in (0, 3):
-            directory = self.tool_dir()
-            log = directory / "calls.log"
-            script = directory / "t3-boat-offload"
-            script.write_text(
-                f'#!/bin/sh\necho "$@" >> "{log}"\n'
-                f'if [ "$2" = exec ]; then exit {exec_status}; fi\n')
-            script.chmod(0o755)
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-            with mock.patch.object(pre_push, "HANDOFF_BIN", directory):
-                if exec_status:
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        pre_push.offload(head, ["core", "store"], {pre_push.CONTROL}, True)
-                else:
-                    self.assertTrue(pre_push.offload(head, ["core", "store"], {pre_push.CONTROL}, True))
-            lines = log.read_text().splitlines()
-            self.assertEqual(["session start", "session push", "session exec", "session delete"],
-                             [" ".join(line.split()[:2]) for line in lines], lines)
-            self.assertEqual(1, len({line.split()[2] for line in lines}), "one session per push")
-            self.assertTrue(lines[2].endswith(
-                "ops/pre_push.py --heavy --packages core,store --workers workers/control --smoke"), lines[2])
+        directory, log = self.boat()
+        self.assertTrue(self.offload(directory, {pre_push.CONTROL}, True))
+        lines = log.read_text().splitlines()
+        self.assertEqual(["session start", "session push", "session exec", "session exec", "session delete"],
+                         self.verbs(log), lines)
+        self.assertEqual(1, len({line.split()[2] for line in lines}), "one session per push")
+        self.assertTrue(lines[3].endswith(
+            "ops/pre_push.py --heavy --packages core,store --workers workers/control --smoke"), lines[3])
+
+    def test_failed_heavy_run_fails_the_push_and_deletes_the_session(self):
+        directory, log = self.boat(heavy_status=3)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.offload(directory, {pre_push.CONTROL}, False)
+        self.assertEqual("session delete", self.verbs(log)[-1])
+
+    def test_empty_package_and_worker_lists_are_left_out(self):
+        directory, log = self.boat()
+        self.assertTrue(self.offload(directory, set(), True, names=()))
+        heavy = [line for line in log.read_text().splitlines() if "--heavy" in line]
+        self.assertEqual(1, len(heavy))
+        self.assertTrue(heavy[0].endswith("ops/pre_push.py --heavy --smoke"), heavy[0])
+        self.assertNotIn("--packages", heavy[0])
+        self.assertNotIn("--workers", heavy[0])
+
+    def test_unusable_box_falls_back_without_running_the_checks(self):
+        directory, log = self.boat(probe_status=1)
+        self.assertFalse(self.offload(directory, {pre_push.CONTROL}, False))
+        self.assertEqual(["session start", "session push", "session exec", "session delete"], self.verbs(log))
+        self.assertFalse([line for line in log.read_text().splitlines() if "--heavy" in line])
+
+    def test_failed_push_falls_back_and_deletes_the_session(self):
+        directory, log = self.boat(push_status=1)
+        self.assertFalse(self.offload(directory, {pre_push.CONTROL}, False))
+        self.assertEqual(["session start", "session push", "session delete"], self.verbs(log))
+
+    def test_heavy_arguments_reach_the_checks(self):
+        with mock.patch.object(pre_push, "heavy") as heavy, \
+                mock.patch.object(pre_push.sys, "argv", ["pre_push.py", "--heavy", "--workers",
+                                                         "workers/control,workers/egress", "--smoke"]):
+            pre_push.main()
+        heavy.assert_called_once_with([], {Path("workers/control"), Path("workers/egress")}, True)
 
     def test_failed_session_start_reports_unavailable(self):
         directory = self.tool_dir(**{"t3-boat-offload": "exit 1\n"})
