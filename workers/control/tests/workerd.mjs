@@ -4102,6 +4102,17 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(manual).first()).state, "paused");
 
   const episodesBefore = feedRequests.filter((path) => path === "/episodes.xml").length;
+  // Preview and grab each read the feed once. A third read here is a poll
+  // before the rewind, which would also satisfy the wait below early.
+  if (episodesBefore !== 2) {
+    assert.fail(`feed polled before the scheduled rewind: ${JSON.stringify({
+      episodesBefore,
+      jobs: (await db.prepare("SELECT name, state FROM jobs WHERE name IN ('Named episode','Global episode')").all()).results,
+      feed_poll: await db.prepare("SELECT next_poll, unixepoch() AS now FROM feed_poll WHERE id = 1").first(),
+      schedule: await db.prepare("SELECT scheduled_minute, schedule_revision_minute FROM queue_control WHERE id = 1").first(),
+      rule_minute: scheduleMinute,
+    })}`);
+  }
   await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
     .bind(scheduleMinute, scheduleMinute - 1).run();
   await wakeBurst();
