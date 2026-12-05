@@ -109,6 +109,13 @@ pub struct ArticleBatchOutcome {
 
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Serialize)]
+pub struct FeedPreviewDegradation {
+    pub total_sources: usize,
+    pub unavailable_sources: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Serialize)]
 struct Event<'a> {
     #[serde(rename = "ref")]
     reference: &'a Reference,
@@ -139,6 +146,8 @@ struct Event<'a> {
     article_batch: Option<ArticleBatchOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     par2_recovery_dispatch: Option<Par2RecoveryDispatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feed_preview_degradation: Option<FeedPreviewDegradation>,
 }
 
 pub fn error_class(status: u16) -> Option<&'static str> {
@@ -209,13 +218,34 @@ mod tests {
             par2_block_verdict: None,
             article_batch: None,
             par2_recovery_dispatch: None,
+            feed_preview_degradation: None,
         };
         assert_eq!(
-            serde_json::to_value(event).unwrap(),
+            serde_json::to_value(&event).unwrap(),
             json!({
                 "ref": "8a123456789abcde-SEA", "service": "control",
                 "route": "/api/jobs/:id", "version": "0.1.0", "duration_ms": 87,
                 "error_class": "forbidden", "status": 403,
+            }),
+        );
+
+        let degraded = Event {
+            route: Some("/api/feeds/preview"),
+            error_class: Some("feed_sources_unavailable"),
+            status: 200,
+            feed_preview_degradation: Some(FeedPreviewDegradation {
+                total_sources: 3,
+                unavailable_sources: 1,
+            }),
+            ..event
+        };
+        assert_eq!(
+            serde_json::to_value(degraded).unwrap(),
+            json!({
+                "ref": ray, "service": "control", "route": "/api/feeds/preview",
+                "version": "0.1.0", "duration_ms": 87,
+                "error_class": "feed_sources_unavailable", "status": 200,
+                "feed_preview_degradation": {"total_sources": 3, "unavailable_sources": 1},
             }),
         );
     }
@@ -246,6 +276,7 @@ mod tests {
             }),
             article_batch: None,
             par2_recovery_dispatch: None,
+            feed_preview_degradation: None,
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
@@ -286,6 +317,7 @@ mod tests {
                 requested_blocks: 3,
                 selected_volumes: 1,
             }),
+            feed_preview_degradation: None,
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
