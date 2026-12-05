@@ -21,6 +21,8 @@ pub struct Decoded {
     /// Zero-based offset in the full file.
     pub offset: u64,
     pub part: Option<u64>,
+    /// CRC32 of the decoded bytes, computed whether or not the trailer carries one.
+    pub crc32: u32,
 }
 
 struct Header {
@@ -173,14 +175,14 @@ fn decode_body<'a>(
     } else {
         field(trailer, b"crc32=").or(part_crc)
     };
+    crc.update(&output[checksummed..bytes_written]);
+    let actual = crc.finalize();
     if let Some(checksum) = checksum {
         let expected = std::str::from_utf8(checksum)
             .ok()
             .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .ok_or(Error::Framing("invalid CRC32"))?;
-        crc.update(&output[checksummed..]);
-        let actual = crc.finalize();
         if expected != actual {
             return Err(Error::Checksum { expected, actual });
         }
@@ -190,6 +192,7 @@ fn decode_body<'a>(
         file_size,
         offset,
         part,
+        crc32: actual,
     })
 }
 
@@ -323,7 +326,8 @@ mod tests {
                         bytes_written: 9,
                         file_size,
                         offset,
-                        part
+                        part,
+                        crc32: 0xcbf4_3926,
                     }
                 );
             }
@@ -337,6 +341,8 @@ mod tests {
         assert_eq!(filename(article), None);
         let mut output = [0];
         let info = decode(article, &mut output).unwrap();
+        // Without a trailer checksum the decoder still reports the body CRC.
+        assert_eq!(info.crc32, crc32fast::hash(&output));
         assert_eq!(decode_owned(article).unwrap(), (output.to_vec(), info));
         assert_eq!(
             decode_owned(b"preamble only"),
@@ -381,6 +387,7 @@ mod tests {
             assert_eq!(info.file_size, file_size);
             assert_eq!(info.offset, offset);
             assert_eq!(info.part, part);
+            assert_eq!(info.crc32, checksum);
             assert_eq!(filename(&article), Some(b"test file".as_slice()));
             assert_eq!(output.capacity(), output.len());
             assert!(output.capacity() * 5 <= previous.capacity() * 3);
@@ -438,7 +445,8 @@ mod tests {
                 bytes_written: 256,
                 file_size: 256,
                 offset: 0,
-                part: None
+                part: None,
+                crc32: 0x2905_8c73,
             }
         );
         assert_eq!(output[..256], expected);
@@ -470,7 +478,8 @@ mod tests {
                 bytes_written: 9,
                 file_size: 900,
                 offset: 9,
-                part: Some(2)
+                part: Some(2),
+                crc32: 0xcbf4_3926,
             }
         );
         assert_eq!(&output, b"123456789");

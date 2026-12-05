@@ -1067,16 +1067,15 @@ impl Pipeline {
         } else {
             first.await?
         });
-        while let Some((body, eof)) = fetched.take() {
+        while let Some((body, eof, crc)) = fetched.take() {
             let damaged = download_only && download.cursor.partial;
             let (cursor, digest) = download.checkpoint();
             let done = eof || damaged;
             let last =
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
-            // Hash complete bytes before handing them to R2. Legacy receipts never gain
-            // a partial list of CRCs on resume.
-            let crc = (receipt.crcs.is_some() && !cursor.partial && !body.is_empty())
-                .then(|| crc32fast::hash(&body));
+            // The part CRC folds in each whole article's yEnc CRC, so only boundary slices
+            // were hashed. Legacy receipts never gain a partial list of CRCs on resume.
+            let crc = crc.receipt(receipt.crcs.is_some(), !cursor.partial);
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
