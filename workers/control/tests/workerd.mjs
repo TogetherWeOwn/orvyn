@@ -10,7 +10,7 @@ import { checkServerStats } from "./server-stats.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -150,8 +150,33 @@ parts.set("<policy-expired>", ["policy-expired.txt", empty]);
 parts.set("<policy-outage-required>", ["policy-outage-required.txt", empty]);
 parts.set("<policy-outage-optional>", ["policy-outage-optional.txt", empty]);
 parts.set("<policy-retry-limit>", ["policy-retry-limit.txt", empty]);
-parts.set("<download-raw>", ["raw.txt", Buffer.from("abc")]);
-parts.set("<download-raw-corrupt>", ["raw.txt", Buffer.from("abc")]);
+const rawParts = Array.from({ length: 16 }, (_, position) => {
+  const size = [130, 251, 173, 211][position % 4] * 1024;
+  return Buffer.alloc(size, 65 + position);
+});
+const rawBytes = rawParts.reduce((total, part) => total + part.length, 0);
+const rawFrames = new Map();
+let rawOffset = 0;
+for (const [position, part] of rawParts.entries()) {
+  const number = position + 1;
+  const line = String.fromCharCode(part[0] + 42).repeat(128) + "\r\n";
+  const end = rawOffset + part.length;
+  const crc = crc32(part).toString(16).padStart(8, "0");
+  const frame = Buffer.from(
+    `=ybegin part=${number} line=128 size=${rawBytes} name=raw.txt\r\n`
+    + `=ypart begin=${rawOffset + 1} end=${end}\r\n`
+    + line.repeat(part.length / 128)
+    + `=yend size=${part.length} part=${number} pcrc32=${crc}\r\n`, "latin1",
+  );
+  for (const batchSize of [8, 16]) {
+    const id = `<download-raw-${batchSize}-${position}>`;
+    rawFrames.set(id, frame);
+    parts.set(id, ["raw.txt", part]);
+  }
+  rawOffset = end;
+}
+const rawFaults = ["corrupt", "truncated", "trailing", "limited"];
+for (const fault of rawFaults) parts.set(`<download-raw-${fault}>`, ["raw.txt", Buffer.from("abc")]);
 const rawCorruptReferences = [];
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
@@ -349,6 +374,7 @@ let releasePublish;
 let releaseInterruptedPublish;
 const calls = [];
 const statCalls = [];
+const rawBatches = [];
 const notifications = [];
 const throttleTimes = [];
 const peerBatchRequests = [];
@@ -454,29 +480,34 @@ async function articles(request) {
     await setTimeout(50);
     activePeerBatches -= 1;
   }
-  const rawCorrupt = ids.includes("<download-raw-corrupt>");
-  if (stat || rawCorrupt || ids.includes("<download-raw>")) {
+  if (stat || ids.some((id) => id.startsWith("<download-raw-"))) {
     if (stat) for (const id of ids) statCalls.push([id, server]);
     else for (const id of ids) calls.push([id, server]);
-    const body = Buffer.from("=ybegin line=128 size=3 name=raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1");
-    if (!stat && rawCorrupt) {
+    const fault = rawFaults.find((name) => ids.includes(`<download-raw-${name}>`));
+    const single = Buffer.from("=ybegin line=128 size=3 name=raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1");
+    if (!stat && fault === "corrupt") {
       rawCorruptReferences.push(request.headers.get("x-request-id"));
-      body[body.indexOf("352441c2")] = 0x30;
+      single[single.indexOf("352441c2")] = 0x30;
     }
     const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
-    const payloads = stat ? [] : [body];
+    const payloads = stat ? [] : ids.map((id) => rawFrames.get(id) ?? single);
+    if (!stat && !fault) rawBatches.push(payloads.map((frame) => frame.length));
+    const wireBytes = payloads.reduce((sum, frame) => sum + frame.length, 0);
     const header = Buffer.from(JSON.stringify({
       batch: {
-        articles: ids.map(() => stat ? null : body.length),
-        wire_bytes: stat ? 0 : body.length,
+        articles: ids.map((_, i) => stat ? null : fault === "limited" ? 2 * 1024 ** 2 + 1 : payloads[i].length),
+        wire_bytes: wireBytes,
         wire_ms: 1,
         present,
       },
-      counters: { bytes: stat ? 0 : body.length, articles_ok: 0, articles_missing: 0, errors: 0 },
+      counters: { bytes: wireBytes, articles_ok: 0, articles_missing: 0, errors: 0 },
     }));
     const length = Buffer.alloc(4);
     length.writeUInt32LE(header.length);
-    return new Response(Buffer.concat([length, header, ...payloads]), { headers: { "x-raw-articles": "1" } });
+    let body = Buffer.concat([length, header, ...payloads]);
+    if (!stat && fault === "truncated") body = body.subarray(0, -1);
+    if (!stat && fault === "trailing") body = Buffer.concat([body, Buffer.from("\n")]);
+    return new Response(body, { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
   if (ids.includes("<direct-pause-tail>")) {
@@ -1383,7 +1414,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         RELEASE_AVAILABLE_VERSION: "9.0.0", POLL_DIVISOR: String(pollDivisor),
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         // Article batch bodies arrive through BYOB reads, which production enables by var.
-        BYOB_READS: "1",
+        BYOB_READS: shard === "raw" ? process.env.NZB_RAW_BYOB ?? "1" : "1",
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
         ...composeBindings,
       },
@@ -1527,6 +1558,57 @@ async function finished(id) {
     const status = await (await PIPELINE.get(id)).status();
     throw new Error(`${error.message} ${id} ${JSON.stringify({ status, audit })}`, { cause: error });
   }
+}
+
+async function assertRawBatch(bucket, batchSize) {
+  const ids = rawParts.map((_, i) => `download-raw-${batchSize}-${i}`);
+  const name = `Raw decode ${batchSize}`;
+  const segments = ids.map((id, i) =>
+    `<segment bytes="${rawParts[i].length}" number="${i + 1}">${id}</segment>`).join("");
+  const raw = await addIndex(name, `<nzb><file poster="fixture" date="1" subject='"raw.txt" yEnc'>`
+    + `<groups><group>alt.test</group></groups><segments>${segments}</segments></file></nzb>`, 0, { pp: "0" });
+  const complete = await finished(raw);
+  assert.equal(complete.status, "Completed", complete.fail_message);
+  const frameSizes = ids.map((id) => rawFrames.get(`<${id}>`).length);
+  assert.ok(frameSizes.every((size) => size >= 128 * 1024 && size <= 256 * 1024));
+  assert.deepEqual(rawBatches.splice(0), Array.from({ length: 16 / batchSize }, (_, i) =>
+    frameSizes.slice(i * batchSize, (i + 1) * batchSize)));
+  const expectedCalls = ids.map((id) => [`<${id}>`, 1]);
+  const fromBatch = ([id]) => id.startsWith(`<download-raw-${batchSize}-`);
+  assert.deepEqual(statCalls.filter(fromBatch), expectedCalls);
+  assert.deepEqual(calls.filter(fromBatch), expectedCalls);
+  const published = await bucket.get(`tv/${name}-${raw}/raw.txt`);
+  const digest = (data) => createHash("sha256").update(data).digest("hex");
+  const sha256 = digest(Buffer.from(await published.arrayBuffer()));
+  assert.equal(sha256, digest(Buffer.concat(rawParts)));
+  console.log("Raw decode fixture", JSON.stringify({ batchSize, frameSizes, sha256, articles: expectedCalls.length }));
+}
+
+async function assertRawDecode(bucket, settings) {
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await assertRawBatch(bucket, 8);
+  // The download policy caps raw mode at eight in-flight articles. Exercise the
+  // maximum envelope size too by having the fixture return raw frames for a 16-article request.
+  settings.download.direct_decode = true;
+  await save();
+  await assertRawBatch(bucket, 16);
+  settings.download.direct_decode = false;
+  await save();
+  const faults = {};
+  for (const fault of rawFaults) {
+    const id = await add(`Raw body ${fault}`, [`download-raw-${fault}`], 0, "", { pp: "0" });
+    const failed = await finished(id);
+    assert.equal(failed.status, "Failed");
+    if (fault !== "corrupt") assert.match(failed.fail_message, /provider errors prevented confirming/);
+    assert.deepEqual((await bucket.list({ prefix: `tv/Raw body ${fault}-${id}/` })).objects, []);
+    faults[fault] = failed.fail_message;
+  }
+  assert.ok(rawCorruptReferences.length > 0);
+  const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
+    && rawCorruptReferences.some((ref) => line.includes(`ref: '${ref}'`)));
+  assert.equal(rawOutcomes.length, rawCorruptReferences.length);
+  for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+  console.log("Raw decode faults", JSON.stringify(faults));
 }
 
 async function assertRequestReferences() {
@@ -3340,7 +3422,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   }]);
   const defaultDownload = settings.download;
   settings.download = {
-    preflight: true, parallel_peers: false, minimum_completion_percent: 100, article_cache_mib: 2,
+    preflight: true, parallel_peers: false, minimum_completion_percent: 100, article_cache_mib: 32,
     direct_decode: false, retry_delay_ms: 10,
   };
   settings.servers[1].policy.disable_penalties = true;
@@ -3349,17 +3431,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(downloadSettings.download, settings.download);
   assert.equal(downloadSettings.servers[1].policy.disable_penalties, true);
   assert.deepEqual((await arr("get_config", { section: "misc", keyword: "pre_check" })).config.misc, { pre_check: true });
-  const raw = await add("Raw decode", ["download-raw"], 0, "", { pp: "0" });
-  assert.equal((await finished(raw)).status, "Completed");
-  assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");
-  assert.deepEqual(statCalls.filter(([id]) => id === "<download-raw>"), [["<download-raw>", 1]]);
-  const corruptRaw = await add("Corrupt raw body", ["download-raw-corrupt"], 0, "", { pp: "0" });
-  assert.equal((await finished(corruptRaw)).status, "Failed");
-  assert.ok(rawCorruptReferences.length > 0);
-  const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
-    && rawCorruptReferences.some((ref) => line.includes(`ref: '${ref}'`)));
-  assert.equal(rawOutcomes.length, rawCorruptReferences.length);
-  for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+  await assertRawDecode(bucket, settings);
   const missingPreflight = (await arr("addfile", { name: "Missing preflight.nzb", proof_fixture: "damaged" }, {
     method: "POST", body: index(["missing-preflight"], ""),
   })).nzo_ids[0];
@@ -5277,6 +5349,12 @@ try {
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
+  if (shard === "raw") {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({
+      ...inputConfig, download: { preflight: true, direct_decode: false, article_cache_mib: 32, retry_delay_ms: 10 },
+    }) });
+    await assertRawDecode(bucket, await api("/api/settings"));
+  }
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {
