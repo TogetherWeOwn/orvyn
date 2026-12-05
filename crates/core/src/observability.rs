@@ -110,6 +110,8 @@ struct Event<'a> {
     error_class: Option<&'static str>,
     status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
+    rss_claim_attempted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     connection_peak: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_slot: Option<usize>,
@@ -180,6 +182,7 @@ mod tests {
             duration_ms: 87,
             error_class: error_class(403),
             status: 403,
+            rss_claim_attempted: None,
             connection_peak: None,
             server_slot: None,
             connection_limit: None,
@@ -210,6 +213,7 @@ mod tests {
             duration_ms: 12,
             error_class: None,
             status: 200,
+            rss_claim_attempted: None,
             connection_peak: None,
             server_slot: None,
             connection_limit: None,

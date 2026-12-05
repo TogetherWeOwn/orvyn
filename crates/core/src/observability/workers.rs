@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     future::{poll_fn, Future},
     pin::pin,
     rc::Rc,
@@ -19,6 +20,7 @@ pub struct Observation {
     route: Option<String>,
     step: Option<String>,
     started: u64,
+    rss_claim_attempted: Cell<Option<bool>>,
 }
 
 thread_local! {
@@ -64,6 +66,7 @@ impl Observation {
             route: Some(route.into()),
             step: None,
             started: now(),
+            rss_claim_attempted: Cell::new(None),
         })
     }
 
@@ -105,6 +108,7 @@ impl Observation {
             route: None,
             step: Some(step.into()),
             started: now(),
+            rss_claim_attempted: Cell::new(None),
         })
     }
 
@@ -114,6 +118,10 @@ impl Observation {
 
     pub fn started_ms(&self) -> u64 {
         self.started
+    }
+
+    pub fn set_rss_claim_attempted(&self, attempted: bool) {
+        self.rss_claim_attempted.set(Some(attempted));
     }
 
     pub fn finish(&self, status: u16) {
@@ -167,6 +175,7 @@ impl Observation {
             duration_ms: now().saturating_sub(self.started),
             error_class,
             status,
+            rss_claim_attempted: self.rss_claim_attempted.get(),
             connection_peak: connections.map(|(_, peak, _)| peak),
             server_slot: connections.map(|(slot, _, _)| slot),
             connection_limit: connections.map(|(_, _, limit)| limit),

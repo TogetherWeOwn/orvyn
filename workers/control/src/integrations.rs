@@ -707,13 +707,26 @@ pub async fn poll(
     env: &Env,
     db: &Db,
     settings: &Settings,
+    next_poll: Option<i64>,
+    observed_at: i64,
 ) -> Result<bool> {
     if !settings.feeds.iter().any(|feed| feed.enabled) {
         return Ok(false);
     }
     // Claim the latest interval boundary to catch up if its cron wake was missed.
     // An explicit poll sets next_poll to zero, which is due at any time.
-    let interval = u32::from(settings.feed_poll_minutes.max(15)) * 60;
+    let interval = i32::from(settings.feed_poll_minutes.max(15)) * 60;
+    let interval_seconds = i64::from(interval);
+    let boundary = observed_at / interval_seconds * interval_seconds;
+    let should_claim = next_poll.is_some_and(|next| next <= boundary);
+    if let Some(observation) = nzb_core::observability::current() {
+        observation.set_rss_claim_attempted(should_claim);
+    }
+    if !should_claim {
+        return Ok(false);
+    }
+    // Recheck with D1's current clock and deadline. Concurrent wakes can share
+    // the same snapshot, but only the UPDATE winner polls the feeds.
     let due: Option<u64> = db
         .sql(
             "UPDATE feed_poll SET next_poll = (unixepoch() / 900 + 1) * 900
