@@ -17,6 +17,18 @@ pub struct Grouped<T> {
     pub ambiguous: Vec<(&'static str, Vec<T>)>,
 }
 
+/// Plan archives in first NZB appearance order, keeping each volume's original position.
+pub fn group_hints<'a>(hints: impl IntoIterator<Item = &'a str>) -> Vec<Group<(usize, &'a str)>> {
+    let hints = hints
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, hint)| !hint.is_empty())
+        .collect();
+    let mut groups = group(hints, |&(_, hint)| hint).groups;
+    groups.sort_by_key(|group| group.volumes.iter().map(|&(index, _)| index).min());
+    groups
+}
+
 /// Visit each planned volume index once, then check files outside the archive.
 pub fn all_archive_or_parity(
     file_count: usize,

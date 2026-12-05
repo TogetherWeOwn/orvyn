@@ -4,8 +4,7 @@ use futures_channel::oneshot;
 use futures_util::{stream, StreamExt};
 
 use super::{
-    checks::EarlyIndexes, group_archives, Archive, Artifact, FilePlan, Phase, Pipeline,
-    WorkflowStep,
+    checks::EarlyIndexes, volumes, Archive, Artifact, FilePlan, Phase, Pipeline, WorkflowStep,
 };
 use crate::runtime::step;
 
@@ -66,39 +65,39 @@ pub(super) struct PlannedArchive {
 }
 
 pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
-    let hints = files.iter().enumerate().filter_map(|(index, file)| {
-        if file.hint.is_empty() {
-            return None;
-        }
-        Some(Artifact {
-            scope: index.to_string(),
-            key: String::new(),
-            name: file.hint.clone(),
-            bytes: 0,
-            complete: false,
-            digest: None,
-            crcs: None,
-            landed_ms: None,
-        })
-    });
-    let (archives, _) = group_archives(hints.collect());
-    let mut planned = archives
+    volumes::group_hints(files.iter().map(|file| file.hint.as_str()))
         .into_iter()
-        .map(|archive| {
-            let indices = archive
+        .map(|group| {
+            let (indices, volumes) = group
                 .volumes
-                .iter()
-                .map(|artifact| artifact.scope.parse::<usize>().expect("planned file index"))
-                .collect();
+                .into_iter()
+                .map(|(index, name)| {
+                    (
+                        index,
+                        Artifact {
+                            scope: String::new(),
+                            key: String::new(),
+                            name: name.into(),
+                            bytes: 0,
+                            complete: false,
+                            digest: None,
+                            crcs: None,
+                            landed_ms: None,
+                        },
+                    )
+                })
+                .unzip();
             PlannedArchive {
-                archive,
+                archive: Archive {
+                    prefix: group.prefix,
+                    format: group.format.into(),
+                    volumes,
+                },
                 indices,
                 resume_download: None,
             }
         })
-        .collect::<Vec<_>>();
-    planned.sort_by_key(|plan| plan.indices.iter().copied().min());
-    planned
+        .collect()
 }
 
 pub(super) fn pause_after(
