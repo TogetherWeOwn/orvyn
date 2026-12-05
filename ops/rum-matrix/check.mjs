@@ -7,6 +7,12 @@ const collector = "https://cloudflareinsights.com/cdn-cgi/rum";
 const navigationTimeout = 15_000;
 const beaconTimeout = 8_000;
 const duplicateWindow = 750;
+// An idle visible dashboard (empty queue, no dialog) polls /api/jobs at most this often.
+const idlePollWindow = 60_000;
+const idlePollLimit = 6;
+// The fixture keeps the default 3 s refresh interval: a mutation refreshes at once and the
+// next poll follows one interval later, so both land well inside this bound.
+const fastPollBound = 6_000;
 // Keep these in sync with fixture-job.sql. The common marker also catches
 // the fixture's output name and any identifier embedded in a URL.
 const fixture = {
@@ -88,6 +94,47 @@ async function checkJobFlow(page, fixtureKey, target, flow) {
   await page.waitForURL(target.href);
   await queue.waitFor();
   flow.returnedToQueue = true;
+  await checkPollCadence(page, flow);
+}
+
+function isJobsPoll(request) {
+  return new URL(request.url()).pathname.endsWith("/api/jobs");
+}
+
+async function waitFor(condition, timeout, message) {
+  const deadline = performance.now() + timeout;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error(message);
+    await delay(100);
+  }
+}
+
+// Counts /api/jobs polls from a settled, empty, visible queue, then checks that a user
+// mutation returns to the saved refresh interval within one tick.
+async function checkPollCadence(page, flow) {
+  const times = [];
+  const record = (request) => { if (isJobsPoll(request)) times.push(performance.now()); };
+  page.on("request", record);
+  try {
+    // The poll after the last click is still fast; the next one is the first idle-paced poll.
+    await waitFor(() => times.length >= 2, 30_000, "dashboard stopped polling");
+    const start = times[1];
+    await waitFor(() => performance.now() >= start + idlePollWindow, idlePollWindow + 5_000, "poll window");
+    flow.idlePolls = times.filter((time) => time >= start && time < start + idlePollWindow).length;
+
+    for (const label of ["pause", "resume"]) {
+      const mark = times.length;
+      const clicked = performance.now();
+      await page.locator("#queue-pause").click();
+      await waitFor(() => times.slice(mark).filter((time) => time - clicked < fastPollBound).length >= 2,
+        fastPollBound + 2_000, "no fast poll after " + label);
+      flow[label + "FastPolls"] = times.slice(mark).filter((time) => time - clicked < fastPollBound).length;
+      // Let the paused state settle before reverting the fixture.
+      await delay(500);
+    }
+  } finally {
+    page.off("request", record);
+  }
 }
 
 async function checkAssets(responses, failures) {
@@ -209,6 +256,12 @@ async function check(browser, origin, accessHeaders, fixtureKey, path, expected)
         row.failures.push("Authenticated job flow failed: " + error.name);
       }
       if (documents !== 1) row.failures.push("Job flow loaded an additional dashboard document");
+      if (row.jobFlow.idlePolls > idlePollLimit) {
+        row.failures.push(`Idle dashboard made ${row.jobFlow.idlePolls} /api/jobs requests in 60 s (limit ${idlePollLimit})`);
+      }
+      for (const label of ["pause", "resume"]) {
+        if (!(row.jobFlow[label + "FastPolls"] >= 2)) row.failures.push(`No fast poll cadence after ${label}`);
+      }
       row.assets = await checkAssets(assetResponses, row.failures);
       // Flush anything the beacon buffered during the authenticated flow.
       await foreground.bringToFront();

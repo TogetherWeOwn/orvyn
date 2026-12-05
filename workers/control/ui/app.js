@@ -97,6 +97,10 @@ let date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: 
 let sharedPreferences;
 let preferences;
 let refreshTimer;
+let fastTicks = 0;
+// An idle dashboard (empty queue, no dialog) polls no faster than this, and never
+// faster than the saved refresh interval.
+const idleRefreshMs = 10_000;
 let key = "";
 let generation = 0;
 let refreshTask;
@@ -292,7 +296,7 @@ async function openSettings() {
 function lock() {
   generation += 1;
   key = "";
-  clearInterval(refreshTimer);
+  clearTimeout(refreshTimer);
   data = undefined;
   revision = undefined;
   pendingSettings = undefined;
@@ -400,10 +404,7 @@ function applyDashboardPreferences() {
   });
   const localized = setLanguage(preferences.language, activePage());
   settingsPanel?.syncDashboardPreferences();
-  clearInterval(refreshTimer);
-  refreshTimer = setInterval(() => {
-    if (document.visibilityState === "visible") refresh();
-  }, preferences.refresh_seconds * 1000);
+  schedulePoll();
   if (data) {
     const jobs = data;
     data = undefined;
@@ -587,6 +588,7 @@ function openJobEditor(field, job, ids) {
   else if (["password", "replacement"].includes(field)) control.value = "";
   else control.value = job[field];
   editor.showModal();
+  schedulePoll();
 }
 
 byId("close-editor").addEventListener("click", () => editor.close());
@@ -815,6 +817,7 @@ async function openHistory(job) {
   byId("job-history-metrics").replaceChildren(...metrics.flatMap(([label, value]) => [cell("dt", label), cell("dd", value)]));
   if (job.failure_ref) byId("job-history-status").append(referenceControl(job.failure_ref));
   historyDetail.showModal();
+  schedulePoll();
   mode({ mode: "get_files", nzo_id: job.id }).then(({ files }) => {
     if (current !== detailRequest || !historyDetail.open) return;
     byId("job-history-files-status").textContent = files.length ? "" : t("No recorded file activity.");
@@ -860,6 +863,7 @@ function openFiles(job) {
   byId("job-files-list").replaceChildren();
   byId("job-files-actions").hidden = true;
   fileDialog.showModal();
+  schedulePoll();
   loadFiles();
 }
 
@@ -1071,11 +1075,41 @@ function render(jobs, query = jobsPath()) {
   byId("access-status").textContent = t(jobs.access === "verified" ? "Verified" : "Local development bypass");
 }
 
-function refresh() {
+// A chained timeout instead of an interval: each poll is armed from the end of the previous
+// one. An empty queue with no dialog open backs off to idleRefreshMs; anything else, and the
+// poll after any user action, uses the saved refresh interval.
+function pollDelay() {
+  const base = preferences.refresh_seconds * 1000;
+  const dialogOpen = historyDetail.open || fileDialog.open || editor.open;
+  if (fastTicks > 0 || dialogOpen || data?.queue_size !== 0) return base;
+  return Math.max(base, idleRefreshMs);
+}
+
+function schedulePoll() {
+  clearTimeout(refreshTimer);
+  if (!key || !preferences) return;
+  refreshTimer = setTimeout(() => {
+    if (fastTicks > 0) fastTicks -= 1;
+    if (document.visibilityState === "visible") requestRefresh();
+    else schedulePoll();
+  }, pollDelay());
+}
+
+function quicken() {
+  fastTicks = 1;
+  schedulePoll();
+}
+
+function requestRefresh() {
   if (!key) return;
   refreshPending = true;
-  refreshTask ??= refreshJobs().finally(() => { refreshTask = undefined; });
+  refreshTask ??= refreshJobs().finally(() => { refreshTask = undefined; schedulePoll(); });
   return refreshTask;
+}
+
+function refresh() {
+  fastTicks = 1;
+  return requestRefresh();
 }
 
 async function refreshJobs() {
@@ -1442,3 +1476,9 @@ window.addEventListener("hashchange", () => showPage(true));
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") refresh();
 });
+// Settings forms, dialog actions and row buttons all mutate; return to the saved cadence for
+// the next poll whichever of them fired, including ones that do not refresh by themselves.
+document.addEventListener("submit", quicken, true);
+document.addEventListener("click", ({ target }) => {
+  if (target instanceof Element && target.closest("button, input[type=submit], input[type=button]")) quicken();
+}, true);

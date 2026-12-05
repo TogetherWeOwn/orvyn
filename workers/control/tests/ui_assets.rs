@@ -77,6 +77,38 @@ fn current_fingerprints_are_immutable() {
 }
 
 #[test]
+fn served_script_polls_with_a_chained_timeout() {
+    let script = format!("/app.{}.js", Asset::Script.fingerprint());
+    let (asset, policy) = route(&script).expect("fingerprinted script route");
+    assert_eq!(policy, IMMUTABLE);
+    let body = asset.body();
+    // The fingerprint in the route is derived from exactly these bytes.
+    assert_eq!(short_hash(body), Asset::Script.fingerprint());
+    assert!(
+        body.contains("setTimeout(() => {"),
+        "polls are chained timeouts"
+    );
+    assert!(
+        !body.contains("setInterval") && !body.contains("clearInterval"),
+        "no fixed-rate interval is left behind"
+    );
+    assert!(body.contains("const idleRefreshMs = 10_000;"));
+    assert!(
+        body.contains("Math.max(base, idleRefreshMs)"),
+        "an idle poll is never faster than the saved interval"
+    );
+    assert!(
+        body.contains("data?.queue_size !== 0"),
+        "only an empty queue backs off"
+    );
+    assert!(
+        body.contains("historyDetail.open || fileDialog.open || editor.open"),
+        "an open dialog keeps the saved cadence"
+    );
+    assert!(body.contains("document.addEventListener(\"visibilitychange\""));
+}
+
+#[test]
 fn legacy_paths_revalidate() {
     assert_eq!(route("/app.js"), Some((Asset::Script, REVALIDATE)));
     assert_eq!(route("/app.css"), Some((Asset::Stylesheet, REVALIDATE)));

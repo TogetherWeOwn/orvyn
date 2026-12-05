@@ -475,9 +475,13 @@ The JSON receipt covers the 200, 401 and 404 HTML responses at both `/` and
 and no enforcing CSP violations. Error pages must display the matching
 `X-Request-ID`. For each dashboard case the check then unlocks the dashboard,
 opens the History job details, waits for audit and file activity, and returns
-to Queue in the same document. It inspects collector POSTs through the final
-tab hide for the probe query value and fixture job identifiers. The receipt
-records statuses and failures without recording collector bodies.
+to Queue in the same document. With the queue empty and no dialog open it then
+counts `/api/jobs` requests over a 60 s window (at most 6; an idle dashboard backs
+off to a 10 s poll) and clicks Pause queue and Resume queue to confirm each
+mutation refreshes at once and polls again one refresh interval later. It
+inspects collector POSTs through the final tab hide for the probe query value
+and fixture job identifiers. The receipt records statuses and failures without
+recording collector bodies.
 
 The check verifies the loaded script and stylesheet are immutable and their
 URLs carry fingerprints derived from their bytes. Both mounts must report
