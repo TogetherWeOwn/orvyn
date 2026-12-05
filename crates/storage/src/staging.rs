@@ -136,6 +136,22 @@ impl StagedArtifact {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Stream this committed artifact to its final key under durable ownership.
+    pub async fn publish_journaled(
+        &self,
+        store: &impl StagingStore,
+        final_key: &str,
+        destination: &Destination<'_, impl MultipartStore, impl MultipartStore>,
+        cancel: &CancellationToken,
+        journal: &impl PublicationJournal,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        let body = store.read(self.key()).await?;
+        destination
+            .upload_stream(final_key, body, self.bytes(), cancel, journal, true)
+            .await
+    }
 }
 
 pub struct StagingJob<'a, B, J> {
@@ -353,16 +369,8 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         if !matches!(self.entries.get(artifact.key()), Some(None)) {
             return Err(StorageError::ForeignArtifact);
         }
-        let body = self.store.read(artifact.key()).await?;
-        destination
-            .upload_stream(
-                final_key,
-                body,
-                artifact.bytes(),
-                self.cancel,
-                journal,
-                true,
-            )
+        artifact
+            .publish_journaled(self.store, final_key, destination, self.cancel, journal)
             .await
     }
 

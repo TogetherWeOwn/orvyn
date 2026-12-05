@@ -1,4 +1,4 @@
-use nzb_storage::{workers::R2Store, Destination, StagingJob};
+use nzb_storage::{workers::R2Store, Destination, StagedScopes, StorageError};
 use serde::{Deserialize, Serialize};
 use worker::{Env, Response, Result};
 
@@ -72,28 +72,39 @@ impl Pipeline {
         self.phase("Retaining failed repair files", async |context| {
             let destination = R2Store(context.env.bucket("COMPLETED")?);
             let destination = Destination::<_, R2Store>::R2(&destination);
-            let staging = context.journal();
+            let retained = files.iter().enumerate().filter(|(_, file)| file.bytes != 0);
+            let staging = StagedScopes::load(
+                &context.journal(),
+                retained
+                    .clone()
+                    .map(|(_, file)| (file.scope.as_str(), file.key.as_str())),
+            )
+            .await
+            .map_err(storage_error)?;
             let final_journal = FinalJournal {
                 db: context.db,
                 job_id: context.id,
             };
-            let mut retained = false;
-            for (position, file) in files.iter().enumerate().filter(|(_, file)| file.bytes != 0) {
+            let mut published = false;
+            for (position, file) in retained {
                 let name = if safe_name(&file.name) {
                     &file.name
                 } else {
                     "file"
                 };
                 let key = format!("{FAILED_PREFIX}{}/{position}/{name}", context.id);
-                let staged =
-                    StagingJob::resume(&context.store, &staging, &file.scope, &context.cancel)
-                        .await
-                        .map_err(storage_error)?;
-                let artifact = staged
-                    .artifact(&file.key, file.bytes)
+                let artifact = staging
+                    .artifact(&file.scope, &file.key, file.bytes)
+                    .unwrap_or(Err(StorageError::ForeignArtifact))
                     .map_err(storage_error)?;
-                staged
-                    .publish_journaled(&artifact, &key, &destination, &final_journal)
+                artifact
+                    .publish_journaled(
+                        &context.store,
+                        &key,
+                        &destination,
+                        &context.cancel,
+                        &final_journal,
+                    )
                     .await
                     .map_err(storage_error)?;
                 crate::meter::output(file.bytes);
@@ -105,9 +116,9 @@ impl Pipeline {
                     )?
                     .run()
                     .await?;
-                retained = true;
+                published = true;
             }
-            Ok(retained)
+            Ok(published)
         })
         .await
     }
