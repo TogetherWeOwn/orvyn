@@ -76,10 +76,7 @@ impl Keys {
         ))
     }
 
-    pub(crate) async fn load_with_upload_settings(
-        env: &Env,
-        db: &Db,
-    ) -> Result<(Self, Option<String>)> {
+    pub(crate) async fn load_with_settings(env: &Env, db: &Db) -> Result<(Self, Option<String>)> {
         #[derive(Deserialize)]
         struct ConfigRow {
             sealed: String,
