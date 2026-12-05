@@ -40,6 +40,9 @@ bucket_name = "nzb-completed"
 binding = "METRICS"
 dataset = "nzb_control_metrics"
 
+[version_metadata]
+binding = "WORKER_VERSION"
+
 [env.staging]
 name = "nzb-par2-staging"
 workers_dev = false
@@ -56,6 +59,9 @@ bucket_name = "nzb-stage-output"
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "nzb_control_metrics_staging"
+
+[env.staging.version_metadata]
+binding = "WORKER_VERSION"
 
 # Sample spans from staging proof runs to limit shared ingestion.
 [env.staging.observability]

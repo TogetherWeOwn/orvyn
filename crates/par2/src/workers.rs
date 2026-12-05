@@ -7,8 +7,8 @@ use worker::{Method, Request, RequestInit, Response};
 
 use crate::{
     repair::{MAX_PART_RANGES, MAX_RESPONSE_BYTES},
-    Error, PartJob, Result, StripeExecutor, StripeJob, VerificationExecutor, VerificationJob,
-    VerificationReply,
+    BlockStatus, Error, PartJob, Result, StripeExecutor, StripeJob, VerificationExecutor,
+    VerificationJob, VerificationReply,
 };
 
 mod publish;
@@ -167,6 +167,7 @@ pub async fn serve(
     mut request: Request,
     store: &R2Store,
     completed: Option<&R2Store>,
+    deployment_tag: Option<&str>,
 ) -> worker::Result<Response> {
     let path = request.path();
     if request.method() != Method::Post
@@ -191,7 +192,21 @@ pub async fn serve(
             return Response::error("invalid verification request", 400);
         };
         return match job.execute(store, &CancellationToken::new()).await {
-            Ok(result) => Response::from_json(&result),
+            Ok(result) => {
+                let response = Response::from_json(&result)?;
+                if let VerificationReply::Blocks(blocks) = result {
+                    let mut verdict = observability::Par2BlockVerdict::default();
+                    for block in blocks {
+                        match block {
+                            BlockStatus::Verified => verdict.verified += 1,
+                            BlockStatus::Damaged => verdict.damaged += 1,
+                            BlockStatus::Missing => verdict.missing += 1,
+                        }
+                    }
+                    observability::par2_block_verdict(verdict, deployment_tag);
+                }
+                Ok(response)
+            }
             Err(Error::Invalid(_)) => Response::error("invalid verification stripe", 400),
             Err(_) => Response::error("verification execution failed", 502),
         };
