@@ -11,8 +11,44 @@ use crate::{
     config::{self, Settings},
     coordinator::{self, Command},
     db::Db,
-    scheduler,
+    error, scheduler,
 };
+
+#[derive(Deserialize)]
+struct SealedSettings {
+    sealed: String,
+}
+
+#[derive(Deserialize)]
+struct BackupTimestamp {
+    created: u64,
+}
+
+async fn snapshot(env: &Env, db: &Db) -> Result<(scheduler::State, Settings, Option<u64>)> {
+    let [state, settings, backup]: [worker::D1Result; 3] =
+        db.0.batch(vec![
+            scheduler::state_statement(db),
+            config::sealed_current_statement(db),
+            db.prepare("SELECT created FROM configuration_backup WHERE id = 1"),
+        ])
+        .await?
+        .try_into()
+        .map_err(|_| error("missing admin snapshot results"))?;
+    let state = state
+        .results::<scheduler::State>()?
+        .pop()
+        .ok_or_else(|| error("missing queue controls"))?;
+    let sealed = settings
+        .results::<SealedSettings>()?
+        .pop()
+        .map(|row| row.sealed);
+    let settings = config::decode(env, sealed)?;
+    let backup_at = backup
+        .results::<BackupTimestamp>()?
+        .pop()
+        .map(|row| row.created);
+    Ok((state, settings, backup_at))
+}
 
 pub async fn save(
     env: &Env,
@@ -65,12 +101,7 @@ pub async fn serve(
             crate::portable_config::transfer(req, env, db, path.ends_with("/import")).await
         }
         (Method::Get, "/api/admin") => {
-            let (state, settings, backup_at) =
-                futures_util::try_join!(scheduler::state(db), config::current(env, db), async {
-                    db.prepare("SELECT created FROM configuration_backup WHERE id = 1")
-                        .first::<u64>(Some("created"))
-                        .await
-                },)?;
+            let (state, settings, backup_at) = snapshot(env, db).await?;
             let bytes = if settings.monthly_quota_bytes > 0 {
                 scheduler::quota_bytes(db, &settings).await?
             } else {

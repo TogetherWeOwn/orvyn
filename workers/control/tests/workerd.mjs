@@ -1350,6 +1350,13 @@ try {
   }
   const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
   await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  const defaultAdmin = {
+    access: "verified", role: "admin", settings_locked: false, backup_at: null,
+    post_processing_paused: false, quota_enabled: true, quota_limit_bytes: 0,
+    quota_used_bytes: 0, quota_period: "monthly", quota_rollover_day: 1, quota_reached: false,
+  };
+  assert.deepEqual(await api("/api/admin"), defaultAdmin);
+  assert.deepEqual(await api("/fixture/downloads/api/admin"), defaultAdmin);
   await assertRequestReferences();
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
