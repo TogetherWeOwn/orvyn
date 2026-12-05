@@ -143,6 +143,7 @@ pub enum Response {
 pub struct Client<S> {
     wire: Option<Wire<S>>,
     limits: Limits,
+    commands: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
@@ -181,6 +182,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Ok(Self {
             wire: Some(wire),
             limits,
+            commands: Vec::new(),
         })
     }
 
@@ -205,7 +207,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         if requests.len() > self.limits.pipeline_depth {
             return Err(Error::BatchTooLarge);
         }
-        let mut batch = Vec::new();
+        // Keep the command buffer across batches on this connection. The depth
+        // and line limits bound the serialized bytes, including on invalid input.
+        let batch = &mut self.commands;
+        batch.clear();
         for request in requests {
             let (command, id, _) = request.command();
             let valid_id = id.strip_prefix('<').and_then(|id| id.strip_suffix('>'));
@@ -226,7 +231,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
         let mut wire = self.wire.take().ok_or(Error::Closed)?;
         if !batch.is_empty() {
-            wire.write(&batch).await?;
+            wire.write(batch).await?;
             for request in requests {
                 let (_, _, expected) = request.command();
                 let code = wire.status().await?;
@@ -510,7 +515,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                client.pipeline(&[Request::Body("<oops>\r\nQUIT")]).await,
+                client
+                    .pipeline(&[Request::Stat("<a>"), Request::Body("<oops>\r\nQUIT")])
+                    .await,
                 Err(Error::InvalidMessageId)
             );
             assert_eq!(
@@ -543,7 +550,10 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_sixty_four_stat_replies_in_order() {
-        let ids: Vec<_> = (0..64).map(|index| format!("<{index}>")).collect();
+        let boundary = MAX_COMMAND_BYTES - "STAT <>\r\n".len();
+        let mut ids: Vec<_> = (0..64).map(|index| format!("<{index}>")).collect();
+        ids[MAX_PIPELINE] = format!("<{}>", "x".repeat(boundary));
+        let overlong = format!("<{}>", "x".repeat(boundary + 1));
         let mut max_length = [b'x'; MAX_STATUS_BYTES];
         max_length[..4].copy_from_slice(b"223 ");
         max_length[MAX_STATUS_BYTES - 2..].copy_from_slice(b"\r\n");
@@ -577,7 +587,19 @@ mod tests {
                         .await
                         .unwrap();
                 let mut results = Vec::with_capacity(ids.len());
-                for ids in ids.chunks(MAX_PIPELINE) {
+                for (batch, ids) in ids.chunks(MAX_PIPELINE).enumerate() {
+                    if batch == 1 {
+                        assert_eq!(
+                            client
+                                .pipeline_into(
+                                    &[Request::Stat("<valid>"), Request::Stat(&overlong)],
+                                    &mut results,
+                                )
+                                .await,
+                            Err(Error::InvalidMessageId)
+                        );
+                        assert_eq!(results.len(), MAX_PIPELINE);
+                    }
                     let requests: Vec<_> = ids.iter().map(|id| Request::Stat(id)).collect();
                     client.pipeline_into(&requests, &mut results).await.unwrap();
                 }
