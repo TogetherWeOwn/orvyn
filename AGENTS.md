@@ -48,6 +48,6 @@
 
 ## Engineering Discipline
 - Follow `/home/ubuntu/t3-handoff/T3-WORKING-MODEL.md` for task execution, reviews, and release gates.
-- In every worktree, install the required pre-push gate with `python3 ops/pre_push.py --install` before the first push. Push only through the installed hook. See [local checks](workers/control/OPERATIONS.md#local-checks) for prerequisites.
+- In every worktree, run `.githooks/install` before the first push and push only through the installed hook. See [local checks](workers/control/OPERATIONS.md#local-checks) for prerequisites.
 - Open pull requests as drafts. Draft heads that affect the Rust workspace run the fmt + clippy fast lane. Before requesting review, run `python3 ops/pre_push.py && /home/ubuntu/t3-handoff/bin/t3-prereview-check --lane <T0|T1> --pr <N>` on the pushed head. The second command marks the PR ready for the full Rust checks when the diff affects the workspace. Push once per review round after that.
 - Keep GitHub Actions workflows lean with `concurrency` cancellation (`cancel-in-progress: true`).

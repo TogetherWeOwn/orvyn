@@ -33,11 +33,11 @@ Install the required pre-push hook from the workspace root in each checkout
 or linked worktree. Setup preserves the existing Git hooks.
 
 ```sh
-python3 ops/pre_push.py --install
+.githooks/install
 ```
 
-Push from a clean checkout of the commit being sent. The hook needs Python 3,
-Gitleaks, and stable Rust with rustfmt and Clippy. Rust changes also need the
+Fetch `origin/main` before pushing from a clean checkout of the commit being sent.
+The hook needs Python 3.11+, Gitleaks, and stable Rust with rustfmt and Clippy. Rust changes also need the
 `wasm32-unknown-unknown` target. For Worker builds and smoke, put Node 24 and
 `worker-build` 0.9.0 on PATH.
 

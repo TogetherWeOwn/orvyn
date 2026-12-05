@@ -8,11 +8,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO = ["cargo", "+stable"]
 WASM = "wasm32-unknown-unknown"
+WASM_FLAGS = "-C target-feature=+simd128"
 CONTROL = Path("workers/control")
 REPAIR = Path("workers/par2-repair")
 EGRESS = Path("workers/egress")
@@ -53,7 +55,12 @@ def install():
             inherited.symlink_to(previous / "pre-push")
     hook = hooks / "pre-push"
     hook.write_text(
-        '#!/bin/sh\nexec python3 ops/pre_push.py --hook "$@" "$(dirname "$0")/pre-push.previous"\n'
+        '#!/bin/sh\n'
+        'if ! test -f ops/pre_push.py; then\n'
+        '    echo "Update this branch from origin/main to get the required pre-push checks." >&2\n'
+        '    exit 1\n'
+        'fi\n'
+        'exec python3 ops/pre_push.py --hook "$@" "$(dirname "$0")/pre-push.previous"\n'
     )
     hook.chmod(0o755)
     git("config", "--worktree", "core.hooksPath", str(hooks))
@@ -70,7 +77,10 @@ def require_clean(head):
 
 
 def main_base(remote, head):
-    return git("merge-base", f"refs/remotes/{remote}/main", head).strip().decode()
+    try:
+        return git("merge-base", f"refs/remotes/{remote}/main", head).strip().decode()
+    except subprocess.CalledProcessError:
+        raise ValueError(f"Fetch {remote}/main before checking this branch.") from None
 
 
 def changes_for_push(remote, refs, head):
@@ -81,7 +91,10 @@ def changes_for_push(remote, refs, head):
             continue
         tip = git("rev-parse", "--verify", f"{local_oid}^{{commit}}").strip().decode()
         if old_oid != "0" * len(old_oid):
-            base = git("rev-parse", "--verify", f"{old_oid}^{{commit}}").strip().decode()
+            try:
+                base = git("rev-parse", "--verify", f"{old_oid}^{{commit}}").strip().decode()
+            except subprocess.CalledProcessError:
+                raise ValueError(f"Fetch {remote_ref} from {remote} before pushing it.") from None
         else:
             base = main_base(remote, tip)
         if remote_ref.startswith("refs/tags/") and tip == main_base(remote, tip):
@@ -97,51 +110,84 @@ def git_paths(*args):
     return {Path(os.fsdecode(path)) for path in git(*args, "-z", "--").split(b"\0") if path}
 
 
-def check_rust(paths, smoke):
+def dependents(graph, affected):
+    affected = set(affected)
+    while True:
+        callers = {package for package, deps in graph.items() if affected & deps}
+        if callers <= affected:
+            return affected
+        affected.update(callers)
+
+
+def lock_changes(ranges):
+    def packages(data):
+        return {(p["name"], p["version"], p.get("source")): p for p in tomllib.loads(data)["package"]}
+
+    current = packages(Path("Cargo.lock").read_text())
+    names = set()
+    for base, _ in ranges:
+        old = packages(git("show", f"{base}:Cargo.lock").decode())
+        names.update(key[0] for key in old.keys() | current.keys() if old.get(key) != current.get(key))
+    return names
+
+
+def check_rust(paths, smoke, ranges):
+    lock_changed = Path("Cargo.lock") in paths
     global_rust = any(
-        p in {Path("Cargo.toml"), Path("Cargo.lock"), Path("rust-toolchain"), Path("rust-toolchain.toml")}
+        p in {Path("Cargo.toml"), Path("rust-toolchain"), Path("rust-toolchain.toml")}
         or p.parts[0] == ".cargo"
         for p in paths
     )
+    vendor_paths = {p for p in paths if p.parts[0] == "vendor" and p.suffix.lower() != ".md"}
     rust_paths = {
         p for p in paths
-        if p.parts[0] in {"crates", "vendor", "workers"}
-        and (p.suffix == ".rs" or p.name == "Cargo.toml")
+        if p.parts[0] in {"crates", "workers"}
+        and (p.suffix == ".rs" or p.name == "Cargo.toml"
+             or p.parts[2:3] == ("fixtures",) or CONTROL / "ui" in p.parents)
     }
-    if not (global_rust or rust_paths or smoke):
-        return set()
+    if not (global_rust or lock_changed or vendor_paths or rust_paths):
+        return WORKERS if smoke else set()
 
-    meta = json.loads(subprocess.check_output([*CARGO, "metadata", "--locked", "--no-deps", "--format-version", "1"]))
+    resolve = (lock_changed or bool(vendor_paths)) and not global_rust
+    metadata = [*CARGO, "metadata", "--locked", "--format-version", "1"]
+    if not resolve:
+        metadata.append("--no-deps")
+    meta = json.loads(subprocess.check_output(metadata))
     packages = {}
     consumers = {}
+    member_dirs = {}
     for package in meta["packages"]:
+        if package["id"] not in meta["workspace_members"]:
+            continue
         directory = Path(package["manifest_path"]).parent.relative_to(ROOT)
         packages[directory] = package["name"]
+        member_dirs[package["id"]] = directory
         consumers[directory] = {
-            Path(dep["path"]).relative_to(ROOT) for dep in package["dependencies"] if dep.get("path")
+            Path(dep["path"]).relative_to(ROOT) for dep in package["dependencies"]
+            if dep.get("path") and Path(dep["path"]).is_relative_to(ROOT)
         }
 
-    # Vendored patches can affect transitive dependencies absent from --no-deps.
-    if global_rust or any(p.parts[0] == "vendor" for p in rust_paths):
+    if global_rust:
         changed = set(packages)
     else:
-        changed = {
-            directory for directory in packages
-            if any(directory in path.parents for path in rust_paths)
+        changed = {directory for directory in packages if any(directory in path.parents for path in rust_paths)}
+    if resolve:
+        changed_names = lock_changes(ranges) if lock_changed else set()
+        seeds = {
+            p["id"] for p in meta["packages"]
+            if p["name"] in changed_names
+            or any(Path(p["manifest_path"]).parent in (ROOT / path).parents for path in vendor_paths)
         }
+        graph = {node["id"]: set(node["dependencies"]) for node in meta["resolve"]["nodes"]}
+        changed.update(member_dirs[p] for p in dependents(graph, seeds) & member_dirs.keys())
     if changed:
         selection = [arg for path in sorted(changed) for arg in ("-p", packages[path])]
         run(*CARGO, "clippy", *selection, "--all-targets", "--locked", "--", "-D", "warnings")
-        run(*CARGO, "clippy", *selection, "--all-targets", "--target", WASM, "--locked", "--", "-D", "warnings")
+        run(*CARGO, "clippy", *selection, "--all-targets", "--target", WASM, "--locked", "--", "-D", "warnings",
+            env=dict(os.environ, RUSTFLAGS=WASM_FLAGS))
         run(*CARGO, "test", *selection, "--lib", "--locked")
 
-    affected = set(changed)
-    while True:
-        dependents = {directory for directory, deps in consumers.items() if deps & affected}
-        if dependents <= affected:
-            break
-        affected.update(dependents)
-    return WORKERS if smoke else affected & WORKERS
+    return WORKERS if smoke else dependents(consumers, changed) & WORKERS
 
 
 def check_workers(workers, smoke):
@@ -150,12 +196,12 @@ def check_workers(workers, smoke):
     version = subprocess.check_output(["worker-build", "--version"], text=True).strip()
     if version != "0.9.0":
         raise ValueError("Install worker-build 0.9.0 as described in workers/control/OPERATIONS.md.")
-    env = dict(os.environ, RUSTUP_TOOLCHAIN="stable", RUSTFLAGS="-C target-feature=+simd128")
+    env = dict(os.environ, RUSTUP_TOOLCHAIN="stable", RUSTFLAGS=WASM_FLAGS)
     bundles = {}
     if CONTROL in workers:
         for feature in ("archive-worker", "articles-worker"):
             run(*CARGO, "clippy", "-p", "nzb-control-worker", "--features", feature,
-                "--target", WASM, "--locked", "--", "-D", "warnings")
+                "--target", WASM, "--locked", "--", "-D", "warnings", env=env)
         run("bash", "control/build-control.sh", cwd="workers", env=env)
         run("worker-build", "control", "--profile", "articles", "--out-dir", "articles-build",
             "--features", "articles-worker", cwd="workers", env=env)
@@ -210,7 +256,7 @@ def check(head, ranges):
         for path in sorted(paths):
             if path.parts[0] == "workers" and path.suffix in {".js", ".mjs"} and path.is_file():
                 run("node", "--check", str(path))
-    check_workers(check_rust(paths, smoke), smoke)
+    check_workers(check_rust(paths, smoke, ranges), smoke)
     require_clean(head)
 
 
@@ -230,7 +276,7 @@ def main():
     if args.hook:
         remote, url, previous = args.hook
         refs = sys.stdin.buffer.read()
-        check(head, changes_for_push(remote, refs.decode(), head))
+        check(head, changes_for_push(remote, os.fsdecode(refs), head))
         if os.access(previous, os.X_OK):
             if subprocess.run([previous, remote, url], input=refs, check=False).returncode:
                 raise ValueError("The previous pre-push hook failed.")
