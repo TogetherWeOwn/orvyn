@@ -532,6 +532,26 @@ fn validation_walk_matches_the_full_parse_for_every_fixture() {
             file(&SEGMENT.replace("part@example", value))
         ));
     }
+    // Several defects at once: the first one in walk order must win.
+    let bad_group = ok.replace("alt.binaries.example", "alt binaries");
+    let bad_id = SEGMENT.replace("part@example", "x y");
+    let two_max = file(&format!(
+        "{}{}",
+        SEGMENT.replace("bytes=\"9\"", "bytes=\"18446744073709551615\""),
+        fourth.replace("bytes=\"9\"", "bytes=\"18446744073709551615\"")
+    ));
+    inputs.push(format!("<nzb>{bad_group}{}</nzb>", file(&bad_id)));
+    inputs.push(format!("<nzb>{}{bad_group}</nzb>", file(&bad_id)));
+    inputs.push(format!("<nzb>{two_max}</nzb>"));
+    inputs.push(format!("<nzb>{max}{}</nzb>", file(&bad_id)));
+    inputs.push(format!(
+        "<nzb>{}</nzb>",
+        file(&format!("{fourth}{SEGMENT}{fourth}{bad_id}"))
+    ));
+    inputs.push(format!(
+        "<nzb>{}{max}</nzb>",
+        file(&format!("{fourth}{SEGMENT}{fourth}"))
+    ));
     inputs.push(format!("<nzb>{ok}</nzb>"));
     inputs.push(format!("<nzb xmlns=\"{NZB_NAMESPACE}\">{ok}</nzb>"));
 
