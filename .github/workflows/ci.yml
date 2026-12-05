@@ -364,7 +364,7 @@ jobs:
           needs.release.result == 'success' && needs.release.outputs.approved == 'true' }}
     needs: [rust, release]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -433,8 +433,21 @@ jobs:
           R2_S3_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
           WEB_ANALYTICS_SITE_TOKEN: ${{ secrets.WEB_ANALYTICS_SITE_TOKEN }}
         run: bash .github/workflows/ops/deploy.sh
+      - name: Watch production for 30 minutes
+        timeout-minutes: 38
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ANALYTICS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_OBSERVABILITY_TOKEN: ${{ secrets.CLOUDFLARE_OBSERVABILITY_TOKEN }}
+        run: |
+          receipt="$RUNNER_TEMP/obs-watch.txt"
+          status=0
+          python3 tools/obs-watch.py --watch-release "$GITHUB_SHA" > "$receipt" || status=$?
+          head -n 1 "$receipt" >> "$GITHUB_STEP_SUMMARY"
+          cat "$receipt"
+          exit "$status"
       - name: Alert on failure
         if: failure() || cancelled()
         env:
           OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
-        run: bash .github/workflows/ops/alert.sh "Production deploy failed"
+        run: bash .github/workflows/ops/alert.sh "Production deploy or watch failed"

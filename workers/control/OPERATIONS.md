@@ -300,7 +300,9 @@ jobs, and repeat staging and release verification using the resulting artifact.
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
-domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
+domain. The release watch also uses this token for Workers deployments,
+Account Analytics Read and Web Analytics site access. Store the alert URL
+in the `OPS_ALERT_WEBHOOK` environment secret.
 Create a Cloudflare Web Analytics site for the production hostname with manual
 snippet installation and automatic injection off. Store its public site token in
 the production environment secret `WEB_ANALYTICS_SITE_TOKEN` before the release.
@@ -308,6 +310,8 @@ The protected job installs it with the bundle. On staging, supply a site token
 for the staging hostname when deploying control. Verify that the dashboard and
 HTML errors each contain one beacon, the browser can POST to the
 collector, and a Worker-generated error shows the ID from `X-Request-ID`.
+Set `CLOUDFLARE_OBSERVABILITY_TOKEN` in the production environment to an
+account-scoped Workers Observability Read token for the release watch.
 
 **Deploy production** waits for Rust checks and release authorization. It
 rechecks the tag while verifying the tested bundle and immediately before each
@@ -319,8 +323,37 @@ egress, articles, PAR2, and control in that order. The workflow summary records 
 revision, attempt, and verified serving version of each Worker. Each Worker
 version carries the full Git SHA and a link back to the run. A first proof
 against the existing deployment should use an approved operations-only
-revision. Follow the production hostname and Worker Issues for 30 minutes
-after release and record the run and observed health.
+revision. After deployment, the protected job verifies all four serving
+versions against the Git SHA and runs `tools/obs-watch.py --watch-release SHA`.
+It checks invocation failures every five minutes and evaluates the full
+30-minute window after two minutes of ingestion time. The Actions summary
+shows the verdict and the step log contains its JSON. Continue the production
+hostname health probes during the watch. Record the run and the verdict in the
+release thread. Investigate failures immediately and use the protected
+rollback procedure for a regression.
+
+For a read-only investigation, set `CLOUDFLARE_ACCOUNT_ID`,
+`CLOUDFLARE_ANALYTICS_TOKEN` (Account Analytics Read with Web Analytics site
+access), and `CLOUDFLARE_OBSERVABILITY_TOKEN` (Workers Observability Read).
+
+```sh
+tools/obs-watch.py
+tools/obs-watch.py --from 2026-12-04T20:20:00Z --to 2026-12-04T20:55:00Z \
+  --version "$WORKER=$VERSION_UUID" --request-id "$REQUEST_ID"
+```
+
+The default window is the last 30 minutes ending two minutes ago. Repeat
+`--version` to select several exact Worker versions. Match the same UTC bounds
+and version filters in Workers Analytics. The error rate is the fraction
+`errors / requests`, CPU percentiles are milliseconds, and
+`exceededResources` is the count of that invocation outcome. Logs and spans
+are retained event counts. RUM covers the dashboard entry paths on the
+production hostname over the same time window because the beacon does not
+carry the Worker version. It reports milliseconds for LCP and INP, the CLS
+score, and eligible sample counts. A missing percentile or error rate is
+`null`. Sparse browser and service activity is normal. Worker errors, no
+invocation samples, provider read failures, or an unresolved requested ID
+produce `FAIL` and exit 1.
 
 Control passes opaque integration and S3 requests to the private `EGRESS`
 service as RPC arguments. Each Egress call writes a structured log with

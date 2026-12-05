@@ -41,10 +41,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format
         run: cargo +stable fmt --all --check
-      - name: Test production release authorization
+      - name: Test production release tooling
         run: |
           python3 .github/workflows/ops/test-production-authorization.py
           python3 .github/workflows/ops/test-pr-bundle.py
+          python3 -m unittest discover -s tools
       - name: Lint
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
