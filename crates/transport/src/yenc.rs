@@ -30,21 +30,54 @@ struct Header {
     part: Option<u64>,
 }
 
+/// A located yEnc begin line and the cursor immediately after it.
+pub struct Begin<'a> {
+    fields: &'a [u8],
+    lines: Lines<'a>,
+}
+
+/// Find the first yEnc begin line in an article, leaving its body unread.
+pub fn begin(article: &[u8]) -> Option<Begin<'_>> {
+    let mut lines = lines(article);
+    let fields = lines.find_map(|line| line.strip_prefix(b"=ybegin "))?;
+    Some(Begin { fields, lines })
+}
+
+impl<'a> Begin<'a> {
+    /// Return the original filename, including embedded spaces.
+    pub fn filename(&self) -> Option<&'a [u8]> {
+        let position = self
+            .fields
+            .windows(6)
+            .position(|bytes| bytes[0].is_ascii_whitespace() && &bytes[1..] == b"name=")?;
+        let name = &self.fields[position + 6..];
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Decode from this cursor, allocating only the length declared for the body.
+    pub fn decode_owned(self) -> Result<(Vec<u8>, Decoded), Error> {
+        let article_len = self.lines.article.len();
+        let (header, lines) = parse_header(self)?;
+        if header.length > article_len {
+            return Err(Error::Output);
+        }
+        let mut output = vec![0; header.length];
+        let decoded = decode_body(header, lines, &mut output)?;
+        Ok((output, decoded))
+    }
+}
+
 /// Return the original filename, including embedded spaces, from the yEnc header.
 pub fn filename(article: &[u8]) -> Option<&[u8]> {
-    let header = lines(article).find_map(|line| line.strip_prefix(b"=ybegin "))?;
-    let position = header
-        .windows(6)
-        .position(|bytes| bytes[0].is_ascii_whitespace() && &bytes[1..] == b"name=")?;
-    let name = &header[position + 6..];
-    (!name.is_empty()).then_some(name)
+    begin(article)?.filename()
 }
 
 /// Decodes one article or body after NNTP dot-unstuffing. Accepts CRLF and LF
 /// input. Verifies the decoded size and any applicable CRC32, using the part
 /// checksum for multipart bodies. Output can be partially written on error.
 pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
-    let (header, lines) = parse_header(article)?;
+    let begin = begin(article).ok_or(Error::Framing("missing =ybegin"))?;
+    let (header, lines) = parse_header(begin)?;
     let output = output.get_mut(..header.length).ok_or(Error::Output)?;
     decode_body(header, lines, output)
 }
@@ -53,23 +86,14 @@ pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
 /// Each decoded byte uses at least one input byte, so reject larger lengths
 /// before allocating. The body and trailer must still agree with that length.
 pub fn decode_owned(article: &[u8]) -> Result<(Vec<u8>, Decoded), Error> {
-    let (header, lines) = parse_header(article)?;
-    if header.length > article.len() {
-        return Err(Error::Output);
-    }
-    let mut output = vec![0; header.length];
-    let decoded = decode_body(header, lines, &mut output)?;
-    Ok((output, decoded))
+    begin(article)
+        .ok_or(Error::Framing("missing =ybegin"))?
+        .decode_owned()
 }
 
-fn parse_header(article: &[u8]) -> Result<(Header, impl Iterator<Item = &[u8]>), Error> {
-    let mut lines = lines(article);
-
-    let header = lines
-        .find_map(|line| line.strip_prefix(b"=ybegin "))
-        .ok_or(Error::Framing("missing =ybegin"))?;
+fn parse_header(Begin { fields, mut lines }: Begin<'_>) -> Result<(Header, Lines<'_>), Error> {
     // The filename can include spaces and strings that resemble fields.
-    let header = header
+    let header = fields
         .split(|b| b.is_ascii_whitespace())
         .take_while(|token| !token.starts_with(b"name="));
     let file_size = number(
@@ -169,15 +193,29 @@ fn decode_body<'a>(
     })
 }
 
-fn lines(article: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut start = 0;
-    memchr::memchr_iter(b'\n', article)
-        .chain(std::iter::once(article.len()))
-        .map(move |end| {
-            let line = &article[start..end];
-            start = end + 1;
-            line.strip_suffix(b"\r").unwrap_or(line)
-        })
+struct Lines<'a> {
+    article: &'a [u8],
+    start: usize,
+    ends: std::iter::Chain<memchr::Memchr<'a>, std::iter::Once<usize>>,
+}
+
+fn lines(article: &[u8]) -> Lines<'_> {
+    Lines {
+        article,
+        start: 0,
+        ends: memchr::memchr_iter(b'\n', article).chain(std::iter::once(article.len())),
+    }
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let end = self.ends.next()?;
+        let line = &self.article[self.start..end];
+        self.start = end + 1;
+        Some(line.strip_suffix(b"\r").unwrap_or(line))
+    }
 }
 
 fn field<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
@@ -244,6 +282,67 @@ fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn located_begin_reuses_the_body_cursor() {
+        let name = "test file size=999 part=9 name=extra";
+        for newline in ["\r\n", "\n"] {
+            for (fields, range, trailer, offset, part, file_size) in [
+                ("size=9", "", "crc32", 0, None, 9),
+                (
+                    "part=2 size=900",
+                    "=ypart begin=10 end=18",
+                    "part=2 pcrc32",
+                    9,
+                    Some(2),
+                    900,
+                ),
+            ] {
+                let mut lines = vec![
+                    "Subject: article".into(),
+                    "Quoted =ybegin size=0 name=ignored".into(),
+                    String::new(),
+                    format!("=ybegin {fields} name={name}"),
+                ];
+                if part.is_some() {
+                    lines.push(range.into());
+                }
+                lines.extend([
+                    "[\\]^_`abc".into(),
+                    format!("=yend size=9 {trailer}=cbf43926"),
+                ]);
+                let article = lines.join(newline);
+                let begin = begin(article.as_bytes()).unwrap();
+                assert_eq!(begin.filename(), Some(name.as_bytes()));
+                let (output, info) = begin.decode_owned().unwrap();
+                assert_eq!(output, b"123456789");
+                assert_eq!(
+                    info,
+                    Decoded {
+                        bytes_written: 9,
+                        file_size,
+                        offset,
+                        part
+                    }
+                );
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn standalone_decoders_keep_filename_optional() {
+        let article = b"=ybegin size=1\nA\n=yend size=1";
+        assert_eq!(filename(article), None);
+        let mut output = [0];
+        let info = decode(article, &mut output).unwrap();
+        assert_eq!(decode_owned(article).unwrap(), (output.to_vec(), info));
+        assert_eq!(
+            decode_owned(b"preamble only"),
+            Err(Error::Framing("missing =ybegin"))
+        );
+    }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]

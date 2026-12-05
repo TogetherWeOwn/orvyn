@@ -1493,7 +1493,8 @@ impl BatchBody {
 }
 
 fn decode(body: &[u8]) -> Option<Article> {
-    let name = String::from_utf8_lossy(yenc::filename(body)?).into_owned();
+    let begin = yenc::begin(body)?;
+    let name = String::from_utf8_lossy(begin.filename()?).into_owned();
     if name.len() > 240
         || name.contains(['/', '\\', ':'])
         || name.chars().any(char::is_control)
@@ -1501,7 +1502,7 @@ fn decode(body: &[u8]) -> Option<Article> {
     {
         return None;
     }
-    let (decoded, info) = yenc::decode_owned(body).ok()?;
+    let (decoded, info) = begin.decode_owned().ok()?;
     if info.file_size > (PART_SIZE as u64) * 10_000 {
         return None;
     }

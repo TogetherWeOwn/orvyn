@@ -157,29 +157,38 @@ const rawParts = Array.from({ length: 16 }, (_, position) => {
   return Buffer.alloc(size, 65 + position);
 });
 const rawBytes = rawParts.reduce((total, part) => total + part.length, 0);
+const rawName = "raw size=999 part=9.txt";
 const rawFrames = new Map();
 let rawOffset = 0;
 for (const [position, part] of rawParts.entries()) {
   const number = position + 1;
-  const line = String.fromCharCode(part[0] + 42).repeat(128) + "\r\n";
+  const newline = position % 2 === 0 ? "\r\n" : "\n";
+  const preamble = position % 4 < 2 ? "" : ["Subject: raw fixture", "", ""].join(newline);
+  const line = String.fromCharCode(part[0] + 42).repeat(128) + newline;
   const end = rawOffset + part.length;
   const crc = crc32(part).toString(16).padStart(8, "0");
   const frame = Buffer.from(
-    `=ybegin part=${number} line=128 size=${rawBytes} name=raw.txt\r\n`
-    + `=ypart begin=${rawOffset + 1} end=${end}\r\n`
+    preamble
+    + `=ybegin part=${number} line=128 size=${rawBytes} name=${rawName}${newline}`
+    + `=ypart begin=${rawOffset + 1} end=${end}${newline}`
     + line.repeat(part.length / 128)
-    + `=yend size=${part.length} part=${number} pcrc32=${crc}\r\n`, "latin1",
+    + `=yend size=${part.length} part=${number} pcrc32=${crc}${newline}`, "latin1",
   );
   for (const batchSize of [8, 16]) {
     const id = `<download-raw-${batchSize}-${position}>`;
     rawFrames.set(id, frame);
-    parts.set(id, ["raw.txt", part]);
+    parts.set(id, [rawName, part]);
   }
   rawOffset = end;
 }
-const rawFaults = ["corrupt", "truncated", "trailing", "limited"];
+const rawYencFaults = new Map([
+  ["corrupt", ["raw.txt", 3, "052441c2"]],
+  ["invalid-name", ["../raw.txt", 3, "352441c2"]],
+  ["wrong-size", ["raw.txt", 4, "352441c2"]],
+]);
+const rawFaults = [...rawYencFaults.keys(), "truncated", "trailing", "limited"];
 for (const fault of rawFaults) parts.set(`<download-raw-${fault}>`, ["raw.txt", Buffer.from("abc")]);
-const rawCorruptReferences = [];
+const rawYencRejectionReferences = new Map();
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
   parts.set(`<${segment}>`, ["cooldown.bin", Buffer.from([position]), position, cooldownSegments.length]);
@@ -494,10 +503,14 @@ async function articles(request) {
     if (stat) for (const id of ids) statCalls.push([id, server]);
     else for (const id of ids) calls.push([id, server]);
     const fault = rawFaults.find((name) => ids.includes(`<download-raw-${name}>`));
-    const single = Buffer.from("=ybegin line=128 size=3 name=raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1");
-    if (!stat && fault === "corrupt") {
-      rawCorruptReferences.push(request.headers.get("x-request-id"));
-      single[single.indexOf("352441c2")] = 0x30;
+    const [name, size, crc] = rawYencFaults.get(fault) ?? ["raw.txt", 3, "352441c2"];
+    const single = Buffer.from(
+      `=ybegin line=128 size=3 name=${name}\r\n\x8b\x8c\x8d\r\n=yend size=${size} crc32=${crc}\r\n`, "latin1",
+    );
+    if (!stat && rawYencFaults.has(fault)) {
+      const references = rawYencRejectionReferences.get(fault) ?? [];
+      references.push(request.headers.get("x-request-id"));
+      rawYencRejectionReferences.set(fault, references);
     }
     const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
     const payloads = stat ? [] : ids.map((id) => rawFrames.get(id) ?? single);
@@ -1640,7 +1653,7 @@ async function assertRawBatch(bucket, batchSize) {
   const name = `Raw decode ${batchSize}`;
   const segments = ids.map((id, i) =>
     `<segment bytes="${rawParts[i].length}" number="${i + 1}">${id}</segment>`).join("");
-  const raw = await addIndex(name, `<nzb><file poster="fixture" date="1" subject='"raw.txt" yEnc'>`
+  const raw = await addIndex(name, `<nzb><file poster="fixture" date="1" subject='"${rawName}" yEnc'>`
     + `<groups><group>alt.test</group></groups><segments>${segments}</segments></file></nzb>`, 0, { pp: "0" });
   const complete = await finished(raw);
   assert.equal(complete.status, "Completed", complete.fail_message);
@@ -1652,7 +1665,7 @@ async function assertRawBatch(bucket, batchSize) {
   const fromBatch = ([id]) => id.startsWith(`<download-raw-${batchSize}-`);
   assert.deepEqual(statCalls.filter(fromBatch), expectedCalls);
   assert.deepEqual(calls.filter(fromBatch), expectedCalls);
-  const published = await bucket.get(`tv/${name}-${raw}/raw.txt`);
+  const published = await bucket.get(`tv/${name}-${raw}/${rawName}`);
   const digest = (data) => createHash("sha256").update(data).digest("hex");
   const sha256 = digest(Buffer.from(await published.arrayBuffer()));
   assert.equal(sha256, digest(Buffer.concat(rawParts)));
@@ -1674,15 +1687,18 @@ async function assertRawDecode(bucket, settings) {
     const id = await add(`Raw body ${fault}`, [`download-raw-${fault}`], 0, "", { pp: "0" });
     const failed = await finished(id);
     assert.equal(failed.status, "Failed");
-    if (fault !== "corrupt") assert.match(failed.fail_message, /provider errors prevented confirming/);
+    if (!rawYencFaults.has(fault)) assert.match(failed.fail_message, /provider errors prevented confirming/);
     assert.deepEqual((await bucket.list({ prefix: `tv/Raw body ${fault}-${id}/` })).objects, []);
     faults[fault] = failed.fail_message;
   }
-  assert.ok(rawCorruptReferences.length > 0);
-  const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
-    && rawCorruptReferences.some((ref) => line.includes(`ref: '${ref}'`)));
-  assert.equal(rawOutcomes.length, rawCorruptReferences.length);
-  for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+  for (const fault of rawYencFaults.keys()) {
+    const references = rawYencRejectionReferences.get(fault);
+    assert.ok(references?.length > 0, fault);
+    const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
+      && references.some((ref) => line.includes(`ref: '${ref}'`)));
+    assert.equal(rawOutcomes.length, references.length, fault);
+    for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
+  }
   console.log("Raw decode faults", JSON.stringify(faults));
 }
 
