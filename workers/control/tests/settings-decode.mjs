@@ -1,16 +1,21 @@
 // Counts how often the dashboard job view and the compatible queue and status
 // polls unseal and parse the saved configuration, and how many serial D1 rounds
 // the status poll needs.
-// Usage: node settings-decode.mjs <wrangler-path> [candidate|baseline] [control-dir]
-// Baseline mode asserts the counts before the settings cache covered these routes,
-// so a run against the previous build (control-dir) proves the pairing.
+// Usage: node settings-decode.mjs <wrangler-path>
+// Set SETTINGS_DECODE_MODE=baseline and SETTINGS_DECODE_CONTROL_DIR=<previous build's
+// worker directory> to assert the counts from before the settings cache covered these
+// routes. A baseline run and a candidate run with SETTINGS_DECODE_DIGESTS=<file> write
+// response digests that must match for the responses to be byte-identical.
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const [target, mode = "candidate", controlDir] = process.argv.slice(2);
+const [target] = process.argv.slice(2);
+// argv[3] already names the workerd smoke shard, so the pairing options come from the environment.
+const mode = process.env.SETTINGS_DECODE_MODE ?? "candidate";
+const controlDir = process.env.SETTINGS_DECODE_CONTROL_DIR;
 const candidate = mode !== "baseline";
 const polls = 100;
 const root = new URL("../", import.meta.url);
@@ -96,8 +101,8 @@ try {
     // Other per-request work may read the key too, so compare the 99 later polls with the first.
     const later = warm.keyReads - cold.keyReads;
     if (candidate) {
-      // One later read is allowed: a time-based refresh elsewhere in the request path
-      // also reads the key during a long run. The baseline reads it on every poll.
+      // One later read is allowed: an unrelated periodic read of the key elsewhere in the
+      // request path can land during a long run. The baseline reads it on every poll.
       assert.ok(later <= 1, `${name}: ${later} unseals across the 99 polls after the first`);
     } else {
       assert.ok(later >= polls - 1, `${name}: ${later} unseals across the 99 polls after the first`);
@@ -119,14 +124,23 @@ try {
       assert.ok(next.includes(`/fixture/${name}`), `${name}: the poll serves the saved value`);
     }
     await dispatch("/__proof/reset");
-    assert.equal(await poll(path), next);
+    for (let i = 0; i < 10; i++) assert.equal(await poll(path), next);
+    // Ten polls of an unchanged value: a build without the cache reads the key ten times.
     if (candidate) assert.ok((await reads()).keyReads <= 1, `${name}: the unchanged value is not decoded again`);
   }
 
   // A quota window change in the saved value must reach the status poll's usage query.
+  // The previous status poll left a daily window decoded, so the guessed window is wrong:
+  // the poll repeats the usage query after the group (authentication, group, repeat).
   await save(settings("/fixture/window", "weekly"));
+  const before = (await reads()).rounds;
   const weekly = JSON.parse(await poll(routes[2][1])).status.quota;
+  const staleRounds = (await reads()).rounds - before;
   assert.equal(weekly.period, "weekly");
+  if (candidate) assert.equal(staleRounds, 3, `status: a changed quota window took ${staleRounds} serial D1 rounds`);
+  const settled = (await reads()).rounds;
+  assert.equal(JSON.parse(await poll(routes[2][1])).status.quota.started, weekly.started);
+  if (candidate) assert.equal((await reads()).rounds - settled, 2, "status: the guessed window now matches");
 
   if (process.env.SETTINGS_DECODE_DIGESTS) {
     await writeFile(process.env.SETTINGS_DECODE_DIGESTS, JSON.stringify(digests));
