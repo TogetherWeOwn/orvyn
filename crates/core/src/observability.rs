@@ -213,6 +213,7 @@ mod tests {
             duration_ms: 12,
             error_class: None,
             status: 200,
+            rss_claim_attempted: None,
             connection_peak: None,
             server_slot: None,
             connection_limit: None,
