@@ -1280,6 +1280,14 @@ export class QueueCoordinator extends Coordinator {
       this.legacyPriority = false;
       return new Response(null, { status: 404 });
     }
+    if (path === "/fixture-legacy-jobs") {
+      this.legacyJobs = true;
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/commands/jobs" && this.legacyJobs) {
+      this.legacyJobs = false;
+      return new Response(null, { status: 404 });
+    }
     if (path === "/fixture-command-count") {
       const count = this.commands;
       this.commands = 0;
@@ -2073,6 +2081,67 @@ async function assertBulkPriority(db) {
   }
 }
 
+async function assertBulkJobCommands(db) {
+  const jobId = (index) => `job-${String(index + 100).padStart(22, "0")}`;
+  const ids = Array.from({ length: 40 }, (_, index) => jobId(index));
+  const [failed, missing] = [jobId(40), jobId(41)];
+  const fixtures = [...ids, failed];
+  const select = "id IN (SELECT value FROM json_each(?))";
+  const jobRequest = async (query, expectedCommands = 1) => {
+    const response = await request(`/api?${new URLSearchParams(query)}`, { headers: { "X-API-Key": key } });
+    assert.equal(response.status, 200);
+    const ref = response.headers.get("x-request-id");
+    const commands = (await until(() => {
+      const current = observations.filter((line) => line.includes(`ref: '${ref}'`));
+      return current.some((line) => line.includes("result: 'response_ready'")) && current;
+    })).filter((line) => line.includes("service: 'queue'") && line.includes("route: '/commands'"));
+    assert.equal(commands.length, expectedCommands);
+    const { ref: _, ...body } = await response.json();
+    return body;
+  };
+  const rows = async () => (await db.prepare(`SELECT DISTINCT state, category FROM jobs WHERE ${select}`)
+    .bind(JSON.stringify(ids)).all()).results;
+  const insert = db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, phase, finished)
+    VALUES (?, 'Bulk fixture', 'tv', 0, 1, ?, ?, ?)`);
+  await db.prepare("UPDATE queue_control SET paused = 1 WHERE id = 1").run();
+  try {
+    await db.batch([
+      ...ids.map((id) => insert.bind(id, "queued", "Waiting", null)),
+      insert.bind(failed, "failed", "Failed", 1),
+    ]);
+    const value = ids.join(",");
+    assert.deepEqual(await jobRequest({ mode: "queue", name: "pause", value }), { status: true, nzo_ids: ids });
+    assert.deepEqual(await rows(), [{ state: "paused", category: "tv" }]);
+    assert.deepEqual(await jobRequest({ mode: "resume", value }), { status: true, nzo_ids: ids });
+    assert.deepEqual(await rows(), [{ state: "queued", category: "tv" }]);
+    assert.deepEqual(await jobRequest({ mode: "change_cat", value, value2: "music" }),
+      { status: true, nzo_ids: ids });
+    assert.deepEqual(await rows(), [{ state: "queued", category: "music" }]);
+
+    // Duplicates are applied once and unavailable IDs are left out, in request order.
+    const [first, second] = ids;
+    const mixed = [second, failed, first, second, missing].join(",");
+    const batched = await jobRequest({ mode: "queue", name: "pause", value: mixed });
+    assert.deepEqual(batched, { status: true, nzo_ids: [second, first] });
+    assert.deepEqual(await jobRequest({ mode: "history", name: "mark_as_completed", value: `${failed},${first}` }),
+      { status: true, nzo_ids: [failed] });
+
+    // A coordinator still on the previous deployment answers 404 and gets one command per ID.
+    await jobRequest({ mode: "resume", value: `${first},${second}` });
+    const namespace = await mf.getDurableObjectNamespace("QUEUE", "control");
+    const coordinator = namespace.get(namespace.idFromName("queue"));
+    assert.equal((await coordinator.fetch("https://queue.internal/fixture-legacy-jobs")).status, 204);
+    assert.deepEqual(await jobRequest({ mode: "queue", name: "pause", value: mixed }, 4), batched);
+  } finally {
+    const fixtureIds = JSON.stringify(fixtures);
+    await db.batch([
+      db.prepare(`DELETE FROM job_audit WHERE job_id IN (SELECT value FROM json_each(?))`).bind(fixtureIds),
+      db.prepare(`DELETE FROM jobs WHERE ${select}`).bind(fixtureIds),
+      db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1"),
+    ]);
+  }
+}
+
 async function checkProviderTiers(bucket, settings) {
   const servers = Array.from({ length: 8 }, (_, tier) => ({
     ...(settings.servers[tier] ?? {
@@ -2194,6 +2263,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(await api("/fixture/downloads/api/admin"), defaultAdmin);
   await assertRequestReferences();
   await assertBulkPriority(db);
+  await assertBulkJobCommands(db);
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
   assert.equal((await development.fetch("http://fixture.example/")).status, 401);
