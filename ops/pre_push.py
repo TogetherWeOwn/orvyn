@@ -22,7 +22,7 @@ REPAIR = Path("workers/par2-repair")
 EGRESS = Path("workers/egress")
 WORKERS = {CONTROL, REPAIR, EGRESS}
 # Shared server tooling. Override the directory with T3_HANDOFF_BIN; a tool missing from it is looked up on PATH.
-HANDOFF_BIN = Path(os.environ.get("T3_HANDOFF_BIN", "/home/ubuntu/t3-handoff/bin"))
+HANDOFF_BIN = Path(os.environ.get("T3_HANDOFF_BIN") or Path.home() / "t3-handoff" / "bin")
 
 
 def git(*args):
