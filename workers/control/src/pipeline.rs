@@ -339,6 +339,9 @@ struct FilePlan {
     /// Old file plans keep the separate catalog step for multi-archive jobs.
     #[serde(default)]
     check_multi_archive_paths: bool,
+    /// Old file plans replay the standalone publication checkpoint even when it is empty.
+    #[serde(default)]
+    skip_empty_standalone: bool,
 }
 
 enum Unpack<'a> {
@@ -671,6 +674,7 @@ impl Pipeline {
                     grouped_download: true,
                     overlap_rar5: true,
                     check_multi_archive_paths: true,
+                    skip_empty_standalone: true,
                 })
                 .collect())
         })
@@ -3002,6 +3006,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
     }
+    // The archive step can claim the destination itself. Preparation still saves the empty
+    // manifest so an older deployment can resume this Workflow after a rollback.
+    let skip_empty_standalone = output_planning
+        && sizes.first().is_some_and(|file| file.skip_empty_standalone)
+        && matches!(settings.destination, config::Destination::R2)
+        && singles.is_empty()
+        && scopes.len() == 1;
     if output_planning {
         let inline = sizes.first().is_some_and(|file| file.inline_r2_publication)
             && scopes.is_empty()
@@ -3027,24 +3038,28 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             return Ok(outcome);
         }
     }
-    let Some(mut output) = step_with_timeout(workflow, "publish standalone files", "7 days", {
-        let pipeline = pipeline.clone();
-        move || {
-            let (pipeline, singles) = (pipeline.clone(), singles.clone());
-            async move {
-                if output_planning {
-                    let scope = publication::scope(&pipeline.id, 0);
-                    pipeline.output(Some(&scope), Vec::new(), None).await
-                } else {
-                    pipeline.output(None, singles, None).await
+    let mut output = None;
+    if !skip_empty_standalone {
+        let Some(path) = step_with_timeout(workflow, "publish standalone files", "7 days", {
+            let pipeline = pipeline.clone();
+            move || {
+                let (pipeline, singles) = (pipeline.clone(), singles.clone());
+                async move {
+                    if output_planning {
+                        let scope = publication::scope(&pipeline.id, 0);
+                        pipeline.output(Some(&scope), Vec::new(), None).await
+                    } else {
+                        pipeline.output(None, singles, None).await
+                    }
                 }
             }
-        }
-    })
-    .await?
-    else {
-        return Ok(cancelled);
-    };
+        })
+        .await?
+        else {
+            return Ok(cancelled);
+        };
+        output = Some(path);
+    }
     for (position, (scope, landed)) in scopes.into_iter().zip(scope_landed).enumerate() {
         let Some(path) = step_with_timeout(
             workflow,
@@ -3069,10 +3084,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         else {
             return Ok(cancelled);
         };
-        output = path;
+        output = Some(path);
     }
     Ok(Outcome {
-        output: Some(output),
+        output,
         download_bytes: Some(state.bytes),
         hold: None,
         discard: false,
