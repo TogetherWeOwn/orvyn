@@ -1005,6 +1005,25 @@ import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abo
 export default class extends Control {
   fetch(request) {
     const sealed = request.headers.get("x-fixture-replace-settings");
+    const fileOrder = request.headers.get("x-fixture-file-order");
+    if (fileOrder !== null) {
+      const { DB: db } = this.env;
+      const changing = new Proxy(db, {
+        get(target, property) {
+          if (property === "prepare") return (sql) => {
+            const statement = target.prepare(sql);
+            if (!sql.startsWith("UPDATE jobs SET file_order = ?2")) return statement;
+            return { bind: (...args) => ({ async run() {
+              await target.prepare("UPDATE jobs SET file_order = ? WHERE id = ?").bind(fileOrder, args[0]).run();
+              return statement.bind(...args).run();
+            } }) };
+          };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+        },
+      });
+      return new Control(this.ctx, Object.assign(Object.create(this.env), { DB: changing })).fetch(request);
+    }
     if (sealed === null) return super.fetch(request);
     const db = this.env.DB;
     let firstBatch = true;
@@ -4993,6 +5012,26 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-2", "file-3", "file-1"]);
   await arr("queue", { name: "delete_nzf", nzo_id: fileJob, nzf_ids: "file-2" });
   assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-3", "file-1"]);
+  const fileEdit = { nzo_id: fileJob, nzf_ids: "file-1" };
+  assert.deepEqual(await arr("move_nzf_bulk", { ...fileEdit, direction: "up" }),
+    { status: true, nzf_ids: ["file-1"] });
+  assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-1", "file-3"]);
+  await arr("move_nzf_bulk", { ...fileEdit, direction: "bottom", size: "ignored" });
+  assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-3", "file-1"]);
+  const conflictQuery = new URLSearchParams({ mode: "move_nzf_bulk", ...fileEdit, direction: "down" });
+  const conflict = await request(`/api?${conflictQuery}`, {
+    headers: { "X-API-Key": key, "x-fixture-file-order": "[0,2]" },
+  });
+  assert.equal(conflict.status, 409);
+  const { ref: conflictRef, ...conflictBody } = await conflict.json();
+  assert.match(conflictRef, /^r-[a-f\d]{20}$/);
+  assert.deepEqual(conflictBody, {
+    status: false, error: "File selection changed or the job started. Reload the files.",
+  });
+  assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id }) => nzf_id), ["file-1", "file-3"]);
+  await arr("move_nzf_bulk", { ...fileEdit, direction: "down" });
+  assert.deepEqual((await listFiles(fileJob)).files.map(({ nzf_id, bytes }) => [nzf_id, bytes]),
+    [["file-3", 5], ["file-1", 5]]);
 
   const renamePassword = randomBytes(12).toString("base64url");
   await arr("queue", { name: "rename", value: fileJob, value2: "Compatibility & <files>", value3: renamePassword });
