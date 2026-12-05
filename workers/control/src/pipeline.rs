@@ -479,6 +479,24 @@ impl Phase<'_> {
         }
     }
 
+    /// Validate the archive's staged keys in batches, preserving volume order.
+    async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
+        let scopes = StagedScopes::load(
+            &self.journal(),
+            archive
+                .volumes
+                .iter()
+                .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
+        )
+        .await
+        .map_err(storage_error)?;
+        let mut volumes = Vec::with_capacity(archive.volumes.len());
+        for artifact in &archive.volumes {
+            volumes.push(self.open_from(&scopes, artifact).await?);
+        }
+        Ok(volumes)
+    }
+
     async fn index(&self) -> Result<NzbDocument> {
         let index = staging::load_index(self.env, &self.store.0, self.id, self.grab_index)
             .await?
@@ -2830,12 +2848,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     // When each extracted archive's last volume landed, for the first-file lag.
     let mut scope_landed = Vec::with_capacity(archives.len());
     for (position, archive) in archives.into_iter().enumerate() {
-        let landed = archive
-            .volumes
-            .iter()
-            .map(|volume| volume.landed_ms)
-            .max()
-            .flatten();
+        let landed = archive.last_volume_landed_ms();
         if let Some((_, scope)) = extracted
             .iter()
             .find(|(candidate, _)| candidate == &archive)
@@ -3787,6 +3800,16 @@ struct Archive {
     prefix: String,
     format: String,
     volumes: Vec<Artifact>,
+}
+
+impl Archive {
+    fn last_volume_landed_ms(&self) -> Option<u64> {
+        let mut landed = None;
+        for volume in &self.volumes {
+            landed = landed.max(Some(volume.landed_ms?));
+        }
+        landed
+    }
 }
 
 /// Groups archive volumes. Files that claim another file's volume stay single.

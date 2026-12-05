@@ -197,6 +197,10 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         .filter(|row| row.stage == "publish" && row.first_output_ms.is_some())
         .min_by_key(|row| row.first_output_ms);
     let first_output = first_publish.and_then(|row| row.first_output_ms);
+    let first_file_lag = first_publish.and_then(|row| row.first_output_lag_ms);
+    let last_volume_landed = first_output
+        .zip(first_file_lag)
+        .and_then(|(published, lag)| published.checked_sub(lag));
     let decoded = job
         .benchmark_download_bytes
         .or(fetch.map(|row| row.bytes))
@@ -230,7 +234,12 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         "decoded_bytes": decoded,
         "time_to_first_file_ms": first_output.map(|at| at.saturating_sub(started_ms)),
         // From the moment the first published file's last input landed in staging.
-        "first_file_lag_ms": first_publish.and_then(|row| row.first_output_lag_ms),
+        "first_file_lag_ms": first_file_lag,
+        "first_file": first_output.map(|published| json!({
+            "last_volume_landed_ms": last_volume_landed,
+            "published_ms": published,
+            "latency_ms": first_file_lag,
+        })),
         "totals": {
             "steps": totals.steps,
             "failed_steps": totals.failed_steps,
@@ -480,6 +489,19 @@ mod tests {
         assert_eq!(value["wall_ms"], 10_000);
         assert_eq!(value["time_to_first_file_ms"], 5_000);
         assert_eq!(value["first_file_lag_ms"], 1_200);
+        assert_eq!(
+            value["first_file"],
+            json!({"last_volume_landed_ms": 13_800, "published_ms": 15_000, "latency_ms": 1_200})
+        );
+        let unknown_landing = receipt(
+            &job,
+            &[row("publish", 1, 1_900_000, Some(15_000))],
+            Some(20_000),
+        );
+        assert_eq!(
+            unknown_landing["first_file"],
+            json!({"last_volume_landed_ms": null, "published_ms": 15_000, "latency_ms": null})
+        );
         assert_eq!(value["stages"]["publish"]["first_output_lag_ms"], 1_200);
         assert_eq!(value["stages"]["fetch"]["bytes"], 2_000_000);
         assert_eq!(value["totals"]["steps"], 4);

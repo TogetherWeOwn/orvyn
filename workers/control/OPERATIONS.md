@@ -830,7 +830,12 @@ stage records:
 `GET /api/receipts/<job-id>` returns the receipt (`job-receipt/v1`) for the
 job's latest attempt. It includes:
 
-- time to first published file;
+- time to first published file from the start of the attempt;
+- `first_file`, with the publication time and the landing time of the last
+  archive volume needed for that file in Unix milliseconds. For standalone files,
+  this uses the landing time of the downloaded file itself. `latency_ms` is the
+  difference. The landing time and latency are null when an input has no recorded
+  landing time. Historical receipts may use the latest available input timestamp;
 - pipeline and fetch rates;
 - `origin_mb_s_per_connection`, the article server's throughput per
   connection, without decode, R2 or D1 time.
