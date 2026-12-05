@@ -121,14 +121,18 @@ pub struct State {
 }
 
 pub async fn state(db: &Db) -> Result<State> {
+    state_statement(db)
+        .first(None)
+        .await?
+        .ok_or_else(|| error("missing queue controls"))
+}
+
+pub(crate) fn state_statement(db: &Db) -> D1PreparedStatement {
     db.prepare(
         "SELECT scheduled_minute, schedule_revision_minute,
                 post_processing_paused, quota_enabled, settings_locked
          FROM queue_control WHERE id = 1",
     )
-    .first(None)
-    .await?
-    .ok_or_else(|| error("missing queue controls"))
 }
 
 pub async fn post_processing_paused(db: &Db) -> Result<bool> {
