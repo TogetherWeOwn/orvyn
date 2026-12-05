@@ -11,10 +11,12 @@ from contextlib import ExitStack
 import copy
 import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import signal
+import stat
 import time
 import urllib.parse
 
@@ -97,6 +99,22 @@ def owned_restored(settings, baseline, fixture):
     return (fixture not in current["servers"]
             and all(current["servers"].get(key) == value for key, value in baseline["servers"].items())
             and all(current[key] == baseline[key] for key in baseline if key != "servers"))
+
+
+def read_recovery_journal(directory):
+    """Check the run directory and journal on the descriptors used to read state."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    path = directory / "state.json"
+    with ExitStack() as stack:
+        dfd = os.open(directory, flags | os.O_DIRECTORY)
+        stack.callback(os.close, dfd)
+        origin._owned(dfd, directory, 0o022)
+        fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=dfd)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(origin._owned(fd, path, 0o077).st_mode):
+            raise PermissionError(f"{path} is not a regular file")
+        with open(fd, encoding="utf-8", closefd=False) as handle:
+            return json.load(handle)
 
 
 class Run:
@@ -649,7 +667,7 @@ class Run:
         with ExitStack() as stack:
             try:
                 self.lock(stack)
-                self.load(json.loads((self.directory / "state.json").read_text()))
+                self.load(read_recovery_journal(self.directory))
                 self.identity("recover")
             except ProofFailure as error:
                 # Another process owns this run, or the target changed: leave its journal alone.
