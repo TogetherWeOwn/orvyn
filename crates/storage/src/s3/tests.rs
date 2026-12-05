@@ -366,7 +366,7 @@ mod rejection {
             payload_hashes: RefCell::new(Vec::new()),
         };
         let store = S3Store::new(
-            config("https://object.example", AddressingStyle::Path).unwrap(),
+            config("https://reject.example", AddressingStyle::Path).unwrap(),
             &http,
         );
         let before = hashed_bytes();
@@ -392,7 +392,7 @@ mod rejection {
         );
         // A different host still starts unsigned.
         let other = S3Store::new(
-            config("https://other.example", AddressingStyle::Path).unwrap(),
+            config("https://reject-other.example", AddressingStyle::Path).unwrap(),
             &http,
         );
         block_on(other.upload_part("k", "u", 1, &part)).unwrap();
@@ -412,7 +412,7 @@ mod rejection {
             payload_hashes: RefCell::new(Vec::new()),
         };
         let store = S3Store::new(
-            config("https://object.example", AddressingStyle::Path).unwrap(),
+            config("https://reject-third.example", AddressingStyle::Path).unwrap(),
             &http,
         );
         for expected in [403, 400] {

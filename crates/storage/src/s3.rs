@@ -535,9 +535,14 @@ fn rejects_unsigned_payload(reply: &S3Reply) -> bool {
         return false;
     }
     let body = reply.body.to_ascii_lowercase();
-    ["sha256", "unsigned-payload", "payload hash", "payloadhash"]
-        .iter()
-        .any(|marker| body.contains(marker))
+    [
+        "x-amz-content-sha256",
+        "xamzcontentsha256",
+        "unsigned-payload",
+        "payload hash",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
 }
 
 impl S3Reply {
