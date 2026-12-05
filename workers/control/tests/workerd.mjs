@@ -1,5 +1,6 @@
 // Run after building the Rust Workers with worker-build 0.9 and +simd128:
 // npx --yes --package=wrangler@4.169.0 -- sh -c 'node workers/control/tests/workerd.mjs "$(command -v wrangler)"'
+// Pass queue, archives, or operations after the Wrangler path to run one shard.
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
@@ -9,9 +10,15 @@ import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
-await import("./access-key-failures.mjs");
-await import("./queue-handover.mjs");
-await import("./queue-observation.mjs");
+const shard = process.argv[3] ?? "all";
+if (!["all", "queue", "archives", "operations"].includes(shard)) {
+  throw new Error(`Unknown workerd smoke shard: ${shard}`);
+}
+if (shard === "all" || shard === "queue") {
+  await import("./access-key-failures.mjs");
+  await import("./queue-handover.mjs");
+  await import("./queue-observation.mjs");
+}
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
@@ -319,7 +326,8 @@ let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
 let releaseRarVolume;
-let earlyPublishedFirst;
+const earlyArchive = Promise.withResolvers();
+const nextArchive = Promise.withResolvers();
 const earlyReads = [];
 let releaseRecovery;
 let releasePublish;
@@ -461,14 +469,9 @@ async function articles(request) {
     lastPauseManifests = (await bucket.list()).objects.filter(({ key }) => /-direct[01]\/manifest\.json$/.test(key));
   }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
-  if (ids.includes("<early-second>") && earlyPublishedFirst === undefined) {
-    // Hold the second archive until the first one is published, or give up after 20 s.
-    const bucket = await mf.getR2Bucket("COMPLETED", "control");
-    const published = async () => (await bucket.list({ prefix: "tv/Early publication-" })).objects
-      .some(({ key }) => key.endsWith("/first/first.txt"));
-    const deadline = Date.now() + 20_000;
-    while (!(await published()) && Date.now() < deadline) await setTimeout(50);
-    earlyPublishedFirst = await published();
+  if (ids.includes("<early-second>")) {
+    earlyArchive.resolve();
+    await nextArchive.promise;
   }
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
@@ -1371,7 +1374,83 @@ async function assertRequestReferences() {
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
 }
 
-try {
+async function migrate(db) {
+  const migration = await read(root, "migrations/0001_control.sql");
+  const lines = migration.toString().split(/^\s*(?=CREATE |INSERT INTO queue_control)/m);
+  for (const statement of lines.filter((line) => line.trim())) {
+    await db.exec(statement.replace(/\s+/g, " ").trim());
+  }
+  for (const migration of [
+    "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
+    "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
+    "0008_automation_intake.sql", "0009_service_notifications.sql",
+    "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
+    "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
+    "0016_media_duplicates.sql",
+    "0017_failed_outputs.sql",
+    "0018_history_deletion.sql",
+    "0019_stage_receipts.sql",
+    "0020_download_checkpoint.sql",
+    "0021_first_file_lag.sql",
+    "0023_queue_coordinator.sql",
+    "0024_benchmark_uploads.sql",
+    "0025_quota_history.sql",
+    "0026_proof_fixtures.sql",
+  ]) {
+    const sql = (await read(root, `migrations/${migration}`)).toString();
+    await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  }
+  const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
+  await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+}
+
+async function configureAutomationFixtures(db, settings) {
+  settings.categories.push("movies");
+  settings.category_rules = { movies: { directory: "media/films", priority: 1, post_processing: 0 } };
+  settings.passwords = ["wrong-password", "fixture-pass"];
+  settings.feeds = [{
+    name: "movies", url: "https://index.example.net/rss.xml?token=fixture-feed-token",
+    category: "movies", priority: 1, prefer_filename: true,
+    filters: [
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
+      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
+      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100 },
+      { action: "accept", include: "Size rejected after fetch", min_bytes: 1_000_000 },
+      { action: "require", category_pattern: "^(movies|2040)$" },
+      { action: "reject", title_pattern: "\\bsample\\b" },
+      { action: "reject", disabled: true },
+    ],
+  }, {
+    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, category: "tv",
+    filters: [{ category: "default" }],
+  }];
+  // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
+  const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
+  settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
+  const signingSecret = randomBytes(32).toString("base64url");
+  const hookUrl = `https://hooks.example.net/events/${webhookPathCanary}?key=${webhookQueryCanary}`;
+  settings.webhooks = [
+    { name: "finished", url: hookUrl, events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
+    { name: "failed", url: hookUrl, events: ["failed"], secret: signingSecret },
+    { name: "tv-only", url: hookUrl, events: ["completed"], categories: ["tv"], secret: signingSecret },
+    { name: "muted", url: hookUrl, events: ["completed"], enabled: false, secret: signingSecret },
+  ];
+  return signingSecret;
+}
+
+function assertSigned([idempotencyKey, payload, signature, body], signingSecret) {
+  assert.ok(idempotencyKey);
+  assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
+  assert.ok(Number.isFinite(Date.parse(payload.timestamp)));
+  return payload;
+}
+
+async function seedProviderStats(db) {
+  await db.prepare("INSERT INTO server_stats VALUES (?, ?, ?, ?, ?, ?)")
+    .bind("news.example.net", 563, 4_500_000_000, 42, 7, 3).run();
+}
+
+async function queueSmoke(db, bucket, staging, runSweep) {
   // Check the production shard route with a mix of cached and spilled reads.
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
   const shard = dictionary.get(dictionary.idFromName("fragment-order"));
@@ -1439,34 +1518,6 @@ try {
     assert.equal((await shard.fetch(`${dictionaryUrl}/window`, { method: "DELETE" })).status, 200);
   }
 
-  const db = await mf.getD1Database("DB", "control");
-  const migration = await read(root, "migrations/0001_control.sql");
-  const lines = migration.toString().split(/^\s*(?=CREATE |INSERT INTO queue_control)/m);
-  for (const statement of lines.filter((line) => line.trim())) {
-    await db.exec(statement.replace(/\s+/g, " ").trim());
-  }
-  for (const migration of [
-    "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
-    "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
-    "0008_automation_intake.sql", "0009_service_notifications.sql",
-    "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
-    "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
-    "0016_media_duplicates.sql",
-    "0017_failed_outputs.sql",
-    "0018_history_deletion.sql",
-    "0019_stage_receipts.sql",
-    "0020_download_checkpoint.sql",
-    "0021_first_file_lag.sql",
-    "0023_queue_coordinator.sql",
-    "0024_benchmark_uploads.sql",
-    "0025_quota_history.sql",
-    "0026_proof_fixtures.sql",
-  ]) {
-    const sql = (await read(root, `migrations/${migration}`)).toString();
-    await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
-  }
-  const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
-  await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
   const defaultAdmin = {
     access: "verified", role: "admin", settings_locked: false, backup_at: null,
     post_processing_paused: false, quota_enabled: true, quota_limit_bytes: 0,
@@ -2456,7 +2507,6 @@ try {
   assert.equal(result.script_line, "");
   assert.equal(result.action_line, "Completed");
   assert.ok(result.stage_log[0].actions.length > 0);
-  const bucket = await mf.getR2Bucket("COMPLETED", "control");
   const prefix = `tv/Reconstruction-${job}/`;
   assert.equal(await (await bucket.get(`${prefix}alpha.bin`)).text(), "12345678abcdefghZ");
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
@@ -2472,7 +2522,6 @@ try {
   assert.equal(receipt.time_to_first_file_ms, publish.first_output_ms - receipt.started_ms);
   assert.ok(receipt.wall_ms >= 0 && receipt.totals.steps >= fetched.steps + publish.steps);
   assert.ok((await api("/api/receipts?limit=200")).receipts.some((entry) => entry.job_id === job));
-  const staging = await mf.getR2Bucket("STAGING", "control");
   await arr("pause_pp");
   const processingCancel = await add("Cancel post-processing", ["processing-cancel"], -2);
   const tooEarly = await request(`/api?mode=cancel_pp&value=${processingCancel}`, { headers: { "X-API-Key": key } });
@@ -2830,8 +2879,7 @@ try {
   settings.propagation_delay_seconds = 0;
   await saveSettings();
 
-  await db.prepare("INSERT INTO server_stats VALUES (?, ?, ?, ?, ?, ?)")
-    .bind("news.example.net", 563, 4_500_000_000, 42, 7, 3).run();
+  await seedProviderStats(db);
   assert.deepEqual((await api("/api/server-stats")).servers, [{
     host: "news.example.net", port: 563, bytes: 4_500_000_000, articles_ok: 42, articles_missing: 7, errors: 3,
   }]);
@@ -3054,36 +3102,7 @@ try {
   await api("/api?mode=speedlimit&value=0");
   assert.equal((await api("/api/speedlimit")).bytes_per_second, 0);
 
-  settings.categories.push("movies");
-  settings.category_rules = { movies: { directory: "media/films", priority: 1, post_processing: 0 } };
-  settings.passwords = ["wrong-password", "fixture-pass"];
-  settings.feeds = [{
-    name: "movies", url: "https://index.example.net/rss.xml?token=fixture-feed-token",
-    category: "movies", priority: 1, prefer_filename: true,
-    filters: [
-      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, priority: 2, post_processing: 1 },
-      { action: "accept", title_pattern: "\\bmovie\\b", min_bytes: 1_000_000, max_bytes: 2_000_000, category: "tv" },
-      { action: "accept", include: "Size from Index", exclude: "sample", min_bytes: 1, max_bytes: 100 },
-      { action: "accept", include: "Size rejected after fetch", min_bytes: 1_000_000 },
-      { action: "require", category_pattern: "^(movies|2040)$" },
-      { action: "reject", title_pattern: "\\bsample\\b" },
-      { action: "reject", disabled: true },
-    ],
-  }, {
-    name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, category: "tv",
-    filters: [{ category: "default" }],
-  }];
-  // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
-  const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
-  settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
-  const signingSecret = randomBytes(32).toString("base64url");
-  const hookUrl = `https://hooks.example.net/events/${webhookPathCanary}?key=${webhookQueryCanary}`;
-  settings.webhooks = [
-    { name: "finished", url: hookUrl, events: ["completed"], secret: signingSecret, categories: ["movies", "tv"] },
-    { name: "failed", url: hookUrl, events: ["failed"], secret: signingSecret },
-    { name: "tv-only", url: hookUrl, events: ["completed"], categories: ["tv"], secret: signingSecret },
-    { name: "muted", url: hookUrl, events: ["completed"], enabled: false, secret: signingSecret },
-  ];
+  const signingSecret = await configureAutomationFixtures(db, settings);
   for (const [change, message] of [
     [(config) => { config.feeds[0].filters[0].title_pattern = "["; }, /regular expression/],
     [(config) => { config.feed_poll_minutes = 16; }, /poll interval/],
@@ -3098,8 +3117,6 @@ try {
     assert.equal(response.status, 400);
     assert.match((await response.json()).error, message);
   }
-  const control = await mf.getWorker("control");
-  const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
   const wakeBurst = () => Promise.all(Array.from({ length: 4 }, () => runSweep(Date.now())));
   await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
@@ -3134,18 +3151,12 @@ try {
   assert.ok(!sealed.includes(signingSecret) && !sealed.includes("fixture-feed-token"));
   const { categories: mappings } = await api("/api/media-client");
   assert.equal(mappings.find(({ name }) => name === "movies").dir, "media/films");
-  function signed([idempotencyKey, payload, signature, body]) {
-    assert.ok(idempotencyKey);
-    assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
-    assert.ok(Number.isFinite(Date.parse(payload.timestamp)));
-    return payload;
-  }
   await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name: "failed" }) });
-  const test = signed(notifications.find(([, payload]) => payload.test));
+  const test = assertSigned(notifications.find(([, payload]) => payload.test), signingSecret);
   assert.equal(test.event, "download.failed");
   assert.equal(test.failure, "Webhook test event");
   await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name: "muted", event: "completed" }) });
-  assert.equal(signed(notifications.at(-1)).event, "download.completed");
+  assert.equal(assertSigned(notifications.at(-1), signingSecret).event, "download.completed");
   assert.equal(notifications.at(-1)[1].test, true);
   const quietPreview = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name: "quiet" }) });
   assert.deepEqual(quietPreview.entries.find(({ title }) => title === "Fixture Movie"), {
@@ -3213,7 +3224,7 @@ try {
   assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
   await until(() => notifications.find(([, payload]) => payload.id === feed.nzo_id));
   const feedDelivery = notifications.find(([, payload]) => payload.id === feed.nzo_id);
-  const feedEvent = signed(feedDelivery);
+  const feedEvent = assertSigned(feedDelivery, signingSecret);
   assert.equal(feedDelivery[0], `${feed.nzo_id}-finished`);
   assert.equal(feedEvent.event, "download.completed");
   assert.equal(feedEvent.name, "feed");
@@ -3402,7 +3413,7 @@ try {
   assert.deepEqual((await staging.list()).objects, []);
   assert.ok(await bucket.head(`_indexes/${retry}.nzb`));
   const failureDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-failed`));
-  const failedEvent = signed(failureDelivery);
+  const failedEvent = assertSigned(failureDelivery, signingSecret);
   assert.equal(failedEvent.event, "download.failed");
   assert.equal(failedEvent.failure, failed.fail_message);
   await api(`/api?mode=retry&value=${retry}`);
@@ -3413,7 +3424,7 @@ try {
   const retryBytes = await db.prepare("SELECT benchmark_download_bytes FROM jobs WHERE id = ?").bind(retry).first();
   assert.equal(retryBytes.benchmark_download_bytes, empty.length);
   const retryDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-2-finished`));
-  assert.equal(signed(retryDelivery).event, "download.completed");
+  assert.equal(assertSigned(retryDelivery, signingSecret).event, "download.completed");
   assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
   assert.equal(await staging.head(`_indexes/${retry}.nzb`), null);
   assert.equal(await bucket.head(`_indexes/${retry}.nzb`), null);
@@ -3436,6 +3447,22 @@ try {
   assert.equal(removed.sealed_password, null);
   assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
   assert.equal(await bucket.head(`_indexes/${expired}.nzb`), null);
+
+  console.log("Bandwidth schedules, feeds, inbox and notifications passed");
+  return settings;
+}
+
+async function fixtureSettings() {
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(inputConfig) });
+  return api("/api/settings");
+}
+
+async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
+  const settings = existingSettings ?? await fixtureSettings();
+  const signingSecret = existingSettings
+    ? settings.webhooks.find(({ name }) => name === "finished").secret
+    : await configureAutomationFixtures(db, settings);
+  const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -3631,10 +3658,18 @@ try {
   const earlyStart = earlyReads.length;
   const early = await add("Early publication", ["early-truncated-par2", "early-par2", "early-first", "early-second"],
     0, "", { pp: "3" });
+  try {
+    await Promise.race([
+      earlyArchive.promise,
+      setTimeout(20_000, undefined, { ref: false }).then(() => { throw new Error("Second archive was not requested"); }),
+    ]);
+    const first = await until(() => bucket.get(`tv/Early publication-${early}/first/first.txt`));
+    assert.equal(await first.text(), "published early");
+  } finally {
+    nextArchive.resolve();
+  }
   const earlyResult = await finished(early);
   assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);
-  assert.equal(earlyPublishedFirst, true, "the first verified archive is published while the job downloads");
-  assert.equal(await (await bucket.get(`tv/Early publication-${early}/first/first.txt`)).text(), "published early");
   assert.equal(await (await bucket.get(`tv/Early publication-${early}/second/second.txt`)).text(),
     "published after verification");
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
@@ -3648,7 +3683,8 @@ try {
   const indexGets = indexReads.flat().length;
   assert.ok(indexGets * 2 <= baselineIndexGets);
   console.log(`Early publication PAR2 index GETs: ${baselineIndexGets} baseline, ${indexGets} with reuse`);
-  const earlyEvent = signed(await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`)));
+  const earlyDelivery = await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`));
+  const earlyEvent = assertSigned(earlyDelivery, signingSecret);
   assert.equal(earlyEvent.event, "download.completed");
   assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}`);
   assert.equal(earlyEvent.output, earlyResult.storage);
@@ -4097,7 +4133,13 @@ try {
   settings.output = defaults;
   await saveSettings();
   console.log("Sorting, extension policy, password retry and deferred PAR2 fixtures passed");
+}
 
+async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) {
+  if (!existingSettings) {
+    await fixtureSettings();
+    await seedProviderStats(db);
+  }
   const held = await add("Held for orphan sweep", ["orphan-sweep"], -2);
   const heldIndex = `_indexes/${held}.nzb`;
   const heldArtifact = `_staging/${held}-d0/file`;
@@ -4530,9 +4572,22 @@ try {
   })).nzo_ids[0];
   assert.match((await finished(quotaWave)).fail_message, /provider errors prevented confirming/);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(restoreTransfer) });
-  assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   process.stdout.write("Provider quota, counters, TLS and same-tier routing fixtures passed\n");
-  process.stdout.write("workerd smoke passed\n");
+}
+
+try {
+  const db = await mf.getD1Database("DB", "control");
+  await migrate(db);
+  const bucket = await mf.getR2Bucket("COMPLETED", "control");
+  const staging = await mf.getR2Bucket("STAGING", "control");
+  const control = await mf.getWorker("control");
+  const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
+  let settings;
+  if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
+  if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
+  if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
+  assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
+  console.log(`workerd smoke passed (${shard})`);
 } finally {
   await mf.dispose();
 }
