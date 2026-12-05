@@ -2,7 +2,7 @@ INSERT INTO configuration (id, sealed) VALUES (1, 'fixture-settings');
 
 WITH RECURSIVE numbers(n) AS (
     VALUES (1)
-    UNION ALL SELECT n + 1 FROM numbers WHERE n < 10000
+    UNION ALL SELECT n + 1 FROM numbers WHERE n < 200
 )
 INSERT INTO jobs (id, name, category, priority, bytes, created)
 SELECT printf('fixture-%05d', n), printf('Fixture job %05d', n), 'fixture', 0, n, 1700000000

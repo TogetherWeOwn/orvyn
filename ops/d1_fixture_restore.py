@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -23,14 +24,16 @@ OPS = Path(__file__).resolve().parent
 MIGRATIONS = OPS.parent / "workers/control/migrations"
 WRANGLER = ("npm", "exec", "--yes", "--package=wrangler@4.169.0", "--", "wrangler")
 LIMIT_SECONDS = 300
+ROW_CAP = 5000
 COUNTS = {
-    "jobs": 10000,
-    "completed": 10000,
-    "job_audit": 20000,
+    "jobs": 200,
+    "completed": 200,
+    "job_audit": 400,
     "configuration": 1,
-    "final_objects": 10000,
-    "decoded_bytes": 50005000,
+    "final_objects": 200,
+    "decoded_bytes": 20100,
 }
+AUDIT_PROBE = "UPDATE jobs SET phase = 'Restored' WHERE id = 'fixture-00001';"
 SNAPSHOT = """\
 SELECT count(*) AS jobs, count(*) FILTER (WHERE state = 'completed') AS completed,
        (SELECT count(*) FROM job_audit) AS job_audit,
@@ -62,6 +65,41 @@ def remaining(deadline):
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def statements(sql):
+    start = 0
+    for end, char in enumerate(sql, 1):
+        if char == ";" and sqlite3.complete_statement(sql[start:end]):
+            yield sql[start:end]
+            start = end
+    if sql[start:].strip():
+        yield sql[start:]
+
+
+def check_writes(label, sql, deadline):
+    result = subprocess.run(
+        (*WRANGLER[:-1], "sh", "-c", 'exec node "$1" "$(command -v wrangler)"',
+         "sh", str(OPS / "d1_fixture_writes.mjs")),
+        input=json.dumps(list(statements(sql))), text=True, capture_output=True,
+        timeout=remaining(deadline), check=True,
+    )
+    writes = int(result.stdout)
+    if writes > ROW_CAP:
+        raise RehearsalError(f"{label}: {writes} D1 rows written exceeds the {ROW_CAP} cap")
+    print(f"{label}: {writes} D1 rows written in local preflight (cap {ROW_CAP})", flush=True)
+
+
+def source_sql(migrations, fixture):
+    history = """CREATE TABLE d1_migrations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
+        applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+    );"""
+    sql = [history]
+    for path in migrations:
+        name = path.name.replace("'", "''")
+        sql.extend([path.read_text(), f"INSERT INTO d1_migrations(name) VALUES ('{name}');"])
+    return "\n".join([*sql, fixture])
 
 
 class Rehearsal:
@@ -151,14 +189,18 @@ class Rehearsal:
             raise RehearsalError(f"{operation} failed ({process.returncode})\n{message.replace(token, '[redacted]')}")
 
     def run(self):
+        shutil.copytree(MIGRATIONS, self.scratch / "migrations")
+        migrations = sorted((self.scratch / "migrations").glob("*.sql"))
+        if not migrations:
+            raise RehearsalError("no Control migrations found")
+        migration_names = [path.name for path in migrations]
+        fixture = (OPS / "d1_restore_fixtures.sql").read_text()
+        check_writes("Source", source_sql(migrations, fixture), self.deadline)
+
         print(f"Disposable test site {self.prefix}", flush=True)
         source = self.create("d1/database", "source")
         restore = self.create("d1/database", "restore")
         bucket = self.create("r2/buckets", "backup")
-        shutil.copytree(MIGRATIONS, self.scratch / "migrations")
-        migration_names = sorted(path.name for path in (self.scratch / "migrations").glob("*.sql"))
-        if not migration_names:
-            raise RehearsalError("no Control migrations found")
         (self.scratch / "wrangler.json").write_text(json.dumps({
             "d1_databases": [
                 {"database_name": name, "database_id": self.resources[name].split("/")[-1],
@@ -168,7 +210,7 @@ class Rehearsal:
         }))
 
         self.wrangler("Apply Control migrations", "d1", "migrations", "apply", "SOURCE", "--remote")
-        self.query(source, (OPS / "d1_restore_fixtures.sql").read_text())
+        self.query(source, fixture)
         counts, history, violations = self.query(source, SNAPSHOT)
         if counts != [COUNTS] or violations:
             raise RehearsalError(f"source fixture mismatch: counts={counts}, FK violations={len(violations)}")
@@ -198,6 +240,8 @@ class Rehearsal:
         with gzip.open(readback, "rb") as src, (self.scratch / "restore.sql").open("wb") as target:
             shutil.copyfileobj(src, target)
 
+        check_writes("Restore", (self.scratch / "restore.sql").read_text() + "\n" + AUDIT_PROBE,
+                     self.deadline)
         self.wrangler("Restore verified backup", "d1", "execute", "RESTORE", "--remote",
                       "--yes", "--file", "restore.sql")
         restored_counts, restored_history, violations = self.query(restore, SNAPSHOT)
@@ -207,8 +251,7 @@ class Rehearsal:
             raise RehearsalError("restored migration history differs from the source")
         if violations:
             raise RehearsalError(f"restored database has {len(violations)} FK violations")
-        _, audit = self.query(restore, """\
-            UPDATE jobs SET phase = 'Restored' WHERE id = 'fixture-00001';
+        _, audit = self.query(restore, AUDIT_PROBE + """
             SELECT COUNT(*) AS audit_rows FROM job_audit WHERE job_id = 'fixture-00001';
         """)
         if audit != [{"audit_rows": 3}]:
@@ -254,8 +297,13 @@ def interrupt(signum, _frame):
 
 
 def main():
+    if sys.argv[1:] == ["--check-budget"]:
+        fixture = (OPS / "d1_restore_fixtures.sql").read_text()
+        check_writes("Source", source_sql(sorted(MIGRATIONS.glob("*.sql")), fixture),
+                     time.monotonic() + LIMIT_SECONDS)
+        return
     if len(sys.argv) != 1:
-        raise RehearsalError("usage: python3 ops/d1_fixture_restore.py")
+        raise RehearsalError("usage: python3 ops/d1_fixture_restore.py [--check-budget]")
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not re.fullmatch(r"[a-fA-F0-9]{32}", account) or not token:
@@ -278,7 +326,7 @@ def main():
     elapsed = time.monotonic() - started
     if elapsed > LIMIT_SECONDS:
         raise RehearsalError(f"rehearsal took {elapsed:.1f}s (limit {LIMIT_SECONDS}s)")
-    print(f"PASS: restored 10,000 synthetic jobs and verified teardown in {elapsed:.1f}s")
+    print(f"PASS: restored {COUNTS['jobs']} synthetic jobs and verified teardown in {elapsed:.1f}s")
 
 
 if __name__ == "__main__":
