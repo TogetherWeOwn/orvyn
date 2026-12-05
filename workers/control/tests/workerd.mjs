@@ -6,11 +6,12 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -706,10 +707,24 @@ async function compose(request, url) {
 }
 
 const nestedReads = new Map();
+const catalogProofs = new Map();
+const catalogCancel = { waiting: 0, release: Promise.withResolvers() };
 const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "catalog-proof.example.net") {
+    if (request.method === "GET") {
+      catalogCancel.waiting++;
+      await catalogCancel.release.promise;
+    } else {
+      const id = url.pathname.slice(1);
+      const proofs = catalogProofs.get(id) ?? [];
+      proofs.push(await request.json());
+      catalogProofs.set(id, proofs);
+    }
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "signature-proof.example.net") {
     const job = url.pathname.slice(1);
     const attempts = signatureReads.get(job) ?? [];
@@ -1032,6 +1047,7 @@ const signatureDelayMs = 40;
 const signatureRelease = "Signature reads";
 const signatureRetry = "Signature read retry";
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
   fetch(request) {
@@ -1205,6 +1221,11 @@ export class DownloadPipeline extends Pipeline {
     const { PipelineRunner } = await import("./archive-build/index.js");
     const { DB, STAGING } = this.env;
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
+    const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
+    if (catalogMode) {
+      const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
     let failNestedRead = jobName === "NZB wrapper";
@@ -1373,6 +1394,8 @@ export class DownloadPipeline extends Pipeline {
 `;
 const controlModules = [
   { type: "ESModule", path: fileURLToPath(new URL("smoke-entry.mjs", root)), contents: retryEntry },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/archive-catalog-fixture.mjs", root)),
+    contents: await read(root, "tests/archive-catalog-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -4064,6 +4087,99 @@ async function fixtureSettings() {
   return api("/api/settings");
 }
 
+async function archiveCatalogSmoke(db, bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, direct_unpack: true, deobfuscate: true };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const standalone = shard === "catalogs";
+  const samples = standalone ? 7 : 1;
+  const times = { legacy: [], static: [] };
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const modes = [...Array.from({ length: samples }, () => ["legacy", "static"]).flat(), "dynamic", "precedence", "retry", "cancel"];
+  const published = {};
+  for (const [sample, mode] of modes.entries()) {
+    const dynamic = mode === "dynamic" || mode === "precedence";
+    const members = Array.from({ length: 4 }, (_, i) => {
+      const stem = `archive-${i}`;
+      const member = dynamic && i === 0 ? `${"ab".repeat(12)}.txt` : "message.txt";
+      const bytes = Buffer.from(`archive catalog fixture ${i}\n`);
+      const article = `catalog-${sample}-${i}`;
+      parts.set(`<${article}>`, [`${stem}.zip`, storedZip([[member, bytes]])]);
+      return { article, path: `${stem}/${member}`, sha256: digest(bytes) };
+    });
+    const name = `Archive catalogs ${mode} ${sample}`;
+    const id = await add(name, members.map(({ article }) => article), 0, "", { pp: "3" });
+    const root = `tv/${name}-${id}/`;
+    if (mode === "cancel") {
+      try {
+        await until(() => catalogCancel.waiting === 2);
+        await arr("cancel_pp", { value: id }, { method: "POST" });
+      } finally {
+        catalogCancel.release.resolve();
+      }
+      await until(async () => {
+        const job = await db.prepare("SELECT state, finished, cleanup, failure, output_prefix FROM jobs WHERE id = ?").bind(id).first();
+        if (!job?.finished || job.cleanup) return false;
+        assert.equal(job.state, "failed");
+        assert.equal(job.failure, "Post-processing cancelled");
+        assert.equal(job.output_prefix, null);
+        return true;
+      });
+      assert.deepEqual((await bucket.list({ prefix: root })).objects, []);
+      assert.deepEqual(catalogProofs.get(id).flatMap(({ writes }) => writes), []);
+    } else {
+      const result = await finished(id);
+      assert.equal(result.status, "Completed", result.fail_message);
+      const proofs = catalogProofs.get(id);
+      const step = mode === "legacy" ? "check ZIP publication paths" : "check paths and extract to destination 0";
+      const checks = proofs.filter(({ name }) => name === step);
+      const objects = (await bucket.list({ prefix: root })).objects;
+      const actual = await Promise.all(objects.map(async ({ key }) => ({
+        path: key.slice(root.length), sha256: digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+      })));
+      assert.deepEqual(actual, members.map(({ path, sha256 }) => ({ path, sha256 })));
+      assert.equal(result.stage_log.some(({ name }) => name === "Extracting archives"), dynamic);
+      if (dynamic) {
+        assert.equal(checks.length, 1);
+        assert.equal(checks[0].prefix, null);
+        assert.deepEqual(checks[0].writes, []);
+        assert.equal(checks[0].reportedFailure, mode === "precedence");
+      } else {
+        const successful = checks.at(-1);
+        assert.equal(successful.peak, mode === "legacy" ? 1 : 2);
+        assert.equal(successful.pending, 0);
+        assert.equal(successful.keys.length, 4);
+        if (mode !== "legacy") assert.equal(successful.catalogsAtPublication, 4);
+        const writes = proofs.filter(({ completed }) => completed).flatMap(({ writes }) => writes.map((key) => key.slice(root.length)));
+        assert.deepEqual(writes, members.map(({ path }) => path));
+        if (mode === "retry") {
+          assert.deepEqual(checks.map(({ completed }) => completed), [false, false, true]);
+          assert.ok(checks.every(({ prefix }) => prefix === root.slice(0, -1)));
+          assert.deepEqual(checks[0].writes, [root + members[0].path]);
+          assert.deepEqual(checks[1].writes, []);
+        } else {
+          assert.equal(checks.length, 1);
+          assert.ok(successful.elapsedMs > 0);
+          times[mode].push(successful.elapsedMs);
+          published[mode] = writes.map((path) => actual.find((object) => object.path === path));
+        }
+      }
+    }
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+    catalogProofs.delete(id);
+  }
+  settings.output = saved;
+  await save();
+  assert.deepEqual(published.static, published.legacy);
+  if (standalone) {
+    const median = (rows) => rows.toSorted((a, b) => a - b)[Math.floor(rows.length / 2)];
+    const reduction = 1 - median(times.static) / median(times.legacy);
+    assert.ok(reduction >= 0.3, `Expected a 30% reduction in catalog-phase median, got ${reduction}`);
+    console.log(JSON.stringify({ delayMs: catalogDelayMs, times, reduction, published: published.static, cases: [...new Set(modes)] }));
+  }
+}
+
 async function signatureSmoke(bucket, settings) {
   const saved = settings.output;
   settings.output = {
@@ -4138,6 +4254,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const defaults = structuredClone(settings.output);
   const savedPasswords = settings.passwords;
   settings.passwords = [];
+  await archiveCatalogSmoke(db, bucket, staging, settings);
   settings.output = { ...defaults, deobfuscate: true };
   await saveSettings();
   parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
@@ -5381,6 +5498,7 @@ try {
     }) });
     await assertRawDecode(bucket, await api("/api/settings"));
   }
+  if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {

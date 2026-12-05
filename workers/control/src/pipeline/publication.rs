@@ -29,6 +29,7 @@ pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
 const MANIFEST_READS_IN_FLIGHT: usize = 3;
 const SIGNATURE_READS_IN_FLIGHT: usize = 4;
+const CATALOG_READS_IN_FLIGHT: usize = 2;
 
 /// Paths of an archive published in the step that checks them, which bounds that step's D1
 /// queries for its outputs.
@@ -249,9 +250,14 @@ impl Pipeline {
             let Some(first) = archives.first() else {
                 return Err(error("no archive to publish"));
             };
+            // Catalog lookups are read-only. Consume them in archive order so a later
+            // failure cannot override an earlier decision to use staged extraction.
+            let mut catalogs = stream::iter(archives)
+                .map(|archive| static_paths(context, &settings.output, archive))
+                .buffered(CATALOG_READS_IN_FLIGHT);
             let mut first_paths = 0;
-            for archive in archives {
-                let Some(paths) = static_paths(context, &settings.output, archive).await? else {
+            while let Some(catalog) = catalogs.next().await {
+                let Some(paths) = catalog? else {
                     // An earlier attempt of this step that set the output prefix may have
                     // written to the destination, so the step keeps its route and retries.
                     let started = context

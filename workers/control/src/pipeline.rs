@@ -84,7 +84,7 @@ const STEP_D1_BUDGET: u32 = 400;
 const PROBES_IN_FLIGHT: usize = 6;
 /// Archives a job may publish early, each in its own Workflow step.
 const MAX_EARLY_ARCHIVES: usize = 32;
-/// Volumes of a lone archive whose paths are checked in its publication step, which bounds
+/// Total volumes whose paths are checked in the first publication step, which bounds
 /// the catalog's D1 queries added to that step.
 const MAX_CHECKED_VOLUMES: usize = 8;
 /// Pages of journaled outputs one withdrawal step deletes, kept within the D1 query limit.
@@ -336,6 +336,9 @@ struct FilePlan {
     // Existing Workflow instances replay their saved file plan.
     #[serde(default)]
     overlap_rar5: bool,
+    /// Old file plans keep the separate catalog step for multi-archive jobs.
+    #[serde(default)]
+    check_multi_archive_paths: bool,
 }
 
 enum Unpack<'a> {
@@ -667,6 +670,7 @@ impl Pipeline {
                     direct_destination,
                     grouped_download: true,
                     overlap_rar5: true,
+                    check_multi_archive_paths: true,
                 })
                 .collect())
         })
@@ -2113,6 +2117,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     };
     let output_planning = sizes.first().is_some_and(|file| file.output_planning);
     let direct_destination = pp == 3 && sizes.first().is_some_and(|file| file.direct_destination);
+    let check_multi_archive_paths = sizes
+        .first()
+        .is_some_and(|file| file.check_multi_archive_paths);
     let settings = config::snapshot(&pipeline.env, &db, &pipeline.id).await?;
     let lane_provider = download::lane_provider(&pipeline.env, &settings.servers)
         .map(|server| Rc::<str>::from(server.host_key()));
@@ -2718,7 +2725,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && !verify_only
         && !archives.is_empty()
         && singles.is_empty();
-    // With nothing published early, a lone archive with few volumes checks its paths in its
+    // With nothing published early, a job with few volumes checks its paths in the first
     // publication step, which saves a separate step for small jobs.
     let mut check_in_publication = false;
     if stream_destination && policy.deobfuscate {
@@ -2726,8 +2733,12 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         if archives.iter().all(publication::has_path_catalog)
             && published.is_empty()
             && !early_incomplete
-            && archives.len() == 1
-            && archives[0].volumes.len() <= MAX_CHECKED_VOLUMES
+            && (archives.len() == 1 || check_multi_archive_paths)
+            && archives
+                .iter()
+                .map(|archive| archive.volumes.len())
+                .sum::<usize>()
+                <= MAX_CHECKED_VOLUMES
         {
             stream_destination = true;
             check_in_publication = true;
