@@ -20,84 +20,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  changes:
-    name: Classify PR changes
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 2
-    outputs:
-      docs: ${{ steps.paths.outputs.docs }}
-      core: ${{ steps.paths.outputs.core }}
-      nzb: ${{ steps.paths.outputs.nzb }}
-      par2: ${{ steps.paths.outputs.par2 }}
-      storage: ${{ steps.paths.outputs.storage }}
-      transport: ${{ steps.paths.outputs.transport }}
-      unpack: ${{ steps.paths.outputs.unpack }}
-      window: ${{ steps.paths.outputs.window }}
-      control: ${{ steps.paths.outputs.control }}
-      egress: ${{ steps.paths.outputs.egress }}
-      par2_repair: ${{ steps.paths.outputs.par2_repair }}
-      rum_matrix: ${{ steps.paths.outputs.rum_matrix }}
-      rust: ${{ steps.paths.outputs.rust }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        id: checkout
-        continue-on-error: true
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Compare the PR merge tree with its base
-        id: paths
-        env:
-          CHECKOUT: ${{ steps.checkout.outcome }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          areas=(docs core nzb par2 storage transport unpack window control egress par2_repair rum_matrix)
-          declare -A changed=()
-          all=false
-          paths="$RUNNER_TEMP/changed-paths"
-          # A two-commit-deep checkout includes the base parent of the tested
-          # merge commit. Count both sides of renames and preserve unusual paths.
-          if [[ "$CHECKOUT" != success || "$(git rev-parse --verify "${GITHUB_SHA}^1")" != "$BASE" ]] ||
-             ! git diff --name-only --no-renames -z "$BASE" "$GITHUB_SHA" -- > "$paths"; then
-            echo "::warning::Could not verify the PR diff. Running the full Rust checks."
-            all=true
-          else
-            while IFS= read -r -d '' path; do
-              case "$path" in
-                .github/*|*/migrations/*|*.lock|*.lockb|*-lock.json|*-lock.yaml|*/npm-shrinkwrap.json)
-                  all=true; break ;;
-                docs/*|*.[Mm][Dd]|*.[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn]) changed[docs]=true ;;
-                workers/control/*) changed[control]=true ;;
-                workers/egress/*) changed[egress]=true ;;
-                workers/par2-repair/*) changed[par2_repair]=true ;;
-                ops/rum-matrix/*) changed[rum_matrix]=true ;;
-                # Shared crates, vendor code, root config and unknown paths.
-                *) all=true; break ;;
-              esac
-            done < "$paths"
-          fi
-
-          # The workspace suite and bundle cover all three Worker packages.
-          rust=$all
-          if [[ ${changed[control]:-} || ${changed[egress]:-} || ${changed[par2_repair]:-} ]]; then
-            rust=true
-          fi
-          for area in "${areas[@]}"; do
-            printf '%s=%s\n' "$area" "${changed[$area]:-$all}" >> "$GITHUB_OUTPUT"
-          done
-          printf 'rust=%s\n' "$rust" >> "$GITHUB_OUTPUT"
-
-  fast:
-    name: Rust fast lane
-    needs: changes
-    if: >-
-      ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.draft &&
-          needs.changes.outputs.rust != 'false' }}
+  preflight:
+    name: Rust preflight
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
-    permissions:
-      contents: read
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -106,18 +34,86 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Set up Rust
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Compare the PR merge tree with its base
+        id: paths
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-      - name: Restore dependency builds
+          paths="$RUNNER_TEMP/changed-paths"
+          rust=false
+          # Include both sides of renames. Fall back to the full suite if we
+          # cannot verify the base parent of the tested merge commit.
+          if [[ "$(git rev-parse --verify "${GITHUB_SHA}^1")" != "$BASE" ]] ||
+             ! git diff --name-only --no-renames -z "$BASE" "$GITHUB_SHA" -- > "$paths"; then
+            echo "::warning::Could not verify the PR diff. Running the full Rust checks."
+            rust=true
+          else
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/*|*/migrations/*) rust=true; break ;;
+                docs/*|*.[Mm][Dd]|*.[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn]) ;;
+                ops/prodproof/*|ops/rum-matrix/*) ;;
+                # Workspace, build inputs, and any path without an explicit exemption.
+                *) rust=true; break ;;
+              esac
+            done < "$paths"
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+      - name: Scan for secrets
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --redact .
+      - name: Set up Rust
+        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Format
+        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
+        run: cargo +stable fmt --all --check
+      # Draft runs never provide release evidence. Ready runs build without
+      # restoring executable content from the PR's cache scope.
+      - name: Restore dependency builds for draft lint
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft && steps.paths.outputs.rust != 'false'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-checks
           save-if: false
-      - name: Format
-        run: cargo +stable fmt --all --check
-      - name: Lint
+      - name: Lint native Rust
+        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Restore cargo-audit archive
+        if: >-
+          github.event_name != 'pull_request' ||
+          (!github.event.pull_request.draft && steps.paths.outputs.rust != 'false')
+        id: audit-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-audit-0.23.0.tgz
+          key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-0.23.0
+      - name: Audit the Rust lockfile
+        if: >-
+          github.event_name != 'pull_request' ||
+          (!github.event.pull_request.draft && steps.paths.outputs.rust != 'false')
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          test -f cargo-audit-0.23.0.tgz ||
+            curl -fsSL --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$archive.tgz" -o cargo-audit-0.23.0.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  cargo-audit-0.23.0.tgz' | sha256sum --check
+          tar -xzf cargo-audit-0.23.0.tgz "$archive/cargo-audit"
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/$archive/cargo-audit" audit --deny yanked
+      - name: Save the verified cargo-audit archive on main
+        if: github.ref == 'refs/heads/main' && steps.audit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-audit-0.23.0.tgz
+          key: ${{ steps.audit-cache.outputs.cache-primary-key }}
 
   reuse:
     name: Find tested pull request bundle
@@ -145,54 +141,23 @@ jobs:
 
   full:
     name: Full suite
-    needs: [changes, reuse]
+    needs: [preflight, reuse]
     if: >-
-      ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
-          (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') &&
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+          (github.event_name != 'pull_request' ||
+           (!github.event.pull_request.draft && needs.preflight.outputs.rust != 'false')) &&
           (needs.reuse.result != 'success' || !needs.reuse.outputs.artifact) }}
     uses: ./.github/workflows/rust-checks.yml
 
-  audit:
-    name: Dependency audit
-    needs: changes
-    if: >-
-      ${{ !cancelled() && (github.event_name != 'pull_request' ||
-          (!github.event.pull_request.draft && needs.changes.outputs.rust != 'false')) }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Restore cargo-audit archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/cargo-audit-0.23.0.tgz
-          key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-0.23.0
-      - name: Audit the Rust lockfile
-        working-directory: ${{ runner.temp }}
-        run: |
-          archive=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
-          test -f cargo-audit-0.23.0.tgz ||
-            curl -fsSL --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$archive.tgz" -o cargo-audit-0.23.0.tgz
-          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  cargo-audit-0.23.0.tgz' | sha256sum --check
-          tar -xzf cargo-audit-0.23.0.tgz "$archive/cargo-audit"
-          cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/$archive/cargo-audit" audit --deny yanked
-      - name: Scan main for secrets
-        if: github.ref == 'refs/heads/main'
-        run: |
-          archive="$RUNNER_TEMP/gitleaks.tar.gz"
-          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$archive"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
-          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" dir --redact .
-
   rust:
     # Preserve the protected check name. A skipped draft check has a different name.
+    # A successful docs-only preflight skips the protected check as a success.
     name: ${{ github.event.pull_request.draft && 'Rust checks (runs when ready)' || 'Rust checks' }}
-    needs: [changes, reuse, full, audit]
-    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: [preflight, reuse, full]
+    if: >-
+      ${{ always() && (github.event_name != 'pull_request' ||
+          (!github.event.pull_request.draft &&
+           (needs.preflight.result != 'success' || needs.preflight.outputs.rust != 'false'))) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
@@ -200,23 +165,14 @@ jobs:
       workers-digest: ${{ steps.passed.outputs.digest }}
       workers-run: ${{ steps.passed.outputs.run }}
     steps:
-      - name: Require audit and build results
+      - name: Require preflight and build results
         env:
-          CHANGES: ${{ needs.changes.result }}
-          RUST_CHANGES: ${{ needs.changes.outputs.rust }}
-          AUDIT: ${{ needs.audit.result }}
+          PREFLIGHT: ${{ needs.preflight.result }}
           FULL: ${{ needs.full.result }}
           REUSE: ${{ needs.reuse.result }}
           PROOF: ${{ needs.reuse.outputs.proof }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            test "$CHANGES" = success
-            if [[ "$RUST_CHANGES" == false && "$FULL" == skipped && "$AUDIT" == skipped ]]; then
-              echo "No changes affect the Rust workspace." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          fi
-          test "$AUDIT" = success
+          test "$PREFLIGHT" = success
           if [[ "$FULL" != success && ( "$FULL" != skipped || "$REUSE" != success || -z "$PROOF" ) ]]; then
             echo '::error::No successful full suite for this tree'
             exit 1

@@ -9,15 +9,18 @@ import sys
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 FULL_JOBS = {
-    "Rust checks", "Dependency audit",
+    "Rust checks", "Rust preflight",
     "Full suite / Native Rust",
-    "Full suite / WebAssembly build and lint",
-    "Full suite / WebAssembly tests",
+    "Full suite / WebAssembly lint and tests",
     "Full suite / Control / Build Worker component",
     "Full suite / Archive / Build Worker component",
     "Full suite / Articles, PAR2 and egress / Build Worker component",
 }
-BUNDLE_STEPS = {"Run workerd smoke", "Save tested Worker builds"}
+FULL_STEPS = {
+    "Rust preflight": {"Scan for secrets", "Format", "Lint native Rust", "Audit the Rust lockfile"},
+    "Full suite / WebAssembly lint and tests": {"Lint WebAssembly", "Run WebAssembly tests"},
+    "Rust checks": {"Run workerd smoke", "Save tested Worker builds"},
+}
 
 
 def api(endpoint):
@@ -65,9 +68,10 @@ def complete_attempt(run):
     jobs = api(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=30")["jobs"]
     passed = {job["name"]: job for job in jobs
               if job["run_attempt"] == attempt and job["conclusion"] == "success"}
-    return FULL_JOBS <= passed.keys() and BUNDLE_STEPS <= {
-        step["name"] for step in passed["Rust checks"]["steps"] if step["conclusion"] == "success"
-    }
+    return FULL_JOBS <= passed.keys() and all(
+        required <= {step["name"] for step in passed[job]["steps"] if step["conclusion"] == "success"}
+        for job, required in FULL_STEPS.items()
+    )
 
 
 def valid_artifact(artifact, name, run, repo_id):
