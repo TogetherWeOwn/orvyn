@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::stream;
-use nzb_storage::{RangeStore, StorageError, MAX_RANGE_BYTES};
+use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES};
 
 use super::{archive_volume, storage_error, Artifact, Pipeline};
 use crate::error;
@@ -56,6 +56,15 @@ impl Pipeline {
                 if !names.insert(name.to_ascii_lowercase()) {
                     return Err(error(format!("Joined file conflicts with {name}")));
                 }
+                let scopes = StagedScopes::load(
+                    &journal,
+                    group.iter().map(|&(_, index)| {
+                        let file = &files[index];
+                        (file.scope.as_str(), file.key.as_str())
+                    }),
+                )
+                .await
+                .map_err(storage_error)?;
                 let mut inputs = Vec::with_capacity(group.len());
                 for (_, index) in group {
                     let file = &files[index];
@@ -63,7 +72,7 @@ impl Pipeline {
                     if scan_bytes > super::checks::MAX_RANGE_SCAN_BYTES {
                         return Err(error("Numbered parts exceed the range-read budget"));
                     }
-                    let staged = context.open(file).await?;
+                    let staged = context.open_from(&scopes, file).await?;
                     if transport_stream
                         && (file.bytes == 0 || !file.bytes.is_multiple_of(TS_PACKET))
                     {
