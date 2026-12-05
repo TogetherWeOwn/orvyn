@@ -67,15 +67,17 @@ async function visit(path, token, status, expectFailure = false) {
   const body = await response.text();
   const correlated = () => logs.filter((line) => line.includes(`ref: '${ref}'`));
   const deadline = Date.now() + 5_000;
-  while (!correlated().some((line) => line.includes(`status: ${status}`)) && Date.now() < deadline) {
+  while (!correlated().some((line) => line.includes("result: 'response_ready'")) && Date.now() < deadline) {
     await setTimeout(10);
   }
   const events = correlated();
-  assert.equal(events.length, expectFailure ? 2 : 1, `${path} status ${status} log count`);
+  assert.equal(events.length, expectFailure ? 3 : 2, `${path} status ${status} log count`);
+  assert.match(events[0], /status: 0\b/);
+  assert.ok(events.at(-1).includes("result: 'response_ready'"));
   assert.match(events.at(-1), new RegExp(`status: ${status}\\b`));
   if (expectFailure) {
-    assert.ok(events[0].includes(`error_class: '${failureClass}'`));
-    assert.ok(events[0].includes("service: 'control'"));
+    assert.ok(events[1].includes(`error_class: '${failureClass}'`));
+    assert.ok(events[1].includes("service: 'control'"));
   }
   return {
     body: body.replaceAll(ref, "fixture-reference"),

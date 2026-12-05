@@ -69,6 +69,20 @@ class Observability(unittest.TestCase):
         with self.assertRaises(ValueError):
             obs.lookup(cloud, START, END, {"control": VERSION}, REF)
 
+    def test_lookup_prefers_response_and_can_resolve_a_start_on_its_own(self):
+        cloud = Mock()
+        route = "/api?mode=queue"
+        start = {"source": {"ref": REF, "route": route, "status": 0},
+                 "$workers": {"scriptVersion": {"id": VERSION}},
+                 "$metadata": {"service": "control"}}
+        ready = {**start, "source": {**start["source"], "status": 200, "result": "response_ready"}}
+        cloud.telemetry.return_value = {"events": {"events": [start, ready]}}
+        self.assertEqual(obs.lookup(cloud, START, END, {"control": VERSION}, REF),
+                         {"route": route, "status": 200, "version": VERSION})
+        cloud.telemetry.return_value = {"events": {"events": [start]}}
+        self.assertEqual(obs.lookup(cloud, START, END, {"control": VERSION}, REF),
+                         {"route": route, "status": 0, "version": VERSION})
+
     def test_unavailable_source_cannot_pass(self):
         cloud = Mock()
         cloud.graphql.side_effect = obs.Unavailable("Workers Analytics unavailable")

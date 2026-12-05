@@ -365,6 +365,37 @@ score, and eligible sample counts. A missing percentile or error rate is
 invocation samples, provider read failures, or an unresolved requested ID
 produce `FAIL` and exit 1.
 
+#### Attributing runtime disconnects
+
+For Control HTTP, join Workers Logs on the serving version and the platform
+request ID. The Control event with `status: 0` records the reference and the
+allowlisted route before handling starts. The event with
+`result: "response_ready"` records the HTTP status after Control prepares the
+response and adds `X-Request-ID`. Match that reference to the caller's
+`X-Request-ID` or the ray ID in zone analytics when available. A prepared
+response can coexist with a disconnect during delivery. An observed
+disconnect with only a start event identifies the interrupted route. Treat
+a missing prepared event alone as insufficient evidence of cancellation.
+The `--request-id` lookup reports the prepared response when available and
+returns `status: 0` when only the route start is retained.
+
+For a Workflow, use the platform request ID to identify an invocation's
+`DownloadPipeline.run` and step events. A `status: 0` step event identifies the
+attempted step by its name and hashed reference. Compare the attempt with the
+Workflow's step and instance status. A later successful retry or completed
+instance does not settle the outcome of an earlier invocation. The step
+reference stays the same across retries, so keep the platform request ID and
+attempt timing when correlating events.
+
+Keep `clientDisconnected` counts from Workers Analytics grouped by service,
+serving version, runtime event type and response status. Workers Analytics
+does not supply per-invocation IDs. Leave those counts aggregate-only where
+they cannot be joined to retained runtime evidence. In particular, a
+successful Egress probe has a caller HTTP 200 and a matching `egress_ref`
+in the Egress completion log even when RPC invocations in that window are
+counted as `clientDisconnected`. A zero Worker response status or an Egress
+RPC disconnect count alone does not establish an abandoned caller.
+
 Control passes opaque integration and S3 requests to the private `EGRESS`
 service as RPC arguments. Each Egress call writes a structured log with
 `ref`, `route`, `status`, `outcome` and `duration_ms`. Retained

@@ -203,6 +203,7 @@ def lookup(cloud, start, end, scripts, ref):
     if all(scripts.values()):
         filters.append(term("$workers.scriptVersion.id", *scripts.values()))
     data = cloud.telemetry(start, end, "events", limit, {"filters": filters})
+    starts = set()
     matches = set()
     events = data["events"]["events"]
     if len(events) >= limit:
@@ -217,12 +218,17 @@ def lookup(cloud, start, end, scripts, ref):
         route, status = src["route"], src["status"]
         if scripts[worker] and scripts[worker] != version:
             continue
-        if not VERSION.fullmatch(version) or not route or not ROUTE.fullmatch(route) or type(status) is not int \
-                or not 100 <= status <= 599:
+        if not VERSION.fullmatch(version) or not route or not ROUTE.fullmatch(route) or type(status) is not int:
+            raise ValueError("invalid request record")
+        if status == 0 and src.get("result") is None:
+            starts.add((status, route, version))
+            continue
+        if not 100 <= status <= 599:
             raise ValueError("invalid request record")
         matches.add((status, route, version))
+    matches = matches or starts
     if len(matches) > 1:
-        raise Unavailable("request ID matched different responses")
+        raise Unavailable("request ID matched different route records")
     if matches:
         status, route, version = matches.pop()
         return {"status": status, "route": route, "version": version}
