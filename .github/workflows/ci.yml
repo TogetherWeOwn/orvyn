@@ -46,13 +46,18 @@ jobs:
         run: |
           paths="$RUNNER_TEMP/changed-paths"
           rust=false
+          deps=false
           # Include both sides of renames. Fall back to the full suite if we
           # cannot verify the base parent of the tested merge commit.
           if [[ "$(git rev-parse --verify "${GITHUB_SHA}^1")" != "$BASE" ]] ||
              ! git diff --name-only --no-renames -z "$BASE" "$GITHUB_SHA" -- > "$paths"; then
             echo "::warning::Could not verify the PR diff. Running the full Rust checks."
             rust=true
+            deps=true
           else
+            if grep -zqE '(^|/)(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain(\.toml)?$|deny\.toml$|audit\.toml$)' "$paths"; then
+              deps=true
+            fi
             while IFS= read -r -d '' path; do
               case "$path" in
                 .github/*|*/migrations/*) rust=true; break ;;
@@ -63,7 +68,7 @@ jobs:
               esac
             done < "$paths"
           fi
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\ndeps=%s\n' "$rust" "$deps" >> "$GITHUB_OUTPUT"
       - name: Scan for secrets
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: |
@@ -78,10 +83,9 @@ jobs:
       - name: Format
         if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
         run: cargo +stable fmt --all --check
-      # Draft runs never provide release evidence. Ready runs build without
-      # restoring executable content from the PR's cache scope.
-      - name: Restore dependency builds for draft lint
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft && steps.paths.outputs.rust != 'false'
+      # PR preflight restores build caches read-only, including on ready runs.
+      - name: Restore dependency builds for PR lint
+        if: github.event_name == 'pull_request' && steps.paths.outputs.rust != 'false'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-checks
@@ -92,7 +96,7 @@ jobs:
       - name: Restore cargo-audit archive
         if: >-
           github.event_name != 'pull_request' ||
-          (!github.event.pull_request.draft && steps.paths.outputs.rust != 'false')
+          (!github.event.pull_request.draft && steps.paths.outputs.deps != 'false')
         id: audit-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -101,7 +105,7 @@ jobs:
       - name: Audit the Rust lockfile
         if: >-
           github.event_name != 'pull_request' ||
-          (!github.event.pull_request.draft && steps.paths.outputs.rust != 'false')
+          (!github.event.pull_request.draft && steps.paths.outputs.deps != 'false')
         working-directory: ${{ runner.temp }}
         run: |
           archive=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
