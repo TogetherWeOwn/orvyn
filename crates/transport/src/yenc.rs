@@ -1,4 +1,4 @@
-//! Decode a yEnc article into caller-owned storage.
+//! Decode a yEnc article into borrowed or owned storage.
 
 use thiserror::Error;
 
@@ -23,6 +23,13 @@ pub struct Decoded {
     pub part: Option<u64>,
 }
 
+struct Header {
+    length: usize,
+    file_size: u64,
+    offset: u64,
+    part: Option<u64>,
+}
+
 /// Return the original filename, including embedded spaces, from the yEnc header.
 pub fn filename(article: &[u8]) -> Option<&[u8]> {
     let header = lines(article).find_map(|line| line.strip_prefix(b"=ybegin "))?;
@@ -37,6 +44,25 @@ pub fn filename(article: &[u8]) -> Option<&[u8]> {
 /// input. Verifies the decoded size and any applicable CRC32, using the part
 /// checksum for multipart bodies. Output can be partially written on error.
 pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
+    let (header, lines) = parse_header(article)?;
+    let output = output.get_mut(..header.length).ok_or(Error::Output)?;
+    decode_body(header, lines, output)
+}
+
+/// Decodes with a buffer sized from the single-part header or multipart range.
+/// Each decoded byte uses at least one input byte, so reject larger lengths
+/// before allocating. The body and trailer must still agree with that length.
+pub fn decode_owned(article: &[u8]) -> Result<(Vec<u8>, Decoded), Error> {
+    let (header, lines) = parse_header(article)?;
+    if header.length > article.len() {
+        return Err(Error::Output);
+    }
+    let mut output = vec![0; header.length];
+    let decoded = decode_body(header, lines, &mut output)?;
+    Ok((output, decoded))
+}
+
+fn parse_header(article: &[u8]) -> Result<(Header, impl Iterator<Item = &[u8]>), Error> {
     let mut lines = lines(article);
 
     let header = lines
@@ -71,8 +97,27 @@ pub fn decode(article: &[u8], output: &mut [u8]) -> Result<Decoded, Error> {
         (0, file_size)
     };
     let length = usize::try_from(length).map_err(|_| Error::Output)?;
-    let output = output.get_mut(..length).ok_or(Error::Output)?;
+    Ok((
+        Header {
+            length,
+            file_size,
+            offset,
+            part,
+        },
+        lines,
+    ))
+}
 
+fn decode_body<'a>(
+    Header {
+        length,
+        file_size,
+        offset,
+        part,
+    }: Header,
+    mut lines: impl Iterator<Item = &'a [u8]>,
+    output: &mut [u8],
+) -> Result<Decoded, Error> {
     let mut bytes_written = 0;
     let mut crc = crc32fast::Hasher::new();
     let mut checksummed = 0;
@@ -199,6 +244,73 @@ fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn owned_buffer_retains_at_least_forty_percent_less_capacity() {
+        let expected = [214, 224, 227, 19].repeat(16 * 1024);
+        let checksum = crc32fast::hash(&expected);
+        for (header, range, trailer_fields, offset, part, file_size) in [
+            ("size=65536", "", "crc32", 0, None, 65_536),
+            (
+                "part=2 total=3 size=196608",
+                "=ypart begin=65537 end=131072\r\n",
+                "part=2 pcrc32",
+                65_536,
+                Some(2),
+                196_608,
+            ),
+        ] {
+            let mut article =
+                format!("=ybegin line=128 {header} name=test file\r\n{range}").into_bytes();
+            let line = b"=@=J=M=}".repeat(16);
+            for _ in expected.chunks(64) {
+                article.extend_from_slice(&line);
+                article.extend_from_slice(b"\r\n");
+            }
+            article.extend_from_slice(
+                format!("=yend size=65536 {trailer_fields}={checksum:08x}\r\n").as_bytes(),
+            );
+
+            let mut previous = vec![0; article.len()];
+            let previous_info = decode(&article, &mut previous).unwrap();
+            previous.truncate(previous_info.bytes_written);
+            let (output, info) = decode_owned(&article).unwrap();
+            assert_eq!(output, previous);
+            assert_eq!(output, expected);
+            assert_eq!(info, previous_info);
+            assert_eq!(info.file_size, file_size);
+            assert_eq!(info.offset, offset);
+            assert_eq!(info.part, part);
+            assert_eq!(filename(&article), Some(b"test file".as_slice()));
+            assert_eq!(output.capacity(), output.len());
+            assert!(output.capacity() * 5 <= previous.capacity() * 3);
+            println!(
+                "part {part:?}: {} to {} bytes of retained capacity",
+                previous.capacity(),
+                output.capacity()
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn owned_buffer_rejects_malformed_sizes() {
+        let oversized: &[&[u8]] = &[
+            b"=ybegin size=4294967295 name=x\nA\n=yend size=1",
+            b"=ybegin part=1 size=18446744073709551615 name=x\n=ypart begin=1 end=18446744073709551615\nA\n=yend size=1",
+        ];
+        for article in oversized {
+            assert_eq!(decode_owned(article), Err(Error::Output));
+        }
+        let invalid_range = b"=ybegin part=1 size=1 name=x\n=ypart begin=1 end=2\nA\n=yend size=1";
+        assert_eq!(
+            decode_owned(invalid_range),
+            Err(Error::Framing("invalid part range"))
+        );
+        let wrong_trailer = b"=ybegin size=1 name=x\nA\n=yend size=18446744073709551615";
+        assert_eq!(decode_owned(wrong_trailer), Err(Error::Size));
+    }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
