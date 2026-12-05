@@ -1389,6 +1389,39 @@ impl ArticleSettings {
         cached(&DECODED_ARTICLES, env, "live", sealed_current(db).await?)
     }
 
+    pub async fn for_batch(
+        env: &Env,
+        db: &Db,
+        id: &str,
+        expected: Option<&str>,
+    ) -> Result<(std::rc::Rc<Self>, std::rc::Rc<Self>)> {
+        let scope = format!("job:{id}");
+        if let Some(snapshot) =
+            expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
+        {
+            return Ok((snapshot, Self::current(env, db).await?));
+        }
+
+        #[derive(Deserialize)]
+        struct BatchSettings {
+            snapshot: Option<String>,
+            live: Option<String>,
+        }
+        // Anchor the read on the job to distinguish a missing job from a NULL snapshot.
+        let row: BatchSettings = db
+            .sql(
+                "SELECT snapshot, (SELECT sealed FROM configuration WHERE id = 1) AS live
+                 FROM jobs WHERE id = ?",
+                &[id.into()],
+            )?
+            .first(None)
+            .await?
+            .ok_or_else(|| error("job has no active configuration"))?;
+        let snapshot = cached(&DECODED_ARTICLES, env, &scope, row.snapshot)?;
+        let current = cached(&DECODED_ARTICLES, env, "live", row.live)?;
+        Ok((snapshot, current))
+    }
+
     pub async fn snapshot(
         env: &Env,
         db: &Db,
