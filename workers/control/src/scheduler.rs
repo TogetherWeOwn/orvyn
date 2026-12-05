@@ -154,6 +154,13 @@ pub async fn quota_bytes(db: &Db, settings: &Settings) -> Result<u64> {
 }
 
 pub(crate) async fn quota_usage(db: &Db, settings: &Settings) -> Result<QuotaUsage> {
+    quota_usage_statement(db, settings)?
+        .first(None)
+        .await?
+        .ok_or_else(|| error("missing quota usage"))
+}
+
+pub(crate) fn quota_usage_statement(db: &Db, settings: &Settings) -> Result<D1PreparedStatement> {
     let (start, bind) = match settings.quota_period {
         QuotaPeriod::Daily => ("unixepoch('now', 'start of day')", Vec::new()),
         QuotaPeriod::Weekly => (
@@ -174,10 +181,7 @@ pub(crate) async fn quota_usage(db: &Db, settings: &Settings) -> Result<QuotaUsa
             AND quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1)"
     ),
         &bind,
-    )?
-    .first(None)
-    .await?
-    .ok_or_else(|| error("missing quota usage"))
+    )
 }
 
 pub async fn reset_quota(env: &Env, db: &Db) -> Result<worker::Response> {

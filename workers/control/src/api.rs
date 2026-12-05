@@ -540,8 +540,7 @@ async fn compatible(
         }
         ("config", "create_backup") => crate::admin::backup(&db, true).await,
         ("warnings", "" | "show" | "clear") => {
-            let settings = config::current(env, &db).await?;
-            crate::admin::compatible_warnings(&db, &settings, arg(&params, "name") == "clear").await
+            crate::admin::compatible_warnings(env, &db, arg(&params, "name") == "clear").await
         }
         ("addurl", _) => ingest(req, env, params, true, None).await,
         ("get_files", _) => crate::queue_files::list(env, &db, &params).await,
@@ -1258,10 +1257,7 @@ async fn native(
             )
             .await
         }
-        (Method::Get, "/api/warnings") => {
-            let settings = config::current(env, &db).await?;
-            crate::admin::warnings(&db, &settings).await
-        }
+        (Method::Get, "/api/warnings") => crate::admin::warnings(env, &db).await,
         (Method::Post, "/api/jobs/retry") => {
             #[derive(Deserialize)]
             struct Retry {
@@ -1307,10 +1303,7 @@ async fn native(
                 preview.bytes,
             )
         }
-        (Method::Delete, "/api/warnings") => {
-            let settings = config::current(env, &db).await?;
-            crate::admin::dismiss_warning(request, &db, &settings).await
-        }
+        (Method::Delete, "/api/warnings") => crate::admin::dismiss_warning(request, env, &db).await,
         (Method::Post, "/api/feeds/poll") => {
             coordinator::command(env, Command::PollFeeds).await?;
             success()

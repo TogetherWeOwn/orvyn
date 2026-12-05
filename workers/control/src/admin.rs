@@ -281,10 +281,18 @@ impl Alert {
     }
 }
 
-async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
+async fn alerts(env: &Env, db: &Db) -> Result<Vec<Alert>> {
+    let sealed = config::sealed_current(db).await?;
+    // The configuration blob is read once; the revision id hashes the same value.
+    let revision =
+        URL_SAFE_NO_PAD.encode(&Sha256::digest(sealed.as_deref().unwrap_or_default())[..12]);
+    let settings = &config::decode(env, sealed)?;
     let alerts = &settings.alerts;
     let categories = serde_json::to_string(&alerts.categories)?;
-    let mut items: Vec<Alert> = db.sql(
+    let quota_checked = settings.helpful_warnings && settings.monthly_quota_bytes > 0;
+    let credentials_checked =
+        settings.api_warnings && settings.log_level >= crate::diagnostics::Level::Warn;
+    let mut statements = vec![db.sql(
         "SELECT id, id || '-' || attempt || '-' || finished AS dismiss_id, name, category, state, phase, failure, finished
          FROM jobs AS j WHERE finished IS NOT NULL AND hidden = 0
            AND ((?1 = 1 AND state = 'failed') OR (?2 = 1 AND state = 'completed'))
@@ -292,7 +300,45 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
            AND NOT EXISTS (SELECT 1 FROM dismissed_warnings WHERE id = j.id || '-' || j.attempt || '-' || j.finished)
          ORDER BY finished DESC, sequence DESC LIMIT 50",
         &[u8::from(alerts.failures).into(), u8::from(alerts.completions).into(), categories.into()],
-    )?.all().await?.results()?;
+    )?];
+    if quota_checked {
+        statements.push(scheduler::state_statement(db));
+        statements.push(scheduler::quota_usage_statement(db, settings)?);
+    }
+    if credentials_checked {
+        statements.push(crate::diagnostics::recent_statement(db, true)?);
+    }
+    let mut results = db.0.batch(statements).await?.into_iter();
+    let mut next = || {
+        results
+            .next()
+            .ok_or_else(|| error("missing warning results"))
+    };
+    let mut items: Vec<Alert> = next()?.results()?;
+    let quota = if quota_checked {
+        let state = next()?
+            .results::<scheduler::State>()?
+            .pop()
+            .ok_or_else(|| error("missing queue controls"))?;
+        let usage = next()?;
+        if state.quota_enabled != 0 {
+            Some(
+                usage
+                    .results::<scheduler::QuotaUsage>()?
+                    .pop()
+                    .ok_or_else(|| error("missing quota usage"))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let credential_event = if credentials_checked {
+        next()?.results::<crate::diagnostics::Event>()?.pop()
+    } else {
+        None
+    };
     for item in &mut items {
         item.failure_ref =
             crate::db::failure_ref(&item.id, &item.state, &item.phase, item.failure.as_deref());
@@ -306,14 +352,6 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
     let mut system = Vec::new();
     if settings.helpful_warnings {
         let now = worker::Date::now().as_millis();
-        let quota =
-            if settings.monthly_quota_bytes > 0 && scheduler::state(db).await?.quota_enabled != 0 {
-                Some(scheduler::quota_usage(db, settings).await?)
-            } else {
-                None
-            };
-        let revision = config::sealed_current(db).await?.unwrap_or_default();
-        let revision = URL_SAFE_NO_PAD.encode(&Sha256::digest(revision)[..12]);
         let conditions = [
             (
                 !settings.servers.iter().any(|server| server.enabled),
@@ -341,15 +379,13 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
             }
         }
     }
-    if settings.api_warnings && settings.log_level >= crate::diagnostics::Level::Warn {
-        if let Some(event) = crate::diagnostics::recent(db, true).await?.pop() {
-            system.push(Alert::system(
-                "api-credentials",
-                format!("system-api-credentials-{}", event.minute),
-                "API credential rejected",
-                event.minute * 60,
-            ));
-        }
+    if let Some(event) = credential_event {
+        system.push(Alert::system(
+            "api-credentials",
+            format!("system-api-credentials-{}", event.minute),
+            "API credential rejected",
+            event.minute * 60,
+        ));
     }
     if !system.is_empty() {
         #[derive(Deserialize)]
@@ -375,8 +411,8 @@ async fn alerts(db: &Db, settings: &Settings) -> Result<Vec<Alert>> {
     Ok(items)
 }
 
-pub async fn warnings(db: &Db, settings: &Settings) -> Result<Response> {
-    Response::from_json(&json!({"alerts": alerts(db, settings).await?}))
+pub async fn warnings(env: &Env, db: &Db) -> Result<Response> {
+    Response::from_json(&json!({"alerts": alerts(env, db).await?}))
 }
 
 async fn dismiss(db: &Db, id: &str) -> Result<()> {
@@ -389,7 +425,7 @@ async fn dismiss(db: &Db, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn dismiss_warning(mut req: Request, db: &Db, settings: &Settings) -> Result<Response> {
+pub async fn dismiss_warning(mut req: Request, env: &Env, db: &Db) -> Result<Response> {
     #[derive(Deserialize)]
     struct Dismiss {
         id: String,
@@ -400,7 +436,7 @@ pub async fn dismiss_warning(mut req: Request, db: &Db, settings: &Settings) -> 
     let Ok(input) = serde_json::from_slice::<Dismiss>(&bytes) else {
         return failure("Provide a warning ID", 400);
     };
-    if !alerts(db, settings)
+    if !alerts(env, db)
         .await?
         .iter()
         .any(|item| item.dismiss_id == input.id)
@@ -411,8 +447,8 @@ pub async fn dismiss_warning(mut req: Request, db: &Db, settings: &Settings) -> 
     success()
 }
 
-pub async fn compatible_warnings(db: &Db, settings: &Settings, clear: bool) -> Result<Response> {
-    let items = alerts(db, settings).await?;
+pub async fn compatible_warnings(env: &Env, db: &Db, clear: bool) -> Result<Response> {
+    let items = alerts(env, db).await?;
     if clear {
         let ids: Vec<_> = items.iter().map(|item| &item.dismiss_id).collect();
         db.sql(
