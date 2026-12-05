@@ -2360,6 +2360,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await protectedRequest("/api/jobs", { subject: "unmapped-fixture" })).status, 401);
   assert.equal((await protectedRequest("/api/jobs", { subject: "reader-fixture" })).status, 200);
   assert.equal((await protectedRequest("/api?mode=queue", { subject: "reader-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=history", { subject: "reader-fixture", method: "POST" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=history&status=invalid", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api?mode=queue&sort=invalid", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api?mode=queue&name=purge", { subject: "reader-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "operator-fixture" })).status, 403);
@@ -2411,6 +2413,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await request("/api/jobs", withSubmit)).status, 403);
   assert.equal((await request(`${mount}/api/media-client`, withSubmit)).status, 403);
   assert.equal((await request("/api?mode=queue", withSubmit)).status, 403);
+  assert.equal((await request("/api?mode=history", { ...withSubmit, method: "POST" })).status, 403);
   assert.equal((await request("/api?mode=config&name=set_apikey", { ...withSubmit, method: "POST" })).status, 403);
   assert.equal((await request("/api/submit", { ...withSubmit, assertion: null, method: "POST" })).status, 401);
   assert.equal((await request("/api/submit", { ...withSubmit, method: "POST" })).status, 400, "invalid NZB reaches submit validation");
@@ -2436,8 +2439,12 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const activeQueue = await request("/api?mode=queue", withFull);
   assert.equal(activeQueue.status, 200);
   assert.deepEqual(await api(`${mount}/api?mode=queue`), await activeQueue.json(), "retired key reads the queue during overlap");
+  const activeHistory = await request("/api?mode=history", { ...withFull, method: "POST" });
+  assert.equal(activeHistory.status, 200);
+  assert.deepEqual(await api(`${mount}/api?mode=history`), await activeHistory.json(), "retired key reads history during overlap");
   await db.prepare("UPDATE api_credentials SET previous_until = 1 WHERE scope = 'full'").run();
   assert.equal((await request("/api?mode=queue", { headers: { "X-API-Key": key } })).status, 401);
+  assert.equal((await request("/api?mode=history", { headers: { "X-API-Key": key }, method: "POST" })).status, 401);
   await db.prepare("UPDATE api_credentials SET previous_until = ? WHERE scope = 'full'")
     .bind(rotated.previous_until).run();
   assert.equal((await request(`${mount}/api/media-client`, { headers: { "X-API-Key": key } })).status, 200);
