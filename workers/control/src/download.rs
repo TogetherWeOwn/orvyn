@@ -1463,9 +1463,7 @@ fn decode(body: &[u8]) -> Option<Article> {
     {
         return None;
     }
-    let mut decoded = vec![0; body.len()];
-    let info = yenc::decode(body, &mut decoded).ok()?;
-    decoded.truncate(info.bytes_written);
+    let (decoded, info) = yenc::decode_owned(body).ok()?;
     if info.file_size > (PART_SIZE as u64) * 10_000 {
         return None;
     }
