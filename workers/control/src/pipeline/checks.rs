@@ -6,7 +6,7 @@ use std::{
 use futures_util::{lock::Mutex, stream, StreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
-use nzb_storage::{RangeStore, StorageError, MAX_RANGE_BYTES, PART_SIZE};
+use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES, PART_SIZE};
 use serde::{Deserialize, Serialize};
 use worker::Result;
 
@@ -96,9 +96,25 @@ impl Pipeline {
             let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<_, Vec<_>>::new();
             let mut parity_count = 0;
-            for artifact in context.read_manifest(source).await? {
-                if parity_name(&artifact.name).is_some() && artifact.bytes >= 64 {
-                    let staged = context.open(&artifact).await?;
+            let manifest = context.read_manifest(source).await?;
+            let probed =
+                |artifact: &Artifact| parity_name(&artifact.name).is_some() && artifact.bytes >= 64;
+            // One batched journal read instead of resuming the scope per file, and
+            // none without PAR2. The target scope is reset below, so its records
+            // are left to `open`.
+            let any_parity = manifest.iter().any(probed);
+            let scopes = StagedScopes::load(
+                &context.journal(),
+                manifest
+                    .iter()
+                    .filter(|artifact| any_parity && artifact.scope != target)
+                    .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
+            )
+            .await
+            .map_err(storage_error)?;
+            for artifact in manifest {
+                if probed(&artifact) {
+                    let staged = context.open_from(&scopes, &artifact).await?;
                     let prefix = context
                         .store
                         .read_range(staged.key(), 0, 64)
@@ -172,7 +188,10 @@ impl Pipeline {
                     }
                     if let Some(artifact) = files.get(&path) {
                         crate::meter::processed(artifact.bytes);
-                        inputs.insert(file.name.as_slice(), context.open(artifact).await?);
+                        inputs.insert(
+                            file.name.as_slice(),
+                            context.open_from(&scopes, artifact).await?,
+                        );
                     }
                     names.push(path);
                 }
