@@ -48,7 +48,8 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
                 .ok_or(io::ErrorKind::NotFound.into())
         }
 
-        async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+        async fn write(&self, _: u32, page: usize, bytes: &[u8]) -> io::Result<()> {
+            let bytes = bytes.to_vec();
             let previous = self.committed.get(&page).copied();
             let slot = !previous.unwrap_or(false);
             self.pages.borrow_mut().insert((page, slot), bytes);
@@ -908,7 +909,8 @@ fn extracts_paged_rar_and_seven_zip_dictionaries() {
                 .ok_or_else(|| io::Error::other("expected an evicted page"))
         }
 
-        async fn write(&self, window: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+        async fn write(&self, window: u32, page: usize, bytes: &[u8]) -> io::Result<()> {
+            let bytes = bytes.to_vec();
             self.written.set(self.written.get() + 1);
             self.pages.borrow_mut().insert((window, page), bytes);
             Ok(())
@@ -1329,7 +1331,8 @@ fn rar5_probe() {
                 .collect()
         }
 
-        async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+        async fn write(&self, _: u32, page: usize, bytes: &[u8]) -> io::Result<()> {
+            let bytes = bytes.to_vec();
             self.writes.set(self.writes.get() + 1);
             self.pages.borrow_mut().insert(page, bytes);
             Ok(())

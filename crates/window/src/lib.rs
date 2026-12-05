@@ -28,6 +28,33 @@ pub trait PageStore: Send {
         self.write(second.0, second.1)
     }
 
+    /// Return a whole previously written page. `spare` is a page-sized buffer
+    /// the store may fill; a store that receives pages as owned buffers can
+    /// return its own and drop `spare` instead of copying.
+    fn read_owned(&mut self, page: usize, spare: Option<Vec<u8>>) -> io::Result<Vec<u8>> {
+        let mut bytes = spare.unwrap_or_else(|| vec![0; PAGE_BYTES]);
+        self.read(page, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Write a page the window no longer needs. Returns the buffer when the
+    /// store did not keep it, so the window can reuse it.
+    fn write_owned(&mut self, page: usize, bytes: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+        self.write(page, &bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// Owned form of `write_pair`. Returns one buffer for reuse when the
+    /// store did not keep both.
+    fn write_pair_owned(
+        &mut self,
+        first: (usize, Vec<u8>),
+        second: (usize, Vec<u8>),
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.write_pair((first.0, &first.1), (second.0, &second.1))?;
+        Ok(Some(second.1))
+    }
+
     /// Return the requested history fragments in the supplied order. Each
     /// buffer may contain several whole fragments.
     fn read_fragments(&mut self, _: &[usize]) -> io::Result<Vec<Vec<u8>>> {
@@ -197,16 +224,21 @@ impl PagedWindow {
             self.insert(page);
             return Ok(());
         }
-        let mut bytes = spare.unwrap_or_else(|| vec![0; PAGE_BYTES]);
         let mut fresh = PAGE_BYTES;
-        if !self.written[index] {
+        let bytes = if !self.written[index] {
+            let mut bytes = spare.unwrap_or_else(|| vec![0; PAGE_BYTES]);
             bytes.fill(0);
+            bytes
         } else if write && start == 0 {
             // The tail is read from the store only if older history is needed
             // before the decoder overwrites it.
             fresh = end;
+            spare.unwrap_or_else(|| vec![0; PAGE_BYTES])
         } else {
-            self.store.read(index, &mut bytes)?;
+            self.store.read_owned(index, spare)?
+        };
+        if bytes.len() != PAGE_BYTES {
+            return Err(short_page());
         }
         if fresh == PAGE_BYTES {
             self.invalidate(index);
@@ -234,10 +266,7 @@ impl PagedWindow {
         if page.fresh == PAGE_BYTES {
             return Ok(());
         }
-        let mut stored = vec![0; PAGE_BYTES];
-        self.store.read(page.index, &mut stored)?;
-        page.bytes[page.fresh..].copy_from_slice(&stored[page.fresh..]);
-        page.fresh = PAGE_BYTES;
+        merge_tail(&mut *self.store, page)?;
         // Fragments read while the page was partial may predate its new head.
         let index = page.index;
         self.invalidate(index);
@@ -276,25 +305,25 @@ impl PagedWindow {
 
     fn spill(&mut self, mut page: Page) -> io::Result<Option<Vec<u8>>> {
         if page.fresh < PAGE_BYTES {
-            let mut stored = vec![0; PAGE_BYTES];
-            self.store.read(page.index, &mut stored)?;
-            page.bytes[page.fresh..].copy_from_slice(&stored[page.fresh..]);
-            page.fresh = PAGE_BYTES;
+            merge_tail(&mut *self.store, &mut page)?;
             self.invalidate(page.index);
         }
-        if self.history.is_some() {
+        let spare = if self.history.is_some() {
             let Some(first) = self.pending_spill.take() else {
                 self.pending_spill = Some(page);
                 return Ok(None);
             };
-            self.store
-                .write_pair((first.index, &first.bytes), (page.index, &page.bytes))?;
-            self.written[first.index] = true;
+            let first_index = first.index;
+            let spare = self
+                .store
+                .write_pair_owned((first.index, first.bytes), (page.index, page.bytes))?;
+            self.written[first_index] = true;
+            spare
         } else {
-            self.store.write(page.index, &page.bytes)?;
-        }
+            self.store.write_owned(page.index, page.bytes)?
+        };
         self.written[page.index] = true;
-        Ok(Some(page.bytes))
+        Ok(spare.filter(|bytes| bytes.len() == PAGE_BYTES))
     }
 
     fn chunks(
@@ -865,6 +894,27 @@ impl PagedWindow {
             history.clear();
         }
     }
+}
+
+fn short_page() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "short dictionary page")
+}
+
+/// Fill the stored tail of a partially rewritten page, copying whichever of
+/// the new head or the stored tail is smaller.
+fn merge_tail(store: &mut dyn PageStore, page: &mut Page) -> io::Result<()> {
+    let mut stored = store.read_owned(page.index, None)?;
+    if stored.len() != PAGE_BYTES {
+        return Err(short_page());
+    }
+    if page.fresh <= PAGE_BYTES / 2 {
+        stored[..page.fresh].copy_from_slice(&page.bytes[..page.fresh]);
+        page.bytes = stored;
+    } else {
+        page.bytes[page.fresh..].copy_from_slice(&stored[page.fresh..]);
+    }
+    page.fresh = PAGE_BYTES;
+    Ok(())
 }
 
 #[cfg(test)]
