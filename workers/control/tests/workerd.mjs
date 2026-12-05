@@ -58,6 +58,11 @@ const parts = new Map([
   ["<paused>", ["paused.txt", empty]],
   ["<cancelled>", ["cancelled.txt", empty]],
 ]);
+const quarantineExtras = Array.from({ length: 6 }, (_, index) => {
+  const id = `retain-${index}`;
+  parts.set(`<${id}>`, [`extra-${index}.txt`, Buffer.from(`retained bytes ${index}`)]);
+  return id;
+});
 
 const rarPart1 = await read(root, "tests/fixtures/large.part00001.rar");
 const rarPart2 = await read(root, "tests/fixtures/large.part00002.rar");
@@ -3385,7 +3390,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await arr("history", { name: "delete", value: legacyOutput });
   settings.output.retain_failed_output = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  const retainedJob = await add("Retain unrepairable output", ["alpha", "missing", "par2"], 0, "", { pp: "1" });
+  const retainedIds = ["alpha", "missing", ...quarantineExtras, "par2"];
+  const retainedJob = await add("Retain unrepairable output", retainedIds, 0, "", { pp: "1" });
   const retainedResult = await finished(retainedJob);
   assert.equal(retainedResult.status, "Failed");
   assert.match(retainedResult.fail_message, /PAR2 repair needs/);
@@ -3393,7 +3399,17 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const retainedPath = `/api/jobs/failed-output/${retainedJob}`;
   assert.equal((await request(retainedPath, { assertion: null })).status, 401);
   const { files: retainedFiles } = await api(retainedPath);
-  assert.deepEqual(retainedFiles.map(({ name }) => name).sort(), ["alpha.bin", "set.par2"]);
+  const retainedBodies = new Map(retainedIds.flatMap((id) => {
+    const part = parts.get(`<${id}>`);
+    return part ? [part] : [];
+  }));
+  assert.deepEqual(retainedFiles.map(({ name }) => name).sort(), [...retainedBodies.keys()].sort());
+  for (const { part, name } of retainedFiles) {
+    const object = await bucket.get(`/failed/${retainedJob}/${part}/${name}`);
+    assert.deepEqual(Buffer.from(await object.arrayBuffer()), retainedBodies.get(name));
+  }
+  assert.equal(await db.prepare("SELECT count(*) AS count FROM final_uploads WHERE job_id = ?")
+    .bind(retainedJob).first("count"), 0);
   const retainedPart = retainedFiles.find(({ name }) => name === "alpha.bin").part;
   const retainedDownload = await request(`${retainedPath}/${retainedPart}`, { headers: { "X-API-Key": key } });
   assert.equal(retainedDownload.status, 200);
