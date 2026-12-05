@@ -1342,6 +1342,37 @@ invocation's platform request ID, which groups start, failure and exception
 records even if the Worker was interrupted. Report unmatched errors or job
 failures with `unattributed` as gaps.
 
+### Production Worker observability settings
+
+Use the full commit SHA from the successful protected deployment or the
+recorded rollback. The `production-authorized` tag is removed after a
+successful rollout. Use a Cloudflare token with Workers Scripts Read for the
+production account and run from a checkout that contains the release commit.
+
+```sh
+python3 -I ops/prodproof/check_worker_observability.py \
+  --release "$RELEASE_SHA" --token-env /path/to/workers-read.env
+```
+
+The token file supplies `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+For a file with comma-separated `CLOUDFLARE_ACCOUNT_IDS`, pass
+`--account-id "$PRODUCTION_ACCOUNT_ID"` to select the production account.
+
+The check reads the four production Wrangler configs from the pinned commit.
+It verifies that each Worker serves a single version at 100% with that commit
+tag, then compares the live settings for log and trace persistence, sampling,
+invocation logs, query redaction and issue detection. Every Cloudflare request
+is a GET. A passing run prints one `PASS 4/4` verdict. Drift, missing
+metadata, a deployment change during the check or an unreadable API response
+produces one `FAIL` verdict, diagnostics on stderr and a nonzero exit status.
+Persistence verifies Cloudflare storage is enabled for both signals. See
+Cloudflare's [Workers Logs limits](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#limits)
+and [trace retention](https://developers.cloudflare.com/workers/observability/traces/#limits)
+for the platform retention windows.
+
+Run the response fixtures with
+`python3 -B -m unittest discover -s ops/prodproof -p test_check_worker_observability.py`.
+
 ### Per-release job costs
 
 The optloop collector reads finished attempts from Analytics Engine and joins
