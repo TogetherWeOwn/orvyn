@@ -2132,6 +2132,15 @@ async function assertBulkJobCommands(db) {
     const coordinator = namespace.get(namespace.idFromName("queue"));
     assert.equal((await coordinator.fetch("https://queue.internal/fixture-legacy-jobs")).status, 204);
     assert.deepEqual(await jobRequest({ mode: "queue", name: "pause", value: mixed }, 4), batched);
+
+    await db.prepare(`UPDATE jobs SET state = 'completed', phase = 'Completed', finished = 1 WHERE ${select}`)
+      .bind(JSON.stringify(ids)).run();
+    const hidden = async () => (await db.prepare(`SELECT DISTINCT hidden FROM jobs WHERE ${select}`)
+      .bind(JSON.stringify(ids)).all()).results;
+    assert.deepEqual(await jobRequest({ mode: "history", name: "archive", value }), { status: true, nzo_ids: ids });
+    assert.deepEqual(await hidden(), [{ hidden: 1 }]);
+    assert.deepEqual(await jobRequest({ mode: "history", name: "restore", value }), { status: true, nzo_ids: ids });
+    assert.deepEqual(await hidden(), [{ hidden: 0 }]);
   } finally {
     const fixtureIds = JSON.stringify(fixtures);
     await db.batch([

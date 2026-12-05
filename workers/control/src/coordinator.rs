@@ -341,11 +341,17 @@ impl QueueCoordinator {
                 .await?;
                 true
             }
-            command @ (Command::Pause { id: Some(_), .. }
-            | Command::Archive { .. }
-            | Command::Restore { .. }
-            | Command::MarkCompleted { .. }
-            | Command::Category { .. }) => self.change_job(&db, command).await?,
+            Command::Pause { id: Some(id), paused } => {
+                self.change_job(&db, &id, &JobChange::Pause { paused }).await?
+            }
+            Command::Archive { id } => self.change_job(&db, &id, &JobChange::Archive).await?,
+            Command::Restore { id } => self.change_job(&db, &id, &JobChange::Restore).await?,
+            Command::MarkCompleted { id } => {
+                self.change_job(&db, &id, &JobChange::MarkCompleted).await?
+            }
+            Command::Category { id, category } => {
+                self.change_job(&db, &id, &JobChange::Category { category }).await?
+            }
             Command::CancelProcessing { id } => changed(db.sql(
                 "UPDATE jobs SET state = 'cancelling', failure = 'Post-processing cancelled'
                  WHERE id = ? AND running = 1 AND finished IS NULL AND cleanup = 0 AND hidden = 0
@@ -378,7 +384,7 @@ impl QueueCoordinator {
             Command::JobBatch { ids, change } => {
                 let mut handled: Vec<String> = Vec::new();
                 for id in ids {
-                    if !handled.contains(&id) && self.change_job(&db, change.command(id.clone())).await? {
+                    if !handled.contains(&id) && self.change_job(&db, &id, &change).await? {
                         handled.push(id);
                     }
                 }
@@ -417,18 +423,15 @@ impl QueueCoordinator {
 
     /// Applies a change that targets one job and reports whether that job changed.
     #[cfg(not(feature = "articles-worker"))]
-    async fn change_job(&self, db: &Db, command: Command) -> Result<bool> {
-        Ok(match command {
-            Command::Pause {
-                id: Some(id),
-                paused,
-            } => {
+    async fn change_job(&self, db: &Db, id: &str, change: &JobChange) -> Result<bool> {
+        Ok(match change {
+            JobChange::Pause { paused } => {
                 if !paused
-                    && db.job(&id).await?.is_some_and(|job| job.phase == Hold::Extensions.phase())
+                    && db.job(id).await?.is_some_and(|job| job.phase == Hold::Extensions.phase())
                 {
-                    return self.retry(db, &id, None, true).await;
+                    return self.retry(db, id, None, true).await;
                 }
-                let sql = if paused {
+                let sql = if *paused {
                     "UPDATE jobs SET state = 'paused' WHERE id = ?1 AND state IN ('queued', 'active')"
                 } else {
                     "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END,
@@ -437,15 +440,15 @@ impl QueueCoordinator {
                 };
                 changed(db.sql(sql, &[id.into()])?.run().await?)?
             }
-            Command::Archive { id } => changed(db.sql(
+            JobChange::Archive => changed(db.sql(
                 "UPDATE jobs SET hidden = 1, history_pinned = 0 WHERE id = ? AND finished IS NOT NULL AND hidden = 0
                     AND state IN ('completed', 'failed')",
                 &[id.into()],
             )?.run().await?)?,
-            Command::Restore { id } => {
-                if db.job(&id).await?.is_some_and(|job| job.state == "failed")
-                    && !db.retryable_grab(&id).await?
-                    && !staging::index_exists(&self.env, &id).await?
+            JobChange::Restore => {
+                if db.job(id).await?.is_some_and(|job| job.state == "failed")
+                    && !db.retryable_grab(id).await?
+                    && !staging::index_exists(&self.env, id).await?
                 {
                     false
                 } else {
@@ -457,20 +460,19 @@ impl QueueCoordinator {
                     )?.run().await?)?
                 }
             }
-            Command::MarkCompleted { id } => changed(db.sql(
+            JobChange::MarkCompleted => changed(db.sql(
                 "UPDATE jobs SET state = 'completed', phase = 'Marked completed', failure = NULL, grab_payload = NULL,
                     quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1),
                     cleanup = 1 WHERE id = ? AND state = 'failed' AND finished IS NOT NULL AND running = 0 AND hidden = 0",
                 &[id.into()],
             )?.run().await?)?,
-            Command::Category { id, category } => changed(db.sql(
+            JobChange::Category { category } => changed(db.sql(
                 "UPDATE jobs SET category = ?1 WHERE id = ?2 AND state IN ('queued', 'paused', 'active')
                     AND hidden = 0 AND output_prefix IS NULL AND phase <> 'Publishing'
                     AND NOT EXISTS (SELECT 1 FROM staging_uploads WHERE job_id = jobs.id
                         AND object_key = '_staging/' || jobs.id || ?3)",
-                &[category.into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
+                &[category.as_str().into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
             )?.run().await?)?,
-            _ => return Err(error("not a job change")),
         })
     }
 
