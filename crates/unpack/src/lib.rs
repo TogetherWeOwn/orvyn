@@ -201,8 +201,9 @@ pub async fn opaque_rar_sets<B: RangeStore>(
         return Ok(Vec::new());
     }
     let sizes = volumes.iter().map(|file| file.bytes()).collect::<Vec<_>>();
-    // Small sets fetch every volume head and demanded tail four reads at a time
-    // before the probe loop walks them. Larger sets keep on-demand reads.
+    // Small sets fetch every volume head, and the tail of each RAR5 volume the
+    // probe will demand, four reads at a time before the probe loop walks them.
+    // Larger sets and RAR4 tails keep on-demand reads.
     let catalog_store = rar5::prefetch_catalog(store, volumes, cancel, 0).await?;
     let (send, receive) = oneshot::channel();
     let receiver = bridge::start(move |bridge| {

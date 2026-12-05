@@ -409,6 +409,8 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
         max_in_flight: Cell<usize>,
         // A round starts whenever a read begins with nothing else in flight.
         rounds: Cell<usize>,
+        // Cancels the token once this many reads have started.
+        cancel_at: Cell<Option<(usize, &'a CancellationToken)>>,
     }
 
     impl RangeStore for TrackedRanges<'_> {
@@ -419,6 +421,11 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
             len: usize,
         ) -> nzb_storage::Result<Vec<u8>> {
             self.reads.borrow_mut().push((key.to_owned(), offset));
+            if let Some((count, token)) = self.cancel_at.get() {
+                if self.reads.borrow().len() == count {
+                    token.cancel();
+                }
+            }
             if self.in_flight.get() == 0 {
                 self.rounds.set(self.rounds.get() + 1);
             }
@@ -467,6 +474,7 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
                 in_flight: Cell::new(0),
                 max_in_flight: Cell::new(0),
                 rounds: Cell::new(0),
+                cancel_at: Cell::new(None),
             };
             let expected = opaque_rar_sets(&storage, &inputs, &cancel).await.unwrap();
             let sets = opaque_rar_sets(&store, &inputs, &cancel).await.unwrap();
@@ -475,7 +483,8 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
             assert_eq!(store.max_in_flight.get(), 4);
             assert!(store.rounds.get() <= 16, "{} rounds", store.rounds.get());
 
-            // Truncated, non-RAR and cancelled inputs behave as before.
+            // Truncated, non-RAR and cancelled inputs behave as before. Thirty
+            // staged volumes plus two others stay inside the 32-volume prefetch.
             let mut mixed = Vec::new();
             for (index, bytes) in [
                 SPLIT_RAR5[0][..SPLIT_RAR5[0].len() / 2].to_vec(),
@@ -489,17 +498,33 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
                         .await?,
                 );
             }
-            let mut inputs = staged.iter().collect::<Vec<_>>();
+            let mut inputs = staged[..30].iter().collect::<Vec<_>>();
             inputs.extend(mixed.iter());
+            assert_eq!(inputs.len(), 32);
             let plain = opaque_rar_sets(&storage, &inputs, &cancel).await.unwrap();
+            let before = store.reads.borrow().len();
             assert_eq!(
                 opaque_rar_sets(&store, &inputs, &cancel).await.unwrap(),
                 plain
             );
+            // The prefetch ran: every volume head is read once, four at a time.
+            assert!(store.reads.borrow().len() - before >= inputs.len());
+            assert_eq!(store.max_in_flight.get(), 4);
+
+            // Cancelling while the prefetch is in flight reports the same error.
             let cancelled = CancellationToken::new();
-            cancelled.cancel();
+            store
+                .cancel_at
+                .set(Some((store.reads.borrow().len() + 5, &cancelled)));
             assert!(matches!(
                 opaque_rar_sets(&store, &inputs, &cancelled).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
+            store.cancel_at.set(None);
+            let precancelled = CancellationToken::new();
+            precancelled.cancel();
+            assert!(matches!(
+                opaque_rar_sets(&store, &inputs, &precancelled).await,
                 Err(Error::Storage(StorageError::Cancelled))
             ));
             Ok(())
