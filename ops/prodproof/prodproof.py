@@ -159,15 +159,15 @@ def cmd_recover(args):
     client = cloud_api.Cloudflare(operator["cloudflare"])
     directory = Path(args.directory)
     directory = directory / "proof" if (directory / "proof").is_dir() else directory
-    journal = directory / "state.json"
-    if not journal.exists():
+    try:
+        state = proof.read_recovery_journal(directory)
+    except FileNotFoundError:
         lease = origin.Lease(client, operator["origin"], directory)
         errors = [deployment.redact(error) for error in lease.retire()]
         receipt = {"schema": SCHEMA, "command": "recover", "target": "origin", "ok": not errors}
         if errors:
             receipt["failure"] = {"step": "restore", "reason": "; ".join(errors)}
         return finish(receipt, directory / "recovery.json", operator)
-    state = json.loads(journal.read_text())
     plan = deployment.load(state["target"])
     tgt = target_api.Target(state["target"], operator["targets"][state["target"]], plan)
     try:
