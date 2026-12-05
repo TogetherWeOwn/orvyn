@@ -245,11 +245,16 @@ async fn search_all<'a>(
     query: &Search,
 ) -> Vec<(&'a Indexer, Result<(Vec<FeedItem>, u64)>)> {
     let http = outbound::Client::new(env, settings);
-    stream::iter(settings.indexers.iter().filter(|indexer| indexer.enabled))
-        .map(|indexer| async move { (indexer, search(http, indexer, query).await) })
-        .buffered(3)
+    let enabled = settings.indexers.iter().filter(|indexer| indexer.enabled);
+    let mut results: Vec<_> = stream::iter(enabled.enumerate())
+        .map(|(position, indexer)| async move {
+            (position, (indexer, search(http, indexer, query).await))
+        })
+        .buffer_unordered(3)
         .collect()
-        .await
+        .await;
+    results.sort_unstable_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 async fn download(
