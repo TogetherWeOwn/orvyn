@@ -10,7 +10,7 @@ use worker::{wasm_bindgen::JsValue, Env, Method, Request, Result, State};
 use crate::{
     api::{self, Grab},
     config::{self, WebhookEvent},
-    db::{Db, Job, JobFilters, Journal, QueueSort, Upload, QUEUE_ORDER},
+    db::{Db, Job, JobFilters, QueueSort, Upload, QUEUE_ORDER},
     error, integrations, media_duplicates,
     meter::{route_io, Binding},
     notifications::{
@@ -21,7 +21,6 @@ use crate::{
     runtime::{LaunchFailure, Workflow},
     staging::{self, index_key},
 };
-use nzb_storage::CleanupJournal;
 
 pub const ID_PREFIX: &str = "job-";
 const COMMAND_PATH: &str = "/commands";
@@ -164,6 +163,7 @@ const SETTLE_FAST_MS: u64 = 2_000;
 /// Staged objects removed per cleanup pass, and how many are removed at once.
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
+const OUTPUT_S3_DELETE_CONCURRENCY: usize = 4;
 
 enum WorkflowSyncFailure {
     Launch(LaunchFailure),
@@ -1380,7 +1380,6 @@ impl QueueCoordinator {
             }
         }
         let store = R2Store(self.env.bucket("STAGING")?);
-        let journal = Journal { db, job_id: id };
         let page = || async {
             db.sql(
                 "SELECT object_key, upload_id FROM staging_uploads WHERE job_id = ?
@@ -1409,24 +1408,33 @@ impl QueueCoordinator {
                 // A drained slice may have recorded an upload ID for a row in this page.
                 uploads = page().await?;
             }
-            futures_util::stream::iter(uploads.into_iter().map(Ok::<_, worker::Error>))
+            // Multipart uploads are aborted one by one; the page's objects are then deleted
+            // in one call and its journal rows forgotten in one statement. Any failure keeps
+            // the whole page journaled so the next tick retries it idempotently.
+            futures_util::stream::iter(uploads.iter().map(Ok::<_, worker::Error>))
                 .try_for_each_concurrent(CLEANUP_CONCURRENCY, |entry| {
-                    let (store, journal) = (&store, &journal);
+                    let store = &store;
                     async move {
-                        if let Some(upload) = entry.upload_id {
+                        if let Some(upload) = &entry.upload_id {
                             store
-                                .abort(&entry.object_key, &upload)
+                                .abort(&entry.object_key, upload)
                                 .await
                                 .map_err(|e| error(e.to_string()))?;
                         }
-                        store.0.delete(&entry.object_key).await?;
-                        journal
-                            .forget(&entry.object_key)
-                            .await
-                            .map_err(|e| error(e.to_string()))
+                        Ok(())
                     }
                 })
                 .await?;
+            let keys: Vec<String> = uploads.into_iter().map(|entry| entry.object_key).collect();
+            let forget = serde_json::to_string(&keys).map_err(|e| error(e.to_string()))?;
+            store.0.delete_multiple(keys).await?;
+            db.sql(
+                "DELETE FROM staging_uploads WHERE job_id = ?1
+                 AND object_key IN (SELECT value FROM json_each(?2))",
+                &[id.into(), forget.into()],
+            )?
+            .run()
+            .await?;
             // A short page was the last one, so the job finishes in this tick rather than
             // waiting for the next one to find the journal empty.
             if !last_page {
@@ -1626,32 +1634,54 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
         } else {
             None
         };
-        for entry in objects {
+        let (mut external, mut local) = (Vec::new(), Vec::new());
+        for entry in &objects {
             let destination = s3
                 .as_ref()
                 .filter(|_| !entry.object_key.starts_with(FAILED_PREFIX));
-            if let Some(upload_id) = entry.upload_id {
+            if let Some(upload_id) = &entry.upload_id {
                 match destination {
-                    Some(store) => store.abort(&entry.object_key, &upload_id).await,
-                    None => r2.abort(&entry.object_key, &upload_id).await,
+                    Some(store) => store.abort(&entry.object_key, upload_id).await,
+                    None => r2.abort(&entry.object_key, upload_id).await,
                 }
                 .map_err(|e| error(e.to_string()))?;
             }
-            if let Some(store) = destination {
-                store
-                    .delete(&entry.object_key)
-                    .await
-                    .map_err(|e| error(e.to_string()))?;
-            } else {
-                r2.0.delete(&entry.object_key).await?;
+            match destination {
+                Some(_) => external.push(entry.object_key.as_str()),
+                None => local.push(entry.object_key.clone()),
             }
-            db.sql(
-                "DELETE FROM final_objects WHERE job_id = ? AND object_key = ?",
-                &[id.into(), entry.object_key.into()],
-            )?
-            .run()
-            .await?;
         }
+        if let Some(store) = s3.as_ref().filter(|_| !external.is_empty()) {
+            use futures_util::{stream, StreamExt};
+            let mut deletes = stream::iter(&external)
+                .map(|key| store.delete(key))
+                .buffer_unordered(OUTPUT_S3_DELETE_CONCURRENCY);
+            // Settle every request before failing so the whole page stays journaled for retry.
+            let mut result = Ok(());
+            while let Some(deleted) = deletes.next().await {
+                result = result.and(deleted);
+            }
+            result.map_err(|e| error(e.to_string()))?;
+        }
+        if !local.is_empty() {
+            r2.0.delete_multiple(local).await?;
+        }
+        let keys: Vec<&str> = objects
+            .iter()
+            .map(|entry| entry.object_key.as_str())
+            .collect();
+        db.sql(
+            "DELETE FROM final_objects WHERE job_id = ?1
+             AND object_key IN (SELECT value FROM json_each(?2))",
+            &[
+                id.into(),
+                serde_json::to_string(&keys)
+                    .map_err(|e| error(e.to_string()))?
+                    .into(),
+            ],
+        )?
+        .run()
+        .await?;
         Ok(false)
     }
 }
