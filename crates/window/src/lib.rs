@@ -1,6 +1,6 @@
 //! Bounded write-back cache for a decoder's logical history window.
 
-use std::{io, sync::Arc};
+use std::{borrow::Cow, io, sync::Arc};
 
 mod history;
 
@@ -28,7 +28,8 @@ pub trait PageStore: Send {
         self.write(second.0, second.1)
     }
 
-    /// Return the requested, aligned history fragments in the supplied order.
+    /// Return the requested history fragments in the supplied order. Each
+    /// buffer may contain several whole fragments.
     fn read_fragments(&mut self, _: &[usize]) -> io::Result<Vec<Vec<u8>>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -673,9 +674,11 @@ impl PagedWindow {
                         None => self.pending_spill.as_mut().expect("resident page"),
                     };
                     resident.shared = true;
-                    let bytes = resident.bytes[start..start + FRAGMENT_BYTES].to_vec();
                     let history = self.history.as_mut().expect("batched history");
-                    history.remember(index, bytes);
+                    history.remember(
+                        index,
+                        Cow::Borrowed(&resident.bytes[start..start + FRAGMENT_BYTES]),
+                    );
                     history.pin(index);
                 }
                 Source::Resident => {}
@@ -761,16 +764,30 @@ impl PagedWindow {
         if indices.is_empty() {
             return Ok(());
         }
-        let bytes = self.store.read_fragments(indices)?;
-        if bytes.len() != indices.len() || bytes.iter().any(|piece| piece.len() != FRAGMENT_BYTES) {
+        let buffers = self.store.read_fragments(indices)?;
+        if buffers.iter().map(Vec::len).sum::<usize>() != indices.len() * FRAGMENT_BYTES
+            || buffers
+                .iter()
+                .any(|buffer| !buffer.len().is_multiple_of(FRAGMENT_BYTES))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "short dictionary fragment",
             ));
         }
         let history = self.history.as_mut().expect("batched history");
-        for (&index, bytes) in indices.iter().zip(bytes) {
-            history.remember(index, bytes);
+        let mut indices = indices.iter().copied();
+        for buffer in buffers {
+            if buffer.len() == FRAGMENT_BYTES {
+                history.remember(indices.next().expect("fragment index"), Cow::Owned(buffer));
+                continue;
+            }
+            for bytes in buffer.as_chunks::<FRAGMENT_BYTES>().0 {
+                history.remember(
+                    indices.next().expect("fragment index"),
+                    Cow::Borrowed(bytes),
+                );
+            }
         }
         Ok(())
     }
@@ -1257,17 +1274,15 @@ mod tests {
 
             fn read_fragments(&mut self, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
                 self.batches.fetch_add(1, Ordering::Relaxed);
-                Ok(indices
-                    .iter()
-                    .map(|index| {
-                        let offset = index * FRAGMENT_BYTES;
-                        let mut fragment = vec![0; FRAGMENT_BYTES];
-                        if offset.is_multiple_of(PAGE_BYTES) {
-                            fragment[0] = self.pages[&(offset / PAGE_BYTES)];
-                        }
-                        fragment
-                    })
-                    .collect())
+                let mut packed = vec![0; indices.len() * FRAGMENT_BYTES];
+                let (fragments, _) = packed.as_chunks_mut::<FRAGMENT_BYTES>();
+                for (&index, fragment) in indices.iter().zip(fragments) {
+                    let offset = index * FRAGMENT_BYTES;
+                    if offset.is_multiple_of(PAGE_BYTES) {
+                        fragment[0] = self.pages[&(offset / PAGE_BYTES)];
+                    }
+                }
+                Ok(vec![packed])
             }
         }
 
