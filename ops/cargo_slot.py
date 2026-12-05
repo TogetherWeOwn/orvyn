@@ -220,9 +220,14 @@ def install_shim():
 {SHIM_MARK}: installed by ops/cargo_slot.py install-shim.
 # Inside a checkout that carries ops/cargo_slot.py, run cargo through a shared build-directory slot.
 # Everywhere else, and for nested calls that already have a slot, run the next cargo on PATH unchanged.
-self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-real=$(PATH=$(printf %s "$PATH" | tr ':' '\\n' | grep -vxF "$self_dir" | paste -sd: -) command -v cargo)
-case $real in ""|"$self_dir/cargo") echo "cargo-slot shim: no other cargo on PATH" >&2; exit 127;; esac
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+real=
+old_ifs=$IFS; IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] && [ -x "$dir/cargo" ] && ! [ "$dir" -ef "$self_dir" ] && ! [ "$dir/cargo" -ef "$self_dir/cargo" ] && {{ real=$dir/cargo; break; }}
+done
+IFS=$old_ifs
+[ -n "$real" ] || {{ echo "cargo-slot shim: no other cargo on PATH" >&2; exit 127; }}
 if [ -z "${{CARGO_BUILD_BUILD_DIR:-}}" ] && [ "${{CARGO_SLOT_DISABLE:-}}" != 1 ]; then
   d=$PWD
   while [ "$d" != / ]; do

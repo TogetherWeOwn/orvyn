@@ -274,7 +274,7 @@ def main():
     if not os.environ.get("CARGO_BUILD_BUILD_DIR"):
         # Build in a shared slot instead of a per-worktree target/; see ops/cargo_slot.py.
         slot = [sys.executable, str(ROOT / "ops" / "cargo_slot.py"), "run", "--"]
-        os.execv(sys.executable, [*slot, sys.executable, *sys.argv])
+        os.execv(sys.executable, [*slot, sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     started = time.monotonic()
     head = git("rev-parse", "HEAD").strip().decode()
     if args.hook:
