@@ -251,8 +251,14 @@ async function probeCounts(url, directory) {
 }
 
 async function verifyCounts(path, failuresPath) {
-  const { data } = JSON.parse(await readFile(path, "utf8"));
-  assert.deepEqual(data, [
+  const rows = async (file) => {
+    const { data } = JSON.parse(await readFile(file, "utf8"));
+    // The SQL API serializes UInt64 totals as JSON strings.
+    return data.map((row) => ({
+      ...row, requests: typeof row.requests === "string" ? Number(row.requests) : row.requests,
+    }));
+  };
+  assert.deepEqual(await rows(path), [
     { operation: "/articles", status: 200, requests: 1 },
     { operation: "/articles", status: 409, requests: 1 },
     { operation: "/articles", status: 423, requests: 1 },
@@ -262,8 +268,7 @@ async function verifyCounts(path, failuresPath) {
     { operation: "/provider", status: 200, requests: 3 },
     { operation: "unknown", status: 404, requests: 1 },
   ]);
-  const failures = JSON.parse(await readFile(failuresPath, "utf8"));
-  assert.deepEqual(failures.data, [{ operation: "articles", status: 502, requests: 1 }]);
+  assert.deepEqual(await rows(failuresPath), [{ operation: "articles", status: 502, requests: 1 }]);
   console.log("Verified weighted ProviderConnections counts and legacy failure counts");
 }
 
