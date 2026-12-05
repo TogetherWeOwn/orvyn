@@ -182,6 +182,15 @@ pub struct QueueControls {
 }
 
 #[derive(Deserialize)]
+pub struct StatusControls {
+    pub paused: u8,
+    pub pause_until: Option<u64>,
+    pub speed_limit: Option<i64>,
+    pub post_processing_paused: u8,
+    pub quota_enabled: u8,
+}
+
+#[derive(Deserialize)]
 struct JobCount {
     total: u64,
 }
@@ -411,6 +420,18 @@ impl Db {
         self.prepare("SELECT * FROM jobs WHERE running = 1")
             .first(None)
             .await
+    }
+
+    pub async fn status_controls(&self) -> Result<StatusControls> {
+        self.prepare(
+            "SELECT paused AND (pause_until IS NULL OR pause_until > unixepoch()) AS paused,
+                    CASE WHEN paused = 1 AND pause_until > unixepoch() THEN pause_until END AS pause_until,
+                    speed_limit, post_processing_paused, quota_enabled
+             FROM queue_control WHERE id = 1",
+        )
+        .first(None)
+        .await?
+        .ok_or_else(|| crate::error("missing queue controls"))
     }
 
     pub async fn paused(&self) -> Result<bool> {
