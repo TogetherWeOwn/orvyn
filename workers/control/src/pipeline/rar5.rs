@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use worker::{Env, FixedLengthStream, Method, Request, RequestInit, Response, Result, State};
 
 use super::{
-    direct, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase, Pipeline,
-    WorkflowStep,
+    direct, manifest_key, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase,
+    Pipeline, WorkflowStep, MAX_MANIFEST,
 };
 use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 
@@ -571,6 +571,33 @@ async fn request_slice(env: &Env, request: SliceRequest, route: &str) -> Result<
     Ok(response)
 }
 
+/// A scope whose journaled state says its dictionary lives in the runner's own SQLite never
+/// created a shard object, so cleanup can skip the shard deletes. Anything else, including a
+/// missing, oversized, unreadable or corrupt state and any R2 error, keeps the full discard.
+async fn local_dictionary_scope(env: &Env, scope: &str) -> bool {
+    read_local_dictionary(env, scope).await.unwrap_or(false)
+}
+
+async fn read_local_dictionary(env: &Env, scope: &str) -> Result<bool> {
+    let Some(object) = env
+        .bucket("STAGING")?
+        .get(manifest_key(&state_scope(scope)))
+        .execute()
+        .await?
+    else {
+        return Ok(false);
+    };
+    if object.size() > MAX_MANIFEST as u64 {
+        return Ok(false);
+    }
+    let bytes = object
+        .body()
+        .ok_or_else(|| error("missing RAR5 state body"))?
+        .bytes()
+        .await?;
+    Ok(serde_json::from_slice::<Checkpoint>(&bytes).is_ok_and(|state| state.local_dictionary))
+}
+
 pub(crate) async fn extract_rar5_slice(
     env: &Env,
     state: &State,
@@ -593,7 +620,9 @@ pub(crate) async fn extract_rar5_slice(
         let storage = state.storage();
         storage.delete_all().await?;
         storage.delete_alarm().await?;
-        CheckpointPool::discard_all(env, &request.scope).await?;
+        if !local_dictionary_scope(env, &request.scope).await {
+            CheckpointPool::discard_all(env, &request.scope).await?;
+        }
         return Response::empty();
     }
     let pipeline = Pipeline {
