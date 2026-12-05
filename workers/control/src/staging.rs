@@ -121,17 +121,11 @@ pub(crate) async fn finish(
     }
 }
 
-pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
+pub(crate) async fn sweep(env: &Env, db: &Db, scheduled_at: u64) -> Result<()> {
     let cutoff = scheduled_at.saturating_sub(ORPHAN_AGE_MS);
-    let db = Db::new(env)?;
     let staging = env.bucket("STAGING")?;
     // Benchmark uploads never hold back the rest of the sweep.
-    if crate::benchmarks::abort_interrupted(env, &db, cutoff)
-        .await
-        .is_err()
-    {
-        worker::console_warn!("Could not clean interrupted benchmark uploads");
-    }
+    let benchmark_cleanup = crate::benchmarks::abort_interrupted(env, db, cutoff).await;
     for prefix in [ARTIFACT_PREFIX, INDEX_PREFIX, BENCHMARK_PREFIX] {
         let mut cursor = None;
         loop {
@@ -150,7 +144,7 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
                 .iter()
                 .filter_map(|key| grab_index_owner(key).or_else(|| staging_owner(key)))
                 .collect();
-            let jobs = sweep_owners(&db, ids).await?;
+            let jobs = sweep_owners(db, ids).await?;
             expired.retain(|key| {
                 if let Some(id) = grab_index_owner(key) {
                     return jobs.get(id).and_then(|job| job.grab_index.as_deref())
@@ -169,7 +163,7 @@ pub(crate) async fn sweep(env: &Env, scheduled_at: u64) -> Result<()> {
             }
         }
     }
-    Ok(())
+    benchmark_cleanup
 }
 
 #[derive(Deserialize)]

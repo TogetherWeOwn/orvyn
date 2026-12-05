@@ -131,6 +131,8 @@ struct Event<'a> {
     commit: Option<&'a str>,
     duration_ms: u64,
     error_class: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_tasks: Option<&'a [&'static str]>,
     status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     rss_claim_attempted: Option<bool>,
@@ -210,6 +212,7 @@ mod tests {
             commit: None,
             duration_ms: 87,
             error_class: error_class(403),
+            failed_tasks: None,
             status: 403,
             rss_claim_attempted: None,
             connection_peak: None,
@@ -264,6 +267,7 @@ mod tests {
             commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
             duration_ms: 12,
             error_class: None,
+            failed_tasks: None,
             status: 200,
             rss_claim_attempted: None,
             connection_peak: None,
@@ -305,6 +309,7 @@ mod tests {
             commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
             duration_ms: 0,
             error_class: None,
+            failed_tasks: None,
             status: 200,
             rss_claim_attempted: None,
             connection_peak: None,

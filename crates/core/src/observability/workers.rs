@@ -145,6 +145,13 @@ impl Observation {
         self.emit(0, None, self.job_ref.as_ref(), None);
     }
 
+    pub fn finish_with_failed_tasks(&self, failed_tasks: &[&'static str]) {
+        let status = if failed_tasks.is_empty() { 200 } else { 500 };
+        let mut event = self.event(status, error_class(status), self.job_ref.as_ref(), None);
+        event.failed_tasks = Some(failed_tasks);
+        log(&event);
+    }
+
     pub fn with_reference(&self, response: Response) -> Result<Response> {
         // Responses forwarded from another Worker can have immutable headers.
         let headers = response.headers().clone();
@@ -191,6 +198,7 @@ impl Observation {
             commit: option_env!("GITHUB_SHA").filter(|sha| super::hex(sha, 40)),
             duration_ms: now().saturating_sub(self.started),
             error_class,
+            failed_tasks: None,
             status,
             rss_claim_attempted: self.rss_claim_attempted.get(),
             connection_peak: connections.map(|(_, peak, _)| peak),
