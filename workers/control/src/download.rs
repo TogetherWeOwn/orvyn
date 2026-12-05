@@ -1039,20 +1039,27 @@ impl ProviderConnections {
                             failure("Provider connection capacity is busy", 429)
                         }
                         Err(err) => {
+                            let secure_session_failed = "Could not establish a secure NNTP session";
+                            let (message, class) = match &err {
+                                ConnectError::Nntp(NntpError::Authentication(_)) => (
+                                    "Provider rejected the saved credentials",
+                                    "provider_test_authentication",
+                                ),
+                                ConnectError::Nntp(NntpError::ServerConnectionLimit(_)) => (
+                                    "Provider reported its connection limit",
+                                    "provider_test_connection_limit",
+                                ),
+                                ConnectError::Proxy(nzb_transport::Socks5Error::Tls) => {
+                                    (secure_session_failed, "provider_test_tls")
+                                }
+                                _ => (secure_session_failed, "provider_test_connection"),
+                            };
                             let reason = match err {
                                 ConnectError::Nntp(reason) => reason,
                                 _ => NntpError::Closed,
                             };
                             keys.record(&storage, &server.policy, Some(&reason)).await?;
-                            let message = match reason {
-                                NntpError::Authentication(_) => {
-                                    "Provider rejected the saved credentials"
-                                }
-                                NntpError::ServerConnectionLimit(_) => {
-                                    "Provider reported its connection limit"
-                                }
-                                _ => "Could not establish a secure NNTP session",
-                            };
+                            observability::deployed_failure(&self.env, 502, class);
                             failure(message, 502)
                         }
                     }

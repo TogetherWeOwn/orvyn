@@ -1119,6 +1119,13 @@ settings control the log threshold, API request logging and credential warnings
 after Cloudflare Access. Provider tests share the same connection cap as
 downloads. For a transfer measurement use the Message-ID of a known small
 article on a saved provider. A test reads at most 2 MiB and retains no article.
+For a saved-provider connection failure, search Workers Logs by the API
+response's `X-Request-ID` and service `provider_connections`. The extra event
+classifies credential rejection (`provider_test_authentication`), a provider
+connection limit (`provider_test_connection_limit`), an identified TLS handshake
+failure (`provider_test_tls`), or another connection failure
+(`provider_test_connection`). The last class includes native socket failures
+where the runtime groups TCP and TLS errors together.
 
 An optional `RELEASE_AVAILABLE_VERSION` Worker variable advertises an approved
 stable version as three decimal components. The dashboard compares it with the
