@@ -56,11 +56,49 @@ impl StoredPart {
     }
 }
 
+/// Catalog ranges read while a budget is set. Ordering the volumes of a set and
+/// then opening them parse the same head and tail ranges, but the cache holds
+/// one range. The first ranges stay so the second, in-order pass finds them.
+#[derive(Default)]
+struct Memo {
+    ranges: Vec<CachedRange>,
+    bytes: usize,
+}
+
+impl Memo {
+    const MAX_RANGES: usize = 64;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    fn get(&self, volume: usize, offset: u64, length: usize) -> Option<&CachedRange> {
+        self.ranges.iter().find(|range| {
+            range.volume == volume && range.offset == offset && range.bytes.len() == length
+        })
+    }
+
+    /// Only a complete range is remembered; a failed or short read never is.
+    fn insert(&mut self, range: &CachedRange) {
+        if self.ranges.len() < Self::MAX_RANGES
+            && self.bytes + range.bytes.len() <= Self::MAX_BYTES
+            && self
+                .get(range.volume, range.offset, range.bytes.len())
+                .is_none()
+        {
+            self.bytes += range.bytes.len();
+            self.ranges.push(CachedRange {
+                volume: range.volume,
+                offset: range.offset,
+                bytes: range.bytes.clone(),
+            });
+        }
+    }
+}
+
 struct Cache {
     current: CachedRange,
     ahead: Option<CachedRange>,
     stored: Vec<StoredPart>,
     catalog_budget: Option<(usize, usize)>,
+    memo: Memo,
     packed: bool,
 }
 
@@ -111,10 +149,16 @@ impl Cache {
         }
         let (offset, length) = if self.catalog_budget.is_some() {
             let offset = position / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
-            (
-                offset,
-                (volume_size - offset).min(CATALOG_RANGE_BYTES) as usize,
-            )
+            let length = (volume_size - offset).min(CATALOG_RANGE_BYTES) as usize;
+            if let Some(range) = self.memo.get(volume, offset, length) {
+                self.current = CachedRange {
+                    volume,
+                    offset,
+                    bytes: range.bytes.clone(),
+                };
+                return Ok((position - offset) as usize);
+            }
+            (offset, length)
         } else if self.packed {
             packed_range(position, volume_size)
         } else {
@@ -132,6 +176,9 @@ impl Cache {
             },
             bytes,
         );
+        if self.catalog_budget.is_some() {
+            self.memo.insert(&self.current);
+        }
         Ok((position - offset) as usize)
     }
 }
@@ -176,6 +223,7 @@ impl Reader {
                     ahead: None,
                     stored: Vec::new(),
                     catalog_budget: None,
+                    memo: Memo::default(),
                     packed: false,
                 })),
             }),
@@ -213,6 +261,9 @@ impl Reader {
             .cache
             .lock()
             .map_err(|_| io::Error::other("archive range cache poisoned"))?;
+        if budget.is_none() {
+            cache.memo = Memo::default();
+        }
         Ok(std::mem::replace(&mut cache.catalog_budget, budget))
     }
 
@@ -344,4 +395,192 @@ fn catalog_limit() -> io::Error {
         io::ErrorKind::InvalidData,
         "RAR catalog exceeds metadata limit",
     )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use futures_executor::block_on;
+    use futures_util::StreamExt;
+
+    use super::*;
+    use crate::bridge;
+
+    const VOLUME: u64 = 200 * 1024;
+    const HEAD: (u64, usize) = (0, CATALOG_RANGE_BYTES as usize);
+    // The last 8 KiB of a volume.
+    const TAIL: (u64, usize) = (3 * CATALOG_RANGE_BYTES, 8 * 1024);
+
+    type Fetch = (usize, u64, usize);
+
+    fn content(volume: usize, offset: u64, length: usize) -> Vec<u8> {
+        (offset..offset + length as u64)
+            .map(|at| (at as usize).wrapping_mul(31).wrapping_add(volume) as u8)
+            .collect()
+    }
+
+    /// Run `body` as the decoder and answer its range reads. `answer` returns
+    /// `None` to serve the true bytes.
+    fn serve(
+        volumes: usize,
+        body: impl FnOnce(Reader) -> io::Result<()> + Send + 'static,
+        mut answer: impl FnMut(&Fetch, usize) -> Option<io::Result<Vec<u8>>>,
+    ) -> Vec<Fetch> {
+        let mut events = bridge::start(move |bridge| {
+            let reader = Reader::new(bridge, &vec![VOLUME; volumes])?;
+            body(reader).map_err(Error::Io)
+        })
+        .unwrap();
+        let mut reads = Vec::new();
+        block_on(async {
+            loop {
+                match events.next().await {
+                    Some(Event::Read(volume, offset, length, reply)) => {
+                        let read = (volume, offset, length);
+                        let reply_with = answer(&read, reads.len())
+                            .unwrap_or_else(|| Ok(content(volume, offset, length)));
+                        reads.push(read);
+                        let _ = reply.send(reply_with);
+                    }
+                    Some(Event::Done(result)) => break result.unwrap(),
+                    _ => panic!("unexpected decoder event"),
+                }
+            }
+        });
+        reads
+    }
+
+    fn read_at(volume: &Reader, offset: u64) -> io::Result<u8> {
+        let mut volume = volume.clone();
+        volume.seek(SeekFrom::Start(offset))?;
+        let mut byte = [0];
+        volume.read_exact(&mut byte)?;
+        Ok(byte[0])
+    }
+
+    fn expect_at(index: usize, offset: u64) -> u8 {
+        content(index, offset, 1)[0]
+    }
+
+    /// Read the first and last bytes of every volume, as a parser does.
+    fn walk(reader: &Reader) -> io::Result<()> {
+        for (index, volume) in reader.volumes().enumerate() {
+            assert_eq!(read_at(&volume, 0)?, expect_at(index, 0));
+            let last = VOLUME - 1;
+            assert_eq!(read_at(&volume, last)?, expect_at(index, last));
+        }
+        Ok(())
+    }
+
+    fn budget() -> Option<(usize, usize)> {
+        Some((1 << 16, 1 << 24))
+    }
+
+    #[test]
+    fn memo_bounds_fit_the_catalog_range() {
+        assert_eq!(Memo::MAX_RANGES as u64 * CATALOG_RANGE_BYTES, 4 << 20);
+        assert_eq!(Memo::MAX_BYTES, 4 << 20);
+    }
+
+    #[test]
+    fn second_catalog_pass_reuses_ranges_and_replacing_the_budget_keeps_them() {
+        let reads = serve(
+            2,
+            |reader| {
+                reader.set_catalog_budget(budget())?;
+                walk(&reader)?;
+                // Replacing the budget starts the second pass with the memo intact.
+                reader.set_catalog_budget(budget())?;
+                walk(&reader)?;
+                walk(&reader)?;
+                // Dropping the budget ends the catalog phase and forgets the ranges.
+                reader.set_catalog_budget(None)?;
+                reader.set_catalog_budget(budget())?;
+                walk(&reader)
+            },
+            |_, _| None,
+        );
+        let ranges = |volume| [(volume, HEAD.0, HEAD.1), (volume, TAIL.0, TAIL.1)];
+        let once: Vec<_> = (0..2).flat_map(ranges).collect();
+        assert_eq!(reads, [once.clone(), once].concat());
+    }
+
+    #[test]
+    fn ranges_are_not_remembered_without_a_budget() {
+        let reads = serve(
+            2,
+            |reader| {
+                let volumes: Vec<_> = reader.volumes().collect();
+                for _ in 0..2 {
+                    read_at(&volumes[0], 0)?;
+                    read_at(&volumes[1], 0)?;
+                }
+                Ok(())
+            },
+            |_, _| None,
+        );
+        // Whole-volume reads of the non-catalog path, one per alternation.
+        assert_eq!(reads.len(), 4, "{reads:?}");
+        assert!(reads
+            .iter()
+            .all(|&(_, _, length)| length == VOLUME as usize));
+    }
+
+    #[test]
+    fn failed_and_short_reads_are_never_remembered() {
+        let reads = serve(
+            2,
+            |reader| {
+                reader.set_catalog_budget(budget())?;
+                let volumes: Vec<_> = reader.volumes().collect();
+                // The store fails the first attempt at volume 0's head.
+                assert!(read_at(&volumes[0], 0).is_err());
+                // It serves volume 1's head one byte short.
+                let short = read_at(&volumes[1], 0).unwrap_err();
+                assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
+                // Each retry reaches the store and then succeeds.
+                assert_eq!(read_at(&volumes[0], 0)?, expect_at(0, 0));
+                assert_eq!(read_at(&volumes[1], 0)?, expect_at(1, 0));
+                // Only the complete retries are remembered.
+                assert_eq!(read_at(&volumes[1], VOLUME - 1)?, expect_at(1, VOLUME - 1));
+                assert_eq!(read_at(&volumes[0], 0)?, expect_at(0, 0));
+                assert_eq!(read_at(&volumes[1], 0)?, expect_at(1, 0));
+                Ok(())
+            },
+            |read, count| match count {
+                0 => Some(Err(io::Error::other("store unavailable"))),
+                1 => Some(Ok(content(read.0, read.1, read.2 - 1))),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            reads,
+            [
+                (0, HEAD.0, HEAD.1),
+                (1, HEAD.0, HEAD.1),
+                (0, HEAD.0, HEAD.1),
+                (1, HEAD.0, HEAD.1),
+                (1, TAIL.0, TAIL.1),
+            ]
+        );
+    }
+
+    #[test]
+    fn memo_keeps_the_first_sixty_four_ranges() {
+        const VOLUMES: usize = 40;
+        let reads = serve(
+            VOLUMES,
+            |reader| {
+                reader.set_catalog_budget(budget())?;
+                walk(&reader)?;
+                walk(&reader)
+            },
+            |_, _| None,
+        );
+        // Volumes 0..32 hold the 64 remembered ranges. The rest are read twice.
+        assert_eq!(reads.len(), 2 * VOLUMES + 2 * (VOLUMES - 32), "{reads:?}");
+        assert_eq!(
+            reads[2 * VOLUMES..2 * VOLUMES + 2],
+            reads[2 * 32..2 * 32 + 2]
+        );
+    }
 }
