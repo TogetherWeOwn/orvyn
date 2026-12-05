@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::{wasm_bindgen::JsValue, Env, Result};
@@ -77,6 +79,29 @@ pub async fn scan(
         list = list.cursor(cursor);
     }
     let listed = list.execute().await?;
+    let candidates: Vec<_> = listed
+        .objects()
+        .into_iter()
+        .filter_map(|object| {
+            let key = object.key();
+            let lower = key.to_ascii_lowercase();
+            if object.size() > MAX_INDEX as u64
+                || ![".nzb", ".nzb.gz", ".nzb.bz2"]
+                    .iter()
+                    .any(|suffix| lower.ends_with(suffix))
+            {
+                return None;
+            }
+            let version = object.version();
+            let mut digest = Sha256::new();
+            digest.update(key.as_bytes());
+            digest.update([0]);
+            digest.update(version.as_bytes());
+            let id = source_job_id("r2-inbox", &digest.finalize());
+            Some((key, version, id))
+        })
+        .collect();
+    let seen = seen_ids(db, candidates.iter().map(|(_, _, id)| id.as_str())).await?;
     let category = if inbox.category.is_empty() {
         "default"
     } else {
@@ -86,38 +111,14 @@ pub async fn scan(
         .category_rules
         .get(category)
         .map_or(0, |rule| rule.priority);
-    for object in listed.objects() {
-        let key = object.key();
-        let lower = key.to_ascii_lowercase();
-        if object.size() > MAX_INDEX as u64
-            || ![".nzb", ".nzb.gz", ".nzb.bz2"]
-                .iter()
-                .any(|suffix| lower.ends_with(suffix))
-        {
-            continue;
-        }
-        let mut digest = Sha256::new();
-        digest.update(key.as_bytes());
-        digest.update([0]);
-        digest.update(object.version().as_bytes());
-        let id = source_job_id("r2-inbox", &digest.finalize());
-        if db
-            .sql(
-                "SELECT id FROM jobs WHERE id = ?1
-                  AND NOT (state = 'deleted' AND phase = 'Intake failed' AND cleanup = 0)
-                 UNION ALL SELECT id FROM inbox_ignored WHERE id = ?1 LIMIT 1",
-                &[id.as_str().into()],
-            )?
-            .first::<String>(Some("id"))
-            .await?
-            .is_some()
-        {
+    for (key, version, id) in candidates {
+        if seen.contains(&id) {
             continue;
         }
         let Some(current) = bucket.get(&key).execute().await? else {
             continue;
         };
-        if current.version() != object.version() {
+        if current.version() != version {
             continue;
         }
         let Some(body) = current.body() else {
@@ -178,6 +179,32 @@ pub async fn scan(
     .run()
     .await?;
     Ok(Some(more))
+}
+
+async fn seen_ids<'a>(db: &Db, ids: impl Iterator<Item = &'a str>) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct Seen {
+        id: String,
+    }
+
+    let ids: Vec<_> = ids.collect();
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ids = serde_json::to_string(&ids)?;
+    let rows = db
+        .sql(
+            "WITH candidates AS (SELECT value FROM json_each(?1))
+             SELECT id FROM jobs WHERE id IN (SELECT value FROM candidates)
+               AND NOT (state = 'deleted' AND phase = 'Intake failed' AND cleanup = 0)
+             UNION ALL
+             SELECT id FROM inbox_ignored WHERE id IN (SELECT value FROM candidates)",
+            &[ids.into()],
+        )?
+        .all()
+        .await?
+        .results::<Seen>()?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
 }
 
 async fn ignore(db: &Db, id: &str) -> Result<()> {

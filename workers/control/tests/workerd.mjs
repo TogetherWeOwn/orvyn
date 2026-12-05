@@ -972,6 +972,7 @@ export class QueueCoordinator extends Coordinator {
           if (sql.includes("SELECT item FROM feed_items")) feedQueries.push("lookup");
           if (sql.includes("RETURNING retry_after")) feedQueries.push("reservation");
           if (sql.includes("DELETE FROM feed_items WHERE seen")) feedQueries.push("prune");
+          if (/SELECT id FROM inbox_ignored/i.test(sql)) console.log("inbox lookup fixture");
           const statement = target.prepare(sql);
           if (!report) return statement;
           const selection = sql.startsWith("SELECT id, publication_destination") ||
@@ -1140,6 +1141,7 @@ const logCanaries = [
 const observations = [];
 const composeProbeErrors = [];
 const historyReads = [];
+let inboxLookups = 0;
 let secretLogged = false;
 let dashboardAssetBindingFailed = false;
 const rumToken = "0".repeat(31) + "f";
@@ -1150,6 +1152,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     dashboardAssetBindingFailed ||= message.includes("Dashboard asset binding failed");
     if (/\bref: '[\da-f-]/i.test(message) || /\bref: '[jr]-/.test(message)) observations.push(message);
     if (message.includes("R2 compose probe cleanup failed")) composeProbeErrors.push(message);
+    if (message.includes("inbox lookup fixture")) inboxLookups += 1;
   },
   workers: [
     {
@@ -3321,17 +3324,37 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   });
   automation.inbox = { prefix: "inbox/fixture/", minutes: 30, category: "movies" };
   automation.category_rules.movies.priority = -2;
-  // Ensure intake has to cross an R2 cursor before reaching the valid NZB.
+  // The first page has no NZB candidates. All 12 objects on the second page do.
   const inboxKey = "inbox/fixture/watched.nzb";
   const fillerKeys = Array.from({ length: 12 }, (_, i) => `inbox/fixture/ignored-${i}.txt`);
   await Promise.all(fillerKeys.map((name) => staging.put(name, "not a NZB")));
-  const inboxObject = await staging.put(inboxKey, index(["plain"]));
-  const inboxVersion = createHash("sha256").update(inboxKey).update("\0").update(inboxObject.version).digest();
-  const inboxId = "job-" + createHash("sha256").update("r2-inbox").update(inboxVersion)
-    .digest().subarray(0, 16).toString("base64url");
+  const putInbox = async (key, body) => {
+    const { version } = await staging.put(key, body);
+    const digest = createHash("sha256").update(key).update("\0").update(version).digest();
+    return "job-" + createHash("sha256").update("r2-inbox").update(digest)
+      .digest().subarray(0, 16).toString("base64url");
+  };
+  const inboxId = await putInbox(inboxKey, index(["plain"]));
+  const brokenKey = "inbox/fixture/malformed.nzb.gz";
+  const brokenId = await putInbox(brokenKey, "not gzip");
+  const invalidKey = "inbox/fixture/malformed.nzb";
+  const invalidId = await putInbox(invalidKey, "<invalid>");
+  const seenKeys = Array.from({ length: 9 }, (_, i) => `inbox/fixture/seen-${i}.nzb`);
+  const seenIds = await Promise.all(seenKeys.map((key) => putInbox(key, index(["plain"]))));
+  for (const [i, id] of seenIds.entries()) {
+    // Both an ordinary deleted job and an ignored version must be skipped.
+    await (i % 2 === 0
+      ? db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden) VALUES (?, 'Seen inbox item', 'movies', -2, 1, 'deleted', 'Deleted', 1)")
+      : db.prepare("INSERT INTO inbox_ignored (id) VALUES (?)")).bind(id).run();
+  }
   await db.prepare("UPDATE inbox_scan SET prefix = ?, next_scan = unixepoch() + 900").bind(automation.inbox.prefix).run();
   const utc = new Date();
-  await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
+  const scheduleMinute = Math.floor(+utc / 60_000);
+  // Settings writes can wake the coordinator. Keep the action consumed through setup.
+  await db.batch([
+    db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900"),
+    db.prepare("UPDATE queue_control SET scheduled_minute = ?").bind(scheduleMinute),
+  ]);
   automation.scheduled_actions = [{
     action: "poll_feeds", enabled: true,
     minute: utc.getUTCHours() * 60 + utc.getUTCMinutes(), days: [utc.getUTCDay()],
@@ -3353,9 +3376,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const manual = (await feedAction("grab", { id: advanced.entries[3].id })).nzo_ids[0];
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(manual).first()).state, "paused");
 
-  await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
-    .bind(Math.floor(+utc / 60_000), Math.floor(+utc / 60_000) - 1).run();
   const episodesBefore = feedRequests.filter((path) => path === "/episodes.xml").length;
+  await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
+    .bind(scheduleMinute, scheduleMinute - 1).run();
   await wakeBurst();
   const automatic = await until(async () => {
     const { results } = await db.prepare("SELECT id, name, state FROM jobs WHERE name IN ('Named episode','Global episode') ORDER BY name").all();
@@ -3388,16 +3411,48 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden) VALUES (?, 'Failed inbox intake', 'movies', -2, 1, 'deleted', 'Intake failed', 1)")
     .bind(inboxId).run();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(savedAutomation) });
-  await api("/api/inbox/scan", { method: "POST" });
-  const inboxJob = await until(() => db.prepare("SELECT id, state, category FROM jobs WHERE name = 'watched'").first());
-  assert.deepEqual([inboxJob.id, inboxJob.state, inboxJob.category], [inboxId, "paused", "movies"]);
-  await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0").first("next_scan")) > Date.now() / 1000);
-  await api("/api/inbox/scan", { method: "POST" });
-  await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0").first("next_scan")) > Date.now() / 1000);
-  assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs WHERE name = 'watched'").first("total"), 1);
+  const inboxScanned = async (expectedLookups) => {
+    await until(async () => (await db.prepare("SELECT next_scan FROM inbox_scan WHERE lease = 0 AND prefix = ?")
+      .bind(savedAutomation.inbox.prefix).first("next_scan")) > Date.now() / 1000);
+    await until(() => inboxLookups >= expectedLookups);
+    assert.equal(inboxLookups, expectedLookups);
+  };
+  const scanInbox = async (expectedLookups) => {
+    await api("/api/inbox/scan", { method: "POST" });
+    await inboxScanned(expectedLookups);
+  };
+  const inboxRows = async () => (await db.prepare(
+    "SELECT id, state, category FROM jobs WHERE name IN ('watched', 'malformed') ORDER BY sequence",
+  ).all()).results;
+  const pausedInbox = (id) => ({ id, state: "paused", category: "movies" });
+  await scanInbox(1);
+  assert.deepEqual(await inboxRows(), [pausedInbox(inboxId)]);
+  const ignoredIds = async () => (await db.prepare("SELECT id FROM inbox_ignored ORDER BY id").all())
+    .results.map(({ id }) => id);
+  const expectedIgnored = [brokenId, invalidId, ...seenIds.filter((_, i) => i % 2 !== 0)].sort();
+  assert.deepEqual(await ignoredIds(), expectedIgnored);
+
+  await scanInbox(2);
+  assert.deepEqual(await inboxRows(), [pausedInbox(inboxId)]);
+  assert.deepEqual(await ignoredIds(), expectedIgnored);
+  const watchedReplacement = await putInbox(inboxKey, index(["paused"]));
+  const malformedReplacement = await putInbox(invalidKey, index(["cancelled"]));
+  await scanInbox(3);
+  assert.deepEqual(await inboxRows(), [inboxId, malformedReplacement, watchedReplacement].map(pausedInbox));
+  assert.deepEqual(await ignoredIds(), expectedIgnored);
   assert.ok(await staging.head(inboxKey));
-  await staging.delete([...fillerKeys, inboxKey]);
-  const intakeJobs = [manual, inboxJob.id, ...automatic.map(({ id }) => id)];
+
+  const { cursor } = await staging.list({ prefix: savedAutomation.inbox.prefix, limit: 12 });
+  assert.ok(cursor);
+  await db.prepare("UPDATE inbox_scan SET cursor = ?").bind(cursor).run();
+  savedAutomation.inbox.prefix = "inbox/changed/";
+  const changedKey = `${savedAutomation.inbox.prefix}watched.nzb`;
+  const changedId = await putInbox(changedKey, index(["plain"]));
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(savedAutomation) });
+  await inboxScanned(4);
+  assert.deepEqual(await inboxRows(), [inboxId, malformedReplacement, watchedReplacement, changedId].map(pausedInbox));
+  await staging.delete([...fillerKeys, ...seenKeys, inboxKey, brokenKey, invalidKey, changedKey]);
+  const intakeJobs = [manual, inboxId, malformedReplacement, watchedReplacement, changedId, ...automatic.map(({ id }) => id)];
   await api(`/api?mode=queue&name=delete&value=${intakeJobs.join(",")}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, inbox: null }) });
   // The coordinator cleans staged indexes asynchronously after queue deletion.
