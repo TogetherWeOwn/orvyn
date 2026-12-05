@@ -13,13 +13,14 @@ const unknownKid = "fixture-unknown-key-id";
 const audience = "access-key-fixture";
 const failureClass = "access_signing_keys_failed";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const rotated = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const rotatedKid = "fixture-rotated-key-id";
 const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid }] };
+const rotatedJwks = { keys: [{ ...rotated.publicKey.export({ format: "jwk" }), kid: rotatedKid }] };
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
-const assertion = (kid) => {
-  const message = `${encode({ alg: "RS256", kid })}.${encode({
-    iss: issuer, aud: audience, exp: Math.floor(Date.now() / 1000) + 600,
-  })}`;
-  return `${message}.${sign("RSA-SHA256", Buffer.from(message), privateKey).toString("base64url")}`;
+const assertion = (kid, key = privateKey, exp = Math.floor(Date.now() / 1000) + 600) => {
+  const message = `${encode({ alg: "RS256", kid })}.${encode({ iss: issuer, aud: audience, exp })}`;
+  return `${message}.${sign("RSA-SHA256", Buffer.from(message), key).toString("base64url")}`;
 };
 const valid = assertion(kid);
 const unknown = assertion(unknownKid);
@@ -46,7 +47,21 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     modules: [{
       type: "ESModule",
       path: fileURLToPath(new URL("fixture.mjs", build)),
-      contents: 'export { default } from "./index.js";',
+      contents: `import Worker from "./index.js";
+let imports = 0;
+const subtle = Object.getPrototypeOf(crypto.subtle);
+const importKey = subtle.importKey;
+subtle.importKey = function (...args) {
+  imports += 1;
+  return importKey.apply(this, args);
+};
+export default class extends Worker {
+  fetch(request) {
+    return new URL(request.url).pathname === "/__imports"
+      ? Response.json({ imports })
+      : super.fetch(request);
+  }
+}`,
     }, ...modules],
     bindings: { APP_BASE_PATH: "/downloads", CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience },
     outboundService(request) {
@@ -110,6 +125,39 @@ try {
   }
   assert.equal(fetches, 5, "successful lookups and ordinary rejections use the warm cache");
   assert.equal(logs.filter((line) => line.includes(failureClass)).length, 4);
+
+  // The imported key is cached per key set, while every token is still fully checked.
+  const imports = async () => (await (await mf.dispatchFetch("http://localhost/__imports")).json()).imports;
+  const status = async (token) => (await mf.dispatchFetch("http://localhost/", {
+    headers: { accept: "text/html", "cf-access-jwt-assertion": token },
+  })).status;
+  const expired = assertion(kid, privateKey, Math.floor(Date.now() / 1000) - 60);
+  const rotatedToken = assertion(rotatedKid, rotated.privateKey);
+  const wrongKey = assertion(kid, rotated.privateKey);
+  for (let index = 0; index < 200; index += 1) {
+    assert.equal(await status(valid), 200);
+  }
+  assert.equal(await imports(), 1, "200 requests with one token import the key once");
+  for (const token of [badSignature, wrongKey, expired, unknown, "malformed-assertion"]) {
+    assert.equal(await status(token), 401);
+  }
+  assert.equal(await imports(), 1, "rejected tokens never import another key");
+  assert.equal(fetches, 5);
+
+  await setTimeout(10_500);
+  reply = () => Response.json(rotatedJwks);
+  assert.equal(await status(rotatedToken), 200, "a rotated kid verifies after the key set refreshes");
+  assert.equal(fetches, 6, "an unknown kid refreshes the key set once the refresh interval passed");
+  for (let index = 0; index < 200; index += 1) {
+    assert.equal(await status(rotatedToken), 200);
+  }
+  assert.equal(await imports(), 2, "the rotated kid imports once");
+  for (const token of [valid, wrongKey, badSignature, expired]) {
+    assert.equal(await status(token), 401, "a kid removed by the refresh is rejected");
+  }
+  assert.equal(await status(rotatedToken), 200);
+  assert.equal(await imports(), 2, "a refreshed key set dropped the cached key");
+  assert.equal(fetches, 6);
   for (const canary of [issuer, kid, unknownKid, valid, unknown, badSignature]) {
     assert.ok(logs.every((line) => !line.includes(canary)), "Access fixture value entered the logs");
   }
