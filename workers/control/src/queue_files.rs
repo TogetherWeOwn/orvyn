@@ -10,7 +10,7 @@ use worker::{wasm_bindgen::JsValue, Env, Response, Result};
 
 use crate::{
     api::{arg, failure, first_arg, valid_id, Params},
-    db::{Db, Job},
+    db::Db,
     error,
     pipeline::{MAX_FILES, MAX_INDEX},
     staging,
@@ -64,20 +64,45 @@ pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response
     if !valid_id(id) {
         return failure("Unknown job", 404);
     }
-    let Some(job) = db
-        .sql("SELECT * FROM jobs WHERE id = ? AND state = 'failed' AND hidden = 0 AND running = 0 AND cleanup = 0", &[id.into()])?
-        .first::<Job>(None)
-        .await?
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum SnapshotRow {
+        Job {
+            grab_index_key: Option<String>,
+            file_order: Option<String>,
+        },
+        Progress {
+            file_id: usize,
+        },
+    }
+    // Keep the retained index fields and completed IDs on the same attempt.
+    // The primary key and file ID range cap progress at MAX_FILES rows.
+    let snapshot = db
+        .sql(
+            "WITH job AS MATERIALIZED (
+                SELECT id, attempt, grab_index_key, file_order
+                FROM jobs WHERE id = ?1 AND state = 'failed' AND hidden = 0 AND running = 0 AND cleanup = 0
+             )
+             SELECT 'job' AS kind, grab_index_key, file_order, NULL AS file_id FROM job
+             UNION ALL
+             SELECT 'progress', NULL, NULL, p.file_id
+             FROM job JOIN job_file_progress p ON p.job_id = job.id AND p.attempt = job.attempt
+             WHERE p.complete = 1 AND p.file_id >= 0 AND p.file_id < ?2
+             ORDER BY kind",
+            &[id.into(), (MAX_FILES as u32).into()],
+        )?
+        .all()
+        .await?;
+    let mut rows = snapshot.results::<SnapshotRow>()?.into_iter();
+    let Some(SnapshotRow::Job {
+        grab_index_key,
+        file_order,
+    }) = rows.next()
     else {
         return failure("No failed job with a retained NZB", 404);
     };
-    let Some(object) = staging::read_index(
-        env,
-        &env.bucket("STAGING")?,
-        id,
-        job.grab_index_key.as_deref(),
-    )
-    .await?
+    let Some(object) =
+        staging::read_index(env, &env.bucket("STAGING")?, id, grab_index_key.as_deref()).await?
     else {
         return failure("The original NZB is unavailable", 404);
     };
@@ -90,19 +115,13 @@ pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response
         .text()
         .await?;
     let index = NzbXmlFiles::parse(&xml).map_err(|_| error("invalid retained NZB"))?;
-    let mut remaining = order(job.file_order.as_deref(), index.file_count())?;
-    #[derive(Deserialize)]
-    struct FinishedFile {
-        file_id: usize,
-    }
-    let finished: BTreeSet<_> = db
-        .sql("SELECT file_id FROM job_file_progress WHERE job_id = ? AND attempt = ? AND complete = 1", &[id.into(), job.attempt.into()])?
-        .all()
-        .await?
-        .results::<FinishedFile>()?
-        .into_iter()
-        .map(|file| file.file_id)
-        .collect();
+    let mut remaining = order(file_order.as_deref(), index.file_count())?;
+    let finished = rows
+        .map(|row| match row {
+            SnapshotRow::Progress { file_id } => Ok(file_id),
+            SnapshotRow::Job { .. } => Err(error("Unexpected job in retry index snapshot")),
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
     let original_count = remaining.len();
     remaining.retain(|file_id| !finished.contains(file_id));
     let selected = if remaining.len() < original_count {
