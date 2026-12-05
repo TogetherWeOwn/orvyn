@@ -309,7 +309,16 @@ function index(ids, password = "") {
 }
 
 parts.set("<nested-child>", ["child.nzb", Buffer.from(index(["nested-leaf"]))]);
-parts.set("<nested-parent>", ["wrapper.zip", storedZip([["container.nzb", index(["nested-child"])]])]);
+const nestedSiblings = [["container.nzb", index(["nested-child"])]];
+for (const name of ["fourth", "second", "third"]) {
+  const article = "nested-" + name;
+  parts.set(`<${article}>`, [`${name}.txt`, empty]);
+  nestedSiblings.push([`${name}.nzb`, index([article])]);
+}
+parts.set("<nested-parent>", ["wrapper.zip", storedZip(nestedSiblings)]);
+parts.set("<nested-malformed>", ["malformed-wrapper.zip", storedZip([
+  nestedSiblings[0], ["invalid.nzb", "<invalid>"], nestedSiblings[2],
+])]);
 parts.set("<nested-duplicate>", ["duplicate-wrapper.zip", storedZip([
   ["a-new.nzb", index(["nested-leaf"])], ["z-existing.nzb", index(["nested-child"])],
 ])]);
@@ -659,6 +668,7 @@ async function compose(request, url) {
   throw new Error(`unexpected composed upload request ${request.method}`);
 }
 
+const nestedReads = new Map();
 const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
@@ -669,6 +679,13 @@ async function outbound(request) {
   }
   if (url.hostname === "sfv-proof.example.net") {
     sfvReads.set(url.pathname.slice(1), await request.json());
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "nested-proof.example.net") {
+    const job = url.pathname.slice(1);
+    const attempts = nestedReads.get(job) ?? [];
+    attempts.push(await request.json());
+    nestedReads.set(job, attempts);
     return new Response(null, { status: 204 });
   }
   if (url.hostname === `${"b".repeat(32)}.r2.cloudflarestorage.com`) return compose(request, url);
@@ -1090,6 +1107,18 @@ export class DownloadPipeline extends Pipeline {
     const { DB, STAGING } = this.env;
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
+    let nested;
+    let failNestedRead = jobName === "NZB wrapper";
+    const db = new Proxy(DB, {
+      get(target, property) {
+        if (property === "prepare") return (sql) => {
+          if (nested && sql.includes("SELECT object_key, upload_id FROM staging_uploads")) nested.opens += 1;
+          return target.prepare(sql);
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+      },
+    });
     let activeReads;
     const trace = async (stepName, callback) => {
       const reads = [];
@@ -1107,6 +1136,18 @@ export class DownloadPipeline extends Pipeline {
     let measuring = false;
     let reads = 0;
     const run = async (name, callback) => {
+      if (jobName === "NZB wrapper" && name === "prepare publication") {
+        nested = { opens: 0, keys: [] };
+        try {
+          return await callback();
+        } finally {
+          const sample = nested;
+          nested = undefined;
+          await fetch("https://nested-proof.example.net/" + event.payload, {
+            method: "POST", body: JSON.stringify(sample),
+          });
+        }
+      }
       if (name.startsWith("publish verified archive ")) return trace(name, callback);
       if (name === "PAR2 verification and repair" && dataKeys.size) {
         measuring = true;
@@ -1152,6 +1193,13 @@ export class DownloadPipeline extends Pipeline {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
         if (property === "get") return (key, options) => {
+          if (nested && options?.range) {
+            nested.keys.push(key);
+            if (failNestedRead && nested.keys.length === 2) {
+              failNestedRead = false;
+              return Promise.reject(new Error("temporary nested NZB range failure"));
+            }
+          }
           if (options?.range) activeReads?.push(key);
           // The verification step's initial PAR2/name probe reads exactly 16 KiB.
           if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
@@ -1168,7 +1216,11 @@ export class DownloadPipeline extends Pipeline {
       },
     });
     const env = new Proxy(this.env, {
-      get(target, property) { return property === "STAGING" ? staging : Reflect.get(target, property); },
+      get(target, property) {
+        if (property === "STAGING") return staging;
+        if (property === "DB" && jobName === "NZB wrapper") return db;
+        return Reflect.get(target, property);
+      },
     });
     return new PipelineRunner().run(event.payload, env, fast(step, run));
   }
@@ -4021,14 +4073,37 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await saveSettings();
   const overlappingSets = await add("Two Direct Unpack archives", ["direct-pause-second", "direct-pause-first"], 0);
   assert.equal((await finished(overlappingSets)).status, "Completed");
+  const malformedNested = await add("Malformed NZB wrapper", ["nested-malformed"], 0);
+  assert.equal((await finished(malformedNested)).status, "Completed");
+  assert.equal(await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_parent = ?").bind(malformedNested).first("count"), 0);
+  const malformedOutput = (await bucket.list({ prefix: `tv/Malformed NZB wrapper-${malformedNested}/` })).objects;
+  const invalid = malformedOutput.find(({ key }) => key.endsWith("/invalid.nzb"));
+  assert.ok(invalid);
+  assert.equal(await (await bucket.get(invalid.key)).text(), "<invalid>");
+
   const nestedParent = await add("NZB wrapper", ["nested-parent"], 0);
   const parentResult = await finished(nestedParent);
-  assert.equal(parentResult.status, "Completed");
-  assert.equal(await db.prepare("SELECT output FROM jobs WHERE id = ?").bind(nestedParent).first("output"), null);
-  const nestedChild = await db.prepare("SELECT id, category FROM jobs WHERE nested_parent = ?").bind(nestedParent).first();
-  assert.equal(nestedChild.category, "tv");
-  assert.equal((await finished(nestedChild.id)).status, "Completed");
-  assert.equal((await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_parent IS NOT NULL").first()).count, 1);
+  assert.equal(parentResult.status, "Completed", parentResult.fail_message);
+  const parent = await db.prepare("SELECT output, attempt FROM jobs WHERE id = ?").bind(nestedParent).first();
+  assert.equal(parent.output, null);
+  const { results: siblings } = await db.prepare(
+    "SELECT id, name, category FROM jobs WHERE nested_parent = ? ORDER BY sequence",
+  ).bind(nestedParent).all();
+  const attempt = Buffer.alloc(4);
+  attempt.writeUInt32LE(parent.attempt);
+  assert.deepEqual(siblings, nestedSiblings.map(([filename, xml], position) => {
+    const ordinal = Buffer.alloc(4);
+    ordinal.writeUInt32LE(position);
+    const digest = createHash("sha256").update("nested-nzb\0").update(nestedParent)
+      .update(attempt).update(ordinal).update(xml).digest();
+    return { id: "job-" + digest.subarray(0, 16).toString("base64url"), name: filename.slice(0, -4), category: "tv" };
+  }));
+  const attempts = await until(() => nestedReads.get(nestedParent)?.length === 2 && nestedReads.get(nestedParent));
+  assert.deepEqual(attempts.map(({ opens, keys }) => [opens, keys.length]), [[1, 2], [1, 4]]);
+  assert.deepEqual(attempts[0].keys, attempts[1].keys.slice(0, 2));
+  assert.equal(new Set(attempts[1].keys.map((key) => key.split("/")[1])).size, 1);
+  for (const child of siblings) assert.equal((await finished(child.id)).status, "Completed");
+  const [nestedChild] = siblings;
   const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}/` })).objects;
   assert.ok(childOutput.some(({ key }) => key.endsWith("/child.nzb")));
   const duplicateNested = await add("Duplicate child wrapper", ["nested-duplicate"], 0);
