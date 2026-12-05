@@ -11,6 +11,7 @@ use futures_util::{
     future::{select, Either},
     StreamExt, TryStreamExt,
 };
+use nzb_core::observability::{self, Par2RecoveryDispatch};
 use nzb_index::NzbDocument;
 use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, FileNames, RecoverySet};
 use nzb_storage::{
@@ -23,13 +24,13 @@ use nzb_storage::{
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "archive-worker")]
 use wasm_bindgen::prelude::*;
-use worker::{Delay, Env, Result};
+use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
-    runtime::{step, step_with_timeout, WorkflowStep},
+    runtime::{step, step_with_timeout, step_with_timeout_and_attempt, WorkflowStep},
     staging,
 };
 
@@ -2258,6 +2259,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             &mut state,
             Batch {
                 order: &primary,
+                recovery: None,
                 concurrent: !plans_empty && policy.direct_unpack_concurrency > 1,
                 early_recovery: early_recovery
                     && policy.fast_fail
@@ -2508,6 +2510,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 &mut state,
                 Batch {
                     order: &batch,
+                    recovery: Some(Par2RecoveryDispatch {
+                        round: round + 1,
+                        requested_blocks: blocks,
+                        selected_volumes: batch.len(),
+                    }),
                     concurrent: false,
                     early_recovery: false,
                     abort_download_only: false,
@@ -3211,6 +3218,7 @@ struct DownloadState {
 
 struct Batch<'a> {
     order: &'a [usize],
+    recovery: Option<Par2RecoveryDispatch>,
     concurrent: bool,
     early_recovery: bool,
     abort_download_only: bool,
@@ -3264,6 +3272,7 @@ async fn download_batch(
     let mut check_after = 0u64;
     let Batch {
         order,
+        mut recovery,
         concurrent,
         early_recovery,
         abort_download_only,
@@ -3331,14 +3340,25 @@ async fn download_batch(
             };
             request.lanes(lanes, files)
         });
-        let Some(receipt) = step_with_timeout(workflow, &name, "7 days", {
+        // The first download checkpoint owns the dispatch event. Workflow replays
+        // skip its callback and download retries carry a later attempt number.
+        let recovery = recovery.take();
+        let Some(receipt) = step_with_timeout_and_attempt(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
             let proof_slots = proof_slots.clone();
-            move || {
+            move |first_attempt| {
                 let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
                 let lane_requests = lane_requests.clone();
                 let proof_slots = proof_slots.clone();
                 async move {
+                    if let Some(dispatch) = recovery.filter(|_| first_attempt) {
+                        let tag = pipeline
+                            .env
+                            .get_binding::<WorkerVersionMetadata>("WORKER_VERSION")
+                            .ok()
+                            .map(|version| version.tag());
+                        observability::par2_recovery_dispatch(dispatch, tag.as_deref());
+                    }
                     // A speed limit or pause keeps the step serial, so waves stay paced.
                     let paced = match &lane_requests {
                         Some(_) => download::paced(&pipeline.env, &Db::new(&pipeline.env)?).await?,
