@@ -115,17 +115,24 @@ impl<'a> NzbXmlFiles<'a> {
         }
         let first = self.ranges.first()?;
         let last = self.ranges.last()?;
-        let mut selected = String::with_capacity(self.xml.len());
-        selected.push_str(&self.xml[..first.start]);
+        let prefix = &self.xml[..first.start];
+        let suffix = &self.xml[last.end..];
+        let mut capacity = prefix.len() + suffix.len();
         let mut used = vec![false; self.file_count()];
         for &position in positions {
             let range = self.ranges.get(position)?;
             if std::mem::replace(&mut used[position], true) {
                 return None;
             }
-            selected.push_str(&self.xml[range.clone()]);
+            capacity += range.len();
         }
-        selected.push_str(&self.xml[last.end..]);
+
+        let mut selected = String::with_capacity(capacity);
+        selected.push_str(prefix);
+        for &position in positions {
+            selected.push_str(&self.xml[self.ranges[position].clone()]);
+        }
+        selected.push_str(suffix);
         Some(selected)
     }
 }
