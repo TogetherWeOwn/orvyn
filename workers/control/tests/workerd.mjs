@@ -4671,7 +4671,7 @@ async function extractedScopeSmoke(bucket, staging, settings) {
     ...covered.map(([file, body]) => [`content/${file}`, body]),
     ["repair/ALPHA.BIN", Buffer.from("12345678abcdefghZ")],
     ["repair/beta.bin", Buffer.from("ABCDEFGHijk")],
-  ].map(([path, body]) => [path, digest(body)]));
+  ].map(([path, body]) => [`extracted-scopes/${path}`, digest(body)]));
   assert.deepEqual(actual, expected);
   assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
   const attempts = extractedScopeReads.get(id);
