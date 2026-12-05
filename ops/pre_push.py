@@ -396,6 +396,10 @@ def check(head, ranges):
         paths.update(git_paths("diff", "--name-only", "--no-renames", base, tip))
 
     run(*CARGO, "fmt", "--all", "--check")
+    # Literal required-check names and guarded Rust wrappers; both failed every CI run.
+    run("python3", "ops/ci_config_check.py")
+    if any(p.parts[0] == ".github" or p.name in {"ci_config_check.py", "test_ci_config_check.py"} for p in paths):
+        run("python3", "ops/test_ci_config_check.py")
     authorization = Path(".github/workflows/ops")
     if paths & {
         authorization / "test-production-authorization.py",

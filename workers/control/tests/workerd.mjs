@@ -4159,12 +4159,24 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(manual).first()).state, "paused");
 
   const episodesBefore = feedRequests.filter((path) => path === "/episodes.xml").length;
+  // Preview and grab each read the feed once. Under load a poll has run before
+  // the rewind and created the jobs, so wait for the rewound poll's own read.
+  if (episodesBefore !== 2) {
+    console.error(`feed polled before the scheduled rewind: ${JSON.stringify({
+      episodesBefore,
+      jobs: (await db.prepare("SELECT name, state FROM jobs WHERE name IN ('Named episode','Global episode')").all()).results,
+      feed_poll: await db.prepare("SELECT next_poll, unixepoch() AS now FROM feed_poll WHERE id = 1").first(),
+      schedule: await db.prepare("SELECT scheduled_minute, schedule_revision_minute FROM queue_control WHERE id = 1").first(),
+      rule_minute: scheduleMinute,
+    })}`);
+  }
   await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
     .bind(scheduleMinute, scheduleMinute - 1).run();
   await wakeBurst();
   const automatic = await until(async () => {
     const { results } = await db.prepare("SELECT id, name, state FROM jobs WHERE name IN ('Named episode','Global episode') ORDER BY name").all();
-    return results.length === 2 && results;
+    return results.length === 2 &&
+      feedRequests.filter((path) => path === "/episodes.xml").length > episodesBefore && results;
   });
   assert.deepEqual(automatic.map(({ name, state }) => [name, state]), [
     ["Global episode", "paused"], ["Named episode", "paused"],
