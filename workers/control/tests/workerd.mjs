@@ -395,6 +395,7 @@ let releaseRarVolume;
 const earlyArchive = Promise.withResolvers();
 const nextArchive = Promise.withResolvers();
 const earlyReads = [];
+const stagedHeads = [];
 let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
@@ -760,6 +761,10 @@ async function outbound(request) {
     const attempts = signatureReads.get(job) ?? [];
     attempts.push(await request.json());
     signatureReads.set(job, attempts);
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "staged-heads.example.net") {
+    stagedHeads.push(await request.text());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "early-par2-reads.example.net") {
@@ -1236,7 +1241,28 @@ export class QueueCoordinator extends Coordinator {
     return result;
   }
 }
-export { DictionaryShard, DownloadLane };
+// Reports each HEAD of a staged download object, so the smoke can count them per file.
+const countStagedHeads = (bucket, counting = () => true) => new Proxy(bucket, {
+  get(target, property) {
+    if (property === "head") return async (key) => {
+      if (counting() && key.startsWith("_staging/") && key.endsWith("/file")) {
+        await fetch("https://staged-heads.example.net/", { method: "POST", body: key });
+      }
+      return target.head(key);
+    };
+    const value = Reflect.get(target, property);
+    return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+  },
+});
+class CountingDownloadLane extends DownloadLane {
+  constructor(ctx, env) {
+    super(ctx, new Proxy(env, {
+      get: (target, property) => property === "STAGING"
+        ? countStagedHeads(target.STAGING) : Reflect.get(target, property),
+    }));
+  }
+}
+export { DictionaryShard, CountingDownloadLane as DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
 const scaled = (delay) => {
@@ -1303,6 +1329,7 @@ export class DownloadPipeline extends Pipeline {
     const dataKeys = new Set();
     let measuring = false;
     let reads = 0;
+    let downloadSteps = 0;
     const run = async (name, callback) => {
       if (name === "prepare publication" &&
           [${JSON.stringify(signatureRelease)}, ${JSON.stringify(signatureRetry)}].includes(jobName)) {
@@ -1346,8 +1373,14 @@ export class DownloadPipeline extends Pipeline {
           });
         }
       }
-      const result = await callback();
-      if (!name.startsWith("download from file ")) return result;
+      if (!name.startsWith("download from file ")) return callback();
+      downloadSteps += 1;
+      let result;
+      try {
+        result = await callback();
+      } finally {
+        downloadSteps -= 1;
+      }
       for (const { artifact } of result?.committed ?? []) {
         const mode = /^sfvproof-([a-z]+)-.*[.]bin$/.exec(artifact.name)?.[1];
         if (!mode) continue;
@@ -1427,9 +1460,11 @@ export class DownloadPipeline extends Pipeline {
         return typeof value === "function" && property !== "constructor" ? value.bind(bucket) : value;
       },
     });
+    // Later steps may HEAD staged downloads; only the download steps' commits are counted.
+    const downloadStaging = countStagedHeads(staging, () => downloadSteps > 0);
     const env = new Proxy(this.env, {
       get(target, property) {
-        if (property === "STAGING") return staging;
+        if (property === "STAGING") return downloadStaging;
         if (property === "DB" && jobName === "NZB wrapper") return db;
         return Reflect.get(target, property);
       },
@@ -4409,8 +4444,10 @@ async function parityNameSmoke(bucket, staging, settings) {
   const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await save();
   const digest = (body) => createHash("sha256").update(body).digest("hex");
+  let lastJob;
   const published = async (name, articles, expected) => {
     const id = await add(name, articles, 0, "", { pp: "1" });
+    lastJob = id;
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
     const prefix = `tv/${name}-${id}/`;
@@ -4434,7 +4471,12 @@ async function parityNameSmoke(bucket, staging, settings) {
     return article;
   });
   parts.set("<parity-names-index>", ["names.par2", par2Index(files)]);
+  const headsBefore = stagedHeads.length;
   const wide = await published("PAR2 digest names", [...articles, "parity-names-index"], files);
+  // Every file fits one part, so each single put's own response confirms its staged object.
+  const singlePutHeads = stagedHeads.slice(headsBefore).filter((key) => key.startsWith(`_staging/${lastJob}-d`));
+  assert.deepEqual(singlePutHeads, [], `${articles.length + 1} single-part downloads need no HEAD`);
+  console.log(`Committed ${articles.length + 1} single-part downloads with 0 staged-object HEADs`);
 
   // Both absent names describe the same bytes. With two recovery blocks the set
   // can restore both files, and must leave the ambiguous download under its old name.

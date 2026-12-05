@@ -44,9 +44,11 @@ mod nested;
 mod publication;
 mod rar5;
 mod saved_names;
+mod staged_generation;
 mod stored;
 mod volumes;
 
+use staged_generation::StagedGeneration;
 use volumes::archive_volume;
 
 pub(crate) use checks::{DigestCheckpoint, DownloadHash};
@@ -122,17 +124,23 @@ struct PartReceipt {
     single_put: Option<StagedGeneration>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StagedGeneration {
-    etag: String,
-    version: String,
-}
-
-impl From<worker::Object> for StagedGeneration {
-    fn from(object: worker::Object) -> Self {
+impl StagedGeneration {
+    /// A completed multipart upload. Its response is not used to confirm the object.
+    fn completed(object: worker::Object) -> Self {
         Self {
             etag: object.etag(),
             version: object.version(),
+            size: None,
+            uploaded_ms: None,
+        }
+    }
+
+    /// A single put, whose response also confirms the object's size and upload time.
+    fn put(object: worker::Object) -> Self {
+        Self {
+            size: Some(object.size()),
+            uploaded_ms: Some(object.uploaded().as_millis()),
+            ..Self::completed(object)
         }
     }
 }
@@ -1089,7 +1097,7 @@ impl Pipeline {
                     let body = if damaged { Vec::new() } else { body };
                     let bytes = body.len() as u64;
                     let object = context.store.put(&key, body).await.map_err(storage_error)?;
-                    receipt.single_put = Some(object.into());
+                    receipt.single_put = Some(StagedGeneration::put(object));
                     crate::meter::processed(bytes);
                     None
                 } else if body.is_empty() || damaged {
@@ -1189,17 +1197,23 @@ impl Pipeline {
         // completed multipart upload can confirm its size but cannot supply that binding.
         let mut generation = single_put;
         if single {
-            match context.store.0.head(&key).await? {
-                Some(object) if object.size() == cursor.offset => {
-                    landed = Some(object.uploaded().as_millis());
-                }
-                Some(_) => return Err(error("staged file size does not match its checkpoint")),
-                // A single put always leaves an object, even for an empty file, so a missing
-                // object with checkpointed bytes cannot be committed as complete.
-                None if cursor.offset != 0 => return Err(error("staged file is missing")),
-                None => {
-                    self.stage_object(context, &key).await?;
-                    context.store.put_empty(&key).await.map_err(storage_error)?;
+            // The put's own response confirms the object unless this checkpoint predates it.
+            landed = generation
+                .as_ref()
+                .and_then(|put| put.landed(cursor.offset));
+            if landed.is_none() {
+                match context.store.0.head(&key).await? {
+                    Some(object) if object.size() == cursor.offset => {
+                        landed = Some(object.uploaded().as_millis());
+                    }
+                    Some(_) => return Err(error("staged file size does not match its checkpoint")),
+                    // A single put always leaves an object, even for an empty file, so a
+                    // missing object with checkpointed bytes cannot be committed as complete.
+                    None if cursor.offset != 0 => return Err(error("staged file is missing")),
+                    None => {
+                        self.stage_object(context, &key).await?;
+                        context.store.put_empty(&key).await.map_err(storage_error)?;
+                    }
                 }
             }
         } else if file.parts.is_empty() {
@@ -1233,7 +1247,7 @@ impl Pipeline {
                 .complete_if_open(&key, &file.upload, &parts)
                 .await
                 .map_err(storage_error)?
-                .map(StagedGeneration::from);
+                .map(StagedGeneration::completed);
             if generation.is_none() {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
