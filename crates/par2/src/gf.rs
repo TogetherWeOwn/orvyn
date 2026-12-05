@@ -14,6 +14,13 @@ pub(crate) struct Planes {
     hi: Vec<u8>,
 }
 
+/// The leading words of [`Planes`] that hold one input.
+#[derive(Clone, Copy)]
+pub(crate) struct Words<'a> {
+    lo: &'a [u8],
+    hi: &'a [u8],
+}
+
 impl Planes {
     pub(crate) fn zeroed(bytes: usize) -> Self {
         let words = bytes.div_ceil(2).next_multiple_of(LANE);
@@ -24,18 +31,41 @@ impl Planes {
     }
 
     /// Split little-endian words. An odd final byte is a low byte.
+    #[cfg(test)]
     pub(crate) fn split(bytes: &[u8]) -> Self {
         let mut planes = Self::zeroed(bytes.len());
-        let (pairs, tail) = bytes.as_chunks::<2>();
-        let done = simd::split(bytes, &mut planes.lo, &mut planes.hi);
-        for (index, pair) in pairs.iter().enumerate().skip(done) {
-            planes.lo[index] = pair[0];
-            planes.hi[index] = pair[1];
-        }
-        if let [last] = tail {
-            planes.lo[pairs.len()] = *last;
-        }
+        planes.load(bytes);
         planes
+    }
+
+    /// Overwrite the leading words with `bytes`, zero-padded to whole lanes,
+    /// so one buffer serves every input up to its own width.
+    pub(crate) fn load(&mut self, bytes: &[u8]) -> Words<'_> {
+        let words = bytes.len().div_ceil(2).next_multiple_of(LANE);
+        assert!(words <= self.lo.len(), "GF input is wider than its planes");
+        let (pairs, tail) = bytes.as_chunks::<2>();
+        let done = simd::split(bytes, &mut self.lo, &mut self.hi);
+        for (index, pair) in pairs.iter().enumerate().skip(done) {
+            self.lo[index] = pair[0];
+            self.hi[index] = pair[1];
+        }
+        self.lo[pairs.len()..words].fill(0);
+        self.hi[pairs.len()..words].fill(0);
+        if let [last] = tail {
+            self.lo[pairs.len()] = *last;
+        }
+        Words {
+            lo: &self.lo[..words],
+            hi: &self.hi[..words],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn words(&self) -> Words<'_> {
+        Words {
+            lo: &self.lo,
+            hi: &self.hi,
+        }
     }
 
     /// Write the first `out.len()` bytes back as little-endian words.
@@ -51,21 +81,21 @@ impl Planes {
     }
 
     /// Add `factor * input` to these words. The input may be shorter.
-    pub(crate) fn mul_add(&mut self, input: &Self, factor: u16) {
+    pub(crate) fn mul_add(&mut self, input: Words<'_>, factor: u16) {
         let words = input.lo.len();
         assert!(words <= self.lo.len(), "GF input is wider than its output");
         let (lo, hi) = (&mut self.lo[..words], &mut self.hi[..words]);
         match factor {
             0 => {}
             1 => {
-                xor(lo, &input.lo);
-                xor(hi, &input.hi);
+                xor(lo, input.lo);
+                xor(hi, input.hi);
             }
             _ => {
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                simd::mul_add(lo, hi, &input.lo, &input.hi, &nibble_tables(factor));
+                simd::mul_add(lo, hi, input.lo, input.hi, &nibble_tables(factor));
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                scalar_mul_add(lo, hi, &input.lo, &input.hi, factor);
+                scalar_mul_add(lo, hi, input.lo, input.hi, factor);
             }
         }
     }
@@ -292,7 +322,7 @@ mod tests {
             let input = bytes(length, factor.into());
             let start = bytes(length + 37, 99);
             let mut planes = Planes::split(&start);
-            planes.mul_add(&Planes::split(&input), factor);
+            planes.mul_add(Planes::split(&input).words(), factor);
             let mut output = vec![0; start.len()];
             planes.join(&mut output);
             let mut padded = input.clone();

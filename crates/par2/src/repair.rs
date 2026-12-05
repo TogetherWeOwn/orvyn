@@ -145,6 +145,7 @@ impl StripeJob {
         let mut sums: Vec<_> = (0..self.outputs)
             .map(|_| Planes::zeroed(self.length))
             .collect();
+        let mut scratch = Planes::zeroed(self.length);
         let reads = stream::iter(batches)
             .map(|(range, batch)| async move {
                 Ok::<_, Error>((range.read(store, cancel).await?, batch))
@@ -156,9 +157,9 @@ impl StripeJob {
             let mut data = data.as_slice();
             for term in batch {
                 let (input, rest) = data.split_at(term.bytes);
-                let input = Planes::split(input);
+                let input = scratch.load(input);
                 for (sum, &factor) in sums.iter_mut().zip(&term.factors) {
-                    sum.mul_add(&input, factor);
+                    sum.mul_add(input, factor);
                 }
                 data = rest;
             }
