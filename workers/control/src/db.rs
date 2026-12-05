@@ -1085,6 +1085,7 @@ impl Db {
     pub async fn move_job(&self, id: &str, target: &str, position: Option<u32>) -> Result<bool> {
         // Materialize the original order before writing any new ranks. The moving job takes
         // the destination's priority so the scheduler and displayed queue use the same order.
+        // Always update the source so a valid same-position move still reports success.
         let result = self.sql(
             &format!("WITH ranked AS MATERIALIZED (
                 SELECT id, priority, state, running, row_number() OVER (
@@ -1108,7 +1109,8 @@ impl Db {
                       WHEN moved.priority = -2 THEN 'paused'
                       WHEN jobs.priority = -2 AND jobs.state = 'paused' THEN 'queued'
                       ELSE jobs.state END
-             FROM moved WHERE jobs.id = moved.id"),
+             FROM moved WHERE jobs.id = moved.id
+                AND (jobs.id = ?1 OR jobs.queue_position IS NOT moved.position)"),
             &[id.into(), target.into(), position.map_or(JsValue::NULL, Into::into)],
         )?.run().await?;
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) > 0)
