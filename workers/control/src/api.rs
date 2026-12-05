@@ -540,8 +540,7 @@ async fn compatible(
         }
         ("config", "create_backup") => crate::admin::backup(&db, true).await,
         ("warnings", "" | "show" | "clear") => {
-            let settings = config::current(env, &db).await?;
-            crate::admin::compatible_warnings(&db, &settings, arg(&params, "name") == "clear").await
+            crate::admin::compatible_warnings(env, &db, arg(&params, "name") == "clear").await
         }
         ("addurl", _) => ingest(req, env, params, true, None).await,
         ("get_files", _) => crate::queue_files::list(env, &db, &params).await,
@@ -1258,10 +1257,7 @@ async fn native(
             )
             .await
         }
-        (Method::Get, "/api/warnings") => {
-            let settings = config::current(env, &db).await?;
-            crate::admin::warnings(&db, &settings).await
-        }
+        (Method::Get, "/api/warnings") => crate::admin::warnings(env, &db).await,
         (Method::Post, "/api/jobs/retry") => {
             #[derive(Deserialize)]
             struct Retry {
@@ -1307,10 +1303,7 @@ async fn native(
                 preview.bytes,
             )
         }
-        (Method::Delete, "/api/warnings") => {
-            let settings = config::current(env, &db).await?;
-            crate::admin::dismiss_warning(request, &db, &settings).await
-        }
+        (Method::Delete, "/api/warnings") => crate::admin::dismiss_warning(request, env, &db).await,
         (Method::Post, "/api/feeds/poll") => {
             coordinator::command(env, Command::PollFeeds).await?;
             success()
@@ -2176,7 +2169,7 @@ async fn jobs(
             history.history_statements(db, None)?,
         )
         .await?;
-    let settings = config::decode(env, view.sealed)?;
+    let settings = config::decode_cached(env, "live", view.sealed)?;
     let manual_pause = view.paused;
     let bandwidth = settings.bandwidth(view.speed_limit, worker::Date::now().as_millis());
     let (stats, paused, metrics) =
@@ -2255,7 +2248,7 @@ fn history_response(env: &Env, params: &Params, page: HistoryPage) -> Result<Res
 }
 
 fn queue_response(env: &Env, query: &JobQuery, page: QueuePage) -> Result<Response> {
-    let settings = config::decode(env, page.controls.sealed)?;
+    let settings = config::decode_cached(env, "live", page.controls.sealed)?;
     let (stats, paused, mut queue) = queue_fields(
         &settings,
         page.stats,
@@ -2344,14 +2337,24 @@ fn queue_fields(
 }
 
 async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
-    let settings = config::current(env, db).await?;
     let filters = JobFilters::default();
-    let (stats, controls, quota, counters) = futures_util::try_join!(
+    // The quota window comes from the saved configuration. Query it with the
+    // last decoded settings in the same round as the sealed read, and repeat
+    // it only if the decoded settings change the window.
+    let guess = config::last_decoded("live").unwrap_or_default();
+    let (sealed, stats, controls, mut quota, counters) = futures_util::try_join!(
+        config::sealed_current(db),
         db.queue_stats(&filters),
         db.status_controls(),
-        crate::scheduler::quota_usage(db, &settings),
+        crate::scheduler::quota_usage(db, &guess),
         db.server_stats(),
     )?;
+    let settings = config::decode_cached(env, "live", sealed)?;
+    if guess.quota_period != settings.quota_period
+        || guess.quota_rollover_day != settings.quota_rollover_day
+    {
+        quota = crate::scheduler::quota_usage(db, &settings).await?;
+    }
     let (stats, _, mut report) =
         queue_fields(&settings, stats, controls.paused == 1, controls.speed_limit);
     let servers: Vec<_> = settings
@@ -2754,11 +2757,12 @@ async fn register_single_index(
                         &settings,
                         sealed.as_deref(),
                         refresh_if_stale,
+                        context.is_some(),
                         job,
                     )
                     .await
                     {
-                        Ok(UploadAdmission::Decided(added)) => break Ok(added),
+                        Ok(UploadAdmission::Decided(added, store)) => break Ok((added, store)),
                         Ok(UploadAdmission::StaleSettings {
                             sealed,
                             xml: staged,
@@ -2784,10 +2788,21 @@ async fn register_single_index(
         sealed = current;
         refresh_if_stale = false;
     };
+    let (admitted, store) = match admitted {
+        Ok((added, store)) => (Ok(added), store),
+        Err(error) => (Err(error), None),
+    };
     // A job committed before an admission error still needs to be dispatched.
     let woken = match context {
         Some(context) => {
-            if !matches!(admitted, Ok(false)) {
+            if let Some(store) = store {
+                let env = env.clone();
+                // The queue starts the job once its index is stored.
+                context.wait_until(observability::capture(async move {
+                    store.finish(&env).await;
+                    wake_queue(&env, "/api?mode=addfile").await;
+                }));
+            } else if !matches!(admitted, Ok(false)) {
                 wake_after_response(env, context, "/api?mode=addfile");
             }
             Ok(true)
@@ -2804,17 +2819,21 @@ async fn register_single_index(
 fn wake_after_response(env: &Env, context: &Context, route: &'static str) {
     let env = env.clone();
     context.wait_until(observability::capture(async move {
-        let start = meter::now();
-        let mut woken = matches!(coordinator::command(&env, Command::Wake).await, Ok(true));
-        let retried = !woken;
-        if retried {
-            woken = matches!(coordinator::command(&env, Command::Wake).await, Ok(true));
-        }
-        if !woken {
-            observability::note("queue_wake_failed");
-        }
-        crate::receipts::route_wake(&env, route, start, woken, retried);
+        wake_queue(&env, route).await;
     }));
+}
+
+async fn wake_queue(env: &Env, route: &'static str) {
+    let start = meter::now();
+    let mut woken = matches!(coordinator::command(env, Command::Wake).await, Ok(true));
+    let retried = !woken;
+    if retried {
+        woken = matches!(coordinator::command(env, Command::Wake).await, Ok(true));
+    }
+    if !woken {
+        observability::note("queue_wake_failed");
+    }
+    crate::receipts::route_wake(env, route, start, woken, retried);
 }
 
 pub(crate) struct SubmissionError {

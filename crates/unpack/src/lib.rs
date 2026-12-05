@@ -1057,7 +1057,7 @@ impl<'a> Output<'a> {
         bridge.call(|reply| Event::Begin(path, size, reply))?;
         Ok(Self {
             bridge,
-            buffer: Vec::with_capacity(OUTPUT_CHUNK),
+            buffer: Vec::with_capacity(output_capacity(size)),
             remaining: size,
         })
     }
@@ -1069,9 +1069,20 @@ impl<'a> Output<'a> {
                 "decoded entry was shorter than declared",
             ));
         }
-        io::Write::flush(&mut self)?;
+        // Nothing follows the last chunk, so send it without a replacement.
+        let bytes = std::mem::take(&mut self.buffer);
+        if !bytes.is_empty() {
+            self.bridge.call(|reply| Event::Write(bytes, reply))?;
+        }
         self.bridge.call(Event::End)
     }
+}
+
+/// Buffer capacity for the next chunk of an entry with `remaining` bytes
+/// still to be written: a small entry must not reserve a full chunk, and an
+/// entry with nothing left needs no buffer at all.
+fn output_capacity(remaining: u64) -> usize {
+    remaining.min(OUTPUT_CHUNK as u64) as usize
 }
 
 impl io::Write for Output<'_> {
@@ -1093,7 +1104,8 @@ impl io::Write for Output<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.buffer.is_empty() {
-            let bytes = std::mem::replace(&mut self.buffer, Vec::with_capacity(OUTPUT_CHUNK));
+            let next = Vec::with_capacity(output_capacity(self.remaining));
+            let bytes = std::mem::replace(&mut self.buffer, next);
             self.bridge.call(|reply| Event::Write(bytes, reply))?;
         }
         Ok(())

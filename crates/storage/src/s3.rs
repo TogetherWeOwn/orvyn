@@ -1,5 +1,8 @@
 //! Runtime-configured S3 multipart uploads and Signature Version 4.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -14,6 +17,25 @@ const AWS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
+
+/// Bodies at or below this size keep a signed payload hash.
+const UNSIGNED_PAYLOAD_MIN: usize = 64 * 1024;
+const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+thread_local! {
+    /// Hosts that rejected `UNSIGNED-PAYLOAD`; they keep the body hash for the
+    /// rest of this isolate.
+    static HASHED_PAYLOAD_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Body bytes run through SHA-256 for `x-amz-content-sha256` in this thread.
+    #[cfg(test)]
+    static BODY_BYTES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn body_hash(body: &[u8]) -> String {
+    #[cfg(test)]
+    BODY_BYTES_HASHED.with(|hashed| hashed.set(hashed.get() + body.len()));
+    hex::encode(Sha256::digest(body))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressingStyle {
@@ -130,6 +152,14 @@ impl S3Config {
         })
     }
 
+    /// Whether `body` can go out with `UNSIGNED-PAYLOAD`: a large body over TLS
+    /// to a host that has not rejected it. The canonical request stays signed.
+    fn sends_unsigned_payload(&self, body: &[u8]) -> bool {
+        self.endpoint.scheme() == "https"
+            && body.len() > UNSIGNED_PAYLOAD_MIN
+            && !HASHED_PAYLOAD_HOSTS.with(|hosts| hosts.borrow().contains(&self.host))
+    }
+
     /// `headers` are extra `x-amz-` headers to sign, with lowercase names that sort
     /// between `x-amz-content-sha256` and `x-amz-date`.
     fn sign<'a>(
@@ -137,8 +167,21 @@ impl S3Config {
         method: Method,
         key: &str,
         query: &[(&str, &str)],
+        parts: (Vec<(&'static str, String)>, &'a [u8]),
+        time: DateTime<Utc>,
+    ) -> Result<S3Request<'a>> {
+        let unsigned = self.sends_unsigned_payload(parts.1);
+        self.sign_payload(method, key, query, parts, time, unsigned)
+    }
+
+    fn sign_payload<'a>(
+        &self,
+        method: Method,
+        key: &str,
+        query: &[(&str, &str)],
         (headers, body): (Vec<(&'static str, String)>, &'a [u8]),
         time: DateTime<Utc>,
+        unsigned: bool,
     ) -> Result<S3Request<'a>> {
         if key.is_empty() || key.len() > 1024 || key.split('/').any(|s| matches!(s, "." | "..")) {
             return Err(StorageError::InvalidKey);
@@ -146,7 +189,11 @@ impl S3Config {
         let encoded_key = key.split('/').map(encode).collect::<Vec<_>>().join("/");
         let path = format!("{}/{encoded_key}", self.prefix);
         let query = canonical_query(query);
-        let payload_hash = hex::encode(Sha256::digest(body));
+        let payload_hash = if unsigned {
+            UNSIGNED_PAYLOAD.to_owned()
+        } else {
+            body_hash(body)
+        };
         let timestamp = time.format("%Y%m%dT%H%M%SZ").to_string();
         let day = time.format("%Y%m%d").to_string();
         debug_assert!(headers.windows(2).all(|pair| pair[0].0 < pair[1].0));
@@ -305,6 +352,21 @@ impl<H: S3Http> S3Store<H> {
         let request = self
             .config
             .sign(method, key, query, (Vec::new(), body), self.http.now())?;
+        let unsigned = request.payload_hash == UNSIGNED_PAYLOAD;
+        let reply = self.http.send(request).await?;
+        if !unsigned || !rejects_unsigned_payload(&reply) {
+            return Ok(reply);
+        }
+        // Remember the host and resend once with the body hash.
+        HASHED_PAYLOAD_HOSTS.with(|hosts| hosts.borrow_mut().insert(self.config.host.clone()));
+        let request = self.config.sign_payload(
+            method,
+            key,
+            query,
+            (Vec::new(), body),
+            self.http.now(),
+            false,
+        )?;
         self.http.send(request).await
     }
 
@@ -464,6 +526,23 @@ impl<H: S3Http> MultipartStore for S3Store<H> {
             .await?
             .check_status("PutObject")
     }
+}
+
+/// A 400 or 501 whose error names the payload hash: the provider does not
+/// accept `UNSIGNED-PAYLOAD`.
+fn rejects_unsigned_payload(reply: &S3Reply) -> bool {
+    if !matches!(reply.status, 400 | 501) {
+        return false;
+    }
+    let body = reply.body.to_ascii_lowercase();
+    [
+        "x-amz-content-sha256",
+        "xamzcontentsha256",
+        "unsigned-payload",
+        "payload hash",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
 }
 
 impl S3Reply {

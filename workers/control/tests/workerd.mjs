@@ -7,16 +7,18 @@ import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
+import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "step-stats"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "step-stats", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
+  await import("./warnings-batch.mjs");
   await import("../../par2-repair/tests/analytics.mjs");
 }
 if (shard === "all" || shard === "queue") {
@@ -24,6 +26,7 @@ if (shard === "all" || shard === "queue") {
   await import("./queue-handover.mjs");
   await import("./queue-observation.mjs");
   await import("./notify-tail.mjs");
+  await import("./settings-decode.mjs");
   await import("./rss-mirrors.mjs");
   await import("./rss-skip.mjs");
   const { assertCleanupBatch } = await import("./cleanup-batch.mjs");
@@ -390,6 +393,7 @@ sfvLarge.fill(0x62, sfvPartBytes);
 const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
 const sfvReads = new Map();
 const sfvManifestReads = new Map();
+const extractedScopeReads = new Map();
 let firstSegmentCalls = 0;
 let simulatedFailures = 0;
 let releasePaused;
@@ -798,6 +802,13 @@ async function outbound(request) {
     sfvManifestReads.set(id, attempts);
     return new Response(null, { status: 204 });
   }
+  if (url.hostname === "extracted-scope-proof.example.net") {
+    const id = url.pathname.slice(1);
+    const attempts = extractedScopeReads.get(id) ?? [];
+    attempts.push(await request.json());
+    extractedScopeReads.set(id, attempts);
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "nested-proof.example.net") {
     const job = url.pathname.slice(1);
     const attempts = nestedReads.get(job) ?? [];
@@ -1108,9 +1119,31 @@ const retryEntry = `import Control, { QueueCoordinator as Coordinator, Dictionar
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
 import { publicationJournalFixture } from "./tests/publication-journal-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
+import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
   fetch(request) {
+    if (request.headers.has("x-fixture-fail-index-put")) {
+      const { DB: db, STAGING: bucket } = this.env;
+      // Fails the upload's index store only after its intake batch made the job visible.
+      const failing = new Proxy(bucket, {
+        get(target, property) {
+          if (property === "put") return async (key, ...rest) => {
+            const name = key.startsWith("_indexes/") ? key.slice("_indexes/".length) : "";
+            if (name.includes("/") || !name.endsWith(".nzb")) return target.put(key, ...rest);
+            const id = name.slice(0, -".nzb".length);
+            for (let attempt = 0; attempt < 200; attempt++) {
+              if (await db.prepare("SELECT 1 FROM jobs WHERE id = ? AND hidden = 0").bind(id).first()) break;
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            throw new Error("fixture index store failure");
+          };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+        },
+      });
+      return new Control(this.ctx, Object.assign(Object.create(this.env), { STAGING: failing })).fetch(request);
+    }
     const sealed = request.headers.get("x-fixture-replace-settings");
     const fileOrder = request.headers.get("x-fixture-file-order");
     if (fileOrder !== null) {
@@ -1323,6 +1356,13 @@ export class DownloadPipeline extends Pipeline {
         }));
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
+    if (jobName.startsWith("Extracted scopes ")) {
+      const fixture = extractedScopesFixture(this.env, (proof) =>
+        fetch("https://extracted-scope-proof.example.net/" + event.payload, {
+          method: "POST", body: JSON.stringify(proof),
+        }));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
     let failNestedRead = jobName === "NZB wrapper";
@@ -1506,6 +1546,8 @@ const controlModules = [
     contents: await read(root, "tests/publication-journal-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/sfv-manifest-fixture.mjs", root)),
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/extracted-scopes-fixture.mjs", root)),
+    contents: await read(root, "tests/extracted-scopes-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -2838,7 +2880,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     const data = await accepted.json();
     assert.equal(accepted.status, 200, JSON.stringify(data));
     const id = data.nzo_ids[0];
-    assert.ok(await intakeBucket.head(`_indexes/${id}.nzb`));
+    // The index write may finish after the response, before the queue is woken.
+    await until(async () => await intakeBucket.head(`_indexes/${id}.nzb`));
     assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(id).first("proof_fixture"), "damaged");
     await arr("queue", { name: "delete", value: id });
   } finally {
@@ -2853,6 +2896,20 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(malformed.status, 400);
   assert.match((await malformed.json()).error, /Invalid NZB index/);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
+  // The index is stored while the intake batch commits and may finish after the response. If
+  // the write and its retry fail, the job that the client received fails with the reason.
+  const failedStore = await request("/api?mode=addfile&name=Store-failure.nzb&output=json", {
+    method: "POST", headers: { "X-API-Key": key, "x-fixture-fail-index-put": "1" }, body: index(["store-failure"]),
+  });
+  const failedStoreBody = await failedStore.json();
+  assert.equal(failedStore.status, 200, JSON.stringify(failedStoreBody));
+  const [failedStoreId] = failedStoreBody.nzo_ids;
+  const storeFailure = "SELECT state, phase, failure FROM jobs WHERE id = ?";
+  await until(async () => (await db.prepare(storeFailure).bind(failedStoreId).first())?.state === "failed");
+  assert.deepEqual({ ...await db.prepare(storeFailure).bind(failedStoreId).first() },
+    { state: "failed", phase: "NZB store failed", failure: "Could not store the NZB" });
+  assert.equal(await intakeBucket.head(`_indexes/${failedStoreId}.nzb`), null);
+  await arr("history", { name: "delete", value: failedStoreId });
   const memberName = "decoder-test-member.nzb";
   const uploadPassword = "decoder-test-rejected-password";
   logCanaries.push(memberName, uploadPassword);
@@ -4103,12 +4160,24 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(manual).first()).state, "paused");
 
   const episodesBefore = feedRequests.filter((path) => path === "/episodes.xml").length;
+  // Preview and grab each read the feed once. Under load a poll has run before
+  // the rewind and created the jobs, so wait for the rewound poll's own read.
+  if (episodesBefore !== 2) {
+    console.error(`feed polled before the scheduled rewind: ${JSON.stringify({
+      episodesBefore,
+      jobs: (await db.prepare("SELECT name, state FROM jobs WHERE name IN ('Named episode','Global episode')").all()).results,
+      feed_poll: await db.prepare("SELECT next_poll, unixepoch() AS now FROM feed_poll WHERE id = 1").first(),
+      schedule: await db.prepare("SELECT scheduled_minute, schedule_revision_minute FROM queue_control WHERE id = 1").first(),
+      rule_minute: scheduleMinute,
+    })}`);
+  }
   await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
     .bind(scheduleMinute, scheduleMinute - 1).run();
   await wakeBurst();
   const automatic = await until(async () => {
     const { results } = await db.prepare("SELECT id, name, state FROM jobs WHERE name IN ('Named episode','Global episode') ORDER BY name").all();
-    return results.length === 2 && results;
+    return results.length === 2 &&
+      feedRequests.filter((path) => path === "/episodes.xml").length > episodesBefore && results;
   });
   assert.deepEqual(automatic.map(({ name, state }) => [name, state]), [
     ["Global episode", "paused"], ["Named episode", "paused"],
@@ -4618,6 +4687,59 @@ async function publicationJournalSmoke(db, bucket, staging, settings) {
   await save();
 }
 
+// The archives shard runs 8 files. For the 300-file proof, run this file with the
+// `extracted-scopes` shard after `ops/workerd-smoke.sh` builds the Workers.
+async function extractedScopeSmoke(bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, verify_extracted_parity: true };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const standalone = shard === "extracted-scopes";
+  const count = standalone ? extractedScopeFiles : 8;
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const covered = Array.from({ length: count }, (_, position) => {
+    const body = Buffer.alloc(96, position % 251);
+    body.writeUInt32LE(position);
+    return [`file-${String(position).padStart(3, "0")}.bin`, body];
+  });
+  // A second set in its own directory repairs a damaged file and restores a missing one.
+  const members = [
+    ...covered.map(([name, body]) => [`content/${name}`, body]),
+    ["content/files.par2", par2Index(covered)],
+    ["repair/ALPHA.BIN", parts.get("<alpha>")[1]],
+    ["repair/set.par2", parts.get("<par2>")[1]],
+    ["repair/set.vol1+3.par2", parts.get("<recovery>")[1]],
+  ];
+  const name = `Extracted scopes ${count}`;
+  parts.set("<extracted-scopes>", ["extracted-scopes.zip", storedZip(members)]);
+  const id = await add(name, ["extracted-scopes"], 0, "", { pp: "3" });
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  const prefix = `tv/${name}-${id}/`;
+  const { objects } = await bucket.list({ prefix });
+  const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+    key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+  ])));
+  const expected = Object.fromEntries([
+    ...covered.map(([file, body]) => [`content/${file}`, body]),
+    ["repair/ALPHA.BIN", Buffer.from("12345678abcdefghZ")],
+    ["repair/beta.bin", Buffer.from("ABCDEFGHijk")],
+  ].map(([path, body]) => [`extracted-scopes/${path}`, digest(body)]));
+  assert.deepEqual(actual, expected);
+  assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+  const attempts = extractedScopeReads.get(id);
+  assert.deepEqual(attempts.map(({ completed }) => completed), [true]);
+  const [{ batched, paged }] = attempts;
+  if (process.env.EXTRACTED_SCOPES_BASELINE !== "1") {
+    assert.equal(batched, Math.ceil(members.length / 99), "one batched read per 99 extracted files");
+    assert.ok(paged <= 2, `only the target scope reset pages the journal (${paged})`);
+  }
+  extractedScopeReads.delete(id);
+  settings.output = saved;
+  await save();
+  if (standalone) console.log(JSON.stringify({ files: members.length, batched, paged, outputs: actual }));
+}
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
@@ -4628,6 +4750,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await sfvManifestSmoke(bucket, staging, settings);
   await parityNameSmoke(bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
+  await extractedScopeSmoke(bucket, staging, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -5929,6 +6052,7 @@ try {
   if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
+  if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {

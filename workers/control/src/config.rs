@@ -1539,6 +1539,18 @@ pub fn decode_cached(
     cached(&DECODED, env, scope, sealed)
 }
 
+/// The configuration this isolate last decoded for a scope, whatever its
+/// digest. Readers use it to guess values they must query before the sealed
+/// read returns, then confirm the guess against the decoded result.
+pub fn last_decoded(scope: &str) -> Option<std::rc::Rc<Settings>> {
+    DECODED.with_borrow(|entries| {
+        entries
+            .iter()
+            .find(|entry| entry.scope == scope)
+            .map(|entry| entry.settings.clone())
+    })
+}
+
 fn cached<T: serde::de::DeserializeOwned + Default + 'static>(
     cache: &'static SettingsCache<T>,
     env: &Env,

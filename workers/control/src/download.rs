@@ -31,6 +31,8 @@ use wasm_bindgen::prelude::*;
 use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result, State};
 
+mod provider_gate;
+
 use crate::{
     bounded, config,
     db::{Db, ServerCounters},
@@ -620,8 +622,18 @@ impl ProviderConnections {
             self.close_idle(server);
             return Ok(Response::empty()?.with_status(204));
         }
-        if live.policy.quota_bytes != 0
-            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
+        let storage = self.state.storage();
+        let keys = Cooldown::new(server);
+        let first = StoredReads {
+            db: &db,
+            live,
+            storage: &storage,
+            keys: &keys,
+            now: Some(now),
+        };
+        if provider_gate::quota(&first, live.policy.quota_bytes != 0)
+            .await?
+            .is_some()
         {
             self.close_idle(server);
             return Response::error("Provider transfer quota is reached", 423);
@@ -630,9 +642,7 @@ impl ProviderConnections {
             server.connection_cap(snapshot.servers.iter().chain(&current.servers)),
         ))
         .ok_or_else(|| error("invalid provider cap"))?;
-        let storage = self.state.storage();
-        let keys = Cooldown::new(server);
-        if keys.active(&storage, &live.policy, now).await? {
+        if provider_gate::cooldown(&first).await?.is_some() {
             self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
         }
@@ -692,20 +702,24 @@ impl ProviderConnections {
             }
         }
         // Quota used up, or a block set, while this batch waited applies before it opens a
-        // connection. The block is read last, just before the sockets open.
-        if live.policy.quota_bytes != 0
-            && crate::provider_usage::quota_used(&db, live).await? >= live.policy.quota_bytes
-        {
-            self.close_idle(server);
-            return Response::error("Provider transfer quota is reached", 423);
-        }
-        if (waited || live.policy.quota_bytes != 0)
-            && keys
-                .active(&storage, &live.policy, worker::Date::now().as_millis())
-                .await?
-        {
-            self.close_idle(server);
-            return Response::error("Provider is cooling down", 503);
+        // connection. A batch that never waited has nothing new to read.
+        let second = StoredReads {
+            db: &db,
+            live,
+            storage: &storage,
+            keys: &keys,
+            now: None,
+        };
+        match provider_gate::recheck(&second, live.policy.quota_bytes != 0, waited).await? {
+            Some(provider_gate::Refusal::QuotaReached) => {
+                self.close_idle(server);
+                return Response::error("Provider transfer quota is reached", 423);
+            }
+            Some(provider_gate::Refusal::CoolingDown) => {
+                self.close_idle(server);
+                return Response::error("Provider is cooling down", 503);
+            }
+            None => {}
         }
         let session = self.session(server);
         // Sessions stay open between the back-to-back batches of a download. Providers that
@@ -1161,6 +1175,30 @@ struct Cooldown {
     account: String,
     endpoint: String,
     manual: String,
+}
+
+/// The D1 usage sum and Durable Object cooldown keys behind one provider's batch checks.
+struct StoredReads<'a> {
+    db: &'a Db,
+    live: &'a config::Server,
+    storage: &'a worker::Storage,
+    keys: &'a Cooldown,
+    /// The time the first pass already read; the second pass reads the clock again.
+    now: Option<u64>,
+}
+
+impl provider_gate::Reads for StoredReads<'_> {
+    type Error = worker::Error;
+
+    async fn quota_reached(&self) -> Result<bool> {
+        Ok(crate::provider_usage::quota_used(self.db, self.live).await?
+            >= self.live.policy.quota_bytes)
+    }
+
+    async fn cooling_down(&self) -> Result<bool> {
+        let now = self.now.unwrap_or_else(|| worker::Date::now().as_millis());
+        self.keys.active(self.storage, &self.live.policy, now).await
+    }
 }
 
 impl Cooldown {

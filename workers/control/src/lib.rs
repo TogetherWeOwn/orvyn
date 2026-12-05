@@ -23,6 +23,7 @@ mod db;
 mod diagnostics;
 mod download;
 mod failure;
+mod feed_document;
 mod history;
 mod inbox;
 mod indexers;

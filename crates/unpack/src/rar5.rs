@@ -646,13 +646,7 @@ fn decode(
     let limits = limits
         .with_window_allocator(Arc::new(allocator))
         .with_max_allocated_dict_size(nzb_window::MAX_WINDOW_BYTES as u64);
-    let mut output = Output {
-        bridge,
-        bytes: Vec::with_capacity(OUTPUT_CHUNK),
-        crc: Hasher::new_with_initial(crc32),
-        written: output_bytes,
-        limit: member.size,
-    };
+    let mut output = Output::new(bridge, crc32, output_bytes, member.size);
     let options = Rar5SliceOptions {
         dictionary: member.dictionary,
         version: member.version,
@@ -665,7 +659,7 @@ fn decode(
     };
     let slice = decode_rar5_slice(&mut input, &mut output, options, &limits, decoder)
         .map_err(Error::Rar)?;
-    output.flush()?;
+    output.finish()?;
     let crc32 = output.crc.finalize();
     if slice.emitted != output.written {
         return Err(Error::Invalid("RAR5 output length differs from checkpoint"));
@@ -774,6 +768,34 @@ struct Output {
     limit: u64,
 }
 
+/// Buffer capacity for the next chunk when `remaining` bytes can still be
+/// written: a short tail must not reserve a full chunk, and a member with
+/// nothing left needs no buffer at all.
+fn output_capacity(remaining: u64) -> usize {
+    remaining.min(OUTPUT_CHUNK as u64) as usize
+}
+
+impl Output {
+    fn new(bridge: Bridge, crc32: u32, written: u64, limit: u64) -> Self {
+        Self {
+            bridge,
+            bytes: Vec::with_capacity(output_capacity(limit.saturating_sub(written))),
+            crc: Hasher::new_with_initial(crc32),
+            written,
+            limit,
+        }
+    }
+
+    /// Send the last chunk of the slice without allocating a replacement.
+    fn finish(&mut self) -> io::Result<()> {
+        let bytes = std::mem::take(&mut self.bytes);
+        if !bytes.is_empty() {
+            self.bridge.call(|ack| Event::Write(bytes, ack))?;
+        }
+        Ok(())
+    }
+}
+
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = bytes.len().min(OUTPUT_CHUNK - self.bytes.len());
@@ -792,7 +814,8 @@ impl Write for Output {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.bytes.is_empty() {
-            let bytes = std::mem::replace(&mut self.bytes, Vec::with_capacity(OUTPUT_CHUNK));
+            let next = Vec::with_capacity(output_capacity(self.limit.saturating_sub(self.written)));
+            let bytes = std::mem::replace(&mut self.bytes, next);
             self.bridge.call(|ack| Event::Write(bytes, ack))?;
         }
         Ok(())
@@ -863,5 +886,95 @@ mod tests {
         assert!(!modified.extends(&first));
         complete.volumes[0].key = "repaired-first".into();
         assert!(!complete.extends(&first));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod output_capacity {
+        use std::sync::Mutex;
+
+        use super::*;
+
+        // The slice writer sizes each chunk by what its member still has to emit:
+        // the tail of a member does not reserve a full chunk, and the end of a
+        // slice sends its last chunk without allocating a replacement.
+        fn run_output(
+            written: u64,
+            limit: u64,
+            bytes: usize,
+            end: impl FnOnce(&mut Output) -> io::Result<()> + Send + 'static,
+        ) -> (usize, Vec<usize>) {
+            use crate::tests::counting;
+            use futures_util::StreamExt;
+
+            let tally = Arc::new(Mutex::new(0));
+            let measured = tally.clone();
+            let data = vec![7; bytes];
+            let mut events = bridge::start(move |bridge| {
+                let (result, tally) = counting::measure(|| {
+                    let mut output = Output::new(bridge, 0, written, limit);
+                    output.write_all(&data)?;
+                    end(&mut output)
+                });
+                *measured.lock().unwrap() = tally.bytes;
+                result.map_err(Error::Io)
+            })
+            .unwrap();
+            let mut writes = Vec::new();
+            futures_executor::block_on(async {
+                loop {
+                    match events.next().await.unwrap() {
+                        Event::Write(bytes, reply) => {
+                            writes.push(bytes.len());
+                            reply.send(Ok(())).unwrap();
+                        }
+                        Event::Done(result) => {
+                            result.unwrap();
+                            break;
+                        }
+                        _ => panic!("unexpected RAR5 output event"),
+                    }
+                }
+            });
+            let requested = *tally.lock().unwrap();
+            (requested, writes)
+        }
+
+        #[test]
+        fn short_member_tail_requests_only_the_bytes_it_has_left() {
+            let (requested, writes) = run_output(0, 4096, 4096, |output| output.finish());
+            assert_eq!(writes, [4096]);
+            assert_eq!(requested, 4096, "one exact buffer and no replacement");
+
+            // A final flush of a finished member sends its bytes and allocates nothing.
+            let (requested, writes) = run_output(0, 4096, 4096, |output| output.flush());
+            assert_eq!(writes, [4096]);
+            assert_eq!(requested, 4096);
+        }
+
+        #[test]
+        fn slice_end_does_not_replace_the_last_chunk() {
+            // A slice that stops with its member unfinished sends the partial
+            // chunk and allocates nothing further.
+            let limit = 8 * OUTPUT_CHUNK as u64;
+            let (requested, writes) = run_output(0, limit, 4096, |output| output.finish());
+            assert_eq!(writes, [4096]);
+            assert_eq!(requested, OUTPUT_CHUNK);
+        }
+
+        #[test]
+        fn full_chunks_keep_their_boundaries_and_size_the_tail() {
+            let tail = 4096;
+            let limit = (OUTPUT_CHUNK + tail) as u64;
+            let (requested, writes) =
+                run_output(0, limit, limit as usize, |output| output.finish());
+            assert_eq!(writes, [OUTPUT_CHUNK, tail]);
+            assert_eq!(requested, OUTPUT_CHUNK + tail);
+
+            // A slice resumed late in a member only reserves what is left.
+            let (requested, writes) =
+                run_output(limit - 4096, limit, 4096, |output| output.finish());
+            assert_eq!(writes, [4096]);
+            assert_eq!(requested, 4096);
+        }
     }
 }

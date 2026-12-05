@@ -236,6 +236,8 @@ def optimize_bundle(bundle, env):
     """Rebuild one over-limit bundle with wasm-opt."""
     if bundle == CONTROL / "build":
         run("bash", "control/build-control.sh", "control", cwd="workers", env=env)
+    elif bundle == CONTROL / "archive-build":
+        run("bash", "control/build-control.sh", "archive", cwd="workers", env=env)
     elif bundle == CONTROL / "articles-build":
         articles_build(env, optimize=True)
     else:
@@ -266,7 +268,7 @@ def check_workers(workers, smoke):
         # CI repeats the optimized build and stays the size gate.
         raw_control_builds(env)
         # Match the raw Wasm limits in .github/workflows/worker-build.yml.
-        bundles.update({CONTROL / "build": 5_000_000, CONTROL / "archive-build": None,
+        bundles.update({CONTROL / "build": 5_000_000, CONTROL / "archive-build": 5_830_000,
                         CONTROL / "articles-build": 1_048_576})
     for worker in sorted(workers - {CONTROL}):
         run("worker-build", worker.name, "--release", "--no-opt", cwd="workers", env=env)
@@ -394,6 +396,10 @@ def check(head, ranges):
         paths.update(git_paths("diff", "--name-only", "--no-renames", base, tip))
 
     run(*CARGO, "fmt", "--all", "--check")
+    # Literal required-check names and guarded Rust wrappers; both failed every CI run.
+    run("python3", "ops/ci_config_check.py")
+    if any(p.parts[0] == ".github" or p.name in {"ci_config_check.py", "test_ci_config_check.py"} for p in paths):
+        run("python3", "ops/test_ci_config_check.py")
     authorization = Path(".github/workflows/ops")
     if paths & {
         authorization / "test-production-authorization.py",

@@ -457,3 +457,115 @@ fn rejects_internal_subsets_without_expanding_entities() {
         Err(NzbError::InternalSubset)
     ));
 }
+
+#[test]
+fn validation_walk_matches_the_full_parse_for_every_fixture() {
+    let fourth = SEGMENT.replace("number=\"1\"", "number=\"4\"");
+    let max = file(&SEGMENT.replace("bytes=\"9\"", "bytes=\"18446744073709551615\""));
+    let ok = file(SEGMENT);
+    let mut inputs: Vec<String> = vec![
+        "<wrong/>".into(),
+        "<nzb>".into(),
+        "<nzb/>".into(),
+        "<nzb xmlns=\"urn:other\"/>".into(),
+        format!("<nzb xmlns=\"urn:other\">{ok}</nzb>"),
+        format!("<nzb>{ok}<head/></nzb>"),
+        format!("<nzb><head/><head/>{ok}</nzb>"),
+        format!("<nzb><head><meta type=\"a\">x</meta><meta type=\"b\">y</meta></head>{ok}</nzb>"),
+        format!("<nzb><head><meta>x</meta></head>{ok}</nzb>"),
+        format!("<nzb><head><meta type=\"a\"><b/></meta></head>{ok}</nzb>"),
+        format!("<nzb><head><other/></head>{ok}</nzb>"),
+        format!("<nzb>{ok}<extra/></nzb>"),
+        format!("<nzb>{ok}text</nzb>"),
+        format!("<nzb>{max}{ok}</nzb>"),
+        format!("<nzb>{max}</nzb>"),
+        format!("<!DOCTYPE nzb [<!ENTITY sample \"x\">]><nzb>{ok}</nzb>"),
+        format!("<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\"><nzb>{ok}</nzb>"),
+        format!("<nzb>{}</nzb>", file(&SEGMENT.repeat(2))),
+        format!("<nzb>{}</nzb>", file(&format!("{fourth}{fourth}{SEGMENT}{SEGMENT}"))),
+        format!("<nzb>{}</nzb>", file(&format!("{fourth}{SEGMENT}"))),
+        format!("<nzb>{}</nzb>", file("")),
+        format!("<nzb>{}</nzb>", file(&SEGMENT.replace("part@example", "<![CDATA[ <x@y> ]]>"))),
+        format!("<nzb>{}</nzb>", file(&SEGMENT.replace("part@example", "pa<!--c-->rt@example"))),
+        format!("<nzb>{}</nzb>", file(&SEGMENT.replace("part@example", "pa<b/>rt"))),
+        format!("<nzb>{}</nzb>", file("<segment bytes=\"9\" number=\"1\">a b</segment>")),
+        format!("<nzb>{}</nzb>", ok.replace("<group>alt.binaries.example</group>", "")),
+        format!("<nzb>{}</nzb>", ok.replace("alt.binaries.example", "alt binaries")),
+        format!("<nzb>{}</nzb>", ok.replace("alt.binaries.example", "")),
+        format!("<nzb>{}</nzb>", ok.replace("<group>", "<group xmlns='urn:other'>")),
+        format!("<nzb>{}</nzb>", ok.replace("<groups>", "<x/><groups>")),
+        format!("<nzb>{}</nzb>", ok.replace("</segments>", "</segments><extra/>")),
+        format!("<nzb>{}</nzb>", ok.replace("<segments>", "<segment/><segments>")),
+        format!("<nzb>{}</nzb>", ok.replace("</groups>", "</groups><groups/>")),
+    ];
+    for source in [
+        r#" poster="poster""#,
+        r#" subject="subject""#,
+        r#" date="1700000000""#,
+        r#" bytes="9""#,
+        r#" number="1""#,
+    ] {
+        inputs.push(format!("<nzb>{}</nzb>", ok.replace(source, "")));
+    }
+    for (source, value) in [
+        ("1700000000", "-1"),
+        ("1700000000", "18446744073709551616"),
+        (r#"bytes="9"#, r#"bytes="1.5"#),
+        (r#"number="1"#, r#"number="0"#),
+        (r#"number="1"#, r#"number="4294967296"#),
+        (r#"number="1"#, r#"number="+1"#),
+    ] {
+        inputs.push(format!("<nzb>{}</nzb>", ok.replace(source, value)));
+    }
+    for value in [
+        "",
+        "  ",
+        "&lt;only-start",
+        "&lt; a@b &gt;",
+        "x y",
+        "x&#10;y",
+        "雪",
+        "&lt;&gt;",
+    ] {
+        inputs.push(format!(
+            "<nzb>{}</nzb>",
+            file(&SEGMENT.replace("part@example", value))
+        ));
+    }
+    // Several defects at once: the first one in walk order must win.
+    let bad_group = ok.replace("alt.binaries.example", "alt binaries");
+    let bad_id = SEGMENT.replace("part@example", "x y");
+    let two_max = file(&format!(
+        "{}{}",
+        SEGMENT.replace("bytes=\"9\"", "bytes=\"18446744073709551615\""),
+        fourth.replace("bytes=\"9\"", "bytes=\"18446744073709551615\"")
+    ));
+    inputs.push(format!("<nzb>{bad_group}{}</nzb>", file(&bad_id)));
+    inputs.push(format!("<nzb>{}{bad_group}</nzb>", file(&bad_id)));
+    inputs.push(format!("<nzb>{two_max}</nzb>"));
+    inputs.push(format!("<nzb>{max}{}</nzb>", file(&bad_id)));
+    inputs.push(format!(
+        "<nzb>{}</nzb>",
+        file(&format!("{fourth}{SEGMENT}{fourth}{bad_id}"))
+    ));
+    inputs.push(format!(
+        "<nzb>{}{max}</nzb>",
+        file(&format!("{fourth}{SEGMENT}{fourth}"))
+    ));
+    inputs.push(format!("<nzb>{ok}</nzb>"));
+    inputs.push(format!("<nzb xmlns=\"{NZB_NAMESPACE}\">{ok}</nzb>"));
+
+    for input in &inputs {
+        let validated = NzbXmlFiles::parse(input).map(|files| files.file_count());
+        let full = NzbDocument::parse(input).map(|document| document.files().len());
+        match (validated, full) {
+            (Ok(left), Ok(right)) => assert_eq!(left, right, "{input}"),
+            (Err(left), Err(right)) => assert_eq!(
+                (format!("{left:?}"), left.to_string()),
+                (format!("{right:?}"), right.to_string()),
+                "{input}"
+            ),
+            (left, right) => panic!("diverged on {input}: {left:?} vs {right:?}"),
+        }
+    }
+}

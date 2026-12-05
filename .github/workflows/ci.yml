@@ -174,9 +174,11 @@ jobs:
       tooling: ${{ needs.preflight.outputs.tooling != 'false' }}
 
   rust:
-    # Preserve the protected check name. A skipped draft check has a different name.
-    # A successful docs-only preflight skips the protected check as a success.
-    name: ${{ github.event.pull_request.draft && 'Rust checks (runs when ready)' || 'Rust checks' }}
+    # The protected check name stays literal: the overflow executor matches the
+    # raw `name:` text, and ops/ci_config_check.py enforces it before push.
+    # Drafts skip it; marking a PR ready queues a new pending "Rust checks" for
+    # the same SHA at once. A successful docs-only preflight skips it as a success.
+    name: Rust checks
     needs: [preflight, reuse, full]
     if: >-
       ${{ always() && (github.event_name != 'pull_request' ||
@@ -290,7 +292,10 @@ jobs:
             artifact=$PR_ARTIFACT digest=$PR_DIGEST run=$PR_RUN
           fi
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            [[ "$artifact" =~ ^[0-9]+$ && "${digest#sha256:}" =~ ^[0-9a-f]{64}$ && "$run" =~ ^[0-9]+$ ]]
+            # Name the missing upload output; a runner that omits one must fail loudly.
+            [[ "$artifact" =~ ^[0-9]+$ ]] || { echo "::error::Worker bundle artifact ID is missing or invalid: '$artifact'"; exit 1; }
+            [[ "${digest#sha256:}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Worker bundle artifact digest is missing or invalid: '$digest'"; exit 1; }
+            [[ "$run" =~ ^[0-9]+$ ]] || { echo "::error::Worker bundle source run is missing or invalid: '$run'"; exit 1; }
             printf 'artifact=%s\ndigest=%s\nrun=%s\n' "$artifact" "$digest" "$run" >> "$GITHUB_OUTPUT"
             printf 'Worker bundle ID %s, digest %s, source run %s.\n' "$artifact" "$digest" "$run" >> "$GITHUB_STEP_SUMMARY"
             jq -n --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
