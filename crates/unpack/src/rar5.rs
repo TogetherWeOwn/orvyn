@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom, Write},
     pin::pin,
@@ -20,7 +21,7 @@ use crate::{
     WindowPool, MAX_VOLUMES,
 };
 use futures_util::{
-    future::{ready, select, Either},
+    future::{select, Either},
     stream, StreamExt,
 };
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, PART_SIZE};
@@ -162,7 +163,21 @@ pub async fn large_rar5_member<B: RangeStore>(
 
 struct CatalogInput<'a, B> {
     store: &'a B,
-    ranges: BTreeMap<(&'a str, u64), Vec<u8>>,
+    ranges: BTreeMap<(&'a str, u64), CatalogRange>,
+}
+
+struct CatalogRange {
+    length: usize,
+    bytes: OnceCell<Vec<u8>>,
+}
+
+impl CatalogRange {
+    fn new(length: u64) -> Self {
+        Self {
+            length: length.min(CATALOG_RANGE_BYTES) as usize,
+            bytes: OnceCell::new(),
+        }
+    }
 }
 
 impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
@@ -172,14 +187,21 @@ impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
         offset: u64,
         length: usize,
     ) -> nzb_storage::Result<Vec<u8>> {
-        if let Some(bytes) = self
+        let Some(range) = self
             .ranges
             .get(&(key, offset))
-            .filter(|bytes| bytes.len() == length)
-        {
+            .filter(|range| range.length == length)
+        else {
+            return self.store.read_range(key, offset, length).await;
+        };
+        if let Some(bytes) = range.bytes.get() {
             return Ok(bytes.clone());
         }
-        self.store.read_range(key, offset, length).await
+        let bytes = self.store.read_range(key, offset, length).await?;
+        if bytes.len() == length {
+            let _ = range.bytes.set(bytes.clone());
+        }
+        Ok(bytes)
     }
 }
 
@@ -189,8 +211,8 @@ async fn prefetch_catalog<'a, B: RangeStore>(
     cancel: &CancellationToken,
     minimum: u64,
 ) -> Result<CatalogInput<'a, B>> {
-    // Two aligned probes per volume use at most 4 MiB. The catalog still
-    // enforces its normal parsing budget and can fetch other ranges on demand.
+    // Prefetch at most 2 MiB of headers. Reserve cache slots for aligned tails
+    // so the parser can revisit a tail it has already read without another GET.
     let packed = volumes
         .iter()
         .fold(0u64, |total, volume| total.saturating_add(volume.bytes()));
@@ -200,27 +222,31 @@ async fn prefetch_catalog<'a, B: RangeStore>(
             ranges: BTreeMap::new(),
         });
     }
-    let offsets = volumes
-        .iter()
-        .copied()
-        .filter(|volume| volume.bytes() != 0)
-        .flat_map(|volume| {
-            let last = (volume.bytes() - 1) / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
-            std::iter::once((volume, 0)).chain((last != 0).then_some((volume, last)))
-        });
-    let reads = stream::iter(offsets)
-        .map(|(volume, offset)| async move {
-            let length = (volume.bytes() - offset).min(CATALOG_RANGE_BYTES) as usize;
-            let bytes = store.read_range(volume.key(), offset, length).await.ok()?;
-            (bytes.len() == length).then_some(((volume.key(), offset), bytes))
+    let mut ranges = BTreeMap::new();
+    for volume in volumes.iter().filter(|volume| volume.bytes() != 0) {
+        let key = volume.key();
+        let size = volume.bytes();
+        let tail = (size - 1) / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
+        ranges.insert((key, 0), CatalogRange::new(size));
+        if tail != 0 {
+            ranges.insert((key, tail), CatalogRange::new(size - tail));
+        }
+    }
+    let reads = stream::iter(ranges.iter().filter(|((_, offset), _)| *offset == 0))
+        .map(|(&(key, _), range)| async move {
+            if let Ok(bytes) = store.read_range(key, 0, range.length).await {
+                if bytes.len() == range.length {
+                    let _ = range.bytes.set(bytes);
+                }
+            }
         })
         .buffer_unordered(4)
-        .filter_map(ready)
-        .collect();
+        .collect::<()>();
     match select(pin!(cancel.cancelled()), pin!(reads)).await {
-        Either::Left(_) => Err(StorageError::Cancelled.into()),
-        Either::Right((ranges, _)) => Ok(CatalogInput { store, ranges }),
+        Either::Left(_) => return Err(StorageError::Cancelled.into()),
+        Either::Right(_) => {}
     }
+    Ok(CatalogInput { store, ranges })
 }
 
 pub(crate) async fn catalog_member<B: RangeStore>(
