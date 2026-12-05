@@ -33,16 +33,6 @@ jobs:
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-      - name: Set up sccache
-        if: github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - name: Enable the main compiler cache
-        if: github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'
-        run: |
-          if command -v sccache >/dev/null; then
-            echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
-            echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
-          fi
       # PR attempts are evidence for main. Restore build caches only on main,
       # because earlier PR revisions can write entries in the same PR scope.
       - name: Restore dependency builds

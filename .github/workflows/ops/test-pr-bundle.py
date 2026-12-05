@@ -34,8 +34,8 @@ ENDPOINTS = {
     f"actions/runs/123/artifacts?name={NAME}&per_page=30": {"artifacts": [ARTIFACT]},
     "actions/runs/123/attempts/2/jobs?per_page=30": {
         "jobs": [{"name": name, "run_attempt": 2, "conclusion": "success",
-                  "steps": [{"name": step, "conclusion": "success"} for step in sorted(MODULE["BUNDLE_STEPS"])]
-                  if name == "Rust checks" else []}
+                  "steps": [{"name": step, "conclusion": "success"}
+                            for step in sorted(MODULE["FULL_STEPS"].get(name, ()))]}
                  for name in sorted(MODULE["FULL_JOBS"])],
     },
 }
@@ -78,14 +78,14 @@ class TestedPullRequestBundle(unittest.TestCase):
                 self.assertIsNone(OPS["bundle"](MAIN))
             job["run_attempt"] = 2
 
-    def test_skipped_smoke_or_upload_requires_a_full_run(self):
+    def test_skipped_required_steps_require_a_full_run(self):
         jobs = self.endpoints["actions/runs/123/attempts/2/jobs?per_page=30"]["jobs"]
-        gate = next(job for job in jobs if job["name"] == "Rust checks")
-        for step in gate["steps"]:
-            with self.subTest(step=step["name"]):
-                step["conclusion"] = "skipped"
-                self.assertIsNone(OPS["bundle"](MAIN))
-                step["conclusion"] = "success"
+        for job in jobs:
+            for step in job["steps"]:
+                with self.subTest(job=job["name"], step=step["name"]):
+                    step["conclusion"] = "skipped"
+                    self.assertIsNone(OPS["bundle"](MAIN))
+                    step["conclusion"] = "success"
 
     def test_fork_and_expired_artifact_require_a_full_run(self):
         artifact = self.endpoints[f"actions/runs/123/artifacts?name={NAME}&per_page=30"]["artifacts"][0]
