@@ -111,6 +111,11 @@ try {
   });
   assert.ok(compatible.calls <= 3 && compatible.configReads === 1);
 
+  // A disabled quota schedule drops the quota alert even though usage is fetched in the batch.
+  await db.prepare("UPDATE queue_control SET quota_enabled = 0").run();
+  check(await get("/api/warnings"), [failed, providers, credentials], 3);
+  await db.prepare("UPDATE queue_control SET quota_enabled = 1").run();
+
   // Dismissed system alerts drop out of the result.
   await db.prepare("INSERT INTO dismissed_warnings (id) VALUES (?), (?)").bind(quota.dismiss_id, credentials.dismiss_id).run();
   check(await get("/api/warnings"), [failed, providers], 3);
