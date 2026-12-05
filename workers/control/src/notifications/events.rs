@@ -155,17 +155,26 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     let Some(priority) = target.priority(message.kind, &message.category) else {
         return Ok(true);
     };
-    let current = config::current(env, db).await?;
-    if !current.notifications.iter().any(|current| {
-        current.name == target.name
-            && current.provider == target.provider
-            && current.priority(message.kind, &message.category).is_some()
+    // Settings usually have not changed since the row was queued, so the
+    // snapshot already decoded is the current configuration.
+    let sealed = config::sealed_current(db).await?;
+    let changed;
+    let current = if sealed.as_deref() == Some(row.sealed.as_str()) {
+        &settings
+    } else {
+        changed = config::decode(env, sealed)?;
+        &changed
+    };
+    if !current.notifications.iter().any(|candidate| {
+        candidate.name == target.name
+            && candidate.provider == target.provider
+            && candidate.priority(message.kind, &message.category).is_some()
     }) {
         return Ok(true);
     }
     send(
         env,
-        crate::outbound::Client::new(env, &current),
+        crate::outbound::Client::new(env, current),
         target,
         priority,
         &format!("{}-{}", row.id, row.target),
@@ -174,6 +183,9 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     )
     .await
 }
+
+const NEXT_DELAY: &str = "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
+         WHERE finished = 0 ORDER BY next_attempt, sequence LIMIT 1";
 
 /// Returns the time until pending work, in seconds.
 pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
@@ -187,36 +199,40 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
         )
         .first(None)
         .await?;
-    if let Some(next) = delivery {
-        let success = deliver_one(env, db, &next).await.unwrap_or(false);
-        let attempts = next.attempts + 1;
-        let finished = success || attempts >= MAX_ATTEMPTS;
-        if finished && !success {
-            nzb_core::observability::note("service_notification_exhausted");
-        }
-        db.sql(
-            "UPDATE service_notifications SET attempts = ?3, next_attempt = unixepoch() + ?4,
-             finished = CASE WHEN ?5 THEN unixepoch() ELSE 0 END,
-             sealed = CASE WHEN ?5 THEN '' ELSE sealed END,
-             message = CASE WHEN ?5 THEN '' ELSE message END
-             WHERE sequence = ?1 AND next_attempt = ?2 AND finished = 0",
-            &[
-                (next.sequence as f64).into(),
-                (next.next_attempt as f64).into(),
-                attempts.into(),
-                (10_u32 << attempts).into(),
-                u8::from(finished).into(),
-            ],
-        )?
-        .run()
-        .await?;
+    let Some(next) = delivery else {
+        return db.prepare(NEXT_DELAY).first(Some("delay")).await;
+    };
+    let success = deliver_one(env, db, &next).await.unwrap_or(false);
+    let attempts = next.attempts + 1;
+    let finished = success || attempts >= MAX_ATTEMPTS;
+    if finished && !success {
+        nzb_core::observability::note("service_notification_exhausted");
     }
-    db.prepare(
-        "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
-         WHERE finished = 0 ORDER BY next_attempt, sequence LIMIT 1",
-    )
-    .first(Some("delay"))
-    .await
+    // Finish the row and read the next wake-up in one round trip.
+    #[derive(Deserialize)]
+    struct Next {
+        delay: u64,
+    }
+    let finalize = db.sql(
+        "UPDATE service_notifications SET attempts = ?3, next_attempt = unixepoch() + ?4,
+         finished = CASE WHEN ?5 THEN unixepoch() ELSE 0 END,
+         sealed = CASE WHEN ?5 THEN '' ELSE sealed END,
+         message = CASE WHEN ?5 THEN '' ELSE message END
+         WHERE sequence = ?1 AND next_attempt = ?2 AND finished = 0",
+        &[
+            (next.sequence as f64).into(),
+            (next.next_attempt as f64).into(),
+            attempts.into(),
+            (10_u32 << attempts).into(),
+            u8::from(finished).into(),
+        ],
+    )?;
+    let results = db.0.batch(vec![finalize, db.prepare(NEXT_DELAY)]).await?;
+    let pending = results
+        .last()
+        .ok_or_else(|| crate::error("missing notification delay"))?
+        .results::<Next>()?;
+    Ok(pending.first().map(|row| row.delay))
 }
 
 #[derive(Deserialize)]
