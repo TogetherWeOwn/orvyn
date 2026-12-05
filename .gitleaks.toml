@@ -1,0 +1,15 @@
+# Secret-scan settings. Default rules stay on; only the generic-api-key rule is
+# relaxed, and only for three test fixture files that hold fake, non-secret
+# credentials. Path allowlists survive new commits, unlike .gitleaksignore
+# fingerprints, so full-history scans of PR heads stay green.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake credentials in test fixtures"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^\.github/workflows/ops/test-production-authorization\.py$''',
+  '''^workers/control/tests/ui_assets\.rs$''',
+  '''^workers/control/tests/workerd\.mjs$''',
+]
