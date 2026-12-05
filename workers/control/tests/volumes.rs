@@ -28,6 +28,91 @@ fn group(names: &[&'static str]) -> Grouped {
     }
 }
 
+fn overlap_routes(names: &[&str]) -> ((bool, usize), (bool, usize)) {
+    let grouped = volumes::group(names.iter().copied().enumerate().collect(), |(_, name)| {
+        name
+    });
+    let [plan] = grouped.groups.as_slice() else {
+        return ((false, 0), (false, 0));
+    };
+    if plan.format != "rar" || plan.volumes.len() < 2 {
+        return ((false, 0), (false, 0));
+    }
+
+    let is_parity = |index: usize| {
+        names[index]
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("par2"))
+    };
+    let mut previous_visits = 0;
+    let previous = (0..names.len()).all(|index| {
+        plan.volumes.iter().any(|&(volume, _)| {
+            previous_visits += 1;
+            volume == index
+        }) || is_parity(index)
+    });
+
+    let mut marked = 0;
+    let current = volumes::all_archive_or_parity(
+        names.len(),
+        plan.volumes
+            .iter()
+            .map(|&(index, _)| index)
+            .inspect(|_| marked += 1),
+        is_parity,
+    );
+    // At most one membership read per file after marking the volume indices.
+    ((previous, previous_visits), (current, marked + names.len()))
+}
+
+#[test]
+fn overlap_membership_visits_each_volume_once() {
+    let mut names = Vec::new();
+    for position in 0..512 {
+        if position == 0 {
+            names.push("fixture.PAR2".to_owned());
+        } else if position % 16 == 0 {
+            names.push(format!("fixture.vol{position}+1.par2"));
+        }
+        let part = (position * 173 + 71) % 512 + 1;
+        names.push(format!("fixture.part{part:03}.rar"));
+    }
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let ((previous, previous_visits), (current, current_visits)) = overlap_routes(&names);
+    assert!(previous && current);
+    assert_eq!(current_visits, 512 + names.len());
+    assert!(
+        current_visits * 20 <= previous_visits,
+        "{previous_visits} -> {current_visits} index visits"
+    );
+    println!("overlap selected, {previous_visits} -> {current_visits} index visits");
+}
+
+#[test]
+fn overlap_membership_preserves_fallbacks() {
+    for (names, overlaps) in [
+        (
+            &["fixture.part3.rar", "fixture.part1.rar", "notes.txt"][..],
+            false,
+        ),
+        (&["fixture.part3.rar", "", "fixture.part1.rar"], false),
+        (&["fixture.part1.rar", "fixture.par2"], false),
+        (&["fixture.7z.002", "fixture.7z.001"], false),
+        (
+            &["fixture.part2.rar", "fixture.part1.rar", "other.rar"],
+            false,
+        ),
+        // A missing part with no NZB entry remains a runtime fallback.
+        (
+            &["fixture.part3.rar", "fixture.part1.rar", "fixture.par2"],
+            true,
+        ),
+    ] {
+        let ((previous, _), (current, _)) = overlap_routes(names);
+        assert_eq!((previous, current), (overlaps, overlaps), "{names:?}");
+    }
+}
+
 #[test]
 fn orders_volumes_across_case_and_naming_schemes() {
     let grouped = group(&[

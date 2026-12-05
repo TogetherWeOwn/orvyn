@@ -2158,8 +2158,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && plans[0].archive.format == "rar"
         && plans[0].indices.len() > 1
         && sizes.iter().map(|file| file.bytes).sum::<u64>() >= 256 * 1024 * 1024
-        && sizes.iter().enumerate().all(|(index, file)| {
-            plans[0].indices.contains(&index) || parity_name(&file.hint).is_some()
+        && volumes::all_archive_or_parity(sizes.len(), plans[0].indices.iter().copied(), |index| {
+            parity_name(&sizes[index].hint).is_some()
         }) {
         plans.pop().map(Rc::new)
     } else {
