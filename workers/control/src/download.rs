@@ -2577,7 +2577,11 @@ impl<'a> ArticleSource<'a> {
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             local: None,
-            seed: context.take_live(),
+            seed: if stat {
+                context.preflight_live()
+            } else {
+                context.take_live()
+            },
             share: 1,
             providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())
                 .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null()),

@@ -97,6 +97,8 @@ struct StagedKey {
     object_key: String,
 }
 const PREFLIGHT_WINDOW: usize = 256;
+/// Bound the per-file provider setup even when every file has only one article.
+const MAX_PREFLIGHT_FILES_PER_STEP: usize = 8;
 
 fn download_key(scope: &str) -> String {
     format!("_staging/{scope}/file")
@@ -342,6 +344,9 @@ struct FilePlan {
     /// Old file plans replay the standalone publication checkpoint even when it is empty.
     #[serde(default)]
     skip_empty_standalone: bool,
+    /// Old file plans replay the original per-window preflight checkpoints.
+    #[serde(default)]
+    pack_preflight: bool,
 }
 
 enum Unpack<'a> {
@@ -443,6 +448,11 @@ impl Phase<'_> {
     /// The live controls read with the phase, handed out once.
     pub fn take_live(&self) -> Option<LiveControls> {
         self.live.borrow_mut().take()
+    }
+
+    /// Each STAT source can seed its controls from the phase read while it is fresh.
+    pub(crate) fn preflight_live(&self) -> Option<LiveControls> {
+        self.live.borrow().clone()
     }
 
     fn journal(&self) -> Journal<'_> {
@@ -675,25 +685,39 @@ impl Pipeline {
                     overlap_rar5: true,
                     check_multi_archive_paths: true,
                     skip_empty_standalone: true,
+                    pack_preflight: true,
                 })
                 .collect())
         })
         .await
     }
 
-    async fn preflight(&self, number: usize, start: usize) -> Result<Option<usize>> {
+    async fn preflight(
+        &self,
+        windows: &[(usize, usize)],
+        allowed_missing: usize,
+    ) -> Result<Option<usize>> {
         self.phase("Checking article availability", async |context| {
             let index = context.index().await?;
-            let file = index
-                .files()
-                .get(number)
-                .ok_or_else(|| error("missing indexed file"))?;
-            let segments = file.segments();
-            let window = segments
-                .get(start..(start + PREFLIGHT_WINDOW).min(segments.len()))
-                .ok_or_else(|| error("missing indexed articles"))?;
             let settings = context.settings()?;
-            download::missing_articles(context, &self.env, &settings, file, window).await
+            let mut missing = 0;
+            for &(number, start) in windows {
+                let file = index
+                    .files()
+                    .get(number)
+                    .ok_or_else(|| error("missing indexed file"))?;
+                let segments = file.segments();
+                let window = segments
+                    .get(start..(start + PREFLIGHT_WINDOW).min(segments.len()))
+                    .ok_or_else(|| error("missing indexed articles"))?;
+                missing +=
+                    download::missing_articles(context, &self.env, &settings, file, window).await?;
+                if missing > allowed_missing || context.cancel.is_cancelled() {
+                    break;
+                }
+            }
+            // A threshold miss is a checkpoint result so the Workflow does not retry it.
+            Ok(missing)
         })
         .await
     }
@@ -2194,23 +2218,56 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             return Err(error("NZB exceeds the workflow step budget"));
         }
         let mut completion = Completion::new(articles, minimum.max(1));
-        for &index in &primary {
-            for start in (0..sizes[index].articles).step_by(PREFLIGHT_WINDOW) {
-                let name = format!("check articles {index} from {start}");
-                let Some(missing) = step_with_timeout(workflow, &name, "7 days", {
-                    let pipeline = pipeline.clone();
-                    move || {
-                        let pipeline = pipeline.clone();
-                        async move { pipeline.preflight(index, start).await }
-                    }
-                })
-                .await?
-                else {
-                    return Ok(cancelled);
-                };
-                completion
-                    .record(missing)
-                    .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
+        if sizes.first().is_some_and(|file| file.pack_preflight)
+            && (2..=MAX_PREFLIGHT_FILES_PER_STEP).contains(&state.steps)
+            && articles <= PREFLIGHT_WINDOW
+        {
+            let windows: Rc<[_]> = primary
+                .iter()
+                .copied()
+                .filter(|&index| sizes[index].articles > 0)
+                .map(|index| (index, 0))
+                .collect();
+            let name = "check articles for small job";
+            let allowed_missing = completion.remaining();
+            let Some(missing) = step_with_timeout(workflow, name, "7 days", {
+                let pipeline = pipeline.clone();
+                move || {
+                    let (pipeline, windows) = (pipeline.clone(), windows.clone());
+                    async move { pipeline.preflight(&windows, allowed_missing).await }
+                }
+            })
+            .await?
+            else {
+                return Ok(cancelled);
+            };
+            completion
+                .record(missing)
+                .map_err(|err| crate::runtime::checkpoint_failure(name, err))?;
+            state.steps = 1;
+        } else {
+            for &index in &primary {
+                for start in (0..sizes[index].articles).step_by(PREFLIGHT_WINDOW) {
+                    let name = format!("check articles {index} from {start}");
+                    let allowed_missing = completion.remaining();
+                    let Some(missing) =
+                        step_with_timeout(workflow, &name, "7 days", {
+                            let pipeline = pipeline.clone();
+                            move || {
+                                let pipeline = pipeline.clone();
+                                async move {
+                                    pipeline.preflight(&[(index, start)], allowed_missing).await
+                                }
+                            }
+                        })
+                        .await?
+                    else {
+                        return Ok(cancelled);
+                    };
+                    completion
+                        .record(missing)
+                        .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
+                }
             }
         }
     }
