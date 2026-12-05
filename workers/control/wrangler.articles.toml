@@ -45,6 +45,9 @@ new_sqlite_classes = ["ProviderConnections"]
 binding = "METRICS"
 dataset = "nzb_control_metrics"
 
+[version_metadata]
+binding = "WORKER_VERSION"
+
 [vars]
 # Provider sessions open beside the pipelines, which start near D1 and R2.
 PLACEMENT_HINT = "weur"
@@ -67,6 +70,9 @@ class_name = "ProviderConnections"
 binding = "METRICS"
 dataset = "nzb_control_metrics_staging"
 
+[env.staging.version_metadata]
+binding = "WORKER_VERSION"
+
 [env.staging.vars]
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
@@ -87,3 +93,9 @@ head_sampling_rate = 0.05
 
 [env.staging.observability.issues]
 enabled = true
+
+[version_metadata]
+binding = "WORKER_VERSION"
+
+[env.staging.version_metadata]
+binding = "WORKER_VERSION"

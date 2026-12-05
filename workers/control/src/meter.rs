@@ -182,7 +182,7 @@ pub fn output(bytes: u64) {
                 meter
                     .inputs_landed_ms
                     .get()
-                    .map(|landed| at.saturating_sub(landed)),
+                    .and_then(|landed| at.checked_sub(landed)),
             );
         }
     });

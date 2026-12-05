@@ -5,9 +5,9 @@ use std::{
     rc::Rc,
 };
 
-use worker::{Date, Headers, Request, Response, Result};
+use worker::{Date, Env, Headers, Request, Response, Result, WorkerVersionMetadata};
 
-use super::{error_class, Event, Par2BlockVerdict, Reference, HEADER};
+use super::{error_class, ArticleBatchOutcome, Event, Par2BlockVerdict, Reference, HEADER};
 
 const JOB_HEADER: &str = "x-job-reference";
 
@@ -185,6 +185,7 @@ impl Observation {
             server_slot: connections.map(|(slot, _, _)| slot),
             connection_limit: connections.map(|(_, _, limit)| limit),
             par2_block_verdict: None,
+            article_batch: None,
         }
     }
 }
@@ -248,6 +249,20 @@ pub fn note(class: &'static str) {
     }
 }
 
+pub fn deployed_failure(env: &Env, status: u16, class: &'static str) {
+    if let Some(context) = current() {
+        let version = env.get_binding::<WorkerVersionMetadata>("WORKER_VERSION");
+        let tag = version.ok().map(|version| version.tag());
+        let mut event = context.event(status, Some(class), context.job_ref.as_ref(), None);
+        // A release can deploy a tested bundle from an equivalent Git tree.
+        event.commit = tag
+            .as_deref()
+            .filter(|sha| super::hex(sha, 40))
+            .or(event.commit);
+        log(&event);
+    }
+}
+
 pub fn connection_peak(server_slot: usize, peak: usize, limit: u16) {
     if let Some(context) = current() {
         context.emit(
@@ -267,6 +282,30 @@ pub fn par2_block_verdict(verdict: Par2BlockVerdict, deployment_tag: Option<&str
             .filter(|sha| super::hex(sha, 40))
             .or(event.commit);
         event.par2_block_verdict = Some(verdict);
+        log(&event);
+    }
+}
+
+pub fn article_batch_outcome(env: &Env, outcome: ArticleBatchOutcome) {
+    if outcome.missing == 0 && outcome.provider_errors == 0 && outcome.rejected_yenc == 0 {
+        return;
+    }
+    if let Some(context) = current() {
+        let deployment_tag = env
+            .get_binding::<WorkerVersionMetadata>("WORKER_VERSION")
+            .ok()
+            .map(|version| version.tag());
+        let mut event = context.event(
+            200,
+            Some("article_batch_outcome"),
+            context.job_ref.as_ref(),
+            None,
+        );
+        event.commit = deployment_tag
+            .as_deref()
+            .filter(|sha| super::hex(sha, 40))
+            .or(event.commit);
+        event.article_batch = Some(outcome);
         log(&event);
     }
 }

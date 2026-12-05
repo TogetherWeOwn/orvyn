@@ -144,6 +144,8 @@ parts.set("<policy-outage-required>", ["policy-outage-required.txt", empty]);
 parts.set("<policy-outage-optional>", ["policy-outage-optional.txt", empty]);
 parts.set("<policy-retry-limit>", ["policy-retry-limit.txt", empty]);
 parts.set("<download-raw>", ["raw.txt", Buffer.from("abc")]);
+parts.set("<download-raw-corrupt>", ["raw.txt", Buffer.from("abc")]);
+const rawCorruptReferences = [];
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
   parts.set(`<${segment}>`, ["cooldown.bin", Buffer.from([position]), position, cooldownSegments.length]);
@@ -313,6 +315,11 @@ const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
 const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
 const filler = Buffer.alloc(segmentBytes, 0x61);
 const segmentCount = Math.ceil(largeBytes / segmentBytes);
+const sfvPartBytes = 16 * 1024 * 1024;
+const sfvLarge = Buffer.alloc(sfvPartBytes + 53, 0x61);
+sfvLarge.fill(0x62, sfvPartBytes);
+const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
+const sfvReads = new Map();
 let firstSegmentCalls = 0;
 let simulatedFailures = 0;
 let releasePaused;
@@ -380,6 +387,12 @@ function spannedIndex(prefix = "spanned") {
 }
 
 function segment(id) {
+  const sfvSegment = /^<(sfvproof-(?:matched|legacy)-large\.bin)-(\d+)>$/.exec(id);
+  if (sfvSegment) {
+    const [, name, part] = sfvSegment;
+    const offset = Number(part) * segmentBytes;
+    return [name, sfvLarge.subarray(offset, offset + segmentBytes), offset, sfvLarge.length];
+  }
   const spannedId = /^<spanned[a-z]*-(\d+)-(\d+)>$/.exec(id);
   if (spannedId) {
     const [volume, index] = spannedId.slice(1).map(Number);
@@ -424,10 +437,15 @@ async function articles(request) {
     await setTimeout(50);
     activePeerBatches -= 1;
   }
-  if (stat || ids.includes("<download-raw>")) {
+  const rawCorrupt = ids.includes("<download-raw-corrupt>");
+  if (stat || rawCorrupt || ids.includes("<download-raw>")) {
     if (stat) for (const id of ids) statCalls.push([id, server]);
     else for (const id of ids) calls.push([id, server]);
     const body = Buffer.from("=ybegin line=128 size=3 name=raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1");
+    if (!stat && rawCorrupt) {
+      rawCorruptReferences.push(request.headers.get("x-request-id"));
+      body[body.indexOf("352441c2")] = 0x30;
+    }
     const present = stat ? ids.flatMap((id, i) => parts.has(id) ? [i] : []) : [];
     const payloads = stat ? [] : [body];
     const header = Buffer.from(JSON.stringify({
@@ -639,6 +657,10 @@ async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "early-par2-reads.example.net") {
     earlyReads.push(await request.json());
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "sfv-proof.example.net") {
+    sfvReads.set(url.pathname.slice(1), await request.json());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === `${"b".repeat(32)}.r2.cloudflarestorage.com`) return compose(request, url);
@@ -985,14 +1007,14 @@ const scaled = (delay) => {
   if (!unit) throw new Error(\`Invalid Workflow retry delay \${delay}\`);
   return \`\${Math.ceil(count * units[unit] / ${pollDivisor})} milliseconds\`;
 };
-const fast = (step, trace) => new Proxy(step, {
+const fast = (step, run) => new Proxy(step, {
   get(target, property) {
     const value = Reflect.get(target, property);
     if (property !== "do") return typeof value === "function" ? value.bind(target) : value;
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
       : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } },
-        name.startsWith("publish verified archive ") ? () => trace(name, callback) : callback);
+          () => run(name, callback));
   },
 });
 export class DownloadPipeline extends Pipeline {
@@ -1011,11 +1033,58 @@ export class DownloadPipeline extends Pipeline {
         });
       }
     };
+    const dataKeys = new Set();
+    let measuring = false;
+    let reads = 0;
+    const run = async (name, callback) => {
+      if (name.startsWith("publish verified archive ")) return trace(name, callback);
+      if (name === "PAR2 verification and repair" && dataKeys.size) {
+        measuring = true;
+        reads = 0;
+        try {
+          return await callback();
+        } finally {
+          measuring = false;
+          await fetch("https://sfv-proof.example.net/" + event.payload, {
+            method: "POST", body: JSON.stringify(reads),
+          });
+        }
+      }
+      const result = await callback();
+      if (!name.startsWith("download from file ")) return result;
+      for (const { artifact } of result?.committed ?? []) {
+        const mode = /^sfvproof-([a-z]+)-.*[.]bin$/.exec(artifact.name)?.[1];
+        if (!mode) continue;
+        const key = "_staging/" + artifact.scope + "/" + artifact.key;
+        const bucket = this.env.STAGING;
+        dataKeys.add(key);
+        if (!artifact.crcs?.version) throw new Error("Missing generation-bound download CRCs");
+        if (mode === "legacy" || mode === "legacybad") delete artifact.crcs.version;
+        if (mode === "repaired") {
+          // The receipt shape emitted for a repaired artifact has no download checksums.
+          delete artifact.crcs;
+          delete artifact.digest;
+          delete artifact.landed_ms;
+        }
+        if (mode === "stale" || mode === "rewritten") {
+          const before = await bucket.get(key);
+          const bytes = new Uint8Array(await before.arrayBuffer());
+          if (mode === "rewritten") bytes[bytes.length - 1] ^= 1;
+          const after = await bucket.put(key, bytes);
+          if (before.version === after.version || (mode === "stale" && before.etag !== after.etag)) {
+            throw new Error("Unexpected generation or ETag after fixture rewrite");
+          }
+        }
+      }
+      return result;
+    };
     const staging = new Proxy(this.env.STAGING, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
         if (property === "get") return (key, options) => {
           if (options?.range) activeReads?.push(key);
+          // The verification step's initial PAR2/name probe reads exactly 16 KiB.
+          if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
           return bucket.get(key, options);
         };
         if (property === "delete") return async (key) => {
@@ -1031,7 +1100,7 @@ export class DownloadPipeline extends Pipeline {
     const env = new Proxy(this.env, {
       get(target, property) { return property === "STAGING" ? staging : Reflect.get(target, property); },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step, trace));
+    return new PipelineRunner().run(event.payload, env, fast(step, run));
   }
 }
 `;
@@ -2785,6 +2854,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await finished(raw)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");
   assert.deepEqual(statCalls.filter(([id]) => id === "<download-raw>"), [["<download-raw>", 1]]);
+  const corruptRaw = await add("Corrupt raw body", ["download-raw-corrupt"], 0, "", { pp: "0" });
+  assert.equal((await finished(corruptRaw)).status, "Failed");
+  assert.ok(rawCorruptReferences.length > 0);
+  const rawOutcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
+    && rawCorruptReferences.some((ref) => line.includes(`ref: '${ref}'`)));
+  assert.equal(rawOutcomes.length, rawCorruptReferences.length);
+  for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
   const missingPreflight = (await arr("addfile", { name: "Missing preflight.nzb", proof_fixture: "damaged" }, {
     method: "POST", body: index(["missing-preflight"], ""),
   })).nzo_ids[0];
@@ -3604,7 +3680,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const caseOutputs = (await bucket.list({ prefix: `tv/Case alias archive-${caseAlias}/` })).objects.map(({ key }) => key);
   assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
-  assert.ok(earlyReceipt.first_file_lag_ms >= 0 && earlyReceipt.first_file_lag_ms < 10_000, JSON.stringify(earlyReceipt));
+  const firstFile = earlyReceipt.first_file;
+  assert.ok(Number.isInteger(firstFile?.last_volume_landed_ms), JSON.stringify(earlyReceipt));
+  assert.equal(firstFile.published_ms - firstFile.last_volume_landed_ms, firstFile.latency_ms);
+  assert.equal(firstFile.latency_ms, earlyReceipt.first_file_lag_ms);
+  assert.ok(firstFile.latency_ms >= 0 && firstFile.latency_ms <= 10_000, JSON.stringify(earlyReceipt));
   assert.equal(earlyReceipt.stages.fetch.steps, 4, "each archive and index uses one fetch step");
   assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 5, JSON.stringify(earlyReceipt));
   // The pipeline announces its exit, so the job finishes without waiting for a queue tick.
@@ -3694,6 +3774,37 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(opaqueResult.status, "Completed", opaqueResult.fail_message);
   const checkedSfv = await add("Verify SFV fixture", ["sfv-ok", "sfv-target"], 0, "", { pp: "1" });
   assert.equal((await finished(checkedSfv)).status, "Completed");
+  for (const [mode, reads, fails] of [
+    ["matched", 0, false],
+    ["legacy", 3, false],
+    ["bad", 0, true],
+    ["legacybad", 1, true],
+    ["stale", 1, false],
+    ["rewritten", 1, true],
+    ["repaired", 1, false],
+  ]) {
+    const tag = `sfvproof-${mode}`;
+    const small = `${tag}-small.bin`;
+    const large = `${tag}-large.bin`;
+    const multipart = mode === "matched" || mode === "legacy";
+    const crcHex = (value) => value.toString(16).padStart(8, "0");
+    const lines = [`${small} ${crcHex(crc32(sfvSmall) + Number(mode.endsWith("bad")))}`];
+    if (multipart) lines.push(`${large} ${crcHex(crc32(sfvLarge))}`);
+    parts.set(`<${small}>`, [small, sfvSmall]);
+    parts.set(`<${tag}.sfv>`, [`${tag}.sfv`, Buffer.from(lines.join("\n") + "\n")]);
+    let nzb = index([small, `${tag}.sfv`]).slice(0, -6);
+    if (multipart) {
+      const segments = Array.from({ length: Math.ceil(sfvLarge.length / segmentBytes) }, (_, i) =>
+        `<segment bytes="${Math.min(segmentBytes, sfvLarge.length - i * segmentBytes)}" number="${i + 1}">${large}-${i}</segment>`);
+      nzb += `<file poster="fixture" date="1" subject='"${large}" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file>`;
+    }
+    const sfvJob = await addIndex(tag, nzb + "</nzb>", 0, { pp: "1" });
+    const result = await finished(sfvJob);
+    assert.equal(result.status, fails ? "Failed" : "Completed", `${mode}: ${result.fail_message}`);
+    if (fails) assert.equal(result.fail_message, "SFV checksum mismatch");
+    assert.equal(sfvReads.get(sfvJob), reads, `${mode} SFV data range GETs`);
+  }
+  console.log("SFV validation used 0 candidate versus 3 legacy data range GETs and preserved checksum failures");
   for (const [name, ids, failure] of [
     ["Reject corrupt archive", ["bad-checksum-zip"], /checksum/i],
     // A PAR2 set that covers other files leaves the archive to the archive check.

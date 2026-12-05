@@ -234,3 +234,9 @@ directory = "./ui"
 binding = "UI_ASSETS"
 # Keep the Worker's Access assertion and role checks in front of every asset.
 run_worker_first = true
+
+[version_metadata]
+binding = "WORKER_VERSION"
+
+[env.staging.version_metadata]
+binding = "WORKER_VERSION"

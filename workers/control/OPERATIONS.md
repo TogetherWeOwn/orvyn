@@ -550,6 +550,30 @@ encryption key. Plan how to resume queue and R2 state before switching both
 Workers to the recovered database. Delete rehearsal resources and temporary
 files, and confirm deletion in Cloudflare.
 
+### Synthetic recovery rehearsal
+
+With Python 3.11+, Node.js 24 and npm, export `CLOUDFLARE_ACCOUNT_ID` and
+`CLOUDFLARE_API_TOKEN` for an account where the token can create, read, write
+and delete test D1 databases, R2 buckets and R2 objects. Run from the repository
+root:
+
+```sh
+python3 ops/d1_fixture_restore.py
+```
+
+The command uses two fresh D1 databases and one private R2 bucket under a
+unique test-site prefix. It applies the checked-out Control migrations and
+inserts 10,000 synthetic jobs into the source. It reads the gzip export back
+from R2, verifies the SHA-256 from the object key, and imports into the empty
+restore database. The checks cover job and audit counts, configuration and
+final-object counts, decoded bytes, every migration history row, foreign keys,
+and the restored audit trigger. The command creates no Workers or public routes.
+
+A pass requires verified Cloudflare deletion of both databases and the bucket,
+removal of the local scratch files, and a total runtime of at most five minutes.
+On failure or interruption the command still attempts cleanup and reports the
+test-site names. The hourly test-site sweep covers any resources left behind.
+
 **Rehearsal on 2026-11-30.** With Wrangler 4.169.0, applied the five migrations
 to a synthetic source on Cloudflare. Exported to a temporary R2 bucket,
 verified the gzip SHA-256 on download, and imported into a fresh remote D1
@@ -830,7 +854,12 @@ stage records:
 `GET /api/receipts/<job-id>` returns the receipt (`job-receipt/v1`) for the
 job's latest attempt. It includes:
 
-- time to first published file;
+- time to first published file from the start of the attempt;
+- `first_file`, with the publication time and the landing time of the last
+  archive volume needed for that file in Unix milliseconds. For standalone files,
+  this uses the landing time of the downloaded file itself. `latency_ms` is the
+  difference. The landing time and latency are null when an input has no recorded
+  landing time. Historical receipts may use the latest available input timestamp;
 - pipeline and fetch rates;
 - `origin_mb_s_per_connection`, the article server's throughput per
   connection, without decode, R2 or D1 time.
@@ -1119,6 +1148,13 @@ settings control the log threshold, API request logging and credential warnings
 after Cloudflare Access. Provider tests share the same connection cap as
 downloads. For a transfer measurement use the Message-ID of a known small
 article on a saved provider. A test reads at most 2 MiB and retains no article.
+For a saved-provider connection failure, search Workers Logs by the API
+response's `X-Request-ID` and service `provider_connections`. The extra event
+classifies credential rejection (`provider_test_authentication`), a provider
+connection limit (`provider_test_connection_limit`), an identified TLS handshake
+failure (`provider_test_tls`), or another connection failure
+(`provider_test_connection`). The last class includes native socket failures
+where the runtime groups TCP and TLS errors together.
 
 An optional `RELEASE_AVAILABLE_VERSION` Worker variable advertises an approved
 stable version as three decimal components. The dashboard compares it with the

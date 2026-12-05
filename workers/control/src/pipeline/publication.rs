@@ -307,14 +307,7 @@ impl Pipeline {
         archive: &Archive,
         completed: &[String],
     ) -> Result<String> {
-        crate::meter::inputs_landed(
-            archive
-                .volumes
-                .iter()
-                .map(|volume| volume.landed_ms)
-                .max()
-                .flatten(),
-        );
+        crate::meter::inputs_landed(archive.last_volume_landed_ms());
         {
             let job = context
                 .db
@@ -379,10 +372,7 @@ impl Pipeline {
                 db: context.db,
                 job_id: context.id,
             };
-            let mut volumes = Vec::new();
-            for artifact in &archive.volumes {
-                volumes.push(context.open(artifact).await?);
-            }
+            let volumes = context.open_archive(archive).await?;
             let volumes = volumes.iter().collect::<Vec<_>>();
             let mut claim = |path: &str| {
                 let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1063,10 +1053,7 @@ async fn static_paths(
     policy: &Policy,
     archive: &Archive,
 ) -> Result<Option<usize>> {
-    let mut volumes = Vec::new();
-    for artifact in &archive.volumes {
-        volumes.push(context.open(artifact).await?);
-    }
+    let volumes = context.open_archive(archive).await?;
     let volumes = volumes.iter().collect::<Vec<_>>();
     let Ok(paths) = nzb_unpack::catalog_paths(&context.store, &volumes, &context.cancel).await
     else {
