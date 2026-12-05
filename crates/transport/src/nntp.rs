@@ -9,8 +9,10 @@ const MAX_COMMAND_BYTES: usize = 512;
 const MAX_STATUS_BYTES: usize = 512;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PIPELINE: usize = 16;
-/// Initial body capacity. Smaller replies can occupy every slot of a pipeline.
-const ARTICLE_RESERVE: usize = 512 * 1024;
+/// Initial body capacity, enough for a typical article without reallocation.
+const ARTICLE_RESERVE: usize = 1024 * 1024;
+/// Compact short replies before the pipeline holds them alongside other bodies.
+const COMPACT_ARTICLE_BYTES: usize = 512 * 1024;
 /// Socket read buffer. Larger reads let most article lines frame without awaiting.
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -318,7 +320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             // across reads takes the general path below.
             if let Some(done) = self.buffered_lines(&mut article, limit)? {
                 if done {
-                    return Ok(article);
+                    break;
                 }
             }
             // CRLF and an optional dot-stuffing byte are part of the wire frame.
@@ -327,7 +329,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 return Err(Error::ArticleTooLarge);
             }
             if line == b"." {
-                return Ok(article);
+                break;
             }
             let content = match line.as_slice() {
                 [b'.', b'.', ..] => &line[1..],
@@ -340,6 +342,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             article.extend_from_slice(content);
             article.extend_from_slice(b"\r\n");
         }
+        if article.len() <= COMPACT_ARTICLE_BYTES {
+            article.shrink_to_fit();
+        }
+        Ok(article)
     }
 
     /// Appends each complete buffered line of an article body, applying the same limits and
