@@ -234,8 +234,11 @@ token scoped to exactly the staging buckets. Use synthetic fixtures and keep
 external integrations disabled.
 
 On a push to `main`, **Rust CI** reuses a Worker bundle if a complete PR run
-tested the same Git tree. Otherwise, it runs the full checks and builds a
-bundle. **Rust checks** records the source run, artifact ID, and digest. Its
+tested the same Git tree with the whole workspace. Otherwise, it runs the full
+checks and builds a bundle. A pull request tests only the workspace packages
+its diff changes and every package that depends on them, builds Workers only
+when a package changes, and reuses a passed **Rust checks** result for the
+same merge commit, so such a run never supplies a main bundle. **Rust checks** records the source run, artifact ID, and digest. Its
 summary also records both tree hashes when it reuses a PR bundle. Staging and
 production fetch the exact selected artifact and check its digest. Production
 also verifies the artifact's provenance before deploying it.
