@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use worker::{Date, Headers, Request, Response, Result};
+use worker::{Date, Env, Headers, Request, Response, Result, WorkerVersionMetadata};
 
 use super::{error_class, Event, Par2BlockVerdict, Reference, HEADER};
 
@@ -245,6 +245,20 @@ pub fn headers() -> Result<Headers> {
 pub fn note(class: &'static str) {
     if let Some(context) = current() {
         context.failure(class);
+    }
+}
+
+pub fn deployed_failure(env: &Env, status: u16, class: &'static str) {
+    if let Some(context) = current() {
+        let version = env.get_binding::<WorkerVersionMetadata>("WORKER_VERSION");
+        let tag = version.ok().map(|version| version.tag());
+        let mut event = context.event(status, Some(class), context.job_ref.as_ref(), None);
+        // A release can deploy a tested bundle from an equivalent Git tree.
+        event.commit = tag
+            .as_deref()
+            .filter(|sha| super::hex(sha, 40))
+            .or(event.commit);
+        log(&event);
     }
 }
 
