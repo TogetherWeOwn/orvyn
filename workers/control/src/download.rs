@@ -366,10 +366,35 @@ async fn decode_batch(
     let mut envelope = raw.decoded();
     let mut counters = raw.counters;
     let mut output = Vec::new();
+    let mut scratch = if matches!(&payload.stream, BodyStream::Byob(_)) {
+        // Size the buffer for the largest frame we can reach before a size error.
+        let capacity = raw
+            .batch
+            .articles
+            .iter()
+            .flatten()
+            .copied()
+            .take_while(|&len| len <= ARTICLE_BYTES)
+            .max()
+            .unwrap_or(0);
+        vec![0; capacity]
+    } else {
+        Vec::new()
+    };
     for (position, len) in raw.batch.articles.into_iter().enumerate() {
         if let Some(len) = len {
-            let body = payload.article(len).await?;
-            if let Some(article) = decode(&body) {
+            if len > ARTICLE_BYTES {
+                return Err(error("article exceeds size limit"));
+            }
+            let article = match &mut payload.stream {
+                BodyStream::Byob(reader) => {
+                    let body = &mut scratch[..len];
+                    read_byob_part(reader, body).await?;
+                    decode(body)
+                }
+                BodyStream::Chunks(_) => decode(&payload.part(len).await?),
+            };
+            if let Some(article) = article {
                 envelope.articles[position] = Some(article.meta);
                 output.push(article.body);
                 counters.articles_ok += 1;
@@ -1365,6 +1390,19 @@ enum BodyStream {
     Byob(nzb_transport::workers::ByobReader),
 }
 
+async fn read_byob_part(
+    reader: &mut nzb_transport::workers::ByobReader,
+    part: &mut [u8],
+) -> Result<()> {
+    match reader.read_exact(part).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(error("truncated article batch"))
+        }
+        Err(_) => Err(error("article batch read failed")),
+    }
+}
+
 impl BatchBody {
     fn new(response: &mut Response, byob: bool) -> Result<Self> {
         let reader = match response.body() {
@@ -1389,13 +1427,8 @@ impl BatchBody {
         let stream = match &mut self.stream {
             BodyStream::Byob(reader) => {
                 let mut part = vec![0; length];
-                return match reader.read_exact(&mut part).await {
-                    Ok(()) => Ok(part),
-                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        Err(error("truncated article batch"))
-                    }
-                    Err(_) => Err(error("article batch read failed")),
-                };
+                read_byob_part(reader, &mut part).await?;
+                return Ok(part);
             }
             BodyStream::Chunks(stream) => stream,
         };
