@@ -191,6 +191,111 @@ fn prefixes_avoid_ambiguous_files() {
 }
 
 #[test]
+fn direct_hints_keep_positions_without_index_strings() {
+    let names = [
+        "Zulu.part2.rar",
+        "alpha.zip",
+        "alpha.z01",
+        "x.rar",
+        "X.rar",
+        "x.rar.part02.rar",
+        "X.rar.part01.rar",
+        "ARCHIVE-2-RAR",
+        "zulu.part1.rar",
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .chain((0..503).map(|offset| format!("bulk.part{:03}.rar", (offset * 173 + 71) % 503 + 1)))
+    .collect::<Vec<_>>();
+    assert_eq!(names.len(), 512);
+
+    // The old planner grouped owned names with the index encoded in the artifact scope.
+    let mut encodes = 0;
+    let mut parses = 0;
+    let old_hints = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            encodes += 1;
+            (index.to_string(), name.clone())
+        })
+        .collect();
+    let mut previous = volumes::group(old_hints, |(_, name)| name)
+        .groups
+        .into_iter()
+        .map(|group| {
+            let volumes = group
+                .volumes
+                .into_iter()
+                .map(|(scope, name)| {
+                    parses += 1;
+                    (scope.parse::<usize>().unwrap(), name)
+                })
+                .collect::<Vec<_>>();
+            (group.prefix, group.format, volumes)
+        })
+        .collect::<Vec<_>>();
+    previous.sort_by_key(|(_, _, volumes)| volumes.iter().map(|(index, _)| *index).min());
+
+    let current = volumes::group_hints(names.iter().map(String::as_str));
+    assert_eq!(current.len(), previous.len());
+    for (group, (prefix, format, previous_volumes)) in current.iter().zip(&previous) {
+        assert_eq!((&group.prefix, group.format), (prefix, *format));
+        assert!(group.volumes.iter().copied().eq(previous_volumes
+            .iter()
+            .map(|(index, name)| (*index, name.as_str()))));
+        for &(index, hint) in &group.volumes {
+            assert!(std::ptr::eq(hint, names[index].as_str()));
+        }
+    }
+    assert_eq!(
+        current
+            .iter()
+            .map(|group| group.prefix.as_str())
+            .collect::<Vec<_>>(),
+        ["zulu", "alpha", "archive-2-rar_", "bulk"]
+    );
+
+    // The downloader starts Zulu first, but the other small sets finish first.
+    let order = [0, 5, 1, 2, 6, 8, 3, 4, 7]
+        .into_iter()
+        .chain(9..512)
+        .collect::<Vec<_>>();
+    let boundaries = |groups: Vec<Vec<usize>>| {
+        let mut pauses = groups
+            .into_iter()
+            .map(|indices| {
+                order
+                    .iter()
+                    .rposition(|index| indices.contains(index))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        pauses.sort_unstable();
+        pauses
+            .into_iter()
+            .map(|position| order[position])
+            .collect::<Vec<_>>()
+    };
+    let previous_pauses = boundaries(
+        previous
+            .iter()
+            .map(|(_, _, volumes)| volumes.iter().map(|(index, _)| *index).collect())
+            .collect(),
+    );
+    let current_pauses = boundaries(
+        current
+            .iter()
+            .map(|group| group.volumes.iter().map(|&(index, _)| index).collect())
+            .collect(),
+    );
+    assert_eq!(current_pauses, previous_pauses);
+    assert_eq!(current_pauses, [2, 6, 8, 511]);
+    assert_eq!((encodes, parses), (512, 509));
+    println!("512 hints: index string encodes {encodes} -> 0, parses {parses} -> 0");
+}
+
+#[test]
 fn preserves_mixed_archive_order_and_collision_suffixes() {
     let grouped = volumes::group(
         vec![
