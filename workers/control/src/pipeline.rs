@@ -1103,7 +1103,7 @@ impl Pipeline {
                     let bytes = body.len() as u64;
                     let etag = context
                         .store
-                        .upload_owned_part(&key, upload.as_str(), part, body)
+                        .upload_part_body(&key, upload.as_str(), part, body)
                         .await
                         .map_err(storage_error)?;
                     crate::meter::processed(bytes);

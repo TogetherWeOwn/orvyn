@@ -37,6 +37,7 @@ struct StoreState {
     files: BTreeMap<String, Vec<u8>>,
     calls: Vec<Call>,
     hold_part: bool,
+    borrowed_parts: usize,
     fail_abort: bool,
     fail_delete: bool,
     fail_complete_response: bool,
@@ -54,20 +55,35 @@ impl MultipartStore for MockStore {
 
     async fn upload_part(
         &self,
-        _: &str,
+        key: &str,
         upload_id: &str,
         number: u16,
         bytes: &[u8],
     ) -> Result<String> {
+        self.state.borrow_mut().borrowed_parts += 1;
+        let (_, etag) = self
+            .upload_owned_part(key, upload_id, number, bytes.to_vec())
+            .await;
+        etag
+    }
+
+    /// Like R2, the store keeps the buffer it is given.
+    async fn upload_owned_part(
+        &self,
+        _: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: Vec<u8>,
+    ) -> (Option<Vec<u8>>, Result<String>) {
         if self.state.borrow().hold_part {
             std::future::pending::<()>().await;
         }
         let mut state = self.state.borrow_mut();
+        state.calls.push(Call::Part(number, bytes.len()));
         let parts = state.uploads.get_mut(upload_id).unwrap();
         assert_eq!(number as usize, parts.len() + 1);
-        parts.push(bytes.to_vec());
-        state.calls.push(Call::Part(number, bytes.len()));
-        Ok(format!("etag-{number}"))
+        parts.push(bytes);
+        (None, Ok(format!("etag-{number}")))
     }
 
     async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
@@ -221,6 +237,8 @@ fn coalesces_articles_and_retains_only_the_final_r2_object() {
     let state = store.state.borrow();
     assert!(journal.entries.borrow().is_empty());
     assert!(state.uploads.is_empty());
+    // Every part moved its buffer into the store instead of lending a copy.
+    assert_eq!(state.borrowed_parts, 0);
     assert_eq!(state.files.len(), 1);
     let output = &state.files["downloads/archive"];
     assert_eq!(output.len(), artifact_bytes);
@@ -1008,4 +1026,76 @@ fn rehydrates_requested_artifacts_from_their_journal_records() {
     let empty = block_on(StagedScopes::load(&journal, [])).unwrap();
     assert!(empty.artifact("job-1-d0", "a", 1).is_none());
     assert!(block_on(StagedScopes::load(&journal, [("bad/scope", "a")])).is_err());
+}
+
+/// A store that only borrows part bytes, like the S3 client.
+struct Lending<'a>(&'a MockStore);
+
+impl MultipartStore for Lending<'_> {
+    async fn begin(&self, key: &str) -> Result<String> {
+        self.0.begin(key).await
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: &[u8],
+    ) -> Result<String> {
+        self.0.upload_part(key, upload_id, number, bytes).await
+    }
+
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+        self.0.complete(key, upload_id, parts).await
+    }
+
+    async fn abort(&self, key: &str, upload_id: &str) -> Result<()> {
+        self.0.abort(key, upload_id).await
+    }
+
+    async fn put_empty(&self, key: &str) -> Result<()> {
+        self.0.put_empty(key).await
+    }
+}
+
+#[test]
+fn borrowing_stores_get_reused_part_buffers_back() {
+    const SIZE: usize = 64;
+    let store = MockStore::default();
+    let lending = Lending(&store);
+    let cancel = CancellationToken::new();
+    let chunks = (0..7u8).map(|number| Ok(vec![number; 40]));
+    let bytes = block_on(async {
+        let upload_id = lending.begin("out").await?;
+        crate::multipart::transfer(
+            &lending,
+            "out",
+            &upload_id,
+            stream::iter(chunks),
+            Some(280),
+            &cancel,
+            crate::multipart::TransferWindow {
+                part_size: SIZE,
+                buffers: 2,
+            },
+        )
+        .await
+    })
+    .unwrap();
+    assert_eq!(bytes, 280);
+    let state = store.state.borrow();
+    assert_eq!(state.borrowed_parts, 5);
+    let expected: Vec<u8> = (0..7u8).flat_map(|number| [number; 40]).collect();
+    assert_eq!(state.files["out"], expected);
+    assert_eq!(
+        state.calls[1..6],
+        [
+            Call::Part(1, SIZE),
+            Call::Part(2, SIZE),
+            Call::Part(3, SIZE),
+            Call::Part(4, SIZE),
+            Call::Part(5, 24),
+        ]
+    );
 }

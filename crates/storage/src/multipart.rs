@@ -48,6 +48,18 @@ pub trait MultipartStore {
         number: u16,
         bytes: &[u8],
     ) -> Result<String>;
+    /// Uploads a part from a buffer the caller no longer needs. A store that
+    /// only borrows the bytes hands the buffer back for reuse.
+    async fn upload_owned_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: Vec<u8>,
+    ) -> (Option<Vec<u8>>, Result<String>) {
+        let etag = self.upload_part(key, upload_id, number, &bytes).await;
+        (Some(bytes), etag)
+    }
     async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()>;
     async fn abort(&self, key: &str, upload_id: &str) -> Result<()>;
     async fn put_empty(&self, key: &str) -> Result<()>;
@@ -88,15 +100,12 @@ pub(crate) async fn transfer(
     let mut total_bytes = 0;
     let mut next_number = 1;
 
-    let upload = async |number, bytes: Vec<u8>| {
-        let part = match check_cancel(cancel) {
-            Ok(()) => store
-                .upload_part(key, upload_id, number, &bytes)
-                .await
-                .map(|etag| Part { number, etag }),
-            Err(error) => Err(error),
-        };
-        (bytes, part)
+    let upload = async |number, bytes: Vec<u8>| match check_cancel(cancel) {
+        Ok(()) => {
+            let (bytes, etag) = store.upload_owned_part(key, upload_id, number, bytes).await;
+            (bytes, etag.map(|etag| Part { number, etag }))
+        }
+        Err(error) => (Some(bytes), Err(error)),
     };
 
     let mut result = async {
@@ -107,10 +116,9 @@ pub(crate) async fn transfer(
             let mut read = pin!(select(cancelled, next_chunk));
             let item = poll_fn(|cx| {
                 while let Poll::Ready(Some(uploaded)) = uploads.poll_next_unpin(cx) {
-                    let (mut bytes, part): (Vec<u8>, Result<Part>) = uploaded;
+                    let (bytes, part): (Option<Vec<u8>>, Result<Part>) = uploaded;
                     parts.push(part?);
-                    bytes.clear();
-                    available.push(bytes);
+                    recycle(&mut available, bytes);
                 }
                 read.as_mut().poll(cx).map(Ok)
             })
@@ -146,11 +154,9 @@ pub(crate) async fn transfer(
                         std::mem::take(&mut buffer),
                     ));
                     if uploads.len() == window.buffers {
-                        let (mut bytes, part) =
-                            uploads.next().await.expect("an upload was pending");
+                        let (bytes, part) = uploads.next().await.expect("an upload was pending");
                         parts.push(part?);
-                        bytes.clear();
-                        available.push(bytes);
+                        recycle(&mut available, bytes);
                     }
                     buffer = available.pop().unwrap_or_default();
                 }
@@ -191,6 +197,13 @@ pub(crate) async fn transfer(
         store.complete(key, upload_id, &parts).await?;
     }
     Ok(total_bytes)
+}
+
+fn recycle(available: &mut Vec<Vec<u8>>, bytes: Option<Vec<u8>>) {
+    if let Some(mut bytes) = bytes {
+        bytes.clear();
+        available.push(bytes);
+    }
 }
 
 fn part_number(next: &mut usize) -> Result<u16> {
