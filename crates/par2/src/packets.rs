@@ -112,6 +112,7 @@ impl<'a> RecoverySet<'a> {
             return Err(StorageError::Cancelled.into());
         }
         let mut index = Index::default();
+        let mut first_reader = None;
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::new(store, volume);
             match index.read_volume(&mut reader, number, cancel, true).await {
@@ -119,6 +120,11 @@ impl<'a> RecoverySet<'a> {
                 result => result?,
             }
             if index.main.is_some() {
+                // Index in volume order from byte zero so packets before Main
+                // still count. Reuse the window when indexing starts here.
+                if number == 0 {
+                    first_reader = Some(reader);
+                }
                 break;
             }
         }
@@ -126,7 +132,9 @@ impl<'a> RecoverySet<'a> {
             return Err(Error::MissingIndex("missing main packet"));
         }
         for (number, volume) in volumes.iter().enumerate() {
-            let mut reader = Window::new(store, volume);
+            let mut reader = first_reader
+                .take()
+                .unwrap_or_else(|| Window::new(store, volume));
             let result = index.read_volume(&mut reader, number, cancel, false).await;
             match result {
                 // Validated metadata stays usable, but the unreadable volume
