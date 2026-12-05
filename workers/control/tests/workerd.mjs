@@ -4292,6 +4292,12 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     return row?.state === "deleted" && row.finished && row.cleanup === 0;
   });
   await waitDeleted(cancelledRecovery);
+  const cancelledJobRef = `j-${createHash("sha256").update(cancelledRecovery).update("\0job").digest("hex").slice(0, 20)}`;
+  const cancelledOutcomeRef = `j-${createHash("sha256").update(cancelledJobRef).update("\0download pipeline").digest("hex").slice(0, 20)}`;
+  const cancellationEvents = () => observations.filter((line) => line.includes(`ref: '${cancelledOutcomeRef}'`)
+    && line.includes("step: 'finish job'") && line.includes("error_class: 'user_cancelled'"));
+  await until(() => cancellationEvents().length > 0);
+  assert.equal(cancellationEvents().length, 1);
   assert.equal((await staging.list({ prefix: `_staging/${cancelledRecovery}-` })).objects.length, 0);
   assert.equal((await bucket.list({ prefix: `tv/Cancel recovery-${cancelledRecovery}/` })).objects.length, 0);
 

@@ -5,6 +5,7 @@ mod report;
 use std::time::Duration;
 
 use futures_util::future::{select, Either};
+use nzb_core::observability::{Observation, Reference};
 use serde_json::Value;
 use worker::{
     wasm_bindgen::JsValue, AnalyticsEngineDataPointBuilder, Delay, Env, Response, Result,
@@ -135,9 +136,6 @@ pub async fn list(db: &Db, since_ms: u64, limit: u32) -> Result<Response> {
 
 /// Record each settled Workflow attempt even when the stage receipt cannot be read.
 pub fn job_outcome(env: &Env, job: &crate::db::Job) {
-    let Ok(metrics) = env.analytics_engine(METRICS) else {
-        return;
-    };
     let cause = job
         .failure_message()
         .and_then(crate::failure::cause)
@@ -146,9 +144,18 @@ pub fn job_outcome(env: &Env, job: &crate::db::Job) {
             "deleted" if job.failure.is_none() => "user_cancelled",
             _ => "unattributed",
         });
-    let reference = job.failure_ref().unwrap_or_else(|| {
-        nzb_core::observability::Reference::job(&job.id).step("download pipeline")
-    });
+    let reference = job
+        .failure_ref()
+        .unwrap_or_else(|| Reference::job(&job.id).step("download pipeline"));
+    // Discarded attempts have no history entry. Keep their finish event joinable
+    // to the same outcome reference even when Analytics Engine is unavailable.
+    if job.state == "deleted" {
+        Observation::job_outcome("queue", &job.id, "finish job", Some(reference.clone()))
+            .failure_status(200, cause);
+    }
+    let Ok(metrics) = env.analytics_engine(METRICS) else {
+        return;
+    };
     let fixture = job.proof_fixture.map(crate::failure::ProofFixture::as_str);
     if AnalyticsEngineDataPointBuilder::new()
         .indexes([job.id.as_str()])
