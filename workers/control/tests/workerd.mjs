@@ -1016,6 +1016,8 @@ export default class extends Control {
 export class QueueCoordinator extends Coordinator {
   constructor(ctx, env) {
     const reads = [];
+    const journalDeletes = [];
+    const deleteStatements = new WeakMap();
     const feedQueries = [];
     const report = env.HISTORY_READS;
     const db = new Proxy(env.DB, {
@@ -1029,6 +1031,21 @@ export class QueueCoordinator extends Coordinator {
           if (!report) return statement;
           const selection = sql.startsWith("SELECT id, publication_destination") ||
             sql.startsWith("SELECT object_key FROM completed_objects");
+          if (sql.startsWith("DELETE FROM completed_objects")) {
+            const observe = (prepared) => {
+              const wrapped = {
+                bind: (...args) => observe(prepared.bind(...args)),
+                async run() {
+                  const result = await prepared.run();
+                  journalDeletes.push(1);
+                  return result;
+                },
+              };
+              deleteStatements.set(wrapped, prepared);
+              return wrapped;
+            };
+            return observe(statement);
+          }
           if (!selection) return statement;
           const observe = (prepared) => ({
             bind: (...args) => observe(prepared.bind(...args)),
@@ -1040,12 +1057,19 @@ export class QueueCoordinator extends Coordinator {
           });
           return observe(statement);
         };
+        if (property === "batch") return async (statements) => {
+          const deletes = statements.filter((statement) => deleteStatements.has(statement)).length;
+          const results = await target.batch(statements.map((statement) => deleteStatements.get(statement) ?? statement));
+          if (deletes) journalDeletes.push(deletes);
+          return results;
+        };
         const value = Reflect.get(target, property);
         return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
       },
     });
     super(ctx, Object.assign(Object.create(env), { DB: db }));
     this.reads = reads;
+    this.journalDeletes = journalDeletes;
     this.report = report;
     this.feedQueries = feedQueries;
     this.fixtureStorage = ctx.storage;
@@ -1087,9 +1111,9 @@ export class QueueCoordinator extends Coordinator {
   async alarm() {
     const result = await super.alarm();
     if (this.reads.length) {
-      await this.report.fetch("https://fixture/history-reads", {
+      await this.report.fetch("https://fixture/history-tick", {
         method: "POST",
-        body: JSON.stringify(this.reads.splice(0)),
+        body: JSON.stringify({ reads: this.reads.splice(0), journalDeletes: this.journalDeletes.splice(0) }),
       });
     }
     return result;
@@ -1258,7 +1282,7 @@ const logCanaries = [
 ];
 const observations = [];
 const composeProbeErrors = [];
-const historyReads = [];
+const historyTicks = [];
 let inboxLookups = 0;
 let secretLogged = false;
 let dashboardAssetBindingFailed = false;
@@ -1320,7 +1344,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         ARTICLES: articles,
         EGRESS: egressBinding,
         HISTORY_READS: async (request) => {
-          historyReads.push(await request.json());
+          historyTicks.push(await request.json());
           return new Response(null, { status: 204 });
         },
         PAR2: async (request) => {
@@ -2962,8 +2986,10 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     await db.prepare(`UPDATE jobs SET hidden = 1, history_removed = 1, remove_output_after = unixepoch()
       WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(cleanupIds)).run();
     await wakeCleanup();
-    const firstReads = await until(() => historyReads.find((reads) => reads[0].rows.some(({ id }) => id === externalId)));
+    const { reads: firstReads, journalDeletes } = await until(() =>
+      historyTicks.find(({ reads }) => reads[0].rows.some(({ id }) => id === externalId)));
     assert.equal(firstReads.length, 1, "history selection round trips in one alarm");
+    assert.deepEqual(journalDeletes, [3], "one D1 call acknowledges the three successful R2 deletes");
     const [{ sql, rows }] = firstReads;
     assert.equal(rows.reduce((total, row) => total + JSON.parse(row.object_keys).length, 0), 96);
     assert.deepEqual(rows.map(({ id, object_keys }) => [id, JSON.parse(object_keys)]), baseline);

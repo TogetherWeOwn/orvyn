@@ -63,6 +63,8 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
         .all()
         .await?
         .results()?;
+    let mut acknowledgments = Vec::new();
+    let mut acknowledged_jobs = Vec::new();
     for job in &jobs {
         let id = job.id.as_str();
         let result = async {
@@ -78,7 +80,7 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
                      WHERE id = ? AND remove_output_after IS NOT NULL",
                     &[id.into()],
                 )?.run().await?;
-                return Ok(());
+                return Ok(None);
             }
             match destination {
                 config::Destination::R2 => {
@@ -105,19 +107,35 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
                 "DELETE FROM completed_objects WHERE job_id = ?1
                  AND object_key IN (SELECT value FROM json_each(?2))",
                 &[id.into(), job.object_keys.as_str().into()],
-            )?.run().await?;
-            Ok::<(), worker::Error>(())
+            ).map(Some)
         }.await;
-        if result.is_err() {
-            nzb_core::observability::note("completed_output_cleanup_failed");
-            db.sql(
-                "UPDATE jobs SET remove_output_after = unixepoch() + 300 WHERE id = ?
-                 AND remove_output_after IS NOT NULL",
-                &[id.into()],
-            )?
-            .run()
-            .await?;
+        match result {
+            Ok(Some(acknowledgment)) => {
+                acknowledgments.push(acknowledgment);
+                acknowledged_jobs.push(id);
+            }
+            Ok(None) => {}
+            Err(_) => defer_cleanup(db, id).await?,
+        }
+    }
+    // Each statement acknowledges only the keys sent to storage for that job.
+    // If the transaction fails, keep the same retry backoff as a failed delete.
+    if !acknowledgments.is_empty() && db.0.batch(acknowledgments).await.is_err() {
+        for id in acknowledged_jobs {
+            defer_cleanup(db, id).await?;
         }
     }
     Ok(!jobs.is_empty())
+}
+
+async fn defer_cleanup(db: &Db, id: &str) -> Result<()> {
+    nzb_core::observability::note("completed_output_cleanup_failed");
+    db.sql(
+        "UPDATE jobs SET remove_output_after = unixepoch() + 300 WHERE id = ?
+         AND remove_output_after IS NOT NULL",
+        &[id.into()],
+    )?
+    .run()
+    .await?;
+    Ok(())
 }
