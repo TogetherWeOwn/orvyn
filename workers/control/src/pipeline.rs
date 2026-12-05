@@ -523,15 +523,27 @@ impl Phase<'_> {
     }
 
     async fn index(&self) -> Result<Rc<NzbDocument>> {
-        staging::load_index_cached(
-            self.env,
-            &self.store.0,
-            self.id,
-            self.grab_index,
-            self.file_order.as_deref(),
-        )
-        .await?
-        .ok_or_else(|| error("missing NZB index"))
+        // An upload's index write may land just after its job is released to the queue, so a
+        // missing index is read again briefly before the step falls back to its retry backoff.
+        let mut waits = 0;
+        loop {
+            let index = staging::load_index_cached(
+                self.env,
+                &self.store.0,
+                self.id,
+                self.grab_index,
+                self.file_order.as_deref(),
+            )
+            .await?;
+            match index {
+                Some(index) => return Ok(index),
+                None if waits < INDEX_WAITS => {
+                    waits += 1;
+                    Delay::from(INDEX_WAIT).await;
+                }
+                None => return Err(error("missing NZB index")),
+            }
+        }
     }
 
     fn file_id(&self, position: usize) -> usize {
@@ -540,6 +552,9 @@ impl Phase<'_> {
             .map_or(position, |order| order[position])
     }
 }
+
+const INDEX_WAITS: u32 = 6;
+const INDEX_WAIT: Duration = Duration::from_millis(250);
 
 impl Pipeline {
     async fn phase<T>(

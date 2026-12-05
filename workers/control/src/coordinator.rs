@@ -1,4 +1,4 @@
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, future::Future, pin::Pin, time::Duration};
 
 use nzb_core::observability::{self, Observation, Reference};
 use nzb_storage::{workers::R2Store, MultipartStore};
@@ -1781,22 +1781,94 @@ impl Probe {
 }
 
 pub(crate) enum UploadAdmission {
-    Decided(bool),
-    StaleSettings { sealed: Option<String>, xml: String },
+    /// Whether the job was added, and its index store when the caller finishes it later.
+    Decided(bool, Option<IndexStore>),
+    StaleSettings {
+        sealed: Option<String>,
+        xml: String,
+    },
+}
+
+type StoreFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+/// An index write started beside the intake batch.
+enum Put {
+    Pending(StoreFuture),
+    Done(Result<()>),
+}
+
+impl Put {
+    async fn settle(self) -> Result<()> {
+        match self {
+            Self::Pending(put) => put.await,
+            Self::Done(stored) => stored,
+        }
+    }
+}
+
+fn store_index(env: &Env, id: &str, bytes: Vec<u8>) -> StoreFuture {
+    let env = env.clone();
+    let key = index_key(id);
+    Box::pin(async move {
+        env.bucket("STAGING")?.put(key, bytes).execute().await?;
+        Ok(())
+    })
+}
+
+/// The index write of a job already released to the queue, finished after the response.
+pub(crate) struct IndexStore {
+    id: String,
+    put: StoreFuture,
+    xml: String,
+}
+
+impl IndexStore {
+    /// Waits for the write and retries it once. If both attempts fail, a job that has not
+    /// started is failed with the reason, so the client that received its ID sees the outcome.
+    /// A started job fails on its own once the index read exhausts the step's retries.
+    pub(crate) async fn finish(self, env: &Env) {
+        let Self { id, put, xml } = self;
+        if put.await.is_ok() || store_index(env, &id, xml.into_bytes()).await.is_ok() {
+            return;
+        }
+        observability::note("index_store_failed");
+        let failed = async {
+            Db::new(env)?
+                .sql(
+                    "UPDATE jobs SET state = 'failed', phase = 'NZB store failed',
+                     failure = 'Could not store the NZB', finished = unixepoch()
+                     WHERE id = ? AND running = 0 AND state IN ('queued', 'paused')",
+                    &[id.as_str().into()],
+                )?
+                .run()
+                .await
+        };
+        if failed.await.is_err() {
+            observability::note("index_store_failure_unrecorded");
+        }
+    }
 }
 
 /// Admits an uploaded index straight from the API Worker, without a hop to the coordinator's
-/// object. Its job ID is new, so the NZB is staged first and the reservation, notification
-/// and queue release then commit in one batch: a request that stops partway leaves no
-/// hidden reservation, only an unreferenced staged object under a fresh ID.
+/// object. Its job ID is new, so the NZB is staged while the reservation, notification and
+/// queue release commit in one batch. A request that stops partway leaves at most an
+/// unreferenced staged object under a fresh ID or a queued job whose first step retries until
+/// its index lands.
+///
+/// With `defer`, an added job's index write may still be running when this returns, and the
+/// caller must finish the returned store, after the response, before it wakes the queue.
+/// Otherwise the write completes first, and a failed write withdraws the job.
 pub(crate) async fn admit(
     env: &Env,
     db: &Db,
     settings: &config::Settings,
     sealed: Option<&str>,
     prefetched: bool,
+    defer: bool,
     job: NewJob,
 ) -> Result<UploadAdmission> {
+    use futures_util::future::{select, Either};
+
     let id = job.id.clone();
     let media = settings.media_duplicates.intake(&job.name);
     if media.action != media_duplicates::Action::Allow
@@ -1804,40 +1876,59 @@ pub(crate) async fn admit(
     {
         return Err(error("Media duplicate indexing is in progress"));
     }
-    let staging = env.bucket("STAGING")?;
-    let put = staging
-        .put(index_key(&id), job.xml.as_bytes().to_vec())
-        .execute();
-    route_io(Binding::R2, put)
-        .await
-        .map_err(|_| error("could not store the NZB"))?;
-    let (reserved, added) =
-        match commit_upload(db, settings, &job, (settings, sealed), true).await? {
-            UploadCommit::Decided(reserved, added) => (reserved, added),
-            UploadCommit::ConfigChanged(sealed) if prefetched => {
-                route_io(Binding::R2, staging.delete(index_key(&id))).await?;
-                return Ok(UploadAdmission::StaleSettings {
-                    sealed,
-                    xml: job.xml,
-                });
+    let put = route_io(
+        Binding::R2,
+        store_index(env, &id, job.xml.as_bytes().to_vec()),
+    );
+    let commit = commit_upload(db, settings, &job, (settings, sealed), true);
+    let (committed, put) = match select(Box::pin(commit), Box::pin(put)).await {
+        Either::Left((committed, put)) => (committed, Put::Pending(put)),
+        Either::Right((stored, commit)) => (commit.await, Put::Done(stored)),
+    };
+    // A batch error may follow a commit, so the index stays for the job it may serve.
+    let committed = match committed {
+        Ok(committed) => committed,
+        Err(failure) => {
+            if put.settle().await.is_err() {
+                observability::note("index_store_failed");
+                let _ = withdraw_upload(db, &id).await;
             }
-            UploadCommit::ConfigChanged(current) => {
-                // This snapshot was read after staging, during the fenced batch. Use it for
-                // notifications while retaining the settings that validated and prepared the job.
-                let latest = config::decode(env, current.clone()).unwrap_or_else(|_| {
-                    observability::note("intake_notification_failed");
-                    config::Settings::default()
-                });
-                let UploadCommit::Decided(reserved, added) =
-                    commit_upload(db, settings, &job, (&latest, current.as_deref()), false).await?
-                else {
-                    return Err(error("unexpected queue intake configuration check"));
-                };
-                (reserved, added)
+            return Err(failure);
+        }
+    };
+    let (reserved, added, put) = match committed {
+        UploadCommit::Decided(reserved, added) => (reserved, added, put),
+        UploadCommit::ConfigChanged(sealed) if prefetched => {
+            if put.settle().await.is_ok() {
+                route_io(Binding::R2, staging_delete(env, &id)).await?;
             }
-        };
+            return Ok(UploadAdmission::StaleSettings {
+                sealed,
+                xml: job.xml,
+            });
+        }
+        UploadCommit::ConfigChanged(current) => {
+            put.settle()
+                .await
+                .map_err(|_| error("could not store the NZB"))?;
+            // This snapshot was read during the fenced batch. Use it for notifications
+            // while retaining the settings that validated and prepared the job.
+            let latest = config::decode(env, current.clone()).unwrap_or_else(|_| {
+                observability::note("intake_notification_failed");
+                config::Settings::default()
+            });
+            let UploadCommit::Decided(reserved, added) =
+                commit_upload(db, settings, &job, (&latest, current.as_deref()), false).await?
+            else {
+                return Err(error("unexpected queue intake configuration check"));
+            };
+            (reserved, added, Put::Done(Ok(())))
+        }
+    };
     if !reserved {
-        route_io(Binding::R2, staging.delete(index_key(&id))).await?;
+        if put.settle().await.is_ok() {
+            route_io(Binding::R2, staging_delete(env, &id)).await?;
+        }
         if settings.backup_duplicate_indexes
             && route_io(Binding::R2, staging::backup_duplicate(env, &id, job.xml))
                 .await
@@ -1845,12 +1936,57 @@ pub(crate) async fn admit(
         {
             observability::note("duplicate_index_backup_failed");
         }
+        link_job(&id, added);
+        return Ok(UploadAdmission::Decided(added, None));
     }
-    if added {
-        sort_on_arrival(db, settings).await?;
-    }
+    let sorted = if added {
+        sort_on_arrival(db, settings).await
+    } else {
+        Ok(())
+    };
+    let store = match put {
+        Put::Pending(put) if defer && added && sorted.is_ok() => Some(IndexStore {
+            id: id.clone(),
+            put,
+            xml: job.xml,
+        }),
+        put => {
+            if put.settle().await.is_err() {
+                observability::note("index_store_failed");
+                withdraw_upload(db, &id).await?;
+                return Err(error("could not store the NZB"));
+            }
+            None
+        }
+    };
+    sorted?;
     link_job(&id, added);
-    Ok(UploadAdmission::Decided(added))
+    Ok(UploadAdmission::Decided(added, store))
+}
+
+async fn staging_delete(env: &Env, id: &str) -> Result<()> {
+    env.bucket("STAGING")?.delete(index_key(id)).await
+}
+
+/// Withdraws a job whose index could not be stored after its intake batch committed,
+/// together with its pending `JobAdded` notification. A job already started keeps running,
+/// keeps its notification and fails once its index read exhausts the step's retries.
+async fn withdraw_upload(db: &Db, id: &str) -> Result<()> {
+    let statements = vec![
+        db.sql(
+            "UPDATE jobs SET state = 'deleted', phase = 'Intake failed', cleanup = 1
+             WHERE id = ? AND running = 0 AND state IN ('ingesting', 'queued', 'paused')",
+            &[id.into()],
+        )?,
+        db.sql(
+            "DELETE FROM service_notifications WHERE id = ? AND finished = 0
+             AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'deleted'
+                         AND phase = 'Intake failed')",
+            &[format!("{id}-added").into(), id.into()],
+        )?,
+    ];
+    route_io(Binding::D1, db.0.batch(statements)).await?;
+    Ok(())
 }
 
 enum UploadCommit {
