@@ -10,7 +10,7 @@ import { checkServerStats } from "./server-stats.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -676,6 +676,13 @@ const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "signature-proof.example.net") {
+    const job = url.pathname.slice(1);
+    const attempts = signatureReads.get(job) ?? [];
+    attempts.push(await request.json());
+    signatureReads.set(job, attempts);
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "early-par2-reads.example.net") {
     earlyReads.push(await request.json());
     return new Response(null, { status: 204 });
@@ -986,6 +993,10 @@ const inputConfig = {
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
+const signatureReads = new Map();
+const signatureDelayMs = 40;
+const signatureRelease = "Signature reads";
+const signatureRetry = "Signature read retry";
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
@@ -1131,6 +1142,8 @@ export class DownloadPipeline extends Pipeline {
       },
     });
     let activeReads;
+    let signatureProof;
+    let failSignatureRead = jobName === ${JSON.stringify(signatureRetry)};
     const trace = async (stepName, callback) => {
       const reads = [];
       activeReads = reads;
@@ -1147,6 +1160,23 @@ export class DownloadPipeline extends Pipeline {
     let measuring = false;
     let reads = 0;
     const run = async (name, callback) => {
+      if (name === "prepare publication" &&
+          [${JSON.stringify(signatureRelease)}, ${JSON.stringify(signatureRetry)}].includes(jobName)) {
+        const proof = {
+          count: 0, pending: 0, peak: 0, elapsedMs: 0, gets: 0, puts: 0, injectedFailure: false, completed: false,
+        };
+        signatureProof = proof;
+        try {
+          const result = await callback();
+          proof.completed = true;
+          return result;
+        } finally {
+          signatureProof = undefined;
+          await fetch("https://signature-proof.example.net/" + event.payload, {
+            method: "POST", body: JSON.stringify(proof),
+          });
+        }
+      }
       if (jobName === "NZB wrapper" && name === "prepare publication") {
         nested = { opens: 0, keys: [] };
         try {
@@ -1203,7 +1233,34 @@ export class DownloadPipeline extends Pipeline {
     const staging = new Proxy(stagingBucket, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
+        if (property === "put" && signatureProof) return (...args) => {
+          signatureProof.puts += 1;
+          return bucket.put(...args);
+        };
         if (property === "get") return (key, options) => {
+          if (signatureProof) signatureProof.gets += 1;
+          if (signatureProof && options?.range?.offset === 0 && options.range.length === 12) {
+            const proof = signatureProof;
+            proof.start ??= Date.now();
+            proof.count += 1;
+            proof.pending += 1;
+            proof.peak = Math.max(proof.peak, proof.pending);
+            return (async () => {
+              const fail = failSignatureRead;
+              failSignatureRead = false;
+              try {
+                await new Promise((resolve) => setTimeout(resolve, ${signatureDelayMs}));
+                if (fail) {
+                  proof.injectedFailure = true;
+                  throw new Error("temporary media signature read failure");
+                }
+                return await bucket.get(key, options);
+              } finally {
+                proof.pending -= 1;
+                proof.elapsedMs = Date.now() - proof.start;
+              }
+            })();
+          }
           if (nested && options?.range) {
             nested.keys.push(key);
             if (failNestedRead && nested.keys.length === 2) {
@@ -3842,12 +3899,75 @@ async function fixtureSettings() {
   return api("/api/settings");
 }
 
+async function signatureSmoke(bucket, settings) {
+  const saved = settings.output;
+  settings.output = {
+    ...saved, deobfuscate: true, direct_unpack: false, collapse_folders: true, rename_ignore_extensions: ["keep"],
+  };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const stems = Array.from({ length: 7 }, (_, index) => String(index + 1).repeat(24));
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("ftyp"), Buffer.alloc(24, 0xa3)]);
+  const media = [mkv, flac, mp4, flac, mkv, mp4, mkv, flac]
+    .map((body, index) => Buffer.concat([body, Buffer.from([index])]));
+  const extensions = ["mkv", "flac", "mp4", "flac", "mkv", "mp4", "mkv", "flac"];
+  const opaqueNames = [`${stems[0]}.bin`, `${stems[0]}.raw`, ...stems.slice(1).map((stem) => `${stem}.bin`)];
+  const ambiguous = [`${stems[0]}.srt`, Buffer.from("ambiguous")];
+  const unique = [`${stems[1]}.en.srt`, Buffer.from("unique subtitle")];
+  const ignored = ["e".repeat(24) + ".keep", mp4];
+  const short = ["f".repeat(24) + ".bin", Buffer.from("fLaC")];
+  const zip = storedZip([...opaqueNames.map((name, index) => [name, media[index]]), ambiguous, unique, ignored, short].reverse());
+  const standalone = shard === "signatures";
+  const expectedPeak = standalone && process.env.SIGNATURE_BASELINE === "1" ? 1 : 4;
+  const samples = standalone ? Number(process.env.SIGNATURE_SAMPLES ?? 1) : 1;
+  assert.ok(Number.isSafeInteger(samples) && samples > 0);
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const timings = [];
+  let published;
+  for (let sample = 0; sample <= samples; sample += 1) {
+    const name = sample === samples ? signatureRetry : signatureRelease;
+    const article = `signature-media-${sample}`;
+    parts.set(`<${article}>`, ["signatures.zip", zip]);
+    const id = await add(name, [article], 0, "", { pp: "3" });
+    const result = await finished(id);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const prefix = `tv/${name}-${id}/`;
+    const objects = (await bucket.list({ prefix })).objects;
+    const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+    ])));
+    const part = (index) => `${name} - Part ${index + 1}`;
+    const expected = Object.fromEntries(extensions.map((ext, index) => [`${part(index)}.${ext}`, digest(media[index])]));
+    Object.assign(expected, {
+      [ambiguous[0]]: digest(ambiguous[1]), [`${part(2)}.en.srt`]: digest(unique[1]),
+      [ignored[0]]: digest(ignored[1]), [short[0]]: digest(short[1]),
+    });
+    assert.deepEqual(actual, expected);
+    const attempts = signatureReads.get(id);
+    assert.deepEqual(attempts.map(({ injectedFailure, completed }) => [injectedFailure, completed]),
+      name === signatureRetry ? [[true, false], [false, true]] : [[false, true]]);
+    const { count, peak, elapsedMs, gets, puts, pending } = attempts.at(-1);
+    assert.equal(count, 8, "one signature range read per eligible media member");
+    assert.equal(pending, 0);
+    assert.equal(peak, expectedPeak);
+    if (name === signatureRelease) {
+      timings.push({ elapsedMs, count, peak, gets, puts });
+      published = actual;
+    }
+    signatureReads.delete(id);
+  }
+  settings.output = saved;
+  await save();
+  if (standalone) console.log(JSON.stringify({ delayMs: signatureDelayMs, timings, published, failureRetry: "passed" }));
+}
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
     ? settings.webhooks.find(({ name }) => name === "finished").secret
     : await configureAutomationFixtures(db, settings);
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await signatureSmoke(bucket, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -5061,6 +5181,7 @@ try {
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
+  if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {
