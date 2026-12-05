@@ -126,6 +126,17 @@ pub(crate) async fn sweep(env: &Env, db: &Db, scheduled_at: u64) -> Result<()> {
     let staging = env.bucket("STAGING")?;
     // Benchmark uploads never hold back the rest of the sweep.
     let benchmark_cleanup = crate::benchmarks::abort_interrupted(env, db, cutoff).await;
+    // A bucket can have unfinished multipart uploads even when no objects
+    // are listed. Always check their journal before skipping the prefix scans.
+    if staging
+        .list()
+        .limit(1)
+        .execute()
+        .await
+        .is_ok_and(|page| !page.truncated() && page.objects().is_empty())
+    {
+        return benchmark_cleanup;
+    }
     for prefix in [ARTIFACT_PREFIX, INDEX_PREFIX, BENCHMARK_PREFIX] {
         let mut cursor = None;
         loop {

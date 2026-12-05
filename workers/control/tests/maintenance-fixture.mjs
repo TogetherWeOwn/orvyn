@@ -28,9 +28,15 @@ export default class extends WorkerEntrypoint {
       get(target, property) {
         if (property !== "prepare") return Reflect.get(target, property);
         return (query) => {
+          if (query.includes("AS diagnostics_due")) {
+            attempts.add("retention_probe");
+            if (fail("retention_probe")) query = query.replaceAll("diagnostic_events", canary);
+            return target.prepare(query);
+          }
           for (const [table, task] of [
             ["diagnostic_events", "diagnostics_prune"],
             ["service_notifications", "notifications_prune"],
+            ["dismissed_warnings", "warnings_prune"],
             ["benchmark_uploads", "benchmark_cleanup"],
           ]) {
             if (!query.includes(table)) continue;
@@ -45,8 +51,9 @@ export default class extends WorkerEntrypoint {
       get(target, property) {
         if (property !== "list") return Reflect.get(target, property);
         return (options) => {
-          attempts.add("staging_sweep");
-          return fail("staging_sweep") ? reject() : target.list(options);
+          const task = options.prefix ? "staging_sweep" : "staging_probe";
+          attempts.add(task);
+          return fail("staging_sweep") || fail(task) ? reject() : target.list(options);
         };
       },
     });

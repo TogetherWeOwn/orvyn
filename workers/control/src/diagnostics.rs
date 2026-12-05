@@ -131,13 +131,14 @@ async fn record_event(env: &Env, activity: Activity, status: u16, started: u64) 
     Ok(())
 }
 
-pub async fn prune(db: &Db) -> Result<()> {
+pub(crate) fn retention_cutoff() -> u64 {
+    (worker::Date::now().as_millis() / 60_000).saturating_sub(RETENTION_MINUTES)
+}
+
+pub async fn prune(db: &Db, cutoff: u64) -> Result<()> {
     db.sql(
         "DELETE FROM diagnostic_events WHERE minute < ?",
-        &[
-            ((worker::Date::now().as_millis() / 60_000).saturating_sub(RETENTION_MINUTES) as f64)
-                .into(),
-        ],
+        &[(cutoff as f64).into()],
     )?
     .run()
     .await?;
@@ -150,8 +151,7 @@ pub async fn recent(db: &Db, only_auth: bool) -> Result<Vec<Event>> {
          WHERE minute >= ? AND (?2 = 0 OR event = 'credential_rejected')
          ORDER BY minute DESC, event, status LIMIT CASE WHEN ?2 = 0 THEN 200 ELSE 1 END",
         &[
-            ((worker::Date::now().as_millis() / 60_000).saturating_sub(RETENTION_MINUTES) as f64)
-                .into(),
+            (retention_cutoff() as f64).into(),
             u8::from(only_auth).into(),
         ],
     )?
