@@ -28,6 +28,7 @@ use crate::{
 pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
 const MANIFEST_READS_IN_FLIGHT: usize = 3;
+const SIGNATURE_READS_IN_FLIGHT: usize = 4;
 
 /// Paths of an archive published in the step that checks them, which bounds that step's D1
 /// queries for its outputs.
@@ -971,22 +972,31 @@ async fn rename(
     });
     let mut names = BTreeMap::new();
     let mut changes = Vec::new();
-    for (index, artifact) in batch.iter().enumerate() {
-        if policy.rename_ignored(&artifact.name) {
-            continue;
-        }
-        let (stem, extension) = output::stem_ext(&artifact.name);
-        let detected = if policy.deobfuscate && opaque(stem) {
-            media_signature(context, artifact).await?
-        } else {
-            None
-        };
-        let ext = detected.unwrap_or(extension);
-        if let Some(name) = sort
-            .and_then(|sort| sort.filename(artifact.bytes, ext))
-            .or_else(|| detected.map(|_| release.to_owned()))
-        {
-            changes.push((index, name, ext.to_owned()));
+    {
+        // Yield signatures in sorted order so part numbers and sidecars keep their names.
+        let mut signatures = stream::iter(batch.iter().enumerate())
+            .filter(|(_, artifact)| {
+                futures_util::future::ready(!policy.rename_ignored(&artifact.name))
+            })
+            .map(|(index, artifact)| async move {
+                let (stem, extension) = output::stem_ext(&artifact.name);
+                let detected = if policy.deobfuscate && opaque(stem) {
+                    media_signature(context, artifact).await?
+                } else {
+                    None
+                };
+                Ok::<_, worker::Error>((index, artifact.bytes, extension, detected))
+            })
+            .buffered(SIGNATURE_READS_IN_FLIGHT);
+        while let Some(signature) = signatures.next().await {
+            let (index, bytes, extension, detected) = signature?;
+            let ext = detected.unwrap_or(extension);
+            if let Some(name) = sort
+                .and_then(|sort| sort.filename(bytes, ext))
+                .or_else(|| detected.map(|_| release.to_owned()))
+            {
+                changes.push((index, name, ext.to_owned()));
+            }
         }
     }
     let mut totals = BTreeMap::new();

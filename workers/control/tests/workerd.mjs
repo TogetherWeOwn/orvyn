@@ -10,7 +10,7 @@ import { checkServerStats } from "./server-stats.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "raw"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -21,6 +21,7 @@ if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
   await import("./queue-handover.mjs");
   await import("./queue-observation.mjs");
+  await import("./rss-skip.mjs");
   await import("./workflow-launch.mjs");
 }
 
@@ -541,6 +542,7 @@ async function articles(request) {
   if (server === 1 && ids.includes("<policy-retry-limit>")) return new Response("Temporary provider failure", { status: 502 });
   const segments = ids.map((id) => {
     if ((id === "<retry>" && !retryArticleAvailable) || (server === 0 && id === "<policy-cooldown-15>")) return null;
+    if ((server === 0 && id === "<partial-peers-0>") || (server === 1 && id === "<partial-peers-8>")) return null;
     return segment(id);
   });
   const errors = [];
@@ -707,6 +709,13 @@ const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "signature-proof.example.net") {
+    const job = url.pathname.slice(1);
+    const attempts = signatureReads.get(job) ?? [];
+    attempts.push(await request.json());
+    signatureReads.set(job, attempts);
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "early-par2-reads.example.net") {
     earlyReads.push(await request.json());
     return new Response(null, { status: 204 });
@@ -1017,6 +1026,10 @@ const inputConfig = {
 // Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
 // Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
+const signatureReads = new Map();
+const signatureDelayMs = 40;
+const signatureRelease = "Signature reads";
+const signatureRetry = "Signature read retry";
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
@@ -1162,6 +1175,8 @@ export class DownloadPipeline extends Pipeline {
       },
     });
     let activeReads;
+    let signatureProof;
+    let failSignatureRead = jobName === ${JSON.stringify(signatureRetry)};
     const trace = async (stepName, callback) => {
       const reads = [];
       activeReads = reads;
@@ -1178,6 +1193,23 @@ export class DownloadPipeline extends Pipeline {
     let measuring = false;
     let reads = 0;
     const run = async (name, callback) => {
+      if (name === "prepare publication" &&
+          [${JSON.stringify(signatureRelease)}, ${JSON.stringify(signatureRetry)}].includes(jobName)) {
+        const proof = {
+          count: 0, pending: 0, peak: 0, elapsedMs: 0, gets: 0, puts: 0, injectedFailure: false, completed: false,
+        };
+        signatureProof = proof;
+        try {
+          const result = await callback();
+          proof.completed = true;
+          return result;
+        } finally {
+          signatureProof = undefined;
+          await fetch("https://signature-proof.example.net/" + event.payload, {
+            method: "POST", body: JSON.stringify(proof),
+          });
+        }
+      }
       if (jobName === "NZB wrapper" && name === "prepare publication") {
         nested = { opens: 0, keys: [] };
         try {
@@ -1234,7 +1266,34 @@ export class DownloadPipeline extends Pipeline {
     const staging = new Proxy(stagingBucket, {
       get(bucket, property) {
         const value = Reflect.get(bucket, property);
+        if (property === "put" && signatureProof) return (...args) => {
+          signatureProof.puts += 1;
+          return bucket.put(...args);
+        };
         if (property === "get") return (key, options) => {
+          if (signatureProof) signatureProof.gets += 1;
+          if (signatureProof && options?.range?.offset === 0 && options.range.length === 12) {
+            const proof = signatureProof;
+            proof.start ??= Date.now();
+            proof.count += 1;
+            proof.pending += 1;
+            proof.peak = Math.max(proof.peak, proof.pending);
+            return (async () => {
+              const fail = failSignatureRead;
+              failSignatureRead = false;
+              try {
+                await new Promise((resolve) => setTimeout(resolve, ${signatureDelayMs}));
+                if (fail) {
+                  proof.injectedFailure = true;
+                  throw new Error("temporary media signature read failure");
+                }
+                return await bucket.get(key, options);
+              } finally {
+                proof.pending -= 1;
+                proof.elapsedMs = Date.now() - proof.start;
+              }
+            })();
+          }
           if (nested && options?.range) {
             nested.keys.push(key);
             if (failNestedRead && nested.keys.length === 2) {
@@ -1751,6 +1810,50 @@ async function assertBulkPriority(db) {
       db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1"),
     ]);
   }
+}
+
+async function checkProviderTiers(bucket, settings) {
+  const servers = Array.from({ length: 8 }, (_, tier) => ({
+    ...(settings.servers[tier] ?? {
+      host: `tier-${tier}.example.net`, port: 563, transport: { mode: "direct_tls" },
+    }),
+    tier, enabled: true, connections: 1,
+  }));
+  const save = (config) => api("/api/settings", { method: "PUT", body: JSON.stringify(config) });
+  const checkJob = async (name, prefix, expectedCalls) => {
+    const body = Buffer.from(Array.from({ length: 16 }, (_, position) => position));
+    const segments = [...body].map((position) => {
+      const id = `${prefix}-${position}`;
+      parts.set(`<${id}>`, [`${prefix}.bin`, body.subarray(position, position + 1), position, body.length]);
+      return `<segment bytes="1" number="${position + 1}">${id}</segment>`;
+    }).join("");
+    const nzb = `<nzb><file poster="fixture" date="1" subject='"${prefix}.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments}</segments></file></nzb>`;
+    const job = await addIndex(name, nzb, 0, { pp: "0" });
+    const result = await finished(job);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const actualCalls = calls.filter(([id]) => id.startsWith(`<${prefix}-`));
+    assert.deepEqual(actualCalls.sort(), expectedCalls.sort());
+    const output = await bucket.get(`tv/${name}-${job}/${prefix}.bin`);
+    const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    assert.equal(hash(Buffer.from(await output.arrayBuffer())), hash(body));
+    await arr("history", { name: "delete", value: job, del_files: 1 });
+  };
+  const firstWave = (prefix, provider) => Array.from({ length: 16 }, (_, position) =>
+    [`<${prefix}-${position}>`, provider(position)]);
+  const download = { ...settings.download, preflight: false, parallel_peers: true };
+  try {
+    await save({ ...settings, servers, download });
+    await checkJob("Resolved tiers", "resolved-tiers", firstWave("resolved-tiers", () => 0));
+    servers[1].tier = 0;
+    await save({ ...settings, servers, download });
+    await checkJob("Partial peers", "partial-peers", [
+      ...firstWave("partial-peers", (position) => position < 8 ? 0 : 1),
+      ["<partial-peers-0>", 1], ["<partial-peers-8>", 0],
+    ]);
+  } finally {
+    await save(settings);
+  }
+  console.log("Eight provider tiers and partial peer fallback passed");
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
@@ -3229,6 +3332,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   settings.output.fast_fail = true;
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await checkProviderTiers(bucket, settings);
   const defaultProviderPolicy = structuredClone(settings.servers[1].policy);
   for (const [id, patch, firstProvider, state] of [
     ["policy-aged", { retention_days: 1 }, 0, "Completed"],
@@ -3914,12 +4018,75 @@ async function fixtureSettings() {
   return api("/api/settings");
 }
 
+async function signatureSmoke(bucket, settings) {
+  const saved = settings.output;
+  settings.output = {
+    ...saved, deobfuscate: true, direct_unpack: false, collapse_folders: true, rename_ignore_extensions: ["keep"],
+  };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const stems = Array.from({ length: 7 }, (_, index) => String(index + 1).repeat(24));
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("ftyp"), Buffer.alloc(24, 0xa3)]);
+  const media = [mkv, flac, mp4, flac, mkv, mp4, mkv, flac]
+    .map((body, index) => Buffer.concat([body, Buffer.from([index])]));
+  const extensions = ["mkv", "flac", "mp4", "flac", "mkv", "mp4", "mkv", "flac"];
+  const opaqueNames = [`${stems[0]}.bin`, `${stems[0]}.raw`, ...stems.slice(1).map((stem) => `${stem}.bin`)];
+  const ambiguous = [`${stems[0]}.srt`, Buffer.from("ambiguous")];
+  const unique = [`${stems[1]}.en.srt`, Buffer.from("unique subtitle")];
+  const ignored = ["e".repeat(24) + ".keep", mp4];
+  const short = ["f".repeat(24) + ".bin", Buffer.from("fLaC")];
+  const zip = storedZip([...opaqueNames.map((name, index) => [name, media[index]]), ambiguous, unique, ignored, short].reverse());
+  const standalone = shard === "signatures";
+  const expectedPeak = standalone && process.env.SIGNATURE_BASELINE === "1" ? 1 : 4;
+  const samples = standalone ? Number(process.env.SIGNATURE_SAMPLES ?? 1) : 1;
+  assert.ok(Number.isSafeInteger(samples) && samples > 0);
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const timings = [];
+  let published;
+  for (let sample = 0; sample <= samples; sample += 1) {
+    const name = sample === samples ? signatureRetry : signatureRelease;
+    const article = `signature-media-${sample}`;
+    parts.set(`<${article}>`, ["signatures.zip", zip]);
+    const id = await add(name, [article], 0, "", { pp: "3" });
+    const result = await finished(id);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const prefix = `tv/${name}-${id}/`;
+    const objects = (await bucket.list({ prefix })).objects;
+    const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+    ])));
+    const part = (index) => `${name} - Part ${index + 1}`;
+    const expected = Object.fromEntries(extensions.map((ext, index) => [`${part(index)}.${ext}`, digest(media[index])]));
+    Object.assign(expected, {
+      [ambiguous[0]]: digest(ambiguous[1]), [`${part(2)}.en.srt`]: digest(unique[1]),
+      [ignored[0]]: digest(ignored[1]), [short[0]]: digest(short[1]),
+    });
+    assert.deepEqual(actual, expected);
+    const attempts = signatureReads.get(id);
+    assert.deepEqual(attempts.map(({ injectedFailure, completed }) => [injectedFailure, completed]),
+      name === signatureRetry ? [[true, false], [false, true]] : [[false, true]]);
+    const { count, peak, elapsedMs, gets, puts, pending } = attempts.at(-1);
+    assert.equal(count, 8, "one signature range read per eligible media member");
+    assert.equal(pending, 0);
+    assert.equal(peak, expectedPeak);
+    if (name === signatureRelease) {
+      timings.push({ elapsedMs, count, peak, gets, puts });
+      published = actual;
+    }
+    signatureReads.delete(id);
+  }
+  settings.output = saved;
+  await save();
+  if (standalone) console.log(JSON.stringify({ delayMs: signatureDelayMs, timings, published, failureRetry: "passed" }));
+}
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
     ? settings.webhooks.find(({ name }) => name === "finished").secret
     : await configureAutomationFixtures(db, settings);
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await signatureSmoke(bucket, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -5133,6 +5300,7 @@ try {
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
+  if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
   if (shard === "raw") {
     await api("/api/settings", { method: "PUT", body: JSON.stringify({
       ...inputConfig, download: { preflight: true, direct_decode: false, article_cache_mib: 32, retry_delay_ms: 10 },

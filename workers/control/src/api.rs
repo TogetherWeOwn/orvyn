@@ -2210,16 +2210,6 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
     Response::from_json(&json!({"queue": queue}))
 }
 
-async fn queue_metrics(
-    db: &Db,
-    settings: &Settings,
-    filters: &JobFilters,
-) -> Result<(QueueStats, bool, serde_json::Map<String, Value>)> {
-    let (stats, manual_pause, limit) =
-        futures_util::try_join!(db.queue_stats(filters), db.paused(), db.speed_limit())?;
-    Ok(queue_fields(settings, stats, manual_pause, limit))
-}
-
 fn queue_fields(
     settings: &Settings,
     mut stats: QueueStats,
@@ -2276,13 +2266,14 @@ fn queue_fields(
 async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
     let settings = config::current(env, db).await?;
     let filters = JobFilters::default();
-    let ((stats, _, mut report), controls, quota, counters, pause_until) = futures_util::try_join!(
-        queue_metrics(db, &settings, &filters),
-        crate::scheduler::state(db),
+    let (stats, controls, quota, counters) = futures_util::try_join!(
+        db.queue_stats(&filters),
+        db.status_controls(),
         crate::scheduler::quota_usage(db, &settings),
         db.server_stats(),
-        db.pause_until(),
     )?;
+    let (stats, _, mut report) =
+        queue_fields(&settings, stats, controls.paused == 1, controls.speed_limit);
     let servers: Vec<_> = settings
         .servers
         .iter()
@@ -2306,7 +2297,7 @@ async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
         ("completedir".into(), json!(settings.completed_path)),
         ("noofslots".into(), json!(stats.jobs)),
         ("active_downloads".into(), json!(stats.active)),
-        ("pause_until".into(), json!(pause_until)),
+        ("pause_until".into(), json!(controls.pause_until)),
         ("paused_post_processing".into(), json!(controls.post_processing_paused != 0)),
         ("storage".into(), json!({
             "kind": match settings.destination { config::Destination::R2 => "r2", config::Destination::S3 { .. } => "s3" },

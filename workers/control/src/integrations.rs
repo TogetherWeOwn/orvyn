@@ -28,6 +28,8 @@ use crate::{
 
 const MAX_FEED_BYTES: usize = 512 * 1024;
 const MAX_FEED_ITEMS: usize = 200;
+// Cap the actual JSON bind value, including any expansion from escaped titles.
+const MAX_SKIP_ACTIVITY_BYTES: usize = 256 * 1024;
 const RETRIES: u8 = 5;
 
 pub(crate) async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -767,9 +769,25 @@ async fn poll_feed(
         .await?;
     }
 
-    for chunk in skipped.chunks(32) {
-        let records =
-            serde_json::to_string(chunk).map_err(|_| error("could not encode feed activity"))?;
+    let mut skipped = skipped.iter().peekable();
+    while let Some(first) = skipped.next() {
+        let encode = |item: &(String, String, &str)| {
+            serde_json::to_string(item).map_err(|_| error("could not encode feed activity"))
+        };
+        let mut records = String::from("[");
+        records.push_str(&encode(first)?);
+        while let Some(item) = skipped.peek() {
+            let record = encode(item)?;
+            // Reserve room for the comma and closing bracket. A single item
+            // always fits: the parser caps titles and hashes the item ID.
+            if records.len() + record.len() + 2 > MAX_SKIP_ACTIVITY_BYTES {
+                break;
+            }
+            records.push(',');
+            records.push_str(&record);
+            skipped.next();
+        }
+        records.push(']');
         db.sql(
             "INSERT INTO feed_items (feed, item, title, outcome, retry_after)
              SELECT ?1, value ->> 0, value ->> 1, value ->> 2, -1 FROM json_each(?2) WHERE true
