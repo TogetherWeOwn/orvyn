@@ -585,6 +585,43 @@ the serving control version again with `DOWNLOAD_LANES` set to `1` and
 `PLACEMENT_HINT` only places provider objects created later. Code that is older
 again ships as a new version that still exports both classes.
 
+#### Compare archived proofs
+
+Use the inner proof receipt or the outer `prodproof run` receipt for each
+completed single-job run. Supply the fixture manifest, its detached
+signature and the trusted signing public key. Comparison runs locally with
+Python and OpenSSL and needs no operator config or Cloudflare access.
+
+```sh
+python3 ops/prodproof/prodproof.py compare before/receipt.json after/receipt.json \
+  --manifest fixture-manifest.json --signature fixture-manifest.sig \
+  --public-key fixture-manifest.pub.pem
+```
+
+The command verifies the manifest signature, matches the recorded fixture
+case and input counts, and checks every output path, size and digest against
+the signed manifest. The signature covers the manifest. The receipts
+provide the job measurements, transport and cleanup audits. For archived
+inputs, fixture matching uses the recorded file and article counts and
+the total input bytes.
+
+The JSON report gives before, after and after-minus-before values for job
+wall time, D1 query counts and each stage. In `totals`, `elapsed_ms` spans
+the whole job and `step_wall_ms` sums all step durations, including
+overlapping work. For a stage, `elapsed_ms` spans its first step start
+through its last step end and `wall_ms` sums its step durations.
+Add `--cpu BEFORE_METER AFTER_METER`
+for archived Articles and PAR2 invocation measurements. Add
+`--r2 BEFORE_METER AFTER_METER` for archived publish-window R2 analytics. The
+command checks each measurement against its proof. Missing stages or
+unsupplied measurements are shown as `null`.
+
+For isolated test-site teardown audits, pass both
+`--before-site INVENTORY REMOVED` and `--after-site INVENTORY REMOVED`,
+using each site's final bucket inventory and resource removal JSON. A
+successful comparison exits 0. A mismatched or incomplete receipt or
+supplied audit exits 1 with a JSON error.
+
 ## Failure alerts
 
 The deploy and backup jobs POST a short JSON `text` message with the SHA and

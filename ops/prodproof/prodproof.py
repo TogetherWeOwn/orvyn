@@ -8,9 +8,10 @@
   prodproof.py recover RUN_DIR
   prodproof.py fixture CASE DIR
   prodproof.py triage RECEIPT
+  prodproof.py compare BEFORE AFTER --manifest FILE --signature FILE --public-key FILE
 
 Exit status: 0 PASS, 1 FAIL, 2 usage or configuration error. stdout carries exactly one
-verdict line; details live in the receipt. See workers/control/OPERATIONS.md.
+verdict line for live proofs. Compare emits JSON. See workers/control/OPERATIONS.md.
 """
 
 import argparse
@@ -24,6 +25,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cloud as cloud_api  # noqa: E402
+import compare  # noqa: E402
 import deployment  # noqa: E402
 import fixtures  # noqa: E402
 import origin  # noqa: E402
@@ -251,6 +253,7 @@ def parser():
     triaged = sub.add_parser("triage")
     triaged.add_argument("receipt")
     triaged.set_defaults(func=cmd_triage)
+    compare.add_parser(sub)
     return top
 
 
