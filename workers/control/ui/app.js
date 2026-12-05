@@ -1090,8 +1090,8 @@ function schedulePoll() {
   if (!key || !preferences) return;
   refreshTimer = setTimeout(() => {
     if (fastTicks > 0) fastTicks -= 1;
+    // A hidden tab stops polling; becoming visible refreshes and re-arms the timer.
     if (document.visibilityState === "visible") requestRefresh();
-    else schedulePoll();
   }, pollDelay());
 }
 

@@ -85,7 +85,7 @@ fn served_script_polls_with_a_chained_timeout() {
     // The fingerprint in the route is derived from exactly these bytes.
     assert_eq!(short_hash(body), Asset::Script.fingerprint());
     assert!(
-        body.contains("setTimeout(() => {"),
+        body.contains("refreshTimer = setTimeout("),
         "polls are chained timeouts"
     );
     assert!(

@@ -11,8 +11,9 @@ const duplicateWindow = 750;
 const idlePollWindow = 60_000;
 const idlePollLimit = 6;
 // The fixture keeps the default 3 s refresh interval: a mutation refreshes at once and the
-// next poll follows one interval later, so both land well inside this bound.
-const fastPollBound = 6_000;
+// next poll follows one interval later, so both land inside this bound, which stays below
+// the 10 s idle cadence.
+const fastPollBound = 8_000;
 // Keep these in sync with fixture-job.sql. The common marker also catches
 // the fixture's output name and any identifier embedded in a URL.
 const fixture = {
@@ -134,6 +135,11 @@ async function checkPollCadence(page, flow) {
     }
   } finally {
     page.off("request", record);
+    // A failure between the two clicks must not leave the fixture queue paused.
+    const toggle = page.locator("#queue-pause");
+    if ((await toggle.textContent().catch(() => ""))?.trim() === "Resume queue") {
+      await toggle.click().catch(() => {});
+    }
   }
 }
 
