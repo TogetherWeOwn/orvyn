@@ -17,6 +17,22 @@ pub struct Grouped<T> {
     pub ambiguous: Vec<(&'static str, Vec<T>)>,
 }
 
+/// Visit each planned volume index once, then check files outside the archive.
+pub fn all_archive_or_parity(
+    file_count: usize,
+    volume_indices: impl IntoIterator<Item = usize>,
+    is_parity: impl Fn(usize) -> bool,
+) -> bool {
+    let mut is_volume = vec![false; file_count];
+    for index in volume_indices {
+        is_volume[index] = true;
+    }
+    is_volume
+        .into_iter()
+        .enumerate()
+        .all(|(index, volume)| volume || is_parity(index))
+}
+
 /// Groups archive volumes by base name and format, ignoring ASCII case, and orders each
 /// group by volume number.
 pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
