@@ -8,6 +8,7 @@ import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
 
+await import("./access-key-failures.mjs");
 await import("./queue-handover.mjs");
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
