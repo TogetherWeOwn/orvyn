@@ -262,20 +262,27 @@ impl NzbFile {
 
         let mut total_bytes = 0;
         let mut segments = Vec::new();
+        let mut ordered = true;
+        // Segment numbers are nonzero.
+        let mut previous_number = 0;
         for segment in structural_children(segments_node) {
             let segment = NzbSegment::parse(expect(segment?, "segment")?)?;
             total_bytes = add_bytes(total_bytes, segment.bytes)?;
+            ordered &= previous_number < segment.number;
+            previous_number = segment.number;
             segments.push(segment);
         }
-        segments.sort_unstable_by_key(|segment| segment.number);
-        if let Some(pair) = segments
-            .windows(2)
-            .find(|pair| pair[0].number == pair[1].number)
-        {
-            return Err(NzbError::DuplicateSegment {
-                number: pair[0].number,
-                position: position(node),
-            });
+        if !ordered {
+            segments.sort_unstable_by_key(|segment| segment.number);
+            if let Some(pair) = segments
+                .windows(2)
+                .find(|pair| pair[0].number == pair[1].number)
+            {
+                return Err(NzbError::DuplicateSegment {
+                    number: pair[0].number,
+                    position: position(node),
+                });
+            }
         }
 
         Ok(Self {
