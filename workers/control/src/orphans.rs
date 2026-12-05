@@ -138,19 +138,27 @@ pub async fn apply(
 }
 
 async fn delete(staging: &Bucket, id: &str) -> Result<&'static str> {
-    let mut more = false;
-    let mut keys = Vec::new();
     let index = index_key(id);
-    if staging.head(&index).await?.is_some() {
+    // Let all three reads settle before releasing the mutation lock on error.
+    let (head, artifacts, grabs) = futures_util::join!(
+        staging.head(&index),
+        staging
+            .list()
+            .prefix(format!("_staging/{id}-"))
+            .limit(PAGE_SIZE)
+            .execute(),
+        staging
+            .list()
+            .prefix(format!("_indexes/grab/{id}/"))
+            .limit(PAGE_SIZE)
+            .execute(),
+    );
+    let mut keys = Vec::new();
+    if head?.is_some() {
         keys.push(index);
     }
-    for prefix in [format!("_staging/{id}-"), format!("_indexes/grab/{id}/")] {
-        let page = staging
-            .list()
-            .prefix(prefix)
-            .limit(PAGE_SIZE)
-            .execute()
-            .await?;
+    let mut more = false;
+    for page in [artifacts?, grabs?] {
         more |= page.truncated();
         keys.extend(page.objects().iter().map(Object::key));
     }
