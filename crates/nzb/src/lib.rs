@@ -288,11 +288,20 @@ impl NzbSegment {
     fn parse(node: Node<'_, '_>) -> Result<Self, NzbError> {
         let number = number_attribute::<std::num::NonZeroU32>(node, "segment", "number")?.get();
         let bytes = number_attribute(node, "segment", "bytes")?;
-        let text = leaf_text(node)?;
+        let joined;
+        let text = match node.first_child() {
+            Some(child) if child.is_text() && child.next_sibling().is_none() => {
+                child.text().unwrap_or_default().trim()
+            }
+            _ => {
+                joined = leaf_text(node)?;
+                &joined
+            }
+        };
         let id = text
             .strip_prefix('<')
             .and_then(|id| id.strip_suffix('>'))
-            .unwrap_or(&text);
+            .unwrap_or(text);
         if id.is_empty()
             || !id
                 .bytes()
@@ -301,10 +310,14 @@ impl NzbSegment {
             return Err(NzbError::MessageId(position(node)));
         }
 
+        let mut message_id = String::with_capacity(id.len() + 2);
+        message_id.push('<');
+        message_id.push_str(id);
+        message_id.push('>');
         Ok(Self {
             number,
             bytes,
-            message_id: format!("<{id}>"),
+            message_id,
         })
     }
 }

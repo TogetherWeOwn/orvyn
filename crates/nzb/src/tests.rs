@@ -101,6 +101,36 @@ fn parses_standard_namespace_doctype_entities_and_multiple_files() {
 }
 
 #[test]
+fn normalizes_plain_and_split_segment_text_in_download_order() {
+    let segments = r#"
+        <segment number="3" bytes="12">  &lt;already@example&gt;  </segment>
+        <segment number="2" bytes="7"> part<![CDATA[+tag]]><!-- ignored -->@<?part ignored?>example </segment>
+        <segment number="1" bytes="9">   plain@example   </segment>"#;
+    let document = parse_files(&file(segments)).unwrap();
+    assert_eq!(
+        document.files()[0].segments(),
+        [
+            NzbSegment {
+                number: 1,
+                bytes: 9,
+                message_id: "<plain@example>".into(),
+            },
+            NzbSegment {
+                number: 2,
+                bytes: 7,
+                message_id: "<part+tag@example>".into(),
+            },
+            NzbSegment {
+                number: 3,
+                bytes: 12,
+                message_id: "<already@example>".into(),
+            },
+        ]
+    );
+    assert_eq!(document.total_bytes(), 28);
+}
+
+#[test]
 fn accepts_namespace_free_xml_and_utf8_bom() {
     let input = format!("\u{feff}<nzb>{}</nzb>", file(SEGMENT));
     let parsed = NzbDocument::parse(&input).unwrap();
@@ -290,8 +320,11 @@ fn rejects_duplicate_numbers_and_checked_byte_overflow() {
 fn rejects_invalid_message_ids_and_malformed_structure() {
     for value in [
         "",
+        "  ",
         "&lt;only-start",
+        "&lt; already@example &gt;",
         "extra space",
+        "extra<![CDATA[ ]]>space",
         "x&#10;y",
         "雪",
         "&lt;&gt;",
@@ -314,6 +347,15 @@ fn rejects_invalid_message_ids_and_malformed_structure() {
     assert!(matches!(
         parse_files(&file(SEGMENT).replace("<group>", "<group xmlns='urn:other'>")),
         Err(NzbError::Structure { .. })
+    ));
+    assert!(matches!(
+        parse_files(&file(
+            &SEGMENT.replace("part@example", "part<extra/>@example")
+        )),
+        Err(NzbError::Structure {
+            expected: "text",
+            ..
+        })
     ));
     assert!(matches!(
         parse_files(&file(&SEGMENT.replace("part@example", "&unknown;"))),
