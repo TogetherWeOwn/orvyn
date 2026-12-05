@@ -16,7 +16,7 @@ pub use verify_stripes::{
     CheckedFile, DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
 };
 
-use nzb_storage::{part_range, RangeStore, StagedArtifact, StorageError};
+use nzb_storage::{part_range, RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -52,6 +52,7 @@ type Digest = [u8; 16];
 /// waits for its first byte. Small objects keep one read.
 const WINDOW_READS: u64 = 4;
 const MIN_WINDOW_READ: u64 = 1024 * 1024;
+const INITIAL_WINDOW: u64 = 64 * 1024;
 
 struct Window<'a, S> {
     store: &'a S,
@@ -59,6 +60,10 @@ struct Window<'a, S> {
     /// Consecutive pieces of the current range, starting at `offset`.
     offset: u64,
     pieces: Vec<Vec<u8>>,
+    /// Length of the next window when the scan reads ahead of itself, so a
+    /// PAR2 volume read does not fetch recovery payloads that it will skip.
+    /// Each contiguous refill doubles it; `None` reads multipart-aligned parts.
+    growth: Option<u64>,
 }
 
 impl<'a, S: RangeStore> Window<'a, S> {
@@ -68,6 +73,15 @@ impl<'a, S: RangeStore> Window<'a, S> {
             artifact,
             offset: 0,
             pieces: Vec::new(),
+            growth: None,
+        }
+    }
+
+    /// A window that starts small and grows while the scan stays contiguous.
+    fn growing(store: &'a S, artifact: &'a StagedArtifact) -> Self {
+        Self {
+            growth: Some(INITIAL_WINDOW),
+            ..Self::new(store, artifact)
         }
     }
 
@@ -80,7 +94,15 @@ impl<'a, S: RangeStore> Window<'a, S> {
         }
         let held: u64 = self.pieces.iter().map(|piece| piece.len() as u64).sum();
         if position < self.offset || position - self.offset >= held {
-            let (offset, length) = part_range(position, self.artifact.bytes());
+            let contiguous = position >= self.offset && position - self.offset == held;
+            let (offset, length) = match self.growth {
+                Some(next) => {
+                    let next = if contiguous { next } else { INITIAL_WINDOW };
+                    self.growth = Some((next * 2).min(MAX_RANGE_BYTES as u64));
+                    (position, remaining.min(next) as usize)
+                }
+                None => part_range(position, self.artifact.bytes()),
+            };
             self.pieces = Vec::new();
             let piece = (length as u64).div_ceil(WINDOW_READS).max(MIN_WINDOW_READ);
             let (store, key) = (self.store, self.artifact.key());
