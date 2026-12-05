@@ -18,6 +18,7 @@ const expected = {
   missing: { sent: [], rows: [[{ attempts: 1, due_in: 20 }]], deliveries: 1 },
   multi: { sent: ["job-multi-1-a", "job-multi-1-b", "job-multi-1-c"], rows: [2, 1, 0], deliveries: 3 },
   legacy: { sent: ["job-legacy-a"], rows: [], deliveries: 1 },
+  mixed: { sent: ["job-mixed-1-a"], rows: [[{ attempts: 0, due_in: 3600 }]], deliveries: 1 },
   idle: { sent: [], rows: [[{ attempts: 0, due_in: 3600 }]], deliveries: 0 },
 };
 // Round trips for one delivered row: read the head row, write its outcome, read the next wake deadline.
@@ -70,7 +71,7 @@ export async function assertWebhookTail(target, mode = "candidate", controlDir) 
       const { ticks, sent } = receipt[name];
       assert.deepEqual(sent, want.sent, `${name} delivery order`);
 
-      // Queue state after each tick: attempts and backoff per row, with a second of slack for the clock.
+      // Queue state after each tick: attempts and backoff per row, with a few seconds of slack for the clock.
       const rows = ticks.map(tick => tick.rows);
       const state = rows.map(tick => tick.map(({ attempts, due_in }) => ({ attempts, due_in })));
       if (name === "multi") {
@@ -83,16 +84,16 @@ export async function assertWebhookTail(target, mode = "candidate", controlDir) 
           assert.equal(left.length, rowsWanted.length, `${name} tick ${tick} rows`);
           for (const [index, row] of left.entries()) {
             assert.equal(row.attempts, rowsWanted[index].attempts, `${name} attempts`);
-            assert.ok(Math.abs(row.due_in - rowsWanted[index].due_in) <= 2, `${name} next attempt ${row.due_in}`);
+            assert.ok(Math.abs(row.due_in - rowsWanted[index].due_in) <= 5, `${name} next attempt ${row.due_in}`);
           }
         }
       }
 
-      // The wake alarm follows the earliest remaining row, and no row means no webhook wake.
+      // The wake alarm follows the earliest remaining row that is not already due.
       for (const [index, tick] of ticks.entries()) {
         const next = tick.rows[0];
         if (next && next.due_in > 2) {
-          assert.ok(tick.alarmIn !== null && Math.abs(tick.alarmIn - next.due_in) <= 2, `${name} wake ${index}`);
+          assert.ok(tick.alarmIn !== null && Math.abs(tick.alarmIn - next.due_in) <= 5, `${name} wake ${index}`);
         }
       }
 

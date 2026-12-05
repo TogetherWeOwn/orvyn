@@ -13,6 +13,8 @@ export const cases = {
   missing: { hooks: [hook("a", "ok")], rows: ["ghost"], ticks: 1 },
   multi: { hooks: [hook("a", "ok"), hook("b", "ok"), hook("c", "ok")], ticks: 3 },
   legacy: { hooks: [hook("a", "ok")], legacy: true, ticks: 1 },
+  // The delivered row is deleted and the deadline read must already see the later row.
+  mixed: { hooks: [hook("a", "ok"), hook("b", "ok")], offsets: [-30, 3600], ticks: 1 },
   idle: { hooks: [hook("a", "ok")], future: 3600, ticks: 1 },
 };
 
@@ -103,7 +105,7 @@ export class QueueCoordinator {
       ) ORDER BY next_attempt, hook`).all().then(({ results }) => results);
   }
 
-  async run(name, { hooks, rows = hooks.map(item => item.name), ticks, attempts = 0, legacy = false, future = 0, force = false }) {
+  async run(name, { hooks, rows = hooks.map(item => item.name), ticks, attempts = 0, legacy = false, future = 0, force = false, offsets }) {
     const job = `job-${name}`;
     const snapshot = await this.seal({
       webhooks: hooks, servers: [], destination: { kind: "r2" }, completed_path: "", categories: ["default"],
@@ -116,10 +118,10 @@ export class QueueCoordinator {
         VALUES (?, ?, 'default', 0, 0, 'completed', unixepoch())`).bind(job, name),
       ...rows.map((hookName, index) => legacy
         ? this.db.prepare(`INSERT INTO notification_outbox (job_id, hook, sealed, attempts, next_attempt)
-            VALUES (?, ?, ?, ?, unixepoch() + ?)`).bind(job, hookName, snapshot, attempts, (future || -30) + index)
+            VALUES (?, ?, ?, ?, unixepoch() + ?)`).bind(job, hookName, snapshot, attempts, offsets?.[index] ?? (future || -30) + index)
         : this.db.prepare(`INSERT INTO webhook_deliveries (job_id, attempt, hook, sealed, payload, attempts, next_attempt)
             VALUES (?, 1, ?, ?, '{"event":"download.completed"}', ?, unixepoch() + ?)`)
-          .bind(job, hookName, snapshot, attempts, (future || -30) + index)),
+          .bind(job, hookName, snapshot, attempts, offsets?.[index] ?? (future || -30) + index)),
     ]);
     const log = [];
     this.sent = [];
