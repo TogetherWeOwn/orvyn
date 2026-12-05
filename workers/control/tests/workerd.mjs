@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { checkServerStats } from "./server-stats.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
@@ -4985,6 +4986,8 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   })).nzo_ids[0];
   assert.match((await finished(quotaWave)).fail_message, /provider errors prevented confirming/);
   await api("/api/settings", { method: "PUT", body: JSON.stringify(restoreTransfer) });
+  await checkServerStats(api, (sql, params) => db.prepare(sql).bind(...params).run());
+  process.stdout.write("Batched provider history and quota fixtures passed for eight providers\n");
   process.stdout.write("Provider quota, counters, TLS and same-tier routing fixtures passed\n");
 }
 
