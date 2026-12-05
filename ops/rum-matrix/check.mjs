@@ -49,6 +49,17 @@ async function addAccess(context, page, origin, headers, failures) {
     }
   });
   await session.send("Fetch.enable", { patterns: [{ urlPattern: origin + "/*" }] });
+  return session;
+}
+
+async function collectorBody(session, requestId, request) {
+  try {
+    // Chromium can omit the body from the request event for a Blob beacon.
+    const body = request.postData ?? (await session.send("Network.getRequestPostData", { requestId })).postData;
+    return JSON.stringify(JSON.parse(body));
+  } catch {
+    return null;
+  }
 }
 
 async function checkJobFlow(page, fixtureKey, target, flow) {
@@ -106,30 +117,24 @@ async function check(browser, origin, accessHeaders, fixtureKey, path, expected)
     const headersForCase = expected === 401
       ? { ...accessHeaders, "x-rum-fixture-case": "missing-assertion" }
       : accessHeaders;
-    await addAccess(context, page, origin, headersForCase, row.failures);
+    const session = await addAccess(context, page, origin, headersForCase, row.failures);
 
     const marker = "rum-matrix-" + randomUUID();
     let posts = 0;
-    let sentMarker = false;
-    let sentFixtureIdentifier = false;
-    let unreadablePayload = false;
     let documents = 0;
     const assetResponses = {};
+    const collectorBodies = [];
     const scriptStatuses = [];
     const collectorStatuses = [];
+    session.on("Network.requestWillBeSent", ({ requestId, request }) => {
+      if (request.url === collector && request.method === "POST") {
+        collectorBodies.push(collectorBody(session, requestId, request));
+      }
+    });
+    await session.send("Network.enable");
     page.on("request", (request) => {
       if (request.isNavigationRequest() && request.frame() === page.mainFrame()) documents += 1;
-      if (!isCollectorPost(request)) return;
-      posts += 1;
-      try {
-        const body = request.postData();
-        if (!body) throw new Error("Missing collector body");
-        const payload = JSON.stringify(JSON.parse(body));
-        sentMarker ||= payload.includes(marker);
-        sentFixtureIdentifier ||= expected === 200 && payload.includes(fixture.marker);
-      } catch {
-        unreadablePayload = true;
-      }
+      if (isCollectorPost(request)) posts += 1;
     });
     page.on("response", (response) => {
       if (isBeaconScript(response.url())) scriptStatuses.push(response.status());
@@ -218,9 +223,17 @@ async function check(browser, origin, accessHeaders, fixtureKey, path, expected)
       row.failures.push("A Web Analytics POST did not return HTTP 204");
     }
     if (row.cspViolations.length) row.failures.push("Browser reported an enforcing CSP violation");
-    if (sentMarker) row.failures.push("Web Analytics POST contained the probe query value");
-    if (sentFixtureIdentifier) row.failures.push("Web Analytics POST contained a fixture job identifier");
-    if (unreadablePayload) row.failures.push("Could not inspect a Web Analytics POST body");
+    const payloads = await Promise.all(collectorBodies);
+    row.inspectedCollectorBodies = payloads.filter((payload) => payload !== null).length;
+    if (row.inspectedCollectorBodies !== posts || payloads.length !== posts) {
+      row.failures.push("Could not inspect every Web Analytics POST body");
+    }
+    if (payloads.some((payload) => payload?.includes(marker))) {
+      row.failures.push("Web Analytics POST contained the probe query value");
+    }
+    if (expected === 200 && payloads.some((payload) => payload?.includes(fixture.marker))) {
+      row.failures.push("Web Analytics POST contained a fixture job identifier");
+    }
     return row;
   } catch (error) {
     // Playwright diagnostics can include request details. Keep proof output credential-free.
