@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use nzb_core::observability::{split_failure, Reference};
 use nzb_storage::{CleanupJournal, PublicationJournal, StorageError};
 use serde::{Deserialize, Serialize};
-use worker::{wasm_bindgen::JsValue, D1Database, D1PreparedStatement, Env, Result};
+use worker::{wasm_bindgen::JsValue, D1Database, D1PreparedStatement, D1Result, Env, Result};
+
+use crate::credentials::QueueReadGate;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Job {
@@ -345,6 +347,18 @@ impl Db {
         self.prepare(query).bind(args)
     }
 
+    fn read_statement(
+        &self,
+        query: &str,
+        args: &[JsValue],
+        gate: Option<&QueueReadGate>,
+    ) -> Result<D1PreparedStatement> {
+        match gate {
+            Some(gate) => gate.statement(self, query, args),
+            None => self.sql(query, args),
+        }
+    }
+
     pub async fn job(&self, id: &str) -> Result<Option<Job>> {
         self.sql("SELECT * FROM jobs WHERE id = ?", &[id.into()])?
             .first(None)
@@ -530,45 +544,56 @@ impl Db {
     }
 
     pub async fn queue_stats(&self, filters: &JobFilters) -> Result<QueueStats> {
-        self.queue_stats_statement(filters)?
+        self.queue_stats_statement(filters, None)?
             .first(None)
             .await?
             .ok_or_else(|| crate::error("missing queue metrics"))
     }
 
-    fn queue_stats_statement(&self, filters: &JobFilters) -> Result<D1PreparedStatement> {
+    fn queue_stats_statement(
+        &self,
+        filters: &JobFilters,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<D1PreparedStatement> {
         self.bind_queue_stats(
             &format!(
                 "SELECT {QUEUE_STATS} FROM jobs
                  WHERE finished IS NULL AND hidden = 0 AND (?1 IS NULL OR ({FILTER_JOBS}))"
             ),
             filters,
+            gate,
         )
     }
 
-    fn bind_queue_stats(&self, query: &str, filters: &JobFilters) -> Result<D1PreparedStatement> {
+    fn bind_queue_stats(
+        &self,
+        query: &str,
+        filters: &JobFilters,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<D1PreparedStatement> {
         let filters = if filters.has_conditions() {
             serde_json::to_string(filters)?.into()
         } else {
             JsValue::NULL
         };
-        self.sql(
+        self.read_statement(
             query,
             &[
                 filters,
                 (worker::Date::now().as_millis().saturating_sub(10_000) as f64).into(),
             ],
+            gate,
         )
     }
 
     pub fn list_statement(
         &self,
         history: bool,
-        start: u32,
-        limit: u32,
+        (start, limit): (u32, u32),
         filters: &JobFilters,
         sort: QueueSort,
         descending: bool,
+        gate: Option<&QueueReadGate>,
     ) -> Result<D1PreparedStatement> {
         let query = if history {
             format!("SELECT jobs.*, (publication_destination IS NOT NULL AND output IS NOT NULL) AS can_remove_output,
@@ -584,18 +609,19 @@ impl Db {
                 FROM jobs WHERE finished IS NULL AND hidden = 0
              ) WHERE {FILTER_JOBS} ORDER BY {order} LIMIT ?2 OFFSET ?3")
         };
-        self.sql(
+        self.read_statement(
             &query,
             &[
                 serde_json::to_string(filters)?.into(),
                 limit.into(),
                 start.into(),
             ],
+            gate,
         )
     }
 
     pub async fn count(&self, history: bool, filters: &JobFilters) -> Result<u64> {
-        self.count_statement(history, filters)?
+        self.count_statement(history, filters, None)?
             .first(Some("total"))
             .await?
             .ok_or_else(|| crate::error("missing job count"))
@@ -605,8 +631,9 @@ impl Db {
         &self,
         history: bool,
         filters: &JobFilters,
+        gate: Option<&QueueReadGate>,
     ) -> Result<D1PreparedStatement> {
-        self.sql(
+        self.read_statement(
             &format!(
                 "SELECT count(*) AS total FROM jobs WHERE (finished IS NOT NULL) = ?2
                 AND hidden = iif(?2 = 0, 0, json_extract(?1, '$.archive'))
@@ -616,27 +643,41 @@ impl Db {
                 serde_json::to_string(filters)?.into(),
                 u8::from(history).into(),
             ],
+            gate,
         )
+    }
+
+    pub fn queue_page_statements(
+        &self,
+        list: D1PreparedStatement,
+        filters: &JobFilters,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<Vec<D1PreparedStatement>> {
+        let mut statements = vec![
+            list,
+            self.queue_stats_statement(filters, gate)?,
+            self.read_statement(QUEUE_CONTROLS, &[], gate)?,
+        ];
+        if filters.has_conditions() {
+            statements.push(self.count_statement(false, &JobFilters::default(), gate)?);
+        }
+        Ok(statements)
     }
 
     pub async fn queue_page(
         &self,
-        list: D1PreparedStatement,
-        filters: &JobFilters,
+        statements: Vec<D1PreparedStatement>,
+        filtered: bool,
     ) -> Result<QueuePage> {
-        let mut statements = vec![
-            list,
-            self.queue_stats_statement(filters)?,
-            self.prepare(QUEUE_CONTROLS),
-        ];
-        let filtered = filters.has_conditions();
-        if filtered {
-            statements.push(self.count_statement(false, &JobFilters::default())?);
-        }
         let batch = self.0.batch(statements);
-        let mut results = crate::meter::route_io(crate::meter::Binding::D1, batch)
-            .await?
-            .into_iter();
+        let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
+        Self::queue_page_from_results(results.into_iter(), filtered)
+    }
+
+    pub fn queue_page_from_results(
+        mut results: impl Iterator<Item = D1Result>,
+        filtered: bool,
+    ) -> Result<QueuePage> {
         let missing = || crate::error("missing queue result");
         let slots = results.next().ok_or_else(missing)?.results()?;
         let stats = results
@@ -871,6 +912,7 @@ impl Db {
                  FROM jobs WHERE finished IS NULL AND hidden = 0"
             ),
             queue_filters,
+            None,
         )?;
         let results = self
             .0

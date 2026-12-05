@@ -4,7 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use wasm_bindgen::JsValue;
-use worker::{Env, Response, Result};
+use worker::{D1PreparedStatement, D1Result, Env, Response, Result};
 
 use crate::{
     api::{failure, success},
@@ -68,6 +68,49 @@ fn bootstrap(env: &Env) -> Option<String> {
     (!raw.trim().is_empty()).then(|| digest(&raw))
 }
 
+/// Skip queue reads for a non-reader key. The API still authorizes the request
+/// with `Keys::identify` and the Access role before using any batch results.
+pub(crate) struct QueueReadGate {
+    supplied: String,
+    bootstrap: Option<String>,
+    checked_at: u64,
+}
+
+impl QueueReadGate {
+    pub fn new(env: &Env, supplied: &str) -> Self {
+        Self {
+            supplied: digest(supplied),
+            bootstrap: bootstrap(env),
+            checked_at: worker::Date::now().as_millis() / 1000,
+        }
+    }
+
+    pub fn statement(&self, db: &Db, sql: &str, args: &[JsValue]) -> Result<D1PreparedStatement> {
+        // SQLite evaluates the outer LIMIT before the page query. A zero limit
+        // skips that query, while a negative limit preserves its own pagination.
+        let query = format!(
+            "SELECT * FROM ({sql}) LIMIT (
+                SELECT CASE WHEN supplied = coalesce(
+                    (SELECT digest FROM api_credentials WHERE scope = 'full'), bootstrap
+                ) OR (
+                    EXISTS (SELECT 1 FROM api_credentials WHERE scope = 'full'
+                        AND previous_digest = supplied AND previous_until > checked_at)
+                    AND NOT EXISTS (SELECT 1 FROM api_credentials WHERE scope = 'submit'
+                        AND digest = supplied)
+                ) THEN -1 ELSE 0 END
+                FROM (SELECT ? AS supplied, ? AS bootstrap, ? AS checked_at)
+            )"
+        );
+        let mut args = args.to_vec();
+        args.extend([
+            self.supplied.as_str().into(),
+            self.bootstrap.as_deref().map_or(JsValue::NULL, Into::into),
+            (self.checked_at as f64).into(),
+        ]);
+        db.sql(&query, &args)
+    }
+}
+
 impl Keys {
     pub async fn load(env: &Env, db: &Db) -> Result<Self> {
         Ok(Self::from_records(
@@ -92,6 +135,20 @@ impl Keys {
             .map_err(|_| error("missing credential or configuration results"))?;
         let sealed = config.results::<ConfigRow>()?.pop().map(|row| row.sealed);
         Ok((Self::from_records(env, keys.results()?), sealed))
+    }
+
+    pub(crate) async fn load_with_queue(
+        env: &Env,
+        db: &Db,
+        queue: Vec<D1PreparedStatement>,
+    ) -> Result<(Self, std::vec::IntoIter<D1Result>)> {
+        let statements = std::iter::once(Self::statement(db)).chain(queue).collect();
+        let mut results = db.0.batch(statements).await?.into_iter();
+        let keys = results
+            .next()
+            .ok_or_else(|| error("missing credential result"))?
+            .results()?;
+        Ok((Self::from_records(env, keys), results))
     }
 
     fn statement(db: &Db) -> worker::D1PreparedStatement {
