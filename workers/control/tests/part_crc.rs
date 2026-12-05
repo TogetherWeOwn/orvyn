@@ -20,7 +20,7 @@ fn assemble(articles: &[(Vec<u8>, Option<u32>)], tracked: bool) -> Vec<Part> {
     let (mut index, mut consumed) = (0, 0);
     let mut parts = Vec::new();
     while index < articles.len() {
-        let (mut body, mut crc, mut hashed) = (Vec::new(), PartCrc::default(), 0);
+        let (mut body, mut crc, mut hashed) = (Vec::new(), PartCrc::new(tracked), 0);
         while body.len() < PART && index < articles.len() {
             let (article, article_crc) = &articles[index];
             let end = (consumed + PART - body.len()).min(article.len());
@@ -32,7 +32,7 @@ fn assemble(articles: &[(Vec<u8>, Option<u32>)], tracked: bool) -> Vec<Part> {
             }
         }
         parts.push(Part {
-            crc: crc.receipt(tracked, true),
+            crc: crc.receipt(true),
             body,
             hashed,
         });
@@ -125,7 +125,7 @@ fn articles_without_a_carried_crc_are_hashed() {
 #[test]
 fn gap_fill_and_mixed_sources_combine_in_order() {
     let articles = articles([300_000, 5, 900_000], true);
-    let mut crc = PartCrc::default();
+    let mut crc = PartCrc::new(true);
     let mut body = Vec::new();
     assert_eq!(crc.article(&articles[0].0, articles[0].1, 0..300_000), 0);
     body.extend_from_slice(&articles[0].0);
@@ -139,17 +139,31 @@ fn gap_fill_and_mixed_sources_combine_in_order() {
         899_990
     );
     body.extend_from_slice(&articles[2].0[10..]);
-    assert_eq!(crc.receipt(true, true), Some(crc32fast::hash(&body)));
+    assert_eq!(crc.receipt(true), Some(crc32fast::hash(&body)));
 }
 
 #[test]
 fn legacy_incomplete_and_empty_receipts_record_no_crc() {
     let articles = articles([750_000; 30], true);
+    // A legacy receipt neither records a CRC nor hashes any bytes.
     assert!(assemble(&articles, false)
         .iter()
-        .all(|part| part.crc.is_none()));
-    let mut crc = PartCrc::default();
+        .all(|part| part.crc.is_none() && part.hashed == 0));
+    let mut crc = PartCrc::new(true);
     crc.article(&articles[0].0, articles[0].1, 0..750_000);
-    assert_eq!(crc.receipt(true, false), None);
-    assert_eq!(PartCrc::default().receipt(true, true), None);
+    assert_eq!(crc.receipt(false), None);
+    assert_eq!(PartCrc::new(true).receipt(true), None);
+}
+
+#[test]
+fn skipped_parts_hash_nothing_further() {
+    // Missing articles and gap fill mark a part partial; it then records no CRC, so the
+    // rest of its bytes are not hashed.
+    let articles = articles([100, 750_000], false);
+    let mut crc = PartCrc::new(true);
+    assert_eq!(crc.article(&articles[0].0, None, 0..100), 100);
+    crc.skip();
+    assert_eq!(crc.article(&articles[1].0, None, 0..750_000), 0);
+    assert_eq!(crc.update(&[0; 4_096]), 0);
+    assert_eq!(crc.receipt(true), None);
 }

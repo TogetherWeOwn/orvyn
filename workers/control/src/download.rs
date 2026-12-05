@@ -2352,10 +2352,15 @@ pub struct FileStream<'a> {
 
 impl FileStream<'_> {
     /// Returns the next part's bytes, whether the file ended, and the part's CRC32.
-    pub async fn part(&mut self, more_parts: usize) -> Result<(Vec<u8>, bool, PartCrc)> {
+    /// `tracked` is false for a legacy receipt, whose parts never record a CRC.
+    pub async fn part(
+        &mut self,
+        more_parts: usize,
+        tracked: bool,
+    ) -> Result<(Vec<u8>, bool, PartCrc)> {
         self.fetched = 0;
         let mut body = Vec::with_capacity(PART_SIZE);
-        let mut crc = PartCrc::default();
+        let mut crc = PartCrc::new(tracked && !self.cursor.partial);
         let appended = self.append(&mut body, &mut crc, more_parts).await;
         // A finished, failed or cancelled file writes its counters now.
         flush_stats(self.source.db, !matches!(appended, Ok(false))).await;
@@ -2431,6 +2436,7 @@ impl FileStream<'_> {
                     ));
                 }
                 self.cursor.partial = true;
+                crc.skip();
                 self.cursor.missing_articles += 1;
                 self.advance();
                 continue;
@@ -2504,9 +2510,10 @@ impl FileStream<'_> {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
         self.cursor.partial |= count != 0;
         self.cursor.offset += count;
-        let start = body.len();
-        body.resize(start + count as usize, 0);
-        crc.update(&body[start..]);
+        if count != 0 {
+            crc.skip();
+        }
+        body.resize(body.len() + count as usize, 0);
     }
 }
 

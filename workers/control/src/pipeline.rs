@@ -1056,7 +1056,10 @@ impl Pipeline {
         if part >= parts.end {
             return Ok(receipt);
         }
-        let first = download.part(more_parts(part));
+        // Legacy receipts never gain a partial list of CRCs on resume, so their parts hash
+        // nothing.
+        let tracked = receipt.crcs.is_some();
+        let first = download.part(more_parts(part), tracked);
         let mut fetched = Some(if upload.is_empty() && part == 1 {
             // The staged object is journaled while its first articles download, so a file that
             // ends in this part is written by one put as soon as they arrive.
@@ -1074,8 +1077,8 @@ impl Pipeline {
             let last =
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
             // The part CRC folds in each whole article's yEnc CRC, so only boundary slices
-            // were hashed. Legacy receipts never gain a partial list of CRCs on resume.
-            let crc = crc.receipt(receipt.crcs.is_some(), !cursor.partial);
+            // were hashed.
+            let crc = crc.receipt(!cursor.partial);
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
@@ -1153,10 +1156,13 @@ impl Pipeline {
             // Both halves settle before an error returns so a retry never races a part upload.
             fetched = Some(if share > 1 && (!lane_reads_here || part == 1) {
                 commit.await?;
-                download.part(more_parts(part + 1)).await?
+                download.part(more_parts(part + 1), tracked).await?
             } else {
-                let (committed, next) =
-                    futures_util::future::join(commit, download.part(more_parts(part + 1))).await;
+                let (committed, next) = futures_util::future::join(
+                    commit,
+                    download.part(more_parts(part + 1), tracked),
+                )
+                .await;
                 committed?;
                 next?
             });
