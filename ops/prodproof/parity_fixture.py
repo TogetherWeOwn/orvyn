@@ -50,11 +50,14 @@ def compact_coverage(source: Path, destination: Path):
     for entry in sorted(manifest["files"], key=lambda entry: entry["name"]):
         name = entry["name"]
         volume = VOLUME_NAME.fullmatch(name)
-        if volume:
-            parts = archives.setdefault(volume[1], [])
-            if int(volume[2]) != len(parts) + 1:
-                raise ValueError(f"nonconsecutive coverage volume: {name}")
-            parts.append((source / name).read_bytes())
+        if volume is None:
+            if name not in {"00-truncated.par2", "01-covered.par2"}:
+                raise ValueError(f"unexpected coverage fixture file: {name}")
+            continue
+        parts = archives.setdefault(volume[1], [])
+        if int(volume[2]) != len(parts) + 1:
+            raise ValueError(f"nonconsecutive coverage volume: {name}")
+        parts.append((source / name).read_bytes())
     if len(archives) != len(manifest["members"]) or not archives:
         raise ValueError("coverage needs one split ZIP per expected member")
 

@@ -78,12 +78,16 @@ def statements(sql):
 
 
 def check_writes(label, sql, deadline):
-    result = subprocess.run(
-        (*WRANGLER[:-1], "sh", "-c", 'exec node "$1" "$(command -v wrangler)"',
-         "sh", str(OPS / "d1_fixture_writes.mjs")),
-        input=json.dumps(list(statements(sql))), text=True, capture_output=True,
-        timeout=remaining(deadline), check=True,
-    )
+    try:
+        result = subprocess.run(
+            (*WRANGLER[:-1], "sh", "-c", 'exec node "$1" "$(command -v wrangler)"',
+             "sh", str(OPS / "d1_fixture_writes.mjs")),
+            input=json.dumps(list(statements(sql))), text=True, capture_output=True,
+            timeout=remaining(deadline), check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.strip()[-1500:]
+        raise RehearsalError(f"{label}: local D1 preflight failed ({error.returncode})\n{detail}") from None
     writes = int(result.stdout)
     if writes > ROW_CAP:
         raise RehearsalError(f"{label}: {writes} D1 rows written exceeds the {ROW_CAP} cap")
