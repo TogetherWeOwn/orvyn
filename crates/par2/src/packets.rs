@@ -361,6 +361,7 @@ impl Index {
                 continue;
             }
             if packet_type == RECOVERY
+                && !self.eager_recovery
                 && self.main.is_some()
                 && body_size - 4 >= DEFERRED_BLOCK_SIZE
             {
