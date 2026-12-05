@@ -13,6 +13,7 @@ const modules = [
 
     export class QueueCoordinator {
       constructor(state, env) {
+        this.storage = state.storage;
         const legacy = state.id.equals(env.QUEUE.idFromName("queue"));
         const PLACEMENT_HINT = legacy ? env.LEGACY_HINT : env.REGIONAL_HINT;
         this.coordinator = new Coordinator(state, { ...env, PLACEMENT_HINT });
@@ -22,9 +23,13 @@ const modules = [
       async alarm() {}
 
       async fetch(request) {
-        if (new URL(request.url).pathname !== "/test-alarm") return this.coordinator.fetch(request);
+        const path = new URL(request.url).pathname;
+        if (path === "/test-alarm-at") return Response.json(await this.storage.getAlarm());
+        if (path !== "/test-alarm") return this.coordinator.fetch(request);
+        await this.storage.deleteAlarm();
         await this.coordinator.alarm();
-        return new Response(null, { status: 204 });
+        const next = await this.storage.getAlarm();
+        return new Response(null, { status: 204, headers: { "test-next-alarm": JSON.stringify(next) } });
       }
     }
   ` },
@@ -72,6 +77,7 @@ try {
   const alarm = async (name) => {
     const response = await send(name, "test-alarm");
     assert.equal(response.status, 204, await response.text());
+    return JSON.parse(response.headers.get("test-next-alarm"));
   };
   const bucket = await mf.getR2Bucket("STAGING");
   const stagedKey = "_staging/handover-fixture-volume";
@@ -88,6 +94,32 @@ try {
   assert.deepEqual(await handover(), { coordinator: "queue-weur", previous_coordinator: null });
   await alarm("queue-weur");
   assert.equal(await bucket.head(stagedKey), null);
+
+  // Use undecodable fixture snapshots to exercise the retry path without outbound traffic.
+  await db.prepare(`INSERT INTO notification_outbox (job_id, hook, sealed, attempts, next_attempt)
+    VALUES ('handover-fixture', 'legacy', 'fixture', 4, unixepoch() + 120)`).run();
+  await db.prepare(`INSERT INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
+    VALUES ('handover-fixture', 1, 'current', 'fixture', '{}')`).run();
+  const retry = db.prepare("SELECT attempts, next_attempt FROM webhook_deliveries WHERE hook = 'current'");
+  const scheduled = await alarm("queue-weur");
+  const first = await retry.first();
+  assert.equal(first.attempts, 1);
+  assert.ok(Math.abs(scheduled - first.next_attempt * 1000) < 1000, "wake at the first webhook retry");
+  const early = await alarm("queue-weur");
+  assert.ok(Math.abs(early - scheduled) < 1000, "unrelated wakes preserve the deadline");
+  assert.deepEqual(await retry.first(), first);
+  await db.prepare("UPDATE webhook_deliveries SET attempts = 4, next_attempt = 0").run();
+  const legacy = await db.prepare("SELECT next_attempt FROM notification_outbox").first();
+  const next = await alarm("queue-weur");
+  assert.ok(Math.abs(next - legacy.next_attempt * 1000) < 1000, "legacy outbox still schedules a wake");
+  assert.equal(await retry.first(), null);
+  await db.prepare("UPDATE notification_outbox SET next_attempt = 0").run();
+  const wake = await send("queue-weur", "commands", JSON.stringify({ action: "wake_current" }));
+  assert.equal(await wake.json(), true);
+  const immediate = await (await send("queue-weur", "test-alarm-at")).json();
+  assert.ok(immediate !== null && immediate <= Date.now() + 1000, "fresh work advances the pending alarm");
+  assert.equal(await alarm("queue-weur"), null, "exhausting the outbox leaves no polling alarm");
+  assert.equal(await db.prepare("SELECT next_attempt FROM notification_outbox").first(), null);
 
   // The regional object has the rollback configuration while the legacy object still has the hint.
   await setHints("weur", "");

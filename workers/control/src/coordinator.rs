@@ -998,11 +998,24 @@ impl QueueCoordinator {
             ))
             .await?;
         }
-        let pending_notifications = if probe.deliveries != 0 || touched {
+        let webhook_due = probe
+            .webhook_at
+            .is_some_and(|at| at <= worker::Date::now().as_millis() / 1_000);
+        let webhook_at = if webhook_due || touched {
             integrations::deliver(&self.env, db, &settings).await?
         } else {
-            false
+            probe.webhook_at
         };
+        let mut pending_notifications = false;
+        if let Some(at) = webhook_at {
+            let now = worker::Date::now().as_millis();
+            let wait = (at * 1_000).saturating_sub(now);
+            if wait == 0 {
+                pending_notifications = true;
+            } else {
+                self.wake(Duration::from_millis(wait.max(100))).await?;
+            }
+        }
         let (polled, inbox_pending) = if media_ready {
             // A scheduled poll can reset the deadline after the snapshot was read.
             let next_poll = if schedule.feed_poll_requested {
@@ -1657,7 +1670,7 @@ struct Probe {
     cleanup: u8,
     outputs_due: u8,
     queued: u8,
-    deliveries: u8,
+    webhook_at: Option<u64>,
     service_notifications: u8,
     active: Option<Job>,
 }
@@ -1678,12 +1691,12 @@ impl Probe {
             probe_cleanup: u8,
             probe_outputs_due: u8,
             probe_queued: u8,
-            probe_deliveries: u8,
+            probe_webhook_at: Option<u64>,
             probe_service_notifications: u8,
             id: Option<String>,
         }
         let result = db
-            .prepare(
+            .prepare(format!(
                 "SELECT (SELECT sealed FROM configuration WHERE id = 1) AS probe_sealed,
                 unixepoch() AS probe_observed_at,
                 (SELECT next_poll FROM feed_poll WHERE id = 1) AS probe_next_feed_poll,
@@ -1700,13 +1713,13 @@ impl Probe {
                 EXISTS (SELECT 1 FROM jobs WHERE cleanup = 1) AS probe_cleanup,
                 EXISTS (SELECT 1 FROM jobs WHERE remove_output_after <= unixepoch()) AS probe_outputs_due,
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'queued' AND cleanup = 0) AS probe_queued,
-                EXISTS (SELECT 1 FROM webhook_deliveries
-                    UNION ALL SELECT 1 FROM notification_outbox) AS probe_deliveries,
+                ({}) AS probe_webhook_at,
                 EXISTS (SELECT 1 FROM service_notifications WHERE finished = 0)
                     AS probe_service_notifications,
                 active.*
              FROM (SELECT 1) LEFT JOIN (SELECT * FROM jobs WHERE running = 1 LIMIT 1) AS active",
-            )
+                integrations::WEBHOOK_DEADLINE_SQL,
+            ))
             .all()
             .await?;
         let row = result
@@ -1731,7 +1744,7 @@ impl Probe {
             cleanup: row.probe_cleanup,
             outputs_due: row.probe_outputs_due,
             queued: row.probe_queued,
-            deliveries: row.probe_deliveries,
+            webhook_at: row.probe_webhook_at,
             service_notifications: row.probe_service_notifications,
             active,
         })

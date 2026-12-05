@@ -853,27 +853,40 @@ struct Delivery {
     sealed: String,
     payload: Option<String>,
     attempts: u8,
+    next_attempt: u64,
+    due: u8,
 }
 
-pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
-    let next: Option<Delivery> =
-        db.prepare(
-            "SELECT job_id, attempt, hook, sealed, payload, attempts, next_attempt FROM webhook_deliveries
-             WHERE next_attempt <= unixepoch()
+pub(crate) const WEBHOOK_DEADLINE_SQL: &str = "SELECT min(next_attempt) AS deadline FROM (
+        SELECT min(next_attempt) AS next_attempt FROM webhook_deliveries
+        UNION ALL SELECT min(next_attempt) FROM notification_outbox
+    )";
+
+pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<Option<u64>> {
+    let next: Option<Delivery> = db
+        .prepare(
+            "SELECT job_id, attempt, hook, sealed, payload, attempts, next_attempt,
+                next_attempt <= unixepoch() AS due FROM webhook_deliveries
              UNION ALL
-             SELECT job_id, 0, hook, sealed, NULL, attempts, next_attempt FROM notification_outbox
-             WHERE next_attempt <= unixepoch()
+             SELECT job_id, 0, hook, sealed, NULL, attempts, next_attempt,
+                next_attempt <= unixepoch() FROM notification_outbox
              ORDER BY next_attempt LIMIT 1",
         )
         .first(None)
         .await?;
     let Some(next) = next else {
-        return Ok(db
-            .prepare("SELECT 1 AS pending FROM webhook_deliveries UNION ALL SELECT 1 FROM notification_outbox LIMIT 1")
-            .first::<u8>(Some("pending"))
-            .await?
-            .is_some());
+        return Ok(None);
     };
+    if next.due == 0 {
+        return Ok(Some(next.next_attempt));
+    }
+    deliver_one(env, db, settings, next).await?;
+    db.prepare(WEBHOOK_DEADLINE_SQL)
+        .first(Some("deadline"))
+        .await
+}
+
+async fn deliver_one(env: &Env, db: &Db, settings: &Settings, next: Delivery) -> Result<()> {
     let delivered = send_notification(env, db, outbound::Client::new(env, settings), &next)
         .await
         .unwrap_or(false);
@@ -918,7 +931,7 @@ pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<bool> {
         .run()
         .await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn send_notification(
