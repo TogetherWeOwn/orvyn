@@ -1,6 +1,9 @@
+mod reorder;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use nzb_index::{subject_filename, NzbXmlFiles};
+use reorder::{file_selection, move_up, FileSelection};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::{wasm_bindgen::JsValue, Env, Response, Result};
@@ -256,43 +259,35 @@ pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> R
         return failure("No retained NZB is available", 409);
     };
     let mut order = order(job.file_order.as_deref(), index.files().len())?;
-    if !selected.iter().all(|position| order.contains(position)) {
+    let Some(selection) = file_selection(&order, index.files().len(), &selected) else {
         return failure("File selection changed. Reload the files.", 409);
-    }
+    };
+    let is_selected = |id| selection[id] == FileSelection::Selected;
     if delete {
-        order.retain(|position| !selected.contains(position));
+        order.retain(|&id| !is_selected(id));
         if order.is_empty() {
             return failure("Keep at least one file or cancel the job", 400);
         }
     } else {
         let direction = first_arg(params, &["direction", "value3", "name"]);
-        match direction {
-            "top" => order.sort_by_key(|position| !selected.contains(position)),
-            "bottom" => order.sort_by_key(|position| selected.contains(position)),
-            "up" | "down" => {
-                let distance = match arg(params, "size") {
-                    "" => 1,
-                    size => match size.parse::<usize>() {
-                        Ok(size) if size != 0 => size.min(MAX_FILES),
-                        _ => return failure("Invalid movement distance", 400),
-                    },
-                };
-                if direction == "down" {
-                    order.reverse();
-                }
-                let mut next = 0;
-                for position in 0..order.len() {
-                    if selected.contains(&order[position]) {
-                        let destination = next.max(position.saturating_sub(distance));
-                        order[destination..=position].rotate_right(1);
-                        next = destination + 1;
-                    }
-                }
-                if direction == "down" {
-                    order.reverse();
-                }
-            }
+        let distance = match direction {
+            "top" | "bottom" => order.len(),
+            "up" | "down" => match arg(params, "size") {
+                "" => 1,
+                size => match size.parse::<usize>() {
+                    Ok(size) if size != 0 => size.min(MAX_FILES),
+                    _ => return failure("Invalid movement distance", 400),
+                },
+            },
             _ => return failure("Choose up, down, top or bottom", 400),
+        };
+        let backwards = matches!(direction, "down" | "bottom");
+        if backwards {
+            order.reverse();
+        }
+        order = move_up(&order, is_selected, distance);
+        if backwards {
+            order.reverse();
         }
     }
     let bytes: u64 = order
