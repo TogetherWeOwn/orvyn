@@ -168,7 +168,9 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     if !current.notifications.iter().any(|candidate| {
         candidate.name == target.name
             && candidate.provider == target.provider
-            && candidate.priority(message.kind, &message.category).is_some()
+            && candidate
+                .priority(message.kind, &message.category)
+                .is_some()
     }) {
         return Ok(true);
     }
@@ -184,7 +186,8 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     .await
 }
 
-const NEXT_DELAY: &str = "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
+const NEXT_DELAY: &str =
+    "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
          WHERE finished = 0 ORDER BY next_attempt, sequence LIMIT 1";
 
 /// Returns the time until pending work, in seconds.
