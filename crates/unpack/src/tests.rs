@@ -682,9 +682,9 @@ fn zip_members(paths: &[&str]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-// Use the encrypted fixture's local header on disk zero and its central
-// directory on disk one. Split the payload so the decoder reads both disks.
-fn split_zip_fixture() -> [Vec<u8>; 2] {
+// Split the encrypted fixture across the body and across the first
+// directory entry's variable fields.
+fn split_zip_fixture() -> [Vec<u8>; 3] {
     let mut zip = ZIP.to_vec();
     let end = zip
         .windows(4)
@@ -692,11 +692,13 @@ fn split_zip_fixture() -> [Vec<u8>; 2] {
         .unwrap();
     let central = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap());
     let split = usize::try_from(central - 5).unwrap();
-    zip[end + 4..end + 6].copy_from_slice(&1u16.to_le_bytes());
+    zip[end + 4..end + 6].copy_from_slice(&2u16.to_le_bytes());
     zip[end + 6..end + 8].copy_from_slice(&1u16.to_le_bytes());
+    zip[end + 8..end + 10].copy_from_slice(&0u16.to_le_bytes());
     zip[end + 16..end + 20].copy_from_slice(&5u32.to_le_bytes());
-    let tail = zip.split_off(split);
-    [zip, tail]
+    let tail = zip.split_off(central as usize + 47);
+    let middle = zip.split_off(split);
+    [zip, middle, tail]
 }
 
 #[cfg(not(target_arch = "wasm32"))]
