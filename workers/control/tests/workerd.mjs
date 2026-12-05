@@ -4240,6 +4240,10 @@ async function signatureSmoke(bucket, settings) {
     assert.equal(count, 8, "one signature range read per eligible media member");
     assert.equal(pending, 0);
     assert.equal(peak, expectedPeak);
+    if (expectedPeak !== 1) {
+      const receipt = await api(`/api/receipts/${id}`);
+      assert.equal(receipt.stages.publish.steps, attempts.length + 1, "preparation and archive publication only");
+    }
     if (name === signatureRelease) {
       timings.push({ elapsedMs, count, peak, gets, puts });
       published = actual;
