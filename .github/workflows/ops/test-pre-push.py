@@ -27,7 +27,7 @@ def write_wasm(path, size):
 
 
 @contextmanager
-def workspace(control_size, articles_size):
+def workspace(control_size, articles_size, archive_size=5_000_000):
     """A scratch tree holding the three Control bundles at the given raw sizes."""
     previous = Path.cwd()
     with tempfile.TemporaryDirectory() as scratch:
@@ -35,7 +35,7 @@ def workspace(control_size, articles_size):
         try:
             control = Path("workers/control")
             write_wasm(control / BUILD / "index_bg.wasm", control_size)
-            write_wasm(control / "archive-build" / "index_bg.wasm", 9_000_000)
+            write_wasm(control / "archive-build" / "index_bg.wasm", archive_size)
             write_wasm(control / ARTICLES / "index_bg.wasm", articles_size)
             yield Path(scratch)
         finally:
@@ -86,6 +86,24 @@ class SizeFirstTest(unittest.TestCase):
         optimized = [call for call in calls if call[0] == "worker-build" and "--no-opt" not in call]
         self.assertEqual(1, len(optimized), optimized)
         self.assertIn(ARTICLES, optimized[0])
+
+    def test_archive_over_limit_runs_only_the_optimized_archive_build(self):
+        calls = []
+
+        def runner(*args, **kwargs):
+            calls.append(args)
+            if "control/build-control.sh" in args:
+                write_wasm(Path("workers/control") / "archive-build" / "index_bg.wasm", 5_700_000)
+
+        with workspace(4_000_000, 1_048_576, archive_size=8_300_000):
+            check_control(runner)
+        optimized = [call for call in calls if call[0] in {"worker-build", "bash"} and "--no-opt" not in call]
+        self.assertEqual([("bash", "control/build-control.sh", "archive")], optimized)
+
+    def test_archive_still_over_limit_after_wasm_opt_fails(self):
+        with workspace(4_000_000, 1_048_576, archive_size=5_830_001), \
+                self.assertRaisesRegex(ValueError, "exceeds its 5,830,000"):
+            check_control(lambda *args, **kwargs: None)
 
     def test_still_over_limit_after_wasm_opt_fails(self):
         with workspace(5_000_001, 1_048_576), self.assertRaisesRegex(ValueError, "exceeds its 5,000,000"):
