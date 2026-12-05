@@ -2321,6 +2321,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await protectedRequest("/api?mode=auth", { apiKey: "" })).status, 401);
   assert.equal((await protectedRequest("/api/jobs", { subject: "unmapped-fixture" })).status, 401);
   assert.equal((await protectedRequest("/api/jobs", { subject: "reader-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=queue", { subject: "reader-fixture" })).status, 200);
+  assert.equal((await protectedRequest("/api?mode=queue&sort=invalid", { subject: "submit-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api?mode=queue&name=purge", { subject: "reader-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api/settings", { subject: "operator-fixture" })).status, 403);
   assert.equal((await protectedRequest("/api?mode=history&name=delete&value=all&del_files=1", {
@@ -2393,6 +2395,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const withFull = { headers: { "X-API-Key": rotated.api_key } };
   assert.equal((await request("/api/settings", withFull)).status, 200);
   assert.equal((await request("/api/media-client", withFull)).status, 200);
+  const activeQueue = await request("/api?mode=queue", withFull);
+  assert.equal(activeQueue.status, 200);
+  assert.deepEqual(await api(`${mount}/api?mode=queue`), await activeQueue.json(), "retired key reads the queue during overlap");
+  await db.prepare("UPDATE api_credentials SET previous_until = 1 WHERE scope = 'full'").run();
+  assert.equal((await request("/api?mode=queue", { headers: { "X-API-Key": key } })).status, 401);
+  await db.prepare("UPDATE api_credentials SET previous_until = ? WHERE scope = 'full'")
+    .bind(rotated.previous_until).run();
   assert.equal((await request(`${mount}/api/media-client`, { headers: { "X-API-Key": key } })).status, 200);
   assert.equal((await request("/api/admin/credentials/full", { ...withFull, method: "DELETE" })).status, 200);
   assert.equal((await request("/api/jobs", withFull)).status, 401);

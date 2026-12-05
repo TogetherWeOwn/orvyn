@@ -18,8 +18,8 @@ use crate::{
     audit, benchmarks, bounded,
     config::{self, Bandwidth, DashboardPreferences, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
-    credentials::Keys,
-    db::{Db, Job, JobFilters, QueueSort, QueueStats},
+    credentials::{Credential, Keys, QueueReadGate},
+    db::{Db, Job, JobFilters, QueuePage, QueueSort, QueueStats},
     diagnostics,
     download::{self, ProviderAction},
     error, integrations,
@@ -232,13 +232,44 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let method = req.method();
     let upload = path == "/api" && method == Method::Post && arg(&params, "mode") == "addfile";
     let media_client = method == Method::Get && path == "/api/media-client";
+    let role = access.role();
+    let required = permissions::required(method.clone(), path, &params);
+    let queue_read = match (
+        path,
+        &method,
+        arg(&params, "mode"),
+        arg(&params, "name"),
+        supplied,
+    ) {
+        ("/api", Method::Get | Method::Post, "queue", "", Some(key))
+            if permissions::permits(role, Credential::Full, required) && key.len() <= 1024 =>
+        {
+            JobQuery::parse(&params, 500).ok().map(|query| (key, query))
+        }
+        _ => None,
+    };
+    let mut queue_snapshot = None;
     let (keys, sealed) = if upload || media_client {
         route_io(Binding::D1, Keys::load_with_settings(env, &db)).await?
+    } else if let Some((key, query)) = queue_read {
+        let gate = QueueReadGate::new(env, key);
+        let result = async {
+            let statements = query.queue_statements(&db, Some(&gate))?;
+            route_io(Binding::D1, Keys::load_with_queue(env, &db, statements)).await
+        }
+        .await;
+        match result {
+            Ok((keys, results)) => {
+                queue_snapshot = Some((query, results));
+                (keys, None)
+            }
+            // An error in the page read must not take precedence over a 401 or 403.
+            Err(_) => (route_io(Binding::D1, Keys::load(env, &db)).await?, None),
+        }
     } else {
         (route_io(Binding::D1, Keys::load(env, &db)).await?, None)
     };
     let credential = supplied.and_then(|key| keys.identify(key));
-    let role = access.role();
     let xml_mode = (path == "/api" && arg(&params, "output").eq_ignore_ascii_case("xml"))
         .then(|| arg(&params, "mode").to_owned());
 
@@ -258,11 +289,7 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let Some(credential) = credential else {
         return invalid_key();
     };
-    if !permissions::permits(
-        role,
-        credential,
-        permissions::required(method.clone(), path, &params),
-    ) {
+    if !permissions::permits(role, credential, required) {
         return failure("Credential or Access role does not allow this action", 403);
     }
     if path == "/api/admin/egress-probe" {
@@ -300,6 +327,9 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         .await
     } else if media_client {
         media_client_mapping(env, base, sealed)
+    } else if let Some((query, results)) = queue_snapshot {
+        Db::queue_page_from_results(results, query.filters.has_conditions())
+            .and_then(|page| queue_response(env, &query, page))
     } else if path == "/api" {
         compatible(req, env, context, params).await
     } else {
@@ -2062,22 +2092,35 @@ impl JobQuery {
         })
     }
 
-    fn list_statement(&self, db: &Db, history: bool) -> Result<worker::D1PreparedStatement> {
+    fn list_statement(
+        &self,
+        db: &Db,
+        history: bool,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<worker::D1PreparedStatement> {
         db.list_statement(
             history,
-            self.start,
-            self.limit,
+            (self.start, self.limit),
             &self.filters,
             self.sort,
             self.descending,
+            gate,
         )
     }
 
     fn history_statements(&self, db: &Db) -> Result<[worker::D1PreparedStatement; 2]> {
         Ok([
-            self.list_statement(db, true)?,
-            db.count_statement(true, &self.filters)?,
+            self.list_statement(db, true, None)?,
+            db.count_statement(true, &self.filters, None)?,
         ])
+    }
+
+    fn queue_statements(
+        &self,
+        db: &Db,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<Vec<worker::D1PreparedStatement>> {
+        db.queue_page_statements(self.list_statement(db, false, gate)?, &self.filters, gate)
     }
 }
 
@@ -2103,7 +2146,7 @@ async fn jobs(
     };
     let view = db
         .dashboard(
-            queue.list_statement(db, false)?,
+            queue.list_statement(db, false, None)?,
             &queue.filters,
             history.history_statements(db)?,
         )
@@ -2173,8 +2216,15 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         }}));
     }
     let page = db
-        .queue_page(query.list_statement(db, false)?, &query.filters)
+        .queue_page(
+            query.queue_statements(db, None)?,
+            query.filters.has_conditions(),
+        )
         .await?;
+    queue_response(env, &query, page)
+}
+
+fn queue_response(env: &Env, query: &JobQuery, page: QueuePage) -> Result<Response> {
     let settings = config::decode(env, page.controls.sealed)?;
     let (stats, paused, mut queue) = queue_fields(
         &settings,
