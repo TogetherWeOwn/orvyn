@@ -1,9 +1,10 @@
-use std::io::{self, Read};
+use std::io::{Read, Write};
 
 use crate::{bridge::Bridge, Error, Output, Result, MAX_ENTRIES};
 
 const BLOCK: usize = 512;
 const MAX_METADATA: u64 = 8192;
+const COPY_BYTES: usize = 128 * 1024;
 
 pub(crate) fn is_tar_header(header: &[u8]) -> bool {
     header.len() == BLOCK && valid_checksum(header)
@@ -83,6 +84,7 @@ fn pax_path(mut metadata: &[u8]) -> Result<Option<String>> {
 
 pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
     let mut header = [0u8; BLOCK];
+    let mut copy_buffer = vec![0; COPY_BYTES];
     let mut next_path = None;
     // Bound metadata and directory records as well as the number of files.
     for _ in 0..=MAX_ENTRIES * 2 {
@@ -138,7 +140,13 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
                     path = relative;
                 }
                 let mut output = Output::begin(bridge, path.to_owned(), size)?;
-                io::copy(&mut (&mut reader).take(size), &mut output)?;
+                let mut remaining = size;
+                while remaining != 0 {
+                    let chunk = remaining.min(copy_buffer.len() as u64) as usize;
+                    reader.read_exact(&mut copy_buffer[..chunk])?;
+                    output.write_all(&copy_buffer[..chunk])?;
+                    remaining -= chunk as u64;
+                }
                 output.finish()?;
             }
             _ => return Err(Error::Invalid("unsupported TAR entry type")),
@@ -147,4 +155,125 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
         reader.read_exact(&mut header[..padding])?;
     }
     Err(Error::Invalid("too many TAR records"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use futures_util::StreamExt;
+    use nzb_storage::PART_SIZE;
+
+    use super::*;
+    use crate::{
+        bridge::{self, Event},
+        input::Reader,
+    };
+
+    const MEMBER_SIZE: usize = 16 * 1024 * 1024;
+    const MEMBERS: usize = 4;
+    const RECORD_SIZE: usize = BLOCK + MEMBER_SIZE;
+
+    fn header(name: &str, size: usize) -> [u8; BLOCK] {
+        let mut header = [0; BLOCK];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        let checksum: u64 = header.iter().copied().map(u64::from).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        header
+    }
+
+    struct CountPayloadReads<'a> {
+        reader: Reader,
+        calls: &'a AtomicUsize,
+        position: usize,
+    }
+
+    impl Read for CountPayloadReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            // Count even a short read at a cache boundary within a payload.
+            if self.position < MEMBERS * RECORD_SIZE && self.position % RECORD_SIZE >= BLOCK {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+            }
+            let count = self.reader.read(out)?;
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn large_members_use_fewer_payload_reads_without_extra_ranges() {
+        let mut archive = vec![0; MEMBERS * RECORD_SIZE + 2 * BLOCK];
+        for index in 0..MEMBERS {
+            let offset = index * RECORD_SIZE;
+            archive[offset..offset + BLOCK]
+                .copy_from_slice(&header(&format!("member-{index}"), MEMBER_SIZE));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let size = archive.len() as u64;
+        let mut events = bridge::start(move |bridge| {
+            let reader = Reader::new(bridge.clone(), &[size])?;
+            decode(
+                CountPayloadReads {
+                    reader,
+                    calls: &counted,
+                    position: 0,
+                },
+                &bridge,
+            )
+        })
+        .unwrap();
+
+        futures_executor::block_on(async {
+            let mut ranges = 0;
+            let mut members = 0;
+            let mut written = 0;
+            loop {
+                match events.next().await.unwrap() {
+                    Event::Read(0, offset, length, reply) => {
+                        let offset = offset as usize;
+                        ranges += 1;
+                        reply
+                            .send(Ok(archive[offset..offset + length].to_vec()))
+                            .unwrap();
+                    }
+                    Event::Begin(path, len, reply) => {
+                        assert_eq!(path, format!("member-{members}"));
+                        assert_eq!(len, MEMBER_SIZE as u64);
+                        written = 0;
+                        reply.send(Ok(())).unwrap();
+                    }
+                    Event::Write(bytes, reply) => {
+                        written += bytes.len();
+                        reply.send(Ok(())).unwrap();
+                    }
+                    Event::End(reply) => {
+                        assert_eq!(written, MEMBER_SIZE);
+                        members += 1;
+                        reply.send(Ok(())).unwrap();
+                    }
+                    Event::Done(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected TAR decoder event"),
+                }
+            }
+            assert_eq!(members, MEMBERS);
+            assert_eq!(ranges, archive.len().div_ceil(PART_SIZE));
+        });
+        // The previous io::copy path used at least one read per 8 KiB.
+        let baseline = MEMBERS * MEMBER_SIZE / (8 * 1024);
+        let actual = calls.load(Ordering::Relaxed);
+        assert!(actual <= baseline / 4, "{actual} payload reads");
+    }
 }

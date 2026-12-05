@@ -1,6 +1,6 @@
 """Offline tests: python3 -m unittest discover -s ops/prodproof"""
 
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -92,6 +92,19 @@ class SigV4Test(unittest.TestCase):
                                 cloud.EMPTY, self.KEY, self.SECRET, "us-east-1", now=self.WHEN)
         self.assertTrue(headers["authorization"].endswith(
             "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"))
+
+
+    def test_checksum_streams_one_get(self):
+        data = b"fixture" * (1 << 18)
+        response = io.BytesIO(data)
+        s3 = cloud.S3("https://r2.example", self.KEY, self.SECRET)
+        with patch.object(cloud, "request", return_value=response) as request:
+            self.assertEqual(s3.sha256("bucket", "object"), (len(data), hashlib.sha256(data).hexdigest()))
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[1], "GET")
+        self.assertTrue(request.call_args.kwargs["stream"])
+        self.assertFalse(request.call_args.kwargs["retry"])
+        self.assertTrue(response.closed)
 
 
 class FixtureTest(unittest.TestCase):
@@ -794,7 +807,7 @@ class FakeWorld:
                     self.s3.delete(self.plan.completed_bucket, key)
         return {}
 
-    def submit(self, name, nzb, priority=0):
+    def submit(self, name, nzb, priority=0, proof_fixture=None):
         enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
         assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
@@ -929,6 +942,68 @@ class FakeLease:
         return []
 
 
+class ReadbackTest(unittest.TestCase):
+    def setUp(self):
+        plan = deployment.load("staging")
+        world = FakeWorld(plan)
+        self.run = proof.Run(world, world, plan, {}, "a" * 40, [], ".")
+        self.s3 = world.s3
+        self.bucket = plan.completed_bucket
+        self.keys = []
+        self.run.manifests = {}
+        for label in ("first", "second", "third", "fourth"):
+            prefix = f"{label}/"
+            self.run.jobs[label] = label
+            self.run.receipt["jobs"][label] = {"prefix": prefix}
+            members = []
+            for path in ("b.bin", "a.bin"):
+                key = prefix + path
+                data = key.encode()
+                self.keys.append(key)
+                self.s3.objects[self.bucket, key] = data
+                members.append({"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            self.run.manifests[label] = {"members": members}
+
+    def test_streams_across_jobs_with_four_workers_and_keeps_manifest_order(self):
+        wave = threading.Barrier(4, timeout=5)
+        lock = threading.Lock()
+        active = peak = 0
+        hashed = []
+        sha256 = self.s3.sha256
+
+        def checksum(bucket, key):
+            nonlocal active, peak
+            with lock:
+                hashed.append(key)
+                active += 1
+                peak = max(peak, active)
+            try:
+                wave.wait()
+                return sha256(bucket, key)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(self.run, "guard"), patch.object(self.s3, "sha256", checksum):
+            with ExitStack() as readers:
+                self.run.readback(self.s3, readers)
+        self.assertEqual(peak, 4)
+        self.assertCountEqual(hashed, self.keys)
+        self.assertEqual(self.run.receipt["sha256"], {"matched": 8, "expected": 8})
+        results = [result for job in self.run.receipt["jobs"].values() for result in job["readback"]]
+        self.assertEqual([result["key"] for result in results], self.keys)
+        self.assertTrue(all(result["ok"] for result in results))
+
+    def test_reports_missing_and_unexpected_objects_before_streaming(self):
+        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
+        with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
+            with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
+                with ExitStack() as readers:
+                    self.run.readback(self.s3, readers)
+        checksum.assert_not_called()
+
+
 class RunTest(unittest.TestCase):
     def setUp(self):
         # Match the CLI's journal creation mode for runs driven directly by tests.
@@ -995,6 +1070,22 @@ class RunTest(unittest.TestCase):
         self.assertEqual(world.settings()[0], baseline)
         self.assertEqual(world.s3.objects, {})
         self.assertEqual(receipt["cleanup_errors"], [])
+
+    def test_signals_during_reader_shutdown_preserve_cleanup(self):
+        world = FakeWorld(deployment.load("staging"), corrupt=True)
+        shutdown = proof.ThreadPoolExecutor.shutdown
+
+        def noisy_shutdown(executor, **kwargs):
+            signal.raise_signal(signal.SIGHUP)
+            signal.raise_signal(signal.SIGINT)
+            shutdown(executor, **kwargs)
+
+        with patch.object(proof.ThreadPoolExecutor, "shutdown", noisy_shutdown):
+            receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "readback")
+        self.assertIn("SHA-256 mismatch", receipt["failure"]["reason"])
+        self.assertEqual(receipt["cleanup_errors"], [])
+        self.assertEqual(world.s3.objects, {})
 
     def test_journal_leftover_fails_cleanup_audit(self):
         receipt = self.run_proof(FakeWorld(deployment.load("staging"), leave_staging=True))

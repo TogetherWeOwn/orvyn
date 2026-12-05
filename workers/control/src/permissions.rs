@@ -7,6 +7,15 @@ use crate::{
 };
 
 pub fn required(method: Method, path: &str, params: &Params) -> Role {
+    let fixture_submission = matches!(
+        (method.clone(), path, arg(params, "mode")),
+        (Method::Post, "/api/submit", _)
+            | (Method::Post, "/api", "addfile")
+            | (Method::Get | Method::Post, "/api", "addurl")
+    );
+    if fixture_submission && params.contains_key("proof_fixture") {
+        return Role::Admin;
+    }
     if path == "/api" && matches!(method, Method::Get | Method::Post) {
         return match (arg(params, "mode"), arg(params, "name")) {
             ("addfile", _) if method == Method::Post => Role::Submitter,

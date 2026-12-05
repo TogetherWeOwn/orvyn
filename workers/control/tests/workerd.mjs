@@ -506,6 +506,10 @@ const uploads = new Map();
 const final = new Map();
 let historyDeletes;
 const feedRequests = [];
+const replayItems = Array.from({ length: 24 }, (_, i) => `consumed-${i}`);
+const replayDownloads = [];
+let replayExtraItems = [];
+let resumeReplayFetch;
 const indexerKey = randomBytes(24).toString("base64");
 const providerRequests = [];
 let retryOperator = true;
@@ -704,6 +708,17 @@ async function outbound(request) {
     </channel></rss>`);
   }
   if (url.hostname === "index.example.net") {
+    if (url.pathname === "/replay.xml") {
+      const entries = [...replayExtraItems, ...replayItems].map((id) =>
+        `<item><title>RSS replay ${id}</title><guid>${id}</guid><enclosure url="/replay/${id}.nzb"/></item>`);
+      return new Response(`<rss><channel>${entries.join("")}</channel></rss>`);
+    }
+    if (url.pathname.startsWith("/replay/")) {
+      const id = url.pathname.slice("/replay/".length, -".nzb".length);
+      replayDownloads.push(id);
+      if (id === "fresh") await new Promise((resolve) => { resumeReplayFetch = resolve; });
+      return new Response(index([`rss-replay-${id}`]));
+    }
     if (url.pathname === "/notify-grab.nzb") {
       return new Response(index(["notification-grab"]));
     }
@@ -913,11 +928,16 @@ export default class extends Control {
 export class QueueCoordinator extends Coordinator {
   constructor(ctx, env) {
     const reads = [];
+    const feedQueries = [];
     const report = env.HISTORY_READS;
     const db = new Proxy(env.DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
+          if (sql.includes("SELECT item FROM feed_items")) feedQueries.push("lookup");
+          if (sql.includes("RETURNING retry_after")) feedQueries.push("reservation");
+          if (sql.includes("DELETE FROM feed_items WHERE seen")) feedQueries.push("prune");
           const statement = target.prepare(sql);
+          if (!report) return statement;
           const selection = sql.startsWith("SELECT id, publication_destination") ||
             sql.startsWith("SELECT object_key FROM completed_objects");
           if (!selection) return statement;
@@ -935,9 +955,16 @@ export class QueueCoordinator extends Coordinator {
         return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
       },
     });
-    super(ctx, report ? Object.assign(Object.create(env), { DB: db }) : env);
+    super(ctx, Object.assign(Object.create(env), { DB: db }));
     this.reads = reads;
     this.report = report;
+    this.feedQueries = feedQueries;
+  }
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/fixture-feed-queries") {
+      return Response.json(this.feedQueries.splice(0));
+    }
+    return super.fetch(request);
   }
   async alarm() {
     const result = await super.alarm();
@@ -1279,6 +1306,7 @@ async function migrate(db) {
     "0023_queue_coordinator.sql",
     "0024_benchmark_uploads.sql",
     "0025_quota_history.sql",
+    "0026_proof_fixtures.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -1319,6 +1347,13 @@ async function configureAutomationFixtures(db, settings) {
     { name: "muted", url: hookUrl, events: ["completed"], enabled: false, secret: signingSecret },
   ];
   return signingSecret;
+}
+
+function assertSigned([idempotencyKey, payload, signature, body], signingSecret) {
+  assert.ok(idempotencyKey);
+  assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
+  assert.ok(Number.isFinite(Date.parse(payload.timestamp)));
+  return payload;
 }
 
 async function seedProviderStats(db) {
@@ -1687,9 +1722,12 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     ]);
   }
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  assert.deepEqual(await api("/api/media-client"), {
-    api_path: "/api", completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
-  });
+  for (const base of ["", mount]) {
+    assert.deepEqual(await api(`${base}/api/media-client`), {
+      api_path: `${base}/api`, completed_path: arrConfig.misc.complete_dir, categories: arrConfig.categories,
+    });
+    assert.equal((await request(`${base}/api/media-client`, { headers: { "X-API-Key": "invalid" } })).status, 401);
+  }
   const roleWorker = await mf.getWorker("role-boundary");
   const protectedRequest = (path, { host = "protected.example", subject, service, apiKey = key, ...options } = {}) => {
     const headers = new Headers(options.headers);
@@ -1726,11 +1764,14 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const submitDiscovery = await request("/api?mode=auth", withSubmit);
   assert.equal((await submitDiscovery.json()).auth, "nzbkey");
   assert.equal((await request("/api/jobs", withSubmit)).status, 403);
+  assert.equal((await request(`${mount}/api/media-client`, withSubmit)).status, 403);
   assert.equal((await request("/api?mode=queue", withSubmit)).status, 403);
   assert.equal((await request("/api?mode=config&name=set_apikey", { ...withSubmit, method: "POST" })).status, 403);
   assert.equal((await request("/api/submit", { ...withSubmit, assertion: null, method: "POST" })).status, 401);
   assert.equal((await request("/api/submit", { ...withSubmit, method: "POST" })).status, 400, "invalid NZB reaches submit validation");
   assert.equal((await request(`/api?mode=addfile&nzbkey=${submitKey}`, { method: "POST" })).status, 400);
+  assert.equal((await request("/api?mode=addfile&proof_fixture=damaged", { ...withSubmit, method: "POST" })).status, 403);
+  assert.equal((await request("/api/submit?proof_fixture=cancel", { ...withSubmit, method: "POST" })).status, 403);
   assert.equal((await protectedRequest("/api/submit", { apiKey: submitKey, subject: "reader-fixture", method: "POST" })).status, 403);
   assert.equal((await protectedRequest("/api/submit", { apiKey: submitKey, service: "fixture.service", method: "POST" })).status, 400);
   await api("/api/admin/credentials/submit", { method: "DELETE" });
@@ -1746,8 +1787,11 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await request("/api/admin/credentials/full", { method: "DELETE", headers: { "X-API-Key": key } })).status, 403);
   const withFull = { headers: { "X-API-Key": rotated.api_key } };
   assert.equal((await request("/api/settings", withFull)).status, 200);
+  assert.equal((await request("/api/media-client", withFull)).status, 200);
+  assert.equal((await request(`${mount}/api/media-client`, { headers: { "X-API-Key": key } })).status, 200);
   assert.equal((await request("/api/admin/credentials/full", { ...withFull, method: "DELETE" })).status, 200);
   assert.equal((await request("/api/jobs", withFull)).status, 401);
+  assert.equal((await request("/api/media-client", withFull)).status, 401);
 
   const passphrase = randomBytes(24).toString("base64url");
   const archive = await api("/api/admin/configuration/export", { method: "POST", body: JSON.stringify({ passphrase }) });
@@ -2024,7 +2068,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     method: "PUT", body: JSON.stringify({ ...intakeSettings, allow_incomplete_nzb: true }),
   });
   const permissive = await db.prepare("SELECT sealed FROM configuration WHERE id = 1").first("sealed");
-  const changingUpload = (sealed) => request("/api?mode=addfile&name=Settings-race.nzb&priority=-2", {
+  const changingUpload = (sealed) => request("/api?mode=addfile&name=Settings-race.nzb&priority=-2&proof_fixture=damaged", {
     method: "POST",
     headers: { "X-API-Key": key, "x-fixture-replace-settings": sealed },
     body: index(["settings-race"]).replace('number="1"', 'number="2"'),
@@ -2043,6 +2087,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     assert.equal(accepted.status, 200, JSON.stringify(data));
     const id = data.nzo_ids[0];
     assert.ok(await intakeBucket.head(`_indexes/${id}.nzb`));
+    assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(id).first("proof_fixture"), "damaged");
     await arr("queue", { name: "delete", value: id });
   } finally {
     await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(strict).run();
@@ -2740,14 +2785,19 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await finished(raw)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Raw decode-${raw}/raw.txt`)).text(), "abc");
   assert.deepEqual(statCalls.filter(([id]) => id === "<download-raw>"), [["<download-raw>", 1]]);
-  const missingPreflight = await add("Missing preflight", ["missing-preflight"], 0, "");
+  const missingPreflight = (await arr("addfile", { name: "Missing preflight.nzb", proof_fixture: "damaged" }, {
+    method: "POST", body: index(["missing-preflight"], ""),
+  })).nzo_ids[0];
   const failedPreflight = await finished(missingPreflight);
   assert.equal(failedPreflight.status, "Failed");
   assert.match(failedPreflight.fail_message, /completion threshold/);
   assert.match(failedPreflight.failure_ref, /^j-[a-f\d]{20}$/);
   assert.ok(preflightReferences.has(failedPreflight.failure_ref));
+  const { PIPELINE: failurePipeline } = await mf.getBindings("control");
+  assert.equal((await (await failurePipeline.get(missingPreflight)).status()).status, "complete");
+  assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(missingPreflight).first("proof_fixture"), "damaged");
   await until(() => observations.some((line) => line.includes(failedPreflight.failure_ref)
-    && line.includes("error_class: 'workflow_step_failed'")));
+    && line.includes("error_class: 'completion_threshold'")));
   const dashboardFailure = (await api("/api/jobs")).history.find((job) => job.id === missingPreflight);
   assert.equal(dashboardFailure.failure_ref, failedPreflight.failure_ref);
   assert.equal(dashboardFailure.failure, failedPreflight.fail_message);
@@ -2951,18 +3001,12 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.ok(!sealed.includes(signingSecret) && !sealed.includes("fixture-feed-token"));
   const { categories: mappings } = await api("/api/media-client");
   assert.equal(mappings.find(({ name }) => name === "movies").dir, "media/films");
-  function signed([idempotencyKey, payload, signature, body]) {
-    assert.ok(idempotencyKey);
-    assert.equal(signature, `sha256=${createHmac("sha256", signingSecret).update(body).digest("hex")}`);
-    assert.ok(Number.isFinite(Date.parse(payload.timestamp)));
-    return payload;
-  }
   await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name: "failed" }) });
-  const test = signed(notifications.find(([, payload]) => payload.test));
+  const test = assertSigned(notifications.find(([, payload]) => payload.test), signingSecret);
   assert.equal(test.event, "download.failed");
   assert.equal(test.failure, "Webhook test event");
   await api("/api/webhooks/test", { method: "POST", body: JSON.stringify({ name: "muted", event: "completed" }) });
-  assert.equal(signed(notifications.at(-1)).event, "download.completed");
+  assert.equal(assertSigned(notifications.at(-1), signingSecret).event, "download.completed");
   assert.equal(notifications.at(-1)[1].test, true);
   const quietPreview = await api("/api/feeds/preview", { method: "POST", body: JSON.stringify({ name: "quiet" }) });
   assert.deepEqual(quietPreview.entries.find(({ title }) => title === "Fixture Movie"), {
@@ -3030,7 +3074,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(calls.filter(([id]) => id === "<feed>"), [["<feed>", 1], ["<feed>", 0]]);
   await until(() => notifications.find(([, payload]) => payload.id === feed.nzo_id));
   const feedDelivery = notifications.find(([, payload]) => payload.id === feed.nzo_id);
-  const feedEvent = signed(feedDelivery);
+  const feedEvent = assertSigned(feedDelivery, signingSecret);
   assert.equal(feedDelivery[0], `${feed.nzo_id}-finished`);
   assert.equal(feedEvent.event, "download.completed");
   assert.equal(feedEvent.name, "feed");
@@ -3055,6 +3099,64 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(feedRequests, ["/rss.xml", "/rss.xml", "/feed.nzb", "/sized.nzb", "/size-rejected.nzb", "/rss.xml"]);
   assert.equal(await db.prepare("SELECT retry_after FROM feed_items WHERE item = ?")
     .bind(rejectedItem).first("retry_after"), 0);
+
+  const replayUrl = "https://index.example.net/replay.xml";
+  const digest = (value) => createHash("sha256").update(value).digest("base64url");
+  const replayKey = digest(replayUrl);
+  const replayRow = db.prepare("INSERT INTO feed_items (feed, item, retry_after, outcome) VALUES (?, ?, ?, ?)");
+  await db.batch(replayItems.map((id) => replayRow.bind(replayKey, digest(id), 0, null)));
+  const replaySettings = structuredClone(settings);
+  replaySettings.feeds = [{ name: "replay", url: replayUrl, category: "movies", priority: -2, filters: [{}] }];
+  const takeFeedQueries = async () => (await coordinator.fetch("http://queue.internal/fixture-feed-queries")).json();
+  await takeFeedQueries();
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(replaySettings) });
+  await arr("rss_now", {});
+  const replayQueries = [];
+  await until(async () => {
+    replayQueries.push(...await takeFeedQueries());
+    return replayQueries.includes("prune");
+  });
+  assert.deepEqual(replayQueries, ["lookup", "prune"]);
+  assert.deepEqual(replayDownloads, []);
+
+  replayExtraItems = ["fresh", "soft", "retry", "manual", "future"];
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  await db.batch([
+    replayRow.bind(replayKey, digest("soft"), -1, "no_accept_rule"),
+    replayRow.bind(replayKey, digest("retry"), future, "fetch_failed"),
+    replayRow.bind(replayKey, digest("future"), future, "fetch_failed"),
+  ]);
+  await arr("rss_now", {});
+  await until(() => resumeReplayFetch);
+  let grabbed;
+  try {
+    await db.prepare("UPDATE feed_items SET retry_after = 1 WHERE feed = ? AND item = ?")
+      .bind(replayKey, digest("retry")).run();
+    grabbed = (await api("/api/feeds/grab", { method: "POST",
+      body: JSON.stringify({ name: "replay", id: digest("manual") }) })).nzo_ids[0];
+  } finally {
+    resumeReplayFetch();
+  }
+  const mixedQueries = [];
+  await until(async () => {
+    mixedQueries.push(...await takeFeedQueries());
+    return mixedQueries.includes("prune");
+  });
+  assert.deepEqual(mixedQueries, ["lookup", ...Array(5).fill("reservation"), "prune"]);
+  assert.deepEqual(replayDownloads, ["fresh", "manual", "soft", "retry"]);
+  const replayOutcome = db.prepare("SELECT retry_after, outcome FROM feed_items WHERE feed = ? AND item = ?");
+  for (const [id, retry_after, outcome] of [
+    ["fresh", 0, "queued"], ["soft", 0, "queued"], ["retry", 0, "queued"],
+    ["manual", 0, "queued_manually"], ["future", future, "fetch_failed"],
+  ]) {
+    assert.deepEqual(await replayOutcome.bind(replayKey, digest(id)).first(), { retry_after, outcome });
+  }
+  const replayJobs = (await db.prepare(
+    "SELECT id FROM jobs WHERE name IN ('RSS replay fresh', 'RSS replay soft', 'RSS replay retry')",
+  ).all()).results;
+  assert.equal(replayJobs.length, 3);
+  await api(`/api?mode=queue&name=delete&value=${[grabbed, ...replayJobs.map(({ id }) => id)].join(",")}`);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 
   const automation = structuredClone(await api("/api/settings"));
   automation.feeds.forEach((feed) => { feed.enabled = false; });
@@ -3161,7 +3263,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual((await staging.list()).objects, []);
   assert.ok(await bucket.head(`_indexes/${retry}.nzb`));
   const failureDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-failed`));
-  const failedEvent = signed(failureDelivery);
+  const failedEvent = assertSigned(failureDelivery, signingSecret);
   assert.equal(failedEvent.event, "download.failed");
   assert.equal(failedEvent.failure, failed.fail_message);
   await api(`/api?mode=retry&value=${retry}`);
@@ -3172,7 +3274,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const retryBytes = await db.prepare("SELECT benchmark_download_bytes FROM jobs WHERE id = ?").bind(retry).first();
   assert.equal(retryBytes.benchmark_download_bytes, empty.length);
   const retryDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-2-finished`));
-  assert.equal(signed(retryDelivery).event, "download.completed");
+  assert.equal(assertSigned(retryDelivery, signingSecret).event, "download.completed");
   assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
   assert.equal(await staging.head(`_indexes/${retry}.nzb`), null);
   assert.equal(await bucket.head(`_indexes/${retry}.nzb`), null);
@@ -3207,7 +3309,9 @@ async function fixtureSettings() {
 
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
-  if (!existingSettings) await configureAutomationFixtures(db, settings);
+  const signingSecret = existingSettings
+    ? settings.webhooks.find(({ name }) => name === "finished").secret
+    : await configureAutomationFixtures(db, settings);
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 
   // Exercise post-processing against synthetic article bodies and both destinations.
@@ -3429,7 +3533,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const indexGets = indexReads.flat().length;
   assert.ok(indexGets * 2 <= baselineIndexGets);
   console.log(`Early publication PAR2 index GETs: ${baselineIndexGets} baseline, ${indexGets} with reuse`);
-  const earlyEvent = signed(await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`)));
+  const earlyDelivery = await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`));
+  const earlyEvent = assertSigned(earlyDelivery, signingSecret);
   assert.equal(earlyEvent.event, "download.completed");
   assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}`);
   assert.equal(earlyEvent.output, earlyResult.storage);
@@ -4090,10 +4195,14 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
 
   await arr("queue", { name: "resume", value: fileJob });
   assert.equal((await finished(fileJob)).status, "Completed");
+  const completedFilesBucket = await mf.getR2Bucket("COMPLETED", "control");
+  const fileIndexKey = `_indexes/${fileJob}.nzb`;
+  await until(async () => !(await staging.head(fileIndexKey)) && !(await completedFilesBucket.head(fileIndexKey)));
   const filesAfter = await listFiles(fileJob);
   assert.equal(filesAfter.editable, false);
-  assert.deepEqual(filesAfter.files.map(({ filename, status, bytes_downloaded }) => [filename, status, bytes_downloaded]),
-    [["compat-third.txt", "finished", 5], ["compat-first.txt", "finished", 5]]);
+  assert.deepEqual(filesAfter.files.map(({ nzf_id, filename, status, transfer_state, bytes_downloaded }) =>
+    [nzf_id, filename, status, transfer_state, bytes_downloaded]),
+    [["file-3", "compat-third.txt", "finished", "Finished", 5], ["file-1", "compat-first.txt", "finished", "Finished", 5]]);
   assert.equal((await request(`/api?mode=queue&name=delete_nzf&nzo_id=${fileJob}&nzf_ids=file-3`,
     { headers: { "X-API-Key": key } })).status, 409);
 
@@ -4103,11 +4212,21 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     method: "POST", body: "<invalid>", headers: { "X-API-Key": key, "Content-Type": "application/x-nzb" },
   })).status, 400);
   assert.equal((await finished(replacementJob)).status, "Failed");
+  await db.prepare(
+    `INSERT OR REPLACE INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete)
+     SELECT id, 0, attempt, 0, 'old-attempt.txt', 1, 11, 6, 0 FROM jobs WHERE id = ?`,
+  ).bind(replacementJob).run();
+  await arr("pause");
   parts.set("<compat-replacement>", ["compat-replacement.txt", Buffer.from("replacement")]);
   const replacement = await arr("retry", { value: replacementJob }, {
     method: "POST", body: index(["compat-replacement"]), headers: { "Content-Type": "application/x-nzb" },
   });
   assert.equal(replacement.nzo_id, replacementJob);
+  const replacementFiles = await listFiles(replacementJob);
+  assert.equal(replacementFiles.editable, true);
+  assert.deepEqual(replacementFiles.files.map(({ nzf_id, filename, transfer_state, bytes_downloaded }) =>
+    [nzf_id, filename, transfer_state, bytes_downloaded]), [["file-1", "compat-replacement.txt", "Queued", 0]]);
+  await arr("resume");
   assert.equal((await finished(replacementJob)).status, "Completed");
   assert.deepEqual((await listFiles(replacementJob)).files.map(({ filename }) => filename), ["compat-replacement.txt"]);
   await arr("pause");

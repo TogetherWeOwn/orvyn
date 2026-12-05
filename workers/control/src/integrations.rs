@@ -586,22 +586,58 @@ async fn poll_feed(
     let (items, _) = fetch_feed(outbound::Client::new(env, settings), feed).await?;
     let rules = feed_rules(feed)?;
     let now = now_seconds();
-    let mut fetched = 0;
+    let mut candidates = Vec::new();
     let mut skipped = Vec::new();
     for item in items {
         let selection = select_item(&item, &rules, item.size, now);
         if let FeedSelection::Skip(reason) = selection {
             skipped.push((item.identity, item.title, reason));
-            continue;
+        } else {
+            candidates.push((item, selection));
         }
+    }
+
+    // Only zero is terminal. A soft rejection can become eligible, and a
+    // pending retry can become due while earlier entries are being fetched.
+    let consumed = if candidates.is_empty() {
+        HashSet::new()
+    } else {
+        #[derive(Deserialize)]
+        struct ConsumedItem {
+            item: String,
+        }
+
+        let ids: Vec<_> = candidates
+            .iter()
+            .map(|(item, _)| item.identity.as_str())
+            .collect();
+        let ids = serde_json::to_string(&ids).map_err(|_| error("could not encode feed items"))?;
+        db.sql(
+            "SELECT item FROM feed_items
+             WHERE feed = ?1 AND retry_after = 0 AND item IN (SELECT value FROM json_each(?2))",
+            &[feed_id.as_str().into(), ids.into()],
+        )?
+        .all()
+        .await?
+        .results::<ConsumedItem>()?
+        .into_iter()
+        .map(|row| row.item)
+        .collect()
+    };
+
+    let mut fetched = 0;
+    for (item, selection) in candidates {
         if fetched == 6 {
+            break;
+        }
+        if consumed.contains(&item.identity) {
             continue;
         }
         let item_key = [
             wasm_bindgen::JsValue::from_str(&feed_id),
             item.identity.as_str().into(),
         ];
-        // A soft rejection is evaluated again because publication-age thresholds can change.
+        // The atomic reservation also covers grabs that finish after the lookup.
         let reserved: Option<u64> = db
             .sql(
                 "INSERT INTO feed_items (feed, item, retry_after, title, outcome)
