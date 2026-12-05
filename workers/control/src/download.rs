@@ -1266,23 +1266,23 @@ async fn read_articles(
     };
     match connected {
         Ok(mut client) => {
+            let capacity = ids.len().min(depth);
+            let mut requests = Vec::with_capacity(capacity);
+            let mut replies = Vec::with_capacity(capacity);
             for (chunk, ids) in ids.chunks(depth).enumerate() {
                 let start = chunk * depth;
-                let requests: Vec<_> = ids
-                    .iter()
-                    .map(|id| {
-                        if stat {
-                            NntpRequest::Stat(id)
-                        } else {
-                            NntpRequest::Body(id)
-                        }
-                    })
-                    .collect();
+                requests.clear();
+                requests.extend(ids.iter().map(|id| {
+                    if stat {
+                        NntpRequest::Stat(id)
+                    } else {
+                        NntpRequest::Body(id)
+                    }
+                }));
                 let mut meter = charged.get();
                 meter.tried += ids.len() as u32;
                 meter.failed += ids.len() as u32;
                 charged.set(meter);
-                let mut replies = Vec::with_capacity(ids.len());
                 let reading = worker::Date::now().as_millis();
                 let result = client.pipeline_into(&requests, &mut replies).await;
                 let elapsed = worker::Date::now().as_millis().saturating_sub(reading);
@@ -1290,7 +1290,7 @@ async fn read_articles(
                     .wire_ms
                     .map(|ms| ms.saturating_add(u32::try_from(elapsed).unwrap_or(u32::MAX)));
                 let next = start + replies.len();
-                for (position, reply) in (start..).zip(replies) {
+                for (position, reply) in (start..).zip(replies.drain(..)) {
                     match reply {
                         Ok(NntpResponse::Body(body)) => {
                             envelope.wire_bytes += body.len() as u32;
