@@ -1100,6 +1100,27 @@ import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
   fetch(request) {
+    if (request.headers.has("x-fixture-fail-index-put")) {
+      const { DB: db, STAGING: bucket } = this.env;
+      // Fails the upload's index store only after its intake batch made the job visible.
+      const failing = new Proxy(bucket, {
+        get(target, property) {
+          if (property === "put") return async (key, ...rest) => {
+            const name = key.startsWith("_indexes/") ? key.slice("_indexes/".length) : "";
+            if (name.includes("/") || !name.endsWith(".nzb")) return target.put(key, ...rest);
+            const id = name.slice(0, -".nzb".length);
+            for (let attempt = 0; attempt < 200; attempt++) {
+              if (await db.prepare("SELECT 1 FROM jobs WHERE id = ? AND hidden = 0").bind(id).first()) break;
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            throw new Error("fixture index store failure");
+          };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+        },
+      });
+      return new Control(this.ctx, Object.assign(Object.create(this.env), { STAGING: failing })).fetch(request);
+    }
     const sealed = request.headers.get("x-fixture-replace-settings");
     const fileOrder = request.headers.get("x-fixture-file-order");
     if (fileOrder !== null) {
@@ -2795,7 +2816,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     const data = await accepted.json();
     assert.equal(accepted.status, 200, JSON.stringify(data));
     const id = data.nzo_ids[0];
-    assert.ok(await intakeBucket.head(`_indexes/${id}.nzb`));
+    // The index write may finish after the response, before the queue is woken.
+    await until(async () => await intakeBucket.head(`_indexes/${id}.nzb`));
     assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(id).first("proof_fixture"), "damaged");
     await arr("queue", { name: "delete", value: id });
   } finally {
@@ -2810,6 +2832,20 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(malformed.status, 400);
   assert.match((await malformed.json()).error, /Invalid NZB index/);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
+  // The index is stored while the intake batch commits and may finish after the response. If
+  // the write and its retry fail, the job that the client received fails with the reason.
+  const failedStore = await request("/api?mode=addfile&name=Store-failure.nzb&output=json", {
+    method: "POST", headers: { "X-API-Key": key, "x-fixture-fail-index-put": "1" }, body: index(["store-failure"]),
+  });
+  const failedStoreBody = await failedStore.json();
+  assert.equal(failedStore.status, 200, JSON.stringify(failedStoreBody));
+  const [failedStoreId] = failedStoreBody.nzo_ids;
+  const storeFailure = "SELECT state, phase, failure FROM jobs WHERE id = ?";
+  await until(async () => (await db.prepare(storeFailure).bind(failedStoreId).first())?.state === "failed");
+  assert.deepEqual({ ...await db.prepare(storeFailure).bind(failedStoreId).first() },
+    { state: "failed", phase: "NZB store failed", failure: "Could not store the NZB" });
+  assert.equal(await intakeBucket.head(`_indexes/${failedStoreId}.nzb`), null);
+  await arr("history", { name: "delete", value: failedStoreId });
   const memberName = "decoder-test-member.nzb";
   const uploadPassword = "decoder-test-rejected-password";
   logCanaries.push(memberName, uploadPassword);

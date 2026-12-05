@@ -2754,11 +2754,12 @@ async fn register_single_index(
                         &settings,
                         sealed.as_deref(),
                         refresh_if_stale,
+                        context.is_some(),
                         job,
                     )
                     .await
                     {
-                        Ok(UploadAdmission::Decided(added)) => break Ok(added),
+                        Ok(UploadAdmission::Decided(added, store)) => break Ok((added, store)),
                         Ok(UploadAdmission::StaleSettings {
                             sealed,
                             xml: staged,
@@ -2784,10 +2785,21 @@ async fn register_single_index(
         sealed = current;
         refresh_if_stale = false;
     };
+    let (admitted, store) = match admitted {
+        Ok((added, store)) => (Ok(added), store),
+        Err(error) => (Err(error), None),
+    };
     // A job committed before an admission error still needs to be dispatched.
     let woken = match context {
         Some(context) => {
-            if !matches!(admitted, Ok(false)) {
+            if let Some(store) = store {
+                let env = env.clone();
+                // The queue starts the job once its index is stored.
+                context.wait_until(observability::capture(async move {
+                    store.finish(&env).await;
+                    wake_queue(&env, "/api?mode=addfile").await;
+                }));
+            } else if !matches!(admitted, Ok(false)) {
                 wake_after_response(env, context, "/api?mode=addfile");
             }
             Ok(true)
@@ -2804,17 +2816,21 @@ async fn register_single_index(
 fn wake_after_response(env: &Env, context: &Context, route: &'static str) {
     let env = env.clone();
     context.wait_until(observability::capture(async move {
-        let start = meter::now();
-        let mut woken = matches!(coordinator::command(&env, Command::Wake).await, Ok(true));
-        let retried = !woken;
-        if retried {
-            woken = matches!(coordinator::command(&env, Command::Wake).await, Ok(true));
-        }
-        if !woken {
-            observability::note("queue_wake_failed");
-        }
-        crate::receipts::route_wake(&env, route, start, woken, retried);
+        wake_queue(&env, route).await;
     }));
+}
+
+async fn wake_queue(env: &Env, route: &'static str) {
+    let start = meter::now();
+    let mut woken = matches!(coordinator::command(env, Command::Wake).await, Ok(true));
+    let retried = !woken;
+    if retried {
+        woken = matches!(coordinator::command(env, Command::Wake).await, Ok(true));
+    }
+    if !woken {
+        observability::note("queue_wake_failed");
+    }
+    crate::receipts::route_wake(env, route, start, woken, retried);
 }
 
 pub(crate) struct SubmissionError {
