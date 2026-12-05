@@ -40,8 +40,8 @@ use crate::{
 
 const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
-// Three grouped lanes previously held up to four articles each. Let one
-// provider request fill that budget while keeping the isolate-wide bound.
+// Three grouped lanes previously held up to four articles each. That budget
+// stays the isolate-wide bound on grouped articles.
 const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
@@ -165,6 +165,10 @@ struct Batch {
     /// The caller aggregates per-server counters itself and wants them returned.
     #[serde(default)]
     return_counters: bool,
+    /// Download lanes sharing the provider. Each batch takes at most its share of the
+    /// connections so the other lanes' batches read at the same time.
+    #[serde(default)]
+    lanes: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -637,7 +641,12 @@ impl ProviderConnections {
         // retrying the whole call later.
         let free = |limit: &ConnectionLimit| {
             let active = limit.occupancy().saturating_sub(self.idle.borrow().len());
-            limit.maximum().saturating_sub(active).min(count)
+            let share = usize::try_from(batch.lanes.max(1)).unwrap_or(usize::MAX);
+            limit
+                .maximum()
+                .saturating_sub(active)
+                .min(count)
+                .min(limit.maximum().div_ceil(share))
         };
         let patience = now + CAPACITY_WAIT_MS;
         let mut waited = false;
@@ -1673,6 +1682,7 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         return_counters: !source.stat,
+        lanes: source.share,
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
@@ -2542,7 +2552,8 @@ impl<'a> FileStream<'a> {
                 .min(if lane_reads_here {
                     MAX_WAVE / 2
                 } else if grouped {
-                    GROUPED_ARTICLE_SLOTS
+                    // Two lanes' batches fit the provider object's article bound at once.
+                    MAX_WAVE / 2
                 } else if share > 1 {
                     // Lanes can share an isolate, so each holds fewer articles.
                     MAX_WAVE / 4
