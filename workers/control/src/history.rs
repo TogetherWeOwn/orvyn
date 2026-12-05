@@ -5,7 +5,7 @@ use worker::{Env, Result};
 
 use crate::{config, db::Db, error, outbound};
 
-const S3_DELETE_CONCURRENCY: usize = 4;
+pub(crate) const S3_DELETE_CONCURRENCY: usize = 4;
 
 fn destination_context(id: &str) -> String {
     format!("publication-destination:{id}")
