@@ -198,6 +198,7 @@ impl Pipeline {
         parity: &[Artifact],
         completed: &[String],
         job_files: &BTreeSet<String>,
+        indexes: &checks::EarlyIndexes,
     ) -> Result<Option<Option<String>>> {
         self.phase("Publishing", async |context| {
             let settings = context.settings()?;
@@ -208,6 +209,7 @@ impl Pipeline {
                 archive,
                 parity,
                 job_files,
+                indexes,
             )
             .await?
                 || (settings.output.deobfuscate
