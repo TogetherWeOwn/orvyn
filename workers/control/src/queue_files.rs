@@ -183,8 +183,16 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
             SnapshotRow::Job { .. } => Err(error("Unexpected job in file snapshot")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let Some(index) =
-        staging::load_index(env, &env.bucket("STAGING")?, id, grab_index_key.as_deref()).await?
+    // The dialog re-reads the list after every move, so reuse the parsed index
+    // while its R2 etag is unchanged instead of downloading and parsing it again.
+    let Some(index) = staging::load_index_cached(
+        env,
+        &env.bucket("STAGING")?,
+        id,
+        grab_index_key.as_deref(),
+        None,
+    )
+    .await?
     else {
         return Response::from_json(&json!({
             "files": saved.iter().map(FileProgress::slot).collect::<Vec<_>>(), "editable": false
@@ -251,11 +259,12 @@ pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> R
     if job.started != 0 || job.running != 0 || !matches!(job.state.as_str(), "queued" | "paused") {
         return failure("File selection is available before a download starts", 409);
     }
-    let Some(index) = staging::load_index(
+    let Some(index) = staging::load_index_cached(
         env,
         &env.bucket("STAGING")?,
         id,
         job.grab_index_key.as_deref(),
+        None,
     )
     .await?
     else {

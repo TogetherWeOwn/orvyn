@@ -1,7 +1,8 @@
 //! Parsed NZB indexes kept for the life of an isolate.
 //!
 //! Every download step reads the job's index, and a large job runs about a
-//! thousand steps. Each entry remembers the R2 etag it was parsed from, so a
+//! thousand steps. The Files dialog and the queue file move and exclude modes
+//! read it again after every edit. Each entry remembers the R2 etag it was parsed from, so a
 //! step can fetch with `etagDoesNotMatch` and reuse the parsed copy when R2
 //! returns no body. A replaced index has a new etag and is parsed again.
 
