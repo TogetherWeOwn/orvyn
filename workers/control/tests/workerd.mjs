@@ -731,11 +731,9 @@ async function outbound(request) {
     if (url.hostname === "service-hooks.example.net" && deliveryCases.has(payload.message)) {
       return deliveryCases.get(payload.message)();
     }
-    if (url.hostname === "service-hooks.example.net" && payload.event === "other" && !payload.test) {
-      if (retryOperator || payload.message === "Retired destination retry") {
-        retryOperator = false;
-        return new Response(null, { status: 503 });
-      }
+    if (url.hostname === "service-hooks.example.net" && payload.event === "other" && !payload.test && retryOperator) {
+      retryOperator = false;
+      return new Response(null, { status: 503 });
     }
     return new Response(null, { status: 200 });
   }
@@ -4604,13 +4602,13 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     const event = (body) => api("/api/notifications/event", { method: "POST", body: JSON.stringify(body) });
     const deliveryLogs = () => observations.filter((line) => line.includes("event: 'service_notification_delivery'"));
     const isolatedTarget = {
-      name: "fixture-delivery", kind: "webhook", enabled: true, events: { other: 0 },
+      name: "fixture-delivery", kind: "webhook", enabled: true,
       url: "https://service-hooks.example.net/events?recipient=fixture-recipient-id", secret: webhookKey,
     };
     logCanaries.push(isolatedTarget.name, isolatedTarget.url, "fixture-recipient-id", providerKey, webhookKey);
-    const configure = (enabled, url = isolatedTarget.url) => api("/api/settings", {
+    const configure = (enabled, url = isolatedTarget.url, otherPriority = 0) => api("/api/settings", {
       method: "PUT",
-      body: JSON.stringify({ ...inputConfig, notifications: [{ ...isolatedTarget, enabled, url }] }),
+      body: JSON.stringify({ ...inputConfig, notifications: [{ ...isolatedTarget, enabled, url, events: { other: otherPriority } }] }),
     });
     for (const [outcome, status, reply] of [
       ["accepted", 204, () => new Response(null, { status: 204 })],
@@ -4628,7 +4626,7 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
       await event({ kind: "other", message });
       const delivery = await until(async () => {
         const row = await db.prepare(
-          "SELECT attempts, finished, next_attempt - unixepoch() AS delay FROM service_notifications WHERE target = ? ORDER BY sequence DESC LIMIT 1",
+          "SELECT sequence, attempts, finished, next_attempt - unixepoch() AS delay FROM service_notifications WHERE target = ? ORDER BY sequence DESC LIMIT 1",
         ).bind(isolatedTarget.name).first();
         return row?.attempts === 1 && row;
       });
@@ -4648,6 +4646,17 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
       assert.equal(delivery.finished > 0, outcome === "accepted");
       if (!delivery.finished) assert.ok(delivery.delay > 0 && delivery.delay <= 20, delivery);
       assert.ok(!line.includes("fixture-rejected-payload") && !line.includes("fixture-transport-exception"));
+      if (outcome === "rejected_response") {
+        // Retire this event after its first delivery and queue tick have both been observed.
+        await configure(true, url.href, -3);
+        await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE sequence = ?")
+          .bind(delivery.sequence).run();
+        await runSweep(Date.now());
+        await until(async () => (await db.prepare("SELECT finished FROM service_notifications WHERE sequence = ?")
+          .bind(delivery.sequence).first("finished")) > 0);
+        assert.equal(providerRequests.filter(({ payload }) => payload.message === message).length, 1);
+        assert.equal(deliveryLogs().length, before + 1);
+      }
       // Remove this fixture before the next case so a due retry cannot send again.
       await db.prepare("DELETE FROM service_notifications WHERE target = ?").bind(isolatedTarget.name).run();
       deliveryCases.delete(message);
@@ -4717,23 +4726,6 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     await until(() => emitted("other", "Controlled delivery retry").length === 2);
     assert.equal(emitted("other", "Controlled delivery retry")[0].id, emitted("other", "Controlled delivery retry")[1].id);
     assert.equal(emitted("service_ready").length, 1);
-
-    await event({ kind: "other", message: "Retired destination retry" });
-    await until(() => emitted("other", "Retired destination retry").length === 1);
-    const retired = await until(() => db.prepare(
-      "SELECT sequence FROM service_notifications WHERE target = 'service' AND finished = 0 AND attempts = 1",
-    ).first("sequence"));
-    const turnedOff = structuredClone(redacted);
-    turnedOff.notifications.find(({ name }) => name === "service").events.other = -3;
-    await api("/api/settings", { method: "PUT", body: JSON.stringify(turnedOff) });
-    const beforeRetired = deliveryLogs().length;
-    await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE sequence = ?").bind(retired).run();
-    await runSweep(Date.now());
-    await until(async () => (await db.prepare("SELECT finished FROM service_notifications WHERE sequence = ?")
-      .bind(retired).first("finished")) > 0);
-    assert.equal(emitted("other", "Retired destination retry").length, 1);
-    assert.equal(deliveryLogs().length, beforeRetired);
-    await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
 
     const assertion = token({ email: "user@example.net", sub: "fixture-browser", iat: Math.floor(Date.now() / 1000) });
     assert.equal((await request("/", { assertion })).status, 200);
