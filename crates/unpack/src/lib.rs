@@ -999,11 +999,16 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                 }
                 Event::WritePage(window, page, bytes, reply) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;
-                    let _ = reply.send(pool.write(window, page, bytes).await);
+                    let written = pool.write(window, page, &bytes).await;
+                    let _ = reply.send(written.map(|()| bytes));
                 }
                 Event::WritePagePair(window, pages, reply) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;
-                    let _ = reply.send(pool.write_pair(window, pages).await);
+                    let [(first, first_bytes), (second, second_bytes)] = pages;
+                    let written = pool
+                        .write_pair(window, [(first, &first_bytes), (second, &second_bytes)])
+                        .await;
+                    let _ = reply.send(written.map(|()| second_bytes));
                 }
                 Event::ReleaseWindow(window) => {
                     let pool = self.pool.ok_or(Error::Runtime)?;

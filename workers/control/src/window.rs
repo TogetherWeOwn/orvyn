@@ -265,9 +265,24 @@ static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
 #[worker::durable_object]
 pub struct DictionaryShard {
     state: State,
-    hot: RefCell<Vec<(usize, Vec<u8>)>>,
+    hot: RefCell<Vec<HotPage>>,
     env: Env,
     continuation: Mutex<()>,
+}
+
+/// A page held in RAM. The pages of one PUT share its request body.
+#[cfg(feature = "archive-worker")]
+struct HotPage {
+    index: usize,
+    body: std::rc::Rc<Vec<u8>>,
+    start: usize,
+}
+
+#[cfg(feature = "archive-worker")]
+impl HotPage {
+    fn bytes(&self) -> &[u8] {
+        &self.body[self.start..self.start + PAGE_BYTES]
+    }
 }
 
 #[cfg(feature = "archive-worker")]
@@ -383,14 +398,13 @@ impl DictionaryShard {
         match request.method() {
             Method::Get => {
                 let page = pages[0];
-                if let Some((_, bytes)) = self.hot.borrow().iter().find(|(index, _)| *index == page)
-                {
-                    return Response::from_bytes(bytes.clone());
+                if let Some(hot) = self.hot.borrow().iter().find(|hot| hot.index == page) {
+                    return Response::from_bytes(hot.bytes().to_vec());
                 }
                 let Some(bytes) = read_page(&sql, READ_PAGE, page)? else {
                     return Response::error("Dictionary page lost", 410);
                 };
-                self.remember(page, bytes.clone());
+                self.remember(page, std::rc::Rc::new(bytes.clone()), 0);
                 Response::from_bytes(bytes)
             }
             Method::Put => {
@@ -424,8 +438,8 @@ impl DictionaryShard {
                     }
                     Ok(())
                 })?;
-                for (page, data) in pages.into_iter().zip(bytes.as_chunks::<PAGE_BYTES>().0) {
-                    self.remember(page, data.to_vec());
+                for (position, page) in pages.into_iter().enumerate() {
+                    self.remember(page, bytes.clone(), position * PAGE_BYTES);
                 }
                 Response::empty()
             }
@@ -433,14 +447,18 @@ impl DictionaryShard {
         }
     }
 
-    fn remember(&self, page: usize, bytes: Vec<u8>) {
+    fn remember(&self, page: usize, body: std::rc::Rc<Vec<u8>>, start: usize) {
         let mut hot = self.hot.borrow_mut();
-        if let Some(position) = hot.iter().position(|(index, _)| *index == page) {
+        if let Some(position) = hot.iter().position(|hot| hot.index == page) {
             hot.remove(position);
         } else if hot.len() == MAX_WRITE_PAGES {
             hot.remove(0);
         }
-        hot.push((page, bytes));
+        hot.push(HotPage {
+            index: page,
+            body,
+            start,
+        });
     }
 
     fn fragments(&self, indices: &[usize]) -> Result<Response> {
@@ -455,8 +473,8 @@ impl DictionaryShard {
             let offset = index * FRAGMENT_BYTES;
             let page = offset / PAGE_BYTES;
             let within = offset % PAGE_BYTES;
-            if let Some((_, data)) = hot.iter().find(|(cached, _)| *cached == page) {
-                destination.copy_from_slice(&data[within..within + FRAGMENT_BYTES]);
+            if let Some(hot) = hot.iter().find(|hot| hot.index == page) {
+                destination.copy_from_slice(&hot.bytes()[within..within + FRAGMENT_BYTES]);
             } else {
                 cold.push((index, destination));
             }
@@ -523,7 +541,7 @@ impl DictionaryPool {
         window: u32,
         page: usize,
         method: Method,
-        body: Option<Vec<u8>>,
+        body: Option<&[u8]>,
     ) -> Result<Response> {
         let shard = page / PAGES_PER_SHARD;
         if shard >= SHARDS {
@@ -534,7 +552,7 @@ impl DictionaryPool {
             .with_headers(self.write_headers()?);
         let path = if let Some(body) = body {
             self.live.borrow_mut().insert((window, shard));
-            init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
+            init.with_body(Some(Uint8Array::from(body).into()));
             "chunked-pages"
         } else {
             "pages"
@@ -895,7 +913,7 @@ impl WindowPool for CheckpointPool {
         .await
     }
 
-    async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+    async fn write(&self, _: u32, page: usize, bytes: &[u8]) -> io::Result<()> {
         let slot = self.slot(page, true)?;
         match &self.backing {
             CheckpointBacking::Sharded(pool) => pool.write(slot, page, bytes).await?,
@@ -923,7 +941,7 @@ impl WindowPool for CheckpointPool {
         Ok(())
     }
 
-    async fn write_pair(&self, _: u32, pages: [(usize, Vec<u8>); 2]) -> io::Result<()> {
+    async fn write_pair(&self, _: u32, pages: [(usize, &[u8]); 2]) -> io::Result<()> {
         let first = pages[0].0;
         let second = pages[1].0;
         let slot = self.slot(first, true)?;
@@ -1099,7 +1117,7 @@ impl WindowPool for DictionaryPool {
             .map_err(pool_error)
     }
 
-    async fn write(&self, window: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
+    async fn write(&self, window: u32, page: usize, bytes: &[u8]) -> io::Result<()> {
         let response = self
             .request(window, page, Method::Put, Some(bytes))
             .await
@@ -1110,7 +1128,7 @@ impl WindowPool for DictionaryPool {
         Ok(())
     }
 
-    async fn write_pair(&self, window: u32, pages: [(usize, Vec<u8>); 2]) -> io::Result<()> {
+    async fn write_pair(&self, window: u32, pages: [(usize, &[u8]); 2]) -> io::Result<()> {
         let [(first, first_bytes), (second, second_bytes)] = pages;
         if first / PAGES_PER_SHARD != second / PAGES_PER_SHARD {
             let (first, second) = futures_util::future::join(
@@ -1129,10 +1147,10 @@ impl WindowPool for DictionaryPool {
             return Err(io::Error::other("invalid dictionary page batch"));
         }
         let bytes = Uint8Array::new_with_length((2 * PAGE_BYTES) as u32);
-        bytes.subarray(0, PAGE_BYTES as u32).copy_from(&first_bytes);
+        bytes.subarray(0, PAGE_BYTES as u32).copy_from(first_bytes);
         bytes
             .subarray(PAGE_BYTES as u32, (2 * PAGE_BYTES) as u32)
-            .copy_from(&second_bytes);
+            .copy_from(second_bytes);
         self.live.borrow_mut().insert((window, shard));
         let mut init = RequestInit::new();
         init.with_method(Method::Put)
