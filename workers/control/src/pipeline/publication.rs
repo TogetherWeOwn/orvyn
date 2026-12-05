@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{stream, StreamExt};
@@ -824,22 +824,32 @@ async fn resubmit_indexes(
     params.insert("pp".into(), parent.post_processing.to_string());
     let mut children = Vec::with_capacity(files.len());
     let mut expanded = 0;
-    for (position, file) in files.into_iter().enumerate() {
-        let staged = context.open(file).await?;
-        let length = file.bytes as usize;
-        let mut bytes = Vec::with_capacity(length);
-        for offset in (0..length).step_by(nzb_storage::MAX_RANGE_BYTES) {
-            let chunk = context
-                .store
-                .read_range(
-                    staged.key(),
-                    offset as u64,
-                    (length - offset).min(nzb_storage::MAX_RANGE_BYTES),
+    let journal = context.journal();
+    let mut scopes = BTreeMap::new();
+    for (position, file) in files.iter().enumerate() {
+        // Load each scope on first use so malformed indexes still fall back before
+        // opening any later scope.
+        let scope = match scopes.entry(file.scope.as_str()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                StagedScopes::load(
+                    &journal,
+                    files.iter().filter_map(|sibling| {
+                        (sibling.scope == file.scope)
+                            .then_some((sibling.scope.as_str(), sibling.key.as_str()))
+                    }),
                 )
                 .await
-                .map_err(storage_error)?;
-            bytes.extend_from_slice(&chunk);
-        }
+                .map_err(storage_error)?,
+            ),
+        };
+        let staged = context.open_from(scope, file).await?;
+        const { assert!(MAX_INDEX <= nzb_storage::MAX_RANGE_BYTES) };
+        let bytes = context
+            .store
+            .read_range(staged.key(), 0, file.bytes as usize)
+            .await
+            .map_err(storage_error)?;
         let mut digest = Sha256::new();
         digest.update(b"nested-nzb\0");
         digest.update(parent.id.as_bytes());
