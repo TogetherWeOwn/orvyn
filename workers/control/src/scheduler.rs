@@ -15,7 +15,7 @@ pub fn week_minute(minute: u64) -> u64 {
     (minute + 4 * DAY_MINUTES) % WEEK_MINUTES
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaPeriod {
     Daily,

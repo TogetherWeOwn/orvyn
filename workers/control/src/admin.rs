@@ -50,24 +50,59 @@ async fn snapshot(env: &Env, db: &Db) -> Result<(scheduler::State, Settings, Opt
     Ok((state, settings, backup_at))
 }
 
-pub async fn save(
-    env: &Env,
-    db: &Db,
-    previous: Option<&str>,
-    settings: &Settings,
-    reset_cursor: bool,
-) -> Result<Response> {
-    save_with_rename(env, db, previous, settings, reset_cursor, None).await
+pub(crate) enum SettingsChange<'a> {
+    DisplayOnly,
+    Operational,
+    Schedule,
+    RenameCategory(&'a str, &'a str),
 }
 
-pub async fn save_with_rename(
+impl SettingsChange<'_> {
+    pub(crate) fn edit(settings: &Settings, mut previous: Settings) -> Self {
+        if settings.scheduled_actions != previous.scheduled_actions {
+            return Self::Schedule;
+        }
+
+        // Compare the fully resolved settings so new operational fields are included by default.
+        previous.dashboard.clone_from(&settings.dashboard);
+        previous.interface_language = settings.interface_language;
+        previous.alerts.clone_from(&settings.alerts);
+        previous.helpful_warnings = settings.helpful_warnings;
+        previous.password_count = settings.password_count;
+        for (old, new) in previous.servers.iter_mut().zip(&settings.servers) {
+            old.display_name.clone_from(&new.display_name);
+            old.notes.clone_from(&new.notes);
+        }
+        for (old, new) in previous.webhooks.iter_mut().zip(&settings.webhooks) {
+            // Redacted readback mirrors explicit events into the legacy flags.
+            if old.events.is_some() && new.events.is_some() {
+                old.completed = new.completed;
+                old.failed = new.failed;
+            }
+        }
+        if *settings == previous {
+            Self::DisplayOnly
+        } else {
+            Self::Operational
+        }
+    }
+}
+
+pub(crate) async fn save(
     env: &Env,
     db: &Db,
     previous: Option<&str>,
     settings: &Settings,
-    reset_cursor: bool,
-    rename: Option<(&str, &str)>,
+    change: SettingsChange<'_>,
 ) -> Result<Response> {
+    let rename = match change {
+        SettingsChange::RenameCategory(from, to) => Some((from, to)),
+        _ => None,
+    };
+    let reset_cursor = matches!(
+        change,
+        SettingsChange::Schedule | SettingsChange::RenameCategory(..)
+    );
     let sealed = config::encode(env, settings)?;
     let minute = worker::Date::now().as_millis() / scheduler::MINUTE_MS;
     if !scheduler::save(db, previous, &sealed, reset_cursor, minute, rename).await? {
@@ -80,7 +115,9 @@ pub async fn save_with_rename(
         return failure("Settings changed. Reload them before saving.", 409);
     }
     crate::diagnostics::invalidate_policy();
-    coordinator::command(env, Command::Wake).await?;
+    if !matches!(change, SettingsChange::DisplayOnly) {
+        coordinator::command(env, Command::Wake).await?;
+    }
     let mut response = success()?;
     response
         .headers_mut()
@@ -165,7 +202,14 @@ pub async fn serve(
                 return failure(message, 400);
             }
             let previous = config::sealed_current(db).await?;
-            save(env, db, previous.as_deref(), &restored, true).await
+            save(
+                env,
+                db,
+                previous.as_deref(),
+                &restored,
+                SettingsChange::Schedule,
+            )
+            .await
         }
         _ => failure("Unknown API route", 404),
     }

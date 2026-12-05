@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Policy {
     pub sorters: Vec<Sorter>,
@@ -80,7 +80,7 @@ impl Default for Policy {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionMode {
     #[default]
@@ -88,7 +88,7 @@ pub enum ExtensionMode {
     AllowList,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum UnwantedAction {
     #[default]
@@ -99,7 +99,7 @@ pub enum UnwantedAction {
     Abort,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Collision {
     #[default]
@@ -108,7 +108,7 @@ pub enum Collision {
     Replace,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PasswordAction {
     #[default]
@@ -117,7 +117,7 @@ pub enum PasswordAction {
     KeepArchive,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Sorter {
     pub enabled: bool,
@@ -143,7 +143,7 @@ impl Default for Sorter {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Episode,

@@ -18,7 +18,7 @@ pub enum Action {
     Reject = 3,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Policy {
     pub episode: Action,

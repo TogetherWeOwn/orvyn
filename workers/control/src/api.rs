@@ -907,7 +907,14 @@ async fn native(
                 settings.interface_language = language;
             }
             settings.dashboard = preferences;
-            crate::admin::save(env, &db, sealed.as_deref(), &settings, false).await
+            crate::admin::save(
+                env,
+                &db,
+                sealed.as_deref(),
+                &settings,
+                crate::admin::SettingsChange::DisplayOnly,
+            )
+            .await
         }
         (Method::Put, "/api/settings") => {
             let Ok(bytes) = bounded(request.stream()?, 48 * 1024).await else {
@@ -1173,7 +1180,7 @@ async fn native(
                 &db,
                 sealed.as_deref(),
                 &settings,
-                settings.scheduled_actions != previous.scheduled_actions,
+                crate::admin::SettingsChange::edit(&settings, previous),
             )
             .await
         }
@@ -1204,13 +1211,12 @@ async fn native(
             if let Err(message) = settings.validate() {
                 return failure(message, 400);
             }
-            crate::admin::save_with_rename(
+            crate::admin::save(
                 env,
                 &db,
                 sealed.as_deref(),
                 &settings,
-                true,
-                Some((&rename.from, &rename.to)),
+                crate::admin::SettingsChange::RenameCategory(&rename.from, &rename.to),
             )
             .await
         }

@@ -10,7 +10,7 @@ use crate::{
     db::Db,
 };
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     #[default]

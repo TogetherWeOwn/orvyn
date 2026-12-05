@@ -14,7 +14,7 @@ use crate::{
     pipeline::MAX_INDEX,
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Inbox {
     pub prefix: String,
     pub minutes: u16,
