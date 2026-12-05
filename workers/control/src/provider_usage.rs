@@ -9,7 +9,9 @@ use crate::{config, db::Db, error};
 const MONTH: &str = "unixepoch('now', 'start of month')";
 const TODAY: &str = "unixepoch('now', 'start of day')";
 const WEEK: &str = "unixepoch('now', 'start of day', printf('-%d days', (CAST(strftime('%w', 'now') AS INTEGER) + 6) % 7))";
-const CONFIGURED: &str = "SELECT key, value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)";
+const CONFIGURED: &str =
+    "SELECT key, value ->> 0, value ->> 1, value ->> 2, value ->> 3 FROM json_each(?1)";
+const QUOTAS: &str = "SELECT quota_used_bytes FROM usage ORDER BY server_index";
 
 #[derive(Clone, Copy, Default)]
 pub struct Transfer {
@@ -44,7 +46,8 @@ pub async fn record(db: &Db, host: &str, port: u16, transfer: Transfer) -> Resul
 pub async fn quota_used(db: &Db, server: &config::Server) -> Result<u64> {
     quota_statement(
         db,
-        "SELECT 0, ?1, ?2, ?3",
+        "SELECT 0, ?1, ?2, ?3, NULL",
+        QUOTAS,
         &[
             server.host_key().into(),
             server.port.into(),
@@ -56,20 +59,27 @@ pub async fn quota_used(db: &Db, server: &config::Server) -> Result<u64> {
     .ok_or_else(|| error("missing provider usage"))
 }
 
-fn quota_statement(db: &Db, providers: &str, args: &[JsValue]) -> Result<D1PreparedStatement> {
+fn quota_statement(
+    db: &Db,
+    providers: &str,
+    select: &str,
+    args: &[JsValue],
+) -> Result<D1PreparedStatement> {
     db.sql(
         &format!(
-            "WITH configured(server_index, host, port, starting_bytes) AS ({providers}),
+            "WITH configured(server_index, host, port, starting_bytes, quota_bytes) AS ({providers}),
              traffic AS (
                 SELECT configured.*, (SELECT coalesce(sum(bytes), 0) FROM server_transfer_daily
                     WHERE host = configured.host AND port = configured.port AND day >= {MONTH}) AS bytes
                 FROM configured
+             ), usage AS (
+                SELECT server_index, quota_bytes,
+                    CASE WHEN reset.month = {MONTH} THEN max(0, traffic.bytes - reset.bytes)
+                        ELSE traffic.bytes + traffic.starting_bytes END AS quota_used_bytes
+                FROM traffic LEFT JOIN server_quota_reset AS reset
+                    ON reset.host = traffic.host AND reset.port = traffic.port
              )
-             SELECT CASE WHEN reset.month = {MONTH} THEN max(0, traffic.bytes - reset.bytes)
-                ELSE traffic.bytes + traffic.starting_bytes END AS quota_used_bytes
-             FROM traffic LEFT JOIN server_quota_reset AS reset
-                ON reset.host = traffic.host AND reset.port = traffic.port
-             ORDER BY traffic.server_index"
+             {select}"
         ),
         args,
     )
@@ -83,12 +93,32 @@ pub async fn all_exhausted<'a>(
     if servers.is_empty() || servers.iter().any(|server| server.policy.quota_bytes == 0) {
         return Ok(false);
     }
-    for server in servers {
-        if quota_used(db, server).await? < server.policy.quota_bytes {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let args = configured_args(servers.iter().copied())?;
+    // Let SQLite stop as soon as it finds a provider with quota remaining.
+    quota_statement(
+        db,
+        CONFIGURED,
+        "SELECT NOT EXISTS (SELECT 1 FROM usage WHERE quota_used_bytes < quota_bytes) AS exhausted",
+        &args,
+    )?
+    .first::<u8>(Some("exhausted"))
+    .await?
+    .map(|exhausted| exhausted != 0)
+    .ok_or_else(|| error("missing provider usage"))
+}
+
+fn configured_args<'a>(servers: impl Iterator<Item = &'a config::Server>) -> Result<[JsValue; 1]> {
+    let configured: Vec<_> = servers
+        .map(|server| {
+            (
+                server.host_key(),
+                server.port,
+                server.policy.quota_starting_bytes,
+                server.policy.quota_bytes,
+            )
+        })
+        .collect();
+    Ok([serde_json::to_string(&configured)?.into()])
 }
 
 pub async fn reset_quota(db: &Db, server: &config::Server) -> Result<()> {
@@ -141,7 +171,7 @@ struct Quota {
 fn daily_statement(db: &Db, args: &[JsValue]) -> Result<D1PreparedStatement> {
     db.sql(
         &format!(
-            "WITH configured(server_index, host, port, starting_bytes) AS ({CONFIGURED}),
+            "WITH configured(server_index, host, port, starting_bytes, quota_bytes) AS ({CONFIGURED}),
              traffic AS (
                 SELECT configured.server_index, transfer.day,
                     max(0, transfer.bytes - iif(reset.day = transfer.day, reset.bytes, 0)) AS bytes,
@@ -172,22 +202,11 @@ pub async fn stats(db: &Db, settings: &config::Settings) -> Result<Response> {
     let mut histories = BTreeMap::<_, Vec<_>>::new();
     let mut quotas = Vec::new();
     if !settings.servers.is_empty() {
-        let configured: Vec<_> = settings
-            .servers
-            .iter()
-            .map(|server| {
-                (
-                    server.host_key(),
-                    server.port,
-                    server.policy.quota_starting_bytes,
-                )
-            })
-            .collect();
-        let args = [serde_json::to_string(&configured)?.into()];
+        let args = configured_args(settings.servers.iter())?;
         let mut results =
             db.0.batch(vec![
                 daily_statement(db, &args)?,
-                quota_statement(db, CONFIGURED, &args)?,
+                quota_statement(db, CONFIGURED, QUOTAS, &args)?,
             ])
             .await?
             .into_iter();
