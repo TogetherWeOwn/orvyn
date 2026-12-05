@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use nzb_core::observability;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{Env, Headers, Method, Result};
@@ -379,6 +380,43 @@ fn form(fields: &[(&str, &str)]) -> String {
         .finish()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeliveryOutcome {
+    Accepted,
+    RejectedResponse,
+    TransportFailure,
+    Timeout,
+}
+
+fn record_delivery(outcome: DeliveryOutcome, status: Option<u16>) {
+    let Some(context) = observability::current() else {
+        return;
+    };
+    #[derive(Serialize)]
+    struct Event<'a> {
+        event: &'static str,
+        #[serde(rename = "ref")]
+        reference: &'a observability::Reference,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        commit: Option<&'static str>,
+        outcome: DeliveryOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+    }
+    let event = Event {
+        event: "service_notification_delivery",
+        reference: context.reference(),
+        commit: option_env!("GITHUB_SHA")
+            .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())),
+        outcome,
+        status,
+    };
+    if let Ok(value) = serde_wasm_bindgen::to_value(&event) {
+        web_sys::console::log_1(&value);
+    }
+}
+
 pub async fn send(
     env: &Env,
     http: outbound::Client<'_>,
@@ -484,11 +522,22 @@ pub async fn send(
         return Err(error("invalid notification endpoint"));
     }
     headers.set("content-type", content_type)?;
-    integrations::timed(async {
-        let response = http
+    // Keep the transport result nested so only expiry of the shared timer is a timeout.
+    let delivery = integrations::timed(async {
+        Ok(http
             .send(url, Method::Post, headers, body.as_bytes())
-            .await?;
-        Ok((200..300).contains(&response.status_code()))
+            .await
+            .map(|response| response.status_code()))
     })
-    .await
+    .await;
+    if !test {
+        let (outcome, status) = match &delivery {
+            Ok(Ok(status @ 200..=299)) => (DeliveryOutcome::Accepted, Some(*status)),
+            Ok(Ok(status)) => (DeliveryOutcome::RejectedResponse, Some(*status)),
+            Ok(Err(_)) => (DeliveryOutcome::TransportFailure, None),
+            Err(_) => (DeliveryOutcome::Timeout, None),
+        };
+        record_delivery(outcome, status);
+    }
+    delivery?.map(|status| (200..300).contains(&status))
 }
