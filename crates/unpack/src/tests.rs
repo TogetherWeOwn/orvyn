@@ -313,6 +313,7 @@ fn rar5_catalog_reads_only_requested_tails() {
             // enables the public entry point's large-archive prefetch.
             let malformed = job.artifact("malformed", 256 * 1024 * 1024)?;
             refs[0] = &malformed;
+            *refs.last_mut().unwrap() = volumes.last().unwrap();
             traced.reads.get_mut().clear();
             traced.cancel_on_tail = None;
             assert!(large_rar5_member(&traced, &refs, &cancel)
