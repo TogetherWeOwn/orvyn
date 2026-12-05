@@ -93,3 +93,9 @@ head_sampling_rate = 0.05
 
 [env.staging.observability.issues]
 enabled = true
+
+[version_metadata]
+binding = "WORKER_VERSION"
+
+[env.staging.version_metadata]
+binding = "WORKER_VERSION"

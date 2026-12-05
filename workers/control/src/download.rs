@@ -257,6 +257,17 @@ impl RawEnvelope {
             counters: None,
         }
     }
+
+    fn outcome(&self) -> observability::ArticleBatchOutcome {
+        let count = self.batch.articles.len();
+        // A failed pipeline can leave several article positions unresolved.
+        // The server counters count the failure once and can include QUIT errors.
+        observability::ArticleBatchOutcome {
+            missing: (self.counters.articles_missing as usize).min(count),
+            provider_errors: self.batch.errors.len().min(count),
+            rejected_yenc: 0,
+        }
+    }
 }
 
 // This handler is exported by a service-only Worker with no public route.
@@ -342,13 +353,16 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
 }
 
 async fn decode_batch(
+    env: &Env,
     payload: &mut BatchBody,
     count: usize,
+    stat: bool,
 ) -> Result<(Envelope<ArticleMeta>, Vec<Vec<u8>>, ServerCounters)> {
     let raw = payload.header::<RawEnvelope>().await?;
     if raw.batch.articles.len() != count {
         return Err(error("invalid raw article count"));
     }
+    let mut outcome = raw.outcome();
     let mut envelope = raw.decoded();
     let mut counters = raw.counters;
     let mut output = Vec::new();
@@ -361,10 +375,16 @@ async fn decode_batch(
                 counters.articles_ok += 1;
             } else {
                 counters.errors += 1;
+                outcome.rejected_yenc += 1;
             }
         }
     }
     payload.finish().await?;
+    // The provider observes STAT results and decodes the usual BODY response.
+    // For raw BODY frames, only the consumer knows which bodies were rejected.
+    if !stat {
+        observability::article_batch_outcome(env, outcome);
+    }
     Ok((envelope, output, counters))
 }
 
@@ -775,9 +795,13 @@ impl ProviderConnections {
                     }));
             }
         }
+        let mut outcome = combined.outcome();
         if batch.stat || !snapshot.download.direct_decode {
             let mut response = encode_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
+            if batch.stat {
+                observability::article_batch_outcome(&self.env, outcome);
+            }
             return Ok(response);
         }
         // Decode where the sockets read their frames. This avoids copying all
@@ -799,6 +823,7 @@ impl ProviderConnections {
                     Some(article.body)
                 } else {
                     counters.errors += 1;
+                    outcome.rejected_yenc += 1;
                     None
                 }
             })
@@ -808,7 +833,9 @@ impl ProviderConnections {
         } else {
             record_stats(&db, server, &counters).await;
         }
-        encode_batch(&envelope, decoded, reservation)
+        let response = encode_batch(&envelope, decoded, reservation)?;
+        observability::article_batch_outcome(&self.env, outcome);
+        Ok(response)
     }
 
     async fn expire_idle(&self) -> Result<Response> {
@@ -1671,7 +1698,8 @@ async fn fetch_batch(
     }
     let mut payload = BatchBody::new(&mut result, source.byob)?;
     let (envelope, mut bodies) = if raw {
-        let (envelope, bodies, counters) = decode_batch(&mut payload, ids.len()).await?;
+        let (envelope, bodies, counters) =
+            decode_batch(source.env, &mut payload, ids.len(), batch.stat).await?;
         if !batch.stat {
             add_stats(&source.servers[server], &counters);
         }

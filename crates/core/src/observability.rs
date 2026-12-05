@@ -93,6 +93,14 @@ pub struct Par2BlockVerdict {
 
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Serialize)]
+pub struct ArticleBatchOutcome {
+    pub missing: usize,
+    pub provider_errors: usize,
+    pub rejected_yenc: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Serialize)]
 struct Event<'a> {
     #[serde(rename = "ref")]
     reference: &'a Reference,
@@ -119,6 +127,8 @@ struct Event<'a> {
     connection_limit: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     par2_block_verdict: Option<Par2BlockVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_batch: Option<ArticleBatchOutcome>,
 }
 
 pub fn error_class(status: u16) -> Option<&'static str> {
@@ -187,6 +197,7 @@ mod tests {
             server_slot: None,
             connection_limit: None,
             par2_block_verdict: None,
+            article_batch: None,
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
@@ -222,6 +233,7 @@ mod tests {
                 damaged: 1,
                 missing: 3,
             }),
+            article_batch: None,
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
