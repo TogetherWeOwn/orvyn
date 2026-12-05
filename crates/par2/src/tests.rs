@@ -518,7 +518,7 @@ fn parity(block_size: usize, files: &[(&[u8; 4], &[u8])], rows: u32) -> Vec<u8> 
         let mut sum = crate::gf::Planes::zeroed(block_size);
         for (block, &base) in blocks.iter().zip(&bases) {
             let factor = (0..exponent).fold(1, |value, _| gf_mul(value, base));
-            sum.mul_add(&crate::gf::Planes::split(block), factor);
+            sum.mul_add(crate::gf::Planes::split(block).words(), factor);
         }
         let mut body = exponent.to_le_bytes().to_vec();
         let start = body.len();
@@ -1469,4 +1469,107 @@ fn verification_reads_ahead_in_order_across_block_and_chunk_edges() {
         Ok(())
     }))
     .unwrap();
+}
+
+/// Counts allocations of one watched size on the current thread.
+struct SizeCounter;
+
+thread_local! {
+    static WATCHED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+unsafe impl std::alloc::GlobalAlloc for SizeCounter {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = WATCHED.try_with(|watched| {
+            if let Some((size, count)) = watched.get() {
+                if layout.size() == size {
+                    watched.set(Some((size, count + 1)));
+                }
+            }
+        });
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: SizeCounter = SizeCounter;
+
+struct Blobs(Vec<(&'static str, Vec<u8>)>);
+
+impl RangeStore for Blobs {
+    async fn read_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
+        let (_, bytes) = self.0.iter().find(|(name, _)| *name == key).unwrap();
+        Ok(bytes[offset as usize..][..length].to_vec())
+    }
+}
+
+#[test]
+fn stripe_terms_share_one_input_buffer() {
+    let length = 64 * 1024;
+    let plane_bytes = length / 2;
+    // Full-width inputs, then narrower odd ones that must not see the
+    // previous input's words.
+    let widths = [length, length, 4099, length, 1, 30_001, length];
+    let factors = [
+        [1u16, 2],
+        [0x8000, 0],
+        [3, 0xffff],
+        [7, 1],
+        [0x1234, 9],
+        [5, 6],
+        [2, 2],
+    ];
+    let mut blobs = Vec::new();
+    let mut terms = Vec::new();
+    let mut expected = vec![vec![0u16; length / 2]; 2];
+    for (index, (&width, factors)) in widths.iter().zip(&factors).enumerate() {
+        let key: &'static str = Box::leak(format!("_staging/{index}").into_boxed_str());
+        let bytes: Vec<u8> = (0..width + 3)
+            .map(|byte| (byte * 31 + index * 17 + byte / 251) as u8)
+            .collect();
+        let input = &bytes[3..];
+        for (sum, &factor) in expected.iter_mut().zip(factors) {
+            for (word, pair) in sum.iter_mut().zip(input.chunks(2)) {
+                let value = u16::from(pair[0]) | u16::from(*pair.get(1).unwrap_or(&0)) << 8;
+                *word ^= gf_mul(value, factor);
+            }
+        }
+        terms.push(serde_json::json!({
+            "key": key,
+            "offset": 3,
+            "bytes": width,
+            "factors": factors,
+        }));
+        blobs.push((key, bytes));
+    }
+    let job: StripeJob = serde_json::from_value(serde_json::json!({
+        "length": length,
+        "outputs": 2,
+        "terms": terms,
+    }))
+    .unwrap();
+    let store = Blobs(blobs);
+    let cancel = CancellationToken::new();
+
+    WATCHED.set(Some((plane_bytes, 0)));
+    let output = futures_executor::block_on(job.execute(&store, &cancel)).unwrap();
+    let (_, planes) = WATCHED.replace(None).unwrap();
+
+    // Two planes per output sum plus one reused input pair, whatever the
+    // number of terms.
+    assert_eq!(planes, 2 * 2 + 2);
+    let expected: Vec<u8> = expected
+        .iter()
+        .flat_map(|sum| sum.iter().flat_map(|word| word.to_le_bytes()))
+        .collect();
+    assert_eq!(output, expected);
 }
