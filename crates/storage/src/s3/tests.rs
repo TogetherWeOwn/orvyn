@@ -1,7 +1,4 @@
 use super::*;
-use std::{cell::RefCell, collections::VecDeque};
-
-use futures_executor::block_on;
 
 fn config(endpoint: &str, style: AddressingStyle) -> Result<S3Config> {
     S3Config::new(
@@ -317,113 +314,122 @@ fn https_parts_hash_no_body_bytes_and_other_bodies_stay_hashed() {
     assert_eq!(hashed_bytes() - before, small.len());
 }
 
-struct RejectingHttp {
-    replies: RefCell<VecDeque<S3Reply>>,
-    payload_hashes: RefCell<Vec<String>>,
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod rejection {
+    use std::collections::VecDeque;
 
-impl S3Http for &RejectingHttp {
-    fn now(&self) -> DateTime<Utc> {
-        time()
+    use futures_executor::block_on;
+
+    use super::*;
+
+    struct RejectingHttp {
+        replies: RefCell<VecDeque<S3Reply>>,
+        payload_hashes: RefCell<Vec<String>>,
     }
 
-    async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
-        self.payload_hashes.borrow_mut().push(request.payload_hash);
-        Ok(self
-            .replies
-            .borrow_mut()
-            .pop_front()
-            .expect("unexpected request"))
+    impl S3Http for &RejectingHttp {
+        fn now(&self) -> DateTime<Utc> {
+            time()
+        }
+
+        async fn send(&self, request: S3Request<'_>) -> Result<S3Reply> {
+            self.payload_hashes.borrow_mut().push(request.payload_hash);
+            Ok(self
+                .replies
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected request"))
+        }
     }
-}
 
-fn reply(status: u16, etag: Option<&str>, body: &str) -> S3Reply {
-    S3Reply {
-        status,
-        etag: etag.map(str::to_owned),
-        body: body.into(),
+    fn reply(status: u16, etag: Option<&str>, body: &str) -> S3Reply {
+        S3Reply {
+            status,
+            etag: etag.map(str::to_owned),
+            body: body.into(),
+        }
     }
-}
 
-const HASH_REJECTED: &str = "<Error><Code>XAmzContentSHA256Mismatch</Code><Message>UNSIGNED-PAYLOAD is not supported</Message></Error>";
+    const HASH_REJECTED: &str = "<Error><Code>XAmzContentSHA256Mismatch</Code><Message>UNSIGNED-PAYLOAD is not supported</Message></Error>";
 
-#[test]
-fn rejected_unsigned_payload_retries_once_signed_then_remembers_the_host() {
-    let part = vec![3u8; PART];
-    let signed = hex::encode(Sha256::digest(&part));
-    let http = RejectingHttp {
-        replies: RefCell::new(VecDeque::from([
-            reply(400, None, HASH_REJECTED),
-            reply(200, Some("\"one\""), ""),
-            reply(200, Some("\"two\""), ""),
-            reply(200, Some("\"three\""), ""),
-        ])),
-        payload_hashes: RefCell::new(Vec::new()),
-    };
-    let store = S3Store::new(
-        config("https://object.example", AddressingStyle::Path).unwrap(),
-        &http,
-    );
-    let before = hashed_bytes();
-    assert_eq!(
-        block_on(store.upload_part("k", "u", 1, &part)).unwrap(),
-        "\"one\""
-    );
-    assert_eq!(
-        *http.payload_hashes.borrow(),
-        ["UNSIGNED-PAYLOAD".to_owned(), signed.clone()]
-    );
-    assert_eq!(hashed_bytes() - before, PART);
+    #[test]
+    fn rejected_unsigned_payload_retries_once_signed_then_remembers_the_host() {
+        let part = vec![3u8; PART];
+        let signed = hex::encode(Sha256::digest(&part));
+        let http = RejectingHttp {
+            replies: RefCell::new(VecDeque::from([
+                reply(400, None, HASH_REJECTED),
+                reply(200, Some("\"one\""), ""),
+                reply(200, Some("\"two\""), ""),
+                reply(200, Some("\"three\""), ""),
+            ])),
+            payload_hashes: RefCell::new(Vec::new()),
+        };
+        let store = S3Store::new(
+            config("https://object.example", AddressingStyle::Path).unwrap(),
+            &http,
+        );
+        let before = hashed_bytes();
+        assert_eq!(
+            block_on(store.upload_part("k", "u", 1, &part)).unwrap(),
+            "\"one\""
+        );
+        assert_eq!(
+            *http.payload_hashes.borrow(),
+            ["UNSIGNED-PAYLOAD".to_owned(), signed.clone()]
+        );
+        assert_eq!(hashed_bytes() - before, PART);
 
-    // The host is remembered: later parts go out signed with no further retry.
-    assert_eq!(
-        block_on(store.upload_part("k", "u", 2, &part)).unwrap(),
-        "\"two\""
-    );
-    assert_eq!(
-        http.payload_hashes.borrow()[2..],
-        [signed],
-        "no UNSIGNED-PAYLOAD attempt after the rejection"
-    );
-    // A different host still starts unsigned.
-    let other = S3Store::new(
-        config("https://other.example", AddressingStyle::Path).unwrap(),
-        &http,
-    );
-    block_on(other.upload_part("k", "u", 1, &part)).unwrap();
-    assert_eq!(http.payload_hashes.borrow()[3], "UNSIGNED-PAYLOAD");
-}
+        // The host is remembered: later parts go out signed with no further retry.
+        assert_eq!(
+            block_on(store.upload_part("k", "u", 2, &part)).unwrap(),
+            "\"two\""
+        );
+        assert_eq!(
+            http.payload_hashes.borrow()[2..],
+            [signed],
+            "no UNSIGNED-PAYLOAD attempt after the rejection"
+        );
+        // A different host still starts unsigned.
+        let other = S3Store::new(
+            config("https://other.example", AddressingStyle::Path).unwrap(),
+            &http,
+        );
+        block_on(other.upload_part("k", "u", 1, &part)).unwrap();
+        assert_eq!(http.payload_hashes.borrow()[3], "UNSIGNED-PAYLOAD");
+    }
 
-#[test]
-fn unrelated_errors_and_a_failing_signed_retry_are_not_retried_again() {
-    let part = vec![4u8; PART];
-    let http = RejectingHttp {
-        replies: RefCell::new(VecDeque::from([
-            reply(403, None, "<Error><Code>AccessDenied</Code></Error>"),
-            reply(400, None, "<Error><Code>InvalidPart</Code></Error>"),
-            reply(501, None, HASH_REJECTED),
-            reply(501, None, HASH_REJECTED),
-        ])),
-        payload_hashes: RefCell::new(Vec::new()),
-    };
-    let store = S3Store::new(
-        config("https://object.example", AddressingStyle::Path).unwrap(),
-        &http,
-    );
-    for expected in [403, 400] {
+    #[test]
+    fn unrelated_errors_and_a_failing_signed_retry_are_not_retried_again() {
+        let part = vec![4u8; PART];
+        let http = RejectingHttp {
+            replies: RefCell::new(VecDeque::from([
+                reply(403, None, "<Error><Code>AccessDenied</Code></Error>"),
+                reply(400, None, "<Error><Code>InvalidPart</Code></Error>"),
+                reply(501, None, HASH_REJECTED),
+                reply(501, None, HASH_REJECTED),
+            ])),
+            payload_hashes: RefCell::new(Vec::new()),
+        };
+        let store = S3Store::new(
+            config("https://object.example", AddressingStyle::Path).unwrap(),
+            &http,
+        );
+        for expected in [403, 400] {
+            assert!(matches!(
+                block_on(store.upload_part("k", "u", 1, &part)),
+                Err(StorageError::S3Status { status, .. }) if status == expected
+            ));
+        }
+        assert_eq!(http.payload_hashes.borrow().len(), 2);
         assert!(matches!(
             block_on(store.upload_part("k", "u", 1, &part)),
-            Err(StorageError::S3Status { status, .. }) if status == expected
+            Err(StorageError::S3Status { status: 501, .. })
         ));
+        assert_eq!(
+            http.payload_hashes.borrow().len(),
+            4,
+            "one signed retry, then stop"
+        );
     }
-    assert_eq!(http.payload_hashes.borrow().len(), 2);
-    assert!(matches!(
-        block_on(store.upload_part("k", "u", 1, &part)),
-        Err(StorageError::S3Status { status: 501, .. })
-    ));
-    assert_eq!(
-        http.payload_hashes.borrow().len(),
-        4,
-        "one signed retry, then stop"
-    );
 }
