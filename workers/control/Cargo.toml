@@ -16,6 +16,8 @@ wasm-opt = ["-O3", "--enable-simd"]
 
 [package.metadata.wasm-pack.profile.custom]
 wasm-opt = ["-Oz", "--converge", "--strip-debug", "--enable-simd"]
+# worker-build 0.9.0 reads this one key for every --profile name; build-control.sh
+# optimizes the archive module with its own single -Oz pass instead.
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
