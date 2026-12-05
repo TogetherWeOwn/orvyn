@@ -482,7 +482,7 @@ fn provider(settings: &config::ArticleSettings, index: usize) -> Result<&config:
         .ok_or_else(|| error("no such provider"))
 }
 
-#[cfg_attr(feature = "articles-worker", durable_object)]
+#[cfg_attr(feature = "articles-worker", durable_object(alarm))]
 pub struct ProviderConnections {
     state: State,
     env: Env,
