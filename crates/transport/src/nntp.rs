@@ -290,12 +290,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     async fn status(&mut self) -> Result<u16, Error> {
-        let mut line = Vec::new();
-        if !self.read_line(&mut line, MAX_STATUS_BYTES).await? {
+        let mut line = [0; MAX_STATUS_BYTES];
+        let Some(len) = self
+            .read_line(MAX_STATUS_BYTES, |offset, bytes| {
+                line[offset..offset + bytes.len()].copy_from_slice(bytes);
+            })
+            .await?
+        else {
             return Err(Error::Framing("status line too long"));
-        }
-        let (digits, text) = line
-            .split_at_checked(3)
+        };
+        let (digits, text) = line_text(&mut line[..len])?
+            .split_at_mut_checked(3)
             .ok_or(Error::Framing("invalid status"))?;
         if !(b'1'..=b'5').contains(&digits[0])
             || !digits.iter().all(u8::is_ascii_digit)
@@ -325,16 +330,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             }
             // CRLF and an optional dot-stuffing byte are part of the wire frame.
             let remaining = limit - article.len();
-            if !self.read_line(&mut line, remaining + 3).await? {
+            line.clear();
+            if self
+                .read_line(remaining + 3, |_, bytes| line.extend_from_slice(bytes))
+                .await?
+                .is_none()
+            {
                 return Err(Error::ArticleTooLarge);
             }
-            if line == b"." {
+            let text = line_text(&mut line)?;
+            if text == b"." {
                 break;
             }
-            let content = match line.as_slice() {
-                [b'.', b'.', ..] => &line[1..],
+            let content = match text {
+                [b'.', b'.', ..] => &text[1..],
                 [b'.', ..] => return Err(Error::Framing("invalid dot-stuffing")),
-                _ => &line,
+                _ => text,
             };
             if content.len() + 2 > remaining {
                 return Err(Error::ArticleTooLarge);
@@ -395,9 +406,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Ok(Some(done))
     }
 
-    /// Returns false when the wire line would exceed its limit.
-    async fn read_line(&mut self, line: &mut Vec<u8>, limit: usize) -> Result<bool, Error> {
-        line.clear();
+    /// Copies one wire line, including its terminator. Returns `None` if it exceeds the limit.
+    async fn read_line(
+        &mut self,
+        limit: usize,
+        mut copy: impl FnMut(usize, &[u8]),
+    ) -> Result<Option<usize>, Error> {
+        let mut len = 0;
         loop {
             let bytes = self.0.fill_buf().await.map_err(io_error)?;
             if bytes.is_empty() {
@@ -405,24 +420,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             }
             let newline = memchr::memchr(b'\n', bytes);
             let count = newline.map_or(bytes.len(), |i| i + 1);
-            if count > limit - line.len() {
-                return Ok(false);
+            if count > limit - len {
+                return Ok(None);
             }
-            line.extend_from_slice(&bytes[..count]);
+            copy(len, &bytes[..count]);
             self.0.consume(count);
+            len += count;
             if newline.is_some() {
-                if !line.ends_with(b"\r\n") {
-                    return Err(Error::Framing("missing CRLF"));
-                }
-                line.truncate(line.len() - 2);
-                return Ok(true);
+                return Ok(Some(len));
             }
         }
     }
 }
 
-fn is_connection_limit(text: &[u8]) -> bool {
-    let lower = String::from_utf8_lossy(text).to_ascii_lowercase();
+fn line_text(line: &mut [u8]) -> Result<&mut [u8], Error> {
+    if !line.ends_with(b"\r\n") {
+        return Err(Error::Framing("missing CRLF"));
+    }
+    let len = line.len() - 2;
+    Ok(&mut line[..len])
+}
+
+fn is_connection_limit(text: &mut [u8]) -> bool {
+    text.make_ascii_lowercase();
     let phrases = [
         "too many connect",
         "too many simultaneous",
@@ -440,9 +460,8 @@ fn is_connection_limit(text: &[u8]) -> bool {
         "number of simultaneous",
         "already connected",
     ];
-    !lower.contains("quota")
-        && !lower.contains("attempt")
-        && phrases.iter().any(|phrase| lower.contains(phrase))
+    let contains = |phrase: &str| memchr::memmem::find(text, phrase.as_bytes()).is_some();
+    !contains("quota") && !contains("attempt") && phrases.into_iter().any(contains)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -520,6 +539,88 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn keeps_sixty_four_stat_replies_in_order() {
+        let ids: Vec<_> = (0..64).map(|index| format!("<{index}>")).collect();
+        let mut max_length = [b'x'; MAX_STATUS_BYTES];
+        max_length[..4].copy_from_slice(b"223 ");
+        max_length[MAX_STATUS_BYTES - 2..].copy_from_slice(b"\r\n");
+        let replies: [&[u8]; 3] = [
+            &max_length,
+            b"423 Number of connections exceeds quota\r\n",
+            b"430 No such article\r\n",
+        ];
+        let expected = [
+            Ok(Response::Stat),
+            Err(Error::Unavailable(423)),
+            Err(Error::Unavailable(430)),
+        ];
+        for capacity in [READ_BUFFER, 1] {
+            let (stream, mut peer) = duplex(capacity);
+            let server = async {
+                open(&mut peer).await;
+                for (batch, ids) in ids.chunks(MAX_PIPELINE).enumerate() {
+                    let commands: String = ids.iter().map(|id| format!("STAT {id}\r\n")).collect();
+                    expect(&mut peer, commands.as_bytes()).await;
+                    for index in 0..ids.len() {
+                        peer.write_all(replies[(batch * MAX_PIPELINE + index) % replies.len()])
+                            .await
+                            .unwrap();
+                    }
+                }
+            };
+            let client = async {
+                let mut client =
+                    Client::connect(stream, None, Limits::new(MAX_PIPELINE, 1).unwrap())
+                        .await
+                        .unwrap();
+                let mut results = Vec::with_capacity(ids.len());
+                for ids in ids.chunks(MAX_PIPELINE) {
+                    let requests: Vec<_> = ids.iter().map(|id| Request::Stat(id)).collect();
+                    client.pipeline_into(&requests, &mut results).await.unwrap();
+                }
+                assert_eq!(results.len(), ids.len());
+                for (result, expected) in results.iter().zip(expected.iter().cycle()) {
+                    assert_eq!(result, expected);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn status_limits_include_crlf_and_preserve_error_classification() {
+        let mut over_limit = [b'x'; MAX_STATUS_BYTES + 1];
+        over_limit[..4].copy_from_slice(b"223 ");
+        over_limit[MAX_STATUS_BYTES - 1..].copy_from_slice(b"\r\n");
+        for (reply, expected) in [
+            (&over_limit[..], Err(Error::Framing("status line too long"))),
+            (&b"223\r\n"[..], Ok(223)),
+            (b"223\n", Err(Error::Framing("missing CRLF"))),
+            (b"223\r", Err(Error::Io(io::ErrorKind::UnexpectedEof))),
+            (b"22\r\n", Err(Error::Framing("invalid status"))),
+            (b"2x3\r\n", Err(Error::Framing("invalid status"))),
+            (b"623\r\n", Err(Error::Framing("invalid status"))),
+            (b"223\tOK\r\n", Err(Error::Framing("invalid status"))),
+            (
+                b"482 \xffToO MaNy CONNections\r\n",
+                Err(Error::ServerConnectionLimit(482)),
+            ),
+            (b"482 Connection Limit after an ATTEMPT\r\n", Ok(482)),
+            (b"223 Too many connections\r\n", Ok(223)),
+        ] {
+            for capacity in [READ_BUFFER, 1] {
+                let stream = tokio::io::join(reply, tokio::io::sink());
+                let mut wire = Wire(BufReader::with_capacity(capacity, stream));
+                assert_eq!(wire.status().await, expected);
+            }
+        }
     }
 
     #[tokio::test]
