@@ -1678,6 +1678,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const settingsPath = `/settings.${html.match(/data-settings-hash="([0-9a-f]{16})"/)[1]}.js`;
   const stylePath = html.match(/href="\.(\/app\.[0-9a-f]{16}\.css)"/)[1];
   const catalogPath = `/translations/es.${html.match(/data-catalog-hash="([0-9a-f]{16})"/)[1]}.json`;
+  const jobsCatalogPath = `/translations/es-jobs.${html.match(/data-jobs-catalog-hash="([0-9a-f]{16})"/)[1]}.json`;
   const etag = shell.headers.get("etag");
   assert.match(etag, /^"[0-9a-f]{16}-[0-9a-f]{16}"$/);
   assert.equal(shell.headers.get("cache-control"), "no-cache");
@@ -1693,7 +1694,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await request("/", { headers: { "If-None-Match": '"stale"' } })).status, 200);
   assert.equal((await request("/", { assertion: null, headers: { "If-None-Match": etag } })).status, 401);
   for (const base of ["", "/fixture/downloads"]) {
-    for (const path of [scriptPath, settingsPath, stylePath, catalogPath]) {
+    for (const path of [scriptPath, settingsPath, stylePath, catalogPath, jobsCatalogPath]) {
       const hashed = await request(`${base}${path}`);
       assert.equal(hashed.status, 200, path);
       const fingerprint = createHash("sha256").update(await hashed.text()).digest("hex").slice(0, 16);
@@ -1710,7 +1711,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
       assert.equal((await request(`${base}${path}`, { assertion: null, headers: validator })).status, 401);
     }
   }
-  assert.equal((await request("/es.json")).status, 404, "binding source paths are not public routes");
+  assert.equal((await request("/es-jobs.json")).status, 404, "binding source paths are not public routes");
   const staleScript = await request("/app.0000000000000000.js");
   assert.equal(staleScript.status, 200);
   assert.equal(staleScript.headers.get("cache-control"), "no-store");

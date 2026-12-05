@@ -3,7 +3,7 @@
 
 use sha2::{Digest, Sha256};
 
-pub const SPANISH_CATALOG: &str = include_str!("../ui/es.json");
+pub const SPANISH_CATALOG: &str = include_str!(concat!(env!("OUT_DIR"), "/es.json"));
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const PAGE_HASH: &str = env!("DASHBOARD_PAGE_HASH");
 
@@ -33,14 +33,16 @@ pub enum Asset {
     Settings,
     Stylesheet,
     SpanishCatalog,
+    SpanishJobsCatalog,
 }
 
 impl Asset {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Script,
         Self::Settings,
         Self::Stylesheet,
         Self::SpanishCatalog,
+        Self::SpanishJobsCatalog,
     ];
 
     /// Path stem and extension around the optional `.<fingerprint>`.
@@ -50,6 +52,7 @@ impl Asset {
             Self::Settings => ("/settings", ".js"),
             Self::Stylesheet => ("/app", ".css"),
             Self::SpanishCatalog => ("/translations/es", ".json"),
+            Self::SpanishJobsCatalog => ("/translations/es-jobs", ".json"),
         }
     }
 
@@ -59,6 +62,7 @@ impl Asset {
             Self::Settings => env!("DASHBOARD_SETTINGS_HASH"),
             Self::Stylesheet => env!("DASHBOARD_STYLESHEET_HASH"),
             Self::SpanishCatalog => env!("DASHBOARD_CATALOG_HASH"),
+            Self::SpanishJobsCatalog => env!("DASHBOARD_JOBS_CATALOG_HASH"),
         }
     }
 
@@ -66,18 +70,19 @@ impl Asset {
         match self {
             Self::Script | Self::Settings => "text/javascript; charset=utf-8",
             Self::Stylesheet => "text/css; charset=utf-8",
-            Self::SpanishCatalog => "application/json; charset=utf-8",
+            Self::SpanishCatalog | Self::SpanishJobsCatalog => "application/json; charset=utf-8",
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn source_url(self) -> &'static str {
-        match self {
+    pub fn source_url(self) -> Option<&'static str> {
+        Some(match self {
             Self::Script => "https://assets.local/app.js",
             Self::Settings => "https://assets.local/settings.js",
             Self::Stylesheet => "https://assets.local/app.css",
-            Self::SpanishCatalog => "https://assets.local/es.json",
-        }
+            Self::SpanishJobsCatalog => "https://assets.local/es-jobs.json",
+            Self::SpanishCatalog => return None,
+        })
     }
 
     pub fn body(self) -> &'static str {
@@ -86,6 +91,7 @@ impl Asset {
             Self::Settings => include_str!("../ui/settings.js"),
             Self::Stylesheet => include_str!("../ui/app.css"),
             Self::SpanishCatalog => SPANISH_CATALOG,
+            Self::SpanishJobsCatalog => include_str!("../ui/es-jobs.json"),
         }
     }
 }
