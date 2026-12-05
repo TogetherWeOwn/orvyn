@@ -401,7 +401,25 @@ jobs:
         with:
           node-version: '24'
       - name: Install Wrangler
-        run: npm exec --yes --package=wrangler@4.169.0 -- wrangler --version
+        run: |
+          npm exec --yes --package=wrangler@4.169.0 -- bash -es <<'INSTALL_WRANGLER'
+          cli="$(dirname "$(realpath "$(command -v wrangler)")")/../wrangler-dist/cli.js"
+          node --input-type=module - "$cli" <<'PATCH_STARTUP_LOG'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          // Wrangler 4.169.0 suppresses a measured zero in the deploy log.
+          const path = process.argv[2];
+          const source = readFileSync(path, 'utf8');
+          const log = 'logger$5.log("Worker Startup Time:", result.startup_time_ms, "ms");';
+          const original = `if (result.startup_time_ms) ${log}`;
+          const fixed = `if (Number.isFinite(result.startup_time_ms)) ${log}`;
+          if (source.split(original).length !== 2) {
+            throw new Error('Review the startup logging patch for this Wrangler version');
+          }
+          writeFileSync(path, source.replace(original, fixed));
+          PATCH_STARTUP_LOG
+          wrangler --version
+          INSTALL_WRANGLER
       - name: Verify and deploy the approved revision
         timeout-minutes: 15
         env:
