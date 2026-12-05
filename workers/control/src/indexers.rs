@@ -15,8 +15,8 @@ use crate::{
     bounded,
     config::{self, Settings},
     db::Db,
-    error,
-    integrations::{items, timed, FeedItem},
+    error, feed_document,
+    integrations::{timed, FeedItem},
     outbound,
 };
 
@@ -217,27 +217,7 @@ async fn search(
     search: &Search,
 ) -> Result<(Vec<FeedItem>, u64)> {
     let (url, xml) = xml(http, indexer, "search", Some(search)).await?;
-    let items: Vec<_> = items(&xml, &url)?
-        .into_iter()
-        .filter(|item| Url::parse(&item.link).is_ok_and(|link| link.origin() == url.origin()))
-        .take(MAX_RESULTS)
-        .collect();
-    let total = roxmltree::Document::parse(&xml)
-        .ok()
-        .and_then(|doc| {
-            doc.root_element()
-                .children()
-                .find(|node| node.has_tag_name("channel"))
-                .and_then(|channel| {
-                    channel
-                        .children()
-                        .find(|node| node.tag_name().name() == "response")
-                })
-                .and_then(|response| response.attribute("total"))
-                .and_then(|total| total.parse::<u64>().ok())
-        })
-        .unwrap_or(items.len() as u64);
-    Ok((items, total))
+    feed_document::search_page(&xml, &url, MAX_RESULTS, outbound::valid_url).map_err(error)
 }
 
 async fn search_all<'a>(
