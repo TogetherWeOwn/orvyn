@@ -41,6 +41,11 @@ class ChangeScope(unittest.TestCase):
         self.assertEqual(scope("workers/control/src/lib.rs", "workers/control/tests/workerd.mjs")["packages"],
                          "control")
 
+    def test_package_change_runs_tooling_tests(self):
+        # The release tooling tests assert on the Worker Wrangler configs.
+        result = scope("workers/egress/wrangler.toml")
+        self.assertEqual((result["packages"], result["tooling"]), ("egress", True))
+
     def test_shared_crate_selects_its_dependents(self):
         result = scope("crates/core/src/lib.rs")
         self.assertEqual(result["packages"], "control core par2 repair")

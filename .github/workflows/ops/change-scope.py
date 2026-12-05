@@ -59,6 +59,8 @@ def scope(paths, metadata, root):
             return {"rust": True, "workers": True, "packages": "workspace", "tooling": True}
         changed.add(dirs[owner])
 
+    # The release tooling tests also read the Worker Wrangler configs.
+    tooling = tooling or bool(changed)
     users = dependents(metadata, root)
     affected, pending = set(), list(changed)
     while pending:
