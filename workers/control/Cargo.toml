@@ -30,6 +30,7 @@ sha2 = "0.11"
 [dev-dependencies]
 base64 = "0.22"
 nzb-core = { path = "../../crates/core" }
+nzb-index = { path = "../../crates/nzb" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }

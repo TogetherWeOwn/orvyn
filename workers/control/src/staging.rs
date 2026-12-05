@@ -1,8 +1,13 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use nzb_index::NzbDocument;
 use serde::Deserialize;
-use worker::{Bucket, Env, Object, ResponseBody, Result};
+use worker::{Bucket, Conditional, Env, Object, ResponseBody, Result};
+
+mod index_cache;
+use index_cache::{CacheError, Fetched, IndexCache};
 
 use crate::{api::valid_id, db::Db, error, pipeline::MAX_INDEX};
 
@@ -39,13 +44,95 @@ pub(crate) async fn read_index(
     id: &str,
     grab_index: Option<&str>,
 ) -> Result<Option<Object>> {
+    read_index_unless(env, staging, id, grab_index, None).await
+}
+
+/// Reads the index, skipping the body when its etag still equals `known`.
+async fn read_index_unless(
+    env: &Env,
+    staging: &Bucket,
+    id: &str,
+    grab_index: Option<&str>,
+    known: Option<String>,
+) -> Result<Option<Object>> {
+    let only_if = known.map(|etag| Conditional {
+        etag_does_not_match: Some(etag),
+        ..Conditional::default()
+    });
     if let Some(key) = grab_index {
-        return staging.get(key).execute().await;
+        return get_unless(staging, key, &only_if).await;
     }
     let key = index_key(id);
-    match staging.get(&key).execute().await? {
+    match get_unless(staging, &key, &only_if).await? {
         Some(object) => Ok(Some(object)),
-        None => env.bucket("COMPLETED")?.get(key).execute().await,
+        None => get_unless(&env.bucket("COMPLETED")?, &key, &only_if).await,
+    }
+}
+
+async fn get_unless(
+    bucket: &Bucket,
+    key: &str,
+    only_if: &Option<Conditional>,
+) -> Result<Option<Object>> {
+    let request = bucket.get(key);
+    match only_if {
+        Some(only_if) => request.only_if(only_if.clone()),
+        None => request,
+    }
+    .execute()
+    .await
+}
+
+thread_local! {
+    static INDEXES: RefCell<IndexCache> = RefCell::default();
+}
+
+/// Loads the index with `order` applied, parsing it only when this isolate
+/// has not already parsed the same R2 object.
+pub(crate) async fn load_index_cached(
+    env: &Env,
+    staging: &Bucket,
+    id: &str,
+    grab_index: Option<&str>,
+    order: Option<&[usize]>,
+) -> Result<Option<Rc<NzbDocument>>> {
+    let key = grab_index.map_or_else(|| index_key(id), str::to_owned);
+    let mut known = INDEXES.with_borrow(|cache| cache.etag(&key, order));
+    loop {
+        let conditional = known.is_some();
+        let Some(object) = read_index_unless(env, staging, id, grab_index, known.take()).await?
+        else {
+            INDEXES.with_borrow_mut(|cache| cache.forget(&key));
+            return Ok(None);
+        };
+        let fetched = match object.body() {
+            None => Fetched::Unchanged {
+                etag: object.etag(),
+            },
+            Some(body) => {
+                if object.size() > MAX_INDEX as u64 {
+                    return Err(error("NZB exceeds size limit"));
+                }
+                Fetched::Fresh {
+                    etag: object.etag(),
+                    xml: body.text().await?,
+                }
+            }
+        };
+        match INDEXES.with_borrow_mut(|cache| cache.resolve(&key, order, fetched)) {
+            // Another step in this isolate replaced the entry during the read;
+            // the second, unconditional read always returns the body.
+            Err(CacheError::MissingBody) if conditional => continue,
+            result => {
+                return result.map(Some).map_err(|err| {
+                    error(match err {
+                        CacheError::MissingBody => "missing index body",
+                        CacheError::InvalidIndex => "invalid NZB index",
+                        CacheError::InvalidOrder => "invalid NZB file order",
+                    })
+                });
+            }
+        }
     }
 }
 
