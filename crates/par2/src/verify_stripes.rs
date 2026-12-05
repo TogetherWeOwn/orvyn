@@ -1,12 +1,6 @@
-use std::{
-    collections::BTreeMap,
-    pin::{pin, Pin},
-};
+use std::{collections::BTreeMap, pin::Pin};
 
-use futures_util::{
-    future::{select, Either},
-    stream, Stream, StreamExt, TryStreamExt,
-};
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError};
 use serde::{Deserialize, Serialize};
@@ -20,7 +14,7 @@ pub(crate) const STRIPE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
-/// Block checks in flight beside the whole-file hash chain.
+/// Block checks in flight.
 const IN_FLIGHT: usize = 5;
 /// Block-check bodies buffered per request: 8 MiB in flight.
 const BLOCK_READ_BYTES: u64 = 4 * 1024 * 1024;
@@ -446,8 +440,26 @@ impl RecoverySet<'_> {
                 });
                 continue;
             }
+            // The file digests alone decide completeness, as in local
+            // verification; block results only plan repair. A download digest
+            // is the MD5 of these staged bytes and did not match above, so the
+            // file is already known to be incomplete. Otherwise chain the
+            // whole-file hash first: when it matches, every block is verified
+            // and the bytes are not read again.
+            if source.bytes() == file.length
+                && digest.is_none()
+                && verify_hash(executor, source, file, cancel).await?
+            {
+                statuses.push(FileStatus {
+                    artifact: Some(source),
+                    complete: true,
+                    blocks: vec![BlockStatus::Verified; checksums.len()],
+                    read: true,
+                });
+                continue;
+            }
             let batch = ((STRIPE_BYTES / self.block_size()) as usize).clamp(1, MAX_CHECKSUMS);
-            let blocks = stream::iter(checksums.chunks(batch).enumerate())
+            let blocks: Vec<_> = stream::iter(checksums.chunks(batch).enumerate())
                 .map(|(index, checksums)| async move {
                     let job = VerificationJob::Blocks {
                         key: source.key().into(),
@@ -465,28 +477,11 @@ impl RecoverySet<'_> {
                     }
                 })
                 .buffered(IN_FLIGHT)
-                .try_concat();
-            // The ordered whole-file hash runs beside the block checks. As in
-            // local verification, the file digests alone decide completeness;
-            // block results only plan repair. Results are read in a fixed
-            // order, whichever request finishes first.
-            // A download digest is the MD5 of these staged bytes. It did not
-            // match above, so the file is already known to be incomplete.
-            let hash = async {
-                Ok::<_, Error>(
-                    source.bytes() == file.length
-                        && digest.is_none()
-                        && verify_hash(executor, source, file, cancel).await?,
-                )
-            };
-            // A block error wins and stops the chain; otherwise the hash decides.
-            let (blocks, complete): (Vec<_>, _) = match select(pin!(blocks), pin!(hash)).await {
-                Either::Left((blocks, hash)) => (blocks?, hash.await?),
-                Either::Right((complete, blocks)) => (blocks.await?, complete?),
-            };
+                .try_concat()
+                .await?;
             statuses.push(FileStatus {
                 artifact: Some(source),
-                complete,
+                complete: false,
                 blocks,
                 read: true,
             });

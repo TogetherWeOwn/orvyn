@@ -1061,6 +1061,113 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
     .unwrap();
 }
 
+/// Runs verification jobs in-process over a store that counts bytes read.
+struct ReadBytes<'a> {
+    storage: &'a support::Memory,
+    bytes: Cell<u64>,
+    blocks: Cell<usize>,
+}
+
+impl RangeStore for ReadBytes<'_> {
+    async fn read_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> nzb_storage::Result<Vec<u8>> {
+        self.bytes.set(self.bytes.get() + length as u64);
+        self.storage.read_range(key, offset, length).await
+    }
+}
+
+impl VerificationExecutor for ReadBytes<'_> {
+    async fn verify(
+        &self,
+        job: VerificationJob,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationReply> {
+        if matches!(job, VerificationJob::Blocks { .. }) {
+            self.blocks.set(self.blocks.get() + 1);
+        }
+        job.execute(self, cancel).await
+    }
+}
+
+#[test]
+fn an_intact_file_is_read_once_and_a_damaged_one_still_plans_repair() {
+    let block_size = 4 * 1024 * 1024 + 4;
+    let length = 100 << 20;
+    let original: Vec<u8> = (0..length)
+        .map(|index| (index * 7 + index / 4099) as u8)
+        .collect();
+    let mut damaged = original.clone();
+    damaged[3 * block_size + 5] ^= 0x10;
+    let mut truncated = original.clone();
+    truncated.truncate(7 * block_size + 100);
+    let index = parity(block_size, &[(b"big!", &original)], 2);
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "hash-first",
+        &cancel,
+        async |job| {
+            let index = job.stage("index", stream::iter([Ok(index)])).await?;
+            let volumes = [&index];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            for (name, bytes, complete) in [
+                ("intact", original, true),
+                ("damaged", damaged, false),
+                ("truncated", truncated, false),
+            ] {
+                let source = job.stage(name, stream::iter([Ok(bytes)])).await?;
+                let executor = ReadBytes {
+                    storage: &storage,
+                    bytes: Cell::new(0),
+                    blocks: Cell::new(0),
+                };
+                let input = |_: &[u8]| Some((&source, None));
+                let check = set
+                    .verify_parallel_reusing(&executor, input, &[], &cancel)
+                    .await
+                    .unwrap();
+                let local = set
+                    .verify(&storage, |_| Some(&source), &cancel)
+                    .await
+                    .unwrap();
+                assert_eq!(check.files()[0].complete, complete);
+                assert_eq!(check.files()[0].complete, local.files()[0].complete);
+                assert_eq!(check.files()[0].blocks, local.files()[0].blocks);
+                if complete {
+                    // The whole-file hash settles every block: one read of the file.
+                    assert_eq!(executor.bytes.get(), length as u64);
+                    assert_eq!(executor.blocks.get(), 0);
+                } else {
+                    assert!(executor.blocks.get() > 0);
+                }
+
+                // A later pass reuses the same results without reading.
+                let checked: Vec<CheckedFile> =
+                    serde_json::from_str(&serde_json::to_string(&check.checked()).unwrap())
+                        .unwrap();
+                executor.bytes.set(0);
+                let again = set
+                    .verify_parallel_reusing(&executor, input, &checked, &cancel)
+                    .await
+                    .unwrap();
+                assert_eq!(executor.bytes.get(), 0);
+                assert_eq!(again.files()[0].complete, check.files()[0].complete);
+                assert_eq!(again.files()[0].blocks, check.files()[0].blocks);
+            }
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
 #[test]
 fn whole_file_hash_reads_a_laid_out_file_across_objects() {
     use md5::{Digest as _, Md5};
@@ -1317,8 +1424,11 @@ fn file_digests_decide_completeness_despite_a_stale_slice_checksum() {
             .verify_parallel(&executor, |name| (name == b"one!").then_some(&one), &cancel)
             .await
             .unwrap();
-        assert_eq!(check.files()[0].blocks, [BlockStatus::Damaged]);
+        // The matching file digests settle the file; its blocks are not
+        // read, so the stale slice digest is never consulted.
+        assert_eq!(check.files()[0].blocks, [BlockStatus::Verified]);
         assert!(check.files()[0].complete);
+        assert_eq!(executor.hashes.get(), 1);
         Ok(())
     }))
     .unwrap();
