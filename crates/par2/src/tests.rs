@@ -26,11 +26,39 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
             .stage("source", stream::iter([Ok(b"12345678XXXXXXXxZ".to_vec())]))
             .await?;
         let volumes = [&index, &recovery];
-        let set = RecoverySet::read(&storage, &volumes, &cancel)
+        let index_ranges = CountingRanges {
+            storage: &storage,
+            reads: Cell::new(0),
+        };
+        let set = RecoverySet::read(&index_ranges, &volumes, &cancel)
             .await
             .unwrap();
+        // The small Main-first index and the recovery volume each need one GET.
+        assert_eq!(index_ranges.reads.get(), 2);
         assert_eq!(set.block_size(), 8);
         assert_eq!(set.recovery_slices(), 3);
+        assert_eq!(
+            set.recovery
+                .values()
+                .map(|slice| (slice.volume, slice.offset))
+                .collect::<Vec<_>>(),
+            [(1, 68), (1, 512), (1, 956)]
+        );
+        let recovery_only = [&recovery];
+        index_ranges.reads.set(0);
+        let reordered = RecoverySet::read(&index_ranges, &recovery_only, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(index_ranges.reads.get(), 1);
+        assert_eq!(set.files(), reordered.files());
+        assert_eq!(
+            reordered
+                .recovery
+                .values()
+                .map(|slice| (slice.volume, slice.offset))
+                .collect::<Vec<_>>(),
+            [(0, 68), (0, 512), (0, 956)]
+        );
         let check = set
             .verify(
                 &storage,
@@ -178,6 +206,76 @@ impl RangeStore for CountingRanges<'_> {
 }
 
 #[test]
+fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
+    use nzb_storage::{StorageError, MAX_RANGE_BYTES};
+
+    struct FaultyRanges<'a> {
+        storage: &'a support::Memory,
+        short_at: Option<u64>,
+        cancel_on_read: Option<&'a CancellationToken>,
+    }
+
+    impl RangeStore for FaultyRanges<'_> {
+        async fn read_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            let mut bytes = self.storage.read_range(key, offset, length).await?;
+            if self.short_at == Some(offset) {
+                bytes.pop();
+            }
+            if let Some(cancel) = self.cancel_on_read {
+                cancel.cancel();
+            }
+            Ok(bytes)
+        }
+    }
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "index-read",
+        &cancel,
+        async |job| {
+            let mut padded = PARITY.to_vec();
+            padded.resize(MAX_RANGE_BYTES + 64, 0);
+            let volume = job.stage("volume", stream::iter([Ok(padded)])).await?;
+            let volumes = [&volume];
+            let mut ranges = FaultyRanges {
+                storage: &storage,
+                short_at: Some(MAX_RANGE_BYTES as u64),
+                cancel_on_read: None,
+            };
+            // The Main and file metadata were validated before the short range.
+            // Recovery slices from that volume must still be discarded.
+            let set = RecoverySet::read(&ranges, &volumes, &cancel).await.unwrap();
+            assert_eq!(set.files().len(), 2);
+            assert!(set.recovery.is_empty());
+
+            ranges.short_at = Some(0);
+            assert!(matches!(
+                RecoverySet::read(&ranges, &volumes, &cancel).await,
+                Err(Error::MissingIndex("missing main packet"))
+            ));
+
+            let during_read = CancellationToken::new();
+            ranges.short_at = None;
+            ranges.cancel_on_read = Some(&during_read);
+            assert!(matches!(
+                RecoverySet::read(&ranges, &volumes, &during_read).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
 fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
@@ -238,6 +336,7 @@ fn wrong_size_duplicate_and_foreign_packets_do_not_inflate_recovery() {
     }
     let mut same_row = 65_535u32.to_le_bytes().to_vec();
     same_row.extend(&valid[68..]);
+    let expected_offset = wrong_size.len() as u64 + 68;
     append_packet(&mut wrong_size, set_id, b"PAR 2.0\0RecvSlic", &same_row);
 
     futures_executor::block_on(run_job(
@@ -257,7 +356,8 @@ fn wrong_size_duplicate_and_foreign_packets_do_not_inflate_recovery() {
             let listed = [&bad, &empty, &metadata, &metadata, &good, &good];
             let set = RecoverySet::read(&storage, &listed, &cancel).await.unwrap();
             assert_eq!(set.recovery_slices(), 1);
-            assert_eq!(set.recovery.keys().copied().collect::<Vec<_>>(), [0]);
+            let slice = &set.recovery[&0];
+            assert_eq!((slice.volume, slice.offset), (0, expected_offset));
             let missing = set
                 .verify(&storage, |_| Some(&empty), &cancel)
                 .await
