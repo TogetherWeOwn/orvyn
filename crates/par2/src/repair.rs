@@ -305,10 +305,10 @@ impl PartJob {
             return Err(StorageError::Cancelled.into());
         }
         let crc32 = crc32fast::hash(&bytes);
-        let etag = store
-            .upload_part(&self.key, &self.upload_id, self.number, &bytes)
-            .await?;
-        Ok((etag, crc32))
+        let (_, etag) = store
+            .upload_owned_part(&self.key, &self.upload_id, self.number, bytes)
+            .await;
+        Ok((etag?, crc32))
     }
 }
 

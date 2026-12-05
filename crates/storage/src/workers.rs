@@ -99,17 +99,6 @@ impl R2Store {
         Ok(part.etag())
     }
 
-    /// Uploads a part whose buffer can be released when it is handed to the runtime.
-    pub async fn upload_owned_part(
-        &self,
-        key: &str,
-        upload_id: &str,
-        number: u16,
-        bytes: Vec<u8>,
-    ) -> Result<String> {
-        self.upload_part_body(key, upload_id, number, bytes).await
-    }
-
     /// Writes a whole object in one request, for data that fits in a single part.
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<Object> {
         self.0
@@ -228,8 +217,20 @@ impl MultipartStore for R2Store {
         number: u16,
         bytes: &[u8],
     ) -> Result<String> {
-        self.upload_owned_part(key, upload_id, number, bytes.to_vec())
+        self.upload_part_body(key, upload_id, number, bytes.to_vec())
             .await
+    }
+
+    /// Moves the buffer into the runtime request instead of copying it first.
+    async fn upload_owned_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        bytes: Vec<u8>,
+    ) -> (Option<Vec<u8>>, Result<String>) {
+        let etag = self.upload_part_body(key, upload_id, number, bytes).await;
+        (None, etag)
     }
 
     async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
