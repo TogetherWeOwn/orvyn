@@ -1,4 +1,7 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use js_sys::{Array, Date, Object};
@@ -113,7 +116,15 @@ struct KeySet {
 struct CachedKeys {
     issuer: String,
     fetched_at: f64,
+    generation: u64,
     set: KeySet,
+    // Imported verification keys live and die with the key set they came from.
+    imported: HashMap<String, CryptoKey>,
+}
+
+enum SigningKey {
+    Imported(CryptoKey),
+    Jwk { jwk: Value, generation: u64 },
 }
 
 impl KeySet {
@@ -130,6 +141,7 @@ impl KeySet {
 
 thread_local! {
     static KEYS: RefCell<Option<CachedKeys>> = const { RefCell::new(None) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 fn team_origin(team: &str) -> Option<String> {
@@ -234,7 +246,7 @@ fn login_id(claims: &Value) -> Option<String> {
     ))
 }
 
-async fn find_key(issuer: &str, kid: &str) -> Result<Option<Value>> {
+async fn find_key(issuer: &str, kid: &str) -> Result<Option<SigningKey>> {
     let now = Date::now();
     let cached = KEYS.with_borrow(|cached| {
         let cached = cached.as_ref().filter(|cached| cached.issuer == issuer)?;
@@ -242,7 +254,13 @@ async fn find_key(issuer: &str, kid: &str) -> Result<Option<Value>> {
         if age >= KEY_TTL_MS {
             return None;
         }
-        let key = cached.set.find(kid);
+        if let Some(key) = cached.imported.get(kid) {
+            return Some(Some(SigningKey::Imported(key.clone())));
+        }
+        let key = cached.set.find(kid).map(|jwk| SigningKey::Jwk {
+            jwk,
+            generation: cached.generation,
+        });
         (key.is_some() || age < REFRESH_INTERVAL_MS).then_some(key)
     });
     if let Some(key) = cached {
@@ -259,12 +277,16 @@ async fn find_key(issuer: &str, kid: &str) -> Result<Option<Value>> {
     let bytes = bounded(response.stream()?, 64 * 1024).await?;
     let set: KeySet =
         serde_json::from_slice(&bytes).map_err(|_| error("Invalid Access signing keys"))?;
-    let key = set.find(kid);
+    let generation = GENERATION.get() + 1;
+    GENERATION.set(generation);
+    let key = set.find(kid).map(|jwk| SigningKey::Jwk { jwk, generation });
     KEYS.with_borrow_mut(|cache| {
         *cache = Some(CachedKeys {
             issuer: issuer.into(),
             fetched_at: Date::now(),
+            generation,
             set,
+            imported: HashMap::new(),
         });
     });
     Ok(key)
@@ -309,13 +331,35 @@ async fn verify(config: &Config, token: &str) -> bool {
             return false;
         }
     };
+    let key = match key {
+        SigningKey::Imported(key) => key,
+        SigningKey::Jwk { jwk, generation } => match import_key(&jwk).await {
+            Ok(key) => {
+                remember_key(&config.issuer, generation, &header.kid, &key);
+                key
+            }
+            Err(_) => return false,
+        },
+    };
     rsa_verify(&key, message.as_bytes(), &signature)
         .await
         .unwrap_or(false)
         && claims.valid(config)
 }
 
-async fn rsa_verify(key: &Value, message: &[u8], signature: &[u8]) -> Result<bool> {
+/// Keeps an imported key only while the key set it came from is still current.
+fn remember_key(issuer: &str, generation: u64, kid: &str, key: &CryptoKey) {
+    KEYS.with_borrow_mut(|cached| {
+        if let Some(cached) = cached
+            .as_mut()
+            .filter(|cached| cached.issuer == issuer && cached.generation == generation)
+        {
+            cached.imported.insert(kid.into(), key.clone());
+        }
+    });
+}
+
+async fn import_key(key: &Value) -> Result<CryptoKey> {
     let global: WorkerGlobalScope = js_sys::global().unchecked_into();
     let subtle = global.crypto()?.subtle();
     let serializer = serde_wasm_bindgen::Serializer::json_compatible();
@@ -324,12 +368,18 @@ async fn rsa_verify(key: &Value, message: &[u8], signature: &[u8]) -> Result<boo
         .serialize(&serializer)?
         .unchecked_into();
     let usages = Array::of1(&JsValue::from_str("verify"));
-    let key: CryptoKey =
+    Ok(
         JsFuture::from(subtle.import_key_with_object("jwk", &key, &algorithm, false, &usages)?)
             .await?
-            .unchecked_into();
+            .unchecked_into(),
+    )
+}
+
+async fn rsa_verify(key: &CryptoKey, message: &[u8], signature: &[u8]) -> Result<bool> {
+    let global: WorkerGlobalScope = js_sys::global().unchecked_into();
+    let subtle = global.crypto()?.subtle();
     let verified = JsFuture::from(
-        subtle.verify_with_str_and_u8_array_and_u8_array(RSA, &key, signature, message)?,
+        subtle.verify_with_str_and_u8_array_and_u8_array(RSA, key, signature, message)?,
     )
     .await?;
     Ok(verified.as_bool() == Some(true))
