@@ -9,8 +9,10 @@ const MAX_COMMAND_BYTES: usize = 512;
 const MAX_STATUS_BYTES: usize = 512;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PIPELINE: usize = 16;
-/// Initial body capacity, about one typical article, so framing rarely reallocates.
-const ARTICLE_RESERVE: usize = 2 * 1024 * 1024;
+/// Initial body capacity, enough for a typical article without reallocation.
+const ARTICLE_RESERVE: usize = 1024 * 1024;
+/// Compact short replies before the pipeline holds them alongside other bodies.
+const COMPACT_ARTICLE_BYTES: usize = 512 * 1024;
 /// Socket read buffer. Larger reads let most article lines frame without awaiting.
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -318,7 +320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             // across reads takes the general path below.
             if let Some(done) = self.buffered_lines(&mut article, limit)? {
                 if done {
-                    return Ok(article);
+                    break;
                 }
             }
             // CRLF and an optional dot-stuffing byte are part of the wire frame.
@@ -327,7 +329,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 return Err(Error::ArticleTooLarge);
             }
             if line == b"." {
-                return Ok(article);
+                break;
             }
             let content = match line.as_slice() {
                 [b'.', b'.', ..] => &line[1..],
@@ -340,6 +342,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             article.extend_from_slice(content);
             article.extend_from_slice(b"\r\n");
         }
+        if article.len() <= COMPACT_ARTICLE_BYTES {
+            article.shrink_to_fit();
+        }
+        Ok(article)
     }
 
     /// Appends each complete buffered line of an article body, applying the same limits and
@@ -593,6 +599,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retains_at_most_eight_mib_for_a_full_batch_of_small_bodies() {
+        const BODY_BYTES: usize = 128 * 1024;
+        let contents: Vec<_> = (0..MAX_PIPELINE)
+            .map(|index| {
+                let mut line = [b'a' + index as u8; 128];
+                line[126..].copy_from_slice(b"\r\n");
+                line.repeat(BODY_BYTES / line.len())
+            })
+            .collect();
+        let ids: Vec<_> = (0..MAX_PIPELINE)
+            .map(|index| format!("<{index}>"))
+            .collect();
+        let requests: Vec<_> = ids.iter().map(|id| Request::Body(id)).collect();
+        let commands: String = ids.iter().map(|id| format!("BODY {id}\r\n")).collect();
+        let (stream, mut peer) = duplex(READ_BUFFER);
+        let server = async {
+            open(&mut peer).await;
+            expect(&mut peer, commands.as_bytes()).await;
+            for body in &contents {
+                peer.write_all(b"222 body\r\n").await.unwrap();
+                peer.write_all(body).await.unwrap();
+                peer.write_all(b".\r\n").await.unwrap();
+            }
+        };
+        let client = async {
+            let limits = Limits::new(MAX_PIPELINE, MAX_BATCH_BYTES / MAX_PIPELINE).unwrap();
+            let mut client = Client::connect(stream, None, limits).await.unwrap();
+            client.pipeline(&requests).await.unwrap()
+        };
+        let (_, replies) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(replies.len(), MAX_PIPELINE);
+        let mut capacity = 0;
+        for (reply, expected) in replies.into_iter().zip(contents) {
+            let Response::Body(body) = reply.unwrap() else {
+                panic!("expected BODY reply");
+            };
+            assert_eq!(body, expected);
+            capacity += body.capacity();
+        }
+        assert!(capacity <= 8 * 1024 * 1024, "retained {capacity} bytes");
+    }
+
+    #[tokio::test]
     async fn drops_session_on_size_framing_or_eof_errors() {
         for (reply, expected) in [
             (&b"222 ok\r\nbody\r\n.\r\n"[..], Error::ArticleTooLarge),
@@ -675,6 +728,9 @@ mod tests {
         let task = tokio::spawn(async move {
             open(&mut peer).await;
             expect(&mut peer, b"BODY <a>\r\n").await;
+            // Exceed the duplex buffer so the client has started framing the body.
+            peer.write_all(b"222 body\r\n").await.unwrap();
+            peer.write_all(&[b'x'; 256]).await.unwrap();
             seen.send(()).unwrap();
             let mut bytes = [0];
             assert_eq!(peer.read(&mut bytes).await.unwrap(), 0);
