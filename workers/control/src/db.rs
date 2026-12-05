@@ -165,6 +165,13 @@ const QUEUE_CONTROLS: &str = "SELECT (SELECT sealed FROM configuration WHERE id 
         WHERE id = 1 AND paused = 1 AND pause_until > unixepoch()) AS pause_until,
     (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit";
 
+const HISTORY_TOTALS: &str = "SELECT
+    coalesce(sum(iif(finished >= unixepoch() - 86400, CAST(done_bytes AS REAL), 0)), 0) AS day,
+    coalesce(sum(iif(finished >= unixepoch() - 604800, CAST(done_bytes AS REAL), 0)), 0) AS week,
+    coalesce(sum(iif(finished >= unixepoch() - 2592000, CAST(done_bytes AS REAL), 0)), 0) AS month,
+    coalesce(sum(CAST(done_bytes AS REAL)), 0) AS total
+ FROM jobs WHERE state = 'completed' AND finished IS NOT NULL";
+
 const QUEUE_STATS: &str = "coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes,
     coalesce(sum(CAST(bytes - done_bytes AS REAL)), 0) AS left,
     coalesce(max(CASE WHEN running = 1 AND state = 'active' AND rate_updated_ms >= ?2
@@ -711,32 +718,43 @@ impl Db {
         })
     }
 
-    pub async fn history_page(&self, page: [D1PreparedStatement; 2]) -> Result<HistoryPage> {
-        let [list, count] = page;
-        let totals = self.prepare(
-            "SELECT
-                coalesce(sum(iif(finished >= unixepoch() - 86400, CAST(done_bytes AS REAL), 0)), 0) AS day,
-                coalesce(sum(iif(finished >= unixepoch() - 604800, CAST(done_bytes AS REAL), 0)), 0) AS week,
-                coalesce(sum(iif(finished >= unixepoch() - 2592000, CAST(done_bytes AS REAL), 0)), 0) AS month,
-                coalesce(sum(CAST(done_bytes AS REAL)), 0) AS total
-             FROM jobs WHERE state = 'completed' AND finished IS NOT NULL",
-        );
-        let batch = self
-            .0
-            .batch(vec![list, count, self.prepare(QUEUE_CONTROLS), totals]);
+    pub fn history_page_statements(
+        &self,
+        [list, count]: [D1PreparedStatement; 2],
+        gate: Option<&QueueReadGate>,
+    ) -> Result<Vec<D1PreparedStatement>> {
+        Ok(vec![
+            list,
+            count,
+            self.read_statement(QUEUE_CONTROLS, &[], gate)?,
+            self.read_statement(HISTORY_TOTALS, &[], gate)?,
+        ])
+    }
+
+    pub async fn history_page(&self, statements: Vec<D1PreparedStatement>) -> Result<HistoryPage> {
+        let batch = self.0.batch(statements);
         let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
+        Self::history_page_from_results(results.into_iter())
+    }
+
+    pub fn history_page_from_results(
+        mut results: impl Iterator<Item = D1Result>,
+    ) -> Result<HistoryPage> {
         let missing = || crate::error("missing history result");
-        let [list, count, controls, totals] =
-            <[worker::D1Result; 4]>::try_from(results).map_err(|_| missing())?;
+        let mut next = || results.next().ok_or_else(missing);
+        let slots = next()?.results()?;
+        let total = next()?
+            .results::<JobCount>()?
+            .pop()
+            .ok_or_else(missing)?
+            .total;
+        let controls = next()?.results()?.pop().ok_or_else(missing)?;
+        let totals = next()?.results()?.pop().ok_or_else(missing)?;
         Ok(HistoryPage {
-            slots: list.results()?,
-            total: count
-                .results::<JobCount>()?
-                .pop()
-                .ok_or_else(missing)?
-                .total,
-            controls: controls.results()?.pop().ok_or_else(missing)?,
-            totals: totals.results()?.pop().ok_or_else(missing)?,
+            slots,
+            total,
+            controls,
+            totals,
         })
     }
 

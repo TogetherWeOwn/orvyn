@@ -68,7 +68,7 @@ fn bootstrap(env: &Env) -> Option<String> {
     (!raw.trim().is_empty()).then(|| digest(&raw))
 }
 
-/// Skip queue reads for a non-reader key. The API still authorizes the request
+/// Skip queue and history reads for a non-reader key. The API still authorizes the request
 /// with `Keys::identify` and the Access role before using any batch results.
 pub(crate) struct QueueReadGate {
     supplied: String,
@@ -137,12 +137,12 @@ impl Keys {
         Ok((Self::from_records(env, keys.results()?), sealed))
     }
 
-    pub(crate) async fn load_with_queue(
+    pub(crate) async fn load_with_page(
         env: &Env,
         db: &Db,
-        queue: Vec<D1PreparedStatement>,
+        page: Vec<D1PreparedStatement>,
     ) -> Result<(Self, std::vec::IntoIter<D1Result>)> {
-        let statements = std::iter::once(Self::statement(db)).chain(queue).collect();
+        let statements = std::iter::once(Self::statement(db)).chain(page).collect();
         let mut results = db.0.batch(statements).await?.into_iter();
         let keys = results
             .next()

@@ -19,7 +19,7 @@ use crate::{
     config::{self, Bandwidth, DashboardPreferences, Settings},
     coordinator::{self, Command, NewJob, ID_PREFIX},
     credentials::{Credential, Keys, QueueReadGate},
-    db::{Db, Job, JobFilters, QueuePage, QueueSort, QueueStats},
+    db::{Db, HistoryPage, Job, JobFilters, QueuePage, QueueSort, QueueStats},
     diagnostics,
     download::{self, ProviderAction},
     error, integrations,
@@ -234,33 +234,36 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let media_client = method == Method::Get && path == "/api/media-client";
     let role = access.role();
     let required = permissions::required(method.clone(), path, &params);
-    let queue_read = match (
+    // Queue and history listings read the page in the credential batch.
+    let page_read = match (
         path,
         &method,
         arg(&params, "mode"),
         arg(&params, "name"),
         supplied,
     ) {
-        ("/api", Method::Get | Method::Post, "queue", "", Some(key))
+        ("/api", Method::Get | Method::Post, mode @ ("queue" | "history"), "", Some(key))
             if permissions::permits(role, Credential::Full, required) && key.len() <= 1024 =>
         {
-            JobQuery::parse(&params, 500).ok().map(|query| (key, query))
+            JobQuery::parse(&params, 500)
+                .ok()
+                .map(|query| (key, query, mode == "history"))
         }
         _ => None,
     };
-    let mut queue_snapshot = None;
+    let mut page_snapshot = None;
     let (keys, sealed) = if upload || media_client {
         route_io(Binding::D1, Keys::load_with_settings(env, &db)).await?
-    } else if let Some((key, query)) = queue_read {
+    } else if let Some((key, query, history)) = page_read {
         let gate = QueueReadGate::new(env, key);
         let result = async {
-            let statements = query.queue_statements(&db, Some(&gate))?;
-            route_io(Binding::D1, Keys::load_with_queue(env, &db, statements)).await
+            let statements = query.page_statements(&db, history, Some(&gate))?;
+            route_io(Binding::D1, Keys::load_with_page(env, &db, statements)).await
         }
         .await;
         match result {
             Ok((keys, results)) => {
-                queue_snapshot = Some((query, results));
+                page_snapshot = Some((query, history, results));
                 (keys, None)
             }
             // An error in the page read must not take precedence over a 401 or 403.
@@ -327,9 +330,14 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
         .await
     } else if media_client {
         media_client_mapping(env, base, sealed)
-    } else if let Some((query, results)) = queue_snapshot {
-        Db::queue_page_from_results(results, query.filters.has_conditions())
-            .and_then(|page| queue_response(env, &query, page))
+    } else if let Some((query, history, results)) = page_snapshot {
+        if history {
+            Db::history_page_from_results(results)
+                .and_then(|page| history_response(env, &params, page))
+        } else {
+            Db::queue_page_from_results(results, query.filters.has_conditions())
+                .and_then(|page| queue_response(env, &query, page))
+        }
     } else if path == "/api" {
         compatible(req, env, context, params).await
     } else {
@@ -2108,11 +2116,28 @@ impl JobQuery {
         )
     }
 
-    fn history_statements(&self, db: &Db) -> Result<[worker::D1PreparedStatement; 2]> {
+    fn history_statements(
+        &self,
+        db: &Db,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<[worker::D1PreparedStatement; 2]> {
         Ok([
-            self.list_statement(db, true, None)?,
-            db.count_statement(true, &self.filters, None)?,
+            self.list_statement(db, true, gate)?,
+            db.count_statement(true, &self.filters, gate)?,
         ])
+    }
+
+    fn page_statements(
+        &self,
+        db: &Db,
+        history: bool,
+        gate: Option<&QueueReadGate>,
+    ) -> Result<Vec<worker::D1PreparedStatement>> {
+        if history {
+            db.history_page_statements(self.history_statements(db, gate)?, gate)
+        } else {
+            self.queue_statements(db, gate)
+        }
     }
 
     fn queue_statements(
@@ -2148,7 +2173,7 @@ async fn jobs(
         .dashboard(
             queue.list_statement(db, false, None)?,
             &queue.filters,
-            history.history_statements(db)?,
+            history.history_statements(db, None)?,
         )
         .await?;
     let settings = config::decode(env, view.sealed)?;
@@ -2194,26 +2219,10 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         Err(message) => return failure(message, 400),
     };
     if history {
-        let page = db.history_page(query.history_statements(db)?).await?;
-        let slots: Vec<_> = page.slots.iter().map(history_slot).collect();
-        let paused = page.controls.paused == Some(1)
-            || config::decode(env, page.controls.sealed)?
-                .bandwidth(page.controls.speed_limit, meter::now())
-                .paused;
-        let (total, totals) = (page.total, page.totals);
-        let revision =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&(&slots, total))?));
-        let slots = if arg(params, "last_history_update") == revision {
-            Vec::new()
-        } else {
-            slots
-        };
-        return Response::from_json(&json!({"history": {
-            "slots": slots, "paused": paused, "noofslots": total,
-            "day_size": mib(totals.day), "week_size": mib(totals.week),
-            "month_size": mib(totals.month), "total_size": mib(totals.total),
-            "last_history_update": revision,
-        }}));
+        let page = db
+            .history_page(query.page_statements(db, true, None)?)
+            .await?;
+        return history_response(env, params, page);
     }
     let page = db
         .queue_page(
@@ -2222,6 +2231,27 @@ async fn list(env: &Env, db: &Db, params: &Params, history: bool) -> Result<Resp
         )
         .await?;
     queue_response(env, &query, page)
+}
+
+fn history_response(env: &Env, params: &Params, page: HistoryPage) -> Result<Response> {
+    let slots: Vec<_> = page.slots.iter().map(history_slot).collect();
+    let paused = page.controls.paused == Some(1)
+        || config::decode_cached(env, "live", page.controls.sealed)?
+            .bandwidth(page.controls.speed_limit, meter::now())
+            .paused;
+    let (total, totals) = (page.total, page.totals);
+    let revision = URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&(&slots, total))?));
+    let slots = if arg(params, "last_history_update") == revision {
+        Vec::new()
+    } else {
+        slots
+    };
+    Response::from_json(&json!({"history": {
+        "slots": slots, "paused": paused, "noofslots": total,
+        "day_size": mib(totals.day), "week_size": mib(totals.week),
+        "month_size": mib(totals.month), "total_size": mib(totals.total),
+        "last_history_update": revision,
+    }}))
 }
 
 fn queue_response(env: &Env, query: &JobQuery, page: QueuePage) -> Result<Response> {
