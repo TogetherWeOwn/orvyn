@@ -60,14 +60,15 @@ const CONTROL_REFRESH_MS: u64 = 5_000;
 /// Minimum interval between download rate samples for one job. The queue
 /// treats a sample as current for 10 seconds.
 const RATE_SAMPLE_MS: u64 = 3_000;
-/// Per-server counters are added up in the isolate and written at most this often,
-/// and whenever a file finishes downloading.
+/// Per-server counters are added up in the isolate and written once they are this old,
+/// when a file fails or is cancelled, and when their step ends.
 const STATS_FLUSH_MS: u64 = 15_000;
 
 #[derive(Default)]
 struct PendingStats {
     servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
-    flushed_at: u64,
+    /// When the oldest unwritten counter was added.
+    since: u64,
 }
 
 thread_local! {
@@ -78,6 +79,9 @@ thread_local! {
 
 fn add_stats(server: &config::Server, counters: &ServerCounters) {
     PENDING_STATS.with_borrow_mut(|pending| {
+        if pending.servers.is_empty() {
+            pending.since = worker::Date::now().as_millis();
+        }
         pending
             .servers
             .entry((server.host_key(), server.port))
@@ -87,16 +91,15 @@ fn add_stats(server: &config::Server, counters: &ServerCounters) {
 }
 
 /// Writes the counters added up in this isolate. Unless `force` is set, it only
-/// writes once `STATS_FLUSH_MS` has passed since the last write.
+/// writes once the oldest of them is `STATS_FLUSH_MS` old.
 pub(crate) async fn flush_stats(db: &Db, force: bool) {
     let now = worker::Date::now().as_millis();
     let servers = PENDING_STATS.with_borrow_mut(|pending| {
         if pending.servers.is_empty()
-            || (!force && now.saturating_sub(pending.flushed_at) < STATS_FLUSH_MS)
+            || (!force && now.saturating_sub(pending.since) < STATS_FLUSH_MS)
         {
             return BTreeMap::new();
         }
-        pending.flushed_at = now;
         std::mem::take(&mut pending.servers)
     });
     if servers.is_empty() {
@@ -104,8 +107,9 @@ pub(crate) async fn flush_stats(db: &Db, force: bool) {
     }
     if db.add_server_stats(&servers).await.is_err() {
         observability::note("server_counters_write_failed");
-        // Keep the counts for the next write.
+        // Keep the counts for the next write, which is due after another interval.
         PENDING_STATS.with_borrow_mut(|pending| {
+            pending.since = now;
             for (key, totals) in servers {
                 pending.servers.entry(key).or_default().merge(&totals);
             }
@@ -2362,8 +2366,9 @@ impl FileStream<'_> {
         let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
         let appended = self.append(&mut body, &mut crc, more_parts).await;
-        // A finished, failed or cancelled file writes its counters now.
-        flush_stats(self.source.db, !matches!(appended, Ok(false))).await;
+        // A failed or cancelled file writes its counters now. A finished file leaves
+        // them to the write at the end of its step.
+        flush_stats(self.source.db, appended.is_err()).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
         Ok((body, done, crc))
     }

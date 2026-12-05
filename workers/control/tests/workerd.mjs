@@ -12,7 +12,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "step-stats"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -588,13 +588,18 @@ async function articles(request) {
     articleFailures += 1;
   }
   const payloads = segments.flatMap((part) => part ? [part[1]] : []);
+  const wireBytes = payloads.reduce((sum, part) => sum + part.length, 0);
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
       name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
     } : null),
-    wire_bytes: payloads.reduce((sum, part) => sum + part.length, 0),
+    wire_bytes: wireBytes,
     wire_ms: 1,
     errors,
+    // Only the step counter fixture reports provider counters, which other fixtures read back.
+    ...(ids.every((id) => id.startsWith("<step-stats-")) ? {
+      counters: { bytes: wireBytes, articles_ok: payloads.length, articles_missing: 0, errors: 0 },
+    } : {}),
   }));
   const length = Buffer.alloc(4);
   length.writeUInt32LE(header.length);
@@ -1566,6 +1571,8 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         // Article batch bodies arrive through BYOB reads, which production enables by var.
         BYOB_READS: shard === "raw" ? process.env.NZB_RAW_BYOB ?? "1" : "1",
+        // One lane downloads every small file of a grouped step in a single invocation.
+        ...(shard === "step-stats" ? { DOWNLOAD_LANES: "1" } : {}),
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
         ...composeBindings,
       },
@@ -5874,6 +5881,30 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   process.stdout.write("Provider quota, counters, TLS and same-tier routing fixtures passed\n");
 }
 
+async function stepStatsSmoke(db) {
+  await fixtureSettings();
+  const files = Array.from({ length: 16 }, (_, position) => {
+    const article = `step-stats-${position}`;
+    parts.set(`<${article}>`, [`step-${String(position).padStart(2, "0")}.bin`, Buffer.alloc(1_000 + position, 0x61 + position)]);
+    return article;
+  });
+  await db.batch([
+    db.prepare("CREATE TABLE fixture_stats_writes (host TEXT NOT NULL)"),
+    ...["INSERT", "UPDATE"].map((event) => db.prepare(`CREATE TRIGGER fixture_stats_${event.toLowerCase()}
+      AFTER ${event} ON server_stats BEGIN INSERT INTO fixture_stats_writes VALUES (new.host); END`)),
+  ]);
+  const id = await add("Step stats", files, 0, "", { pp: "0" });
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  // The step writes its counters once, after all of its files, with the same totals.
+  assert.deepEqual((await db.prepare("SELECT host FROM fixture_stats_writes").all()).results,
+    [{ host: "news.example.net" }]);
+  assert.deepEqual(await db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").all()
+    .then(({ results }) => results), [{ bytes: 16_120, articles_ok: 16, articles_missing: 0, errors: 0 }]);
+  await db.batch(["fixture_stats_insert", "fixture_stats_update"].map((name) => db.prepare(`DROP TRIGGER ${name}`)));
+  process.stdout.write("Grouped step counters written once\n");
+}
+
 try {
   const db = await mf.getD1Database("DB", "control");
   await migrate(db);
@@ -5896,6 +5927,7 @@ try {
   if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
   if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
+  if (shard === "step-stats") await stepStatsSmoke(db);
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {

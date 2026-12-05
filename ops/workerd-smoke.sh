@@ -41,7 +41,7 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
   if [[ "$1" == all ]]; then
     exec node "$test" "$wrangler"
   fi
-  shards=(queue archives operations)
+  shards=(queue archives operations step-stats)
   pids=()
   for shard in "${shards[@]}"; do
     node "$test" "$wrangler" "$shard" &
