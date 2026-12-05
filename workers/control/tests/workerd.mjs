@@ -511,6 +511,7 @@ async function articles(request) {
   if (server === 1 && ids.includes("<policy-retry-limit>")) return new Response("Temporary provider failure", { status: 502 });
   const segments = ids.map((id) => {
     if ((id === "<retry>" && !retryArticleAvailable) || (server === 0 && id === "<policy-cooldown-15>")) return null;
+    if ((server === 0 && id === "<partial-peers-0>") || (server === 1 && id === "<partial-peers-8>")) return null;
     return segment(id);
   });
   const errors = [];
@@ -1727,6 +1728,50 @@ async function assertBulkPriority(db) {
       db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1"),
     ]);
   }
+}
+
+async function checkProviderTiers(bucket, settings) {
+  const servers = Array.from({ length: 8 }, (_, tier) => ({
+    ...(settings.servers[tier] ?? {
+      host: `tier-${tier}.example.net`, port: 563, transport: { mode: "direct_tls" },
+    }),
+    tier, enabled: true, connections: 1,
+  }));
+  const save = (config) => api("/api/settings", { method: "PUT", body: JSON.stringify(config) });
+  const checkJob = async (name, prefix, expectedCalls) => {
+    const body = Buffer.from(Array.from({ length: 16 }, (_, position) => position));
+    const segments = [...body].map((position) => {
+      const id = `${prefix}-${position}`;
+      parts.set(`<${id}>`, [`${prefix}.bin`, body.subarray(position, position + 1), position, body.length]);
+      return `<segment bytes="1" number="${position + 1}">${id}</segment>`;
+    }).join("");
+    const nzb = `<nzb><file poster="fixture" date="1" subject='"${prefix}.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments}</segments></file></nzb>`;
+    const job = await addIndex(name, nzb, 0, { pp: "0" });
+    const result = await finished(job);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const actualCalls = calls.filter(([id]) => id.startsWith(`<${prefix}-`));
+    assert.deepEqual(actualCalls.sort(), expectedCalls.sort());
+    const output = await bucket.get(`tv/${name}-${job}/${prefix}.bin`);
+    const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    assert.equal(hash(Buffer.from(await output.arrayBuffer())), hash(body));
+    await arr("history", { name: "delete", value: job, del_files: 1 });
+  };
+  const firstWave = (prefix, provider) => Array.from({ length: 16 }, (_, position) =>
+    [`<${prefix}-${position}>`, provider(position)]);
+  const download = { ...settings.download, preflight: false, parallel_peers: true };
+  try {
+    await save({ ...settings, servers, download });
+    await checkJob("Resolved tiers", "resolved-tiers", firstWave("resolved-tiers", () => 0));
+    servers[1].tier = 0;
+    await save({ ...settings, servers, download });
+    await checkJob("Partial peers", "partial-peers", [
+      ...firstWave("partial-peers", (position) => position < 8 ? 0 : 1),
+      ["<partial-peers-0>", 1], ["<partial-peers-8>", 0],
+    ]);
+  } finally {
+    await save(settings);
+  }
+  console.log("Eight provider tiers and partial peer fallback passed");
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
@@ -3205,6 +3250,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   settings.output.fast_fail = true;
 
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await checkProviderTiers(bucket, settings);
   const defaultProviderPolicy = structuredClone(settings.servers[1].policy);
   for (const [id, patch, firstProvider, state] of [
     ["policy-aged", { retention_days: 1 }, 0, "Completed"],

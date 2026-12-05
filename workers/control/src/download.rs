@@ -1947,13 +1947,18 @@ impl ArticleSource<'_> {
         progress: u64,
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
+        // Keep the unresolved count alongside the articles across quota rechecks.
+        let mut remaining = articles.len();
         let mut rechecked_open_quota = false;
         loop {
-            let (errors, quota) = self.fetch_waves(segments, progress, &mut articles).await?;
-            if !articles
-                .iter()
-                .zip(errors)
-                .any(|(article, failed)| article.is_none() && failed)
+            let (errors, quota) = self
+                .fetch_waves(segments, progress, &mut articles, &mut remaining)
+                .await?;
+            if remaining == 0
+                || !articles
+                    .iter()
+                    .zip(errors)
+                    .any(|(article, failed)| article.is_none() && failed)
             {
                 return Ok(articles.into());
             }
@@ -1982,6 +1987,7 @@ impl ArticleSource<'_> {
         segments: &[NzbSegment],
         progress: u64,
         articles: &mut [Option<Fetched>],
+        remaining: &mut usize,
     ) -> nzb_storage::Result<(Vec<bool>, bool)> {
         let mut errors = vec![false; segments.len()];
         let mut quota = false;
@@ -1990,8 +1996,11 @@ impl ArticleSource<'_> {
         let mut attempted = vec![0u8; segments.len()];
         let mut blocked_peers = [false; config::MAX_SERVERS];
         for peers in tiers.chunk_by(|(_, a), (_, b)| a.tier == b.tier) {
+            if *remaining == 0 {
+                break;
+            }
             if self.policy.parallel_peers && peers.len() > 1 {
-                quota |= self
+                let (peer_quota, received) = self
                     .fetch_peers(
                         peers,
                         segments,
@@ -2002,8 +2011,13 @@ impl ArticleSource<'_> {
                         &mut blocked_peers,
                     )
                     .await?;
+                quota |= peer_quota;
+                *remaining -= received;
             }
             for &(index, server) in peers {
+                if *remaining == 0 {
+                    break;
+                }
                 if blocked_peers[index] {
                     continue;
                 }
@@ -2039,7 +2053,10 @@ impl ArticleSource<'_> {
                     quota |= response.quota;
                     for (&position, reply) in wave.iter().zip(response.replies) {
                         match reply {
-                            Reply::Received(article) => articles[position] = Some(article),
+                            Reply::Received(article) => {
+                                articles[position] = Some(article);
+                                *remaining -= 1;
+                            }
                             Reply::Missing => {}
                             Reply::Error => errors[position] = true,
                         }
@@ -2084,8 +2101,9 @@ impl ArticleSource<'_> {
         errors: &mut [bool],
         attempted: &mut [u8],
         blocked: &mut [bool; config::MAX_SERVERS],
-    ) -> nzb_storage::Result<bool> {
+    ) -> nzb_storage::Result<(bool, usize)> {
         let mut quota = false;
+        let mut received = 0;
         let pending: Vec<_> = articles
             .iter()
             .enumerate()
@@ -2140,7 +2158,10 @@ impl ArticleSource<'_> {
                 for (&position, reply) in positions.iter().zip(response.replies) {
                     attempted[position] |= 1 << index;
                     match reply {
-                        Reply::Received(article) => articles[position] = Some(article),
+                        Reply::Received(article) => {
+                            articles[position] = Some(article);
+                            received += 1;
+                        }
                         Reply::Missing => {}
                         Reply::Error => errors[position] = true,
                     }
@@ -2172,7 +2193,7 @@ impl ArticleSource<'_> {
                 return Err(download_error("a required provider is unavailable"));
             }
         }
-        Ok(quota)
+        Ok((quota, received))
     }
 
     async fn throttle(
