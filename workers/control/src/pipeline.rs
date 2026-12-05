@@ -763,6 +763,10 @@ impl Pipeline {
             let mut receipt = StepReceipt::default();
             let mut open = request.open.clone();
             let part_size = nzb_storage::PART_SIZE as u64;
+            // A step never writes the progress row of a file before it starts that file.
+            let mut checkpoints = self
+                .stored_checkpoints(context, request.files.iter().map(|&(index, ..)| index))
+                .await?;
             for &(index, prior, bytes) in &request.files {
                 let remaining = budget.saturating_sub(used);
                 if used > 0 && remaining < part_size {
@@ -771,7 +775,11 @@ impl Pipeline {
                     break;
                 }
                 let scope = format!("{}-d{index}", self.id);
-                let stored = self.stored_checkpoint(context, index).await?;
+                let stored = checkpoints
+                    .iter()
+                    .position(|(number, _)| *number == index)
+                    .map(|at| checkpoints.swap_remove(at).1)
+                    .unwrap_or_default();
                 if open.as_ref().is_none_or(|file| file.index != index) {
                     if let Some((artifact, received)) =
                         self.adopt_committed(context, &scope, &stored).await?
@@ -900,40 +908,62 @@ impl Pipeline {
         .await
     }
 
-    /// Reads the file's progress row for this attempt: its download checkpoint and, once the
-    /// file is committed, its name and completeness.
-    async fn stored_checkpoint(&self, context: &Phase<'_>, number: usize) -> Result<StoredFile> {
+    /// Reads the progress rows of the step's files for this attempt in one query: each file's
+    /// download checkpoint and, once the file is committed, its name and completeness. Files
+    /// without a row are absent from the list.
+    async fn stored_checkpoints(
+        &self,
+        context: &Phase<'_>,
+        numbers: impl Iterator<Item = usize>,
+    ) -> Result<Vec<(usize, StoredFile)>> {
         #[derive(Deserialize)]
         struct Row {
+            file_id: usize,
             download_checkpoint: Option<String>,
             name: Option<String>,
             complete: Option<u8>,
             done_bytes: Option<u64>,
         }
-        let row: Option<Row> = context.db.sql(
-            "SELECT job_file_progress.download_checkpoint, job_file_progress.name,
-               job_file_progress.complete, job_file_progress.done_bytes
+        let numbers: Vec<usize> = numbers.collect();
+        if numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = numbers
+            .iter()
+            .map(|&number| context.file_id(number).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = context.db.sql(
+            "SELECT job_file_progress.file_id, job_file_progress.download_checkpoint,
+               job_file_progress.name, job_file_progress.complete, job_file_progress.done_bytes
              FROM job_file_progress
              JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
-             WHERE job_id = ?1 AND file_id = ?2",
-            &[self.id.as_str().into(), (context.file_id(number) as u32).into()],
-        )?.first(None).await?;
-        let Some(row) = row else {
-            return Ok(StoredFile::default());
-        };
-        Ok(StoredFile {
-            checkpoint: row
-                .download_checkpoint
-                .as_deref()
-                .map(serde_json::from_str::<DownloadCheckpoint<'_>>)
-                .transpose()?
-                .map(DownloadCheckpoint::into_owned),
-            committed: row.complete.map(|complete| Adopted {
-                name: row.name.unwrap_or_default(),
-                complete: complete == 1,
-                received: row.done_bytes.unwrap_or_default(),
-            }),
-        })
+             WHERE job_id = ?1 AND file_id IN (SELECT value FROM json_each(?2))",
+            &[self.id.as_str().into(), format!("[{ids}]").as_str().into()],
+        )?.all().await?.results::<Row>()?;
+        let mut stored = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(&number) = numbers.iter().find(|&&n| context.file_id(n) == row.file_id) else {
+                continue;
+            };
+            stored.push((
+                number,
+                StoredFile {
+                    checkpoint: row
+                        .download_checkpoint
+                        .as_deref()
+                        .map(serde_json::from_str::<DownloadCheckpoint<'_>>)
+                        .transpose()?
+                        .map(DownloadCheckpoint::into_owned),
+                    committed: row.complete.map(|complete| Adopted {
+                        name: row.name.unwrap_or_default(),
+                        complete: complete == 1,
+                        received: row.done_bytes.unwrap_or_default(),
+                    }),
+                },
+            ));
+        }
+        Ok(stored)
     }
 
     /// A file committed by an earlier pipeline version, which cleared its checkpoint at commit.
