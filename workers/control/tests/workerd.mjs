@@ -545,6 +545,7 @@ const indexerKey = randomBytes(24).toString("base64");
 const indexerPath = `/indexer-path-${randomBytes(12).toString("hex")}`;
 const emptyIndexerQuery = "Fixture Empty Search Title";
 const providerRequests = [];
+const deliveryCases = new Map();
 let retryOperator = true;
 const providerHosts = [
   "mail-notify.example.net", "api.prowlapp.com", "api.pushover.net", "api.pushbullet.com", "service-hooks.example.net",
@@ -726,6 +727,9 @@ async function outbound(request) {
       access: request.headers.get("access-token"), signature: request.headers.get("x-webhook-signature"),
       id: request.headers.get("idempotency-key"),
     });
+    if (url.hostname === "service-hooks.example.net" && deliveryCases.has(payload.message)) {
+      return deliveryCases.get(payload.message)();
+    }
     if (url.hostname === "service-hooks.example.net" && payload.event === "other" && !payload.test) {
       if (retryOperator || payload.message === "Retired destination retry") {
         retryOperator = false;
@@ -1252,6 +1256,24 @@ let secretLogged = false;
 let dashboardAssetBindingFailed = false;
 const rumToken = "0".repeat(31) + "f";
 const egressBinding = { name: "egress", entrypoint: "Egress" };
+const egressModules = [
+  {
+    type: "ESModule", path: fileURLToPath(new URL("fixture-entry.mjs", egress)), contents: `
+import { Egress as BaseEgress } from "./entry.mjs";
+export class Egress extends BaseEgress {
+  async send(request) {
+    const response = await super.send(request);
+    // Miniflare translates thrown outbound service callbacks into HTTP 500 responses.
+    if (new URL(request.url).pathname === "/fixture-transport-failure") {
+      throw new Error("fixture-transport-exception");
+    }
+    return response;
+  }
+}
+`,
+  },
+  ...await modules(egress, "entry.mjs"),
+];
 const mf = new Miniflare(convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
@@ -1346,7 +1368,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     },
     {
       name: "egress", compatibilityDate: "2026-04-01",
-      modules: await modules(egress, "entry.mjs"),
+      modules: egressModules,
       workerLoaders: { TRANSPORT: {} },
       outboundService: outbound,
     },
@@ -4543,6 +4565,68 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     notificationSettings.retain_completed_nzbs = true;
     const providerKey = randomBytes(23).toString("base64url");
     const webhookKey = randomBytes(29).toString("base64url");
+    const event = (body) => api("/api/notifications/event", { method: "POST", body: JSON.stringify(body) });
+    const deliveryLogs = () => observations.filter((line) => line.includes("event: 'service_notification_delivery'"));
+    const isolatedTarget = {
+      name: "fixture-delivery", kind: "webhook", enabled: true, events: { other: 0 },
+      url: "https://service-hooks.example.net/events?recipient=fixture-recipient-id", secret: webhookKey,
+    };
+    logCanaries.push(isolatedTarget.name, isolatedTarget.url, "fixture-recipient-id", providerKey, webhookKey);
+    const configure = (enabled, url = isolatedTarget.url) => api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ ...inputConfig, notifications: [{ ...isolatedTarget, enabled, url }] }),
+    });
+    for (const [outcome, status, reply] of [
+      ["accepted", 204, () => new Response(null, { status: 204 })],
+      ["rejected_response", 503, () => new Response("fixture-rejected-payload", { status: 503 })],
+      ["transport_failure", null, () => new Response(null, { status: 204 })],
+      ["timeout", null, async () => { await setTimeout(14_000); return new Response(); }],
+    ]) {
+      const url = new URL(isolatedTarget.url);
+      if (outcome === "transport_failure") url.pathname = "/fixture-transport-failure";
+      await configure(true, url.href);
+      const message = `Fixture payload ${randomBytes(12).toString("hex")}`;
+      logCanaries.push(message);
+      deliveryCases.set(message, reply);
+      const before = deliveryLogs().length;
+      await event({ kind: "other", message });
+      const delivery = await until(async () => {
+        const row = await db.prepare(
+          "SELECT attempts, finished, next_attempt - unixepoch() AS delay FROM service_notifications WHERE target = ? ORDER BY sequence DESC LIMIT 1",
+        ).bind(isolatedTarget.name).first();
+        return row?.attempts === 1 && row;
+      });
+      const line = await until(() => deliveryLogs()[before]);
+      assert.equal(deliveryLogs().length, before + 1);
+      assert.equal(providerRequests.filter(({ payload }) => payload.message === message).length, 1);
+      assert.match(line, new RegExp(`outcome: '${outcome}'`));
+      const reference = line.match(/ref: '(r-[\da-f]{20})'/)?.[1];
+      assert.ok(reference, line);
+      await until(() => observations.some((entry) => entry.includes(`ref: '${reference}'`)
+        && entry.includes("step: 'queue tick'")));
+      if (process.env.GITHUB_SHA) assert.ok(line.includes(`commit: '${process.env.GITHUB_SHA}'`), line);
+      assert.deepEqual([...line.matchAll(/[{,]\s*(\w+):/g)].map(([, field]) => field), [
+        "event", "ref", ...(line.includes("commit:") ? ["commit"] : []), "outcome", ...(status === null ? [] : ["status"]),
+      ]);
+      if (status !== null) assert.ok(line.includes(`status: ${status}`), line);
+      assert.equal(delivery.finished > 0, outcome === "accepted");
+      if (!delivery.finished) assert.ok(delivery.delay > 0 && delivery.delay <= 20, delivery);
+      assert.ok(!line.includes("fixture-rejected-payload") && !line.includes("fixture-transport-exception"));
+      // Remove this fixture before the next case so a due retry cannot send again.
+      await db.prepare("DELETE FROM service_notifications WHERE target = ?").bind(isolatedTarget.name).run();
+      deliveryCases.delete(message);
+    }
+    await configure(false);
+    const beforeDisabled = deliveryLogs().length;
+    const beforeDisabledRequests = providerRequests.length;
+    await event({ kind: "other", message: "Disabled notification fixture" });
+    assert.equal(await db.prepare("SELECT count(*) AS count FROM service_notifications WHERE target = ?")
+      .bind(isolatedTarget.name).first("count"), 0);
+    assert.equal(providerRequests.length, beforeDisabledRequests);
+    assert.equal(deliveryLogs().length, beforeDisabled);
+    assert.equal(secretLogged, false, "structured logs contain notification fixture data");
+    providerRequests.length = 0;
+
     const allEvents = Object.fromEntries([
       "service_ready", "job_added", "paused", "processing", "completed", "failed",
       "storage_limit", "quota", "new_login", "warning", "error", "queue_drained", "rss", "other",
@@ -4582,7 +4666,6 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     assert.equal(push.access, providerKey);
     assert.equal(push.payload.device_iden, "fixture-device");
 
-    const event = (body) => api("/api/notifications/event", { method: "POST", body: JSON.stringify(body) });
     const emitted = (kind, message) => providerRequests.filter(({ url, payload }) => url.hostname === "service-hooks.example.net"
       && payload.event === kind && (!message || payload.message === message));
     await event({ kind: "service_ready", release: "a".repeat(40) });
@@ -4607,11 +4690,13 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     const turnedOff = structuredClone(redacted);
     turnedOff.notifications.find(({ name }) => name === "service").events.other = -3;
     await api("/api/settings", { method: "PUT", body: JSON.stringify(turnedOff) });
+    const beforeRetired = deliveryLogs().length;
     await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE sequence = ?").bind(retired).run();
     await runSweep(Date.now());
     await until(async () => (await db.prepare("SELECT finished FROM service_notifications WHERE sequence = ?")
       .bind(retired).first("finished")) > 0);
     assert.equal(emitted("other", "Retired destination retry").length, 1);
+    assert.equal(deliveryLogs().length, beforeRetired);
     await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
 
     const assertion = token({ email: "user@example.net", sub: "fixture-browser", iat: Math.floor(Date.now() / 1000) });
