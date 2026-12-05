@@ -514,16 +514,16 @@ impl Phase<'_> {
         Ok(volumes)
     }
 
-    async fn index(&self) -> Result<NzbDocument> {
-        let index = staging::load_index(self.env, &self.store.0, self.id, self.grab_index)
-            .await?
-            .ok_or_else(|| error("missing NZB index"))?;
-        match &self.file_order {
-            Some(order) => index
-                .into_selection(order)
-                .ok_or_else(|| error("invalid NZB file order")),
-            None => Ok(index),
-        }
+    async fn index(&self) -> Result<Rc<NzbDocument>> {
+        staging::load_index_cached(
+            self.env,
+            &self.store.0,
+            self.id,
+            self.grab_index,
+            self.file_order.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| error("missing NZB index"))
     }
 
     fn file_id(&self, position: usize) -> usize {
