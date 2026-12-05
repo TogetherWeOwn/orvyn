@@ -545,15 +545,13 @@ impl ProviderConnections {
         }
         let batch = parse_batch(&bounded(request.stream()?, MAX_METADATA).await?)?;
         let db = Db::new(&self.env)?;
-        let (snapshot, current) = futures_util::try_join!(
-            config::ArticleSettings::snapshot(
-                &self.env,
-                &db,
-                &batch.job,
-                batch.snapshot.as_deref()
-            ),
-            config::ArticleSettings::current(&self.env, &db),
-        )?;
+        let (snapshot, current) = config::ArticleSettings::for_batch(
+            &self.env,
+            &db,
+            &batch.job,
+            batch.snapshot.as_deref(),
+        )
+        .await?;
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let saved = current.saved_server(server);
