@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 /// An output file identified by where it was staged.
 pub(super) trait Staged {
     /// Staging scope, staged object key and size.
@@ -10,24 +8,13 @@ pub(super) trait Staged {
 /// published keep their names even if a rename since then would derive others. The saved
 /// plan applies only when every file in it is still staged for this job. It was validated
 /// for paths and collisions when it was saved.
+/// Inline publication has at most three staged files, so scan them without allocating.
 pub(super) fn covered<T: Staged>(staged: &[T], saved: &[T]) -> bool {
-    match saved {
-        [] => false,
-        [planned] => {
+    !saved.is_empty()
+        && saved.iter().all(|planned| {
             let identity = planned.identity();
             staged.iter().any(|file| file.identity() == identity)
-        }
-        _ => {
-            let mut remaining: BTreeSet<_> = saved.iter().map(Staged::identity).collect();
-            for file in staged {
-                remaining.remove(&file.identity());
-                if remaining.is_empty() {
-                    return true;
-                }
-            }
-            false
-        }
-    }
+        })
 }
 
 #[cfg(test)]
