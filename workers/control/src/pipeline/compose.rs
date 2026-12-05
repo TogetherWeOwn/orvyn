@@ -141,7 +141,7 @@ pub(super) async fn publish(
     let everything = || (0..outputs.len()).collect::<Vec<_>>();
     // Composition only pays off when some part can be copied server-side.
     if layout
-        .volumes
+        .volumes()
         .iter()
         .all(|(_, size)| *size <= MIN_COPY_SOURCE)
     {
@@ -151,9 +151,9 @@ pub(super) async fn publish(
     // describe them: the copies read them by bucket name. A multipart ETag covers every part,
     // and the version changes with any rewrite, even one restoring the same bytes.
     let sources = async {
-        let mut generations = Vec::with_capacity(layout.volumes.len());
+        let mut generations = Vec::with_capacity(layout.volumes().len());
         let mut trusted = HashMap::new();
-        for (key, _) in &layout.volumes {
+        for (key, _) in layout.volumes() {
             let bound = staging
                 .0
                 .head(key)
@@ -228,7 +228,7 @@ pub(super) async fn publish(
             .into_iter()
             .map(|(volume, _, _)| {
                 (
-                    layout.volumes[volume].0.clone(),
+                    layout.volumes()[volume].0.clone(),
                     generations[volume].clone(),
                 )
             })
@@ -493,7 +493,7 @@ async fn publish_member(
                 let etag = match pieces.as_slice() {
                     [(volume, start, copied)]
                         if *copied == length as u64
-                            && layout.volumes[*volume].1 > MIN_COPY_SOURCE =>
+                            && layout.volumes()[*volume].1 > MIN_COPY_SOURCE =>
                     {
                         composer
                             .store
@@ -502,7 +502,7 @@ async fn publish_member(
                                 &upload_id,
                                 number,
                                 &composer.staging_bucket,
-                                &layout.volumes[*volume].0,
+                                &layout.volumes()[*volume].0,
                                 *start,
                                 *copied,
                             )
@@ -514,7 +514,11 @@ async fn publish_member(
                         for (volume, start, piece) in &pieces {
                             bytes.extend(
                                 staging
-                                    .read_range(&layout.volumes[*volume].0, *start, *piece as usize)
+                                    .read_range(
+                                        &layout.volumes()[*volume].0,
+                                        *start,
+                                        *piece as usize,
+                                    )
                                     .await?,
                             );
                         }

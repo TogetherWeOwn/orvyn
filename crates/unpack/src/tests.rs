@@ -922,7 +922,7 @@ fn locates_stored_members_across_spanned_zip_volumes() {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                layout.volumes,
+                layout.volumes(),
                 staged
                     .iter()
                     .map(|volume| (volume.key().to_owned(), volume.bytes()))
@@ -975,10 +975,10 @@ fn locates_stored_members_across_spanned_zip_volumes() {
 #[test]
 fn stored_ranges_split_at_volumes_and_the_range_limit() {
     const SPAN: u64 = 1024 * 1024;
-    let layout = StoredZip {
-        volumes: vec![("a".to_owned(), 3 * SPAN / 2), ("b".to_owned(), 2 * SPAN)],
-        members: Vec::new(),
-    };
+    let layout = StoredZip::new(
+        vec![("a".to_owned(), 3 * SPAN / 2), ("b".to_owned(), 2 * SPAN)],
+        Vec::new(),
+    );
     let range = |key: &str, offset, length: u64| (key.to_owned(), offset, length as usize);
     assert_eq!(
         layout.ranges(SPAN / 2, 2 * SPAN, SPAN),
@@ -993,6 +993,73 @@ fn stored_ranges_split_at_volumes_and_the_range_limit() {
         [range("a", SPAN, SPAN / 2), range("b", 0, SPAN / 2)]
     );
     assert!(layout.ranges(0, 0, SPAN).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stored_plans_match_linear_scan_on_late_multipart_members() {
+    const PART: u64 = nzb_storage::PART_SIZE as u64;
+    const SPAN: u64 = 1024 * 1024;
+    let layout = StoredZip::new(
+        (0..256)
+            .map(|index| {
+                let size = match index {
+                    0 | 250 | 251 | 253 | 255 => 0,
+                    _ => PART + index,
+                };
+                (format!("volume-{index}"), size)
+            })
+            .collect(),
+        Vec::new(),
+    );
+    let boundary = |index| {
+        layout.volumes()[..index]
+            .iter()
+            .map(|(_, size)| size)
+            .sum::<u64>()
+    };
+    let member_start = boundary(250) - 13;
+    let member_size = boundary(255) - member_start;
+    let cases = (0..member_size)
+        .step_by(PART as usize)
+        .map(|offset| (member_start + offset, (member_size - offset).min(PART)))
+        .chain([
+            (boundary(250), PART),
+            (boundary(253), 20),
+            (boundary(255), 20),
+            (boundary(255) + 1, 20),
+            (member_start, 0),
+            (member_start, u64::MAX),
+        ]);
+    for (offset, length) in cases {
+        let mut start = 0u64;
+        let mut pieces = Vec::new();
+        let mut ranges = Vec::new();
+        for (index, (key, size)) in layout.volumes().iter().enumerate() {
+            let stop = start + size;
+            let from = offset.max(start);
+            let to = offset.saturating_add(length).min(stop);
+            if from < to {
+                pieces.push((index, from - start, to - from));
+                ranges.extend(
+                    (from..to)
+                        .step_by(SPAN as usize)
+                        .map(|range| (key.clone(), range - start, (to - range).min(SPAN) as usize)),
+                );
+            }
+            start = stop;
+        }
+        assert_eq!(layout.pieces(offset, length), pieces);
+        assert_eq!(layout.ranges(offset, length, SPAN), ranges);
+    }
+
+    assert_eq!(
+        layout.ranges(boundary(250), 2, 0),
+        [
+            ("volume-252".to_owned(), 0, 1),
+            ("volume-252".to_owned(), 1, 1)
+        ],
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1267,13 +1334,13 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
             )
         })
         .collect::<BTreeMap<String, Vec<u32>>>();
-    let layout = StoredZip {
-        volumes: sizes
+    let layout = StoredZip::new(
+        sizes
             .iter()
             .map(|(key, size)| ((*key).to_owned(), *size as u64))
             .collect(),
-        members: Vec::new(),
-    };
+        Vec::new(),
+    );
     // Starts 7 bytes into the first slice of `a` and ends inside `c`.
     let (offset, size) = (7u64, joined.len() as u64 - 7 - 100);
     let member = StoredMember {
