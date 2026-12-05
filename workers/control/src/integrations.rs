@@ -1,7 +1,6 @@
 use std::{collections::HashSet, future::Future, sync::OnceLock, time::Duration};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::DateTime;
 use futures_util::{
     future::{select, Either},
     stream, StreamExt,
@@ -23,11 +22,10 @@ use crate::{
     config::{self, Feed, FeedAction, FeedFilter, Settings, Webhook, WebhookEvent},
     coordinator::{self, Command, NewJob, QueueCoordinator},
     db::{Db, Job},
-    error, outbound,
+    error, feed_document, outbound,
 };
 
 const MAX_FEED_BYTES: usize = 512 * 1024;
-const MAX_FEED_ITEMS: usize = 200;
 const FEED_SOURCES_IN_FLIGHT: usize = 2;
 // Cap the actual JSON bind value, including any expansion from escaped titles.
 const MAX_SKIP_ACTIVITY_BYTES: usize = 256 * 1024;
@@ -45,112 +43,11 @@ pub(crate) async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T>
     }
 }
 
-pub(crate) struct FeedItem {
-    pub identity: String,
-    pub title: String,
-    pub link: String,
-    pub categories: Vec<String>,
-    pub size: Option<u64>,
-    pub published: Option<i64>,
-    pub password: bool,
-    episode: Option<(u16, u16)>,
-}
+pub(crate) use crate::feed_document::FeedItem;
 
 pub(crate) fn items(xml: &str, base: &Url) -> Result<Vec<FeedItem>> {
-    let document = roxmltree::Document::parse(xml).map_err(|_| error("invalid feed XML"))?;
-    let root = document.root_element();
-    let (parent, kind) = match root.tag_name().name() {
-        "rss" => (
-            root.children()
-                .find(|node| node.has_tag_name("channel"))
-                .ok_or_else(|| error("missing feed channel"))?,
-            "item",
-        ),
-        "feed" => (root, "entry"),
-        _ => return Err(error("unsupported feed format")),
-    };
-    Ok(parent
-        .children()
-        .filter(|node| node.is_element() && node.tag_name().name() == kind)
-        .take(MAX_FEED_ITEMS)
-        .filter_map(|node| {
-            let child = |name| {
-                node.children()
-                    .find(|child| child.is_element() && child.tag_name().name() == name)
-            };
-            let title = child("title")
-                .and_then(|child| child.text())
-                .unwrap_or("")
-                .trim();
-            let enclosure = child("enclosure").or_else(|| {
-                node.children().find(|child| {
-                    child.is_element()
-                        && child.tag_name().name() == "link"
-                        && child.attribute("rel") == Some("enclosure")
-                })
-            });
-            let link = enclosure
-                .and_then(|child| child.attribute("url"))
-                .or_else(|| enclosure.and_then(|child| child.attribute("href")))
-                .or_else(|| {
-                    child("link").and_then(|child| child.attribute("href").or_else(|| child.text()))
-                })?;
-            let link = link.trim();
-            if link.is_empty() {
-                return None;
-            }
-            let link = base.join(link).ok()?.to_string();
-            if title.is_empty() || title.len() > 1024 || !outbound::valid_url(&link) {
-                return None;
-            }
-            let identity = child("guid")
-                .or_else(|| child("id"))
-                .and_then(|child| child.text())
-                .filter(|item| !item.trim().is_empty())
-                .unwrap_or(&link);
-            let attributes = |name| {
-                node.children()
-                    .filter(move |child| {
-                        child.is_element()
-                            && child.tag_name().name() == "attr"
-                            && child.attribute("name") == Some(name)
-                    })
-                    .filter_map(|child| child.attribute("value"))
-            };
-            let categories = node
-                .children()
-                .filter(|child| child.is_element() && child.tag_name().name() == "category")
-                .filter_map(|child| child.attribute("term").or_else(|| child.text()))
-                .chain(attributes("category"))
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let size = attributes("size")
-                .chain(enclosure.and_then(|child| child.attribute("length")))
-                .find_map(|size| size.trim().parse::<u64>().ok().filter(|size| *size > 0));
-            let published = ["pubDate", "published", "updated"]
-                .into_iter()
-                .filter_map(|field| child(field).and_then(|element| element.text()))
-                .find_map(|value| {
-                    DateTime::parse_from_rfc2822(value.trim())
-                        .or_else(|_| DateTime::parse_from_rfc3339(value.trim()))
-                        .ok()
-                        .map(|date| date.timestamp())
-                });
-            let number = |name| attributes(name).find_map(|value| value.parse::<u16>().ok());
-            Some(FeedItem {
-                identity: URL_SAFE_NO_PAD.encode(Sha256::digest(identity.trim())),
-                title: title.into(),
-                link,
-                categories,
-                size,
-                published,
-                password: attributes("password").any(|value| value == "1"),
-                episode: number("season").zip(number("episode")),
-            })
-        })
-        .collect())
+    let document = feed_document::parse(xml).ok_or_else(|| error("invalid feed XML"))?;
+    feed_document::feed_items(&document, base, outbound::valid_url).map_err(error)
 }
 
 struct FeedRule<'a> {
