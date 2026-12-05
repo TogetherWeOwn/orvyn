@@ -268,7 +268,7 @@ def check_workers(workers, smoke):
         # CI repeats the optimized build and stays the size gate.
         raw_control_builds(env)
         # Match the raw Wasm limits in .github/workflows/worker-build.yml.
-        bundles.update({CONTROL / "build": 5_000_000, CONTROL / "archive-build": 5_800_000,
+        bundles.update({CONTROL / "build": 5_000_000, CONTROL / "archive-build": 5_830_000,
                         CONTROL / "articles-build": 1_048_576})
     for worker in sorted(workers - {CONTROL}):
         run("worker-build", worker.name, "--release", "--no-opt", cwd="workers", env=env)

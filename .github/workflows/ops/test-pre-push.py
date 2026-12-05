@@ -101,8 +101,8 @@ class SizeFirstTest(unittest.TestCase):
         self.assertEqual([("bash", "control/build-control.sh", "archive")], optimized)
 
     def test_archive_still_over_limit_after_wasm_opt_fails(self):
-        with workspace(4_000_000, 1_048_576, archive_size=5_800_001), \
-                self.assertRaisesRegex(ValueError, "exceeds its 5,800,000"):
+        with workspace(4_000_000, 1_048_576, archive_size=5_830_001), \
+                self.assertRaisesRegex(ValueError, "exceeds its 5,830,000"):
             check_control(lambda *args, **kwargs: None)
 
     def test_still_over_limit_after_wasm_opt_fails(self):
