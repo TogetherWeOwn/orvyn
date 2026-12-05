@@ -597,6 +597,43 @@ impl DictionaryPool {
             .collect())
     }
 
+    async fn read_sharded_fragments(
+        &self,
+        indices: &[usize],
+        window_for: impl Fn(usize) -> io::Result<u32>,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        if indices.len() > MAX_FRAGMENTS
+            || indices.iter().any(|&i| i >= SHARDS * FRAGMENTS_PER_SHARD)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many dictionary fragments",
+            ));
+        }
+        let mut shards = BTreeMap::<_, Vec<_>>::new();
+        for (position, &index) in indices.iter().enumerate() {
+            let window = window_for(index)?;
+            shards
+                .entry((window, index / FRAGMENTS_PER_SHARD))
+                .or_default()
+                .push((position, index % FRAGMENTS_PER_SHARD));
+        }
+        // Checkpoint slots are separate windows, but share the same RPC budget.
+        let mut requests = stream::iter(
+            shards
+                .into_iter()
+                .map(|((window, shard), indices)| self.shard_fragments(window, shard, indices)),
+        )
+        .buffer_unordered(4);
+        let mut fragments = vec![Vec::new(); indices.len()];
+        while let Some(batch) = requests.try_next().await.map_err(pool_error)? {
+            for (position, bytes) in batch {
+                fragments[position] = bytes;
+            }
+        }
+        Ok(fragments)
+    }
+
     pub async fn close(&self) {
         let live: Vec<_> = self.live.borrow().iter().copied().collect();
         for (window, shard) in live {
@@ -852,22 +889,10 @@ impl WindowPool for CheckpointPool {
         let CheckpointBacking::Sharded(pool) = &self.backing else {
             unreachable!();
         };
-        let mut batches = [Vec::new(), Vec::new()];
-        for (position, &index) in indices.iter().enumerate() {
-            let slot = self.slot(index / FRAGMENTS_PER_PAGE, false)?;
-            batches[slot as usize].push((position, index));
-        }
-        let mut output = vec![Vec::new(); indices.len()];
-        for (slot, batch) in batches.into_iter().enumerate() {
-            if !batch.is_empty() {
-                let indices = batch.iter().map(|&(_, index)| index).collect::<Vec<_>>();
-                let data = pool.read_fragments(slot as u32, &indices).await?;
-                for ((position, _), fragment) in batch.into_iter().zip(data) {
-                    output[position] = fragment;
-                }
-            }
-        }
-        Ok(output)
+        pool.read_sharded_fragments(indices, |index| {
+            self.slot(index / FRAGMENTS_PER_PAGE, false)
+        })
+        .await
     }
 
     async fn write(&self, _: u32, page: usize, bytes: Vec<u8>) -> io::Result<()> {
@@ -1058,35 +1083,7 @@ impl WindowPool for DictionaryPool {
     }
 
     async fn read_fragments(&self, window: u32, indices: &[usize]) -> io::Result<Vec<Vec<u8>>> {
-        if indices.len() > MAX_FRAGMENTS
-            || indices.iter().any(|&i| i >= SHARDS * FRAGMENTS_PER_SHARD)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too many dictionary fragments",
-            ));
-        }
-        let mut shards = BTreeMap::<_, Vec<_>>::new();
-        for (position, &index) in indices.iter().enumerate() {
-            shards
-                .entry(index / FRAGMENTS_PER_SHARD)
-                .or_default()
-                .push((position, index % FRAGMENTS_PER_SHARD));
-        }
-        let batches: Vec<_> = stream::iter(
-            shards
-                .into_iter()
-                .map(|(shard, indices)| self.shard_fragments(window, shard, indices)),
-        )
-        .buffer_unordered(4)
-        .try_collect()
-        .await
-        .map_err(pool_error)?;
-        let mut fragments = vec![Vec::new(); indices.len()];
-        for (position, bytes) in batches.into_iter().flatten() {
-            fragments[position] = bytes;
-        }
-        Ok(fragments)
+        self.read_sharded_fragments(indices, |_| Ok(window)).await
     }
 
     async fn read(&self, window: u32, page: usize) -> io::Result<Vec<u8>> {
