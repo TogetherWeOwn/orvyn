@@ -114,6 +114,24 @@ struct PartReceipt {
     /// receipt journaled before part CRCs were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<Vec<u32>>,
+    /// Identity returned by the single put that wrote this receipt's bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    single_put: Option<StagedGeneration>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StagedGeneration {
+    etag: String,
+    version: String,
+}
+
+impl From<worker::Object> for StagedGeneration {
+    fn from(object: worker::Object) -> Self {
+        Self {
+            etag: object.etag(),
+            version: object.version(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -259,8 +277,7 @@ struct Artifact {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
-    /// CRC-32 of each `PART_SIZE` slice of a complete download and the ETag of the object
-    /// they describe, so stored archive members can be checked without reading them back.
+    /// CRC-32 of each `PART_SIZE` slice of a complete download and its staged object identity.
     /// Absent for repaired or adopted files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<compose::PartCrcs>,
@@ -773,7 +790,14 @@ impl Pipeline {
                 }
                 let received = file.cursor.received;
                 let artifact = self
-                    .commit_download(context, &nzb, index, scope, &file, prior + bytes)
+                    .commit_download(
+                        context,
+                        &nzb,
+                        index,
+                        scope,
+                        (&file, part.single_put),
+                        prior + bytes,
+                    )
                     .await?;
                 // Direct Unpack and early publication may start on this file while the step
                 // continues. A replayed step signals the same file again from its receipt.
@@ -929,8 +953,6 @@ impl Pipeline {
             .get(number)
             .ok_or_else(|| error("missing indexed file"))?;
         let file_id = context.file_id(number);
-        // Part CRCs serve only composed publication, so they cost nothing while it is off.
-        let record_crcs = compose::switched_on(&self.env);
         let stored =
             stored.filter(|stored| stored.upload == upload.as_str() && stored.first == parts.start);
         let (mut part, mut receipt) = if let Some(stored) = stored {
@@ -948,7 +970,8 @@ impl Pipeline {
                     next_etags: Vec::new(),
                     done: false,
                     digest,
-                    crcs: record_crcs.then(Vec::new),
+                    crcs: Some(Vec::new()),
+                    single_put: None,
                 },
             )
         };
@@ -997,9 +1020,10 @@ impl Pipeline {
             let done = eof || damaged;
             let last =
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
-            // Hashed while the bytes are in memory, so a stored archive member spanning this
-            // part can later be checked without reading it back.
-            let crc = (record_crcs && !body.is_empty()).then(|| crc32fast::hash(&body));
+            // Hash complete bytes before handing them to R2. Legacy receipts never gain
+            // a partial list of CRCs on resume.
+            let crc = (receipt.crcs.is_some() && !cursor.partial && !body.is_empty())
+                .then(|| crc32fast::hash(&body));
             // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
@@ -1011,7 +1035,8 @@ impl Pipeline {
                     // no multipart upload, so none is opened before its articles arrive.
                     let body = if damaged { Vec::new() } else { body };
                     let bytes = body.len() as u64;
-                    context.store.put(&key, body).await.map_err(storage_error)?;
+                    let object = context.store.put(&key, body).await.map_err(storage_error)?;
+                    receipt.single_put = Some(object.into());
                     crate::meter::processed(bytes);
                     None
                 } else if body.is_empty() || damaged {
@@ -1096,7 +1121,7 @@ impl Pipeline {
         index: &NzbDocument,
         number: usize,
         scope: String,
-        file: &OpenFile,
+        (file, single_put): (&OpenFile, Option<StagedGeneration>),
         progress: u64,
     ) -> Result<Artifact> {
         let cursor = &file.cursor;
@@ -1107,9 +1132,9 @@ impl Pipeline {
         let single = file.upload.is_empty();
         // A retried commit keeps the time the file first landed.
         let mut landed = None;
-        // The ETag returned by the completion that wrote these bytes, which ties the part CRCs
-        // to them. A file staged by a single put, or completed by an earlier attempt, has none.
-        let mut etag = None;
+        // Only a write response can bind CRCs to an object. A HEAD after an already
+        // completed multipart upload can confirm its size but cannot supply that binding.
+        let mut generation = single_put;
         if single {
             match context.store.0.head(&key).await? {
                 Some(object) if object.size() == cursor.offset => {
@@ -1150,12 +1175,13 @@ impl Pipeline {
             // Completing first replaces any object an earlier attempt's single put left at the
             // key, even one of the same size. Only an upload this job already completed fails,
             // and its object must then match the checkpoint.
-            etag = context
+            generation = context
                 .store
                 .complete_if_open(&key, &file.upload, &parts)
                 .await
-                .map_err(storage_error)?;
-            if etag.is_none() {
+                .map_err(storage_error)?
+                .map(StagedGeneration::from);
+            if generation.is_none() {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
@@ -1198,14 +1224,18 @@ impl Pipeline {
                 .clone()
                 .filter(|_| complete)
                 .map(checks::DigestCheckpoint::finish),
-            crcs: etag
+            crcs: generation
                 .zip(file.crcs.clone())
                 .filter(|(_, parts)| {
                     complete
                         && parts.len() as u64
                             == cursor.offset.div_ceil(nzb_storage::PART_SIZE as u64)
                 })
-                .map(|(etag, parts)| compose::PartCrcs { etag, parts }),
+                .map(|(generation, parts)| compose::PartCrcs {
+                    etag: generation.etag,
+                    version: Some(generation.version),
+                    parts,
+                }),
             landed_ms: Some(landed),
         })
     }
