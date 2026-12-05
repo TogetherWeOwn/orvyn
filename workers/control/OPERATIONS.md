@@ -373,6 +373,69 @@ a mismatch between the error's displayed reference and `X-Request-ID`.
 Record the receipt, then delete the fixture Worker, Access app and service
 token, Web Analytics site, and any fixture storage.
 
+### Batch compatible pull requests
+
+1. Select compatible PRs for the same release. Check their diffs and staging
+   receipts together for conflicts in behavior and rollback. Give schema,
+   credential, and release-gate changes separate cuts. Before each squash,
+   verify the exact head, required checks, tier approvals (both T0 approvals
+   for T0 changes), clean mergeability, and resolved review conversations.
+2. With strict status checks disabled, ordinary merges do not acquire a lease.
+   Check for an active protected cut before advancing `main` and coordinate
+   with its writer if one is active. Squash independent eligible PRs in
+   parallel through the repository's GitHub App, with a pinned head for each
+   PR: `gh pr merge <number> -R "$REPO" --squash --match-head-commit <reviewed-sha>`.
+   Verify each squash on `main` and record its SHA and merge time. Recheck any
+   rejected merge against the new tip before retrying.
+3. Coordinate with the current release writer. After the eligible PRs land,
+   take one protected cut from the newest `main`. Check the live lease with
+   `t3-reconcile --merge-window-status --json`, wait for the holder to release
+   it, then use `--acquire-merge-window <product> <draft-pr> --ttl-min 60
+   --reason <batch-identifier>`. Anchor the lease on a separate positive-number
+   PR and keep it open and in draft through release of the lease. The
+   reconciler pauses other auto-merges while the lease is active. Coordinate
+   manual merges with the cut writer. Record the original acquisition time and
+   renew before the 60-minute maximum expires using the same PR and reason.
+   If the lease lapses, stop and recheck `main` and the release state.
+4. Confirm the tip contains the intended squashes and has its own main push
+   run. Cancel superseded Rust CI runs still queued for older main push SHAs,
+   after confirming they belong to the same workflow and none owns a protected
+   attempt. Record the final main SHA, run, build attempt, artifact ID, and
+   digest selected by green CI. Stage that bundle for the release smoke.
+   Repeat affected acceptance checks when the merged tree changes what the
+   PRs exercised. Use isolated `workers.dev` sites with fixture-only resources
+   for those checks and verify their cleanup. Record rollback versions and
+   obtain independent release approval for the pinned SHA and digest. Once the
+   previous writer finishes its watch, recheck the tip, authorize only that
+   pair, and rerun **Check production release SHA** and its dependents. If
+   `main` advances before deployment, revoke any authorization, cancel any
+   pending protected attempt, and reverify the new cut before authorizing it.
+5. After the protected deploy succeeds, verify all four Workers serve the
+   pinned SHA at 100%. Revoke authorization and verify on GitHub that the tag
+   and both release variables are absent. Record the readback and revocation
+   times before releasing the batch lease with `--release-merge-window
+   <product> <draft-pr>`. Record the release time and verify the batch lease
+   is gone.
+   If deployment, readback, or revocation fails, resolve the production state
+   before handing the lease over. Revoke authorization, stop pending writes,
+   and follow the rollback plan for a partial or unhealthy rollout.
+6. The same writer owns production through at least 30 minutes of dashboard,
+   authenticated API, and Worker health monitoring and one successful run of
+   each scheduled job that runs on the deployed version, including Control's
+   15-minute maintenance cron. Ordinary merges can resume once the cut lease
+   is released. The next production deploy waits for this watch to pass.
+   Roll back on a regression and record the outcome.
+
+Record the reviewed heads, their merge times and squash SHAs, the final
+bundle identity, staging and approval receipts, protected run and attempt,
+serving versions, revocation readback, and watch outcome. To measure time
+saved, record when the next PR is ready and when its merge can start given
+the lease and any other merge blockers. Compare that time with the later of
+the watch completion and the same PR's readiness under a watch-held lease.
+For the first exercise, confirm the next PR is ready at lease release and
+require at least 30 minutes between the two times. Record the next lease
+acquisition or merge timestamp when available.
+
 ### Release proof harness
 
 `ops/prodproof/prodproof.py` runs the staging and production acceptance proof
