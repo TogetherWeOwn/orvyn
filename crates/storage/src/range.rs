@@ -1,3 +1,5 @@
+use std::future::Future;
+
 #[cfg(not(target_arch = "wasm32"))]
 use crate::Result;
 #[cfg(target_arch = "wasm32")]
@@ -18,6 +20,18 @@ pub fn part_range(position: u64, size: u64) -> (u64, usize) {
 pub trait RangeStore {
     /// Read exactly the requested range or return an error.
     async fn read_range(&self, key: &str, offset: u64, length: usize) -> Result<Vec<u8>>;
+
+    /// Start opening an exact range without buffering its body. The returned
+    /// future buffers the body when polled. Stores that cannot open a range
+    /// separately defer the whole read to that future.
+    async fn prepare_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        length: usize,
+    ) -> Result<impl Future<Output = Result<Vec<u8>>> + 'a> {
+        Ok(self.read_range(key, offset, length))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

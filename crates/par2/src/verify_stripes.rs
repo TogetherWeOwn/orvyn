@@ -22,9 +22,11 @@ const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
 /// Block checks in flight beside the whole-file hash chain.
 const IN_FLIGHT: usize = 5;
-/// Reads ahead per verification request: 8 MiB in flight.
-const READ_BYTES: u64 = 2 * 1024 * 1024;
-const READS_IN_FLIGHT: usize = 4;
+/// Block-check bodies buffered per request: 8 MiB in flight.
+const BLOCK_READ_BYTES: u64 = 4 * 1024 * 1024;
+const BLOCK_READS_IN_FLIGHT: usize = 2;
+/// Open the next R2 responses while the current bodies transfer.
+const BLOCK_OPENS_IN_FLIGHT: usize = 4;
 /// Whole-file MD5 bytes per chained request. Each hop is a serial round trip,
 /// so the chain takes few long hops. Each 2 MiB read spends most of its time
 /// waiting for its first byte, so hops read larger ranges, up to the
@@ -138,8 +140,7 @@ impl VerificationJob {
                     })
                     .max()
                     .unwrap_or(start);
-                let mut reader =
-                    StripeReader::new(store, key, start, stop, (READ_BYTES, READS_IN_FLIGHT));
+                let mut reader = StripeReader::blocks(store, key, start, stop);
                 for (index, expected) in checksums.iter().enumerate() {
                     let offset = first
                         .checked_add(index as u64)
@@ -278,14 +279,28 @@ struct StripeReader<'a> {
 }
 
 impl<'a> StripeReader<'a> {
-    fn new<S: RangeStore>(
-        store: &'a S,
-        key: &'a str,
-        start: u64,
-        stop: u64,
-        reads: (u64, usize),
-    ) -> Self {
-        Self::over(store, start, vec![(key, start, stop - start)], reads)
+    fn blocks<S: RangeStore>(store: &'a S, key: &'a str, start: u64, stop: u64) -> Self {
+        let offsets = (start..stop).step_by(BLOCK_READ_BYTES as usize);
+        let chunks = stream::iter(offsets)
+            .map(move |offset| async move {
+                let length = (stop - offset).min(BLOCK_READ_BYTES) as usize;
+                let body = store.prepare_range(key, offset, length).await;
+                (offset, length, body)
+            })
+            .buffered(BLOCK_OPENS_IN_FLIGHT)
+            .map(|(offset, length, body)| async move {
+                let bytes = body?.await?;
+                if bytes.len() != length {
+                    return Err(Error::Invalid("short verification stripe range"));
+                }
+                Ok((offset, bytes))
+            })
+            .buffered(BLOCK_READS_IN_FLIGHT);
+        Self {
+            chunks: Box::pin(chunks),
+            position: start,
+            data: Vec::new(),
+        }
     }
 
     /// Read consecutive file bytes from `start`, laid out as `(key, offset,
@@ -688,7 +703,90 @@ pub(crate) async fn hash_chain(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        future::poll_fn,
+        task::Poll,
+    };
+
     use super::*;
+
+    #[derive(Default)]
+    struct BlockRanges {
+        reads: RefCell<Vec<(u64, usize)>>,
+        pending: Cell<usize>,
+        peak: Cell<usize>,
+    }
+
+    impl RangeStore for BlockRanges {
+        async fn read_range(
+            &self,
+            _: &str,
+            offset: u64,
+            length: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            self.reads.borrow_mut().push((offset, length));
+            self.pending.set(self.pending.get() + length);
+            self.peak.set(self.peak.get().max(self.pending.get()));
+            let mut polled = false;
+            poll_fn(|cx| {
+                if std::mem::replace(&mut polled, true) {
+                    Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.pending.set(self.pending.get() - length);
+            Ok(vec![0; length])
+        }
+    }
+
+    #[test]
+    fn block_checks_coalesce_reads_across_checksum_boundaries() {
+        let block_size = (3 << 20) + 4;
+        let zero_block = vec![0; block_size as usize];
+        let good = SliceChecksum {
+            md5: Md5::digest(&zero_block).into(),
+            crc32: crc32fast::hash(&zero_block),
+        };
+        let bad = SliceChecksum {
+            md5: [1; 16],
+            crc32: good.crc32,
+        };
+        let store = BlockRanges::default();
+        let reply = futures_executor::block_on(
+            VerificationJob::Blocks {
+                key: "_staging/fixture/file".to_owned(),
+                length: 5 * block_size,
+                available: 3 * block_size + 1,
+                first: 0,
+                block_size,
+                checksums: vec![good, bad, good, good, good],
+            }
+            .execute(&store, &CancellationToken::new()),
+        )
+        .unwrap();
+        let VerificationReply::Blocks(blocks) = reply else {
+            panic!("expected block verdicts");
+        };
+        assert_eq!(
+            blocks,
+            [
+                BlockStatus::Verified,
+                BlockStatus::Damaged,
+                BlockStatus::Verified,
+                BlockStatus::Damaged,
+                BlockStatus::Missing,
+            ]
+        );
+        assert_eq!(
+            *store.reads.borrow(),
+            [(0, 4 << 20), (4 << 20, 4 << 20), (8 << 20, (1 << 20) + 12)]
+        );
+        assert_eq!(store.peak.get(), 8 << 20);
+    }
 
     struct Fixture;
 
