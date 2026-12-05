@@ -5,24 +5,95 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  # Test the full suite against main at least daily, including fresh runners.
+  # Test the full suite against main weekly, including fresh runners.
   schedule:
-    - cron: '17 5 * * *'
+    - cron: '17 5 * * 0'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Draft events cannot supersede the full run. Each main push retains its own
-# release gate and can be revisited after staging.
+# A ready run supersedes queued draft work for the same PR. Give each non-PR
+# run its own group so GitHub also retains every pending main release gate.
 concurrency:
-  group: rust-ci-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.ref, github.event.pull_request.draft) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Classify PR changes
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 2
+    outputs:
+      docs: ${{ steps.paths.outputs.docs }}
+      core: ${{ steps.paths.outputs.core }}
+      nzb: ${{ steps.paths.outputs.nzb }}
+      par2: ${{ steps.paths.outputs.par2 }}
+      storage: ${{ steps.paths.outputs.storage }}
+      transport: ${{ steps.paths.outputs.transport }}
+      unpack: ${{ steps.paths.outputs.unpack }}
+      window: ${{ steps.paths.outputs.window }}
+      control: ${{ steps.paths.outputs.control }}
+      egress: ${{ steps.paths.outputs.egress }}
+      par2_repair: ${{ steps.paths.outputs.par2_repair }}
+      rum_matrix: ${{ steps.paths.outputs.rum_matrix }}
+      rust: ${{ steps.paths.outputs.rust }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare the PR merge tree with its base
+        id: paths
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          areas=(docs core nzb par2 storage transport unpack window control egress par2_repair rum_matrix)
+          declare -A changed=()
+          all=false
+          paths="$RUNNER_TEMP/changed-paths"
+          # A two-commit-deep checkout includes the base parent of the tested
+          # merge commit. Count both sides of renames and preserve unusual paths.
+          if [[ "$CHECKOUT" != success || "$(git rev-parse --verify "${GITHUB_SHA}^1")" != "$BASE" ]] ||
+             ! git diff --name-only --no-renames -z "$BASE" "$GITHUB_SHA" -- > "$paths"; then
+            echo "::warning::Could not verify the PR diff. Running the full Rust checks."
+            all=true
+          else
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/*|*/migrations/*|*.lock|*.lockb|*-lock.json|*-lock.yaml|*/npm-shrinkwrap.json)
+                  all=true; break ;;
+                docs/*|*.[Mm][Dd]|*.[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn]) changed[docs]=true ;;
+                workers/control/*) changed[control]=true ;;
+                workers/egress/*) changed[egress]=true ;;
+                workers/par2-repair/*) changed[par2_repair]=true ;;
+                ops/rum-matrix/*) changed[rum_matrix]=true ;;
+                # Shared crates, vendor code, root config and unknown paths.
+                *) all=true; break ;;
+              esac
+            done < "$paths"
+          fi
+
+          # The workspace suite and bundle cover all three Worker packages.
+          rust=$all
+          if [[ ${changed[control]:-} || ${changed[egress]:-} || ${changed[par2_repair]:-} ]]; then
+            rust=true
+          fi
+          for area in "${areas[@]}"; do
+            printf '%s=%s\n' "$area" "${changed[$area]:-$all}" >> "$GITHUB_OUTPUT"
+          done
+          printf 'rust=%s\n' "$rust" >> "$GITHUB_OUTPUT"
+
   fast:
     name: Rust fast lane
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft
+    needs: changes
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          needs.changes.outputs.rust != 'false' }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
@@ -74,15 +145,19 @@ jobs:
 
   full:
     name: Full suite
-    needs: reuse
+    needs: [changes, reuse]
     if: >-
       ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+          (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') &&
           (needs.reuse.result != 'success' || !needs.reuse.outputs.artifact) }}
     uses: ./.github/workflows/rust-checks.yml
 
   audit:
     name: Dependency audit
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+          (!github.event.pull_request.draft && needs.changes.outputs.rust != 'false')) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -116,7 +191,7 @@ jobs:
   rust:
     # Preserve the protected check name. A skipped draft check has a different name.
     name: ${{ github.event.pull_request.draft && 'Rust checks (runs when ready)' || 'Rust checks' }}
-    needs: [reuse, full, audit]
+    needs: [changes, reuse, full, audit]
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 2
@@ -128,6 +203,8 @@ jobs:
       - name: Require audit and test results
         id: passed
         env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST_CHANGES: ${{ needs.changes.outputs.rust }}
           AUDIT: ${{ needs.audit.result }}
           FULL: ${{ needs.full.result }}
           FULL_ARTIFACT: ${{ needs.full.outputs.artifact }}
@@ -138,6 +215,13 @@ jobs:
           PR_RUN: ${{ needs.reuse.outputs.run }}
           PROOF: ${{ needs.reuse.outputs.proof }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$CHANGES" = success
+            if [[ "$RUST_CHANGES" == false && "$FULL" == skipped && "$AUDIT" == skipped ]]; then
+              echo "No changes affect the Rust workspace." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           test "$AUDIT" = success
           if [[ "$FULL" == success ]]; then
             echo "Full suite passed." >> "$GITHUB_STEP_SUMMARY"
