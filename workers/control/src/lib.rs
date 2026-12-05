@@ -80,6 +80,7 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
     let method = request.method().to_string();
     let route = api::route_label(&env, &request);
     let observation = Observation::request("control", route.clone(), &request, false);
+    observation.start();
     let page = api::accepts_error_page(&env, &request);
     let usage = std::rc::Rc::new(meter::Meter {
         route_io: matches!(
@@ -107,7 +108,6 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
     })
     .await?;
     let status = response.status_code();
-    observation.finish(status);
     if page && status >= 400 {
         response = api::error_page(response, observation.reference(), &env).await?;
     }
@@ -128,7 +128,9 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
             "default-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )?;
     }
-    observation.with_reference(response)
+    let response = observation.with_reference(response)?;
+    observation.finish_operation(status, "response_ready");
+    Ok(response)
 }
 
 #[cfg_attr(

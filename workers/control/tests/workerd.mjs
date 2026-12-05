@@ -1643,16 +1643,23 @@ async function assertRequestReferences() {
   assert.equal(errorResponse.status, 401);
   assert.equal(errorResponse.headers.get("x-request-id"), ray);
   assert.equal((await errorResponse.json()).ref, ray);
-  const apiLog = await until(() => observations.find((line) => line.includes(ray)));
-  assert.deepEqual(
-    [...apiLog.matchAll(/[{,]\s*(\w+):/g)].map(([, field]) => field),
-    ["ref", "service", "route", "version", ...(apiLog.includes("commit:") ? ["commit"] : []),
-      "duration_ms", "error_class", "status"],
-  );
-  assert.match(apiLog, /route: '\/api\?mode=other'/);
-  assert.match(apiLog, /duration_ms: \d+/);
-  assert.match(apiLog, /error_class: 'unauthorized'/);
-  assert.match(apiLog, /status: 401/);
+  const events = await until(() => {
+    const events = observations.filter((line) => line.includes(`ref: '${ray}'`));
+    return events.some((line) => line.includes("result: 'response_ready'")) && events;
+  });
+  assert.equal(events.length, 2);
+  const [start, ready] = events;
+  for (const [event, resultFields] of [[start, []], [ready, ["result"]]]) {
+    assert.deepEqual(
+      [...event.matchAll(/[{,]\s*(\w+):/g)].map(([, field]) => field),
+      ["ref", "service", "route", "version", ...(event.includes("commit:") ? ["commit"] : []),
+        "duration_ms", ...resultFields, "error_class", "status"],
+    );
+    assert.match(event, /route: '\/api\?mode=other'/);
+    assert.match(event, /duration_ms: \d+/);
+  }
+  assert.match(start, /error_class: null,\s+status: 0\b/);
+  assert.match(ready, /result: 'response_ready',\s+error_class: 'unauthorized',\s+status: 401\b/);
 
   const errorPage = await request("/fixture/downloads/missing", {
     headers: { accept: "text/html", "cf-ray": "8a123456789abcdf-SEA" },
@@ -1788,7 +1795,7 @@ async function assertBulkPriority(db) {
     const ref = response.headers.get("x-request-id");
     const commands = (await until(() => {
       const current = observations.filter((line) => line.includes(`ref: '${ref}'`));
-      return current.some((line) => line.includes("service: 'control'")) && current;
+      return current.some((line) => line.includes("result: 'response_ready'")) && current;
     })).filter((line) => line.includes("service: 'queue'") && line.includes("route: '/commands'"));
     assert.equal(commands.length, expectedCommands);
     return response.json();
@@ -2717,7 +2724,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     if (status === 400) assert.match(data.error, /Could not read the NZB bundle/, label);
     const ref = response.headers.get("x-request-id");
     assert.ok(ref, label);
-    await until(() => observations.some((line) => line.includes(ref) && line.includes("route:")));
+    await until(() => observations.some((line) => line.includes(ref) && line.includes("result: 'response_ready'")));
     const decoderEvents = observations.filter((line) => line.includes(ref) && line.includes("step: 'decode NZB archive'"));
     assert.equal(decoderEvents.length, result ? 1 : 0, label);
     if (result) {
@@ -2897,12 +2904,14 @@ async function queueSmoke(db, bucket, staging, runSweep) {
       assert.ok(ref);
       const route = position === 0 ? "/api/indexers/search" : "/api?mode=nzbsearch";
       const matching = () => observations.filter((line) => line.includes(`ref: '${ref}'`));
-      await until(() => matching().length);
+      await until(() => matching().some((line) => line.includes("result: 'response_ready'")));
       const events = matching();
-      assert.equal(events.length, 1);
-      assert.ok(events[0].includes(`route: '${route}'`));
-      assert.match(events[0], /status: 200\b/);
-      assert.ok(events[0].includes(`error_class: ${expected ? `'${expected}'` : "null"}`));
+      assert.equal(events.length, 2);
+      const [start, ready] = events;
+      assert.ok(events.every((line) => line.includes(`route: '${route}'`)));
+      assert.match(start, /status: 0\b/);
+      assert.match(ready, /status: 200\b/);
+      assert.ok(ready.includes(`error_class: ${expected ? `'${expected}'` : "null"}`));
       const reply = await response.json();
       if (position === 0) {
         assert.deepEqual(reply, jsonReply);

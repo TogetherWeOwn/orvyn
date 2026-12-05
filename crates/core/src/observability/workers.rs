@@ -145,7 +145,8 @@ impl Observation {
     }
 
     pub fn finish_operation(&self, status: u16, result: &'static str) {
-        let mut event = self.event(status, error_class(status), self.job_ref.as_ref(), None);
+        let class = error_class(status).or(self.application_error_class.get());
+        let mut event = self.event(status, class, self.job_ref.as_ref(), None);
         event.result = Some(result);
         log(&event);
     }
