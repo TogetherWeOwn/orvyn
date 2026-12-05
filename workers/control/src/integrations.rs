@@ -903,13 +903,17 @@ pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<Option<u
     if next.due == 0 {
         return Ok(Some(next.next_attempt));
     }
-    deliver_one(env, db, settings, next).await?;
-    db.prepare(WEBHOOK_DEADLINE_SQL)
-        .first(Some("deadline"))
-        .await
+    deliver_one(env, db, settings, next).await
 }
 
-async fn deliver_one(env: &Env, db: &Db, settings: &Settings, next: Delivery) -> Result<()> {
+/// Attempts one delivery, then records its outcome and reads the next wake
+/// deadline in a single D1 batch.
+async fn deliver_one(
+    env: &Env,
+    db: &Db,
+    settings: &Settings,
+    next: Delivery,
+) -> Result<Option<u64>> {
     let delivered = send_notification(env, db, outbound::Client::new(env, settings), &next)
         .await
         .unwrap_or(false);
@@ -931,13 +935,11 @@ async fn deliver_one(env: &Env, db: &Db, settings: &Settings, next: Delivery) ->
         next.hook.as_str().into(),
         next.attempt.into(),
     ];
-    if delivered || attempts >= RETRIES {
+    let finish = if delivered || attempts >= RETRIES {
         if !delivered {
             nzb_core::observability::note("notification_delivery_exhausted");
         }
         db.sql(&format!("DELETE FROM {table} WHERE {key}"), &args)?
-            .run()
-            .await?;
     } else {
         db.sql(
             &format!(
@@ -951,10 +953,21 @@ async fn deliver_one(env: &Env, db: &Db, settings: &Settings, next: Delivery) ->
                 (10u32 << attempts).into(),
             ],
         )?
-        .run()
-        .await?;
+    };
+    #[derive(Deserialize)]
+    struct Deadline {
+        deadline: Option<u64>,
     }
-    Ok(())
+    // The deadline read sees the finish write: a batch runs in order in one transaction.
+    let results =
+        db.0.batch(vec![finish, db.prepare(WEBHOOK_DEADLINE_SQL)])
+            .await?;
+    let [_, deadline] = <[worker::D1Result; 2]>::try_from(results)
+        .map_err(|_| error("missing webhook deadline result"))?;
+    Ok(deadline
+        .results::<Deadline>()?
+        .pop()
+        .and_then(|row| row.deadline))
 }
 
 async fn send_notification(
@@ -963,7 +976,8 @@ async fn send_notification(
     http: outbound::Client<'_>,
     next: &Delivery,
 ) -> Result<bool> {
-    let settings = config::decode(env, Some(next.sealed.clone()))?;
+    // Hooks of one job share a sealed snapshot, so back-to-back deliveries decode it once.
+    let settings = config::decode_cached(env, "webhook", Some(next.sealed.clone()))?;
     let hook = settings
         .webhooks
         .iter()
