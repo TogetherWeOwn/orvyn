@@ -165,7 +165,10 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
     let started_ms = job.started_at_ms.unwrap_or(job.created * 1000);
     let mut stages = Map::new();
     let mut totals = StageRow::default();
-    for row in &rows {
+    let mut fetch = None;
+    let mut first_publish: Option<(u64, Option<u64>)> = None;
+    let mut bounds: Option<(u64, u64)> = None;
+    for &row in &rows {
         let mut stage = json!({
             "steps": row.steps,
             "failed_steps": row.failed_steps,
@@ -176,13 +179,24 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
             "first_ms": row.first_ms,
             "last_ms": row.last_ms,
         });
-        if row.stage == "fetch" || row.stage == "preflight" {
-            stage["wire_bytes"] = json!(row.wire_bytes);
-            stage["wire_ms"] = json!(row.wire_ms);
-        }
-        if row.stage == "publish" || row.stage == "retain" {
-            stage["first_output_ms"] = json!(row.first_output_ms);
-            stage["first_output_lag_ms"] = json!(row.first_output_lag_ms);
+        match row.stage.as_str() {
+            "fetch" | "preflight" => {
+                stage["wire_bytes"] = json!(row.wire_bytes);
+                stage["wire_ms"] = json!(row.wire_ms);
+                if row.stage == "fetch" {
+                    fetch.get_or_insert(row);
+                }
+            }
+            "publish" | "retain" => {
+                stage["first_output_ms"] = json!(row.first_output_ms);
+                stage["first_output_lag_ms"] = json!(row.first_output_lag_ms);
+                if let Some(published) = row.first_output_ms.filter(|_| row.stage == "publish") {
+                    if first_publish.is_none_or(|(earliest, _)| published < earliest) {
+                        first_publish = Some((published, row.first_output_lag_ms));
+                    }
+                }
+            }
+            _ => {}
         }
         stages.insert(row.stage.clone(), stage);
         totals.steps += row.steps;
@@ -190,14 +204,13 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         totals.wall_ms += row.wall_ms;
         totals.d1_queries += row.d1_queries;
         totals.service_calls += row.service_calls;
+        bounds = Some(match bounds {
+            Some((first, last)) => (first.min(row.first_ms), last.max(row.last_ms)),
+            None => (row.first_ms, row.last_ms),
+        });
     }
-    let fetch = rows.iter().find(|row| row.stage == "fetch");
-    let first_publish = rows
-        .iter()
-        .filter(|row| row.stage == "publish" && row.first_output_ms.is_some())
-        .min_by_key(|row| row.first_output_ms);
-    let first_output = first_publish.and_then(|row| row.first_output_ms);
-    let first_file_lag = first_publish.and_then(|row| row.first_output_lag_ms);
+    let (first_output, first_file_lag) =
+        first_publish.map_or((None, None), |(published, lag)| (Some(published), lag));
     let last_volume_landed = first_output
         .zip(first_file_lag)
         .and_then(|(published, lag)| published.checked_sub(lag));
@@ -210,12 +223,8 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
     // Workflow start), after the last one ends (Workflow exit and queue cleanup), and in total.
     // The total excludes the union of stage spans, since stages such as fetch and extract can
     // run at the same time and summing their wall would count that time twice.
-    let overhead = match (
-        rows.iter().map(|row| row.first_ms).min(),
-        rows.iter().map(|row| row.last_ms).max(),
-        finished_ms,
-    ) {
-        (Some(first), Some(last), Some(end)) => json!({
+    let overhead = match (bounds, finished_ms) {
+        (Some((first, last)), Some(end)) => json!({
             "before_first_step_ms": first.saturating_sub(started_ms),
             "after_last_step_ms": end.saturating_sub(last),
             "outside_steps_ms": end.saturating_sub(started_ms).saturating_sub(covered(rows.iter().copied(), started_ms, end)),
@@ -518,6 +527,98 @@ mod tests {
     }
 
     #[test]
+    fn summarizes_current_attempt_with_overlapping_fetch_and_extract() {
+        let job = JobRow {
+            id: "job-a".into(),
+            attempt: 2,
+            state: "completed".into(),
+            bytes: 2_000_000,
+            created: 1,
+            finished: Some(11),
+            started_at_ms: None,
+            benchmark_download_bytes: None,
+        };
+        let row = |stage: &str, first_ms, last_ms| StageRow {
+            job_id: job.id.clone(),
+            attempt: job.attempt,
+            stage: stage.into(),
+            steps: 1,
+            wall_ms: last_ms - first_ms,
+            first_ms,
+            last_ms,
+            ..StageRow::default()
+        };
+        let rows = [
+            StageRow {
+                attempt: 1,
+                bytes: 9,
+                ..row("fetch", 1_000, 11_000)
+            },
+            StageRow {
+                job_id: "job-b".into(),
+                first_output_ms: Some(1_000),
+                ..row("publish", 1_000, 11_000)
+            },
+            StageRow {
+                bytes: 2_000_000,
+                wire_bytes: 3_000_000,
+                wire_ms: 1_000,
+                ..row("fetch", 2_000, 6_000)
+            },
+            row("extract", 3_000, 7_000),
+            StageRow {
+                failed_steps: 1,
+                d1_queries: 3,
+                service_calls: 2,
+                ..row("verify", 7_000, 8_000)
+            },
+            StageRow {
+                first_output_ms: Some(5_000),
+                ..row("retain", 5_000, 6_000)
+            },
+            StageRow {
+                first_output_ms: Some(9_000),
+                first_output_lag_ms: Some(500),
+                ..row("publish", 8_000, 9_000)
+            },
+            StageRow {
+                first_output_ms: Some(8_500),
+                ..row("publish", 8_000, 9_000)
+            },
+            StageRow {
+                first_output_ms: Some(8_500),
+                first_output_lag_ms: Some(100),
+                ..row("publish", 9_000, 10_000)
+            },
+            row("publish", 9_000, 10_000),
+            StageRow {
+                bytes: 1,
+                ..row("fetch", 4_000, 5_000)
+            },
+        ];
+        let value = receipt(&job, &rows, Some(11_000));
+        assert_eq!(value["started_ms"], 1_000);
+        assert_eq!(value["decoded_bytes"], 2_000_000);
+        assert_eq!(value["rates"]["fetch_mb_s"], 0.5);
+        assert_eq!(value["rates"]["origin_mb_s_per_connection"], 3.0);
+        assert_eq!(value["stages"]["fetch"]["bytes"], 1);
+        assert!(value["stages"]["publish"]["first_output_ms"].is_null());
+        assert_eq!(value["time_to_first_file_ms"], 7_500);
+        assert_eq!(
+            value["first_file"],
+            json!({"last_volume_landed_ms": null, "published_ms": 8_500, "latency_ms": null})
+        );
+        assert_eq!(
+            value["totals"],
+            json!({"steps": 9, "failed_steps": 1, "wall_ms": 15_000, "d1_queries": 3, "service_calls": 2})
+        );
+        assert_eq!(
+            value["overhead"],
+            json!({"before_first_step_ms": 1_000, "after_last_step_ms": 1_000, "outside_steps_ms": 2_000})
+        );
+    }
+
+    #[test]
     fn groups_joined_rows_by_job() {
         let rows: Vec<JoinedRow> = serde_json::from_value(json!([
             {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished": 9,
@@ -541,7 +642,9 @@ mod tests {
         let value = receipt(&jobs[0].0, &jobs[0].1, Some(9_000));
         assert_eq!(value["stages"]["fetch"]["failed_steps"], 1);
         assert_eq!(value["totals"]["d1_queries"], 10);
+        assert!(value["time_to_first_file_ms"].is_null());
         assert_eq!((jobs[1].0.id.as_str(), jobs[1].1.len()), ("job-a", 0));
+        assert!(receipt(&jobs[1].0, &jobs[1].1, Some(8_000))["overhead"].is_null());
     }
 
     #[test]
