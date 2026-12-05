@@ -1450,6 +1450,77 @@ async function seedProviderStats(db) {
     .bind("news.example.net", 563, 4_500_000_000, 42, 7, 3).run();
 }
 
+async function assertBulkPriority(db) {
+  const jobId = (index) => `job-${String(index).padStart(22, "0")}`;
+  const ids = Array.from({ length: 40 }, (_, index) => jobId(index)).reverse();
+  const [manual, password, extensions, duplicate, hidden, completed, missing] =
+    Array.from({ length: 7 }, (_, index) => jobId(index + ids.length));
+  const fixtures = [...ids, manual, password, extensions, duplicate, hidden, completed];
+  const select = "id IN (SELECT value FROM json_each(?))";
+  const priorityRequest = async (value, priority, status = 200) => {
+    const query = new URLSearchParams({ mode: "queue", name: "priority", value: value.join(","), priority });
+    const response = await request(`/api?${query}`, { headers: { "X-API-Key": key } });
+    assert.equal(response.status, status);
+    const ref = response.headers.get("x-request-id");
+    const commands = (await until(() => {
+      const current = observations.filter((line) => line.includes(`ref: '${ref}'`));
+      return current.some((line) => line.includes("service: 'control'")) && current;
+    })).filter((line) => line.includes("service: 'queue'") && line.includes("route: '/commands'"));
+    assert.equal(commands.length, status === 400 ? 0 : 1);
+    return response.json();
+  };
+  const insert = db.prepare(`INSERT INTO jobs
+    (id, name, category, priority, bytes, state, phase, hidden, finished, queue_position)
+    VALUES (?, 'Priority fixture', 'tv', ?, 1, ?, ?, ?, ?, ?)`);
+  const states = async () => (await db.prepare(`SELECT DISTINCT priority, state, queue_position
+    FROM jobs WHERE ${select}`).bind(JSON.stringify(ids)).all()).results;
+  await db.prepare("UPDATE queue_control SET paused = 1 WHERE id = 1").run();
+  try {
+    await db.batch(ids.toReversed().map((id, index) =>
+      insert.bind(id, 0, "queued", "Waiting", 0, null, ids.length - index)));
+    assert.deepEqual(await priorityRequest(ids, -2), { status: true, nzo_ids: ids, position: 39 });
+    assert.deepEqual(await states(), [{ priority: -2, state: "paused", queue_position: null }]);
+    assert.deepEqual(await priorityRequest(ids, 1), { status: true, nzo_ids: ids, position: 39 });
+    assert.deepEqual(await states(), [{ priority: 1, state: "queued", queue_position: null }]);
+
+    await db.batch([
+      insert.bind(manual, 0, "paused", "Waiting", 0, null, null),
+      insert.bind(password, -2, "paused", "Waiting for archive password", 0, null, null),
+      insert.bind(extensions, -2, "paused", "Waiting for extension policy", 0, null, null),
+      insert.bind(duplicate, -2, "paused", "Possible media duplicate", 0, null, null),
+      insert.bind(hidden, 0, "queued", "Waiting", 1, null, null),
+      insert.bind(completed, 0, "completed", "Completed", 0, 1, null),
+    ]);
+    const unavailable = [password, extensions, duplicate, hidden, completed, missing];
+    const [later, first] = ids;
+    const untouched = () => db.prepare(`SELECT id, priority, state, phase FROM jobs WHERE ${select}
+      ORDER BY id`).bind(JSON.stringify(unavailable)).all();
+    const before = (await untouched()).results;
+    assert.deepEqual(await priorityRequest([password, first, manual, later, first, ...unavailable], 1),
+      { status: true, nzo_ids: [first, manual, later], position: 38 });
+    assert.deepEqual(await db.prepare("SELECT priority, state FROM jobs WHERE id = ?").bind(manual).first(),
+      { priority: 1, state: "paused" });
+    assert.deepEqual((await untouched()).results, before);
+    await priorityRequest(unavailable, 1, 409);
+    await priorityRequest([...ids, ids[0]], 1, 400);
+    await priorityRequest([ids[0], "invalid"], -2, 400);
+
+    const reversed = ids.toReversed();
+    const [paused, resumed] = await Promise.all([priorityRequest(ids, -2), priorityRequest(reversed, 1)]);
+    assert.deepEqual(paused, { status: true, nzo_ids: ids, position: 40 });
+    assert.deepEqual(resumed, { status: true, nzo_ids: reversed, position: 0 });
+    const final = await states();
+    assert.equal(final.length, 1, "overlapping batches left mixed priority or state");
+    const [state] = final;
+    assert.deepEqual(state, state.priority === -2
+      ? { priority: -2, state: "paused", queue_position: null }
+      : { priority: 1, state: "queued", queue_position: null });
+  } finally {
+    await db.prepare(`DELETE FROM jobs WHERE ${select}`).bind(JSON.stringify(fixtures)).run();
+    await db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1").run();
+  }
+}
+
 async function queueSmoke(db, bucket, staging, runSweep) {
   // Check the production shard route with a mix of cached and spilled reads.
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
@@ -1526,6 +1597,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(await api("/api/admin"), defaultAdmin);
   assert.deepEqual(await api("/fixture/downloads/api/admin"), defaultAdmin);
   await assertRequestReferences();
+  await assertBulkPriority(db);
   const development = await mf.getWorker("development");
   assert.equal((await development.fetch("http://localhost/")).status, 200);
   assert.equal((await development.fetch("http://fixture.example/")).status, 401);
