@@ -8,10 +8,11 @@ import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
+import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -369,6 +370,7 @@ const sfvLarge = Buffer.alloc(sfvPartBytes + 53, 0x61);
 sfvLarge.fill(0x62, sfvPartBytes);
 const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
 const sfvReads = new Map();
+const sfvManifestReads = new Map();
 let firstSegmentCalls = 0;
 let simulatedFailures = 0;
 let releasePaused;
@@ -748,6 +750,13 @@ async function outbound(request) {
     sfvReads.set(url.pathname.slice(1), await request.json());
     return new Response(null, { status: 204 });
   }
+  if (url.hostname === "sfv-manifest-proof.example.net") {
+    const id = url.pathname.slice(1);
+    const attempts = sfvManifestReads.get(id) ?? [];
+    attempts.push(await request.json());
+    sfvManifestReads.set(id, attempts);
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "nested-proof.example.net") {
     const job = url.pathname.slice(1);
     const attempts = nestedReads.get(job) ?? [];
@@ -1056,6 +1065,7 @@ const signatureRelease = "Signature reads";
 const signatureRetry = "Signature read retry";
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
+import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 export default class extends Control {
   fetch(request) {
@@ -1234,6 +1244,14 @@ export class DownloadPipeline extends Pipeline {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
+    const sfvMode = /^SFV manifests (match|conflict|badcase|retry) /.exec(jobName)?.[1];
+    if (sfvMode) {
+      const fixture = sfvManifestFixture(this.env, sfvMode, (proof) =>
+        fetch("https://sfv-manifest-proof.example.net/" + event.payload, {
+          method: "POST", body: JSON.stringify(proof),
+        }));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
     let failNestedRead = jobName === "NZB wrapper";
@@ -1404,6 +1422,8 @@ const controlModules = [
   { type: "ESModule", path: fileURLToPath(new URL("smoke-entry.mjs", root)), contents: retryEntry },
   { type: "ESModule", path: fileURLToPath(new URL("tests/archive-catalog-fixture.mjs", root)),
     contents: await read(root, "tests/archive-catalog-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/sfv-manifest-fixture.mjs", root)),
+    contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -4272,6 +4292,83 @@ async function signatureSmoke(bucket, settings) {
   if (standalone) console.log(JSON.stringify({ delayMs: signatureDelayMs, timings, published, failureRetry: "passed" }));
 }
 
+async function sfvManifestSmoke(bucket, staging, settings) {
+  const saved = settings.output;
+  settings.output = { ...saved, collision: "suffix" };
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const standalone = shard === "sfv";
+  const expectedPeak = standalone && process.env.SFV_BASELINE === "1" ? 1 : 2;
+  const samples = standalone ? 7 : 1;
+  const upper = Buffer.from("first case-sensitive file");
+  const lower = Buffer.from("second case-sensitive file");
+  const crc = (bytes) => crc32(bytes).toString(16).padStart(8, "0");
+  const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const timings = [];
+  const verdicts = {};
+  let published;
+  const modes = [...Array(samples).fill("match"), "conflict", "badcase", "retry"];
+  for (const [sample, mode] of modes.entries()) {
+    const name = `SFV manifests ${mode} ${sample}`;
+    const lines = [
+      `Case.txt ${crc(upper)}\n`,
+      mode === "conflict" ? `Case.txt ${crc(lower)}\n` : `case.txt ${mode === "badcase" ? crc(upper) : crc(lower)}\n`,
+      "CASE.TXT 00000000\n", // Ambiguous folded lookup must not check either file.
+      `Case.txt ${crc(upper)}\n`,
+    ];
+    const manifests = lines.map((line, index) => [
+      `${index + 1}.${index === 0 ? "SFV" : "sfv"}`,
+      Buffer.from(`${line};${" ".repeat(manifestSizes[index] - line.length - 2)}\n`),
+    ]);
+    const files = [["Case.txt", upper], ["case.txt", lower], ...manifests];
+    const ids = files.map((file, index) => {
+      const article = `sfv-manifest-${sample}-${index}`;
+      parts.set(`<${article}>`, file);
+      return article;
+    });
+    const id = await add(name, ids.reverse(), 0, "", { pp: "1" });
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}/`;
+    const objects = (await bucket.list({ prefix })).objects;
+    const attempts = sfvManifestReads.get(id);
+    if (mode === "conflict" || mode === "badcase") {
+      assert.equal(result.status, "Failed");
+      assert.equal(result.fail_message, mode === "conflict" ? "Pipeline step failed" : "SFV checksum mismatch");
+      assert.deepEqual(objects, []);
+      assert.ok(attempts.every(({ completed, heads }) => !completed && heads === Number(mode === "badcase") * 2));
+    } else {
+      assert.equal(result.status, "Completed", result.fail_message);
+      assert.deepEqual(attempts.map(({ injectedFailure, completed }) => [injectedFailure, completed]),
+        mode === "retry" ? [[true, false], [false, true]] : [[false, true]]);
+      const { manifests: reads, peak, elapsedMs, gets, heads, pending } = attempts.at(-1);
+      assert.deepEqual(reads.toSorted(), [0, 1, 2, 3]);
+      assert.equal(peak, expectedPeak);
+      assert.ok(elapsedMs >= manifestDelayMs);
+      assert.equal(pending, 0);
+      assert.equal(gets, files.length + manifests.length, "one probe per file and one full read per manifest");
+      assert.equal(heads, 2, "both exact case spellings must be checked");
+      const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+        key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+      ])));
+      assert.deepEqual(actual, Object.fromEntries([
+        ["Case.txt", upper], ["case (2).txt", lower], ...manifests,
+      ].map(([path, bytes]) => [path, digest(bytes)])));
+      if (mode === "match") {
+        timings.push({ elapsedMs, peak, gets, heads });
+        published = actual;
+      } else {
+        assert.deepEqual(actual, published);
+      }
+    }
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+    verdicts[mode] = { status: result.status, failure: result.fail_message, attempts: attempts.length };
+    sfvManifestReads.delete(id);
+  }
+  settings.output = saved;
+  await save();
+  if (standalone) console.log(JSON.stringify({ delayMs: manifestDelayMs, timings, published, verdicts }));
+}
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
@@ -4279,6 +4376,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     : await configureAutomationFixtures(db, settings);
   const saveSettings = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await signatureSmoke(bucket, settings);
+  await sfvManifestSmoke(bucket, staging, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -5552,6 +5650,7 @@ try {
     await assertRawDecode(bucket, await api("/api/settings"));
   }
   if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
+  if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {
