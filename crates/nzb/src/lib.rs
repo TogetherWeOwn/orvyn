@@ -1,5 +1,7 @@
 //! Parse NZB indexes and normalize each file's segments into download order.
 
+use std::ops::Range;
+
 mod names;
 pub mod postprocess;
 
@@ -17,6 +19,12 @@ pub struct NzbDocument {
     files: Vec<NzbFile>,
     total_bytes: u64,
     total_segments: usize,
+}
+
+/// Byte ranges from a validated NZB, indexed by original file position.
+pub struct NzbXmlFiles<'a> {
+    xml: &'a str,
+    ranges: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,42 +90,53 @@ pub enum NzbError {
     TotalsOverflow,
 }
 
-impl NzbDocument {
-    /// Copy selected file elements in queue order while preserving the original
-    /// root namespaces and metadata, including any archive password.
-    pub fn select_xml_files(xml: &str, positions: &[usize]) -> Result<Option<String>, NzbError> {
+impl<'a> NzbXmlFiles<'a> {
+    pub fn parse(xml: &'a str) -> Result<Self, NzbError> {
         let doc = xml_document(xml)?;
-        let files: Vec<_> = doc
-            .root_element()
+        let root = doc.root_element();
+        NzbDocument::from_root(root)?;
+        let ranges = root
             .children()
             .filter(|node| node.has_tag_name("file"))
             .map(|node| node.range())
             .collect();
-        let (Some(first), Some(last)) = (files.first(), files.last()) else {
-            return Ok(None);
-        };
-        if positions.is_empty() || positions.len() >= files.len() {
-            return Ok(None);
-        }
-        let mut selected = String::with_capacity(xml.len());
-        selected.push_str(&xml[..first.start]);
-        let mut used = vec![false; files.len()];
-        for &position in positions {
-            let Some(range) = files.get(position) else {
-                return Ok(None);
-            };
-            if std::mem::replace(&mut used[position], true) {
-                return Ok(None);
-            }
-            selected.push_str(&xml[range.clone()]);
-        }
-        selected.push_str(&xml[last.end..]);
-        Ok(Some(selected))
+        Ok(Self { xml, ranges })
     }
 
+    pub fn file_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Copy selected file elements in queue order while preserving the original
+    /// root namespaces and metadata, including any archive password.
+    pub fn select(&self, positions: &[usize]) -> Option<String> {
+        if positions.is_empty() || positions.len() >= self.file_count() {
+            return None;
+        }
+        let first = self.ranges.first()?;
+        let last = self.ranges.last()?;
+        let mut selected = String::with_capacity(self.xml.len());
+        selected.push_str(&self.xml[..first.start]);
+        let mut used = vec![false; self.file_count()];
+        for &position in positions {
+            let range = self.ranges.get(position)?;
+            if std::mem::replace(&mut used[position], true) {
+                return None;
+            }
+            selected.push_str(&self.xml[range.clone()]);
+        }
+        selected.push_str(&self.xml[last.end..]);
+        Some(selected)
+    }
+}
+
+impl NzbDocument {
     pub fn parse(xml: &str) -> Result<Self, NzbError> {
         let doc = xml_document(xml)?;
-        let root = doc.root_element();
+        Self::from_root(doc.root_element())
+    }
+
+    fn from_root(root: Node<'_, '_>) -> Result<Self, NzbError> {
         let namespace = root.tag_name().namespace();
         if root.tag_name().name() != "nzb" || !matches!(namespace, None | Some(NZB_NAMESPACE)) {
             return Err(NzbError::Root);
@@ -205,6 +224,8 @@ impl NzbDocument {
 }
 
 fn xml_document(xml: &str) -> Result<roxmltree::Document<'_>, NzbError> {
+    #[cfg(test)]
+    tests::XML_PARSES.with(|count| count.set(count.get() + 1));
     Ok(roxmltree::Document::parse_with_options(
         xml,
         ParsingOptions {

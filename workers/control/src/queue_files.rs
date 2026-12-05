@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nzb_index::{subject_filename, NzbDocument};
+use nzb_index::{subject_filename, NzbXmlFiles};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::{wasm_bindgen::JsValue, Env, Response, Result};
@@ -49,9 +49,9 @@ pub(crate) fn selection(file_order: Option<&str>) -> Result<Option<Vec<usize>>> 
         .transpose()
 }
 
-fn order(file_order: Option<&str>, index: &NzbDocument) -> Result<Vec<usize>> {
-    let order = selection(file_order)?.unwrap_or_else(|| (0..index.files().len()).collect());
-    if order.is_empty() || order.iter().any(|&id| id >= index.files().len()) {
+fn order(file_order: Option<&str>, file_count: usize) -> Result<Vec<usize>> {
+    let order = selection(file_order)?.unwrap_or_else(|| (0..file_count).collect());
+    if order.is_empty() || order.iter().any(|&id| id >= file_count) {
         return Err(error("Invalid saved file order"));
     }
     Ok(order)
@@ -86,9 +86,8 @@ pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response
         .ok_or_else(|| error("missing NZB body"))?
         .text()
         .await?;
-    let index = NzbDocument::parse(&xml).map_err(|_| error("invalid retained NZB"))?;
-    let mut remaining = order(job.file_order.as_deref(), &index)?;
-    drop(index);
+    let index = NzbXmlFiles::parse(&xml).map_err(|_| error("invalid retained NZB"))?;
+    let mut remaining = order(job.file_order.as_deref(), index.file_count())?;
     #[derive(Deserialize)]
     struct FinishedFile {
         file_id: usize,
@@ -104,8 +103,7 @@ pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response
     let original_count = remaining.len();
     remaining.retain(|file_id| !finished.contains(file_id));
     let selected = if remaining.len() < original_count {
-        NzbDocument::select_xml_files(&xml, &remaining)
-            .map_err(|_| error("invalid retained NZB"))?
+        index.select(&remaining)
     } else {
         None
     };
@@ -186,7 +184,7 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
             "files": saved.iter().map(FileProgress::slot).collect::<Vec<_>>(), "editable": false
         }));
     };
-    let order = order(file_order.as_deref(), &index)?;
+    let order = order(file_order.as_deref(), index.files().len())?;
     let saved: BTreeMap<_, _> = saved.into_iter().map(|file| (file.file_id, file)).collect();
     let slots: Vec<_> = order
         .into_iter()
@@ -257,7 +255,7 @@ pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> R
     else {
         return failure("No retained NZB is available", 409);
     };
-    let mut order = order(job.file_order.as_deref(), &index)?;
+    let mut order = order(job.file_order.as_deref(), index.files().len())?;
     if !selected.iter().all(|position| order.contains(position)) {
         return failure("File selection changed. Reload the files.", 409);
     }

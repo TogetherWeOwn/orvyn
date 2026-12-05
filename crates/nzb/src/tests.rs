@@ -1,4 +1,9 @@
 use super::*;
+use std::cell::Cell;
+
+thread_local! {
+    pub(super) static XML_PARSES: Cell<usize> = const { Cell::new(0) };
+}
 
 fn file(segments: &str) -> String {
     format!(
@@ -16,26 +21,52 @@ fn parse_files(files: &str) -> Result<NzbDocument, NzbError> {
 const SEGMENT: &str = r#"<segment bytes="9" number="1">part@example</segment>"#;
 
 #[test]
-fn selects_retry_files_in_queue_order_and_keeps_metadata() {
+fn selects_retry_xml_from_one_parse() {
+    let prefix = format!(
+        "<?xml version='1.0'?>\r\n<!DOCTYPE n:nzb SYSTEM 'nzb.dtd'>\r\n\
+         <n:nzb xmlns:n='{NZB_NAMESPACE}'><n:head><n:meta type='password'>a&amp;b</n:meta></n:head>\r\n"
+    );
+    let suffix = "\r\n<!-- trailer --></n:nzb>\r\n";
+    let files: Vec<_> = (0..512)
+        .map(|id| {
+            format!(
+                "<n:file subject='é &amp; {id}' date='1' poster='p'>\r\n\
+                 <n:groups><n:group>alt.example</n:group></n:groups>\r\n\
+                 <n:segments><!-- original bytes --><n:segment number='1' bytes='9'>\
+                 <![CDATA[part{id}@example]]></n:segment></n:segments></n:file>"
+            )
+        })
+        .collect();
     let input = format!(
-        r#"<n:nzb xmlns:n="{NZB_NAMESPACE}"><n:head><n:meta type="password">a&amp;b</n:meta></n:head>{}{}{}</n:nzb>"#,
-        file(SEGMENT),
-        file(&SEGMENT.replace("part@", "next@")),
-        file(&SEGMENT.replace("part@", "last@")),
-    ).replace("<file ", "<n:file ").replace("</file>", "</n:file>")
-     .replace("<groups>", "<n:groups>").replace("</groups>", "</n:groups>")
-     .replace("<group>", "<n:group>").replace("</group>", "</n:group>")
-     .replace("<segments>", "<n:segments>").replace("</segments>", "</n:segments>")
-     .replace("<segment ", "<n:segment ").replace("</segment>", "</n:segment>");
-    let reduced = NzbDocument::select_xml_files(&input, &[2, 0])
-        .unwrap()
-        .unwrap();
-    let expected = NzbDocument::parse(&input)
-        .unwrap()
-        .into_selection(&[2, 0])
-        .unwrap();
-    assert_eq!(NzbDocument::parse(&reduced).unwrap(), expected);
-    assert!(reduced.len() < input.len());
+        "{prefix}{}{suffix}",
+        files.join("\r\n<!-- between files -->\r\n")
+    );
+    let positions: Vec<_> = (0..512).rev().step_by(2).collect();
+    let expected = format!(
+        "{prefix}{}{suffix}",
+        positions
+            .iter()
+            .map(|&id| files[id].as_str())
+            .collect::<String>()
+    );
+
+    XML_PARSES.with(|count| count.set(0));
+    let index = NzbXmlFiles::parse(&input).unwrap();
+    assert_eq!(index.file_count(), 512);
+    assert_eq!(index.select(&positions).as_deref(), Some(expected.as_str()));
+    assert!(index.select(&[]).is_none());
+    assert!(index.select(&(0..512).collect::<Vec<_>>()).is_none());
+    assert!(index.select(&[512]).is_none());
+    assert!(index.select(&[0, 0]).is_none());
+    let parses = XML_PARSES.with(Cell::get);
+    assert_eq!(parses, 1);
+    eprintln!("retained_files=512 selected_files=256 xml_parses={parses}");
+
+    let invalid = input.replace("part0@example", "invalid message id");
+    assert!(matches!(
+        NzbXmlFiles::parse(&invalid),
+        Err(NzbError::MessageId(_))
+    ));
 }
 
 #[test]
