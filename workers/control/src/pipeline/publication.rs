@@ -27,6 +27,7 @@ use crate::{
 
 pub(super) const MAX_OUTPUTS: usize = 16_384;
 const MAX_KEY_BYTES: usize = 1024;
+const MANIFEST_READS_IN_FLIGHT: usize = 3;
 
 /// Paths of an archive published in the step that checks them, which bounds that step's D1
 /// queries for its outputs.
@@ -580,8 +581,12 @@ impl Pipeline {
             let mut batches = vec![singles];
             let mut files = batches[0].len();
             let mut bytes = 0;
-            for scope in scopes {
-                let batch = context.read_manifest(scope).await?;
+            // Apply the aggregate limits and resolve collisions in archive order.
+            let mut manifests = stream::iter(scopes)
+                .map(|scope| context.read_manifest(scope))
+                .buffered(MANIFEST_READS_IN_FLIGHT);
+            while let Some(batch) = manifests.next().await {
+                let batch = batch?;
                 files += batch.len();
                 bytes += batch
                     .iter()
