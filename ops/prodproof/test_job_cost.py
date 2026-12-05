@@ -37,6 +37,32 @@ class JobCostTest(unittest.TestCase):
         self.assertEqual(report["usageAccounting"]["unattributedByReason"]["rollout"],
                          analytics[0])
 
+    def test_completed_small_job_latency_is_scoped_to_each_stable_serving_interval(self):
+        small = [self.row(f"small-{i}", 1, 1 + i * 100) for i in range(1, 21)]
+        small[0].update(timeToFirstFileMs="0", firstFileLagMs=-1, weight=99)
+        small[1].update(timeToFirstFileMs=100, firstFileLagMs=0)
+        small[2].update(timeToFirstFileMs=None, firstFileLagMs=75)
+        small[3].update(timeToFirstFileMs=-1, firstFileLagMs="NaN")
+        retry = self.row(small[0]["job"], 6200, 6700, attempt=1)
+        rows = [*small, small[0], retry,
+                self.row("crosses", 2500, 4700), self.row("rollout", 3200, 3500),
+                self.row("zero", 1, 90, size=0), self.row("large", 1, 99, size=1_000_000_001),
+                {**self.row("failed", 1, 2), "state": "failed"},
+                {**self.row("deleted", 1, 2), "state": "deleted"}]
+        report = job_cost.report(rows, {}, [(0, 3000, "a"), (3000, 4000, None),
+                                           (4000, 6000, "b"), (6000, 9000, "a")])
+        original, intermediate, rollback = [r["smallJobLatency"] for r in report["releases"]]
+        no_samples = {"samples": 0, "p50": None, "p95": None}
+        self.assertEqual(original, {
+            "wallMs": {"samples": 20, "p50": 1050, "p95": 1900},
+            "timeToFirstFileMs": {"samples": 2, "p50": 50, "p95": 100},
+            "firstFileLagMs": {"samples": 2, "p50": 37.5, "p95": 75},
+        })
+        self.assertEqual(intermediate, dict.fromkeys(original, no_samples))
+        self.assertEqual(rollback, {**intermediate,
+                                    "wallMs": {"samples": 1, "p50": 500, "p95": 500}})
+        self.assertEqual(report["unassignedJobs"], 2)
+
     def test_idle_overlap_and_rollout_reconcile_each_counter(self):
         rows = [self.row("small", 10000, 40000),
                 self.row("large", 20000, 50000, size=2_000_000_000),
