@@ -17,7 +17,8 @@ FULL_JOBS = {
     "Full suite / Articles, PAR2 and egress / Build Worker component",
 }
 FULL_STEPS = {
-    "Rust preflight": {"Scan for secrets", "Format", "Lint native Rust", "Audit the Rust lockfile"},
+    # Main runs its own audit even when it reuses a PR bundle.
+    "Rust preflight": {"Scan for secrets", "Format", "Lint native Rust"},
     "Full suite / WebAssembly lint and tests": {"Lint WebAssembly", "Run WebAssembly tests"},
     "Rust checks": {"Run workerd smoke", "Save tested Worker builds"},
 }
