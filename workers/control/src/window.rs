@@ -17,11 +17,11 @@ use nzb_unpack::WindowPool;
 use nzb_window::{FRAGMENT_BYTES, MAX_FRAGMENTS, MAX_WINDOW_BYTES, PAGE_BYTES};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use worker::{Env, Method, ObjectNamespace, Request, RequestInit, Response, Result, State, Stub};
+use worker::{
+    ByteStream, Env, Method, ObjectNamespace, Request, RequestInit, Response, Result, State, Stub,
+};
 
-#[cfg(feature = "archive-worker")]
-use crate::bounded;
-use crate::error;
+use crate::{bounded, error};
 
 const PAGES_PER_SHARD: usize = 32;
 const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
@@ -1011,17 +1011,26 @@ fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Re
     Ok(())
 }
 
-/// Read an internal Durable Object body with one copy into Wasm memory. A
-/// stream would cross into Wasm once per chunk.
+/// Read a sized internal body with one copy into Wasm memory. Stream an
+/// unsized body so the limit applies before the entire body is buffered.
 async fn whole_body(body: &JsValue, limit: usize) -> Result<Vec<u8>> {
     let headers: web_sys::Headers = Reflect::get(body, &"headers".into())?.unchecked_into();
-    if let Some(length) = headers.get("content-length")? {
-        if length
-            .parse::<usize>()
-            .map_or(true, |length| length > limit)
-        {
-            return Err(error("body exceeds size limit"));
+    let Some(length) = headers.get("content-length")? else {
+        let stream = Reflect::get(body, &"body".into())?;
+        if stream.is_null() {
+            return Ok(Vec::new());
         }
+        return bounded(
+            ByteStream::from(stream.dyn_into::<web_sys::ReadableStream>()?),
+            limit,
+        )
+        .await;
+    };
+    if length
+        .parse::<usize>()
+        .map_or(true, |length| length > limit)
+    {
+        return Err(error("body exceeds size limit"));
     }
     let read: Function = Reflect::get(body, &"arrayBuffer".into())?.dyn_into()?;
     let buffer = JsFuture::from(read.call0(body)?.dyn_into::<Promise>()?).await?;

@@ -341,7 +341,7 @@ impl PagedWindow {
 
     pub fn put(&mut self, offset: usize, byte: u8) {
         assert!(offset < self.len);
-        if self.defer_literals(offset, &[byte]) {
+        if self.defer_literals(offset, &[byte]) || self.failure.is_some() {
             return;
         }
         let page = offset / PAGE_BYTES;
@@ -582,6 +582,9 @@ impl PagedWindow {
     }
 
     fn deferring(&mut self, bytes: usize) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
         let Some(history) = &self.history else {
             return false;
         };
@@ -613,13 +616,16 @@ impl PagedWindow {
             .checked_sub(source)
             .map_or(len, |period| len.min(period));
         assert!(source_len <= self.len - source);
-        if !self.deferring(len) && self.failure.is_none() && self.copy_hot(source, dest, len) {
+        let deferring = self.deferring(len);
+        if self.failure.is_some() || (!deferring && self.copy_hot(source, dest, len)) {
             return;
         }
         let fragments = source / FRAGMENT_BYTES..(source + source_len).div_ceil(FRAGMENT_BYTES);
         if len > PAGE_BYTES || fragments.len() > MAX_FRAGMENTS {
             self.flush_history();
-            self.copy_now(source, dest, len);
+            if self.failure.is_none() {
+                self.copy_now(source, dest, len);
+            }
             return;
         }
 
@@ -635,6 +641,9 @@ impl PagedWindow {
                 .count();
             if history.queued_count() + added > MAX_FRAGMENTS {
                 self.flush_history();
+                if self.failure.is_some() {
+                    return;
+                }
             }
         }
         for index in fragments {
@@ -722,10 +731,17 @@ impl PagedWindow {
         history.pending_bytes = 0;
         if let Err(error) = self.fetch_fragments(&reads) {
             self.failure = Some(error);
+            self.history
+                .as_mut()
+                .expect("batched history")
+                .clear_queue(reads);
             return;
         }
 
         for operation in operations.drain(..) {
+            if self.failure.is_some() {
+                break;
+            }
             match operation {
                 Operation::Literals { offset, start, len } => {
                     self.write_now(offset, &literals[start..start + len])
@@ -1167,19 +1183,23 @@ mod tests {
         assert!(window.status().is_ok());
     }
 
-    #[test]
-    fn unavailable_page_is_a_sticky_error() {
-        struct LostPages;
-        impl PageStore for LostPages {
-            fn read(&mut self, _: usize, _: &mut [u8]) -> io::Result<()> {
-                Err(io::Error::other("page lost"))
-            }
-
-            fn write(&mut self, _: usize, _: &[u8]) -> io::Result<()> {
-                Ok(())
-            }
+    struct LostPages;
+    impl PageStore for LostPages {
+        fn read(&mut self, _: usize, _: &mut [u8]) -> io::Result<()> {
+            Err(io::Error::other("page lost"))
         }
 
+        fn read_fragments(&mut self, _: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+            Err(io::Error::other("page lost"))
+        }
+
+        fn write(&mut self, _: usize, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unavailable_page_is_a_sticky_error() {
         let mut window = PagedWindow::new(MAX_WINDOW_BYTES, Box::new(LostPages)).unwrap();
         for page in 0..=CACHE_PAGES {
             window.put(page * PAGE_BYTES, 42);
@@ -1189,6 +1209,29 @@ mod tests {
         assert!(window.status().is_err());
         window.reset();
         assert!(window.status().is_err());
+    }
+
+    #[test]
+    fn failed_fragment_read_discards_deferred_work() {
+        let mut window = PagedWindow::new(PAGE_BYTES * 2, Box::new(LostPages))
+            .unwrap()
+            .with_batched_history();
+        window.restore(vec![true, false]).unwrap();
+        window.copy_forward(0, PAGE_BYTES, 1);
+        window.fill(PAGE_BYTES, PAGE_BYTES, 0);
+        assert_eq!(window.history.as_ref().unwrap().queued_count(), 1);
+
+        // The next copy flushes the existing batch and the backend read fails.
+        window.copy_forward(0, PAGE_BYTES, PAGE_BYTES);
+        assert_eq!(window.status().unwrap_err().to_string(), "page lost");
+        assert!(!window.history.as_ref().unwrap().queued(0));
+
+        window.put(PAGE_BYTES, 1);
+        window.write(PAGE_BYTES, &[2]);
+        window.fill(PAGE_BYTES, 3, 0);
+        let history = window.history.as_ref().unwrap();
+        assert_eq!(history.queued_count(), 0);
+        assert!(history.operations.is_empty());
     }
 
     #[test]
