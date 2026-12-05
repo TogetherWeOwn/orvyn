@@ -278,7 +278,7 @@ class S3:
     def sha256(self, bucket, key):
         """Stream the object and return (bytes, hex SHA-256) without buffering it."""
         digest, size = hashlib.sha256(), 0
-        with self._send("GET", self._url(bucket, key), stream=True) as response:
+        with self._send("GET", self._url(bucket, key), stream=True, retry=False) as response:
             while chunk := response.read(1 << 20):
                 digest.update(chunk)
                 size += len(chunk)

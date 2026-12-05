@@ -7,6 +7,7 @@ journaled in ``state.json`` before it is made; ``restore`` (and ``recover`` afte
 crash) undoes exactly what the journal records and nothing else.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import copy
 import fcntl
@@ -32,6 +33,7 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+READBACK_STREAMS = 4
 
 
 class ProofFailure(Exception):
@@ -382,9 +384,10 @@ class Run:
             self.journal(prefixes={**self.state["prefixes"], label: root})
         self.step("terminal", jobs={label: self.receipt["jobs"][label]["state"] for label in self.jobs})
 
-    def readback(self, s3):
+    def readback(self, s3, readers):
         self.guard("readback")
-        bucket, matched, total = self.deployment.completed_bucket, 0, 0
+        bucket, total = self.deployment.completed_bucket, 0
+        outputs = {}
         for label in self.jobs:
             entry = self.receipt["jobs"][label]
             manifest = self.manifests[label]
@@ -395,17 +398,24 @@ class Run:
             extra, missing = sorted(set(listed) - set(expected)), sorted(set(expected) - set(listed))
             check(not extra and not missing, "readback",
                   f"{label}: published keys differ (missing {missing[:3]}, unexpected {extra[:3]})")
-            results = []
-            for key, member in expected.items():
-                total += 1
-                size, digest = s3.sha256(bucket, key)
-                ok = size == member["bytes"] and digest == member["sha256"]
-                results.append({"path": member["path"], "key": key, "bytes": size, "sha256": digest, "ok": ok})
-                matched += ok
-            entry["readback"] = results
-            check(all(r["ok"] for r in results), "readback", f"{label}: SHA-256 mismatch")
-        self.receipt["sha256"] = {"matched": matched, "expected": total}
-        self.step("readback", matched=matched, expected=total)
+            outputs[label] = expected
+
+        def checksum(key, member):
+            size, digest = s3.sha256(bucket, key)
+            ok = size == member["bytes"] and digest == member["sha256"]
+            return {"path": member["path"], "key": key, "bytes": size, "sha256": digest, "ok": ok}
+
+        streams = ThreadPoolExecutor(max_workers=READBACK_STREAMS)
+        readers.callback(streams.shutdown, cancel_futures=True)
+        pending = {label: [streams.submit(checksum, key, member) for key, member in expected.items()]
+                   for label, expected in outputs.items()}
+        for label, futures in pending.items():
+            results = [future.result() for future in futures]
+            self.receipt["jobs"][label]["readback"] = results
+            check(all(result["ok"] for result in results), "readback", f"{label}: SHA-256 mismatch")
+            total += len(results)
+        self.receipt["sha256"] = {"matched": total, "expected": total}
+        self.step("readback", matched=total, expected=total)
 
     def delete_history(self, job, row, root):
         """Remove the history entry; delete files only when every journaled key is job-owned."""
@@ -596,10 +606,17 @@ class Run:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
         failure, current = None, "start"
+        stopping = False
 
         def interrupt(signum, _frame):
+            nonlocal stopping
+            if stopping:
+                return
+            stopping = True
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt
             raise Interrupted(signal.Signals(signum).name)
-        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
         try:
             with ExitStack() as held:
                 try:
@@ -612,6 +629,7 @@ class Run:
                     with ExitStack() as stack:
                         self.journal()
                         s3 = None
+                        readers = ExitStack()
                         try:
                             current = "preflight"
                             self.preflight()
@@ -630,7 +648,7 @@ class Run:
                             steps = (("configure", self.hold_queue),
                                      ("configure", lambda: self.configure(self.endpoint)),
                                      ("submit", self.submit), ("terminal", self.settle),
-                                     ("readback", lambda: self.readback(s3)), ("remove", self.remove),
+                                     ("readback", lambda: self.readback(s3, readers)), ("remove", self.remove),
                                      ("cleanup_audit", lambda: self.audit(s3)))
                             for current, action in steps:  # noqa: B007 - the except clause reads current
                                 action()
@@ -639,9 +657,9 @@ class Run:
                         except (Exception, KeyboardInterrupt, Interrupted) as error:
                             failure = ProofFailure(current, f"{type(error).__name__}: {error}")
                         finally:
-                            # Restoration must not be cut short by a second signal.
-                            for sig in previous:
-                                signal.signal(sig, signal.SIG_IGN)
+                            # Finish active reads before deleting objects or revoking the grant.
+                            stopping = True
+                            readers.close()
                             self.receipt["origin"] = lease.stats()
                             self.restore(s3)
                             self.receipt["cleanup_errors"] += [redact(e) for e in lease.retire()]
