@@ -95,7 +95,9 @@ def check_wrappers(workflows):
             for tool in WRAPPER_SET.findall(script):
                 if tool.startswith(("/", "$")):
                     continue
-                if not re.search(r"command -v\s+%s\b" % re.escape(tool), script):
+                # The wrapper must sit behind the check: `if command -v x` or `command -v x ... &&`.
+                guard = r"(?:\bif\s+command -v\s+{0}\b|\bcommand -v\s+{0}\b[^\n;|]*&&)".format(re.escape(tool))
+                if not re.search(guard, script):
                     errors.append(
                         f"{path}: job `{job_id}` step {name!r} sets a Rust wrapper to {tool} "
                         f"without `command -v {tool}`"

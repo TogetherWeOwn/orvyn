@@ -176,14 +176,14 @@ jobs:
   rust:
     # The protected check name stays literal: the overflow executor matches the
     # raw `name:` text, and ops/ci_config_check.py enforces it before push.
-    # A draft fails this check so a skipped draft run never reads as a pass
-    # before the ready run reports. A successful docs-only preflight skips it
-    # as a success.
+    # Drafts skip it; marking a PR ready queues a new pending "Rust checks" for
+    # the same SHA at once. A successful docs-only preflight skips it as a success.
     name: Rust checks
     needs: [preflight, reuse, full]
     if: >-
-      ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft ||
-          needs.preflight.result != 'success' || needs.preflight.outputs.rust != 'false') }}
+      ${{ always() && (github.event_name != 'pull_request' ||
+          (!github.event.pull_request.draft &&
+           (needs.preflight.result != 'success' || needs.preflight.outputs.rust != 'false'))) }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
@@ -191,11 +191,6 @@ jobs:
       workers-digest: ${{ steps.passed.outputs.digest }}
       workers-run: ${{ steps.passed.outputs.run }}
     steps:
-      - name: Wait for a ready pull request
-        if: github.event.pull_request.draft
-        run: |
-          echo '::error::Draft pull request: Rust checks run when it is marked ready for review.'
-          exit 1
       - name: Require preflight and build results
         env:
           PREFLIGHT: ${{ needs.preflight.result }}

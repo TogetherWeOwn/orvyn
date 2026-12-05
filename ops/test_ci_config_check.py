@@ -68,6 +68,12 @@ class Wrappers(unittest.TestCase):
             [],
         )
 
+    def test_unused_command_check_fails(self):
+        self.assertTrue(self.errors("command -v sccache || true; echo 'RUSTC_WRAPPER=sccache' >> \"$GITHUB_ENV\""))
+
+    def test_and_guard_passes(self):
+        self.assertEqual(self.errors("command -v sccache >/dev/null && echo 'RUSTC_WRAPPER=sccache' >> \"$GITHUB_ENV\""), [])
+
     def test_env_wrapper_fails(self):
         text = "on: [pull_request]\nenv:\n  RUSTC_WRAPPER: sccache\njobs: {}\n"
         self.assertTrue(check.check_wrappers(workflow(text)))
@@ -115,6 +121,17 @@ class RecordBundle(unittest.TestCase):
         result = self.record(FULL_DIGEST="")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("artifact digest is missing", result.stdout)
+
+    def test_reused_bundle_passes(self):
+        result = self.record(FULL="skipped", PROOF="same tree", PR_ARTIFACT="43",
+                             PR_DIGEST="sha256:" + "c" * 64, PR_RUN="8")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_reused_run_names_the_output(self):
+        result = self.record(FULL="skipped", PROOF="same tree", PR_ARTIFACT="43",
+                             PR_DIGEST="sha256:" + "c" * 64, PR_RUN="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("source run is missing", result.stdout)
 
     def test_missing_artifact_id_names_the_output(self):
         result = self.record(FULL_ARTIFACT="")
