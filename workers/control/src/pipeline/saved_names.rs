@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 /// An output file identified by where it was staged.
 pub(super) trait Staged {
     /// Staging scope, staged object key and size.
@@ -9,12 +11,23 @@ pub(super) trait Staged {
 /// plan applies only when every file in it is still staged for this job. It was validated
 /// for paths and collisions when it was saved.
 pub(super) fn covered<T: Staged>(staged: &[T], saved: &[T]) -> bool {
-    !saved.is_empty()
-        && saved.iter().all(|planned| {
-            staged
-                .iter()
-                .any(|file| file.identity() == planned.identity())
-        })
+    match saved {
+        [] => false,
+        [planned] => {
+            let identity = planned.identity();
+            staged.iter().any(|file| file.identity() == identity)
+        }
+        _ => {
+            let mut remaining: BTreeSet<_> = saved.iter().map(Staged::identity).collect();
+            for file in staged {
+                remaining.remove(&file.identity());
+                if remaining.is_empty() {
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -61,5 +74,22 @@ mod tests {
             bytes: 10,
         };
         assert!(!covered(&staged, &[other]));
+    }
+
+    #[test]
+    fn a_multi_file_plan_requires_exact_identity_but_allows_repeated_references() {
+        let staged = [file("a", 10), file("b", 5), file("c", 1)];
+        assert!(covered(
+            &staged,
+            &[file("b", 5), file("a", 10), file("b", 5)]
+        ));
+        assert!(!covered(&staged, &[file("b", 5), file("a", 11)]));
+        assert!(!covered(&staged, &[file("b", 5), file("missing", 10)]));
+        let other_scope = File {
+            scope: "job-2",
+            key: "a",
+            bytes: 10,
+        };
+        assert!(!covered(&staged, &[file("b", 5), other_scope]));
     }
 }
