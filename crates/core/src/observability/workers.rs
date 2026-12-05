@@ -8,8 +8,8 @@ use std::{
 use worker::{Date, Env, Headers, Request, Response, Result, WorkerVersionMetadata};
 
 use super::{
-    error_class, ArticleBatchOutcome, Event, Par2BlockVerdict, Par2RecoveryDispatch, Reference,
-    HEADER,
+    error_class, ArticleBatchOutcome, Event, FeedPreviewDegradation, Par2BlockVerdict,
+    Par2RecoveryDispatch, Reference, HEADER,
 };
 
 const JOB_HEADER: &str = "x-job-reference";
@@ -190,6 +190,7 @@ impl Observation {
             par2_block_verdict: None,
             article_batch: None,
             par2_recovery_dispatch: None,
+            feed_preview_degradation: None,
         }
     }
 }
@@ -318,11 +319,33 @@ pub fn par2_recovery_dispatch(dispatch: Par2RecoveryDispatch, deployment_tag: Op
     }
 }
 
+pub fn feed_preview_degradation(
+    degradation: FeedPreviewDegradation,
+    status: u16,
+    deployment_tag: Option<&str>,
+) {
+    if let Some(context) = current() {
+        let mut event = context.event(status, Some("feed_sources_unavailable"), None, None);
+        event.commit = serving_commit(deployment_tag, event.commit);
+        event.feed_preview_degradation = Some(degradation);
+        log(&event);
+    }
+}
+
 fn deployment_event<'a>(context: &'a Observation, tag: Option<&'a str>) -> Event<'a> {
     let mut event = context.event(200, None, context.job_ref.as_ref(), None);
-    // A release can deploy a tested bundle from an equivalent Git tree.
-    event.commit = tag.filter(|sha| super::hex(sha, 40)).or(event.commit);
+    event.commit = serving_commit(tag, event.commit);
     event
+}
+
+fn serving_commit<'a>(
+    deployment_tag: Option<&'a str>,
+    build_sha: Option<&'a str>,
+) -> Option<&'a str> {
+    // A release can deploy a tested bundle from an equivalent Git tree.
+    deployment_tag
+        .filter(|sha| super::hex(sha, 40))
+        .or(build_sha)
 }
 
 /// Complete a private HTTP invocation without letting raw Worker errors reach
