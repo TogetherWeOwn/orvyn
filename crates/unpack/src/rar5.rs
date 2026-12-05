@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom, Write},
     pin::pin,
@@ -8,8 +9,9 @@ use std::{
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use unrar_rs::{
-    crypto::KdfCache, decode_rar5_slice, rar5_prefix_budget, ArchiveFormat, CompressionMethod,
-    Limits, Rar5Checkpoint, Rar5SliceOptions, RarArchive,
+    crypto::KdfCache, decode_rar5_slice, header::parse_all_headers_with_kdf_cache,
+    rar5_prefix_budget, signature::read_signature, ArchiveFormat, CompressionMethod, Limits,
+    Rar5Checkpoint, Rar5SliceOptions, RarArchive,
 };
 
 use crate::{
@@ -20,7 +22,7 @@ use crate::{
     WindowPool, MAX_VOLUMES,
 };
 use futures_util::{
-    future::{ready, select, Either},
+    future::{select, Either},
     stream, StreamExt,
 };
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, PART_SIZE};
@@ -162,7 +164,72 @@ pub async fn large_rar5_member<B: RangeStore>(
 
 struct CatalogInput<'a, B> {
     store: &'a B,
-    ranges: BTreeMap<(&'a str, u64), Vec<u8>>,
+    volumes: BTreeMap<&'a str, CatalogVolume>,
+}
+
+struct CatalogVolume {
+    header: CatalogRange,
+    tail: Option<CatalogRange>,
+}
+
+struct CatalogRange {
+    offset: u64,
+    length: usize,
+    bytes: OnceCell<Vec<u8>>,
+}
+
+impl CatalogRange {
+    fn new(offset: u64, size: u64) -> Self {
+        Self {
+            offset,
+            length: (size - offset).min(CATALOG_RANGE_BYTES) as usize,
+            bytes: OnceCell::new(),
+        }
+    }
+
+    async fn prefetch(&self, store: &impl RangeStore, key: &str) {
+        if let Ok(bytes) = store.read_range(key, self.offset, self.length).await {
+            if bytes.len() == self.length {
+                let _ = self.bytes.set(bytes);
+            }
+        }
+    }
+}
+
+// Let the existing volume parser walk the prefetched bytes and report the
+// first unavailable read. The full catalog still owns validation and retries.
+struct CatalogHeader<'a> {
+    prefix: io::Cursor<&'a [u8]>,
+    size: u64,
+    missing_at: Option<u64>,
+}
+
+impl Read for CatalogHeader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let position = self.prefix.position();
+        if position >= self.size || out.is_empty() {
+            return Ok(0);
+        }
+        if position >= self.prefix.get_ref().len() as u64 {
+            self.missing_at.get_or_insert(position);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.prefix.read(out)
+    }
+}
+
+impl Seek for CatalogHeader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let from = match from {
+            SeekFrom::End(delta) => SeekFrom::Start(
+                self.size
+                    .checked_add_signed(delta)
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+            ),
+            _ => from,
+        };
+        self.prefix.seek(from)
+    }
 }
 
 impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
@@ -172,14 +239,25 @@ impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
         offset: u64,
         length: usize,
     ) -> nzb_storage::Result<Vec<u8>> {
-        if let Some(bytes) = self
-            .ranges
-            .get(&(key, offset))
-            .filter(|bytes| bytes.len() == length)
-        {
+        let Some(range) = self
+            .volumes
+            .get(key)
+            .and_then(|volume| match offset {
+                0 => Some(&volume.header),
+                _ => volume.tail.as_ref().filter(|tail| tail.offset == offset),
+            })
+            .filter(|range| range.length == length)
+        else {
+            return self.store.read_range(key, offset, length).await;
+        };
+        if let Some(bytes) = range.bytes.get() {
             return Ok(bytes.clone());
         }
-        self.store.read_range(key, offset, length).await
+        let bytes = self.store.read_range(key, offset, length).await?;
+        if bytes.len() == length {
+            let _ = range.bytes.set(bytes.clone());
+        }
+        Ok(bytes)
     }
 }
 
@@ -189,38 +267,60 @@ async fn prefetch_catalog<'a, B: RangeStore>(
     cancel: &CancellationToken,
     minimum: u64,
 ) -> Result<CatalogInput<'a, B>> {
-    // Two aligned probes per volume use at most 4 MiB. The catalog still
-    // enforces its normal parsing budget and can fetch other ranges on demand.
+    // At most 2 MiB of headers and 2 MiB of demanded tails. Walk each prefix
+    // independently so split archives can keep four storage reads in flight.
     let packed = volumes
         .iter()
         .fold(0u64, |total, volume| total.saturating_add(volume.bytes()));
     if !(2..=32).contains(&volumes.len()) || packed < minimum {
         return Ok(CatalogInput {
             store,
-            ranges: BTreeMap::new(),
+            volumes: BTreeMap::new(),
         });
     }
-    let offsets = volumes
+    let volumes: BTreeMap<_, _> = volumes
         .iter()
-        .copied()
         .filter(|volume| volume.bytes() != 0)
-        .flat_map(|volume| {
-            let last = (volume.bytes() - 1) / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
-            std::iter::once((volume, 0)).chain((last != 0).then_some((volume, last)))
-        });
-    let reads = stream::iter(offsets)
-        .map(|(volume, offset)| async move {
-            let length = (volume.bytes() - offset).min(CATALOG_RANGE_BYTES) as usize;
-            let bytes = store.read_range(volume.key(), offset, length).await.ok()?;
-            (bytes.len() == length).then_some(((volume.key(), offset), bytes))
+        .map(|volume| {
+            let size = volume.bytes();
+            let tail = (size - 1) / CATALOG_RANGE_BYTES * CATALOG_RANGE_BYTES;
+            (
+                volume.key(),
+                CatalogVolume {
+                    header: CatalogRange::new(0, size),
+                    tail: (tail != 0).then(|| CatalogRange::new(tail, size)),
+                },
+            )
+        })
+        .collect();
+    let cache = KdfCache::new();
+    let reads = stream::iter(&volumes)
+        .map(|(&key, volume)| {
+            let cache = &cache;
+            async move {
+                volume.header.prefetch(store, key).await;
+                if let (Some(bytes), Some(tail)) = (volume.header.bytes.get(), &volume.tail) {
+                    let mut probe = CatalogHeader {
+                        prefix: io::Cursor::new(bytes.as_slice()),
+                        size: tail.offset + tail.length as u64,
+                        missing_at: None,
+                    };
+                    if matches!(read_signature(&mut probe), Ok(ArchiveFormat::Rar5)) {
+                        let _ = parse_all_headers_with_kdf_cache(&mut probe, None, cache);
+                        if probe.missing_at.is_some_and(|offset| offset >= tail.offset) {
+                            tail.prefetch(store, key).await;
+                        }
+                    }
+                }
+            }
         })
         .buffer_unordered(4)
-        .filter_map(ready)
-        .collect();
+        .collect::<()>();
     match select(pin!(cancel.cancelled()), pin!(reads)).await {
-        Either::Left(_) => Err(StorageError::Cancelled.into()),
-        Either::Right((ranges, _)) => Ok(CatalogInput { store, ranges }),
+        Either::Left(_) => return Err(StorageError::Cancelled.into()),
+        Either::Right(_) => {}
     }
+    Ok(CatalogInput { store, volumes })
 }
 
 pub(crate) async fn catalog_member<B: RangeStore>(

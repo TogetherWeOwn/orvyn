@@ -214,6 +214,123 @@ fn rar5_catalog_preserves_storage_errors() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn rar5_catalog_reads_only_requested_tails() {
+    use std::{cell::RefCell, future::pending};
+
+    use crate::input::CATALOG_RANGE_BYTES;
+
+    struct Traced<'a> {
+        store: &'a support::Memory,
+        reads: RefCell<Vec<(String, u64)>>,
+        cancel_on_tail: Option<&'a CancellationToken>,
+    }
+
+    impl RangeStore for Traced<'_> {
+        async fn read_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            self.reads.borrow_mut().push((key.to_owned(), offset));
+            if let Some(cancel) = self.cancel_on_tail.filter(|_| offset != 0) {
+                cancel.cancel();
+                return pending().await;
+            }
+            self.store.read_range(key, offset, length).await
+        }
+    }
+
+    futures_executor::block_on(async {
+        let store = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(&store, &store, "catalog-tails", &cancel, async |job| {
+            let mut volumes = Vec::new();
+            for (index, volume) in SPLIT_RAR5.iter().enumerate() {
+                let mut bytes = volume.to_vec();
+                // Bytes after the end block are outside the archive.
+                bytes.resize(CATALOG_RANGE_BYTES as usize + 64, 0);
+                volumes.push(
+                    job.stage(&format!("part{index}"), stream::iter([Ok(bytes)]))
+                        .await?,
+                );
+            }
+            let mut refs: Vec<_> = volumes.iter().collect();
+            let mut traced = Traced {
+                store: &store,
+                reads: RefCell::default(),
+                cancel_on_tail: None,
+            };
+            // The archive uses stored compression, so it takes the ordinary extraction route.
+            assert!(crate::rar5::catalog_member(&traced, &refs, &cancel, 0)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(traced.reads.borrow().len(), volumes.len());
+            assert!(traced
+                .reads
+                .get_mut()
+                .drain(..)
+                .all(|(_, offset)| offset == 0));
+
+            let last = SPLIT_RAR5.last().unwrap();
+            let (prefix, end) = last.split_at(last.len() - 8);
+            let mut delayed_end = prefix.to_vec();
+            // A skippable unknown block moves ENDARC to the aligned tail range.
+            let header = [5, 0x7f, 6, 0x80, 0x80, 4];
+            delayed_end.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
+            delayed_end.extend_from_slice(&header);
+            delayed_end.resize(delayed_end.len() + CATALOG_RANGE_BYTES as usize, 0);
+            delayed_end.extend_from_slice(end);
+            let last = job.stage("tail", stream::iter([Ok(delayed_end)])).await?;
+            *refs.last_mut().unwrap() = &last;
+            assert!(crate::rar5::catalog_member(&traced, &refs, &cancel, 0)
+                .await
+                .unwrap()
+                .is_none());
+            let reads = std::mem::take(traced.reads.get_mut());
+            assert_eq!(reads.len(), volumes.len() + 1);
+            assert_eq!(
+                reads.last(),
+                Some(&(last.key().to_owned(), CATALOG_RANGE_BYTES))
+            );
+
+            let parse_cancel = CancellationToken::new();
+            traced.cancel_on_tail = Some(&parse_cancel);
+            assert!(matches!(
+                crate::rar5::catalog_member(&traced, &refs, &parse_cancel, 0).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
+            assert_eq!(traced.reads.get_mut(), &reads);
+
+            let mut malformed = SPLIT_RAR5[0].to_vec();
+            malformed[12] = 0; // A main header must contain a type and flags.
+            malformed.resize(CATALOG_RANGE_BYTES as usize, 0);
+            let _ = job
+                .stage("malformed", stream::iter([Ok(malformed)]))
+                .await?;
+            // Only the header is backed by the fixture store. The declared size
+            // enables the public entry point's large-archive prefetch.
+            let malformed = job.artifact("malformed", 256 * 1024 * 1024)?;
+            refs[0] = &malformed;
+            *refs.last_mut().unwrap() = volumes.last().unwrap();
+            traced.reads.get_mut().clear();
+            traced.cancel_on_tail = None;
+            assert!(large_rar5_member(&traced, &refs, &cancel)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(traced.reads.borrow().len(), volumes.len());
+            assert!(traced.reads.borrow().iter().all(|(_, offset)| *offset == 0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn lists_unencrypted_seven_zip_paths_and_rejects_encrypted_entries() {
     futures_executor::block_on(async {
         let store = support::Memory::default();
