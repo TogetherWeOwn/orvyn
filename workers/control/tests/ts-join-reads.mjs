@@ -1,7 +1,9 @@
 // Generate signed inputs and a Workflow adapter for isolated Workers deployments.
 // Usage: node ts-join-reads.mjs <fixture-directory>
+// Compare receipts: node ts-join-reads.mjs <fixture-directory> <main.json> <candidate.json>
+import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const packetBytes = 188;
@@ -102,8 +104,79 @@ function fixtureWorkflow(WorkflowEntrypoint) {
   };
 }
 
-const [directory] = process.argv.slice(2);
+async function checkReceipts(directory, baselinePath, candidatePath) {
+  const manifest = await readFile(join(directory, "manifest.json"));
+  const signature = await readFile(join(directory, "manifest.sig"));
+  const publicKey = await readFile(join(directory, "manifest.pub.pem"));
+  assert.ok(verify(null, manifest, publicKey, signature));
+  const fixture = JSON.parse(manifest);
+  assert.deepEqual(
+    [fixture.packetBytes, fixture.packetsPerPart, fixture.maxRangeBytes],
+    [packetBytes, packetsPerPart, maxRangeBytes],
+  );
+  const receipts = await Promise.all([baselinePath, candidatePath].map(async (path) =>
+    JSON.parse(await readFile(path)),
+  ));
+  for (const receipt of receipts) {
+    assert.ok(receipt.ok, JSON.stringify(receipt.failure));
+    assert.deepEqual(receipt.cleanup_errors, []);
+  }
+  for (const { label, state, manifestSha256 } of fixture.cases) {
+    const expected = await readFile(join(directory, label, "expected.json"));
+    assert.equal(digest(expected), manifestSha256);
+    const { files, members } = JSON.parse(expected);
+    for (const [site, receipt] of receipts.entries()) {
+      const baseline = site === 0;
+      const job = receipt.jobs[label];
+      assert.equal(job.state, state, label);
+      assert.deepEqual(job.cleanup, {}, label);
+      assert.deepEqual(job.readback ?? [], members, label);
+      if (state !== "completed") {
+        assert.deepEqual(job.beforeRemoval, {
+          joinedObjects: 0, openJoinUploads: 0, publishedObjects: 0,
+        }, label);
+      }
+
+      const transport = ["valid", "malformed", "spanning"].includes(label);
+      const prefixes = baseline && transport
+        ? files.map(({ bytes }) => [0, Math.min(bytes, 2 * packetBytes)])
+        : [];
+      const payload = state === "completed" || (!baseline && label === "malformed")
+        ? files.flatMap(({ bytes }) => Array.from({ length: Math.ceil(bytes / maxRangeBytes) },
+          (_, part) => [part * maxRangeBytes, Math.min(bytes - part * maxRangeBytes, maxRangeBytes)]))
+        : [];
+      assert.ok(job.join.length > 0, label);
+      for (const { ranges, uploads } of job.join) {
+        assert.ok(ranges.every(({ length }) => length > 0 && length <= maxRangeBytes), label);
+        if (label === "cancel") {
+          assert.equal(job.openUploadsBeforeCancellation, 1);
+          assert.equal(uploads.length, 1);
+          continue;
+        }
+        assert.deepEqual(ranges.map(({ offset, length }) => [offset, length]), [...prefixes, ...payload], label);
+        assert.equal(uploads.length, Number(payload.length > 0), label);
+        if (transport && label !== "spanning") {
+          const uniqueKeys = new Set(ranges.map(({ key }) => key));
+          assert.equal(uniqueKeys.size, files.length, label);
+        }
+      }
+      if (label === "valid") assert.equal(job.join.length, 1, label);
+    }
+  }
+  const [main, candidate] = receipts.map((receipt) => receipt.jobs.valid);
+  console.log(JSON.stringify({
+    rangeGets: { main: main.join[0].ranges.length, candidate: candidate.join[0].ranges.length },
+    sha256: candidate.readback[0].sha256,
+  }));
+}
+
+const [directory, baselinePath, candidatePath] = process.argv.slice(2);
 if (!directory) throw new Error("Pass an output directory for the signed fixture");
+if (baselinePath || candidatePath) {
+  if (!baselinePath || !candidatePath) throw new Error("Pass both site receipt paths");
+  await checkReceipts(directory, baselinePath, candidatePath);
+  process.exit(0);
+}
 await mkdir(directory, { recursive: true });
 
 const entries = [];
