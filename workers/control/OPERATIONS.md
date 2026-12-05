@@ -1084,6 +1084,22 @@ envelope. Status 429 indicates local capacity pressure, 423 an exhausted provide
 quota, 409 a disconnected session, and 503 provider cooldown. Other 5xx values
 indicate service errors.
 
+For PAR2 HTTP request volume and failures by endpoint, query
+`blob1 = 'par2_request'`. Each completed request contributes one point with
+its allowlisted route in `blob2` (`/stripe`, `/verify`, `/part`, `/publish`,
+or `unknown`) and HTTP status in `double1`. Use the dataset configured for
+the `METRICS` binding.
+
+```sql
+SELECT blob2 AS route, double1 AS status, SUM(_sample_interval) AS requests
+FROM metrics_dataset
+WHERE blob1 = 'par2_request' AND timestamp >= NOW() - INTERVAL '1' HOUR
+GROUP BY route, status
+```
+
+To calculate a server failure rate for an endpoint, divide its weighted 5xx
+count by its weighted total from this series.
+
 ## Media duplicate policy
 
 The Media duplicates settings apply to recognized episode, season pack and movie release names. The policy compares the normalized title and the episode, season or movie year with queued and completed jobs, including archived history. Each class can allow, warn, hold for explicit resume, or reject a match. The newer PROPER and REPACK option admits a correction when its revision exceeds all matching revisions. Article-index and exact-name rejection rules still apply. The defaults allow all three media classes.

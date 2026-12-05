@@ -15,6 +15,7 @@ if (!["all", "queue", "archives", "operations"].includes(shard)) {
 }
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
+  await import("../../par2-repair/tests/analytics.mjs");
 }
 if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
