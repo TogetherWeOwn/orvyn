@@ -131,7 +131,7 @@ export class QueueCoordinator {
     if (!response.ok || await response.text() !== "ok") throw new Error("queue tick failed");
   }
 
-  // The coordinator delivers in the background, so wait until the delay read ends it.
+  // The coordinator delivers in the background; both an idle and a delivering run end with a delay read.
   async measure(deliver) {
     this.binding.trips = [];
     this.binding.delays = [];
@@ -139,8 +139,8 @@ export class QueueCoordinator {
     this.decodes = 0;
     this.sends = [];
     await this.tick();
-    for (let i = 0; deliver && this.binding.delayReads === 0; i++) {
-      if (i > 200) throw new Error("delivery did not finish");
+    for (let i = 0; this.binding.delayReads === 0; i++) {
+      if (i > 200) throw new Error(deliver ? "delivery did not finish" : "idle tick did not finish");
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -163,7 +163,7 @@ export class QueueCoordinator {
     // Settle ticks so decoded settings and observation state match on both measured ticks.
     await this.tick();
     await this.tick();
-    await new Promise(resolve => setTimeout(resolve, 300));
+    await new Promise(resolve => setTimeout(resolve, 500));
     const idle = await this.measure(false);
     await this.db.prepare(`INSERT INTO service_notifications (id, target, message, sealed, priority, attempts)
       VALUES ('proof', 'primary', ?, ?, 0, ?)`).bind(JSON.stringify({ kind: "warning", category: "", body: "proof" }),

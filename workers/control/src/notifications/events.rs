@@ -155,8 +155,8 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
     let Some(priority) = target.priority(message.kind, &message.category) else {
         return Ok(true);
     };
-    // Settings usually have not changed since the row was queued, so the
-    // snapshot already decoded is the current configuration.
+    // When settings are unchanged since the row was queued, the decoded
+    // snapshot is the current configuration; decode again only if they differ.
     let sealed = config::sealed_current(db).await?;
     let changed;
     let current = if sealed.as_deref() == Some(row.sealed.as_str()) {
