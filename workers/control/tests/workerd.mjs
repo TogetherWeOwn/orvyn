@@ -4770,20 +4770,28 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   for (const id of recoveredIds) assert.equal(await staging.head(`_indexes/${id}.nzb`), null);
   await arr("queue", { name: "delete", value: rebuilt.join(",") });
   await until(async () => (await staging.list()).objects.length === 5);
-  // A benchmark run that died after opening its upload left it journaled.
-  const deadBenchmark = "_benchmarks/dead-run";
-  const deadUpload = await staging.createMultipartUpload(deadBenchmark);
-  const deadPart = await deadUpload.uploadPart(1, "unfinished benchmark part");
-  await db.prepare("INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, ?, ?)")
-    .bind(deadBenchmark, deadUpload.uploadId, Date.now()).run();
+  // Interrupted benchmark runs leave their open uploads journaled.
+  const started = Date.now();
+  const interrupted = await Promise.all([0, 1, 2].map(async (i) => {
+    const key = `_benchmarks/dead-run-${i}`;
+    const upload = await staging.createMultipartUpload(key);
+    const part = await upload.uploadPart(1, "unfinished benchmark part");
+    await db.prepare("INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, ?, ?)")
+      .bind(key, upload.uploadId, started).run();
+    return { key, upload, part };
+  }));
   const benchmarkJournal = () => db.prepare("SELECT count(*) AS count FROM benchmark_uploads").first("count");
-  assert.equal((await runSweep(Date.now())).outcome, "ok");
+  assert.equal((await runSweep(started)).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
-  assert.equal(await benchmarkJournal(), 1, "a recent benchmark upload is left running");
-  assert.equal((await runSweep(Date.now() + 86_400_000 + 1_000)).outcome, "ok");
+  assert.equal(await benchmarkJournal(), interrupted.length, "recent benchmark uploads are left running");
+  assert.equal((await runSweep(started + 86_400_000)).outcome, "ok");
+  assert.equal(await benchmarkJournal(), interrupted.length, "uploads at the cutoff are left running");
+  assert.equal((await runSweep(started + 86_400_000 + 1_000)).outcome, "ok");
   assert.equal(await benchmarkJournal(), 0);
-  await assert.rejects(staging.resumeMultipartUpload(deadBenchmark, deadUpload.uploadId).complete([deadPart]));
-  assert.equal(await staging.head(deadBenchmark), null);
+  for (const { key, upload, part } of interrupted) {
+    await assert.rejects(upload.complete([part]));
+    assert.equal(await staging.head(key), null);
+  }
   assert.deepEqual((await staging.list()).objects.map(({ key }) => key), [heldIndex, heldArtifact]);
   await api(`/api?mode=queue&name=delete&value=${held}`);
   await until(async () => (await staging.list()).objects.length === 0);

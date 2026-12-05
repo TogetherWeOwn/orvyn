@@ -205,6 +205,7 @@ pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result
         .all()
         .await?
         .results::<crate::db::Upload>()?;
+    let mut cleaned = Vec::with_capacity(uploads.len());
     for upload in uploads {
         // An entry that cannot be cleaned now stays journaled for the next sweep.
         if let Some(id) = &upload.upload_id {
@@ -213,8 +214,18 @@ pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result
             }
         }
         if store.delete(&upload.object_key).await.is_ok() {
-            forget_upload(db, &upload.object_key).await?;
+            cleaned.push(JsValue::from(upload.object_key.as_str()));
         }
+    }
+    if !cleaned.is_empty() {
+        // The SELECT's 100-row limit fits D1's 100 parameters per statement.
+        let marks = vec!["?"; cleaned.len()].join(", ");
+        db.sql(
+            &format!("DELETE FROM benchmark_uploads WHERE object_key IN ({marks})"),
+            &cleaned,
+        )?
+        .run()
+        .await?;
     }
     Ok(())
 }
