@@ -168,6 +168,9 @@ struct Index {
     slice_count: usize,
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
+    /// Hash recovery payloads while indexing instead of deferring them, for a
+    /// volume already held in memory.
+    eager_recovery: bool,
 }
 
 impl<'a> RecoverySet<'a> {
@@ -254,8 +257,12 @@ impl<'a> RecoverySet<'a> {
     ) -> Result<Option<(&'a StagedArtifact, u64)>> {
         for copy in std::iter::once(slice).chain(&slice.alternates) {
             let volume = self.volumes[copy.volume];
-            if copy.intact(store, volume, self.block_size, cancel).await? {
-                return Ok(Some((volume, copy.offset)));
+            // An unreadable copy is as unusable as a damaged one.
+            match copy.intact(store, volume, self.block_size, cancel).await {
+                Ok(true) => return Ok(Some((volume, copy.offset))),
+                Ok(false) => {}
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(None)
@@ -290,7 +297,10 @@ impl RecoverySet<'static> {
         }
         let mut reader = Window::new(store, volume);
         reader.pieces.push(bytes);
-        let mut index = Index::default();
+        let mut index = Index {
+            eager_recovery: true,
+            ..Index::default()
+        };
         index.read_volume(&mut reader, 0, cancel, true).await?;
         if index.main.is_none() {
             return Err(Error::MissingIndex("missing main packet"));
