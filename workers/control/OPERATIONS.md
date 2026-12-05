@@ -311,12 +311,26 @@ revision. Follow the production hostname and Worker Issues for 30 minutes
 after release and record the run and observed health.
 
 Control passes opaque integration and S3 requests to the private `EGRESS`
-service as RPC arguments. Egress records latency and HTTP status or a fixed
-error type in `outbound.fetch`. The Worker Loader runs the native HTTP fetch
+service as RPC arguments. Each Egress call writes a structured log with
+`ref`, `route`, `status`, `outcome` and `duration_ms`. Retained
+`outbound.fetch` spans carry the same reference in `request.id`. A status
+of 400 with `invalid_request` means Egress rejected the request before
+dispatch. A status of 502 with `transport_error` means no upstream response
+arrived. The Worker Loader runs the native HTTP fetch
 in a fixed transport isolate with no telemetry destination or tail. Keep
 requests in RPC arguments across both boundaries so opaque URLs never appear
 as invocation URLs. Keep the relay private, keep redirects manual, and use
 fixed messages for runtime errors that could contain a destination URL.
+
+Run `GET /api/admin/egress-probe` with an admin Cloudflare Access identity
+and the active full API key in `X-API-Key`. The probe sends a fixed HEAD
+request to Cloudflare's public robots.txt through the same relay, with no
+member data or caller headers. HTTP 200 means the target returned 2xx.
+HTTP 502 means the probe failed. A 503 from Control means the relay did not
+return a probe result. Match the response body's `egress_ref`
+to the Egress log's `ref` and the span's `request.id` on the serving
+version. Production traces are sampled at 5%, so repeat the probe with
+fresh HTTP requests to obtain a retained span.
 
 Verify changes on an isolated site with distinct synthetic values in the URL
 path, query, credential headers and body. Confirm the fixture received every

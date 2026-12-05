@@ -129,6 +129,16 @@ extern "C" {
 
     #[wasm_bindgen(method, catch)]
     fn send(this: &Egress, request: &web_sys::Request) -> std::result::Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(method, catch)]
+    fn probe(this: &Egress) -> std::result::Result<JsValue, JsValue>;
+}
+
+pub(crate) async fn probe_egress(env: &Env) -> Result<Response> {
+    let relay = env.service("EGRESS")?.into_rpc::<Egress>();
+    let response = relay_response(relay.probe()).await?;
+    let headers = response.headers().clone();
+    Ok(response.with_headers(headers))
 }
 
 /// Pass the actual request as an RPC argument. Fetch spans include URL paths,
@@ -147,14 +157,19 @@ pub(crate) async fn private_fetch(
     if !body.is_empty() {
         init.with_body(Some(Uint8Array::from(body).into()));
     }
-    let failed = || error("outbound HTTP request failed");
-    let request = Request::new_with_init(value, &init).map_err(|_| failed())?;
+    let request =
+        Request::new_with_init(value, &init).map_err(|_| error("outbound HTTP request failed"))?;
     let relay = env.service("EGRESS")?.into_rpc::<Egress>();
-    let response = relay.send(request.inner()).map_err(|_| failed())?;
-    JsFuture::from(Promise::resolve(&response))
+    relay_response(relay.send(request.inner())).await
+}
+
+async fn relay_response(result: std::result::Result<JsValue, JsValue>) -> Result<Response> {
+    let failed = |_| error("outbound HTTP request failed");
+    let result = result.map_err(failed)?;
+    JsFuture::from(Promise::resolve(&result))
         .await
-        .map_err(|_| failed())?
+        .map_err(failed)?
         .dyn_into::<web_sys::Response>()
         .map(Response::from)
-        .map_err(|_| failed())
+        .map_err(failed)
 }
