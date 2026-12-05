@@ -7,7 +7,10 @@ use std::{
 
 use worker::{Date, Env, Headers, Request, Response, Result, WorkerVersionMetadata};
 
-use super::{error_class, ArticleBatchOutcome, Event, Par2BlockVerdict, Reference, HEADER};
+use super::{
+    error_class, ArticleBatchOutcome, Event, Par2BlockVerdict, Par2RecoveryDispatch, Reference,
+    HEADER,
+};
 
 const JOB_HEADER: &str = "x-job-reference";
 
@@ -186,6 +189,7 @@ impl Observation {
             connection_limit: connections.map(|(_, _, limit)| limit),
             par2_block_verdict: None,
             article_batch: None,
+            par2_recovery_dispatch: None,
         }
     }
 }
@@ -276,11 +280,7 @@ pub fn connection_peak(server_slot: usize, peak: usize, limit: u16) {
 
 pub fn par2_block_verdict(verdict: Par2BlockVerdict, deployment_tag: Option<&str>) {
     if let Some(context) = current() {
-        let mut event = context.event(200, None, context.job_ref.as_ref(), None);
-        // A release can deploy a tested bundle from an equivalent Git tree.
-        event.commit = deployment_tag
-            .filter(|sha| super::hex(sha, 40))
-            .or(event.commit);
+        let mut event = deployment_event(&context, deployment_tag);
         event.par2_block_verdict = Some(verdict);
         log(&event);
     }
@@ -308,6 +308,21 @@ pub fn article_batch_outcome(env: &Env, outcome: ArticleBatchOutcome) {
         event.article_batch = Some(outcome);
         log(&event);
     }
+}
+
+pub fn par2_recovery_dispatch(dispatch: Par2RecoveryDispatch, deployment_tag: Option<&str>) {
+    if let Some(context) = current() {
+        let mut event = deployment_event(&context, deployment_tag);
+        event.par2_recovery_dispatch = Some(dispatch);
+        log(&event);
+    }
+}
+
+fn deployment_event<'a>(context: &'a Observation, tag: Option<&'a str>) -> Event<'a> {
+    let mut event = context.event(200, None, context.job_ref.as_ref(), None);
+    // A release can deploy a tested bundle from an equivalent Git tree.
+    event.commit = tag.filter(|sha| super::hex(sha, 40)).or(event.commit);
+    event
 }
 
 /// Complete a private HTTP invocation without letting raw Worker errors reach

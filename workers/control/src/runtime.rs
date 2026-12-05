@@ -263,8 +263,22 @@ where
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
-    let action = Box::new(move || {
-        let future = action();
+    step_with_timeout_and_attempt(workflow, name, timeout, move |_| action()).await
+}
+
+pub async fn step_with_timeout_and_attempt<T, F, Fut>(
+    workflow: &WorkflowStep,
+    name: &str,
+    timeout: &str,
+    action: F,
+) -> Result<T>
+where
+    T: Serialize + DeserializeOwned + 'static,
+    F: Fn(bool) -> Fut + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
+{
+    let action = Box::new(move |first_attempt| {
+        let future = action(first_attempt);
         Box::pin(async move { Ok(serde_wasm_bindgen::to_value(&future.await?)?) })
             as LocalBoxFuture<'static, Result<JsValue>>
     });
@@ -276,7 +290,7 @@ where
         .map_err(|err| traced_failure(&context, &err.to_string()))
 }
 
-type StepAction = dyn Fn() -> LocalBoxFuture<'static, Result<JsValue>>;
+type StepAction = dyn Fn(bool) -> LocalBoxFuture<'static, Result<JsValue>>;
 
 async fn run_step(
     workflow: &WorkflowStep,
@@ -287,11 +301,17 @@ async fn run_step(
 ) -> Result<JsValue> {
     let timeout_ms = duration_ms(timeout);
     let step_name = name.to_owned();
-    let callback: Closure<dyn Fn() -> Promise> = Closure::new(move || {
+    let callback: Closure<dyn Fn(JsValue) -> Promise> = Closure::new(move |step_context| {
         let context = parent.step(&step_name);
         context.start();
-        let future =
-            crate::meter::deadline_scope(crate::meter::now().saturating_add(timeout_ms), action());
+        let first_attempt = Reflect::get(&step_context, &"attempt".into())
+            .ok()
+            .and_then(|value| value.as_f64())
+            == Some(1.0);
+        let future = crate::meter::deadline_scope(
+            crate::meter::now().saturating_add(timeout_ms),
+            action(first_attempt),
+        );
         future_to_promise(async move {
             match observability::scope(Some(context.clone()), future).await {
                 Ok(value) => {
