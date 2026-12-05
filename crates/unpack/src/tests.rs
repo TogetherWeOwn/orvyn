@@ -1545,3 +1545,306 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
         ]
     );
 }
+
+/// Counts large allocations made by a thread while it is measured.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod counting {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    /// Smaller requests are bookkeeping, not buffers.
+    const LARGE: usize = 1024;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Tally {
+        pub bytes: usize,
+        pub count: usize,
+    }
+
+    pub(crate) struct Counting;
+
+    fn record(size: usize) {
+        if size >= LARGE && ARMED.try_with(Cell::get).unwrap_or(false) {
+            let _ = BYTES.try_with(|bytes| bytes.set(bytes.get() + size));
+            let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+        }
+    }
+
+    // SAFETY: every method forwards to the system allocator unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record(new_size);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Run `work` and report the large allocations requested by this thread.
+    pub(crate) fn measure<T>(work: impl FnOnce() -> T) -> (T, Tally) {
+        BYTES.set(0);
+        COUNT.set(0);
+        ARMED.set(true);
+        let result = work();
+        ARMED.set(false);
+        (
+            result,
+            Tally {
+                bytes: BYTES.get(),
+                count: COUNT.get(),
+            },
+        )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod output_capacity {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    use futures_util::StreamExt;
+
+    use super::{counting::measure, *};
+
+    const MEMBERS: usize = 1000;
+    const MEMBER: usize = 4096;
+    const BLOCK: usize = 512;
+
+    fn payload(index: usize) -> Vec<u8> {
+        (0..MEMBER)
+            .map(|offset| (index * 31 + offset) as u8)
+            .collect()
+    }
+
+    fn tar_header(name: &str, size: usize) -> [u8; BLOCK] {
+        let mut header = [0; BLOCK];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        let checksum: u64 = header.iter().copied().map(u64::from).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        header
+    }
+
+    fn tar_archive() -> Vec<u8> {
+        let mut archive = Vec::new();
+        for index in 0..MEMBERS {
+            archive.extend_from_slice(&tar_header(&format!("member-{index}"), MEMBER));
+            archive.extend_from_slice(&payload(index));
+        }
+        archive.resize(archive.len() + 2 * BLOCK, 0);
+        archive
+    }
+
+    fn zip_archive() -> Vec<u8> {
+        use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for index in 0..MEMBERS {
+            writer
+                .start_file(format!("member-{index}"), options)
+                .unwrap();
+            writer.write_all(&payload(index)).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// Write events as (path, declared size, chunk lengths) plus the bytes.
+    type Members = Vec<(String, u64, Vec<usize>, Vec<u8>)>;
+
+    fn serve(
+        mut events: futures_channel::mpsc::UnboundedReceiver<Event>,
+        archive: &[u8],
+    ) -> Members {
+        let mut members = Members::new();
+        futures_executor::block_on(async {
+            loop {
+                match events.next().await.unwrap() {
+                    Event::VolumeSize(0, reply) => reply.send(Ok(archive.len() as u64)).unwrap(),
+                    Event::Read(0, offset, length, reply) => {
+                        let start = (offset as usize).min(archive.len());
+                        let end = (start + length).min(archive.len());
+                        reply.send(Ok(archive[start..end].to_vec())).unwrap();
+                    }
+                    Event::Begin(path, size, reply) => {
+                        members.push((path, size, Vec::new(), Vec::new()));
+                        reply.send(Ok(())).unwrap();
+                    }
+                    Event::Write(bytes, reply) => {
+                        let member = members.last_mut().unwrap();
+                        member.2.push(bytes.len());
+                        member.3.extend_from_slice(&bytes);
+                        reply.send(Ok(())).unwrap();
+                    }
+                    Event::End(reply) => reply.send(Ok(())).unwrap(),
+                    Event::Done(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected archive decoder event"),
+                }
+            }
+        });
+        members
+    }
+
+    fn extract_counting(format: Format, archive: &[u8]) -> (Members, counting::Tally) {
+        let size = archive.len() as u64;
+        let tally = Arc::new(Mutex::new(counting::Tally::default()));
+        let measured = tally.clone();
+        let events = bridge::start(move |bridge| {
+            let (result, tally) = measure(|| {
+                codecs::decode(format, vec![size], None, bridge, None, MAX_DICTIONARY_BYTES)
+            });
+            *measured.lock().unwrap() = tally;
+            result
+        })
+        .unwrap();
+        let members = serve(events, archive);
+        let tally = *tally.lock().unwrap();
+        (members, tally)
+    }
+
+    fn check_small_members(format: Format, archive: &[u8]) {
+        let (members, tally) = extract_counting(format, archive);
+        assert_eq!(members.len(), MEMBERS);
+        for (index, (path, size, chunks, bytes)) in members.iter().enumerate() {
+            assert_eq!(path, &format!("member-{index}"));
+            assert_eq!(*size, MEMBER as u64);
+            assert_eq!(chunks, &[MEMBER]);
+            assert_eq!(bytes, &payload(index));
+        }
+        // Each member needs one 4 KiB buffer, not a 128 KiB buffer plus a
+        // replacement (about 262 MB for the archive).
+        assert!(
+            tally.bytes <= 8_000_000,
+            "{format:?} requested {} bytes in {} buffers",
+            tally.bytes,
+            tally.count
+        );
+    }
+
+    #[test]
+    fn tar_members_request_buffers_no_larger_than_their_size() {
+        check_small_members(Format::Tar, &tar_archive());
+    }
+
+    #[test]
+    fn zip_members_request_buffers_no_larger_than_their_size() {
+        check_small_members(Format::Zip, &zip_archive());
+    }
+
+    #[test]
+    fn finishing_a_member_allocates_no_buffer() {
+        let tally = Arc::new(Mutex::new(counting::Tally::default()));
+        let measured = tally.clone();
+        let mut events = bridge::start(move |bridge| {
+            let (mut finish, mut begin) = (counting::Tally::default(), counting::Tally::default());
+            for index in 0..MEMBERS {
+                let (output, started) =
+                    measure(|| Output::begin(&bridge, format!("member-{index}"), MEMBER as u64));
+                let mut output = output?;
+                output.write_all(&payload(index))?;
+                let (result, finished) = measure(|| output.finish());
+                result?;
+                begin.bytes += started.bytes;
+                begin.count += started.count;
+                finish.bytes += finished.bytes;
+                finish.count += finished.count;
+            }
+            // Report the begin tally's bytes through the finish tally's
+            // otherwise unused byte count.
+            *measured.lock().unwrap() = counting::Tally {
+                bytes: begin.bytes,
+                count: finish.count,
+            };
+            Ok(())
+        })
+        .unwrap();
+        let mut writes = 0;
+        futures_executor::block_on(async {
+            loop {
+                match events.next().await.unwrap() {
+                    Event::Begin(_, _, reply) | Event::End(reply) => reply.send(Ok(())).unwrap(),
+                    Event::Write(bytes, reply) => {
+                        assert_eq!(bytes.len(), MEMBER);
+                        writes += 1;
+                        reply.send(Ok(())).unwrap();
+                    }
+                    Event::Done(result) => {
+                        result.unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected output event"),
+                }
+            }
+        });
+        assert_eq!(writes, MEMBERS);
+        let tally = *tally.lock().unwrap();
+        assert_eq!(tally.count, 0, "final flush allocated a buffer");
+        assert_eq!(tally.bytes, MEMBERS * MEMBER);
+    }
+
+    #[test]
+    fn large_members_keep_their_chunk_boundaries() {
+        let sizes = [
+            0,
+            1,
+            OUTPUT_CHUNK - 1,
+            OUTPUT_CHUNK,
+            OUTPUT_CHUNK + 1,
+            2 * OUTPUT_CHUNK,
+            2 * OUTPUT_CHUNK + 44 * 1024,
+        ];
+        let mut archive = Vec::new();
+        let mut expected = Vec::new();
+        for (index, &size) in sizes.iter().enumerate() {
+            let data: Vec<u8> = (0..size).map(|offset| (offset * 7 + index) as u8).collect();
+            archive.extend_from_slice(&tar_header(&format!("big-{index}"), size));
+            archive.extend_from_slice(&data);
+            archive.resize(archive.len().next_multiple_of(BLOCK), 0);
+            expected.push(data);
+        }
+        archive.resize(archive.len() + 2 * BLOCK, 0);
+
+        let (members, _) = extract_counting(Format::Tar, &archive);
+        assert_eq!(members.len(), sizes.len());
+        for ((member, &size), data) in members.iter().zip(&sizes).zip(&expected) {
+            assert_eq!(member.1, size as u64);
+            // Chunks fill to the chunk size and only the last may be shorter.
+            let mut chunks = vec![OUTPUT_CHUNK; size / OUTPUT_CHUNK];
+            if size % OUTPUT_CHUNK != 0 {
+                chunks.push(size % OUTPUT_CHUNK);
+            }
+            assert_eq!(member.2, chunks, "{}", member.0);
+            assert_eq!(&member.3, data, "{}", member.0);
+        }
+    }
+}
