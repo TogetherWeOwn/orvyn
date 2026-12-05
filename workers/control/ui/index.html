@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-catalog-hash="{{catalog_hash}}">
+<html lang="en" data-catalog-hash="{{catalog_hash}}" data-settings-hash="{{settings_hash}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -315,6 +315,8 @@
       <div class="section-heading">
         <h1 id="settings-heading" tabindex="-1">Settings</h1>
       </div>
+      <p id="settings-loading" role="status">Loading…</p>
+      <div id="settings-content" hidden>
       <div id="initial-setup" class="card settings-card" hidden>
         <h2>Set up downloads</h2>
         <ol>
@@ -792,6 +794,7 @@
         <button type="submit">Save settings</button>
         </fieldset>
       </form>
+      </div>
     </section>
   </main>
 
