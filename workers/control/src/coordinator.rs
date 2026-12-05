@@ -635,6 +635,7 @@ impl QueueCoordinator {
                         db,
                         &id,
                         lease,
+                        "grab_source_unreadable",
                         "Could not open the stored URL. Submit the source URL again.",
                     )
                     .await
@@ -653,6 +654,7 @@ impl QueueCoordinator {
                         db,
                         &id,
                         lease,
+                        "grab_source_fetch_exhausted",
                         "Could not fetch the NZB after three attempts",
                     )
                     .await;
@@ -666,11 +668,12 @@ impl QueueCoordinator {
                 return Ok(expired);
             }
         };
-        let (filename, bytes) =
-            match api::grab_index(&self.env, filename, bytes, &options.options).await {
-                Ok(index) => index,
-                Err(message) => return self.fail_grab(db, &id, lease, message).await,
-            };
+        let (filename, bytes) = match api::grab_index(&self.env, filename, bytes, &options.options)
+            .await
+        {
+            Ok(index) => index,
+            Err(message) => return self.fail_grab(db, &id, lease, "grab_failed", message).await,
+        };
         let job = match api::prepare_index(
             &self.env,
             settings,
@@ -680,7 +683,11 @@ impl QueueCoordinator {
             id.clone(),
         ) {
             Ok(job) => job,
-            Err(error) => return self.fail_grab(db, &id, lease, &error.message).await,
+            Err(error) => {
+                return self
+                    .fail_grab(db, &id, lease, "grab_failed", &error.message)
+                    .await;
+            }
         };
         let staging = self.env.bucket("STAGING")?;
         let key = staging::grab_index_key(&id, lease.0, lease.1);
@@ -691,7 +698,13 @@ impl QueueCoordinator {
             .is_err()
         {
             return self
-                .fail_grab(db, &id, lease, "Could not store the NZB. Retry the grab.")
+                .fail_grab(
+                    db,
+                    &id,
+                    lease,
+                    "grab_failed",
+                    "Could not store the NZB. Retry the grab.",
+                )
                 .await;
         }
         let media = settings.media_duplicates.intake(&job.name);
@@ -770,6 +783,7 @@ impl QueueCoordinator {
                 db,
                 &id,
                 lease,
+                "grab_failed",
                 "This download is already queued or completed",
             )
             .await?;
@@ -779,7 +793,14 @@ impl QueueCoordinator {
         Ok(expired || duplicate)
     }
 
-    async fn fail_grab(&self, db: &Db, id: &str, lease: (u32, u32), message: &str) -> Result<bool> {
+    async fn fail_grab(
+        &self,
+        db: &Db,
+        id: &str,
+        lease: (u32, u32),
+        class: &'static str,
+        message: &str,
+    ) -> Result<bool> {
         let failed = changed(db.sql(
             "UPDATE jobs SET state = 'failed', phase = 'Grab failed', failure = ?,
              finished = unixepoch(), grab_after = 0
@@ -787,7 +808,7 @@ impl QueueCoordinator {
             &[message.into(), id.into(), lease.0.into(), lease.1.into()],
         )?.run().await?)?;
         if failed {
-            observability::note("grab_failed");
+            observability::note(class);
         }
         Ok(failed)
     }
