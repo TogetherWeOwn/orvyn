@@ -710,6 +710,7 @@ async function outbound(request) {
         : storedZip([["Grab retry.nzb", index(["grab-retry"])]]));
     }
     if (url.pathname === "/episodes.xml") {
+      feedRequests.push(url.pathname);
       const published = new Date(Date.now() - 3_600_000).toUTCString();
       return new Response(`<rss><channel>
         <item><title>[Mirror] Some.Show.S02E03</title><guid>named</guid><pubDate>${published}</pubDate><enclosure url="/episode.nzb"/></item>
@@ -2899,6 +2900,7 @@ try {
   }
   const control = await mf.getWorker("control");
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
+  const wakeBurst = () => Promise.all(Array.from({ length: 4 }, () => runSweep(Date.now())));
   await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900").run();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const saved = await api("/api/settings");
@@ -2964,6 +2966,25 @@ try {
     method: "POST", headers: { "X-API-Key": key }, body: JSON.stringify({ name: "missing" }),
   });
   assert.equal(unknownFeed.status, 404);
+  const queueNamespace = await mf.getDurableObjectNamespace("QUEUE", "control");
+  const coordinator = queueNamespace.get(queueNamespace.idFromName("queue"));
+  const rssTick = (message) => message.includes("step: 'queue tick'") &&
+    message.includes("status: 200") && message.includes("rss_claim_attempted:");
+  let observed = observations.length;
+  for (let i = 0; i < 100; i += 1) {
+    const wake = await coordinator.fetch("https://queue.internal/commands", {
+      method: "POST", body: JSON.stringify({ action: "wake" }),
+    });
+    assert.equal(await wake.json(), true);
+    const ticks = await until(() => {
+      const completed = observations.slice(observed).filter(rssTick);
+      return completed.length && completed;
+    });
+    assert.ok(ticks.every((message) => message.includes("rss_claim_attempted: false")),
+      "waiting for the next poll must issue zero claim statements");
+    observed = observations.length;
+  }
+  assert.deepEqual(feedRequests, []);
   await db.prepare("UPDATE feed_poll SET next_poll = unixepoch() - 1").run();
   await runSweep(Date.now());
   assert.deepEqual(feedRequests, []);
@@ -2971,8 +2992,9 @@ try {
     await db.prepare("UPDATE feed_poll SET next_poll = 0").run();
     await runSweep(Date.now());
   }
-  await arr("rss_now", {});
+  await Promise.all([arr("rss_now", {}), wakeBurst()]);
   await until(() => rejectedFeedItems.length === 6);
+  assert.deepEqual(feedRequests, ["/rss.xml"], "one manual poll under concurrent wakes");
   const nextPoll = await db.prepare("SELECT next_poll FROM feed_poll").first("next_poll");
   assert.equal(nextPoll % 900, 0, "automatic polls remain aligned with the cron");
   await pollScheduledFeed();
@@ -3004,9 +3026,9 @@ try {
   const rejectedItem = createHash("sha256").update("size-rejected").digest("base64url");
   await db.prepare("UPDATE feed_items SET retry_after = 1 WHERE item = ? AND retry_after > 0")
     .bind(rejectedItem).run();
-  await db.prepare("UPDATE feed_poll SET next_poll = CAST(unixepoch() / ?1 AS INTEGER) * ?1")
+  await db.prepare("UPDATE feed_poll SET next_poll = (CAST(unixepoch() / ?1 AS INTEGER) - 1) * CAST(?1 AS INTEGER)")
     .bind(settings.feed_poll_minutes * 60).run();
-  await runSweep(Date.now());
+  await wakeBurst();
   await until(() => feedRequests.filter((path) => path === "/rss.xml").length === 3);
   const passwordJob = await add("Password list", ["zip-list"], 0);
   assert.equal((await finished(passwordJob)).status, "Completed");
@@ -3064,7 +3086,8 @@ try {
 
   await db.prepare("UPDATE queue_control SET schedule_revision_minute = ?, scheduled_minute = ?")
     .bind(Math.floor(+utc / 60_000), Math.floor(+utc / 60_000) - 1).run();
-  await runSweep(Date.now());
+  const episodesBefore = feedRequests.filter((path) => path === "/episodes.xml").length;
+  await wakeBurst();
   const automatic = await until(async () => {
     const { results } = await db.prepare("SELECT id, name, state FROM jobs WHERE name IN ('Named episode','Global episode') ORDER BY name").all();
     return results.length === 2 && results;
@@ -3072,6 +3095,8 @@ try {
   assert.deepEqual(automatic.map(({ name, state }) => [name, state]), [
     ["Global episode", "paused"], ["Named episode", "paused"],
   ]);
+  assert.equal(feedRequests.filter((path) => path === "/episodes.xml").length, episodesBefore + 1,
+    "one scheduled poll under concurrent wakes despite the probe's future deadline");
   const { entries: activity } = await until(async () => {
     const activity = await feedAction("activity");
     return activity.entries.length === 5 && activity;
