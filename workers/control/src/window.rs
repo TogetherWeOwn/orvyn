@@ -826,7 +826,7 @@ impl WindowPool for CheckpointPool {
                     Ok(slot as usize * WINDOW_PAGES * FRAGMENTS_PER_PAGE + index)
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            let mut fragments = Vec::with_capacity(indices.len());
+            let mut buffers = Vec::with_capacity(indices.len().div_ceil(LOCAL_FRAGMENT_BATCH));
             let sql = storage.sql();
             for batch in addressed.chunks(LOCAL_FRAGMENT_BATCH) {
                 let requested = serde_json::to_string(batch).map_err(io::Error::other)?;
@@ -842,13 +842,12 @@ impl WindowPool for CheckpointPool {
                 else {
                     return Err(io::Error::other("invalid local dictionary fragments"));
                 };
-                let (chunks, rest) = bytes.as_chunks::<FRAGMENT_BYTES>();
-                if !rest.is_empty() || chunks.len() != batch.len() {
+                if bytes.len() != batch.len() * FRAGMENT_BYTES {
                     return Err(io::Error::other("dictionary fragment lost"));
                 }
-                fragments.extend(chunks.iter().map(|chunk| chunk.to_vec()));
+                buffers.push(bytes);
             }
-            return Ok(fragments);
+            return Ok(buffers);
         }
         let CheckpointBacking::Sharded(pool) = &self.backing else {
             unreachable!();

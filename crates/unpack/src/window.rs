@@ -23,6 +23,7 @@ pub trait WindowPool {
     }
 
     async fn read(&self, window: u32, page: usize) -> io::Result<Vec<u8>>;
+    /// Return ordered buffers, each containing one or more complete fragments.
     async fn read_fragments(&self, _: u32, _: &[usize]) -> io::Result<Vec<Vec<u8>>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

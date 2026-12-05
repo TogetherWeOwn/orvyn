@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::PAGE_BYTES;
 
 pub const FRAGMENT_BYTES: usize = 4 * 1024;
@@ -130,13 +132,8 @@ impl History {
         self.reads = reads;
     }
 
-    pub(crate) fn remember(&mut self, index: usize, bytes: Vec<u8>) {
+    pub(crate) fn remember(&mut self, index: usize, bytes: Cow<'_, [u8]>) {
         let generation = self.generations[index / FRAGMENTS_PER_PAGE];
-        let fragment = Fragment {
-            index,
-            generation,
-            bytes,
-        };
         // A refreshed fragment moves to the newest slot, so the rest of a
         // batch cannot recycle it.
         let current = self.slots[index];
@@ -155,13 +152,22 @@ impl History {
             slot = (slot + 1) % CACHE_FRAGMENTS;
         }
         if slot == self.fragments.len() {
-            self.fragments.push(fragment);
+            self.fragments.push(Fragment {
+                index,
+                generation,
+                bytes: bytes.into_owned(),
+            });
         } else {
-            let evicted = self.fragments[slot].index;
-            if evicted != FREED {
-                self.slots[evicted] = NO_SLOT;
+            let fragment = &mut self.fragments[slot];
+            if fragment.index != FREED {
+                self.slots[fragment.index] = NO_SLOT;
             }
-            self.fragments[slot] = fragment;
+            fragment.index = index;
+            fragment.generation = generation;
+            match bytes {
+                Cow::Borrowed(bytes) => fragment.bytes.copy_from_slice(bytes),
+                Cow::Owned(bytes) => fragment.bytes = bytes,
+            }
         }
         self.slots[index] = slot as u16;
         self.next_slot = (slot + 1) % CACHE_FRAGMENTS;
