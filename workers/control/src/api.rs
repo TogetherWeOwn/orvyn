@@ -531,14 +531,19 @@ async fn compatible(
             let Some(ids) = job_ids(arg(&params, "value")) else {
                 return failure("Invalid job ID", 400);
             };
-            let coordinator::PriorityResult { ids, position } = coordinator::command_result(
-                env,
-                Command::PriorityBatch {
-                    ids: ids.into_iter().map(str::to_owned).collect(),
-                    priority,
-                },
-            )
-            .await?;
+            let coordinator::PriorityResult { ids, position } =
+                match coordinator::priority_batch(env, &ids, priority).await? {
+                    Some(result) => result,
+                    None => {
+                        let ids = handle_job_ids(env, ids, |id| Command::Priority { id, priority })
+                            .await?;
+                        let position = match ids.first() {
+                            Some(id) => db.queue_position(id).await?,
+                            None => None,
+                        };
+                        coordinator::PriorityResult { ids, position }
+                    }
+                };
             if ids.is_empty() {
                 return failure("Job is unavailable for this operation", 409);
             }
@@ -1771,6 +1776,14 @@ async fn handle_jobs(
     let Some(ids) = job_ids(value) else {
         return Ok(None);
     };
+    Ok(Some(handle_job_ids(env, ids, command).await?))
+}
+
+async fn handle_job_ids(
+    env: &Env,
+    ids: Vec<&str>,
+    command: impl Fn(String) -> Command,
+) -> Result<Vec<String>> {
     let mut handled = Vec::new();
     for id in ids {
         if !handled.iter().any(|entry| entry == id)
@@ -1779,7 +1792,7 @@ async fn handle_jobs(
             handled.push(id.to_owned());
         }
     }
-    Ok(Some(handled))
+    Ok(handled)
 }
 
 async fn mutate(env: &Env, value: &str, command: impl Fn(String) -> Command) -> Result<Response> {

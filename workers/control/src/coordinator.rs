@@ -24,6 +24,8 @@ use crate::{
 use nzb_storage::CleanupJournal;
 
 pub const ID_PREFIX: &str = "job-";
+const COMMAND_PATH: &str = "/commands";
+const PRIORITY_BATCH_PATH: &str = "/commands/priority";
 
 #[derive(Serialize, Deserialize)]
 pub struct NewJob {
@@ -204,8 +206,8 @@ impl worker::DurableObject for QueueCoordinator {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let route = if req.path() == "/commands" {
-            "/commands"
+        let route = if matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH) {
+            COMMAND_PATH
         } else {
             "unknown"
         };
@@ -222,7 +224,9 @@ impl worker::DurableObject for QueueCoordinator {
 impl QueueCoordinator {
     #[cfg(not(feature = "articles-worker"))]
     async fn serve(&self, req: &mut Request) -> Result<Response> {
-        if req.method() != Method::Post || req.path() != "/commands" {
+        if req.method() != Method::Post
+            || !matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH)
+        {
             return Response::error("Unknown coordinator command", 404);
         }
         let command: Command = req.json().await?;
@@ -2178,6 +2182,30 @@ pub async fn command(env: &Env, command: Command) -> Result<bool> {
     command_result(env, command).await
 }
 
+pub(crate) async fn priority_batch(
+    env: &Env,
+    ids: &[&str],
+    priority: i32,
+) -> Result<Option<PriorityResult>> {
+    let mut response = send_command(
+        env,
+        &coordinator_name(env),
+        crate::runtime::placement_hint(env),
+        PRIORITY_BATCH_PATH,
+        Command::PriorityBatch {
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            priority,
+        },
+    )
+    .await?;
+    match response.status_code() {
+        200 => response.json().await.map(Some),
+        // A coordinator still on the previous deployment rejects this path before any write.
+        404 => Ok(None),
+        _ => Err(error("queue coordinator unavailable")),
+    }
+}
+
 pub async fn command_result<T: serde::de::DeserializeOwned>(
     env: &Env,
     command: Command,
@@ -2192,21 +2220,31 @@ async fn command_to<T: serde::de::DeserializeOwned>(
     hint: Option<&str>,
     command: Command,
 ) -> Result<T> {
+    let mut response = send_command(env, name, hint, COMMAND_PATH, command).await?;
+    if response.status_code() != 200 {
+        return Err(error("queue coordinator unavailable"));
+    }
+    response.json().await
+}
+
+async fn send_command(
+    env: &Env,
+    name: &str,
+    hint: Option<&str>,
+    path: &str,
+    command: Command,
+) -> Result<worker::Response> {
     use worker::{wasm_bindgen::JsValue, RequestInit};
     let body = serde_json::to_string(&command).map_err(|_| error("invalid queue command"))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(observability::headers()?)
         .with_body(Some(JsValue::from(body)));
-    let request = Request::new_with_init("https://queue.internal/commands", &init)?;
+    let request = Request::new_with_init(&format!("https://queue.internal{path}"), &init)?;
     let namespace = env.durable_object("QUEUE")?;
     let stub = match hint {
         Some(hint) => namespace.get_by_name_with_location_hint(name, hint)?,
         None => namespace.get_by_name(name)?,
     };
-    let mut response = stub.fetch_with_request(request).await?;
-    if response.status_code() != 200 {
-        return Err(error("queue coordinator unavailable"));
-    }
-    response.json().await
+    stub.fetch_with_request(request).await
 }

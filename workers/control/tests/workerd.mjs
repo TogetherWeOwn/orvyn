@@ -997,8 +997,17 @@ export class QueueCoordinator extends Coordinator {
     this.feedQueries = feedQueries;
   }
   async fetch(request) {
-    if (new URL(request.url).pathname === "/fixture-feed-queries") {
+    const path = new URL(request.url).pathname;
+    if (path === "/fixture-feed-queries") {
       return Response.json(this.feedQueries.splice(0));
+    }
+    if (path === "/fixture-legacy-priority") {
+      this.legacyPriority = true;
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/commands/priority" && this.legacyPriority) {
+      this.legacyPriority = false;
+      return new Response(null, { status: 404 });
     }
     return super.fetch(request);
   }
@@ -1457,7 +1466,7 @@ async function assertBulkPriority(db) {
     Array.from({ length: 7 }, (_, index) => jobId(index + ids.length));
   const fixtures = [...ids, manual, password, extensions, duplicate, hidden, completed];
   const select = "id IN (SELECT value FROM json_each(?))";
-  const priorityRequest = async (value, priority, status = 200) => {
+  const priorityRequest = async (value, priority, status = 200, expectedCommands = status === 400 ? 0 : 1) => {
     const query = new URLSearchParams({ mode: "queue", name: "priority", value: value.join(","), priority });
     const response = await request(`/api?${query}`, { headers: { "X-API-Key": key } });
     assert.equal(response.status, status);
@@ -1466,7 +1475,7 @@ async function assertBulkPriority(db) {
       const current = observations.filter((line) => line.includes(`ref: '${ref}'`));
       return current.some((line) => line.includes("service: 'control'")) && current;
     })).filter((line) => line.includes("service: 'queue'") && line.includes("route: '/commands'"));
-    assert.equal(commands.length, status === 400 ? 0 : 1);
+    assert.equal(commands.length, expectedCommands);
     return response.json();
   };
   const insert = db.prepare(`INSERT INTO jobs
@@ -1515,9 +1524,20 @@ async function assertBulkPriority(db) {
     assert.deepEqual(state, state.priority === -2
       ? { priority: -2, state: "paused", queue_position: null }
       : { priority: 1, state: "queued", queue_position: null });
+
+    const namespace = await mf.getDurableObjectNamespace("QUEUE", "control");
+    const coordinator = namespace.get(namespace.idFromName("queue"));
+    assert.equal((await coordinator.fetch("https://queue.internal/fixture-legacy-priority")).status, 204);
+    const [oldFirst, oldSecond] = reversed;
+    assert.deepEqual(await priorityRequest([oldFirst, oldSecond, oldFirst], 3, 200, 2),
+      { status: true, nzo_ids: [oldFirst, oldSecond], position: 0 });
   } finally {
-    await db.prepare(`DELETE FROM jobs WHERE ${select}`).bind(JSON.stringify(fixtures)).run();
-    await db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1").run();
+    const fixtureIds = JSON.stringify(fixtures);
+    await db.batch([
+      db.prepare(`DELETE FROM job_audit WHERE job_id IN (SELECT value FROM json_each(?))`).bind(fixtureIds),
+      db.prepare(`DELETE FROM jobs WHERE ${select}`).bind(fixtureIds),
+      db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1"),
+    ]);
   }
 }
 
