@@ -7,7 +7,7 @@ use std::{
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 
 use crate::{
-    multipart::{check_cancel, transfer, MAX_PARTS},
+    multipart::{check_cancel, transfer, TransferWindow, MAX_PARTS},
     with_cleanup, CancellationToken, MultipartStore, Part, Result, StagingStore, StorageError,
     PART_SIZE,
 };
@@ -75,9 +75,48 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
         cancel: &CancellationToken,
         journal: &impl PublicationJournal,
     ) -> Result<()> {
+        self.upload_stream(key, input, bytes, cancel, journal, false)
+            .await
+    }
+
+    async fn upload_stream(
+        &self,
+        key: &str,
+        input: crate::ByteStream<'_>,
+        bytes: u64,
+        cancel: &CancellationToken,
+        journal: &impl PublicationJournal,
+        staged: bool,
+    ) -> Result<()> {
+        const DECODED_PART_SIZE: usize = 8 * 1024 * 1024;
+        let window = match self {
+            Self::R2(_) => TransferWindow::SERIAL,
+            Self::ExternalS3(_) if staged && bytes <= (PART_SIZE / 2) as u64 * MAX_PARTS as u64 => {
+                TransferWindow {
+                    part_size: PART_SIZE / 2,
+                    buffers: 4,
+                }
+            }
+            Self::ExternalS3(_) if staged => TransferWindow {
+                part_size: PART_SIZE,
+                buffers: 2,
+            },
+            // A live decoder can hold an archive dictionary while the transport
+            // copies request bodies. Keep both active parts small and retain the
+            // original size limit by using serial full-size parts for large entries.
+            Self::ExternalS3(_) if bytes <= DECODED_PART_SIZE as u64 * MAX_PARTS as u64 => {
+                TransferWindow {
+                    part_size: DECODED_PART_SIZE,
+                    buffers: 2,
+                }
+            }
+            Self::ExternalS3(_) => TransferWindow::SERIAL,
+        };
         match self {
-            Self::R2(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
-            Self::ExternalS3(store) => publish_to(*store, key, input, bytes, cancel, journal).await,
+            Self::R2(store) => publish_to(*store, key, input, bytes, cancel, journal, window).await,
+            Self::ExternalS3(store) => {
+                publish_to(*store, key, input, bytes, cancel, journal, window).await
+            }
         }
     }
 }
@@ -204,7 +243,16 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             let _ = self.store.abort(&key, &upload_id).await;
             return Err(error);
         }
-        let bytes = transfer(self.store, &key, &upload_id, input, None, self.cancel).await?;
+        let bytes = transfer(
+            self.store,
+            &key,
+            &upload_id,
+            input,
+            None,
+            self.cancel,
+            TransferWindow::SERIAL,
+        )
+        .await?;
         self.record(&key, None).await?;
         Ok(StagedArtifact { key, bytes })
     }
@@ -307,7 +355,14 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         }
         let body = self.store.read(artifact.key()).await?;
         destination
-            .upload(final_key, body, artifact.bytes(), self.cancel, journal)
+            .upload_stream(
+                final_key,
+                body,
+                artifact.bytes(),
+                self.cancel,
+                journal,
+                true,
+            )
             .await
     }
 
@@ -400,6 +455,7 @@ async fn publish_to(
     bytes: u64,
     cancel: &CancellationToken,
     journal: &impl PublicationJournal,
+    window: TransferWindow,
 ) -> Result<()> {
     reserve_publication(store, key, cancel, journal).await?;
     if bytes == 0 {
@@ -416,7 +472,7 @@ async fn publish_to(
         return store.put_empty(key).await;
     }
     publish_multipart(store, key, journal, async |upload_id| {
-        transfer(store, key, upload_id, body, Some(bytes), cancel)
+        transfer(store, key, upload_id, body, Some(bytes), cancel, window)
             .await
             .map(|_| ())
     })
