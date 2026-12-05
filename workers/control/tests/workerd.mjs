@@ -10,6 +10,7 @@ import { crc32, gzipSync } from "node:zlib";
 
 await import("./access-key-failures.mjs");
 await import("./queue-handover.mjs");
+await import("./queue-observation.mjs");
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
