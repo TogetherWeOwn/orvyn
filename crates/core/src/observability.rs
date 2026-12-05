@@ -130,6 +130,8 @@ struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<&'a str>,
     duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'static str>,
     error_class: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed_tasks: Option<&'a [&'static str]>,
@@ -211,6 +213,7 @@ mod tests {
             version: "0.1.0",
             commit: None,
             duration_ms: 87,
+            result: None,
             error_class: error_class(403),
             failed_tasks: None,
             status: 403,
@@ -266,6 +269,7 @@ mod tests {
             version: "0.1.0",
             commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
             duration_ms: 12,
+            result: None,
             error_class: None,
             failed_tasks: None,
             status: 200,
@@ -308,6 +312,7 @@ mod tests {
             version: "0.1.0",
             commit: Some("4894e765d1adb230edcef547f16ac1ce2cc31c4c"),
             duration_ms: 0,
+            result: None,
             error_class: None,
             failed_tasks: None,
             status: 200,

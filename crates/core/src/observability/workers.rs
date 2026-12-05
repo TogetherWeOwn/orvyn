@@ -100,6 +100,10 @@ impl Observation {
         Self::background_with(self.service, name, job.step(name), self.job_ref.clone())
     }
 
+    pub fn operation(&self, service: &'static str, step: &str) -> Context {
+        Self::background_with(service, step, self.reference.clone(), self.job_ref.clone())
+    }
+
     fn background_with(
         service: &'static str,
         step: &str,
@@ -138,6 +142,12 @@ impl Observation {
     pub fn finish(&self, status: u16) {
         let class = error_class(status).or(self.application_error_class.get());
         self.emit(status, class, self.job_ref.as_ref(), None);
+    }
+
+    pub fn finish_operation(&self, status: u16, result: &'static str) {
+        let mut event = self.event(status, error_class(status), self.job_ref.as_ref(), None);
+        event.result = Some(result);
+        log(&event);
     }
 
     /// Record the execution reference before work that the runtime can interrupt.
@@ -197,6 +207,7 @@ impl Observation {
             version: env!("CARGO_PKG_VERSION"),
             commit: option_env!("GITHUB_SHA").filter(|sha| super::hex(sha, 40)),
             duration_ms: now().saturating_sub(self.started),
+            result: None,
             error_class,
             failed_tasks: None,
             status,
