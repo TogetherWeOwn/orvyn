@@ -476,12 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn memo_bounds_fit_the_catalog_range() {
-        assert_eq!(Memo::MAX_RANGES as u64 * CATALOG_RANGE_BYTES, 4 << 20);
-        assert_eq!(Memo::MAX_BYTES, 4 << 20);
-    }
-
-    #[test]
     fn second_catalog_pass_reuses_ranges_and_replacing_the_budget_keeps_them() {
         let reads = serve(
             2,

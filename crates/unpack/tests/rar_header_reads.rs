@@ -472,7 +472,7 @@ fn damaged_sets_fail_with_the_same_errors() {
 }
 
 #[test]
-fn storage_errors_are_never_replayed_from_memory() {
+fn storage_errors_surface_unchanged() {
     let (set, _) = rar5_set(8, VOLUME);
     let failed = |volume: usize, offset: u64| {
         decode(&set, None, |store, staged| {
