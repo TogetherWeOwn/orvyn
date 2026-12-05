@@ -1889,7 +1889,10 @@ pub(crate) async fn admit(
     let committed = match committed {
         Ok(committed) => committed,
         Err(failure) => {
-            let _ = put.settle().await;
+            if put.settle().await.is_err() {
+                observability::note("index_store_failed");
+                let _ = withdraw_upload(db, &id).await;
+            }
             return Err(failure);
         }
     };
@@ -1966,8 +1969,8 @@ async fn staging_delete(env: &Env, id: &str) -> Result<()> {
 }
 
 /// Withdraws a job whose index could not be stored after its intake batch committed,
-/// together with its pending `JobAdded` notification. A job already started keeps running
-/// and fails once its index read exhausts the step's retries.
+/// together with its pending `JobAdded` notification. A job already started keeps running,
+/// keeps its notification and fails once its index read exhausts the step's retries.
 async fn withdraw_upload(db: &Db, id: &str) -> Result<()> {
     let statements = vec![
         db.sql(
@@ -1976,8 +1979,10 @@ async fn withdraw_upload(db: &Db, id: &str) -> Result<()> {
             &[id.into()],
         )?,
         db.sql(
-            "DELETE FROM service_notifications WHERE id = ? AND finished = 0",
-            &[format!("{id}-added").into()],
+            "DELETE FROM service_notifications WHERE id = ? AND finished = 0
+             AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'deleted'
+                         AND phase = 'Intake failed')",
+            &[format!("{id}-added").into(), id.into()],
         )?,
     ];
     route_io(Binding::D1, db.0.batch(statements)).await?;
