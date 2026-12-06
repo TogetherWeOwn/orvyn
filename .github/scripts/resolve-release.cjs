@@ -195,7 +195,8 @@ function main(argv) {
     );
   } else if (command === "previous") {
     const channel = flags.channel ?? "stable";
-    if (channel !== "stable" && !(channel in LABELS)) throw new Error(`Unsupported release channel: ${channel}`);
+    if (channel !== "stable" && !(channel in LABELS))
+      throw new Error(`Unsupported release channel: ${channel}`);
     emit(
       { previous_tag: resolvePreviousTag(listTags(), channel, flags["current-tag"] ?? "") },
       githubOutput,
