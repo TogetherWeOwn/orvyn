@@ -1597,7 +1597,7 @@ impl Pipeline {
                     }
                 }
                 if !missing.is_empty() {
-                    let plan = match verified.repair_plan() {
+                    let plan = match verified.repair_plan(&context.store, &context.cancel).await {
                         Ok(plan) => plan,
                         Err(nzb_par2::Error::InsufficientRecovery { missing, available })
                             if !deferred_groups.is_empty() =>

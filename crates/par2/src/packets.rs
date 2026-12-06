@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::future::try_join_all;
 use md5::{Digest as _, Md5};
 use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
 
@@ -14,6 +15,14 @@ const RECOVERY: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 const HEADER: usize = 64;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
+/// From this block size, recovery payloads are indexed from their headers and
+/// checked only when repair planning selects them. Below it, hashing a payload
+/// costs about as much as a request.
+const DEFERRED_BLOCK_SIZE: u64 = 1024 * 1024;
+/// Recovery headers fetched together, one range request each.
+const RUN_BATCH: u64 = 16;
+/// Other copies kept per exponent in case the first one is damaged.
+const MAX_ALTERNATES: usize = 2;
 
 /// Identify a set from the first packet header. Full packet checksums
 /// must still be verified by `RecoverySet::read`.
@@ -72,10 +81,71 @@ struct Main {
     files: Vec<Digest>,
 }
 
+/// The packet checksum of a recovery slice whose payload has not been read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unchecked {
+    set_id: Digest,
+    exponent: u32,
+    md5: Digest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoverySlice {
     pub(crate) volume: usize,
+    /// Start of the payload, after the exponent.
     pub(crate) offset: u64,
+    /// Set for slices indexed from their headers alone.
+    unchecked: Option<Unchecked>,
+    /// Further unchecked copies of the same exponent.
+    alternates: Vec<RecoverySlice>,
+}
+
+impl RecoverySlice {
+    fn checked(volume: usize, offset: u64) -> Self {
+        Self {
+            volume,
+            offset,
+            unchecked: None,
+            alternates: Vec::new(),
+        }
+    }
+
+    /// Whether the payload still matches its packet checksum.
+    async fn intact(
+        &self,
+        store: &impl RangeStore,
+        volume: &StagedArtifact,
+        block_size: u64,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let Some(unchecked) = &self.unchecked else {
+            return Ok(true);
+        };
+        let mut checksum = Md5::new();
+        checksum.update(unchecked.set_id);
+        checksum.update(RECOVERY);
+        checksum.update(unchecked.exponent.to_le_bytes());
+        let mut position = 0;
+        while position < block_size {
+            if cancel.is_cancelled() {
+                return Err(StorageError::Cancelled.into());
+            }
+            let length = (block_size - position).min(MAX_RANGE_BYTES as u64) as usize;
+            let bytes = store
+                .read_range(volume.key(), self.offset + position, length)
+                .await?;
+            if bytes.len() != length {
+                return Err(StorageError::SizeMismatch {
+                    expected: length as u64,
+                    actual: bytes.len() as u64,
+                }
+                .into());
+            }
+            checksum.update(&bytes);
+            position += length as u64;
+        }
+        Ok(checksum.finalize()[..] == unchecked.md5)
+    }
 }
 
 #[derive(Debug)]
@@ -98,6 +168,9 @@ struct Index {
     slice_count: usize,
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
+    /// Hash recovery payloads while indexing instead of deferring them, for a
+    /// volume already held in memory.
+    eager_recovery: bool,
 }
 
 impl<'a> RecoverySet<'a> {
@@ -114,7 +187,7 @@ impl<'a> RecoverySet<'a> {
         let mut index = Index::default();
         let mut first_reader = None;
         for (number, volume) in volumes.iter().enumerate() {
-            let mut reader = Window::new(store, volume);
+            let mut reader = Window::growing(store, volume);
             match index.read_volume(&mut reader, number, cancel, true).await {
                 Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
                 result => result?,
@@ -134,7 +207,7 @@ impl<'a> RecoverySet<'a> {
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = first_reader
                 .take()
-                .unwrap_or_else(|| Window::new(store, volume));
+                .unwrap_or_else(|| Window::growing(store, volume));
             let result = index.read_volume(&mut reader, number, cancel, false).await;
             match result {
                 // Validated metadata stays usable, but the unreadable volume
@@ -168,8 +241,31 @@ impl<'a> RecoverySet<'a> {
         self.creator.as_deref()
     }
 
+    /// Recovery slices indexed. Those from large-block sets are checked when
+    /// repair planning selects them.
     pub fn recovery_slices(&self) -> usize {
         self.recovery.len()
+    }
+
+    /// The first copy of a slice whose payload matches its checksum, as the
+    /// volume and offset to read it from.
+    pub(crate) async fn intact_slice(
+        &self,
+        slice: &RecoverySlice,
+        store: &impl RangeStore,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(&'a StagedArtifact, u64)>> {
+        for copy in std::iter::once(slice).chain(&slice.alternates) {
+            let volume = self.volumes[copy.volume];
+            // An unreadable copy is as unusable as a damaged one.
+            match copy.intact(store, volume, self.block_size, cancel).await {
+                Ok(true) => return Ok(Some((volume, copy.offset))),
+                Ok(false) => {}
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -201,7 +297,10 @@ impl RecoverySet<'static> {
         }
         let mut reader = Window::new(store, volume);
         reader.pieces.push(bytes);
-        let mut index = Index::default();
+        let mut index = Index {
+            eager_recovery: true,
+            ..Index::default()
+        };
         index.read_volume(&mut reader, 0, cancel, true).await?;
         if index.main.is_none() {
             return Err(Error::MissingIndex("missing main packet"));
@@ -221,6 +320,13 @@ impl Index {
         find_main: bool,
     ) -> Result<()> {
         let size = reader.artifact.bytes();
+        if self
+            .main
+            .as_ref()
+            .is_some_and(|main| main.block_size < DEFERRED_BLOCK_SIZE)
+        {
+            reader.growth = None;
+        }
         let mut position = 0;
         let mut hash_budget = size.saturating_mul(2);
         while let Some(candidate) = find_packet(reader, position, cancel).await? {
@@ -252,6 +358,17 @@ impl Index {
                     .as_ref()
                     .is_none_or(|main| body_size.checked_sub(4) != Some(main.block_size))
             {
+                continue;
+            }
+            if packet_type == RECOVERY
+                && !self.eager_recovery
+                && self.main.is_some()
+                && body_size - 4 >= DEFERRED_BLOCK_SIZE
+            {
+                let resume = self
+                    .read_recovery_run(reader, volume, candidate, length, set_id, cancel)
+                    .await?;
+                position = resume.max(candidate + 1);
                 continue;
             }
             let retained = match packet_type {
@@ -308,15 +425,101 @@ impl Index {
                 RECOVERY => {
                     // GF(2^16) coefficients repeat with period 65535.
                     let exponent = (u32_at(&body, 0) % 65_535) as u16;
-                    self.recovery.entry(exponent).or_insert(RecoverySlice {
-                        volume,
-                        offset: start + 4,
-                    });
+                    self.add_recovery(exponent, RecoverySlice::checked(volume, start + 4));
                 }
                 _ => unreachable!(),
             }
         }
         Ok(())
+    }
+
+    fn add_recovery(&mut self, exponent: u16, slice: RecoverySlice) {
+        match self.recovery.entry(exponent) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(slice);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let old = entry.get_mut();
+                if old.unchecked.is_none() {
+                    return;
+                }
+                if slice.unchecked.is_none() {
+                    *old = slice;
+                } else if old.alternates.len() < MAX_ALTERNATES {
+                    old.alternates.push(slice);
+                }
+            }
+        }
+    }
+
+    /// Index the back-to-back recovery packets that start at `first` from
+    /// their headers, without reading the payloads. Returns where scanning
+    /// resumes. The packet checksum is checked when the slice is selected.
+    async fn read_recovery_run(
+        &mut self,
+        reader: &Window<'_, impl RangeStore>,
+        volume: usize,
+        first: u64,
+        length: u64,
+        set_id: Digest,
+        cancel: &CancellationToken,
+    ) -> Result<u64> {
+        let size = reader.artifact.bytes();
+        let key = reader.artifact.key();
+        let wanted = HEADER + 4;
+        let mut position = first;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(StorageError::Cancelled.into());
+            }
+            let starts: Vec<u64> = (0..RUN_BATCH)
+                .map_while(|step| position.checked_add(step * length))
+                .take_while(|&start| start.checked_add(length).is_some_and(|end| end <= size))
+                .collect();
+            if starts.is_empty() {
+                return Ok(position);
+            }
+            let heads = try_join_all(starts.iter().map(|&start| async move {
+                let bytes = reader.store.read_range(key, start, wanted).await?;
+                if bytes.len() != wanted {
+                    return Err(Error::from(StorageError::SizeMismatch {
+                        expected: wanted as u64,
+                        actual: bytes.len() as u64,
+                    }));
+                }
+                Ok(bytes)
+            }))
+            .await?;
+            let mut accepted = 0;
+            for (&start, head) in starts.iter().zip(&heads) {
+                if !head.starts_with(MAGIC)
+                    || u64_at(head, 8) != length
+                    || head[32..48] != set_id
+                    || head[48..64] != RECOVERY[..]
+                {
+                    return Ok(position);
+                }
+                let exponent = u32_at(head, HEADER);
+                self.add_recovery(
+                    (exponent % 65_535) as u16,
+                    RecoverySlice {
+                        volume,
+                        offset: start + wanted as u64,
+                        unchecked: Some(Unchecked {
+                            set_id,
+                            exponent,
+                            md5: array_at(head, 16),
+                        }),
+                        alternates: Vec::new(),
+                    },
+                );
+                accepted += 1;
+                position = start + length;
+            }
+            if accepted < RUN_BATCH {
+                return Ok(position);
+            }
+        }
     }
 
     fn add_main(&mut self, id: Digest, body: &[u8]) -> Result<()> {

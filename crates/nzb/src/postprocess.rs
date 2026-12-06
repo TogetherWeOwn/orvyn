@@ -73,7 +73,8 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
         }
         if !to_repair.is_empty() {
             let files = verification
-                .repair_plan()?
+                .repair_plan(store, cancel)
+                .await?
                 .stage_files(executor, store, job, &to_repair, cancel)
                 .await?;
             repaired.extend(volume_indices.into_iter().zip(files));

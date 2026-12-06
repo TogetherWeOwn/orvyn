@@ -377,7 +377,14 @@ pub struct RepairPlan<'a> {
 }
 
 impl<'a> Verification<'a> {
-    pub fn repair_plan(&'a self) -> Result<RepairPlan<'a>> {
+    /// Choose the recovery slices that rebuild the missing blocks. Each chosen
+    /// slice is read once to check its packet checksum when the index kept
+    /// only its header.
+    pub async fn repair_plan(
+        &'a self,
+        store: &impl RangeStore,
+        cancel: &CancellationToken,
+    ) -> Result<RepairPlan<'a>> {
         let missing = self.missing_blocks();
         let available = self.set.recovery_slices();
         if missing != 0 && available == 0 {
@@ -427,6 +434,8 @@ impl<'a> Verification<'a> {
 
         // Reduce each candidate against the existing pivots. A later recovery
         // exponent can replace a dependent row from a sparse set of volumes.
+        // Only a slice that adds a pivot is read and checked, and a damaged
+        // one falls through to the next exponent.
         let mut recovery = Vec::with_capacity(missing);
         let mut basis: Vec<Option<Vec<u16>>> = vec![None; missing];
         let mut matrix = Vec::with_capacity(missing);
@@ -439,6 +448,7 @@ impl<'a> Verification<'a> {
                 .map(|&log| field.power(log, exponent))
                 .collect();
             let mut reduced = row.clone();
+            let mut new_pivot = None;
             for pivot in 0..missing {
                 let factor = reduced[pivot];
                 if factor == 0 {
@@ -450,22 +460,28 @@ impl<'a> Verification<'a> {
                     }
                     continue;
                 }
-                let inverse = field.inverse(factor);
-                for value in &mut reduced[pivot..] {
-                    *value = field.mul(*value, inverse);
-                }
-                basis[pivot] = Some(reduced);
-                matrix.push(row);
-                recovery.push((
-                    exponent,
-                    Source {
-                        artifact: self.set.volumes[slice.volume],
-                        offset: slice.offset,
-                        bytes: block_size,
-                    },
-                ));
+                new_pivot = Some(pivot);
                 break;
             }
+            let Some(pivot) = new_pivot else { continue };
+            let Some((artifact, offset)) = self.set.intact_slice(slice, store, cancel).await?
+            else {
+                continue;
+            };
+            let inverse = field.inverse(reduced[pivot]);
+            for value in &mut reduced[pivot..] {
+                *value = field.mul(*value, inverse);
+            }
+            basis[pivot] = Some(reduced);
+            matrix.push(row);
+            recovery.push((
+                exponent,
+                Source {
+                    artifact,
+                    offset,
+                    bytes: block_size,
+                },
+            ));
         }
         if recovery.len() < missing {
             return Err(Error::InsufficientRecovery {

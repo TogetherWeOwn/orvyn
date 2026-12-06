@@ -220,7 +220,7 @@ impl Pipeline {
                 if files.len().saturating_add(missing.len()) > super::publication::MAX_OUTPUTS {
                     return Err(error("extracted PAR2 exceeds the output file limit"));
                 }
-                let plan = match verified.repair_plan() {
+                let plan = match verified.repair_plan(&context.store, &context.cancel).await {
                     Ok(plan) => plan,
                     Err(err) => {
                         return super::failed::plan_failure(err, retain).map(|repair_failure| {
