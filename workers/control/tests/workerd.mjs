@@ -70,6 +70,12 @@ const quarantineExtras = Array.from({ length: 6 }, (_, index) => {
   parts.set(`<${id}>`, [`extra-${index}.txt`, Buffer.from(`retained bytes ${index}`)]);
   return id;
 });
+const singlesPublish = "Singles publish journal";
+const singlesPublishIds = Array.from({ length: 8 }, (_, index) => {
+  const id = `single-publish-${index}`;
+  parts.set(`<${id}>`, [`single-${index}.txt`, Buffer.from(`single publish bytes ${index}`)]);
+  return id;
+});
 
 const rarPart1 = await read(root, "tests/fixtures/large.part00001.rar");
 const rarPart2 = await read(root, "tests/fixtures/large.part00002.rar");
@@ -752,6 +758,7 @@ async function compose(request, url) {
 
 const nestedReads = new Map();
 const publicationJournalProofs = new Map();
+const singlesPublishReads = new Map();
 const catalogProofs = new Map();
 const catalogCancel = { waiting: 0, release: Promise.withResolvers() };
 const egressProbes = [];
@@ -808,6 +815,13 @@ async function outbound(request) {
     const attempts = extractedScopeReads.get(id) ?? [];
     attempts.push(await request.json());
     extractedScopeReads.set(id, attempts);
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "singles-proof.example.net") {
+    const job = url.pathname.slice(1);
+    const attempts = singlesPublishReads.get(job) ?? [];
+    attempts.push(await request.json());
+    singlesPublishReads.set(job, attempts);
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "nested-proof.example.net") {
@@ -1366,11 +1380,13 @@ export class DownloadPipeline extends Pipeline {
     }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
+    let singles;
     let failNestedRead = jobName === "NZB wrapper";
     const db = new Proxy(DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
-          if (nested && sql.includes("SELECT object_key, upload_id FROM staging_uploads")) nested.opens += 1;
+          const journal = nested ?? singles;
+          if (journal && sql.includes("SELECT object_key, upload_id FROM staging_uploads")) journal.opens += 1;
           return target.prepare(sql);
         };
         const value = Reflect.get(target, property);
@@ -1422,6 +1438,18 @@ export class DownloadPipeline extends Pipeline {
           const sample = nested;
           nested = undefined;
           await fetch("https://nested-proof.example.net/" + event.payload, {
+            method: "POST", body: JSON.stringify(sample),
+          });
+        }
+      }
+      if (jobName === ${JSON.stringify(singlesPublish)} && name === "publish standalone files") {
+        singles = { opens: 0 };
+        try {
+          return await callback();
+        } finally {
+          const sample = singles;
+          singles = undefined;
+          await fetch("https://singles-proof.example.net/" + event.payload, {
             method: "POST", body: JSON.stringify(sample),
           });
         }
@@ -1531,7 +1559,7 @@ export class DownloadPipeline extends Pipeline {
     const env = new Proxy(this.env, {
       get(target, property) {
         if (property === "STAGING") return downloadStaging;
-        if (property === "DB" && jobName === "NZB wrapper") return db;
+        if (property === "DB" && ["NZB wrapper", ${JSON.stringify(singlesPublish)}].includes(jobName)) return db;
         return Reflect.get(target, property);
       },
     });
@@ -5096,6 +5124,20 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const invalid = malformedOutput.find(({ key }) => key.endsWith("/invalid.nzb"));
   assert.ok(invalid);
   assert.equal(await (await bucket.get(invalid.key)).text(), "<invalid>");
+
+  // Eight downloaded singles, each its own staging scope, share one journal read.
+  const singlesJob = await add(singlesPublish, singlesPublishIds, 0, "", { pp: "0" });
+  const singlesResult = await finished(singlesJob);
+  assert.equal(singlesResult.status, "Completed", singlesResult.fail_message);
+  const singlesReads = await until(() => singlesPublishReads.get(singlesJob));
+  assert.deepEqual(singlesReads, [{ opens: Math.ceil(singlesPublishIds.length / 99) }]);
+  const singlesOutputs = (await bucket.list({ prefix: `tv/${singlesPublish}-${singlesJob}/` })).objects;
+  assert.equal(singlesOutputs.length, singlesPublishIds.length);
+  for (const id of singlesPublishIds) {
+    const [name, body] = parts.get(`<${id}>`);
+    const object = await bucket.get(`tv/${singlesPublish}-${singlesJob}/${name}`);
+    assert.deepEqual(Buffer.from(await object.arrayBuffer()), body);
+  }
 
   const nestedParent = await add("NZB wrapper", ["nested-parent"], 0);
   const parentResult = await finished(nestedParent);

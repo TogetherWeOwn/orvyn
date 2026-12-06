@@ -2004,27 +2004,21 @@ impl Pipeline {
                 db: context.db,
                 job_id: self.id.as_str(),
             };
-            let mut current_scope = String::new();
-            let mut stage = None;
+            // Each downloaded single is its own scope; read every record in batches.
+            let staging = StagedScopes::load(
+                &journal,
+                artifacts
+                    .iter()
+                    .map(|artifact| (artifact.scope.as_str(), artifact.key.as_str())),
+            )
+            .await
+            .map_err(storage_error)?;
             for artifact in artifacts {
                 // A downloaded file is its own input; extracted files share their archive's.
                 crate::meter::inputs_landed(artifact.landed_ms.or(landed));
-                if current_scope != artifact.scope {
-                    stage = Some(
-                        StagingJob::resume(
-                            &context.store,
-                            &journal,
-                            &artifact.scope,
-                            &context.cancel,
-                        )
-                        .await
-                        .map_err(storage_error)?,
-                    );
-                    current_scope = artifact.scope.clone();
-                }
-                let stage = stage.as_ref().expect("output scope has been loaded");
-                let staged = stage
-                    .artifact(&artifact.key, artifact.bytes)
+                let staged = staging
+                    .artifact(&artifact.scope, &artifact.key, artifact.bytes)
+                    .ok_or_else(|| error("output artifact was not loaded"))?
                     .map_err(storage_error)?;
                 let key = format!("{root}/{}", artifact.name);
                 match &destination {
@@ -2042,8 +2036,14 @@ impl Pipeline {
                             .await
                     }
                     _ => {
-                        stage
-                            .publish_journaled(&staged, &key, &destination, &final_journal)
+                        staged
+                            .publish_journaled(
+                                &context.store,
+                                &key,
+                                &destination,
+                                &context.cancel,
+                                &final_journal,
+                            )
                             .await
                     }
                 }
