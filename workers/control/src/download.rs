@@ -32,6 +32,7 @@ use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result, State};
 
 mod provider_gate;
+mod shards;
 
 use crate::{
     bounded, config,
@@ -157,6 +158,52 @@ struct Batch {
     return_counters: bool,
     #[serde(default)]
     lanes: u32,
+    /// The per-lane provider object that reads this batch; zero is the provider's original
+    /// object. Grouped lanes each read through their own so their sockets, TLS and decoding
+    /// run in separate isolates.
+    #[serde(default)]
+    shard: u8,
+    /// Objects the lanes of this download are spread over.
+    #[serde(default)]
+    shards: u8,
+}
+
+/// What a per-lane object asks the provider's original object for: its connections, and
+/// optionally the failure its last batch met, which the original object records.
+#[derive(Serialize, Deserialize)]
+struct LeaseRequest {
+    job: String,
+    server: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    shard: u8,
+    shards: u8,
+    cap: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<FailureKind>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lease {
+    granted: u16,
+    cooling: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum FailureKind {
+    Limit,
+    Auth,
+    Other,
+}
+
+impl From<&NntpError> for FailureKind {
+    fn from(error: &NntpError) -> Self {
+        match error {
+            NntpError::ServerConnectionLimit(_) => Self::Limit,
+            NntpError::Authentication(_) => Self::Auth,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -301,6 +348,8 @@ fn article_route(request: &Request) -> &'static str {
     match request.path().as_str() {
         "/articles" => "/articles",
         "/provider" => "/provider",
+        "/lease" => "/lease",
+        "/satellite" => "/satellite",
         _ => "unknown",
     }
 }
@@ -319,6 +368,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
             server,
             "provider",
             String::from_utf8(bytes).map_err(|_| error("invalid provider control"))?,
+            0,
         )
         .await;
     }
@@ -336,6 +386,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         server,
         "articles",
         String::from_utf8(bytes).map_err(|_| error("invalid article batch"))?,
+        batch.shard,
     )
     .await
 }
@@ -409,14 +460,18 @@ async fn provider_object(
     server: &config::Server,
     route: &str,
     body: String,
+    shard: u8,
 ) -> Result<Response> {
     let namespace = env.durable_object("PROVIDERS")?;
     // The hint places only an object created now; an existing one keeps its location and state.
+    let name = if shard == 0 {
+        server.connection_group()
+    } else {
+        format!("{}#{shard}", server.connection_group())
+    };
     let stub = match crate::runtime::placement_hint(env) {
-        Some(hint) => namespace.get_by_name_with_location_hint(&server.connection_group(), hint)?,
-        None => namespace
-            .id_from_name(&server.connection_group())?
-            .get_stub()?,
+        Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
+        None => namespace.id_from_name(&name)?.get_stub()?,
     };
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
@@ -499,6 +554,12 @@ fn parse_batch(bytes: &[u8]) -> Result<Batch> {
     if batch.ids.is_empty() || batch.ids.len() > MAX_BATCH {
         return Err(error("invalid article batch size"));
     }
+    if batch.shard > shards::MAX_SHARDS
+        || batch.shards > shards::MAX_SHARDS
+        || batch.shard > batch.shards
+    {
+        return Err(error("invalid provider shard"));
+    }
     Ok(batch)
 }
 
@@ -519,6 +580,10 @@ pub struct ProviderConnections {
     sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
     idle: RefCell<Vec<IdleSession>>,
     idle_alarm: futures_util::lock::Mutex<Option<u64>>,
+    /// The original object's ledger of connections leased to per-lane objects.
+    leases: RefCell<shards::Leases>,
+    /// A per-lane object's last lease from the original object.
+    held: Cell<Option<shards::Held>>,
 }
 
 struct IdleSession {
@@ -540,6 +605,8 @@ impl DurableObject for ProviderConnections {
             sessions: RefCell::default(),
             idle: RefCell::default(),
             idle_alarm: futures_util::lock::Mutex::new(None),
+            leases: RefCell::default(),
+            held: Cell::new(None),
         }
     }
 
@@ -570,7 +637,19 @@ impl ProviderConnections {
             let bytes = bounded(request.stream()?, 1024).await?;
             let command =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage(command).await;
+            return self.manage(command, &bytes).await;
+        }
+        if request.method() == Method::Post && request.path() == "/satellite" {
+            let bytes = bounded(request.stream()?, 1024).await?;
+            let command =
+                serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
+            return self.manage_satellite(command).await;
+        }
+        if request.method() == Method::Post && request.path() == "/lease" {
+            let bytes = bounded(request.stream()?, 1024).await?;
+            let lease =
+                serde_json::from_slice(&bytes).map_err(|_| error("invalid provider lease"))?;
+            return self.lease(lease).await;
         }
         if request.method() != Method::Post || request.path() != "/articles" {
             return Response::error("Unknown provider route", 404);
@@ -609,21 +688,39 @@ impl ProviderConnections {
             self.close_idle(server);
             return Response::error("Provider transfer quota is reached", 423);
         }
-        let cap = NonZeroU16::new(u16::from(
-            server.connection_cap(snapshot.servers.iter().chain(&current.servers)),
-        ))
-        .ok_or_else(|| error("invalid provider cap"))?;
-        if provider_gate::cooldown(&first).await?.is_some() {
-            self.close_idle(server);
-            return Response::error("Provider is cooling down", 503);
+        let cap_connections =
+            server.connection_cap(snapshot.servers.iter().chain(&current.servers));
+        let cap = NonZeroU16::new(u16::from(cap_connections))
+            .ok_or_else(|| error("invalid provider cap"))?;
+        // The connections this object may open: the whole cap for the original object, and
+        // its leased share for a per-lane one.
+        let mut usable = cap;
+        if batch.shard == 0 {
+            if provider_gate::cooldown(&first).await?.is_some() {
+                self.close_idle(server);
+                return Response::error("Provider is cooling down", 503);
+            }
+        } else {
+            let lease = self.leased(&batch, server, cap_connections, now).await?;
+            if lease.cooling {
+                self.close_idle(server);
+                return Response::error("Provider is cooling down", 503);
+            }
+            let Some(granted) = NonZeroU16::new(lease.granted) else {
+                return Response::error("Provider is busy", 429);
+            };
+            usable = granted;
         }
         let count = batch.ids.len();
-        let mut limit = self.connections.capped(cap);
+        let mut limit = self.connections.capped(usable);
         let free = |limit: &ConnectionLimit| {
             let active = limit.occupancy().saturating_sub(self.idle.borrow().len());
             let share = usize::try_from(batch.lanes.max(1)).unwrap_or(usize::MAX);
+            // Connections leased to per-lane objects are not this object's to open.
+            let leased = usize::from(self.leases.borrow().total(worker::Date::now().as_millis()));
             limit
                 .maximum()
+                .min(usize::from(cap.get()).saturating_sub(leased))
                 .saturating_sub(active)
                 .min(count)
                 .min(limit.maximum().div_ceil(share))
@@ -658,7 +755,7 @@ impl ProviderConnections {
         }
         if let Some(fresh) = &fresh {
             let now_cap = server.connection_cap(snapshot.servers.iter().chain(&fresh.servers));
-            if u16::from(now_cap) < cap.get() {
+            if u16::from(now_cap) < usable.get() {
                 let lowered = NonZeroU16::new(u16::from(now_cap))
                     .ok_or_else(|| error("invalid provider cap"))?;
                 limit = self.connections.capped(lowered);
@@ -790,8 +887,16 @@ impl ProviderConnections {
                 failure = lane.failure;
             }
         }
-        keys.record(&storage, &live.policy, failure.as_ref())
-            .await?;
+        if batch.shard == 0 {
+            keys.record(&storage, &live.policy, failure.as_ref())
+                .await?;
+        } else if let Some(failure) = &failure {
+            // The original object owns the cooldowns. It records the failure and the next
+            // lease tells every object about it.
+            self.held.set(None);
+            self.ask_lease(&batch, server, cap_connections, Some(failure.into()))
+                .await?;
+        }
         if !idle.is_empty() {
             let mut scheduled = self.idle_alarm.lock().await;
             let expires = worker::Date::now().as_millis() + hold_ms;
@@ -932,7 +1037,147 @@ impl ProviderConnections {
         })
     }
 
-    async fn manage(&self, command: ProviderCommand) -> Result<Response> {
+    /// Asks the original object for this object's connections, reusing a recent lease that
+    /// covers what is wanted.
+    async fn leased(
+        &self,
+        batch: &Batch,
+        server: &config::Server,
+        cap: u8,
+        now: u64,
+    ) -> Result<Lease> {
+        let wanted = shards::wanted(cap, batch.shards, batch.shard);
+        if let Some(held) = self.held.get().filter(|held| held.fresh(wanted, now)) {
+            return Ok(Lease {
+                granted: held.granted,
+                cooling: false,
+            });
+        }
+        self.ask_lease(batch, server, cap, None).await
+    }
+
+    async fn ask_lease(
+        &self,
+        batch: &Batch,
+        server: &config::Server,
+        cap: u8,
+        failure: Option<FailureKind>,
+    ) -> Result<Lease> {
+        let request = LeaseRequest {
+            job: batch.job.clone(),
+            server: batch.server,
+            snapshot: batch.snapshot.clone(),
+            shard: batch.shard,
+            shards: batch.shards,
+            cap,
+            failure,
+        };
+        let body = serde_json::to_string(&request).map_err(|_| error("invalid provider lease"))?;
+        let mut response = provider_object(&self.env, server, "lease", body, 0).await?;
+        if response.status_code() != 200 {
+            return Err(error("provider lease unavailable"));
+        }
+        let lease: Lease = response.json().await?;
+        self.held.set(Some(shards::Held {
+            granted: lease.granted,
+            at: worker::Date::now().as_millis(),
+            wanted: shards::wanted(cap, batch.shards, batch.shard),
+        }));
+        Ok(lease)
+    }
+
+    /// The original object's side of a lease: record the reported failure, then grant the
+    /// connections the cap leaves unless the provider is cooling down.
+    async fn lease(&self, request: LeaseRequest) -> Result<Response> {
+        if !(1..=shards::MAX_SHARDS).contains(&request.shard)
+            || request.shards > shards::MAX_SHARDS
+            || request.shard > request.shards
+        {
+            return Err(error("invalid provider lease"));
+        }
+        let db = Db::new(&self.env)?;
+        let (snapshot, current) = config::ArticleSettings::for_batch(
+            &self.env,
+            &db,
+            &request.job,
+            request.snapshot.as_deref(),
+        )
+        .await?;
+        let server =
+            provider(&snapshot, request.server)?.with_proxy(current.outbound_proxy.as_ref());
+        let server = server.as_ref();
+        let live = current.saved_server(server).unwrap_or(server);
+        let storage = self.state.storage();
+        let keys = Cooldown::new(server);
+        keys.record_kind(&storage, &live.policy, request.failure)
+            .await?;
+        let now = worker::Date::now().as_millis();
+        let cooling = keys.active(&storage, &live.policy, now).await?;
+        let wanted = if cooling {
+            0
+        } else {
+            shards::wanted(request.cap, request.shards, request.shard)
+        };
+        let granted = self.leases.borrow_mut().grant(
+            request.shard,
+            wanted,
+            request.cap,
+            self.connections.occupancy(),
+            now,
+        );
+        Response::from_json(&Lease { granted, cooling })
+    }
+
+    fn disconnect(&self, server: &config::Server) {
+        self.close_idle(server);
+        if let Some(session) = self
+            .sessions
+            .borrow_mut()
+            .remove(&(server.host_key(), server.port))
+            .and_then(|token| token.upgrade())
+        {
+            session.cancel();
+        }
+    }
+
+    /// A command the original object passes on to the per-lane objects. The original object
+    /// holds the cooldowns, so a lane object only drops its sockets and its lease.
+    async fn manage_satellite(&self, command: ProviderCommand) -> Result<Response> {
+        use crate::api::{failure, success};
+
+        let settings = config::ArticleSettings::current(&self.env, &Db::new(&self.env)?).await?;
+        let Some(server) = command.find(&settings) else {
+            return failure("Saved server is unavailable", 404);
+        };
+        let server = server.with_proxy(settings.outbound_proxy.as_ref());
+        let server = server.as_ref();
+        self.held.set(None);
+        match command.action {
+            ProviderAction::Disconnect => self.disconnect(server),
+            ProviderAction::Block { .. } => self.close_idle(server),
+            _ => {}
+        }
+        success()
+    }
+
+    /// Passes a command to every per-lane object that holds a lease.
+    async fn forward(&self, server: &config::Server, body: &[u8]) {
+        let now = worker::Date::now().as_millis();
+        let targets = self.leases.borrow().shards(now);
+        let Ok(body) = String::from_utf8(body.to_vec()) else {
+            return;
+        };
+        futures_util::future::join_all(targets.into_iter().map(|shard| {
+            let body = body.clone();
+            async move {
+                // A lane object that is gone learns of the command from its next lease.
+                let _ = provider_object(&self.env, server, "satellite", body, shard).await;
+            }
+        }))
+        .await;
+    }
+
+    async fn manage(&self, command: ProviderCommand, raw: &[u8]) -> Result<Response> {
         use crate::api::{failure, success};
 
         let settings = config::ArticleSettings::current(&self.env, &Db::new(&self.env)?).await?;
@@ -946,15 +1191,8 @@ impl ProviderConnections {
         let now = worker::Date::now().as_millis();
         match command.action {
             ProviderAction::Disconnect => {
-                self.close_idle(server);
-                if let Some(session) = self
-                    .sessions
-                    .borrow_mut()
-                    .remove(&(server.host_key(), server.port))
-                    .and_then(|token| token.upgrade())
-                {
-                    session.cancel();
-                }
+                self.disconnect(server);
+                self.forward(server, raw).await;
                 success()
             }
             ProviderAction::Block {
@@ -964,6 +1202,7 @@ impl ProviderConnections {
                 storage
                     .put(&keys.manual, now + u64::from(seconds) * 1000)
                     .await?;
+                self.forward(server, raw).await;
                 success()
             }
             ProviderAction::Block { .. } => {
@@ -977,6 +1216,7 @@ impl ProviderConnections {
                     .get::<u64>("retry_after")
                     .await?
                     .is_some_and(|until| now < until);
+                self.forward(server, raw).await;
                 Response::from_json(
                     &serde_json::json!({"status": true, "connection_limit_cooldown": connection_limit_cooldown}),
                 )
@@ -1197,12 +1437,20 @@ impl Cooldown {
         policy: &config::ProviderPolicy,
         failure: Option<&NntpError>,
     ) -> Result<()> {
+        self.record_kind(storage, policy, failure.map(FailureKind::from))
+            .await
+    }
+
+    async fn record_kind(
+        &self,
+        storage: &worker::Storage,
+        policy: &config::ProviderPolicy,
+        failure: Option<FailureKind>,
+    ) -> Result<()> {
         let now = worker::Date::now().as_millis();
         match failure {
-            Some(NntpError::ServerConnectionLimit(_)) => {
-                storage.put("retry_after", now + 60_000).await?
-            }
-            Some(NntpError::Authentication(_)) if !policy.disable_penalties => {
+            Some(FailureKind::Limit) => storage.put("retry_after", now + 60_000).await?,
+            Some(FailureKind::Auth) if !policy.disable_penalties => {
                 storage.put(&self.account, now + 300_000).await?
             }
             Some(_) if !policy.disable_penalties && policy.outage_backoff_seconds != 0 => {
@@ -1666,6 +1914,17 @@ async fn fetch_batch(
             return local.fetch(source, server, ids).await;
         }
     }
+    // Grouped lanes each read through their own provider object, so one isolate no longer
+    // carries every lane's sockets, TLS and decoding.
+    let plan = if source.share > 1 {
+        shards::plan(
+            source.lane,
+            source.share,
+            source.servers[server].connection_cap(source.servers),
+        )
+    } else {
+        None
+    };
     let batch = Batch {
         job: source.id.to_owned(),
         server,
@@ -1674,7 +1933,9 @@ async fn fetch_batch(
         stat: source.stat,
         snapshot: source.snapshot.clone(),
         return_counters: !source.stat,
-        lanes: source.share,
+        lanes: plan.map_or(source.share, |plan| plan.lanes),
+        shard: plan.map_or(0, |plan| plan.shard),
+        shards: plan.map_or(0, |plan| plan.shards),
     };
     let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
@@ -1689,7 +1950,7 @@ async fn fetch_batch(
                 .servers
                 .get(server)
                 .ok_or_else(|| error("no such provider"))?;
-            provider_object(source.env, target, "articles", body.clone()).await?
+            provider_object(source.env, target, "articles", body.clone(), batch.shard).await?
         } else {
             source
                 .service
@@ -1859,6 +2120,7 @@ struct ArticleSource<'a> {
     local: Option<LaneProvider>,
     seed: Option<crate::db::LiveControls>,
     share: u32,
+    lane: u32,
     providers: bool,
     byob: bool,
 }
@@ -2494,7 +2756,7 @@ impl<'a> FileStream<'a> {
         file: &'a nzb_index::NzbFile,
         settings: &'a config::Settings,
         (cursor, prior, digest): (Cursor, u64, Option<DigestCheckpoint>),
-        (concurrent, share, local_provider): (bool, u32, bool),
+        (concurrent, share, lane, local_provider): (bool, u32, u32, bool),
     ) -> Result<Self> {
         if settings.servers.is_empty() {
             return Err(error("Configure a Usenet server before downloading"));
@@ -2518,6 +2780,7 @@ impl<'a> FileStream<'a> {
         Ok(Self {
             source: ArticleSource {
                 share: share.max(1),
+                lane,
                 local,
                 ..source
             },
@@ -2578,6 +2841,7 @@ impl<'a> ArticleSource<'a> {
                 context.take_live()
             },
             share: 1,
+            lane: 0,
             providers: worker::js_sys::Reflect::get(env, &"PROVIDERS".into())
                 .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null()),
             byob: crate::runtime::byob_reads(env),
