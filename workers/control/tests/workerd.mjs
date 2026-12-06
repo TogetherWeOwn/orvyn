@@ -37,6 +37,7 @@ if (shard === "all" || shard === "queue") {
   await assertStagingFinish(process.argv[2]);
   await import("./workflow-launch.mjs");
 }
+if (shard === "all" || shard === "archives") await import("./rar5-cleanup-fanout.mjs");
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
