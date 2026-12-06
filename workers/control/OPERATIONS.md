@@ -56,6 +56,13 @@ run the three workerd smoke shards against the local bundles.
 Run `python3 ops/pre_push.py` before prereview to check the branch against
 its merge base with `origin/main`.
 
+The hook builds through `ops/cargo_slot.py`. Intermediate build output goes to
+shared slots under `~/.cache/cargo-slots`, so each worktree keeps only final
+artifacts in `target/`. Each running build locks its own slot, so builds never
+wait for each other. Run `python3 ops/cargo_slot.py install-shim` once per host
+so plain `cargo` in a worktree uses a slot too. `status` lists the slots and
+`prune` removes stale build units.
+
 To run only smoke, use `bash ops/workerd-smoke.sh` for a local build that
 skips the size-optimization pass.
 For CI artifacts already built from the current source, use
