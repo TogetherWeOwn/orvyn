@@ -136,28 +136,6 @@ pub(crate) async fn load_index_cached(
     }
 }
 
-pub(crate) async fn load_index(
-    env: &Env,
-    staging: &Bucket,
-    id: &str,
-    key: Option<&str>,
-) -> Result<Option<NzbDocument>> {
-    let Some(object) = read_index(env, staging, id, key).await? else {
-        return Ok(None);
-    };
-    if object.size() > MAX_INDEX as u64 {
-        return Err(error("NZB exceeds size limit"));
-    }
-    let xml = object
-        .body()
-        .ok_or_else(|| error("missing index body"))?
-        .text()
-        .await?;
-    NzbDocument::parse(&xml)
-        .map(Some)
-        .map_err(|_| error("invalid NZB index"))
-}
-
 pub(crate) async fn index_exists(env: &Env, id: &str) -> Result<bool> {
     let key = index_key(id);
     Ok(env.bucket("STAGING")?.head(&key).await?.is_some()
