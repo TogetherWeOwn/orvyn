@@ -24,4 +24,4 @@ We have limited review capacity. Small, focused fixes are the most likely to be 
 
 ## Licence
 
-All rights reserved. No licence is granted.
+Copyright (c) 2026 TWO Gaming LLC. All rights reserved. No licence is granted; see [LICENSE](./LICENSE).

@@ -16,7 +16,7 @@ on:
       - "!v*-preview.*"
   schedule:
     # Avoid minute zero, when GitHub scheduled jobs are busiest.
-    - cron: "17 5 * * *"
+    - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
       channel:

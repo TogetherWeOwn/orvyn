@@ -95,7 +95,7 @@ the old one.
 
 ## Forks and branding
 
-If you want changes outside our scope, raise them with the owner first. This repository is private and all rights are reserved: no licence is granted to copy, fork, or redistribute the source code.
+If you want changes outside our scope, raise them with the owner first. This repository is private and all rights are reserved by TWO Gaming LLC: no licence is granted to copy, fork, or redistribute the source code.
 
 ## Setup
 

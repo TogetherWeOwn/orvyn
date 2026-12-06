@@ -6,11 +6,13 @@ How Orvyn ships. The whole flow lives in `.github/workflows/release.yml`; this p
 
 | Channel | Trigger | What it produces |
 | --- | --- | --- |
-| nightly | Scheduled (`17 5 * * *`) or manual `nightly` | The four Workers built from `main` and deployed to staging (`--env staging`), then a prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N`. Only when `main` is at least 20 hours and one commit past the last nightly |
+| nightly | Scheduled (`17 9 * * *`) or manual `nightly` | The four Workers built from `main` and deployed to staging (`--env staging`), then a prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N`. Only when `main` is at least 20 hours and one commit past the last nightly |
 | stable | Manual `stable`, or push a `vX.Y.Z` tag | The commit the latest published nightly staged, built again and deployed to production, then a release tagged `vX.Y.Z`. Stable never ships a commit nightly has not staged |
 | preview | Manual only | An untagged draft release for any branch. Nothing is deployed |
 
 Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies. Manual runs still work.
+
+Agents may start a release themselves (a manual `nightly`, `stable` or `preview` run of `release.yml`) whenever they are working toward a specific release; it needs no separate approval. The scheduled nightly stays daily at 09:17 UTC.
 
 ## How a version is decided
 
