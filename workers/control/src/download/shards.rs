@@ -7,8 +7,6 @@
 //! their connections as short leases, so the provider's connection cap holds across all of
 //! them.
 
-use std::collections::BTreeMap;
-
 /// Objects per provider that grouped lanes may use besides the original one.
 pub(super) const MAX_SHARDS: u8 = 4;
 /// Sockets one object can hold open at once.
@@ -56,15 +54,16 @@ pub(super) fn wanted(cap: u8, shards: u8, shard: u8) -> u16 {
 /// Connections the other objects hold, kept by the original object.
 #[derive(Default)]
 pub(super) struct Leases {
-    held: BTreeMap<u8, (u16, u64)>,
+    /// Connections and expiry of each object's lease, by object number less one.
+    held: [(u16, u64); MAX_SHARDS as usize],
 }
 
 impl Leases {
     fn live(&self, now: u64) -> impl Iterator<Item = (u8, u16)> + '_ {
-        self.held
-            .iter()
+        (1..=MAX_SHARDS)
+            .zip(self.held)
             .filter(move |(_, (_, until))| *until > now)
-            .map(|(shard, (count, _))| (*shard, *count))
+            .map(|(shard, (count, _))| (shard, count))
     }
 
     /// Everything leased out now.
@@ -81,22 +80,26 @@ impl Leases {
     /// the original object's own sockets and the other leases. The grant replaces the
     /// shard's previous one and expires after `LEASE_TTL_MS`.
     pub fn grant(&mut self, shard: u8, wanted: u16, cap: u8, own: usize, now: u64) -> u16 {
-        self.held.retain(|_, (_, until)| *until > now);
+        let Some(index) = usize::from(shard)
+            .checked_sub(1)
+            .filter(|&i| i < self.held.len())
+        else {
+            return 0;
+        };
         let others: u16 = self
-            .held
-            .iter()
-            .filter(|(other, _)| **other != shard)
-            .map(|(_, (count, _))| *count)
+            .live(now)
+            .filter(|(other, _)| *other != shard)
+            .map(|(_, count)| count)
             .sum();
         let free = u16::from(cap)
             .saturating_sub(u16::try_from(own).unwrap_or(u16::MAX))
             .saturating_sub(others);
         let granted = wanted.min(free);
-        if granted == 0 {
-            self.held.remove(&shard);
+        self.held[index] = if granted == 0 {
+            (0, 0)
         } else {
-            self.held.insert(shard, (granted, now + LEASE_TTL_MS));
-        }
+            (granted, now + LEASE_TTL_MS)
+        };
         granted
     }
 }

@@ -637,13 +637,13 @@ impl ProviderConnections {
             let bytes = bounded(request.stream()?, 1024).await?;
             let command =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage(command, &bytes).await;
+            return self.manage(command, Some(&bytes)).await;
         }
         if request.method() == Method::Post && request.path() == "/satellite" {
             let bytes = bounded(request.stream()?, 1024).await?;
             let command =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
-            return self.manage_satellite(command).await;
+            return self.manage(command, None).await;
         }
         if request.method() == Method::Post && request.path() == "/lease" {
             let bytes = bounded(request.stream()?, 1024).await?;
@@ -1140,9 +1140,27 @@ impl ProviderConnections {
         }
     }
 
-    /// A command the original object passes on to the per-lane objects. The original object
-    /// holds the cooldowns, so a lane object only drops its sockets and its lease.
-    async fn manage_satellite(&self, command: ProviderCommand) -> Result<Response> {
+    /// Passes a command to every per-lane object that holds a lease.
+    async fn forward(&self, server: &config::Server, body: Option<&[u8]>) {
+        let Some(body) = body else {
+            return;
+        };
+        let now = worker::Date::now().as_millis();
+        let targets = self.leases.borrow().shards(now);
+        let Ok(body) = String::from_utf8(body.to_vec()) else {
+            return;
+        };
+        for shard in targets {
+            // A lane object that is gone learns of the command from its next lease.
+            let _ = provider_object(&self.env, server, "satellite", body.clone(), shard).await;
+        }
+    }
+
+    /// Runs a provider command. `raw` is the command as the original object received it,
+    /// which it passes on to the per-lane objects; a per-lane object gets `None`. The
+    /// original object holds the cooldowns, so a lane object only drops its sockets and its
+    /// lease.
+    async fn manage(&self, command: ProviderCommand, raw: Option<&[u8]>) -> Result<Response> {
         use crate::api::{failure, success};
 
         let settings = config::ArticleSettings::current(&self.env, &Db::new(&self.env)?).await?;
@@ -1152,40 +1170,6 @@ impl ProviderConnections {
         let server = server.with_proxy(settings.outbound_proxy.as_ref());
         let server = server.as_ref();
         self.held.set(None);
-        match command.action {
-            ProviderAction::Disconnect => self.disconnect(server),
-            ProviderAction::Block { .. } => self.close_idle(server),
-            _ => {}
-        }
-        success()
-    }
-
-    /// Passes a command to every per-lane object that holds a lease.
-    async fn forward(&self, server: &config::Server, body: &[u8]) {
-        let now = worker::Date::now().as_millis();
-        let targets = self.leases.borrow().shards(now);
-        let Ok(body) = String::from_utf8(body.to_vec()) else {
-            return;
-        };
-        futures_util::future::join_all(targets.into_iter().map(|shard| {
-            let body = body.clone();
-            async move {
-                // A lane object that is gone learns of the command from its next lease.
-                let _ = provider_object(&self.env, server, "satellite", body, shard).await;
-            }
-        }))
-        .await;
-    }
-
-    async fn manage(&self, command: ProviderCommand, raw: &[u8]) -> Result<Response> {
-        use crate::api::{failure, success};
-
-        let settings = config::ArticleSettings::current(&self.env, &Db::new(&self.env)?).await?;
-        let Some(server) = command.find(&settings) else {
-            return failure("Saved server is unavailable", 404);
-        };
-        let server = server.with_proxy(settings.outbound_proxy.as_ref());
-        let server = server.as_ref();
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();
@@ -1199,9 +1183,11 @@ impl ProviderConnections {
                 seconds: seconds @ 1..=3600,
             } => {
                 self.close_idle(server);
-                storage
-                    .put(&keys.manual, now + u64::from(seconds) * 1000)
-                    .await?;
+                if raw.is_some() {
+                    storage
+                        .put(&keys.manual, now + u64::from(seconds) * 1000)
+                        .await?;
+                }
                 self.forward(server, raw).await;
                 success()
             }
