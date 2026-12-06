@@ -25,6 +25,7 @@ use crate::{
 pub const ID_PREFIX: &str = "job-";
 const COMMAND_PATH: &str = "/commands";
 const PRIORITY_BATCH_PATH: &str = "/commands/priority";
+const JOB_BATCH_PATH: &str = "/commands/jobs";
 
 #[derive(Serialize, Deserialize)]
 pub struct NewJob {
@@ -120,6 +121,11 @@ pub enum Command {
         ids: Vec<String>,
         priority: i32,
     },
+    /// Applies one job change to each listed ID in order and returns the IDs it changed.
+    JobBatch {
+        ids: Vec<String>,
+        change: JobChange,
+    },
     Rename {
         id: String,
         name: String,
@@ -149,6 +155,35 @@ pub enum Command {
     Settle {
         id: String,
     },
+}
+
+/// A per-job change that a [`Command::JobBatch`] applies to several IDs in one request.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum JobChange {
+    Pause { paused: bool },
+    MarkCompleted,
+    Category { category: String },
+    Archive,
+    Restore,
+}
+
+impl JobChange {
+    pub fn command(&self, id: String) -> Command {
+        match self {
+            Self::Pause { paused } => Command::Pause {
+                id: Some(id),
+                paused: *paused,
+            },
+            Self::MarkCompleted => Command::MarkCompleted { id },
+            Self::Category { category } => Command::Category {
+                id,
+                category: category.clone(),
+            },
+            Self::Archive => Command::Archive { id },
+            Self::Restore => Command::Restore { id },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,7 +257,10 @@ impl worker::DurableObject for QueueCoordinator {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let route = if matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH) {
+        let route = if matches!(
+            req.path().as_str(),
+            COMMAND_PATH | PRIORITY_BATCH_PATH | JOB_BATCH_PATH
+        ) {
             COMMAND_PATH
         } else {
             "unknown"
@@ -241,7 +279,10 @@ impl QueueCoordinator {
     #[cfg(not(feature = "articles-worker"))]
     async fn serve(&self, req: &mut Request) -> Result<Response> {
         if req.method() != Method::Post
-            || !matches!(req.path().as_str(), COMMAND_PATH | PRIORITY_BATCH_PATH)
+            || !matches!(
+                req.path().as_str(),
+                COMMAND_PATH | PRIORITY_BATCH_PATH | JOB_BATCH_PATH
+            )
         {
             return Response::error("Unknown coordinator command", 404);
         }
@@ -300,25 +341,16 @@ impl QueueCoordinator {
                 .await?;
                 true
             }
-            Command::Pause {
-                id: Some(id),
-                paused,
-            } => {
-                if !paused
-                    && db.job(&id).await?.is_some_and(|job| job.phase == Hold::Extensions.phase())
-                {
-                    let resumed = self.retry(&db, &id, None, true).await?;
-                    self.wake(Duration::from_millis(100)).await?;
-                    return Response::from_json(&resumed);
-                }
-                let sql = if paused {
-                    "UPDATE jobs SET state = 'paused' WHERE id = ?1 AND state IN ('queued', 'active')"
-                } else {
-                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END,
-                     phase = iif(phase = 'Possible media duplicate', 'Waiting', phase)
-                     WHERE id = ?1 AND state = 'paused' AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')"
-                };
-                changed(db.sql(sql, &[id.into()])?.run().await?)?
+            Command::Pause { id: Some(id), paused } => {
+                self.change_job(&db, &id, &JobChange::Pause { paused }).await?
+            }
+            Command::Archive { id } => self.change_job(&db, &id, &JobChange::Archive).await?,
+            Command::Restore { id } => self.change_job(&db, &id, &JobChange::Restore).await?,
+            Command::MarkCompleted { id } => {
+                self.change_job(&db, &id, &JobChange::MarkCompleted).await?
+            }
+            Command::Category { id, category } => {
+                self.change_job(&db, &id, &JobChange::Category { category }).await?
             }
             Command::CancelProcessing { id } => changed(db.sql(
                 "UPDATE jobs SET state = 'cancelling', failure = 'Post-processing cancelled'
@@ -337,50 +369,27 @@ impl QueueCoordinator {
                 db.purge(history, &filters).await?;
                 true
             }
-            Command::Archive { id } => changed(db.sql(
-                "UPDATE jobs SET hidden = 1, history_pinned = 0 WHERE id = ? AND finished IS NOT NULL AND hidden = 0
-                    AND state IN ('completed', 'failed')",
-                &[id.into()],
-            )?.run().await?)?,
-            Command::Restore { id } => {
-                if db.job(&id).await?.is_some_and(|job| job.state == "failed")
-                    && !db.retryable_grab(&id).await?
-                    && !staging::index_exists(&self.env, &id).await?
-                {
-                    false
-                } else {
-                    changed(db.sql(
-                        "UPDATE jobs SET hidden = 0, history_pinned = 1 WHERE id = ? AND finished IS NOT NULL
-                            AND state IN ('completed', 'failed') AND hidden = 1 AND cleanup = 0
-                            AND history_removed = 0",
-                        &[id.into()],
-                    )?.run().await?)?
-                }
-            }
 
             Command::Sort { sort, descending } => {
                 db.sort_queue(sort, descending).await?;
                 true
             }
-            Command::MarkCompleted { id } => changed(db.sql(
-                "UPDATE jobs SET state = 'completed', phase = 'Marked completed', failure = NULL, grab_payload = NULL,
-                    quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1),
-                    cleanup = 1 WHERE id = ? AND state = 'failed' AND finished IS NOT NULL AND running = 0 AND hidden = 0",
-                &[id.into()],
-            )?.run().await?)?,
-            Command::Category { id, category } => changed(db.sql(
-                "UPDATE jobs SET category = ?1 WHERE id = ?2 AND state IN ('queued', 'paused', 'active')
-                    AND hidden = 0 AND output_prefix IS NULL AND phase <> 'Publishing'
-                    AND NOT EXISTS (SELECT 1 FROM staging_uploads WHERE job_id = jobs.id
-                        AND object_key = '_staging/' || jobs.id || ?3)",
-                &[category.into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
-            )?.run().await?)?,
             // Older Control invocations can still send the single-job command during a deploy.
             Command::Priority { id, priority } => !set_priority(&db, vec![id], priority).await?.ids.is_empty(),
             Command::PriorityBatch { ids, priority } => {
                 let result = set_priority(&db, ids, priority).await?;
                 self.wake(Duration::from_millis(100)).await?;
                 return Response::from_json(&result);
+            }
+            Command::JobBatch { ids, change } => {
+                let mut handled: Vec<String> = Vec::new();
+                for id in ids {
+                    if !handled.contains(&id) && self.change_job(&db, &id, &change).await? {
+                        handled.push(id);
+                    }
+                }
+                self.wake(Duration::from_millis(100)).await?;
+                return Response::from_json(&handled);
             }
             Command::Rename { id, name, update_password, sealed_password } => changed(db.sql(
                 "UPDATE jobs SET name = ?2, sealed_password = CASE WHEN ?3 THEN ?4 ELSE sealed_password END
@@ -410,6 +419,61 @@ impl QueueCoordinator {
         };
         self.wake(Duration::from_millis(100)).await?;
         Response::from_json(&changed)
+    }
+
+    /// Applies a change that targets one job and reports whether that job changed.
+    #[cfg(not(feature = "articles-worker"))]
+    async fn change_job(&self, db: &Db, id: &str, change: &JobChange) -> Result<bool> {
+        Ok(match change {
+            JobChange::Pause { paused } => {
+                if !paused
+                    && db.job(id).await?.is_some_and(|job| job.phase == Hold::Extensions.phase())
+                {
+                    return self.retry(db, id, None, true).await;
+                }
+                let sql = if *paused {
+                    "UPDATE jobs SET state = 'paused' WHERE id = ?1 AND state IN ('queued', 'active')"
+                } else {
+                    "UPDATE jobs SET state = CASE running WHEN 1 THEN 'active' ELSE 'queued' END,
+                     phase = iif(phase = 'Possible media duplicate', 'Waiting', phase)
+                     WHERE id = ?1 AND state = 'paused' AND phase NOT IN ('Waiting for archive password', 'Waiting for extension policy')"
+                };
+                changed(db.sql(sql, &[id.into()])?.run().await?)?
+            }
+            JobChange::Archive => changed(db.sql(
+                "UPDATE jobs SET hidden = 1, history_pinned = 0 WHERE id = ? AND finished IS NOT NULL AND hidden = 0
+                    AND state IN ('completed', 'failed')",
+                &[id.into()],
+            )?.run().await?)?,
+            JobChange::Restore => {
+                if db.job(id).await?.is_some_and(|job| job.state == "failed")
+                    && !db.retryable_grab(id).await?
+                    && !staging::index_exists(&self.env, id).await?
+                {
+                    false
+                } else {
+                    changed(db.sql(
+                        "UPDATE jobs SET hidden = 0, history_pinned = 1 WHERE id = ? AND finished IS NOT NULL
+                            AND state IN ('completed', 'failed') AND hidden = 1 AND cleanup = 0
+                            AND history_removed = 0",
+                        &[id.into()],
+                    )?.run().await?)?
+                }
+            }
+            JobChange::MarkCompleted => changed(db.sql(
+                "UPDATE jobs SET state = 'completed', phase = 'Marked completed', failure = NULL, grab_payload = NULL,
+                    quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1),
+                    cleanup = 1 WHERE id = ? AND state = 'failed' AND finished IS NOT NULL AND running = 0 AND hidden = 0",
+                &[id.into()],
+            )?.run().await?)?,
+            JobChange::Category { category } => changed(db.sql(
+                "UPDATE jobs SET category = ?1 WHERE id = ?2 AND state IN ('queued', 'paused', 'active')
+                    AND hidden = 0 AND output_prefix IS NULL AND phase <> 'Publishing'
+                    AND NOT EXISTS (SELECT 1 FROM staging_uploads WHERE job_id = jobs.id
+                        AND object_key = '_staging/' || jobs.id || ?3)",
+                &[category.as_str().into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
+            )?.run().await?)?,
+        })
     }
 
     /// Whether this object is the deployment's coordinator. An object left under an earlier
@@ -2401,6 +2465,31 @@ pub(crate) async fn priority_batch(
     match response.status_code() {
         200 => response.json().await.map(Some),
         // A coordinator still on the previous deployment rejects this path before any write.
+        404 => Ok(None),
+        _ => Err(error("queue coordinator unavailable")),
+    }
+}
+
+/// Applies `change` to every ID in one coordinator request. `None` means the coordinator is
+/// still on a deployment without the batch route and has written nothing.
+pub(crate) async fn job_batch(
+    env: &Env,
+    ids: &[&str],
+    change: &JobChange,
+) -> Result<Option<Vec<String>>> {
+    let mut response = send_command(
+        env,
+        &coordinator_name(env),
+        crate::runtime::placement_hint(env),
+        JOB_BATCH_PATH,
+        Command::JobBatch {
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            change: change.clone(),
+        },
+    )
+    .await?;
+    match response.status_code() {
+        200 => response.json().await.map(Some),
         404 => Ok(None),
         _ => Err(error("queue coordinator unavailable")),
     }

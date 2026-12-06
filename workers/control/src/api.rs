@@ -17,7 +17,7 @@ use crate::{
     access::{self, Access},
     audit, benchmarks, bounded,
     config::{self, Bandwidth, DashboardPreferences, Settings},
-    coordinator::{self, Command, NewJob, ID_PREFIX},
+    coordinator::{self, Command, JobChange, NewJob, ID_PREFIX},
     credentials::{Credential, Keys, QueueReadGate},
     db::{Db, HistoryPage, Job, JobFilters, QueuePage, QueueSort, QueueStats},
     diagnostics,
@@ -554,8 +554,7 @@ async fn compatible(
             mutate(
                 env,
                 first_arg(&params, &["value", "nzo_ids", "nzo_id"]),
-                |id| Command::Category {
-                    id,
+                JobChange::Category {
                     category: category.into(),
                 },
             )
@@ -724,12 +723,10 @@ async fn compatible(
         ("queue", "purge") | ("history", "purge") => purge(env, &params, mode == "history").await,
         ("queue", "delete") => delete_queue(env, &db, &params).await,
         ("history", "delete") => delete_history(env, &db, context, &params).await,
-        ("history", "archive") => {
-            mutate(env, arg(&params, "value"), |id| Command::Archive { id }).await
-        }
+        ("history", "archive") => mutate(env, arg(&params, "value"), JobChange::Archive).await,
         ("history", "restore") => {
             let value = arg(&params, "value");
-            match handle_jobs(env, value, |id| Command::Restore { id }).await? {
+            match handle_jobs(env, value, JobChange::Restore).await? {
                 Some(ids) if !ids.is_empty() => {
                     Response::from_json(&json!({"status": true, "nzo_ids": ids}))
                 }
@@ -741,25 +738,28 @@ async fn compatible(
             }
         }
         ("history", "mark_as_completed") => {
-            mutate(env, arg(&params, "value"), |id| Command::MarkCompleted {
-                id,
-            })
-            .await
+            mutate(env, arg(&params, "value"), JobChange::MarkCompleted).await
         }
         ("queue", name @ ("pause" | "resume")) => {
-            mutate(env, arg(&params, "value"), |id| Command::Pause {
-                id: Some(id),
-                paused: name == "pause",
-            })
+            mutate(
+                env,
+                arg(&params, "value"),
+                JobChange::Pause {
+                    paused: name == "pause",
+                },
+            )
             .await
         }
         (mode @ ("pause" | "resume"), _) => {
             let value = arg(&params, "value");
             if !value.is_empty() {
-                return mutate(env, value, |id| Command::Pause {
-                    id: Some(id),
-                    paused: mode == "pause",
-                })
+                return mutate(
+                    env,
+                    value,
+                    JobChange::Pause {
+                        paused: mode == "pause",
+                    },
+                )
                 .await;
             }
             if mode == "pause" && !arg(&params, "minutes").is_empty() {
@@ -1805,15 +1805,17 @@ fn job_ids(value: &str) -> Option<Vec<&str>> {
     (ids.len() <= 40 && ids.iter().all(|id| valid_id(id))).then_some(ids)
 }
 
-async fn handle_jobs(
-    env: &Env,
-    value: &str,
-    command: impl Fn(String) -> Command,
-) -> Result<Option<Vec<String>>> {
+async fn handle_jobs(env: &Env, value: &str, change: JobChange) -> Result<Option<Vec<String>>> {
     let Some(ids) = job_ids(value) else {
         return Ok(None);
     };
-    Ok(Some(handle_job_ids(env, ids, command).await?))
+    if let Some(handled) = coordinator::job_batch(env, &ids, &change).await? {
+        return Ok(Some(handled));
+    }
+    // A coordinator still on the previous deployment takes one command per ID.
+    Ok(Some(
+        handle_job_ids(env, ids, |id| change.command(id)).await?,
+    ))
 }
 
 async fn handle_job_ids(
@@ -1832,8 +1834,8 @@ async fn handle_job_ids(
     Ok(handled)
 }
 
-async fn mutate(env: &Env, value: &str, command: impl Fn(String) -> Command) -> Result<Response> {
-    match handle_jobs(env, value, command).await? {
+async fn mutate(env: &Env, value: &str, change: JobChange) -> Result<Response> {
+    match handle_jobs(env, value, change).await? {
         Some(ids) => {
             let requested = value
                 .split(',')
