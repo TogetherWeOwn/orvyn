@@ -185,11 +185,10 @@ class ProductionAuthorization(unittest.TestCase):
         return subprocess.run(["bash", *(["-x"] if trace else []), OPS / script], env=env, text=True,
                               capture_output=True)
 
-    def test_exact_release_can_verify_bundle_and_deploy(self):
+    def test_tested_bundle_can_verify_and_deploy(self):
         for script, calls in (
-            ("production-authorization.sh", ["graphql"]),
-            ("tested-bundle.sh", ["graphql", "rest"]),
-            ("deploy.sh", ["graphql"] * len(WRITES)),
+            ("tested-bundle.sh", ["rest"]),
+            ("deploy.sh", []),
         ):
             with self.subTest(script=script):
                 result = self.run_script(script)
@@ -236,35 +235,6 @@ class ProductionAuthorization(unittest.TestCase):
                 result = self.run_script("deploy.sh", WEB_ANALYTICS_SITE_TOKEN=token)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((self.state / "writes").read_text(), "")
-
-    def test_missing_or_mismatched_tag_holds_the_release(self):
-        for mode in ("missing", "lightweight", "nested-tag", "tag-name", "sha", "message",
-                     "read-error", "partial-error"):
-            with self.subTest(mode=mode):
-                result = self.run_script("production-authorization.sh", mode=mode)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-        result = self.run_script("tested-bundle.sh", mode="missing")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-
-    def test_main_must_still_match_before_migration(self):
-        result = self.run_script("deploy.sh", mode="moved-main")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("no longer main", result.stderr)
-        self.assertEqual((self.state / "writes").read_text(), "")
-
-    def test_matching_tag_cannot_override_variables(self):
-        for variable in ("RELEASE_SHA", "RELEASE_DIGEST"):
-            with self.subTest(variable=variable):
-                result = self.run_script("production-authorization.sh", **{variable: ""})
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-
-    def test_revocation_stops_before_each_production_write(self):
-        for completed in range(len(WRITES)):
-            with self.subTest(completed=completed):
-                result = self.run_script("deploy.sh", revoke_after=completed)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("production-authorized", result.stderr)
-                self.assertEqual((self.state / "writes").read_text().splitlines(), WRITES[:completed])
 
     def test_articles_version_metadata_in_both_environments(self):
         root = OPS.parents[2]

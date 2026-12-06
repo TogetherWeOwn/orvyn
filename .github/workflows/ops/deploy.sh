@@ -22,7 +22,6 @@ control=workers/control/wrangler.toml
 egress=workers/egress/wrangler.toml
 configs=("$egress" workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-authorization="$(dirname "$0")/production-authorization.sh"
 # Add control-only bindings to the exact version being deployed.
 secrets=$(umask 077 && mktemp)
 status_error=
@@ -56,7 +55,6 @@ done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$GITHUB_STEP_SUMMARY"
 
-CHECK_MAIN=true bash "$authorization"
 "${wrangler[@]}" d1 migrations apply DB --config "$control" --remote
 printf -- '- D1 migrations applied or already current\n' >> "$GITHUB_STEP_SUMMARY"
 
@@ -66,7 +64,6 @@ for config in "${configs[@]}"; do
   if [[ $config == "$control" ]]; then
     extra=(--secrets-file "$secrets")
   fi
-  bash "$authorization"
   "${wrangler[@]}" deploy --config "$config" --keep-vars "${extra[@]}" --tag "$GITHUB_SHA" --message "$run_url"
   version=$("${wrangler[@]}" deployments status --config "$config" --json |
     jq -er '.versions[] | select(.percentage == 100) | .version_id')

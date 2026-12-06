@@ -285,50 +285,15 @@ Publish a single-volume stored ZIP holding a 32 MiB member to R2 (archives
 whose volumes are all 5 MiB or smaller are never composed). Once it completes,
 confirm the staging completed bucket shows `UploadPartCopy` operations in its
 R2 metrics for that minute and that control logged no `copying` warning.
-Record the SHA, staging smoke, and release review before authorizing the SHA.
-Review any pending schema migration and rehearse its undo in isolation first.
-Keep the production gate closed for feature SHAs until the final cut.
-
-The GitHub `production` environment restricts deployments to `main` and
-disables administrator bypass. The CI release gate requires two repository
-variables set by a repository administrator: `PRODUCTION_RELEASE_SHA`, the full
-reviewed SHA, and `PRODUCTION_RELEASE_DIGEST`, the SHA-256 digest of the staged
-Worker bundle. It also requires a live annotated tag `production-authorized`
-pointing directly at that commit, with the single-line message `sha256:<digest>`.
-Keep the **Production release authorization tag** ruleset active. It must
-restrict creation, updates, and deletion of `refs/tags/production-authorized`,
-with only organization administrators allowed to bypass it. A writer could
-otherwise recreate the tag after revocation while a deploy still holds its
-original variables. After the release review approves, an organization
-administrator sets both variables and publishes the tag:
-
-```bash
-git tag --annotate --no-sign --message "sha256:${DIGEST#sha256:}" production-authorized "$SHA"
-git push origin refs/tags/production-authorized
-```
-
-Rerun the **Check production release SHA** job and its dependents in the
-original push run. That rerun keeps the Rust check's artifact ID and digest
-and deploys the staged bundle. Use the workflow completion notification to
-verify the result. A full workflow rerun can select a different bundle. Stage
-and authorize it again if the digest changes.
-
-To revoke authorization, delete the remote tag first with
-`git push origin --delete production-authorized` and clear both variables.
-A running job reads the tag immediately before invoking each production
-command and stops on a missing, unreadable, or mismatched tag. A command
-whose check already passed can still reach Cloudflare.
-Cancel the run as well, then check whether any write completed and follow the
-rollback plan if needed. After a successful release, delete the remote tag and
-clear both variables. Delete your local copy of the tag before creating a new
-one. If the seven-day artifact has expired, revoke authorization, rerun all
-jobs, and repeat staging and release verification using the resulting artifact.
+The GitHub `production` environment restricts deployments to `main`. Every push
+to `main` whose Rust checks pass deploys the tested Worker bundle to production;
+there is no separate release authorization. Roll back with
+`wrangler rollback` using the previous versions listed in the deploy summary.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as an environment variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
 Workers Scripts Edit, D1 Edit, and permission to update the production custom
-domain. The release watch also uses this token for Workers deployments,
-Account Analytics Read and Web Analytics site access. Store the alert URL
+domain. Store the alert URL
 in the `OPS_ALERT_WEBHOOK` environment secret.
 Create a Cloudflare Web Analytics site for the production hostname with manual
 snippet installation and automatic injection off. Store its public site token in
@@ -337,27 +302,14 @@ The protected job installs it with the bundle. On staging, supply a site token
 for the staging hostname when deploying control. Verify that the dashboard and
 HTML errors each contain one beacon, the browser can POST to the
 collector, and a Worker-generated error shows the ID from `X-Request-ID`.
-Set `CLOUDFLARE_OBSERVABILITY_TOKEN` in the production environment to an
-account-scoped Workers Observability Read token for the release watch.
 
-**Deploy production** waits for Rust checks and release authorization. It
-rechecks the tag while verifying the tested bundle and immediately before each
-Worker deploy. Before migrations, it checks the live tag and the tip of `main`
-in one GraphQL request. The workflow uses its own `GITHUB_TOKEN` for these
-reads and the artifact metadata check. The job records the current
-versions and D1 Time Travel bookmark, applies D1 migrations, and then deploys
-egress, articles, PAR2, and control in that order. The workflow summary records the
-revision, attempt, and verified serving version of each Worker. Each Worker
-version carries the full Git SHA and a link back to the run. A first proof
-against the existing deployment should use an approved operations-only
-revision. After deployment, the protected job verifies all four serving
-versions against the Git SHA and runs `tools/obs-watch.py --watch-release SHA`.
-It checks invocation failures every five minutes and evaluates the full
-30-minute window after two minutes of ingestion time. The Actions summary
-shows the verdict and the step log contains its JSON. Continue the production
-hostname health probes during the watch. Record the run and the verdict in the
-release thread. Investigate failures immediately and use the protected
-rollback procedure for a regression.
+**Deploy production** waits for Rust checks and verifies the tested bundle.
+The job records the current versions and D1 Time Travel bookmark, applies D1
+migrations, and then deploys egress, articles, PAR2, and control in that order.
+The workflow summary records the revision, attempt, and verified serving
+version of each Worker. Each Worker version carries the full Git SHA and a link
+back to the run. `tools/obs-watch.py --watch-release SHA` can be run by hand to
+check invocation failures after a deploy.
 
 For a read-only investigation, set `CLOUDFLARE_ACCOUNT_ID`,
 `CLOUDFLARE_ANALYTICS_TOKEN` (Account Analytics Read with Web Analytics site
@@ -1558,8 +1510,7 @@ failures with `unattributed` as gaps.
 ### Production Worker observability settings
 
 Use the full commit SHA from the successful protected deployment or the
-recorded rollback. The `production-authorized` tag is removed after a
-successful rollout. Use a Cloudflare token with Workers Scripts Read for the
+recorded rollback. Use a Cloudflare token with Workers Scripts Read for the
 production account and run from a checkout that contains the release commit.
 
 ```sh

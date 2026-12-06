@@ -400,13 +400,7 @@ def check(head, ranges):
     run("python3", "ops/ci_config_check.py")
     if any(p.parts[0] == ".github" or p.name in {"ci_config_check.py", "test_ci_config_check.py"} for p in paths):
         run("python3", "ops/test_ci_config_check.py")
-    authorization = Path(".github/workflows/ops")
-    if paths & {
-        authorization / "test-production-authorization.py",
-        authorization / "production-authorization.sh",
-        authorization / "deploy.sh",
-    }:
-        # The release authorization unit tests have failed independently of Rust.
+    if paths & {Path(".github/workflows/ops/test-production-authorization.py"), Path(".github/workflows/ops/deploy.sh")}:
         run("python3", ".github/workflows/ops/test-production-authorization.py")
     smoke = any(
         (p.parts[0] == "workers" and p.suffix.lower() != ".md") or p == Path("ops/workerd-smoke.sh")

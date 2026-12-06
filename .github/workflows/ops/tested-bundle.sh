@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify provenance and release authorization before downloading by immutable ID.
+# Verify provenance before downloading by immutable ID.
 set -euo pipefail
 
 [[ $ARTIFACT_ID =~ ^[0-9]+$ ]] || { echo '::error::Missing tested Worker bundle ID' >&2; exit 1; }
@@ -7,7 +7,6 @@ set -euo pipefail
 digest=${ARTIFACT_DIGEST#sha256:}
 [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo '::error::Missing tested Worker bundle digest' >&2; exit 1; }
 ops=$(dirname "$0")
-bash "$ops/production-authorization.sh"
 
 if [[ $ARTIFACT_RUN_ID == "$GITHUB_RUN_ID" ]]; then
   gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" | jq -e \
