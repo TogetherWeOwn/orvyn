@@ -22,7 +22,7 @@ CI runs the same commands (`.github/workflows/ci.yml`):
 | `RUSTFLAGS='-C target-feature=+simd128' cargo clippy --workspace --target wasm32-unknown-unknown --locked -- -D warnings` | Clippy for wasm32 (CI adds the `archive-worker` and `articles-worker` features of `nzb-control-worker`) |
 | `make typecheck` / `make test` | `cargo check` / `cargo test` on the workspace |
 | `make deny` | advisories, bans, licenses and sources (`deny.toml`) |
-| `bash .github/scripts/build-workers.sh` | builds the four Workers and checks the raw Wasm size budgets |
+| `bash .github/scripts/build-workers.sh` | builds the four Workers and checks the raw Wasm size budgets; `workers/wasm-rustflags.sh` remaps the crate registry path so sizes match on every machine |
 | `bash ops/workerd-smoke.sh --built` | runs the built Workers in workerd against stubbed endpoints |
 | `python3 -m unittest discover -s tools` and `PYTHONPATH=.github/scripts python3 -m unittest discover -s .github/scripts/tests` | the operator and test-site scripts |
 | `gitleaks dir --redact .` | no committed secrets |

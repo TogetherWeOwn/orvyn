@@ -4,7 +4,9 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 cd "$(dirname "$0")"
-export RUSTFLAGS='-C target-feature=+simd128'
+# simd128 plus the CARGO_HOME remap that keeps bundle sizes machine-independent.
+RUSTFLAGS=$(bash ../wasm-rustflags.sh)
+export RUSTFLAGS
 component=${1:-all}
 case "$component" in
   all|control|archive) ;;

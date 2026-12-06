@@ -10,7 +10,10 @@ if [[ "$(worker-build --version)" != "0.9.0" ]]; then
   echo "Install worker-build 0.9.0: cargo install --locked worker-build --version 0.9.0" >&2
   exit 1
 fi
-export RUSTFLAGS='-C target-feature=+simd128'
+# simd128 plus the CARGO_HOME remap (see wasm-rustflags.sh), so the sizes below match
+# on every machine.
+RUSTFLAGS=$(bash ./wasm-rustflags.sh)
+export RUSTFLAGS
 
 # budget <wasm> <max bytes>
 budget() {
