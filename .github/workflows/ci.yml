@@ -175,7 +175,7 @@ jobs:
 
   rust:
     # The protected check name stays literal: the overflow executor matches the
-    # raw `name:` text, and ops/ci_config_check.py enforces it before push.
+    # raw `name:` text.
     # Drafts skip it; marking a PR ready queues a new pending "Rust checks" for
     # the same SHA at once. A successful docs-only preflight skips it as a success.
     name: Rust checks
