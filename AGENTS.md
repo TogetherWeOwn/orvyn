@@ -5,7 +5,12 @@ Orvyn is a private, pure-Rust Usenet download service on Cloudflare Workers: fou
 
 ## What makes Orvyn special?
 
-- TODO(owner): the project's ranked priorities, for example reliability first.
+- **Finished files are whole.** A job is done only when every article is verified, PAR2 repair succeeded and the unpacked files reached their destination. A failure says so; it never hands back a partial file as finished.
+- **Credentials stay private.** Provider logins, API keys and destination keys stay in Worker secrets and encrypted storage, never in logs, commits or responses.
+- **Standalone.** Orvyn shares no code, bindings or databases with other projects; anything that connects to it uses its generic API or webhooks.
+- **Fast and cheap.** Pure Rust on wasm32 with SIMD; a cost improvement that is worth doing is done now.
+- **Measured.** Requests carry an `x-request-id`, and telemetry records counts, never content or credentials.
+- TODO(owner): confirm the order of these priorities.
 
 ## A note from TODO(owner): owner first name
 
@@ -15,11 +20,11 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-TODO(owner): how the owner wants agents to work in this repo.
+Of note: Most Orvyn changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
 
 ## Terminology
 
-TODO(owner): how to refer to people (users, operators, maintainers).
+Say owner for the person running Orvyn, client for a `*arr`-compatible program using the API, and we, us or maintainers for Ricky and the agents building Orvyn.
 - Domain terms (job, article, provider, lane, staging bucket, destination, PAR2 stripe, dictionary shard, stage receipt, test site, workerd smoke): [00_glossary.md](docs/internals/00_glossary.md).
 
 ## The ways to hurt yourself
@@ -112,7 +117,7 @@ Read the matching doc before changing code in that area; code review enforces th
 
 ## Taste
 
-- TODO(owner): architectural taste: where complexity belongs.
+- Complexity belongs in `crates/*`, which are pure and tested on the host. The Workers only wire them to Cloudflare and pass work between stages.
 - Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
 - Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
