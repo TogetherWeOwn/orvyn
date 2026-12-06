@@ -1,0 +1,22 @@
+.DS_Store
+*.log
+.env*
+!.env.example
+.logs/
+.plans/
+.t3
+.idea/
+target/
+
+# Orvyn (from the pre-blueprint .gitignore)
+**/*.rs.bk
+.wrangler/
+.dev.vars
+.dev.vars.*
+node_modules/
+dist/
+*.bak
+/workers/*/build/
+/workers/control/articles-build/
+/workers/control/archive-build/
+__pycache__/

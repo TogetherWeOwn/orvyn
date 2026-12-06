@@ -63,7 +63,7 @@ find_wasm_opt() {
 
 optimize_archive() {
   if [[ "$(worker-build --version)" != "0.9.0" ]]; then
-    echo "Install worker-build 0.9.0 as described in OPERATIONS.md." >&2
+    echo "Install worker-build 0.9.0 as described in docs/operations/00_development.md." >&2
     exit 1
   fi
   local wasm_opt wasm=archive-build/index_bg.wasm

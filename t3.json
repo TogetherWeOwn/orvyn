@@ -1,0 +1,17 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Dev",
+      "command": "npx --yes wrangler@4.169.0 dev --local -c workers/control/wrangler.toml -c workers/control/wrangler.articles.toml -c workers/par2-repair/wrangler.toml -c workers/egress/wrangler.toml",
+      "icon": "play",
+      "stopOnSettle": true
+    },
+    {
+      "name": "Setup Worktree",
+      "command": "bash scripts/setup-worktree.sh",
+      "icon": "configure",
+      "runOnWorktreeCreate": true
+    }
+  ]
+}

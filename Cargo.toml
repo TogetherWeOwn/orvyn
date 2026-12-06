@@ -71,3 +71,25 @@ opt-level = 3
 
 [profile.articles.package.crc32fast]
 opt-level = "s"
+
+# Blueprint lints, added to the existing workspace manifest. They apply to a crate only once it
+# opts in with `[lints] workspace = true`. TODO(owner): opt the crates and Workers in after
+# fixing what the new lints report (unwrap_used, print_stdout and friends are warnings that
+# `-D warnings` in CI turns into errors).
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+# Lower priority so the specific lints below win over the group.
+all = { level = "warn", priority = -1 }
+# Leftover debugging and unfinished code must not reach main.
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+# A panic in production code is a bug report; return an error instead.
+unwrap_used = "warn"
+# Every `#[allow]` must say why, like require-suppression-reason in the other stacks.
+allow_attributes_without_reason = "warn"
+# Output goes through the logger so it can be filtered.
+print_stdout = "warn"
+print_stderr = "warn"
