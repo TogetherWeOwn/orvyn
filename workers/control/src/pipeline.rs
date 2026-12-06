@@ -990,26 +990,16 @@ impl Pipeline {
     /// Journals a staged object written without a multipart upload. An upload an earlier
     /// attempt opened for the key is aborted first, so the row records the object alone.
     async fn stage_object(&self, context: &Phase<'_>, key: &str) -> Result<()> {
-        let stale = context
-            .db
-            .sql(
-                "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
-                &[self.id.as_str().into(), key.into()],
-            )?
-            .first::<String>(Some("upload_id"))
-            .await?;
-        if let Some(upload) = stale {
-            context
-                .store
-                .abort(key, &upload)
-                .await
-                .map_err(storage_error)?;
-        }
+        let journal = context.journal();
+        let Some(upload) = journal.stage(key).await.map_err(storage_error)? else {
+            return Ok(());
+        };
         context
-            .journal()
-            .track(key, None)
+            .store
+            .abort(key, &upload)
             .await
-            .map_err(storage_error)
+            .map_err(storage_error)?;
+        journal.track(key, None).await.map_err(storage_error)
     }
 
     #[allow(clippy::too_many_arguments)]

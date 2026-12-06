@@ -760,6 +760,7 @@ async function compose(request, url) {
 const nestedReads = new Map();
 const publicationJournalProofs = new Map();
 const singlesPublishReads = new Map();
+const stageTrips = new Map();
 const catalogProofs = new Map();
 const catalogCancel = { waiting: 0, release: Promise.withResolvers() };
 const egressProbes = [];
@@ -823,6 +824,13 @@ async function outbound(request) {
     const attempts = singlesPublishReads.get(job) ?? [];
     attempts.push(await request.json());
     singlesPublishReads.set(job, attempts);
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "stage-journal-proof.example.net") {
+    const [job, object] = await request.json();
+    const trips = stageTrips.get(job) ?? new Map();
+    trips.set(object, (trips.get(object) ?? 0) + 1);
+    stageTrips.set(job, trips);
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "nested-proof.example.net") {
@@ -1131,12 +1139,51 @@ const signatureReads = new Map();
 const signatureDelayMs = 40;
 const signatureRelease = "Signature reads";
 const signatureRetry = "Signature read retry";
-const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane, DownloadPipeline as Pipeline } from "./entry.mjs";
+const stageJournalFixture = "Stage journal fixture";
+const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane as Lane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
 import { publicationJournalFixture } from "./tests/publication-journal-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
+// Reports each D1 round trip that journals a staged object without an upload ID.
+const stageJournal = (db) => {
+  const inner = new WeakMap();
+  const staged = new WeakMap();
+  const report = (args) => fetch("https://stage-journal-proof.example.net/", {
+    method: "POST", body: JSON.stringify([args[0], args[1]]),
+  });
+  const wrap = (statement, sql, args) => {
+    const wrapped = { bind: (...next) => wrap(statement.bind(...next), sql, next) };
+    const stage = args.length >= 2 && args[2] == null;
+    for (const method of ["first", "run", "all", "raw"]) {
+      wrapped[method] = async (...options) => {
+        const result = await statement[method](...options);
+        if (stage) await report(args);
+        return result;
+      };
+    }
+    inner.set(wrapped, statement);
+    if (stage) staged.set(wrapped, args);
+    return wrapped;
+  };
+  return new Proxy(db, {
+    get(target, property) {
+      if (property === "prepare") return (sql) => {
+        const statement = target.prepare(sql);
+        return /^(INSERT INTO|SELECT upload_id FROM) staging_uploads /.test(sql) ? wrap(statement, sql, []) : statement;
+      };
+      if (property === "batch") return async (statements) => {
+        const results = await target.batch(statements.map((statement) => inner.get(statement) ?? statement));
+        const args = statements.map((statement) => staged.get(statement)).find(Boolean);
+        if (args) await report(args);
+        return results;
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
+    },
+  });
+};
 export default class extends Control {
   fetch(request) {
     if (request.headers.has("x-fixture-fail-index-put")) {
@@ -1328,11 +1375,14 @@ const countStagedHeads = (bucket, counting = () => true) => new Proxy(bucket, {
     return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
   },
 });
-class CountingDownloadLane extends DownloadLane {
+class CountingDownloadLane extends Lane {
   constructor(ctx, env) {
     super(ctx, new Proxy(env, {
-      get: (target, property) => property === "STAGING"
-        ? countStagedHeads(target.STAGING) : Reflect.get(target, property),
+      get: (target, property) => {
+        if (property === "STAGING") return countStagedHeads(target.STAGING);
+        if (property === "DB") return stageJournal(target.DB);
+        return Reflect.get(target, property);
+      },
     }));
   }
 }
@@ -1422,6 +1472,18 @@ export class DownloadPipeline extends Pipeline {
     let reads = 0;
     let downloadSteps = 0;
     const run = async (name, callback) => {
+      if (jobName === ${JSON.stringify(stageJournalFixture)} && name.startsWith("download from file 0 part ")) {
+        // An earlier attempt left a live multipart upload journaled for the first file.
+        const key = "_staging/" + event.payload + "-d0/file";
+        const upload = await STAGING.createMultipartUpload(key);
+        const seeded = await DB.prepare("INSERT OR IGNORE INTO fixture_stage_live VALUES (?, ?)")
+          .bind(event.payload, upload.uploadId).run();
+        if (seeded.meta.changes) {
+          await DB.prepare("INSERT INTO staging_uploads VALUES (?, ?, ?)").bind(event.payload, key, upload.uploadId).run();
+        } else {
+          await upload.abort();
+        }
+      }
       if (name === "prepare publication" &&
           [${JSON.stringify(signatureRelease)}, ${JSON.stringify(signatureRetry)}].includes(jobName)) {
         const proof = {
@@ -1568,7 +1630,9 @@ export class DownloadPipeline extends Pipeline {
     const env = new Proxy(this.env, {
       get(target, property) {
         if (property === "STAGING") return downloadStaging;
-        if (property === "DB" && ["NZB wrapper", ${JSON.stringify(singlesPublish)}].includes(jobName)) return db;
+        if (property === "DB") {
+          return ["NZB wrapper", ${JSON.stringify(singlesPublish)}].includes(jobName) ? db : stageJournal(DB);
+        }
         return Reflect.get(target, property);
       },
     });
@@ -3874,6 +3938,20 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   } finally {
     await orphanUpload.abort();
   }
+  await db.prepare("CREATE TABLE fixture_stage_live (job_id TEXT PRIMARY KEY, upload_id TEXT NOT NULL)").run();
+  const stageJob = await add(stageJournalFixture, quarantineExtras, 0, "", { pp: "0" });
+  const stageResult = await finished(stageJob);
+  assert.equal(stageResult.status, "Completed", stageResult.fail_message);
+  // Each file ending in its first part is journaled in one D1 round trip. The first file also
+  // finds the live upload an earlier attempt left, aborts it and clears its journal row.
+  const liveKey = `_staging/${stageJob}-d0/file`;
+  const stagedFiles = Array.from(quarantineExtras, (_, index) => `_staging/${stageJob}-d${index}/file`);
+  const trips = [...stageTrips.get(stageJob) ?? []].filter(([object]) => /-d\d+\/file$/.test(object));
+  assert.deepEqual(trips.sort(), stagedFiles.map((object) => [object, object === liveKey ? 2 : 1]).sort());
+  const seededUpload = await db.prepare("SELECT upload_id FROM fixture_stage_live WHERE job_id = ?").bind(stageJob).first("upload_id");
+  await assert.rejects(staging.resumeMultipartUpload(liveKey, seededUpload).uploadPart(1, "fixture"));
+  assert.equal(await db.prepare("SELECT count(*) AS count FROM staging_uploads WHERE job_id = ?")
+    .bind(stageJob).first("count"), 0);
   console.log("Queue, PAR2, S3 and multipart fixtures passed");
   const direct = await add("Direct RAR", ["rar-first", "rar-last"], 0);
   try {
