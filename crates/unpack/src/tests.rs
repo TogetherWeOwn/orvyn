@@ -393,6 +393,149 @@ fn discovers_reversed_opaque_rar_volumes_without_filenames() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
+    use std::{
+        cell::{Cell, RefCell},
+        future::poll_fn,
+        task::Poll,
+    };
+
+    use crate::input::CATALOG_RANGE_BYTES;
+
+    struct TrackedRanges<'a> {
+        storage: &'a support::Memory,
+        reads: RefCell<Vec<(String, u64)>>,
+        in_flight: Cell<usize>,
+        max_in_flight: Cell<usize>,
+        // A round starts whenever a read begins with nothing else in flight.
+        rounds: Cell<usize>,
+        // Cancels the token once this many reads have started.
+        cancel_at: Cell<Option<(usize, &'a CancellationToken)>>,
+    }
+
+    impl RangeStore for TrackedRanges<'_> {
+        async fn read_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: usize,
+        ) -> nzb_storage::Result<Vec<u8>> {
+            self.reads.borrow_mut().push((key.to_owned(), offset));
+            if let Some((count, token)) = self.cancel_at.get() {
+                if self.reads.borrow().len() == count {
+                    token.cancel();
+                }
+            }
+            if self.in_flight.get() == 0 {
+                self.rounds.set(self.rounds.get() + 1);
+            }
+            self.in_flight.set(self.in_flight.get() + 1);
+            self.max_in_flight
+                .set(self.max_in_flight.get().max(self.in_flight.get()));
+            let mut first_poll = true;
+            poll_fn(|cx| {
+                if std::mem::take(&mut first_poll) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(())
+            })
+            .await;
+            self.in_flight.set(self.in_flight.get() - 1);
+            self.storage.read_range(key, offset, len).await
+        }
+    }
+
+    futures_executor::block_on(async {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        run_job(&storage, &storage, "probe-prefetch", &cancel, async |job| {
+            let mut staged = Vec::new();
+            for index in 0..32 {
+                let volume = SPLIT_RAR5[index % SPLIT_RAR5.len()];
+                let (prefix, end) = volume.split_at(volume.len() - 8);
+                let mut bytes = prefix.to_vec();
+                // A skippable unknown block moves the end block to the aligned
+                // tail range, so each probe needs a head and a tail read.
+                let header = [5, 0x7f, 6, 0x80, 0x80, 4];
+                bytes.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
+                bytes.extend_from_slice(&header);
+                bytes.resize(bytes.len() + CATALOG_RANGE_BYTES as usize, 0);
+                bytes.extend_from_slice(end);
+                staged.push(
+                    job.stage(&format!("probe{index}"), stream::iter([Ok(bytes)]))
+                        .await?,
+                );
+            }
+            let inputs = staged.iter().collect::<Vec<_>>();
+            let store = TrackedRanges {
+                storage: &storage,
+                reads: RefCell::default(),
+                in_flight: Cell::new(0),
+                max_in_flight: Cell::new(0),
+                rounds: Cell::new(0),
+                cancel_at: Cell::new(None),
+            };
+            let expected = opaque_rar_sets(&storage, &inputs, &cancel).await.unwrap();
+            let sets = opaque_rar_sets(&store, &inputs, &cancel).await.unwrap();
+            assert_eq!(sets, expected);
+            assert_eq!(store.reads.borrow().len(), 64);
+            assert_eq!(store.max_in_flight.get(), 4);
+            assert!(store.rounds.get() <= 16, "{} rounds", store.rounds.get());
+
+            // Truncated, non-RAR and cancelled inputs behave as before. Thirty
+            // staged volumes plus two others stay inside the 32-volume prefetch.
+            let mut mixed = Vec::new();
+            for (index, bytes) in [
+                SPLIT_RAR5[0][..SPLIT_RAR5[0].len() / 2].to_vec(),
+                b"not an archive".to_vec(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                mixed.push(
+                    job.stage(&format!("mixed{index}"), stream::iter([Ok(bytes)]))
+                        .await?,
+                );
+            }
+            let mut inputs = staged[..30].iter().collect::<Vec<_>>();
+            inputs.extend(mixed.iter());
+            assert_eq!(inputs.len(), 32);
+            let plain = opaque_rar_sets(&storage, &inputs, &cancel).await.unwrap();
+            let before = store.reads.borrow().len();
+            assert_eq!(
+                opaque_rar_sets(&store, &inputs, &cancel).await.unwrap(),
+                plain
+            );
+            // The prefetch ran: every volume head is read once, four at a time.
+            assert!(store.reads.borrow().len() - before >= inputs.len());
+            assert_eq!(store.max_in_flight.get(), 4);
+
+            // Cancelling while the prefetch is in flight reports the same error.
+            let cancelled = CancellationToken::new();
+            store
+                .cancel_at
+                .set(Some((store.reads.borrow().len() + 5, &cancelled)));
+            assert!(matches!(
+                opaque_rar_sets(&store, &inputs, &cancelled).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
+            store.cancel_at.set(None);
+            let precancelled = CancellationToken::new();
+            precancelled.cancel();
+            assert!(matches!(
+                opaque_rar_sets(&store, &inputs, &precancelled).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn reads_stored_rar_volumes_concurrently_and_verifies_in_archive_order() {
     use std::{cell::RefCell, future::poll_fn, task::Poll};
 

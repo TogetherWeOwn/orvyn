@@ -162,7 +162,7 @@ pub async fn large_rar5_member<B: RangeStore>(
     }
 }
 
-struct CatalogInput<'a, B> {
+pub(crate) struct CatalogInput<'a, B> {
     store: &'a B,
     volumes: BTreeMap<&'a str, CatalogVolume>,
 }
@@ -261,7 +261,7 @@ impl<B: RangeStore> RangeStore for CatalogInput<'_, B> {
     }
 }
 
-async fn prefetch_catalog<'a, B: RangeStore>(
+pub(crate) async fn prefetch_catalog<'a, B: RangeStore>(
     store: &'a B,
     volumes: &[&'a StagedArtifact],
     cancel: &CancellationToken,
