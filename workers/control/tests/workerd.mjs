@@ -25,6 +25,7 @@ if (shard === "all" || shard === "queue") {
   await import("./access-key-failures.mjs");
   await import("./queue-handover.mjs");
   await import("./queue-observation.mjs");
+  await import("./notify-tail.mjs");
   await import("./settings-decode.mjs");
   await import("./rss-mirrors.mjs");
   await import("./rss-skip.mjs");
