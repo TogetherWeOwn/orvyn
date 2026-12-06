@@ -173,7 +173,5 @@ fn a_fresh_lease_is_reused_until_it_is_old_or_short() {
     assert!(!short.fresh(2, 1_000));
 }
 
-#[test]
-fn a_lease_renews_before_it_expires() {
-    assert!(LEASE_RENEW_MS * 2 <= LEASE_TTL_MS);
-}
+// A lease is renewed at least twice before it expires.
+const _: () = assert!(LEASE_RENEW_MS * 2 <= LEASE_TTL_MS);
