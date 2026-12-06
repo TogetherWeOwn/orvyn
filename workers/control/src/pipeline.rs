@@ -1060,8 +1060,6 @@ impl Pipeline {
             (receipt.cursor.clone(), prior, receipt.digest.clone()),
             (concurrent, share, local_provider),
         )?;
-        let lane_reads_here =
-            local_provider && download::lane_provider(&self.env, &settings.servers).is_some();
         let name: String = subject_filename(&file.subject)
             .unwrap_or(&file.subject)
             .chars()
@@ -1175,10 +1173,11 @@ impl Pipeline {
                 commit.await?;
                 break;
             }
-            // Grouped work can overlap after a part's buffer is handed off to R2. The first
-            // part can still hold its bytes while waiting for an upload ID.
+            // Grouped lanes overlap a part's upload with the next part's articles once its
+            // buffer is handed off to R2, whichever source serves them. The first part can
+            // still hold its bytes while waiting for an upload ID.
             // Both halves settle before an error returns so a retry never races a part upload.
-            fetched = Some(if share > 1 && (!lane_reads_here || part == 1) {
+            fetched = Some(if share > 1 && part == 1 {
                 commit.await?;
                 download.part(more_parts(part + 1), tracked).await?
             } else {
