@@ -1,0 +1,61 @@
+name: Runner tools
+description: >-
+  Check the tools CI expects from GitHub's Ubuntu image and install pinned
+  copies of any that are missing, so jobs behave the same on the
+  CI_HEAVY_RUNNER (Boat) image. Every install is skipped on GitHub's image.
+inputs:
+  rust:
+    description: Whether the job needs rustup and a C linker.
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Check and install runner tools
+      shell: bash
+      env:
+        NEED_RUST: ${{ inputs.rust }}
+      run: |
+        set -euo pipefail
+        # Boat defaults to en_US.UTF-8; GitHub's image uses C.UTF-8.
+        echo 'LC_ALL=C.UTF-8' >> "$GITHUB_ENV"
+        bin="$RUNNER_TEMP/runner-tools/bin"
+        mkdir -p "$bin"
+        fetch() { # url sha256 output
+          curl -fsSL --retry 3 "$1" -o "$3"
+          echo "$2  $3" | sha256sum --check --quiet
+        }
+        for tool in bash git curl tar sha256sum python3; do
+          command -v "$tool" > /dev/null || { echo "::error::Runner image lacks $tool"; exit 1; }
+        done
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+          { echo "::error::CI needs Python 3.11 or newer"; exit 1; }
+        if ! command -v jq > /dev/null; then
+          fetch https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 \
+            b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f "$bin/jq"
+          chmod +x "$bin/jq"
+          echo "::notice::Installed jq 1.8.2"
+        fi
+        if ! command -v gh > /dev/null; then
+          archive="$RUNNER_TEMP/runner-tools/gh.tar.gz"
+          fetch https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz \
+            1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d "$archive"
+          tar -xzf "$archive" -C "$bin" --strip-components=2 gh_2.106.1_linux_amd64/bin/gh
+          echo "::notice::Installed gh 2.106.1"
+        fi
+        echo "$bin" >> "$GITHUB_PATH"
+        if [[ "$NEED_RUST" == true ]]; then
+          command -v cc > /dev/null || { echo "::error::Runner image lacks a C linker (cc)"; exit 1; }
+          # A system-wide rustup or cargo home the job cannot write to cannot
+          # add toolchains, fetch crates or install tools.
+          if ! command -v rustup > /dev/null ||
+             [[ ! -w "$(rustup show home 2> /dev/null || echo /nonexistent)" || ! -w "${CARGO_HOME:-$HOME/.cargo}" ]]; then
+            export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
+            fetch https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init \
+              b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 "$RUNNER_TEMP/runner-tools/rustup-init"
+            chmod +x "$RUNNER_TEMP/runner-tools/rustup-init"
+            "$RUNNER_TEMP/runner-tools/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
+            printf 'RUSTUP_HOME=%s\nCARGO_HOME=%s\n' "$RUSTUP_HOME" "$CARGO_HOME" >> "$GITHUB_ENV"
+            echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+            echo "::notice::Installed rustup 1.29.3"
+          fi
+        fi

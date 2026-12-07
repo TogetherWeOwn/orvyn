@@ -21,7 +21,7 @@ jobs:
   # resolved, or a path is not listed there, everything runs.
   changes:
     name: Changes
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     outputs:
       typecheck: ${{ steps.detect.outputs.typecheck }}
@@ -37,7 +37,13 @@ jobs:
           sparse-checkout: |
             /.github/scripts/ci-changes.cjs
             /.github/actions/ci-changes/
+            /.github/actions/runner-tools/
           sparse-checkout-cone-mode: false
+
+      - name: Runner tools
+        uses: ./.github/actions/runner-tools
+        with:
+          rust: false
 
       - name: Detect affected jobs
         id: detect
@@ -53,6 +59,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # Checks the tools a runner image must supply and installs pinned copies of any missing.
+      # Installs nothing on GitHub's Ubuntu image.
+      - name: Runner tools
+        uses: ./.github/actions/runner-tools
 
       - name: Reject repository-owned PR assets
         run: |
@@ -155,6 +166,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
+      # Checks the tools a runner image must supply and installs pinned copies of any missing.
+      # Installs nothing on GitHub's Ubuntu image.
+      - name: Runner tools
+        uses: ./.github/actions/runner-tools
+
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
 
@@ -211,6 +227,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
+      # Checks the tools a runner image must supply and installs pinned copies of any missing.
+      # Installs nothing on GitHub's Ubuntu image.
+      - name: Runner tools
+        uses: ./.github/actions/runner-tools
+
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
 
@@ -255,9 +276,22 @@ jobs:
         build,
         test,
       ]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
+      # Only the action; the job reads `needs`, not the sources. It supplies jq on a
+      # runner image that lacks it.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: /.github/actions/runner-tools/
+          sparse-checkout-cone-mode: false
+
+      - name: Runner tools
+        uses: ./.github/actions/runner-tools
+        with:
+          rust: false
+
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
