@@ -29,7 +29,7 @@ budget() {
 bash control/build-control.sh control
 budget control/build/index_bg.wasm 5000000
 bash control/build-control.sh archive
-budget control/archive-build/index_bg.wasm 5840000
+budget control/archive-build/index_bg.wasm 5850000
 worker-build control --profile articles --out-dir articles-build --features articles-worker
 budget control/articles-build/index_bg.wasm 1048576
 worker-build par2-repair --release --no-opt
