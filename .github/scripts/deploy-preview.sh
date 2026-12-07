@@ -5,7 +5,8 @@
 # fixture API_KEY and CONFIG_KEY are random and set only when the site is first created, so
 # data sealed with CONFIG_KEY survives later pushes. preview-cleanup.yml deletes the site.
 #
-# Usage: deploy-preview.sh <pr-number> <sha>
+# Usage: deploy-preview.sh <pr-number> <sha of the PR head, used as the version tag>
+# Runs from the default branch with the PR's built Worker files laid over workers/ (preview.yml).
 # Env: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, WORKERS_DEV_SUBDOMAIN; optional
 # PREVIEW_CF_ACCESS_TEAM_DOMAIN and PREVIEW_CF_ACCESS_AUD (without them control denies requests).
 set -euo pipefail
@@ -25,7 +26,6 @@ prefix="ts-orvyn-$key"
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 wrangler=(npm exec --yes --package=wrangler@4.169.0 -- wrangler)
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
-test "$(git rev-parse HEAD)" = "$sha"
 
 # One D1 database and two R2 buckets per site, created once.
 db_id=$("${wrangler[@]}" d1 list --json | jq -r --arg n "$prefix-db" '.[] | select(.name == $n) | .uuid')

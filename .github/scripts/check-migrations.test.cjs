@@ -46,3 +46,10 @@ test("a NOT NULL column without a default fails", () => {
 test("comments do not count", () => {
   assert.deepEqual(check("-- DROP TABLE old_jobs;\n/* ALTER TABLE jobs DROP COLUMN legacy_note; */ SELECT 1;"), []);
 });
+
+test("SQLite shorthand and schema-qualified forms are caught", () => {
+  assert.equal(check("ALTER TABLE jobs DROP legacy_note;").length, 1);
+  assert.equal(check("ALTER TABLE jobs RENAME legacy_note TO note;").length, 1);
+  assert.equal(check("ALTER TABLE main.jobs RENAME TO jobs2;").length, 1);
+  assert.equal(check("DROP TABLE main.old_jobs;").length, 1);
+});

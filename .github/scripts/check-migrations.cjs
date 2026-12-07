@@ -13,11 +13,12 @@ const { readFileSync } = require("node:fs");
 
 const MIGRATIONS = "workers/control/migrations/";
 const NAME = String.raw`[\`"\[]?([A-Za-z_][A-Za-z0-9_]*)[\`"\]]?`;
+const TABLE = String.raw`(?:[\`"\[]?\w+[\`"\]]?\.)?${NAME}`;
 const dropOrRename = [
-  [new RegExp(String.raw`\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:\w+\.)?${NAME}`, "i"), "drops table"],
-  [new RegExp(String.raw`\bALTER\s+TABLE\s+${NAME}\s+RENAME\s+TO\b`, "i"), "renames table"],
-  [new RegExp(String.raw`\bDROP\s+COLUMN\s+${NAME}`, "i"), "drops column"],
-  [new RegExp(String.raw`\bRENAME\s+COLUMN\s+${NAME}\s+TO\b`, "i"), "renames column"],
+  [new RegExp(String.raw`\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?${TABLE}`, "i"), "drops table"],
+  [new RegExp(String.raw`\bALTER\s+TABLE\s+${TABLE}\s+RENAME\s+TO\b`, "i"), "renames table"],
+  [new RegExp(String.raw`\bALTER\s+TABLE\s+${TABLE}\s+DROP\s+(?:COLUMN\s+)?${NAME}`, "i"), "drops column", 2],
+  [new RegExp(String.raw`\bALTER\s+TABLE\s+${TABLE}\s+RENAME\s+(?:COLUMN\s+)?${NAME}\s+TO\b`, "i"), "renames column", 2],
 ];
 const created = new RegExp(String.raw`\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?${NAME}`, "gi");
 
@@ -31,8 +32,10 @@ function findViolations(sql, isUsed) {
   for (const statement of text.split(";")) {
     const trimmed = statement.trim().replace(/\s+/g, " ");
     if (!trimmed) continue;
-    for (const [pattern, verb] of dropOrRename) {
-      const name = pattern.exec(trimmed)?.[1];
+    for (const [pattern, verb, group = 1] of dropOrRename) {
+      const match = pattern.exec(trimmed);
+      // A column rule reports its second name; the first is the table it belongs to.
+      const name = match && match[group];
       if (name && !madeHere.has(name.toLowerCase()) && isUsed(name)) {
         found.push(`${verb} "${name}", which the live code still uses: ${trimmed.slice(0, 100)}`);
       }
@@ -53,7 +56,7 @@ function main(base) {
     console.log("No pull request base commit; migrations were checked before this merge.");
     return 0;
   }
-  const files = git("diff", "--name-only", "--diff-filter=AM", base, "HEAD", "--", MIGRATIONS)
+  const files = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", base, "HEAD", "--", MIGRATIONS)
     .split("\n")
     .filter((file) => file.endsWith(".sql"));
   const isUsed = (name) => {

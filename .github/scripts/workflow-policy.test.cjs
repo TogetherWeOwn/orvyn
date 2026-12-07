@@ -69,12 +69,15 @@ for (const { file, text } of workflows) {
   });
 
   if (/^\s*pull_request_target:/m.test(text)) {
-    test(`${file}: pull_request_target never checks out the pull request's code`, () => {
-      assert.doesNotMatch(
-        text,
-        /ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)/,
-        "pull_request_target runs with secrets; checking out the PR head runs untrusted code with them",
-      );
+    // pull_request_target runs with secrets, so a job may check out the pull request's code
+    // only when it holds none: no environment, no secrets, and nothing but read access.
+    test(`${file}: pull_request_target checks out the pull request's code only in a job without secrets`, () => {
+      for (const [name, block] of Object.entries(jobs(text))) {
+        if (!/ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)/.test(block)) continue;
+        assert.doesNotMatch(block, /^ {4}environment:/m, `${name} checks out PR code in an environment`);
+        assert.doesNotMatch(block, /secrets\./, `${name} checks out PR code and reads a secret`);
+        assert.ok(!canWrite(block) && !/: write\b/.test(block), `${name} checks out PR code with write access`);
+      }
     });
   }
 }
