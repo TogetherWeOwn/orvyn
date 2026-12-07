@@ -12,3 +12,6 @@ nzb-core = { path = "../../crates/core" }
 nzb-par2 = { path = "../../crates/par2" }
 nzb-storage = { path = "../../crates/storage" }
 worker = "0.9"
+
+[lints]
+workspace = true

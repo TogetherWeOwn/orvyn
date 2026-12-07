@@ -18,7 +18,7 @@ done
 
 if [[ "$build" == true ]]; then
   if [[ "$(worker-build --version)" != 0.9.0 ]]; then
-    echo "Install worker-build 0.9.0 as described in workers/control/OPERATIONS.md." >&2
+    echo "Install worker-build 0.9.0 as described in docs/operations/00_development.md." >&2
     exit 1
   fi
   # Reuse Cargo's local build cache and leave the bundle's size optimization to CI.

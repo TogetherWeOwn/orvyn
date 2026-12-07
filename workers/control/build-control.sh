@@ -4,7 +4,9 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 cd "$(dirname "$0")"
-export RUSTFLAGS='-C target-feature=+simd128'
+# simd128 plus the CARGO_HOME remap that keeps bundle sizes machine-independent.
+RUSTFLAGS=$(bash ../wasm-rustflags.sh)
+export RUSTFLAGS
 component=${1:-all}
 case "$component" in
   all|control|archive) ;;
@@ -63,7 +65,7 @@ find_wasm_opt() {
 
 optimize_archive() {
   if [[ "$(worker-build --version)" != "0.9.0" ]]; then
-    echo "Install worker-build 0.9.0 as described in OPERATIONS.md." >&2
+    echo "Install worker-build 0.9.0 as described in docs/operations/00_development.md." >&2
     exit 1
   fi
   local wasm_opt wasm=archive-build/index_bg.wasm

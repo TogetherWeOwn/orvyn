@@ -1,0 +1,4 @@
+interface:
+  display_name: "Orvyn Worker Testing"
+  short_description: "Verify an Orvyn change from unit tests to the built Workers in workerd"
+  default_prompt: "Use $test-workers to verify the affected flow in a real run of Orvyn."

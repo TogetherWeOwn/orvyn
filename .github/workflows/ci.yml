@@ -1,0 +1,273 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Skips jobs a pull request cannot affect: a documentation or repository
+  # metadata change runs nothing, and a change under a test directory skips the build.
+  # .github/scripts/ci-changes.cjs maps changed files to the gates below. Pushes to
+  # main still run every job. Detection fails open: if the diff cannot be
+  # resolved, or a path is not listed there, everything runs.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      typecheck: ${{ steps.detect.outputs.typecheck }}
+      build: ${{ steps.detect.outputs.build }}
+      test: ${{ steps.detect.outputs.test }}
+    steps:
+      # Only the script and its action; it reads the diff, not the sources.
+      # Depth 2 brings the base commit the change is diffed against.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /.github/scripts/ci-changes.cjs
+            /.github/actions/ci-changes/
+          sparse-checkout-cone-mode: false
+
+      - name: Detect affected jobs
+        id: detect
+        uses: ./.github/actions/ci-changes
+
+  # Lint and the build each get a runner so they run side by side.
+  # Lint always runs: it checks every file, docs included. The `Check` job at the
+  # end of this file passes only when every other job passes or was skipped by `changes`.
+  lint:
+    name: Lint
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Reject repository-owned PR assets
+        run: |
+          files="$(git ls-files .github/pr-assets)"
+          if test -n "$files"; then
+            printf 'PR evidence must be uploaded to GitHub, not committed:\n%s\n' "$files" >&2
+            exit 1
+          fi
+
+      # The release scripts and the workflow safety rules are tested like any code
+      # (the template repo runs the same node --test over .github/scripts in its Test job).
+      - name: Test workflow scripts
+        run: node --test .github/scripts/*.test.cjs
+
+      # Orvyn never names upstream newsreader projects in code, comments, tests or docs
+      # (pre-blueprint AGENTS.md, Repository Hygiene). The pattern is written so this file
+      # does not match itself.
+      - name: No upstream newsreader names
+        run: |
+          if git grep -nIi 'sab[n]zbd'; then
+            echo 'Remove upstream newsreader project names (see AGENTS.md).' >&2
+            exit 1
+          fi
+
+      # Kept from the pre-blueprint preflight: a checksum-pinned gitleaks over the checkout.
+      # .gitleaks.toml and .gitleaksignore hold the reviewed exceptions.
+      - name: Scan for secrets
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --redact .
+
+      # Orvyn: the release, observability and test-site tooling (tools/, .github/scripts).
+      - name: Test tooling scripts
+        run: |
+          python3 -m unittest discover -s tools
+          PYTHONPATH=.github/scripts python3 -m unittest discover -s .github/scripts/tests
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # No --all-features: the control Worker's archive-worker and articles-worker features
+      # build different Workers and are linted one at a time for wasm32 below.
+      - name: Check lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check WebAssembly lints
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy -p nzb-control-worker --features archive-worker --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy -p nzb-control-worker --features articles-worker --target wasm32-unknown-unknown --locked -- -D warnings
+
+      # Advisories, bans, licenses and sources (deny.toml). Replaces the pre-blueprint cargo-audit
+      # step; pull requests only, and the prebuilt binary is checksum-pinned.
+      - name: Cache prebuilt cargo-deny
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-deny.tar.gz
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-0.22.3
+
+      - name: Check Rust dependencies
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          CARGO_DENY_VERSION: "0.22.3"
+        run: |
+          case "$(uname -m)" in
+            x86_64) checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
+            aarch64) checksum=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d ;;
+            *) echo 'Unsupported architecture for cargo-deny' >&2; exit 1 ;;
+          esac
+          release="cargo-deny-$CARGO_DENY_VERSION-$(uname -m)-unknown-linux-musl"
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          if [[ ! -f "$archive" ]]; then
+            curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+              "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$release.tar.gz"
+          fi
+          # Verify restored archives as well as fresh downloads.
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXX")
+          tar -xzf "$archive" -C "$tool_dir" --strip-components=1 "$release/cargo-deny"
+          PATH="$tool_dir:$PATH" cargo deny --locked check advisories bans licenses sources
+
+  build:
+    name: Build and Typecheck
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      # Typecheck and build share one target, so they run one after the other; each
+      # reports on its own so neither result hides the other.
+      - name: Typecheck
+        id: typecheck
+        if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
+        timeout-minutes: 20
+        run: cargo check --workspace --locked --all-targets
+
+      - name: Setup Node
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      # Only the default branch saves the tool cache; pull requests read it.
+      - name: Restore worker-build
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-0.9.0
+
+      - name: Install worker-build
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        run: |
+          rustup target add wasm32-unknown-unknown
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
+          echo "$tool_root/bin" >> "$GITHUB_PATH"
+
+      # Orvyn ships four Workers built for wasm32. The release workflow deploys the output of
+      # this same script, so the raw Wasm size budgets it enforces hold for what ships.
+      - name: Build
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        run: bash .github/scripts/build-workers.sh
+
+      # Runs the built Workers in local workerd with Wrangler and the fixtures in
+      # workers/control/tests (kept from the pre-blueprint required Rust checks job).
+      - name: Run workerd smoke
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        run: bash ops/workerd-smoke.sh --built
+
+  test:
+    name: Test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The wasm32-only code paths, run with wasm-bindgen's test runner on Node (kept from the
+      # pre-blueprint WebAssembly job). The runner version follows Cargo.lock.
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Run WebAssembly tests
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          rustup target add wasm32-unknown-unknown
+          version=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/^version = "\(.*\)"$/\1/p; }' Cargo.lock)
+          archive="wasm-bindgen-${version}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive.tar.gz"
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$archive:$PATH"
+          for package in nzb-transport nzb-storage nzb-par2 nzb-unpack; do
+            cargo test -p "$package" --lib --target wasm32-unknown-unknown --locked
+          done
+
+  # Branch protection requires this job by its name, `Check`. It fails when any
+  # other job fails, is cancelled, or is skipped without a reason, so splitting
+  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
+  # `always()` rather than `!cancelled()`: a skipped job reports success to
+  # branch protection, so a cancelled run must still produce a failing check.
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs:
+      [
+        changes,
+        lint,
+        build,
+        test,
+      ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # A job may skip only when `changes` said every gate it represents was
+          # not needed. Gates are keyed by job name, except merged Build.
+          echo "$RESULTS" | jq -e '.changes.outputs as $gates
+            | {build: ["build", "typecheck"]} as $renamed
+            | all(to_entries[];
+                .value.result == "success"
+                or (.value.result == "skipped"
+                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null

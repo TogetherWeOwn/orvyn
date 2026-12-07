@@ -11,7 +11,7 @@
   prodproof.py compare BEFORE AFTER --manifest FILE --signature FILE --public-key FILE
 
 Exit status: 0 PASS, 1 FAIL, 2 usage or configuration error. stdout carries exactly one
-verdict line for live proofs. Compare emits JSON. See workers/control/OPERATIONS.md.
+verdict line for live proofs. Compare emits JSON. See docs/operations/01_control-worker.md.
 """
 
 import argparse

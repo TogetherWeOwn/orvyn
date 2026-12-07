@@ -1,0 +1,6 @@
+---
+description: Cloud agent setup
+alwaysApply: true
+---
+
+Use rustup stable with the `wasm32-unknown-unknown` target (`rust-toolchain.toml`), Python 3.11+, Node.js 24 and worker-build 0.9.0. Install with `make setup`. Run `make check` for the full suite or `cargo test -p <crate>` for the crate you touched (see `docs/operations/00_development.md`). Never deploy: releases run from the release workflow.

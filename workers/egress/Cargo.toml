@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Request", "RequestRedirect", "Url"] }
 worker = "0.9"
+
+[lints]
+workspace = true
