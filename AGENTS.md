@@ -43,17 +43,21 @@ The most common defect in this repo is a change that works on the path you teste
 
 - **API.** A route, field or error change keeps the `*arr`-compatible API working for existing clients, at root and under `APP_BASE_PATH`.
 - **Dashboard.** UI text stays translatable (the Spanish catalog ships with the assets) and reads the product name from `APP_NAME`.
-- **Bindings and deploys.** A new binding, bucket, Durable Object class or secret lands in the Wrangler config for both production and `[env.staging]`, and in `.github/scripts/deploy-workers.sh` when it needs a secret.
-- **Migrations.** A D1 schema change is a new numbered file in `workers/control/migrations`; the release applies it before deploying the Workers.
+- **Bindings and deploys.** A new binding, bucket, Durable Object class or secret lands in the Wrangler config for both production and `[env.staging]` (the template PR previews are made from), and in `.github/scripts/deploy-workers.sh` when it needs a secret.
+- **Migrations.** A D1 schema change is a new numbered file in `workers/control/migrations`; the deploy applies it before deploying the Workers. Production deploys on merge, so it must be rollback-safe: expand now, contract in a later release. CI fails a drop or rename of anything the live code still uses and a `NOT NULL` column without a `DEFAULT`.
 - **Budgets.** A Worker change keeps control, archive and articles within their Wasm size budgets.
 
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
+
+## Production deploy path
+
+Merging a PR to `main` is the production deploy: `.github/workflows/deploy-production.yml` runs on every push to `main` (and by `workflow_dispatch` on `main` to redeploy), in the `production` environment whose only protection is a `main` branch policy. It builds the four Workers, applies D1 migrations, deploys egress, articles, PAR2 and control, and posts the `deploy / production` commit status; it times out after 15 minutes, and one deploy runs at a time. There is no staging deploy, exact-SHA dispatch, release reviewer or approval step. `release.yml` only tags the live commit with nightly and stable versions. Check the release after a deploy with `tools/obs-watch.py --watch-release "$SHA"` and fix forward, or roll back as in the [release runbook](docs/operations/03_release.md#recovering).
 
 ## Dev servers and test data
 
 See [00_development.md](docs/operations/00_development.md) for setup, the checks CI runs, running the Workers locally, and test sites. Agent-specific rules:
 
-- **Never deploy.** Staging and production deploy only from the release workflow ([release runbook](docs/operations/03_release.md)); do not run `wrangler deploy` yourself.
+- **Never deploy by hand.** Production deploys from `.github/workflows/deploy-production.yml` on every merge to `main`, with no approval step ([release runbook](docs/operations/03_release.md)); do not run `wrangler deploy` against production yourself. To run a change on Cloudflare before merging, label its PR `preview` for a `ts-orvyn-pr<N>` test site.
 - **No containers.** Keep all work in Workers and Durable Objects ([architecture](docs/internals/01_architecture.md#no-containers)).
 
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
@@ -70,7 +74,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, the checks
 
 ## Pull requests
 
-- Never make a PR unless the developer explicitly asks you to do so.
+- Never make a PR unless the developer explicitly asks you to do so. Merging one deploys production, so a PR is not done until its `Check` is green.
 - Conventional commit titles, plain language: `fix(par2): retry a failed stripe repair once`.
 - Body: the problem in a sentence or two, then how you fixed it. In Verification, list your proof (including ephemeral repro output or captures); `Tests kept: none` is normal when a fix does not clear the keep bar. End with the model and harness that did the work.
 - UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
@@ -100,7 +104,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 - `workers/par2-repair` (`par2-repair-worker`) and `workers/egress` (`nzb-egress-worker`): the service-only Workers.
 - `vendor/`: patched archive crates (`unrar-rs`, `sevenz-rust2`, `lzma-rust2`).
 - `ops/`: workerd smoke, the release proof harness, the dashboard browser check and D1 fixture tools. `tools/obs-watch.py`: the observability check.
-- `.github/scripts`: Worker build and deploy, D1 backup, alerts and the test-site sweep.
+- `.github/scripts`: Worker build, production deploy and PR preview deploy, the migration check, D1 backup, alerts and the test-site sweep.
 
 
 ### Internal docs by area
@@ -112,7 +116,7 @@ Read the matching doc before changing code in that area; code review enforces th
 | Architecture | [00_glossary.md](docs/internals/00_glossary.md), [01_architecture.md](docs/internals/01_architecture.md) |
 | Testing | [15_testing.md](docs/internals/15_testing.md) |
 | Operating the Workers | [01_control-worker.md](docs/operations/01_control-worker.md) |
-| Deploys and releases | [03_release.md](docs/operations/03_release.md), [00_development.md](docs/operations/00_development.md) |
+| Deploys, previews and releases | [03_release.md](docs/operations/03_release.md), [00_development.md](docs/operations/00_development.md) |
 
 ## Taste
 

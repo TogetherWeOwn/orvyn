@@ -23,3 +23,4 @@ dist/
 /workers/control/articles-build/
 /workers/control/archive-build/
 __pycache__/
+/workers/*/wrangler.preview*.toml

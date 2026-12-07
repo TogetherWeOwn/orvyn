@@ -195,44 +195,32 @@ existing redirect policy still applies. If the proxy fails, those requests
 fail closed. Cloudflare Access verification and account analytics continue to
 use their existing Cloudflare control-plane routes.
 
-## Staging and production releases
+## Deploys
 
-The default Wrangler targets are the existing production services. Stage with
-`--env staging` on all four configs. Provision the D1 database and two R2
-buckets named in those blocks. Staging uses its own Workflow, Durable Objects,
-and service bindings, with Cron disabled. For remote smoke tests, give
-staging control a separate Access-protected custom domain using
-`--domains "$STAGING_HOST"`. Configure the staging Access settings, a fresh
-API key, and a fresh shared control/articles encryption key. Composed
-publication is on in staging too: set staging control's `R2_S3_ACCOUNT_ID`,
-`R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2
-token scoped to exactly the staging buckets. Use synthetic fixtures and keep
-external integrations disabled.
+The default Wrangler targets are the existing production services. Every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks of the four configs are the template for PR preview sites and for hand-run staging proofs: `--env staging` names a D1 database, two R2 buckets, a Workflow, Durable Objects and service bindings of their own, with Cron disabled. A preview renames them to `ts-orvyn-pr<N>` ([00 · Development](./00_development.md#test-sites)). For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain using `--domains "$STAGING_HOST"`, configure its Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets for composed publication. Use synthetic fixtures and keep external integrations disabled.
 
-The release workflow (`.github/workflows/release.yml`, see [03 · Release](./03_release.md)) builds the four Workers with `.github/scripts/build-workers.sh` and deploys them with `.github/scripts/deploy-workers.sh`: a nightly deploys `main` to staging, and a stable release deploys the commit the latest nightly staged to production. The deploy records the current versions and the D1 Time Travel bookmark, applies D1 migrations, then deploys egress, articles, PAR2 and control in that order, each version tagged with the full Git SHA and a link to the run, and checks that every Worker serves that SHA.
+The production workflow (`.github/workflows/deploy-production.yml`) builds the four Workers with `.github/scripts/build-workers.sh` and deploys them with `.github/scripts/deploy-workers.sh`. The deploy records the current versions and the D1 Time Travel bookmark, applies D1 migrations, then deploys egress, articles, PAR2 and control in that order, each version tagged with the full Git SHA and a link to the run, and checks that every Worker serves that SHA. Migrations must be rollback-safe ([03 · Release](./03_release.md#migrations)).
 
-To deploy by hand in an emergency, build first and then, with Wrangler 4.169.0:
+To deploy by hand in an emergency, build first and then, with Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy):
 
 ```sh
 bash .github/scripts/build-workers.sh
 export WRANGLER_BUILD_PREBUILT=1
-wrangler d1 migrations apply DB --remote --env staging -c workers/control/wrangler.toml
-wrangler deploy --env staging -c workers/egress/wrangler.toml
-wrangler deploy --env staging --keep-vars -c workers/control/wrangler.articles.toml
-wrangler deploy --env staging --keep-vars -c workers/par2-repair/wrangler.toml
-wrangler deploy --env staging --keep-vars --domains "$STAGING_HOST" -c workers/control/wrangler.toml
+wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml
+wrangler deploy -c workers/egress/wrangler.toml
+wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml
+wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml
+wrangler deploy --keep-vars -c workers/control/wrangler.toml
 ```
 
-From a staging Access client, verify the dashboard and authenticated API
+From an Access client, verify the dashboard and authenticated API
 respond, and run the synthetic benchmark for a write/read/cleanup smoke test.
 Publish a single-volume stored ZIP holding a 32 MiB member to R2 (archives
 whose volumes are all 5 MiB or smaller are never composed). Once it completes,
-confirm the staging completed bucket shows `UploadPartCopy` operations in its
+confirm the completed bucket shows `UploadPartCopy` operations in its
 R2 metrics for that minute and that control logged no `copying` warning.
-Record the SHA and the staging smoke before cutting a stable release.
-Review any pending schema migration and rehearse its undo in isolation first.
 
-The GitHub `production` environment restricts deployments to `main` and `v*` tags and should require a reviewer, so a stable release waits for approval before it touches production.
+The GitHub `production` environment restricts deployments to `main` and has no reviewers.
 
 Set `CLOUDFLARE_ACCOUNT_ID` as a variable. Have the
 Operator provision `CLOUDFLARE_API_TOKEN` as an environment secret with
@@ -240,9 +228,9 @@ Workers Scripts Edit, D1 Edit, and permission to update the production custom
 domain. Store the alert URL in the `OPS_ALERT_WEBHOOK` environment secret.
 Create a Cloudflare Web Analytics site for the production hostname with manual
 snippet installation and automatic injection off. Store its public site token in
-the production environment secret `WEB_ANALYTICS_SITE_TOKEN` before the release;
-the deploy installs it with control. On staging, supply a site token
-for the staging hostname when deploying control. Verify that the dashboard and
+the production environment secret `WEB_ANALYTICS_SITE_TOKEN` before the first deploy;
+the deploy installs it with control. For a staging copy, supply a site token
+for its hostname when deploying control. Verify that the dashboard and
 HTML errors each contain one beacon, the browser can POST to the
 collector, and a Worker-generated error shows the ID from `X-Request-ID`.
 

@@ -145,6 +145,27 @@ jobs:
           tar -xzf "$archive" -C "$tool_dir" --strip-components=1 "$release/cargo-deny"
           PATH="$tool_dir:$PATH" cargo deny --locked check advisories bans licenses sources
 
+  # Production deploys on every merge to main, so a D1 migration must be rollback-safe
+  # (expand now, contract in a later release). Deterministic: a pull request only; pushes
+  # to main pass because the pull request was already checked.
+  migrations:
+    name: Migrations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check migrations are rollback-safe
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          node --test .github/scripts/check-migrations.test.cjs
+          node .github/scripts/check-migrations.cjs "$BASE_SHA"
+
   build:
     name: Build and Typecheck
     needs: changes
@@ -252,6 +273,7 @@ jobs:
       [
         changes,
         lint,
+        migrations,
         build,
         test,
       ]

@@ -1,0 +1,192 @@
+name: Deploy preview
+
+# Labeling a same-repository PR `preview` deploys it as test site `ts-orvyn-pr<N>` on
+# workers.dev (D1, R2 and the four Workers of its own), and every later push to the PR
+# redeploys it. Teardown is in preview-cleanup.yml.
+#
+# PR code runs only in the `build` job, which has no secrets and no environment. The
+# `deploy` job holds the Cloudflare credentials and runs the scripts, Wrangler configs and
+# environment rules of the default branch (this workflow runs under pull_request_target, so it
+# comes from main too); it takes only the built Worker files from the PR, never its `*.toml`
+# or dotfiles. A PR that changes a Wrangler config previews with main's config.
+on:
+  pull_request_target:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build preview
+    # Same-repo PRs into main only: fork PRs never reach the credentials. On `labeled`
+    # events, only the preview label itself starts a build.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      contains(github.event.pull_request.labels.*.name, 'preview') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'preview')
+    # A newer push replaces a build still running for the same PR.
+    concurrency:
+      group: preview-build-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
+          save-if: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Restore worker-build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-0.9.0
+
+      - name: Install worker-build
+        run: |
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
+          echo "$tool_root/bin" >> "$GITHUB_PATH"
+
+      - name: Build Workers
+        run: bash .github/scripts/build-workers.sh
+
+      # Only the Worker sources and build output travel to the deploy job. Wrangler configs
+      # and dotfiles stay behind: a config can run a build command with the credentials.
+      - name: Pack Workers
+        run: tar --create --gzip --file "$RUNNER_TEMP/pr-workers.tgz" --exclude='*.toml' --exclude='.*' workers
+
+      - name: Upload Workers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-workers
+          path: ${{ runner.temp }}/pr-workers.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy preview
+    needs: build
+    # Same group as the teardown, so a teardown never overlaps its own PR's deploy.
+    concurrency:
+      group: preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    # Holds the non-production Cloudflare credentials; the sweep job uses it too. The
+    # environment admits main only, and this workflow runs from main.
+    environment:
+      name: staging
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Confirm the PR is still open, labeled and at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels,headRefOid |
+            jq -r --arg sha "$HEAD_SHA" 'if .state == "OPEN" and any(.labels[]; .name == "preview") and .headRefOid == $sha then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is closed, unlabeled or has a newer commit; not deploying $HEAD_SHA." >&2
+            exit 1
+          fi
+
+      - name: Checkout default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download Workers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-workers
+          path: ${{ runner.temp }}/pr
+
+      - name: Overlay the PR's Workers
+        run: tar --extract --gzip --file "$RUNNER_TEMP/pr/pr-workers.tgz"
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - id: deploy
+        name: Deploy preview site
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
+          # Optional: an Access application on the site; without them control denies requests.
+          PREVIEW_CF_ACCESS_TEAM_DOMAIN: ${{ vars.PREVIEW_CF_ACCESS_TEAM_DOMAIN }}
+          PREVIEW_CF_ACCESS_AUD: ${{ vars.PREVIEW_CF_ACCESS_AUD }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/deploy-preview.sh "$PR_NUMBER" "$HEAD_SHA"
+
+      - name: Comment preview URL
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const marker = "<!-- preview-deploy -->";
+            const body = [
+              marker,
+              "### Preview",
+              "",
+              `${process.env.PREVIEW_URL}/downloads/ (for ${process.env.HEAD_SHA.slice(0, 7)})`,
+              "",
+              "A test site with synthetic data and its own D1 and R2. It is deleted when the `preview` label is removed or the PR closes.",
+            ].join("\n");
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              per_page: 100,
+            });
+            const existing = comments.find((comment) => comment.body?.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                body,
+              });
+            }

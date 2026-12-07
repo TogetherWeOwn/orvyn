@@ -7,6 +7,7 @@ const {
   assertReleaseSource,
   isNightlyTag,
   resolveLatestNightlyCommit,
+  resolveLiveCommit,
   shouldReleaseNightly,
 } = require("./check-nightly-release.cjs");
 
@@ -185,4 +186,46 @@ test("a calver nightly previews its own day and counter", async () => {
     sha: "deadbeef",
     version: "2026.1205.0",
   });
+});
+
+function liveFixture(statusesBySha, shas = Object.keys(statusesBySha)) {
+  return {
+    context: { payload: { repository: { default_branch: "main" } }, repo: { owner: "example", repo: "app" } },
+    core: { info() {} },
+    github: {
+      rest: {
+        repos: {
+          async listCommits() {
+            return { data: shas.map((sha) => ({ sha })) };
+          },
+          async listCommitStatusesForRef({ ref }) {
+            return { data: (statusesBySha[ref] ?? []).map(([context, state]) => ({ context, state })) };
+          },
+        },
+      },
+    },
+  };
+}
+
+test("the live commit is the newest one whose production deploy succeeded", async () => {
+  const options = liveFixture({
+    newest: [["deploy / production", "pending"]],
+    failed: [["deploy / production", "failure"], ["ci", "success"]],
+    live: [["deploy / production", "success"]],
+    older: [["deploy / production", "success"]],
+  });
+  assert.equal(await resolveLiveCommit(options), "live");
+});
+
+test("a commit whose latest production deploy status is a failure is not live", async () => {
+  const options = liveFixture({
+    redeployed: [["deploy / production", "failure"], ["deploy / production", "success"]],
+    earlier: [["deploy / production", "success"]],
+  });
+  assert.equal(await resolveLiveCommit(options), "earlier");
+});
+
+test("no deployed commit among the recent ones is an error", async () => {
+  const options = liveFixture({ a: [["ci", "success"]], b: [] });
+  await assert.rejects(resolveLiveCommit(options), /successful "deploy \/ production" status/);
 });

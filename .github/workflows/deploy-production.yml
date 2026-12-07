@@ -1,0 +1,108 @@
+name: Deploy production
+
+# Every merge to main deploys the four Workers to production, with no approval step.
+# Required checks and review happen before the merge; D1 changes ship as rollback-safe
+# expand/contract migrations (the Migrations job in ci.yml). Pull requests preview in
+# preview.yml instead of a shared staging deploy.
+on:
+  push:
+    branches:
+      - main
+  # Redeploys main after a variable or secret change. Roll back a bad deploy with a
+  # revert merge, or with `wrangler rollback` (docs/operations/03_release.md#recovering).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: none
+
+concurrency:
+  group: workers-production
+  cancel-in-progress: false
+
+jobs:
+  deploy_production:
+    name: Deploy production Workers
+    # A manual run from another branch would deploy that branch to production.
+    if: github.repository == 'TogetherWeOwn/orvyn' && github.ref == 'refs/heads/main'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: write
+    environment:
+      name: production
+    env:
+      RELEASE_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      # Reads the cache the CI Build job saves on main, so the Wasm build starts warm.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
+          save-if: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Restore worker-build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-0.9.0
+
+      - name: Install worker-build
+        run: |
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
+          echo "$tool_root/bin" >> "$GITHUB_PATH"
+
+      - name: Build Workers
+        run: bash .github/scripts/build-workers.sh
+
+      - name: Deploy to production
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_S3_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+          R2_S3_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+          WEB_ANALYTICS_SITE_TOKEN: ${{ secrets.WEB_ANALYTICS_SITE_TOKEN }}
+        run: bash .github/scripts/deploy-workers.sh production "$RELEASE_SHA"
+
+      - name: Alert on failure
+        if: failure() || cancelled()
+        env:
+          OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
+        run: bash .github/scripts/alert.sh "Production deploy failed"
+
+      - name: Publish production deploy commit status
+        if: always()
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          JOB_STATUS: ${{ job.status }}
+        with:
+          script: |
+            const succeeded = process.env.JOB_STATUS === "success";
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state: succeeded ? "success" : process.env.JOB_STATUS === "failure" ? "failure" : "error",
+              context: "deploy / production",
+              description: succeeded ? "Production deploy completed." : "Production deploy did not complete.",
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
