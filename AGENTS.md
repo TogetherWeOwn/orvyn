@@ -10,7 +10,6 @@ Orvyn is a private, pure-Rust Usenet download service on Cloudflare Workers: fou
 - **Standalone.** Orvyn shares no code, bindings or databases with other projects; anything that connects to it uses its generic API or webhooks.
 - **Fast and cheap.** Pure Rust on wasm32 with SIMD; a cost improvement that is worth doing is done now.
 - **Measured.** Requests carry an `x-request-id`, and telemetry records counts, never content or credentials.
-- TODO(owner): confirm the order of these priorities.
 
 ## A note from Ricky
 

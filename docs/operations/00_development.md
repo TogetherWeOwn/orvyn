@@ -46,4 +46,15 @@ Cloud test D1 is never a load-test bench: seed at most 5,000 rows per disposable
 
 ## Test sites
 
-Test sites live on workers.dev only. Every resource of a site is named `ts-<project>-<key>`, where `<key>` is `pr<N>` or a lowercase alphanumeric row slug. `test-site-sweep.yml` runs hourly on the operations host and deletes a key when its pull request closes, after 24 idle hours, or 72 hours after creation. A test site with a custom domain is detached and deleted, and the run fails. TODO(owner): document how a test site is created now that the old agent tooling is gone.
+Test sites live on workers.dev only. Every resource of a site is named `ts-<project>-<key>`, where `<key>` is `pr<N>` or a lowercase alphanumeric row slug. `test-site-sweep.yml` runs hourly on the operations host and deletes a key when its pull request closes, after 24 idle hours, or 72 hours after creation. A test site with a custom domain is detached and deleted, and the run fails. No workflow creates test sites; an agent or the operator creates one by hand when a change needs a real Cloudflare run (local `wrangler dev` covers everything else).
+
+To create one, with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set:
+
+1. Pick the prefix `P=ts-orvyn-<key>`, with `<key>` as `pr<N>` for a pull request.
+2. Build the bundles with `bash .github/scripts/build-workers.sh`.
+3. Copy `workers/control/wrangler.toml`, `workers/control/wrangler.articles.toml`, `workers/par2-repair/wrangler.toml` and `workers/egress/wrangler.toml` to a scratch folder outside the repository. In the copies, rename every Worker, D1 database, R2 bucket and Workflow to start with `$P` (for example `$P`, `$P-articles`, `$P-par2`, `$P-egress`, `$P-db`, `$P-staging`, `$P-completed`, `$P-download`), point service bindings and `script_name` at the renamed Workers, and set `workers_dev = true`, `routes = []` and `preview_urls = false`. Never add a custom domain.
+4. Create the database and buckets (`wrangler d1 create $P-db`, `wrangler r2 bucket create $P-staging`, `wrangler r2 bucket create $P-completed`) and put the new database ID in the control copy.
+5. Deploy in the order `deploy-workers.sh` uses: `wrangler d1 migrations apply DB --remote` with the control copy, then the articles, par2 and egress Workers, then the control Worker. Set fixture-only `API_KEY` and `CONFIG_KEY` secrets with `wrangler secret put`; never reuse production values.
+6. Seed with synthetic data only (at most 5,000 rows, as above).
+
+Delete the site when you are done with `python3 .github/scripts/test_site_sweep.py --project orvyn --only <key> --apply`; the hourly sweep removes anything left behind.

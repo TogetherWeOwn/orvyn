@@ -12,12 +12,12 @@ in their area.
 
 ## The model in one paragraph
 
-Orvyn trusts the operator behind Cloudflare Access, the API key in `API_KEY`, the Cloudflare account and the GitHub environment secrets. The dashboard, its assets and the API check Access's signed assertion, and API routes also need the API key. Missing or partial Access settings deny every request outside local development. Articles, par2 and egress answer only service bindings. Provider and destination credentials are encrypted with `CONFIG_KEY` and never leave the Worker in a response. Logs redact query strings and keep invocation logs off. TODO(owner): what is out of scope (for example the content of NZBs users submit, or the news providers' own terms).
+Orvyn trusts the operator behind Cloudflare Access, the API key in `API_KEY`, the Cloudflare account and the GitHub environment secrets. The dashboard, its assets and the API check Access's signed assertion, and API routes also need the API key. Missing or partial Access settings deny every request outside local development. Articles, par2 and egress answer only service bindings. Provider and destination credentials are encrypted with `CONFIG_KEY` and never leave the Worker in a response. Logs redact query strings and keep invocation logs off. Out of scope: the content of NZBs and files users submit, the news providers' own terms and availability, and the Cloudflare platform itself.
 
 
 ## How to audit and triage
 
-- Name the precondition first: anonymous caller, an Access identity without the API key, an API client with the key, or the operator. TODO(owner): confirm the actor list.
+- Name the precondition first: anonymous caller, an Access identity without the API key, an API client with the key, or the operator.
 - Read tests and comments beside the code before calling a behaviour a defect.
   They show author intent and are evidence, not a decision: a test can pin a
   behaviour nobody chose, and a comment can be stale. Only this file and the

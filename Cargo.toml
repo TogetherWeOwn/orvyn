@@ -73,9 +73,8 @@ opt-level = 3
 opt-level = "s"
 
 # Blueprint lints, added to the existing workspace manifest. They apply to a crate only once it
-# opts in with `[lints] workspace = true`. TODO(owner): opt the crates and Workers in after
-# fixing what the new lints report (unwrap_used, print_stdout and friends are warnings that
-# `-D warnings` in CI turns into errors).
+# opts in with `[lints] workspace = true`. crates/core, workers/egress and workers/par2-repair
+# are opted in; the rest follow one crate at a time as their warnings are fixed (https://github.com/TogetherWeOwn/orvyn/issues/302).
 [workspace.lints.rust]
 unsafe_code = "warn"
 
