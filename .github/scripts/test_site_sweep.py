@@ -21,6 +21,9 @@ A key is deleted when ANY of:
 A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
 is detached, the site deleted, and the run exits 2 so it shows red.
 
+--only KEY --force deletes that one site at once (preview-cleanup.yml uses it when a
+pull request's preview label is removed).
+
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
 GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
 first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
@@ -141,11 +144,14 @@ def pr_state(repo, number, token, http=http):
         return None
     return "merged" if body.get("merged_at") else body.get("state")
 
-def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
+def decide(groups, now, idle_h, max_h, pr_lookup, only=None, force=False):
     """groups: key -> items. Returns key -> reason for keys to delete."""
     out = {}
     for key, items in groups.items():
         if only and key != only and not any(i["name"] == only for i in items):
+            continue
+        if force and only:
+            out[key] = "requested"
             continue
         times_c = [i["created"] for i in items if i["created"]]
         times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
@@ -198,6 +204,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap.add_argument("--idle-hours", type=float, default=24)
     ap.add_argument("--max-hours", type=float, default=72)
     ap.add_argument("--only", help="limit to one site key or resource name")
+    ap.add_argument("--force", action="store_true", help="with --only, delete that site now whatever its PR state or age")
     a = ap.parse_args(argv)
     if not re.fullmatch(r"[a-z0-9]{2,20}", a.project):
         raise SystemExit("project must be 2-20 lower-case letters/digits")
@@ -219,7 +226,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     groups = {}
     for i in items:
         groups.setdefault(site_key(i["name"], prefix), []).append(i)
-    doomed = decide(groups, now, a.idle_hours, a.max_hours, pr_lookup, a.only)
+    doomed = decide(groups, now, a.idle_hours, a.max_hours, pr_lookup, a.only, a.force)
     for key in sorted(groups):
         print(f"{key}: {len(groups[key])} resources, " + (f"DELETE ({doomed[key]})" if key in doomed else "keep"))
     deleted = failed = 0

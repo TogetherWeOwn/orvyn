@@ -1,0 +1,138 @@
+name: Deploy preview
+
+# Labeling a same-repository PR `preview` deploys it as test site `ts-orvyn-pr<N>` on
+# workers.dev (D1, R2 and the four Workers of its own), and every later push to the PR
+# redeploys it. This job runs the PR's own code with account credentials, which is why
+# only the label, set by someone with write access, starts it. Teardown is in
+# preview-cleanup.yml and never runs PR code.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  deploy_preview:
+    name: Deploy preview
+    # Same-repo PRs only: fork PRs do not receive the credentials. On `labeled` events,
+    # only the preview label itself triggers a deploy.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'preview') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'preview')
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    # Holds the non-production Cloudflare credentials; the sweep job uses it too.
+    environment:
+      name: staging
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Confirm the PR is still open and labeled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels \
+            --jq 'if .state == "OPEN" and any(.labels[]; .name == "preview") then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is no longer open with preview; not deploying." >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
+          save-if: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Restore worker-build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-0.9.0
+
+      - name: Install worker-build
+        run: |
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
+          echo "$tool_root/bin" >> "$GITHUB_PATH"
+
+      - name: Build Workers
+        run: bash .github/scripts/build-workers.sh
+
+      - id: deploy
+        name: Deploy preview site
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
+          # Optional: an Access application on the site; without them control denies requests.
+          PREVIEW_CF_ACCESS_TEAM_DOMAIN: ${{ vars.PREVIEW_CF_ACCESS_TEAM_DOMAIN }}
+          PREVIEW_CF_ACCESS_AUD: ${{ vars.PREVIEW_CF_ACCESS_AUD }}
+        run: bash .github/scripts/deploy-preview.sh "${{ github.event.pull_request.number }}" "${{ github.event.pull_request.head.sha }}"
+
+      - name: Comment preview URL
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const marker = "<!-- preview-deploy -->";
+            const body = [
+              marker,
+              "### Preview",
+              "",
+              `${process.env.PREVIEW_URL}/downloads/ (for ${process.env.HEAD_SHA.slice(0, 7)})`,
+              "",
+              "A test site with synthetic data and its own D1 and R2. It is deleted when the `preview` label is removed or the PR closes.",
+            ].join("\n");
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              per_page: 100,
+            });
+            const existing = comments.find((comment) => comment.body?.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                body,
+              });
+            }

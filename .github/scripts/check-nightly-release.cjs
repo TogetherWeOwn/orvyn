@@ -84,7 +84,37 @@ async function findLatestNightly({ github, context, isSettled = () => false }) {
   return latest;
 }
 
-async function shouldReleaseNightly({ github, context, core, now = Date.now() }) {
+// The status deploy-production.yml posts on every commit it deploys.
+const LIVE_STATUS_CONTEXT = "deploy / production";
+const LIVE_SEARCH_DEPTH = 30;
+
+// The live commit is the newest default-branch commit whose latest `deploy / production`
+// status succeeded. A newer commit whose deploy failed or is still running is not live yet.
+async function resolveLiveCommit({ github, context, core }) {
+  const { data: commits } = await github.rest.repos.listCommits({
+    ...context.repo,
+    sha: repositoryDefaultBranch(context),
+    per_page: LIVE_SEARCH_DEPTH,
+  });
+  for (const { sha } of commits) {
+    const { data: statuses } = await github.rest.repos.listCommitStatusesForRef({
+      ...context.repo,
+      ref: sha,
+      per_page: 100,
+    });
+    // Newest first, so the first match is the commit's latest deploy result.
+    const deploy = statuses.find((status) => status.context === LIVE_STATUS_CONTEXT);
+    if (deploy?.state === "success") {
+      core.info(`Production is live on ${sha}.`);
+      return sha;
+    }
+  }
+  throw new Error(
+    `None of the last ${LIVE_SEARCH_DEPTH} commits on the default branch has a successful "${LIVE_STATUS_CONTEXT}" status.`,
+  );
+}
+
+async function shouldReleaseNightly({ github, context, core, sha = context.sha, now = Date.now() }) {
   const isInGap = (release) => now - Date.parse(release.publishedAt) < MINIMUM_RELEASE_GAP_MS;
   // Any nightly inside the gap means the newest one is too, so stop reading.
   const lastNightly = await findLatestNightly({ github, context, isSettled: isInGap });
@@ -102,7 +132,7 @@ async function shouldReleaseNightly({ github, context, core, now = Date.now() })
 
   const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
     ...context.repo,
-    basehead: `${tag}...${context.sha}`,
+    basehead: `${tag}...${sha}`,
     per_page: 1,
   });
   if (comparison.status !== "ahead") {
@@ -137,6 +167,7 @@ module.exports = {
   assertCommitOnDefaultBranch,
   assertReleaseSource,
   isNightlyTag,
+  resolveLiveCommit,
   shouldReleaseNightly,
   resolveLatestNightlyCommit,
 };

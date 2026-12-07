@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
-# Deploys the four Workers built by build-workers.sh to staging (a nightly) or production
-# (a stable release). Adapted from the pre-blueprint .github/workflows/ops/deploy.sh: same
-# Wrangler, same order (D1 migrations, then the service-only Workers, then the public control
-# Worker), same version tag check. The production-authorized tag and the
-# PRODUCTION_RELEASE_SHA/DIGEST variables are gone: the release train only promotes the commit
-# the latest nightly already ran on staging, and the `production` environment gates the job.
+# Deploys the four Workers built by build-workers.sh to production. deploy-production.yml runs
+# it on every merge to main. Order: D1 migrations, then the service-only Workers, then the
+# public control Worker; each version is tagged with the commit SHA and checked.
 #
-# Usage: deploy-workers.sh staging|production <sha>
+# Usage: deploy-workers.sh production <sha>
 set -euo pipefail
 # Credentials are expanded below; never trace them.
 { set +x; } 2>/dev/null
 
-target=${1:?Expected staging or production}
+target=${1:?Expected production}
 sha=${2:?Expected the release commit SHA}
 case "$target" in
-  staging) env_args=(--env staging) ;;
   production) env_args=() ;;
   *) echo "Unknown target $target" >&2; exit 2 ;;
 esac
@@ -23,7 +19,7 @@ esac
 : "${CLOUDFLARE_API_TOKEN:?Configure the Cloudflare API token}"
 : "${R2_S3_ACCESS_KEY_ID:?Configure the R2 S3 access key for composed publication}"
 : "${R2_S3_SECRET_ACCESS_KEY:?Configure the R2 S3 secret key for composed publication}"
-if [[ "$target" == production && ! ${WEB_ANALYTICS_SITE_TOKEN:-} =~ ^[[:xdigit:]]{32}$ ]]; then
+if [[ ! ${WEB_ANALYTICS_SITE_TOKEN:-} =~ ^[[:xdigit:]]{32}$ ]]; then
   echo "::error::Configure the production Web Analytics site token"
   exit 1
 fi
@@ -80,9 +76,6 @@ for config in "${configs[@]}"; do
   extra=()
   if [[ $config == "$control" ]]; then
     extra=(--secrets-file "$secrets")
-    if [[ "$target" == staging && -n "${STAGING_HOST:-}" ]]; then
-      extra+=(--domains "$STAGING_HOST")
-    fi
   fi
   "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --keep-vars "${extra[@]}" --tag "$sha" --message "$run_url"
   version=$("${wrangler[@]}" deployments status --config "$config" "${env_args[@]}" --json |

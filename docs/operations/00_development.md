@@ -25,6 +25,8 @@ CI runs the same commands (`.github/workflows/ci.yml`):
 | `bash .github/scripts/build-workers.sh` | builds the four Workers and checks the raw Wasm size budgets; `workers/wasm-rustflags.sh` remaps the crate registry path so sizes match on every machine |
 | `bash ops/workerd-smoke.sh --built` | runs the built Workers in workerd against stubbed endpoints |
 | `python3 -m unittest discover -s tools` and `PYTHONPATH=.github/scripts python3 -m unittest discover -s .github/scripts/tests` | the operator and test-site scripts |
+| `node --test .github/scripts/*.test.cjs` | the release, workflow-safety and migration scripts |
+| `node .github/scripts/check-migrations.cjs <base-sha>` | a pull request's D1 migrations are rollback-safe ([release runbook](./03_release.md#migrations)); CI runs it as the `Migrations` job |
 | `gitleaks dir --redact .` | no committed secrets |
 
 The wasm unit tests of `nzb-transport`, `nzb-storage`, `nzb-par2` and `nzb-unpack` run with `wasm-bindgen-test-runner` (see the Test job in `ci.yml`).
@@ -46,15 +48,16 @@ Cloud test D1 is never a load-test bench: seed at most 5,000 rows per disposable
 
 ## Test sites
 
-Test sites live on workers.dev only. Every resource of a site is named `ts-<project>-<key>`, where `<key>` is `pr<N>` or a lowercase alphanumeric row slug. `test-site-sweep.yml` runs hourly on the operations host and deletes a key when its pull request closes, after 24 idle hours, or 72 hours after creation. A test site with a custom domain is detached and deleted, and the run fails. No workflow creates test sites; an agent or the operator creates one by hand when a change needs a real Cloudflare run (local `wrangler dev` covers everything else).
+Test sites live on workers.dev only. Every resource of a site is named `ts-<project>-<key>`, where `<key>` is `pr<N>` or a lowercase alphanumeric row slug. `test-site-sweep.yml` runs hourly on the operations host and deletes a key when its pull request closes, after 24 idle hours, or 72 hours after creation. A test site with a custom domain is detached and deleted, and the run fails.
 
-To create one, with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set:
+**PR previews.** Label a same-repository PR `preview`. `preview.yml` builds the PR, creates `ts-orvyn-pr<N>` (a D1 database, two R2 buckets, a Workflow and the four Workers on workers.dev, from the `[env.staging]` blocks renamed by `.github/scripts/preview_config.py`) with `.github/scripts/deploy-preview.sh`, and comments the URL. Every push redeploys it over the same database and buckets. The site has random fixture `API_KEY` and `CONFIG_KEY` secrets, no cron, no composed publication and no custom domain; set your own with `wrangler secret put` against the generated configs when a check needs a known key. Removing the label or closing the PR runs `preview-cleanup.yml`, which deletes the site with `test_site_sweep.py --only ts-orvyn-pr<N> --force --apply`. Control denies requests until the repository variables `PREVIEW_CF_ACCESS_TEAM_DOMAIN` and `PREVIEW_CF_ACCESS_AUD` name an Access application for the site.
 
-1. Pick the prefix `P=ts-orvyn-<key>`, with `<key>` as `pr<N>` for a pull request.
+**By hand**, when a change needs a site that is not tied to a PR, with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set:
+
+1. Pick the prefix `P=ts-orvyn-<key>`, with `<key>` as a row slug.
 2. Build the bundles with `bash .github/scripts/build-workers.sh`.
-3. Copy `workers/control/wrangler.toml`, `workers/control/wrangler.articles.toml`, `workers/par2-repair/wrangler.toml` and `workers/egress/wrangler.toml` to a scratch folder outside the repository. In the copies, rename every Worker, D1 database, R2 bucket and Workflow to start with `$P` (for example `$P`, `$P-articles`, `$P-par2`, `$P-egress`, `$P-db`, `$P-staging`, `$P-completed`, `$P-download`), point service bindings and `script_name` at the renamed Workers, and set `workers_dev = true`, `routes = []` and `preview_urls = false`. Never add a custom domain.
-4. Create the database and buckets (`wrangler d1 create $P-db`, `wrangler r2 bucket create $P-staging`, `wrangler r2 bucket create $P-completed`) and put the new database ID in the control copy.
-5. Deploy in the order `deploy-workers.sh` uses: `wrangler d1 migrations apply DB --remote` with the control copy, then the articles, par2 and egress Workers, then the control Worker. Set fixture-only `API_KEY` and `CONFIG_KEY` secrets with `wrangler secret put`; never reuse production values.
-6. Seed with synthetic data only (at most 5,000 rows, as above).
+3. Create the database and buckets (`wrangler d1 create $P-db`, `wrangler r2 bucket create $P-input`, `wrangler r2 bucket create $P-output`), then write the configs with `python3 .github/scripts/preview_config.py --key <key> --database-id <uuid>`. They land next to the originals as `wrangler.preview*.toml` and are git-ignored.
+4. Deploy in the order `deploy-workers.sh` uses, with `--env staging`: `wrangler d1 migrations apply DB --remote` on the control config, then the articles, par2 and egress Workers, then control. Set fixture-only `API_KEY` and `CONFIG_KEY` secrets with `wrangler secret put`; never reuse production values.
+5. Seed with synthetic data only (at most 5,000 rows, as above).
 
-Delete the site when you are done with `python3 .github/scripts/test_site_sweep.py --project orvyn --only <key> --apply`; the hourly sweep removes anything left behind.
+Delete a site when you are done with `python3 .github/scripts/test_site_sweep.py --project orvyn --only ts-orvyn-<key> --force --apply`; the hourly sweep removes anything left behind.

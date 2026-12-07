@@ -74,6 +74,10 @@ days with no activity, it is closed.
 Vouched contributors in [.github/VOUCHED.td](.github/VOUCHED.td) are exempt from this rule and from
 the open PR limit. The [feature PR limit](#vouched-features) still applies to them.
 
+## What a merge does
+
+Merging to `main` deploys production automatically, with no approval step, so a PR is merged only when its `Check` is green. Label a PR `preview` to get a test site of its own before merging. A database change ships as a rollback-safe expand/contract migration: the `Migrations` check fails a PR that drops or renames something the live code still uses. See the [release runbook](docs/operations/03_release.md).
+
 ## Bans
 
 - If we decide that you spam us with automation, you will be banned.

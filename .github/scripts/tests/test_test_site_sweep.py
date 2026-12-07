@@ -91,6 +91,18 @@ class T(unittest.TestCase):
         run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed", 2: "closed"})
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
 
+class Force(unittest.TestCase):
+    def test_force_deletes_the_named_open_pr_site_only(self):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr7-api", "created_on": iso(1), "modified_on": iso(1)},
+                             {"id": "ts-sonari-pr8-api", "created_on": iso(1), "modified_on": iso(1)}])
+        rc, _ = run(cf, "--apply", "--only", "ts-sonari-pr7", "--force")
+        self.assertEqual(rc, 0)
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr7-api?force=true"])
+    def test_force_without_only_changes_nothing(self):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr7-api", "created_on": iso(1), "modified_on": iso(1)}])
+        run(cf, "--apply", "--force")
+        self.assertEqual(cf.deleted, [])
+
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-sonari-cache-kv", "id": "k1"}])

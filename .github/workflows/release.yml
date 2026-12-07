@@ -1,12 +1,10 @@
 name: Release
 
-# Orvyn product overlay (templates/product/orvyn/.github/workflows/release.yml.tmpl): the
-# blueprint release_service workflow with Orvyn's Worker deploy. Both deploy jobs build the
-# four Worker bundles with .github/scripts/build-workers.sh (the same size budgets CI enforces)
-# and deploy them with .github/scripts/deploy-workers.sh (D1 migrations, then the service-only
-# Workers, then control), adapted from the pre-blueprint .github/workflows/ops/deploy.sh.
-# A nightly deploys staging; stable deploys the latest nightly's commit to production.
-# Secrets live in step env only.
+# Version tags for what is live. Every merge to main already deploys production
+# (deploy-production.yml); this workflow never deploys. A nightly tags the newest main
+# commit whose `deploy / production` status succeeded, a stable release tags that same live
+# commit with the next version, and each publishes the GitHub release. A pushed v* tag
+# publishes its release the same way. Nothing here gates a deploy.
 
 on:
   push:
@@ -50,10 +48,9 @@ permissions:
   id-token: none
 
 jobs:
-  # Picks the commit every later job builds. Nightlies and tag pushes build the
-  # triggering commit. Manual stable releases build the commit of the latest
-  # published nightly, so stable only ever ships a build that nightly users
-  # have already run. Scheduled runs also decide here whether a nightly is due.
+  # Picks the commit the release tags. Nightlies and manual stable releases tag the
+  # live commit, the newest main commit with a successful `deploy / production` status.
+  # Tag pushes tag their own commit. Scheduled runs also decide here whether a nightly is due.
   # The PAUSE_NIGHTLY repository variable skips scheduled runs only; every later
   # job needs this one, so a skip here skips the whole run.
   resolve_commit:
@@ -76,6 +73,7 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           DISPATCH_CHANNEL: ${{ inputs.channel }}
+          DISPATCH_VERSION: ${{ inputs.version }}
         with:
           # Every call here is a read; retry GitHub's transient 5xx and dropped connections.
           retries: 3
@@ -83,6 +81,7 @@ jobs:
             const {
               assertCommitOnDefaultBranch,
               assertReleaseSource,
+              resolveLiveCommit,
               shouldReleaseNightly,
               resolveLatestNightlyCommit,
             } = require('./.github/scripts/check-nightly-release.cjs');
@@ -97,14 +96,19 @@ jobs:
             await assertReleaseSource({ github, context, releaseChannel });
 
             if (context.eventName === 'schedule') {
-              core.setOutput('has_changes', await shouldReleaseNightly({ github, context, core }));
-              core.setOutput('ref', context.sha);
-            } else if (context.eventName === 'workflow_dispatch' && dispatchChannel === 'stable') {
-              const { tag, sha, version } = await resolveLatestNightlyCommit({ github, context, core });
-              await assertCommitOnDefaultBranch({ github, context, sha });
-              core.notice(`Stable release builds ${sha}, the commit shipped by ${tag}.`);
+              const sha = await resolveLiveCommit({ github, context, core });
+              core.setOutput('has_changes', await shouldReleaseNightly({ github, context, core, sha }));
               core.setOutput('ref', sha);
-              core.setOutput('nightly_version', version);
+            } else if (context.eventName === 'workflow_dispatch' && dispatchChannel === 'stable') {
+              const sha = await resolveLiveCommit({ github, context, core });
+              core.notice(`Stable release tags ${sha}, the commit live in production.`);
+              core.setOutput('ref', sha);
+              if (!process.env.DISPATCH_VERSION) {
+                const { version } = await resolveLatestNightlyCommit({ github, context, core });
+                core.setOutput('nightly_version', version);
+              }
+            } else if (context.eventName === 'workflow_dispatch' && dispatchChannel === 'nightly') {
+              core.setOutput('ref', await resolveLiveCommit({ github, context, core }));
             } else {
               core.setOutput('ref', context.sha);
             }
@@ -208,196 +212,12 @@ jobs:
             --current-tag "${{ steps.release_meta.outputs.tag }}" \
             --github-output
 
-  quality:
-    name: Release quality checks
-    needs: [preflight]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  # Keep tests on their own runner, running the same commands as CI (test in
-  # ci.yml). Keep the two in sync.
-  test:
-    name: Release tests
-    needs: [preflight]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 40
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Test
-        run: |
-          cargo test --workspace --locked
-
-
-  # A nightly is the staging deploy of the triggering commit. The tag and the GitHub
-  # prerelease below exist only after this job succeeds, so a failed deploy leaves
-  # no orphaned tag. Staging uses the [env.staging] blocks of all four Wrangler configs.
-  deploy_staging:
-    name: Deploy to staging
-    needs: [preflight, quality, test]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 45
-    environment: staging
-    permissions:
-      contents: read
-    env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
-      RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
-      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-      RELEASE_CHANNEL: ${{ needs.preflight.outputs.release_channel }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-          persist-credentials: false
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: false
-
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-
-      - name: Install worker-build
-        run: |
-          tool_root=$(mktemp -d "$RUNNER_TEMP/worker-build.XXXXXX")
-          cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
-          echo "$tool_root/bin" >> "$GITHUB_PATH"
-
-      - name: Build Workers
-        run: bash .github/scripts/build-workers.sh
-
-      - name: Deploy to staging
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          R2_S3_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
-          R2_S3_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
-          # Optional: an Access-protected custom domain for staging control.
-          STAGING_HOST: ${{ vars.STAGING_HOST }}
-        run: bash .github/scripts/deploy-workers.sh staging "$RELEASE_SHA"
-
-      - name: Alert on failure
-        if: failure() || cancelled()
-        env:
-          OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
-        run: bash .github/scripts/alert.sh "Nightly deploy to staging failed"
-
-  # A stable release deploys the exact commit of the latest published nightly (see
-  # resolve_commit), so production never runs a commit that did not run on staging.
-  # The `production` environment admits only main and v* tags; give it required
-  # reviewers so a person approves every production deploy.
-  deploy_production:
-    name: Deploy to production
-    needs: [preflight, quality, test]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'stable' }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 45
-    environment: production
-    permissions:
-      contents: read
-    env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
-      RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
-      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-      RELEASE_CHANNEL: ${{ needs.preflight.outputs.release_channel }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-          persist-credentials: false
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: false
-
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-
-      - name: Install worker-build
-        run: |
-          tool_root=$(mktemp -d "$RUNNER_TEMP/worker-build.XXXXXX")
-          cargo install --locked --debug worker-build --version 0.9.0 --root "$tool_root"
-          echo "$tool_root/bin" >> "$GITHUB_PATH"
-
-      - name: Build Workers
-        run: bash .github/scripts/build-workers.sh
-
-      - name: Deploy to production
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          R2_S3_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
-          R2_S3_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
-          WEB_ANALYTICS_SITE_TOKEN: ${{ secrets.WEB_ANALYTICS_SITE_TOKEN }}
-        run: bash .github/scripts/deploy-workers.sh production "$RELEASE_SHA"
-
-      - name: Alert on failure
-        if: failure() || cancelled()
-        env:
-          OPS_ALERT_WEBHOOK: ${{ secrets.OPS_ALERT_WEBHOOK }}
-        run: bash .github/scripts/alert.sh "Stable deploy to production failed"
-
-  # Tags and publishes the release record last, after the deploy it describes.
+  # Tags and publishes the release record for the live commit.
   # A service has no assets; the release is the tag and its notes.
   release:
     name: Publish GitHub Release
-    needs: [preflight, quality, test, deploy_staging, deploy_production]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && (needs.deploy_staging.result == 'success' || needs.deploy_staging.result == 'skipped') && (needs.deploy_production.result == 'success' || needs.deploy_production.result == 'skipped') }}
+    needs: [preflight]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
