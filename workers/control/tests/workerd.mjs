@@ -9,11 +9,12 @@ import { crc32, gzipSync } from "node:zlib";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
+import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "step-stats", "extracted-scopes"].includes(shard)) {
+if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -762,6 +763,7 @@ const nestedReads = new Map();
 const publicationJournalProofs = new Map();
 const singlesPublishReads = new Map();
 const stageTrips = new Map();
+const publishClaimProofs = new Map();
 const catalogProofs = new Map();
 const catalogCancel = { waiting: 0, release: Promise.withResolvers() };
 const egressProbes = [];
@@ -773,6 +775,13 @@ async function outbound(request) {
     const proofs = publicationJournalProofs.get(id) ?? [];
     proofs.push(await request.json());
     publicationJournalProofs.set(id, proofs);
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "publish-claim-proof.example.net") {
+    const id = url.pathname.slice(1);
+    const proofs = publishClaimProofs.get(id) ?? [];
+    proofs.push(await request.json());
+    publishClaimProofs.set(id, proofs);
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "catalog-proof.example.net") {
@@ -1144,6 +1153,7 @@ const stageJournalFixture = "Stage journal fixture";
 const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane as Lane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
 import { publicationJournalFixture } from "./tests/publication-journal-fixture.mjs";
+import { publishClaimFixture } from "./tests/publish-claim-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
@@ -1418,6 +1428,14 @@ export class DownloadPipeline extends Pipeline {
         }));
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
+    const claimMode = /^Publish claim (paired|retry|category|rename|cancel|failed|s3|plain)(?: |$)/.exec(jobName)?.[1];
+    if (claimMode) {
+      const fixture = publishClaimFixture(this.env, event.payload, claimMode, (proof) =>
+        fetch("https://publish-claim-proof.example.net/" + event.payload, {
+          method: "POST", body: JSON.stringify(proof),
+        }));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
     if (catalogMode) {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
@@ -1647,6 +1665,8 @@ const controlModules = [
     contents: await read(root, "tests/archive-catalog-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/publication-journal-fixture.mjs", root)),
     contents: await read(root, "tests/publication-journal-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/publish-claim-fixture.mjs", root)),
+    contents: await read(root, "tests/publish-claim-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/sfv-manifest-fixture.mjs", root)),
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/extracted-scopes-fixture.mjs", root)),
@@ -4928,6 +4948,11 @@ async function extractedScopeSmoke(bucket, staging, settings) {
   if (standalone) console.log(JSON.stringify({ files: members.length, batched, paged, outputs: actual }));
 }
 
+const publishClaim = (db, bucket, settings) => publishClaimSmoke({
+  add, finished, until, arr, parts, storedZip, db, bucket, final, proofs: publishClaimProofs, settings,
+  save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }), configKey, shard,
+});
+
 async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const settings = existingSettings ?? await fixtureSettings();
   const signingSecret = existingSettings
@@ -4939,6 +4964,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await parityNameSmoke(bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
   await extractedScopeSmoke(bucket, staging, settings);
+  await publishClaim(db, bucket, settings);
 
   // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
@@ -6253,6 +6279,7 @@ try {
   if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
   if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
+  if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
