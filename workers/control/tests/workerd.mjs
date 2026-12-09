@@ -413,6 +413,8 @@ const earlyArchive = Promise.withResolvers();
 const nextArchive = Promise.withResolvers();
 const earlyReads = [];
 const stagedHeads = [];
+// Progress-row reads and files touched by each serial download step of a pipeline.
+const checkpointReads = [];
 let releaseRecovery;
 let releasePublish;
 let releaseInterruptedPublish;
@@ -805,6 +807,10 @@ async function outbound(request) {
   }
   if (url.hostname === "staged-heads.example.net") {
     stagedHeads.push(await request.text());
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "checkpoint-reads.example.net") {
+    checkpointReads.push(await request.json());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "early-par2-reads.example.net") {
@@ -1465,6 +1471,9 @@ export class DownloadPipeline extends Pipeline {
         if (property === "prepare") return (sql) => {
           const journal = nested ?? singles;
           if (journal && sql.includes("SELECT object_key, upload_id FROM staging_uploads")) journal.opens += 1;
+          if (checkpointStep && sql.startsWith("SELECT") && sql.includes("job_file_progress.download_checkpoint")) {
+            checkpointStep.reads += 1;
+          }
           return target.prepare(sql);
         };
         const value = Reflect.get(target, property);
@@ -1473,6 +1482,7 @@ export class DownloadPipeline extends Pipeline {
     });
     let activeReads;
     let signatureProof;
+    let checkpointStep;
     let failSignatureRead = jobName === ${JSON.stringify(signatureRetry)};
     const trace = async (stepName, callback) => {
       const reads = [];
@@ -1559,12 +1569,17 @@ export class DownloadPipeline extends Pipeline {
       }
       if (!name.startsWith("download from file ")) return callback();
       downloadSteps += 1;
+      const sample = { reads: 0, files: 0 };
+      checkpointStep = sample;
       let result;
       try {
         result = await callback();
       } finally {
         downloadSteps -= 1;
+        checkpointStep = undefined;
       }
+      sample.files = (result?.committed?.length ?? 0) + (result?.open ? 1 : 0);
+      await fetch("https://checkpoint-reads.example.net/", { method: "POST", body: JSON.stringify(sample) });
       for (const { artifact } of result?.committed ?? []) {
         const mode = /^sfvproof-([a-z]+)-.*[.]bin$/.exec(artifact.name)?.[1];
         if (!mode) continue;
@@ -1650,7 +1665,7 @@ export class DownloadPipeline extends Pipeline {
       get(target, property) {
         if (property === "STAGING") return downloadStaging;
         if (property === "DB") {
-          return ["NZB wrapper", ${JSON.stringify(singlesPublish)}].includes(jobName) ? db : stageJournal(DB);
+          return ["NZB wrapper", ${JSON.stringify(singlesPublish)}].includes(jobName) ? db : stageJournal(db);
         }
         return Reflect.get(target, property);
       },
@@ -6282,6 +6297,12 @@ try {
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
+  assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
+    `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);
+  if (shard === "all" || shard === "queue") {
+    assert.ok(checkpointReads.some(({ reads, files }) => reads === 1 && files > 1),
+      `a serial download step covered several files: ${JSON.stringify(checkpointReads)}`);
+  }
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
   console.log(`workerd smoke passed (${shard})`);
 } finally {
