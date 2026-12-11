@@ -30,7 +30,6 @@ export class QueueCoordinator {
     });
   }
 
-  // The driver runs each tick explicitly.
   async alarm() {}
 
   bucket(target, name) {
@@ -75,7 +74,6 @@ export class QueueCoordinator {
     const finalPrefix = `${FAILED_PREFIX}${id}/`;
     const keys = Array.from({ length: count }, (_, i) => `${prefix}d0/${String(i).padStart(3, "0")}`);
     const finals = Array.from({ length: count }, (_, i) => `${finalPrefix}${String(i).padStart(3, "0")}`);
-    // Neighbors share the job's key prefix but belong to another job, or sit just past its staging prefix.
     const stagingNeighbors = [`_staging/${neighbor}-d0/keep`, `_staging/${id}0-d0/keep`];
     const finalNeighbor = `${FAILED_PREFIX}${neighbor}/keep`;
     const audit = async () => ({
@@ -97,7 +95,6 @@ export class QueueCoordinator {
         ]);
       }
       await Promise.all([...stagingNeighbors.map(key => staging.put(key, "keep")), completed.put(finalNeighbor, "keep")]);
-      // The first staged key also has an open multipart upload, which cleanup must abort on its own.
       if (count) multipart = await staging.createMultipartUpload(keys[0]);
       const rows = [];
       keys.forEach((key, i) => rows.push(db.prepare("INSERT INTO staging_uploads VALUES (?, ?, ?)")

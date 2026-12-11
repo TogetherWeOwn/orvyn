@@ -1,15 +1,11 @@
-// Counts the D1 statements a publication step issues to claim its destination and prefix
-// before the first destination byte, and injects the races and faults the claim must survive.
 const archiveSteps = /^(check paths and extract to destination 0|extract to destination \d+)$/;
 const firstStep = "check paths and extract to destination 0";
 const standaloneStep = "publish standalone files";
 const read = /^SELECT \* FROM jobs WHERE id = \?$/;
 const write = /^UPDATE jobs SET (publication_destination|output_prefix) /;
 const publishing = "UPDATE jobs SET phase = 'Publishing' WHERE id = ?";
-// begin_publication, which runs after the phase claim and before the claim of the destination.
 
 export const renamed = "Publish claim rename renamed";
-// A category no other fixture configures, so its directory is its own name.
 export const moved = "publish-claim-moved";
 export const failedPrefix = "/failed/publish-claim";
 
@@ -26,7 +22,6 @@ export function publishClaimFixture(env, id, mode, report) {
   let releaseCancel;
   let cancelled = false;
 
-  // A category or name change that lands after the phase claim and before publication.
   const inject = async () => {
     if (injected || trace?.name !== firstStep || trace.attempt !== 1) return;
     if (mode === "category") await DB.prepare("UPDATE jobs SET category = ? WHERE id = ?").bind(moved, id).run();
@@ -52,8 +47,6 @@ export function publishClaimFixture(env, id, mode, report) {
     if (normalized.startsWith(publishing)) {
       return { bind: (...args) => ({ run: async () => {
         if (mode === "cancel" && trace.name === firstStep && !cancelled) {
-          // Hold the step inside its phase, where the cancellation watch runs, until the
-          // watch sees the job cancelling.
           cancelled = true;
           const blocked = new Promise((resolve) => { releaseCancel = resolve; });
           await report({ waiting: true });
@@ -95,8 +88,6 @@ export function publishClaimFixture(env, id, mode, report) {
         return result;
       } finally {
         trace = undefined;
-        // The statements before the first destination byte are the claim; with no byte
-        // written, as on an external destination, every statement of the step counts.
         const before = (kind) => sample.statements.filter((entry) => entry.kind === kind && !entry.afterByte).length;
         const row = await DB.prepare("SELECT output_prefix, publication_destination IS NOT NULL AS recorded, category, name FROM jobs WHERE id = ?")
           .bind(id).first();

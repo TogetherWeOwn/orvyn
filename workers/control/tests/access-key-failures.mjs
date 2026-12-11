@@ -126,7 +126,6 @@ try {
   assert.equal(fetches, 5, "successful lookups and ordinary rejections use the warm cache");
   assert.equal(logs.filter((line) => line.includes(failureClass)).length, 4);
 
-  // The imported key is cached per key set, while every token is still fully checked.
   const imports = async () => (await (await mf.dispatchFetch("http://localhost/__imports")).json()).imports;
   const status = async (token) => (await mf.dispatchFetch("http://localhost/", {
     headers: { accept: "text/html", "cf-access-jwt-assertion": token },

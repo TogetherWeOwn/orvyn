@@ -26,8 +26,6 @@ export default {
   },
 };
 
-// Runs the real Wasm dictionary object. Requests it issues through its own environment are
-// counted here: one per shard request and one per STAGING class B read.
 export class DictionaryShard {
   constructor(state, env) {
     this.state = state;
@@ -81,7 +79,6 @@ export class DictionaryShard {
     const { pathname } = new URL(request.url);
     const storage = this.state.storage;
     if (pathname === "/__fixture/seed") {
-      // Runner state a real slice leaves behind: key-value rows, SQLite tables and a lifetime alarm.
       await storage.put("fixture", "state");
       storage.sql.exec("CREATE TABLE IF NOT EXISTS fixture_pages (page INTEGER PRIMARY KEY, body BLOB)");
       storage.sql.exec("INSERT OR REPLACE INTO fixture_pages VALUES (1, x'00')");
@@ -98,7 +95,6 @@ export class DictionaryShard {
     }
     this.trace = { shards: [], gets: [] };
     const response = await this.shard.fetch(request);
-    // Sharded dictionary requests are the same class, so a trace header needs no extra route.
     const headers = new Headers(response.headers);
     headers.set("x-fixture-trace", JSON.stringify(this.trace));
     return new Response(response.body, { status: response.status, headers });

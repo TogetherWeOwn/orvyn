@@ -71,7 +71,6 @@ export class QueueCoordinator {
     this.coordinator = new Coordinator(state, { ...env, DB: db, EGRESS: egress });
   }
 
-  // Only the driver advances the queue between checks.
   async alarm() {}
 
   async configure(path, filters) {

@@ -4,7 +4,6 @@ import { readdir, readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Mirrors the fixture's cases.
 const cases = {
   empty: { count: 0 },
   single: { count: 1 },
@@ -18,8 +17,6 @@ const FINAL_PAGE = 24;
 const pages = (count, size) => Array.from({ length: Math.ceil(count / size) },
   (_, page) => Math.min(size, count - page * size));
 
-// Runs the queue cleanup against workerd R2 and D1. "baseline" expects one delete call and one
-// journal statement per row; "candidate" expects one of each per page. Leftovers must match.
 export async function assertCleanupBatch(target, mode = "candidate", controlDir) {
   assert.ok(["baseline", "candidate"].includes(mode));
   const root = new URL("../", import.meta.url);
@@ -63,8 +60,6 @@ export async function assertCleanupBatch(target, mode = "candidate", controlDir)
       const staged = `_staging/${id}-d0/`;
       const published = `/failed/${id}/`;
 
-      // Per tick: delete calls and journal statements that touched this job's rows.
-      // The tick that hit the injected failure is checked by the interrupted audit instead.
       const work = ticks.filter(tick => !tick.failed).map(({ r2, d1 }) => {
         const calls = (bucket, prefix) => r2.filter(call => call.bucket === bucket && call.keys.some(k => k.startsWith(prefix)));
         const staging = calls("staging", staged);
@@ -85,7 +80,6 @@ export async function assertCleanupBatch(target, mode = "candidate", controlDir)
         }
       }
 
-      // Identical leftover audit in both modes.
       assert.deepEqual(audit, { journal: 0, finals: 0, staged: 0, published: 0,
         row: { state: "failed", cleanup: 0, finished: 1 } }, `${name} audit`);
       assert.deepEqual(neighbors, { staging: ["keep", "keep"], completed: "keep", journal: 2 }, `${name} neighbors`);
@@ -93,7 +87,6 @@ export async function assertCleanupBatch(target, mode = "candidate", controlDir)
       if (failDelete) {
         assert.ok(interrupted, `${name} delete failure`);
         assert.deepEqual(interrupted.row, { state: "failed", cleanup: 1, finished: 0 }, name);
-        // A failed batch delete keeps the whole page journaled and staged for the retry.
         if (mode === "candidate") {
           assert.deepEqual({ ...interrupted, row: undefined },
             { journal: count, finals: count, staged: count, published: count, row: undefined }, name);

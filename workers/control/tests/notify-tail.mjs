@@ -1,4 +1,3 @@
-// Run after building Control: node workers/control/tests/notify-tail.mjs <wrangler-bin> [baseline|candidate] [build-dir]
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readdir, readFile, realpath } from "node:fs/promises";
@@ -28,7 +27,6 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   }],
 }));
 
-// Label each round trip by the statements it carried, so the proof does not depend on SQL spelling.
 const labels = [
   ["claim", /^UPDATE service_notifications SET next_attempt = unixepoch\(\) \+ 30/],
   ["sealed", /^SELECT sealed FROM configuration WHERE id = 1$/],
@@ -43,7 +41,6 @@ const label = (trip) => {
   });
   return `${kind}:${names.join("+")}`;
 };
-// Keep only the notification statements; other tick work is the same before and after.
 const notification = (trips) => trips.map(label).filter(trip => /^\w+:(claim|sealed|finalize|delay)(\+(claim|sealed|finalize|delay))*$/.test(trip));
 
 const cases = [

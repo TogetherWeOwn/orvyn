@@ -1,10 +1,5 @@
 import assert from "node:assert/strict";
 
-// Generate a separate entry next to a Control build with node orphan-delete.mjs --entry.
-// Bind a fresh migrated D1 database, STAGING bucket, SQLite QUEUE Durable Object,
-// and dedicated FIXTURE_KEY and CONFIG_KEY secrets. Deploy both arms on workers.dev
-// with previews and routes disabled. Run with FIXTURE_KEY in the environment:
-//   node orphan-delete.mjs <baseline-origin> <candidate-origin>
 const samples = 20;
 const delay = 100;
 const operations = ["head", "artifacts", "grabs"];
@@ -40,7 +35,6 @@ function fixtureEntry(Control, RustQueue, DurableObject) {
   }
 
   class QueueCoordinator extends DurableObject {
-    // Only the explicit reconciliation command should touch fixture data.
     async alarm() {}
 
     async fetch(request) {
@@ -142,8 +136,6 @@ function fixtureEntry(Control, RustQueue, DurableObject) {
             };
           },
         });
-        // The outer fixture key authenticates the request. Use the existing
-        // loopback development mode to call the real authenticated API route.
         const control = new Control(ctx, {
           ...env, QUEUE, API_KEY: env.FIXTURE_KEY, CF_ACCESS_DEV_BYPASS: "true",
         });

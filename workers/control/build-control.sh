@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Keep `set -e` active inside `$(...)`, so a failed download or checksum stops the build.
 shopt -s inherit_errexit
 
 cd "$(dirname "$0")"
-# simd128 plus the CARGO_HOME remap that keeps bundle sizes machine-independent.
 RUSTFLAGS=$(bash ../wasm-rustflags.sh)
 export RUSTFLAGS
 component=${1:-all}
@@ -15,9 +13,7 @@ esac
 
 # worker-build 0.9.0 reads one wasm-opt list for every `--profile <name>` (the
 # `custom` key in Cargo.toml), so the archive module cannot get its own list
-# through a profile. It is built with --no-opt and optimized below instead.
-# The archive module is the largest, and `-Oz --converge` took about 147 s on it
-# for 0.2% less size than one `-Oz` pass.
+# through a profile.
 binaryen=133
 archive_wasm_opt=(-Oz --strip-debug --enable-simd)
 # The features worker-build 0.9.0 appends to every wasm-opt run.
@@ -27,7 +23,6 @@ worker_build_features=(
   --enable-exception-handling
 )
 
-# Print the path of the binaryen wasm-opt that worker-build 0.9.0 pairs with.
 find_wasm_opt() {
   if [[ -n "${WASM_OPT_BIN:-}" ]] && command -v "$WASM_OPT_BIN" >/dev/null; then
     command -v "$WASM_OPT_BIN"
@@ -48,14 +43,11 @@ find_wasm_opt() {
   if [[ ! -x "$root/bin/wasm-opt" ]]; then
     local tmp
     tmp=$(mktemp -d)
-    # Runs in the `$(find_wasm_opt)` subshell, so this fires when the lookup ends.
     trap "rm -rf '$tmp'" EXIT
     curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
       --output "$tmp/binaryen.tar.gz" \
       "https://github.com/WebAssembly/binaryen/releases/download/version_$binaryen/binaryen-version_$binaryen-$target.tar.gz" || return 1
     echo "$sha256  $tmp/binaryen.tar.gz" | sha256sum --check --status || return 1
-    # Unpack outside the cache and move the finished file in, so the cache that
-    # worker-build also reads never holds a partial or unchecked binary.
     tar -xzf "$tmp/binaryen.tar.gz" --strip-components=2 -C "$tmp" "binaryen-version_$binaryen/bin/wasm-opt" || return 1
     mkdir -p "$root/bin" || return 1
     mv "$tmp/wasm-opt" "$root/bin/wasm-opt" || return 1

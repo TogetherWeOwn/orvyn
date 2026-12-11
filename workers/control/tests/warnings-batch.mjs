@@ -1,4 +1,3 @@
-// Run after building Control: node workers/control/tests/warnings-batch.mjs <wrangler-bin>
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { readdir, readFile, realpath } from "node:fs/promises";
@@ -63,7 +62,6 @@ try {
     const configReads = Number(response.headers.get("x-config-reads"));
     return { body: await response.json(), calls, configReads, queries: JSON.parse(response.headers.get("x-d1-queries")) };
   };
-  // System alerts carry the request time as their finish time.
   const shape = ({ alerts }) => alerts.map(({ finished, failure_ref, ...alert }) => {
     if (alert.state === "failed") assert.match(failure_ref, /^j-/);
     if (alert.category === "System") assert.ok(Math.abs(finished - now) < 120 || alert.id === "api-credentials");
@@ -102,25 +100,20 @@ try {
     assert.equal(result.configReads, 1, "configuration is read once");
   };
 
-  // Provider, quota and credential alerts with a dismissed job: sealed read, one batch, dismissal lookup.
   check(await get("/api/warnings"), [failed, providers, quota, credentials], 3);
-  // The compatible route reports the same names through the same reads.
   const compatible = await get("/api?mode=warnings&output=json&apikey=" + apiKey);
   assert.deepEqual(compatible.body, {
     warnings: ["failed fixture", "No enabled Usenet provider", "Download quota reached", "API credential rejected"],
   });
   assert.ok(compatible.calls <= 3 && compatible.configReads === 1);
 
-  // A disabled quota schedule drops the quota alert even though usage is fetched in the batch.
   await db.prepare("UPDATE queue_control SET quota_enabled = 0").run();
   check(await get("/api/warnings"), [failed, providers, credentials], 3);
   await db.prepare("UPDATE queue_control SET quota_enabled = 1").run();
 
-  // Dismissed system alerts drop out of the result.
   await db.prepare("INSERT INTO dismissed_warnings (id) VALUES (?), (?)").bind(quota.dismiss_id, credentials.dismiss_id).run();
   check(await get("/api/warnings"), [failed, providers], 3);
 
-  // A configured provider and a quota below its limit leave only the job alert, in a single batch.
   await setup({
     ...base, monthly_quota_bytes: 1_000_000,
     servers: [{ host: "news.example.net", port: 563, connections: 1, transport: { mode: "direct_tls" } }],
@@ -128,7 +121,6 @@ try {
   });
   check(await get("/api/warnings"), [failed], 2);
 
-  // Every optional warning off: configuration read plus one job query.
   await setup({ ...base, helpful_warnings: false, api_warnings: false, monthly_quota_bytes: 0 });
   check(await get("/api/warnings"), [failed], 2);
   console.log("Warnings read in at most three D1 calls with one configuration read");

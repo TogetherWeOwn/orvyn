@@ -4,8 +4,6 @@ import { readdir, readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Invoke with a Wrangler executable or an isolated fixture site's HTTPS URL.
-// For a sequential comparison, pass "baseline" and its built Control directory.
 const [target, mode, controlDir] = process.argv.slice(2);
 const root = new URL("../", import.meta.url);
 const remote = target.startsWith("https://");

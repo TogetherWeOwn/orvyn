@@ -1,6 +1,3 @@
-// Run after building Control: node workers/control/tests/rar5-cleanup-fanout.mjs <wrangler-bin>
-// RAR5_CLEANUP_MODE=baseline expects today's 33 requests everywhere; RAR5_CLEANUP_BUILD points at
-// another checkout's workers/control directory to measure its archive-build.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
@@ -12,7 +9,6 @@ const state = (localDictionary) => JSON.stringify({
   next: 0, progress: null, slots: null, upload: null, etags: [], tail: 0, finished: false,
   local_dictionary: localDictionary,
 });
-// Each case seeds the scope's journaled state, cleans it up, and may clean it up once more.
 const cases = {
   local: { state: state(true), local: true, repeat: { local: true } },
   "false-flag": { state: state(false) },
@@ -20,7 +16,6 @@ const cases = {
   corrupt: { state: state(true).slice(0, 40) },
   "no-flag": { state: JSON.stringify({ next: 0, etags: [], tail: 0, finished: false }) },
   "r2-error": { state: state(true), failGet: true },
-  // The journal deletes the state object after the first cleanup, so the retry cannot skip.
   "second-call": { state: state(true), local: true, repeat: { dropState: true } },
 };
 
@@ -69,14 +64,12 @@ export async function assertRar5CleanupFanout(target, mode = "candidate", contro
         const res = await post("/cleanup", job, scope);
         assert.equal(await res.text(), "", `${name} ${round} body`);
         const { shards, gets } = JSON.parse(res.headers.get("x-fixture-trace"));
-        // The runner itself is the one request every cleanup costs.
         const skipped = mode === "candidate" && local;
         const label = `${name} ${round}`;
         assert.deepEqual({ requests: 1 + shards.length, gets: gets.length }, skipped
           ? { requests: 1, gets: 1 }
           : { requests: 1 + SHARD_REQUESTS, gets: mode === "candidate" ? 1 : 0 }, label);
         if (mode === "candidate") assert.deepEqual(gets, [{ call: "get", key: stateKey }], `${label} read`);
-        // Fallback keeps the full discard: both slots of every shard in the job-owned namespace.
         if (!skipped) {
           assert.deepEqual(shards.map(shard => shard.method + " " + shard.path), Array(SHARD_REQUESTS).fill("DELETE /window"), label);
           assert.deepEqual(new Set(shards.map(shard => shard.name)).size, SHARD_REQUESTS, `${label} shards`);

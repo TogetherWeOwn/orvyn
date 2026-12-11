@@ -1,6 +1,3 @@
-// Generate signed inputs and a Workflow adapter for isolated Workers deployments.
-// Usage: node ts-join-reads.mjs <fixture-directory>
-// Compare receipts: node ts-join-reads.mjs <fixture-directory> <main.json> <candidate.json>
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -26,7 +23,7 @@ function cases() {
   const malformed = parts.slice();
   const [lastName, lastBytes] = malformed.at(-1);
   const damaged = Buffer.from(lastBytes);
-  damaged[packetBytes] = 0; // The second sync byte of the last part.
+  damaged[packetBytes] = 0;
   malformed[malformed.length - 1] = [lastName, damaged];
   const generic = [["joined.bin.001", Buffer.from("begin ")], ["joined.bin.002", Buffer.from("end")]];
   const spanning = [
@@ -44,8 +41,6 @@ function cases() {
   ];
 }
 
-// Serialized into the test site's entry module. Every intercepted operation
-// delegates to real R2. Only the cancellation case waits after opening an upload.
 function fixtureWorkflow(WorkflowEntrypoint) {
   return class extends WorkflowEntrypoint {
     async run(event, step) {

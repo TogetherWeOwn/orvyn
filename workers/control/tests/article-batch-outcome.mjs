@@ -1,9 +1,3 @@
-// Build the Articles Worker with GITHUB_SHA set to the revision under test.
-// prepare DIR writes an isolated Worker entry, a sealed D1 seed and fixture secrets.
-// probe URL DIR checks HTTP envelopes. verify TAIL_JSON DIR SHA [BUILD_SHA] checks Workers logs.
-// probe-counts URL DIR checks HTTP statuses. On a fresh Analytics Engine dataset,
-// run the operations guide's weighted query and its equivalent for worker_error,
-// then pass both JSON results to verify-counts COUNTS_JSON FAILURES_JSON.
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -20,8 +14,6 @@ const definitions = {
   clean: ["clean"],
 };
 
-// Stand-in for cloudflare:sockets at the fixture origin. The production NNTP
-// client still parses and pipelines the replies through the real Wasm module.
 function fixtureSocket(origin) {
   return function connect(address, options) {
     if (address.hostname !== origin.host || address.port !== 563 || options.secureTransport !== "on") {
@@ -56,7 +48,7 @@ function fixtureSocket(origin) {
           else if (authenticated && /^(BODY|STAT) /.test(line)) {
             const [verb, id] = line.split(" ");
             switch (origin.ids[id]) {
-              case "hold": break; // Hold the only connection until a disconnect command.
+              case "hold": break;
               case "missing": send("430 missing\r\n"); break;
               case "protocol": send("300 unexpected reply\r\n"); break;
               case "clean":
@@ -246,7 +238,7 @@ async function probeCounts(url, directory) {
   assert.deepEqual((await Promise.all(held)).sort(), [409, 429]);
   assert.equal(await post(`/direct/${origin.host}`, {}), 404);
   assert.equal(await post("/direct/articles", {}), 500);
-  assert.equal(await post("/articles", {}), 502); // The outer handler's legacy failure point.
+  assert.equal(await post("/articles", {}), 502);
   console.log("Verified provider and service HTTP responses");
 }
 

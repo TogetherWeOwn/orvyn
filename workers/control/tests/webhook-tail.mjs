@@ -4,32 +4,25 @@ import { readdir, readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Hook deliveries per case, in the order the queue must send them. Names are the idempotency keys.
 const expected = {
   success: { sent: ["job-success-1-a"], rows: [], deliveries: 1 },
   retry: {
     sent: ["job-retry-1-a", "job-retry-1-a"],
-    // Attempts 1 and 2 back off 20 and 40 seconds.
     rows: [[{ attempts: 1, due_in: 20 }], [{ attempts: 2, due_in: 40 }]],
     deliveries: 2,
   },
   exhausted: { sent: ["job-exhausted-1-a"], rows: [], deliveries: 1 },
-  // The snapshot has no such hook, so the row backs off without a send.
   missing: { sent: [], rows: [[{ attempts: 1, due_in: 20 }]], deliveries: 1 },
   multi: { sent: ["job-multi-1-a", "job-multi-1-b", "job-multi-1-c"], rows: [2, 1, 0], deliveries: 3 },
   legacy: { sent: ["job-legacy-a"], rows: [], deliveries: 1 },
   mixed: { sent: ["job-mixed-1-a"], rows: [[{ attempts: 0, due_in: 3600 }]], deliveries: 1 },
   idle: { sent: [], rows: [[{ attempts: 0, due_in: 3600 }]], deliveries: 0 },
 };
-// Round trips for one delivered row: read the head row, write its outcome, read the next wake deadline.
 const trips = {
   baseline: [["head"], ["finish"], ["deadline"]],
   candidate: [["head"], ["finish", "deadline"]],
 };
 
-// Runs queue ticks against workerd D1 with a counting D1 and egress. "baseline" expects the outcome write and the
-// deadline read as separate round trips and one sealed-config decode per row; "candidate" expects one batch and one
-// decode per distinct snapshot. Queue state, wake deadline and delivery order must match in both modes.
 export async function assertWebhookTail(target, mode = "candidate", controlDir) {
   assert.ok(["baseline", "candidate"].includes(mode));
   const root = new URL("../", import.meta.url);
@@ -71,7 +64,6 @@ export async function assertWebhookTail(target, mode = "candidate", controlDir) 
       const { ticks, sent } = receipt[name];
       assert.deepEqual(sent, want.sent, `${name} delivery order`);
 
-      // Queue state after each tick: attempts and backoff per row, with a few seconds of slack for the clock.
       const rows = ticks.map(tick => tick.rows);
       const state = rows.map(tick => tick.map(({ attempts, due_in }) => ({ attempts, due_in })));
       if (name === "multi") {
@@ -89,7 +81,6 @@ export async function assertWebhookTail(target, mode = "candidate", controlDir) 
         }
       }
 
-      // The wake alarm follows the earliest remaining row that is not already due.
       for (const [index, tick] of ticks.entries()) {
         const next = tick.rows[0];
         if (next && next.due_in > 2) {
@@ -97,13 +88,10 @@ export async function assertWebhookTail(target, mode = "candidate", controlDir) 
         }
       }
 
-      // Round trips per tick that delivered a row, and sealed-config decodes across the case.
       const delivering = ticks.filter(tick => tick.trips.length);
       assert.equal(delivering.length, want.deliveries, `${name} delivering ticks`);
       for (const tick of delivering) assert.deepEqual(tick.trips, trips[mode], `${name} round trips`);
-      // Each tick reads the key once for its own configuration work; the rest are snapshot decodes.
       const decodes = ticks.reduce((sum, tick) => sum + tick.keyReads - 1, 0);
-      // The decoded snapshot is reused while the sealed value is unchanged, including across ticks.
       assert.equal(decodes, mode === "candidate" ? Math.min(want.deliveries, 1) : want.deliveries,
         `${name} sealed-config decodes`);
       const line = {

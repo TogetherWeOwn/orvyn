@@ -1,6 +1,5 @@
 const checkStep = "PAR2 verification and repair";
 export const manifestDelayMs = 100;
-// Whole-manifest reads are distinct from the initial 16 KiB PAR2 probes.
 export const manifestSizes = [17_001, 17_002, 17_003, 17_004];
 
 export function sfvManifestFixture(env, mode, report) {
@@ -10,7 +9,6 @@ export function sfvManifestFixture(env, mode, report) {
     get(bucket, property) {
       if (property === "head" && active) return (...args) => {
         active.heads++;
-        // The first file CRC lookup follows all manifest reads and parsing.
         if (active.start !== undefined) active.elapsedMs ??= Date.now() - active.start;
         return bucket.head(...args);
       };

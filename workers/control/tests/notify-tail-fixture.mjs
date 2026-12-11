@@ -3,7 +3,6 @@ import { QueueCoordinator as Coordinator } from "../build/index.js";
 const claim = "UPDATE service_notifications SET next_attempt = unixepoch() + 30";
 const delaySelect = "SELECT max(1, next_attempt - unixepoch()) AS delay";
 
-// Counts each D1 round trip: one per executed statement and one per batch.
 class D1Database {
   constructor(db) {
     this.db = db;
@@ -69,8 +68,6 @@ export default {
   },
 };
 
-// Runs real coordinator ticks. The fixture counts D1 round trips, config-key
-// reads (one per configuration decode) and webhook sends around the tick.
 export class QueueCoordinator {
   constructor(state, env) {
     this.db = env.DB;
@@ -97,7 +94,6 @@ export class QueueCoordinator {
     this.coordinator = new Coordinator(state, control);
   }
 
-  // The driver explicitly runs each tick.
   async alarm() {}
 
   async seal(config) {
@@ -131,7 +127,6 @@ export class QueueCoordinator {
     if (!response.ok || await response.text() !== "ok") throw new Error("queue tick failed");
   }
 
-  // The coordinator delivers in the background; both an idle and a delivering run end with a delay read.
   async measure(deliver) {
     this.binding.trips = [];
     this.binding.delays = [];
@@ -157,10 +152,8 @@ export class QueueCoordinator {
     const { queued, current = null, status = 204, attempts = 0 } = await request.json();
     await this.db.prepare("DELETE FROM service_notifications").run();
     const sealed = await this.save(queued);
-    // Saving again re-seals the settings, so the queued row's snapshot is stale.
     if (current) await this.save(current);
     this.status = status;
-    // Settle ticks so decoded settings and observation state match on both measured ticks.
     await this.tick();
     await this.tick();
     await new Promise(resolve => setTimeout(resolve, 500));

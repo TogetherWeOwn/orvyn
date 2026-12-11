@@ -63,7 +63,6 @@ dataset = "nzb_control_metrics_staging"
 [env.staging.version_metadata]
 binding = "WORKER_VERSION"
 
-# Sample spans from staging proof runs to limit shared ingestion.
 [env.staging.observability]
 enabled = true
 head_sampling_rate = 1.0

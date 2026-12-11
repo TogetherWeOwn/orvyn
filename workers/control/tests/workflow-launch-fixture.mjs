@@ -60,7 +60,6 @@ export class PipelineLauncher extends DurableObject {
 }
 
 export class QueueCoordinator extends DurableObject {
-  // The driver explicitly runs each tick to check both the failure and its retry.
   async alarm() {}
 
   async fetch(request) {

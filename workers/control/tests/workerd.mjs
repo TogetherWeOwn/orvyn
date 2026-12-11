@@ -1,4 +1,3 @@
-// Run with ops/workerd-smoke.sh.
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
@@ -96,7 +95,6 @@ parts.set("<rar-resume>", ["resume.rar", await read(root, "tests/fixtures/resume
 parts.set("<feed>", ["feed.txt", empty]);
 const earlyZips = [["first.zip", storedZip([["first.txt", Buffer.from("published early")]])],
   ["second.zip", storedZip([["second.txt", Buffer.from("published after verification")]])]];
-// swap.par2 describes film.bin. The obfuscated download arrived whole but differs after 16 KiB.
 const film = Buffer.from(Array.from({ length: 20000 }, (_, i) => (i * 31 + 7) % 251));
 const corruptCopy = Buffer.from(film);
 corruptCopy[18000] ^= 0xff;
@@ -111,22 +109,18 @@ parts.set("<early-truncated-par2>", ["truncated.par2", par2Index(earlyZips, 8192
 const earlyDamaged = Buffer.from(earlyZips[1][1]);
 earlyDamaged[30 + "second.txt".length] ^= 1;
 parts.set("<early-damaged>", ["second.zip", earlyDamaged]);
-// pack.par2 covers pack.zip only; the second archive is hinted other.zip but lands as Pack.zip.
 const earlyPack = storedZip([["pack.txt", Buffer.from("published before grouping")]]);
 parts.set("<early-pack>", ["pack.zip", earlyPack]);
 parts.set("<early-pack-alias>", ["Pack.zip", storedZip([["alias.txt", Buffer.from("alias")]])]);
 parts.set("<early-pack-par2>", ["pack.par2", par2Index([["pack.zip", earlyPack]])]);
-// notes.par2 covers notes.txt only, so the job's archives still need the archive check.
 const partialNotes = Buffer.from("covered by the partial PAR2 set");
 parts.set("<partial-notes>", ["notes.txt", partialNotes]);
 parts.set("<partial-par2>", ["notes.par2", par2Index([["notes.txt", partialNotes]])]);
-// Two PAR2 sets describe the same bytes under two names; only a.bin is downloaded.
 const sharedBytes = Buffer.from("bytes two PAR2 sets describe");
 parts.set("<shared-a>", ["a.bin", sharedBytes]);
 parts.set("<shared-a-par2>", ["a.par2", par2Index([["a.bin", sharedBytes]])]);
 parts.set("<shared-b-par2>", ["b.par2", par2Index([["b.bin", sharedBytes]])]);
 parts.set("<shared-c-par2>", ["c6.par2", par2Index([["c6.bin", sharedBytes]])]);
-// split.par2 covers only split.zip, the volume with the directory; split.z01 is checked.
 const splitVolumes = splitZip("split", Buffer.from(Array.from({ length: 6000 }, (_, i) => i % 253)), 3000);
 parts.set("<split-first>", splitVolumes[0]);
 parts.set("<split-last>", splitVolumes[1]);
@@ -134,14 +128,10 @@ const damagedSplit = Buffer.from(splitVolumes[0][1]);
 damagedSplit[30 + "split.bin".length + 100] ^= 1;
 parts.set("<split-damaged>", [splitVolumes[0][0], damagedSplit]);
 parts.set("<split-par2>", ["split.par2", par2Index([splitVolumes[1]])]);
-// A retained index downloaded as split.z01 beside the damaged volume of that name.
 parts.set("<split-index-alias>", ["split.z01", par2Index([splitVolumes[1]])]);
-// Opaque RAR volumes; first.par2 covers only the first under the name first.rar.
 parts.set("<opaque-rar-first>", ["e6347ce0b6ab4b82a1b6f168", rarPart1]);
 parts.set("<opaque-rar-last>", ["e0d4148a1a954d0db92bfd0f", rarPart2]);
 parts.set("<opaque-rar-par2>", ["first.par2", par2Index([["first.rar", rarPart1]])]);
-// Sets a2, b2 and c2 sort in that order by set ID. a2.bin and obfuscated.bin share a length
-// and first 16 KiB; b2 aliases a2.bin, and c2 names b2.bin and expects obfuscated.bin.
 const aliasHead = Buffer.from(Array.from({ length: 16384 }, (_, i) => (i * 7 + 3) % 251));
 const aliasX = Buffer.concat([aliasHead, Buffer.alloc(3616, 0x11)]);
 const aliasY = Buffer.concat([aliasHead, Buffer.alloc(3616, 0x22)]);
@@ -150,7 +140,6 @@ parts.set("<alias-obfuscated>", ["obfuscated.bin", aliasY]);
 parts.set("<alias-a2-par2>", ["a2.par2", par2Index([["a2.bin", aliasX]])]);
 parts.set("<alias-b2-par2>", ["b2.par2", par2Index([["b2.bin", aliasX], ["obfuscated.bin", aliasY]])]);
 parts.set("<alias-c2-par2>", ["c2.par2", par2Index([["b2.bin", aliasX], ["c2.bin", aliasY]])]);
-// pack.par2 sorts before pack-upper.par2 by set ID; both describe the one downloaded ZIP.
 const casePack = storedZip([["inside.txt", "aliased archive 1"]]);
 parts.set("<case-pack>", ["pack.zip", casePack]);
 parts.set("<case-pack-par2>", ["pack.par2", par2Index([["pack.zip", casePack]])]);
@@ -249,7 +238,6 @@ function storedZip(files) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
-// A PAR2 index (main, file description and slice checksum packets) for whole files.
 function par2Index(files, blockSize = 4096) {
   const md5 = (...parts) => createHash("md5").update(Buffer.concat(parts)).digest();
   const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
@@ -413,7 +401,6 @@ const earlyArchive = Promise.withResolvers();
 const nextArchive = Promise.withResolvers();
 const earlyReads = [];
 const stagedHeads = [];
-// Progress-row reads and files touched by each serial download step of a pipeline.
 const checkpointReads = [];
 let releaseRecovery;
 let releasePublish;
@@ -442,18 +429,14 @@ function largeIndex(prefix = "large") {
   return `<nzb><file poster="fixture" date="1" subject="Multipart fixture"><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`;
 }
 
-// A split stored ZIP whose first volume holds two whole 16 MiB slices and a short one, so its
-// composed member copies whole parts, combines recorded slice CRCs and reads one spanning part.
 const spannedMember = randomBytes(34 * 1024 * 1024);
 const spannedVolumes = splitZip("spanned", spannedMember, 33 * 1024 * 1024 + 5);
 
-// A stored ZIP split inside its first member; after.txt and the directory are on disk 1.
 function splitZip(stem, member, split) {
   const whole = storedZip([[`${stem}.bin`, member], ["after.txt", empty]]);
   const directory = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), 30 + stem.length + 4 + member.length);
   const second = whole.indexOf(Buffer.from("PK\x01\x02", "latin1"), directory + 4);
   const eocd = whole.lastIndexOf(Buffer.from("PK\x05\x06", "latin1"));
-  // Disk 0 ends inside spanned.bin; after.txt and the directory are on disk 1.
   whole.writeUInt16LE(1, second + 34);
   whole.writeUInt32LE(whole.readUInt32LE(second + 42) - split, second + 42);
   whole.writeUInt16LE(1, eocd + 4);
@@ -501,7 +484,6 @@ async function articles(request) {
   const { ids, server, stat } = await request.json();
   if (ids.includes("<missing-preflight>")) preflightReferences.add(request.headers.get("x-request-id"));
   if (server === 1 && ids.includes("<policy-cooldown-0>")) {
-    // Admission rejects the entire batch before any article reaches NNTP.
     rejectedCooldownBatches += 1;
     return new Response("Cooling down", { status: 503 });
   }
@@ -579,7 +561,6 @@ async function articles(request) {
     await new Promise((resolve) => { releaseRecovery = resolve; });
   }
   if (ids.includes("<large-0>")) firstSegmentCalls += 1;
-  // Fail inside the second staged part so the step resumes from the journaled first part.
   if (ids.includes("<spanned-0-30>") && spannedFailures < 2) {
     spannedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
@@ -613,7 +594,6 @@ async function articles(request) {
     wire_bytes: wireBytes,
     wire_ms: 1,
     errors,
-    // Only the step counter fixture reports provider counters, which other fixtures read back.
     ...(ids.every((id) => id.startsWith("<step-stats-")) ? {
       counters: { bytes: wireBytes, articles_ok: payloads.length, articles_missing: 0, errors: 0 },
     } : {}),
@@ -647,16 +627,11 @@ let disabledIndexerRequests = 0;
 let grabRequests = 0;
 let selftestRequests = 0;
 const selftestDnsQueries = [];
-// R2's S3 API for composed publication: UploadPartCopy reads the staging bucket and
-// CompleteMultipartUpload writes the completed bucket, as R2 does server-side.
 let composeAvailable = true;
-// When set, every UploadPartCopy is answered with this status after its upload was opened.
 let composeCopyStatus = null;
-// When set, the next copied volume is rewritten with its own bytes while it is being copied.
 let composeRewriteSource = false;
 let composeProbeDeleteFailures = 0;
 const composeProbeDeletes = [];
-// Refuses opening the final object for matching keys only, as a per-key policy would.
 let composeRefuses = () => false;
 const composeCalls = [];
 const composeUploads = new Map();
@@ -668,7 +643,6 @@ async function compose(request, url) {
   const [, bucketName, ...segments] = url.pathname.split("/");
   const objectKey = segments.map(decodeURIComponent).join("/");
   if (request.method === "HEAD") {
-    // Both buckets are matched to the bindings' objects before anything is copied.
     const binding = { "fixture-staging": "STAGING", "fixture-completed": "COMPLETED" }[bucketName];
     assert.ok(binding);
     composeCalls.push("head");
@@ -720,7 +694,6 @@ async function compose(request, url) {
         { range: { offset: Number(first), length: Number(last) - Number(first) + 1 } });
       bytes = Buffer.from(await staged.arrayBuffer());
       if (composeRewriteSource) {
-        // Rewritten with the very same bytes, so its ETag is unchanged; only its version moves.
         composeRewriteSource = false;
         const before = await stagedBucket.head(sourceKey);
         const whole = Buffer.from(await (await stagedBucket.get(sourceKey)).arrayBuffer());
@@ -1088,8 +1061,6 @@ const audience = "fixture-audience";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const kid = "fixture-signing-key";
 const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" }] };
-// Keep signing-key refresh inside workerd. A refresh should not have to wait
-// behind article and storage fixtures on Node's shared event loop.
 const signingKeyService = {
   name: "smoke-outbound",
   compatibilityDate: "2026-04-01",
@@ -1148,8 +1119,6 @@ const inputConfig = {
   ],
   destination: { kind: "r2" }, completed_path: "/media/incoming", categories: ["tv"],
 };
-// Background timers run 10x faster: POLL_DIVISOR divides the queue tick and pipeline polls, and
-// Workflow steps keep their retry limit and backoff with the first retry delay divided too.
 const pollDivisor = 10;
 const signatureReads = new Map();
 const signatureDelayMs = 40;
@@ -1163,7 +1132,6 @@ import { publishClaimFixture } from "./tests/publish-claim-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
-// Reports each D1 round trip that journals a staged object without an upload ID.
 const stageJournal = (db) => {
   const inner = new WeakMap();
   const staged = new WeakMap();
@@ -1205,7 +1173,6 @@ export default class extends Control {
   fetch(request) {
     if (request.headers.has("x-fixture-fail-index-put")) {
       const { DB: db, STAGING: bucket } = this.env;
-      // Fails the upload's index store only after its intake batch made the job visible.
       const failing = new Proxy(bucket, {
         get(target, property) {
           if (property === "put") return async (key, ...rest) => {
@@ -1379,7 +1346,6 @@ export class QueueCoordinator extends Coordinator {
     return result;
   }
 }
-// Reports each HEAD of a staged download object, so the smoke can count them per file.
 const countStagedHeads = (bucket, counting = () => true) => new Proxy(bucket, {
   get(target, property) {
     if (property === "head") return async (key) => {
@@ -1502,7 +1468,6 @@ export class DownloadPipeline extends Pipeline {
     let downloadSteps = 0;
     const run = async (name, callback) => {
       if (jobName === ${JSON.stringify(stageJournalFixture)} && name.startsWith("download from file 0 part ")) {
-        // An earlier attempt left a live multipart upload journaled for the first file.
         const key = "_staging/" + event.payload + "-d0/file";
         const upload = await STAGING.createMultipartUpload(key);
         const seeded = await DB.prepare("INSERT OR IGNORE INTO fixture_stage_live VALUES (?, ?)")
@@ -1589,7 +1554,6 @@ export class DownloadPipeline extends Pipeline {
         if (!artifact.crcs?.version) throw new Error("Missing generation-bound download CRCs");
         if (mode === "legacy" || mode === "legacybad") delete artifact.crcs.version;
         if (mode === "repaired") {
-          // The receipt shape emitted for a repaired artifact has no download checksums.
           delete artifact.crcs;
           delete artifact.digest;
           delete artifact.landed_ms;
@@ -1645,7 +1609,6 @@ export class DownloadPipeline extends Pipeline {
             }
           }
           if (options?.range) activeReads?.push(key);
-          // The verification step's initial PAR2/name probe reads exactly 16 KiB.
           if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
           return bucket.get(key, options);
         };
@@ -1659,7 +1622,6 @@ export class DownloadPipeline extends Pipeline {
         return typeof value === "function" && property !== "constructor" ? value.bind(bucket) : value;
       },
     });
-    // Later steps may HEAD staged downloads; only the download steps' commits are counted.
     const downloadStaging = countStagedHeads(staging, () => downloadSteps > 0);
     const env = new Proxy(this.env, {
       get(target, property) {
@@ -1750,9 +1712,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
         WEB_ANALYTICS_SITE_TOKEN: rumToken,
         RELEASE_AVAILABLE_VERSION: "9.0.0", POLL_DIVISOR: String(pollDivisor),
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
-        // Article batch bodies arrive through BYOB reads, which production enables by var.
         BYOB_READS: shard === "raw" ? process.env.NZB_RAW_BYOB ?? "1" : "1",
-        // One lane downloads every small file of a grouped step in a single invocation.
         ...(shard === "step-stats" ? { DOWNLOAD_LANES: "1" } : {}),
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
         ...composeBindings,
@@ -1926,8 +1886,6 @@ async function assertRawBatch(bucket, batchSize) {
 async function assertRawDecode(bucket, settings) {
   const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await assertRawBatch(bucket, 8);
-  // The download policy caps raw mode at eight in-flight articles. Exercise the
-  // maximum envelope size too by having the fixture return raw frames for a 16-article request.
   settings.download.direct_decode = true;
   await save();
   await assertRawBatch(bucket, 16);
@@ -2073,7 +2031,6 @@ async function configureAutomationFixtures(db, settings) {
     name: "quiet", url: "https://index.example.net/disabled.xml", enabled: false, category: "tv",
     filters: [{ category: "default" }],
   }];
-  // Stay outside the chosen interval during this check, even across a quarter-hour boundary.
   const quarter = await db.prepare("SELECT unixepoch() / 900 AS quarter").first("quarter");
   settings.feed_poll_minutes = 15 * [94, 95, 96].find((slots) => quarter % slots > 0 && (quarter + 1) % slots > 0);
   const signingSecret = randomBytes(32).toString("base64url");
@@ -2218,7 +2175,6 @@ async function assertBulkJobCommands(db) {
       { status: true, nzo_ids: ids });
     assert.deepEqual(await rows(), [{ state: "queued", category: "music" }]);
 
-    // Duplicates are applied once and unavailable IDs are left out, in request order.
     const [first, second] = ids;
     const mixed = [second, failed, first, second, missing].join(",");
     const batched = await jobRequest({ mode: "queue", name: "pause", value: mixed });
@@ -2226,7 +2182,6 @@ async function assertBulkJobCommands(db) {
     assert.deepEqual(await jobRequest({ mode: "history", name: "mark_as_completed", value: `${failed},${first}` }),
       { status: true, nzo_ids: [failed] });
 
-    // A coordinator still on the previous deployment answers 404 and gets one command per ID.
     await jobRequest({ mode: "resume", value: `${first},${second}` });
     const namespace = await mf.getDurableObjectNamespace("QUEUE", "control");
     const coordinator = namespace.get(namespace.idFromName("queue"));
@@ -2296,7 +2251,6 @@ async function checkProviderTiers(bucket, settings) {
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
-  // Check the production shard route with a mix of cached and spilled reads.
   const dictionary = await mf.getDurableObjectNamespace("DICTIONARIES", "control");
   const shard = dictionary.get(dictionary.idFromName("fragment-order"));
   const dictionaryUrl = "https://dictionary.internal";
@@ -2323,7 +2277,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     assert.equal((await shard.fetch(`${dictionaryUrl}/chunked-pages/2,1`, {
       method: "PUT", body: Buffer.concat([dictionaryPage(2), dictionaryPage(1)]),
     })).status, 200);
-    // Evict the two batch writes from RAM so both layouts are read from SQLite.
     for (const page of [3, 4]) {
       assert.equal((await shard.fetch(`${dictionaryUrl}/chunked-pages/${page}`, {
         method: "PUT", body: dictionaryPage(page),
@@ -2350,7 +2303,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     assert.equal((await shard.fetch(`${dictionaryUrl}/fragments`, {
       method: "POST", body: JSON.stringify([256, 2560]),
     })).status, 410);
-    // A legacy write replaces every row of a page written in the current layout.
     for (const path of ["chunked-pages/5", "pages/5", "chunked-pages/6", "chunked-pages/7"]) {
       assert.equal((await shard.fetch(`${dictionaryUrl}/${path}`, {
         method: "PUT", body: dictionaryPage(Number(path.split("/")[1])),
@@ -2894,7 +2846,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await api("/api/settings")).interface_language, "en");
   await arr("set_config", { section: "misc", keyword: "language", value: "es" });
   assert.equal(await takeSettingsCommands(), 0, "compatibility language edits never contact the queue");
-  // An older settings client omits the preferences property.
   delete redacted.dashboard;
   delete redacted.interface_language;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(redacted) });
@@ -2920,7 +2871,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   })).status, 423);
   assert.equal(await takeSettingsCommands(), 0, "rejected settings writes never contact the queue");
   await api("/api/admin/settings-lock", { method: "PUT", body: JSON.stringify({ enabled: false }) });
-  // Keep the NNTP credential available while changing the rest of the settings.
   await api("/api/settings", { method: "PUT", body: JSON.stringify({
     ...settings, servers: inputConfig.servers,
   }) });
@@ -2941,7 +2891,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     ["schedule-failed", "failed", "Fixture failure"],
     ["providers", "warning", null],
   ]);
-  // Allow enough time within the UTC minute for the coordinator alarm to run.
   const millisIntoMinute = Date.now() % 60_000;
   if (millisIntoMinute > 57_000) {
     await setTimeout(60_000 - millisIntoMinute + 25);
@@ -3079,25 +3028,20 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const intakeBucket = await mf.getR2Bucket("STAGING", "control");
   const priorIndexes = new Set((await intakeBucket.list({ prefix: "_indexes/" })).objects.map(({ key }) => key));
   try {
-    // The first auth batch returns permissive settings, then a stricter policy wins at admission.
     assert.equal((await changingUpload(strict)).status, 422);
     assert.equal(await db.prepare("SELECT id FROM jobs WHERE name = 'Settings-race'").first(), null);
     const { objects } = await intakeBucket.list({ prefix: "_indexes/" });
     assert.deepEqual(objects.filter(({ key }) => !priorIndexes.has(key)), []);
-    // A cached rejection also rechecks settings when the new policy allows the same index.
     const accepted = await changingUpload(permissive);
     const data = await accepted.json();
     assert.equal(accepted.status, 200, JSON.stringify(data));
     const id = data.nzo_ids[0];
-    // The index write may finish after the response, before the queue is woken.
     await until(async () => await intakeBucket.head(`_indexes/${id}.nzb`));
     assert.equal(await db.prepare("SELECT proof_fixture FROM jobs WHERE id = ?").bind(id).first("proof_fixture"), "damaged");
     await arr("queue", { name: "delete", value: id });
   } finally {
     await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(strict).run();
   }
-  // Uploads are admitted by the API Worker itself; a malformed index is still refused on the
-  // request, before any job row exists, so an *arr client sees the rejection at once.
   const jobsBefore = await db.prepare("SELECT count(*) AS total FROM jobs").first("total");
   const malformed = await request("/api?mode=addfile&name=Malformed.nzb&output=json", {
     method: "POST", headers: { "X-API-Key": key }, body: "<nzb><file>",
@@ -3105,8 +3049,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(malformed.status, 400);
   assert.match((await malformed.json()).error, /Invalid NZB index/);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs").first("total"), jobsBefore);
-  // The index is stored while the intake batch commits and may finish after the response. If
-  // the write and its retry fail, the job that the client received fails with the reason.
   const failedStore = await request("/api?mode=addfile&name=Store-failure.nzb&output=json", {
     method: "POST", headers: { "X-API-Key": key, "x-fixture-fail-index-put": "1" }, body: index(["store-failure"]),
   });
@@ -3186,7 +3128,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const gzip = await arr("addfile", { name: "Compressed.nzb.gz", cat: "tv", nzbname: "Renamed upload" }, {
     method: "POST", body: gzipSync(index(["gzip"])),
   });
-  // Bzip2-compressed fixture with one 1-byte segment named bzip.
   const bzip = await arr("addfile", { name: "Bzip.nzb.bz2", cat: "tv", pp: 2 }, {
     method: "POST", body: Buffer.from(
       "QlpoOTFBWSZTWangiQkAABSdgFCBoAcCAD/33nAgAJSEqp+lDzJJieRGjaekDQmU000aMgDQKoMTBvDoEliCS8xIrSvUyUwBW6oZzUZUWNAgi11JryWvVYuux5elIWHoGIVj21/54hDuIiWKiSc96ODzDTDD9qExiKEhGCGckRmE8XX7zt87Wbq/KHoroASE46MDH4u5IpwoSFTwRISA",
@@ -3204,7 +3145,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.match(failedGrab.fail_message, /Invalid NZB index/);
   const { grab_payload: sealedGrab } = await db.prepare("SELECT grab_payload FROM jobs WHERE id = ?").bind(grab).first();
   assert.ok(sealedGrab && !sealedGrab.includes("fixture-grab-query"));
-  // A freshly fetched index must never inherit positions from an earlier index.
   await db.prepare("UPDATE jobs SET file_order = '[5]' WHERE id = ?").bind(grab).run();
   assert.deepEqual(await arr("retry_all", { nzo_ids: grab }), { status: true, nzo_ids: [grab] });
   await until(async () => (await arr("queue", { nzo_ids: grab })).queue.slots.some(
@@ -3615,7 +3555,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     settings.retain_completed_nzbs = false;
     settings.destination.external.bucket = "switched-bucket";
     await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-    // Make all four jobs due atomically so the alarm observes them in one pass.
     await db.prepare(`UPDATE jobs SET hidden = 1, history_removed = 1, remove_output_after = unixepoch()
       WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(cleanupIds)).run();
     await wakeCleanup();
@@ -3676,7 +3615,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(await (await bucket.get(`${repairRoot}/unmanaged.txt`)).text(), "neighbor");
   await bucket.delete(`${repairRoot}/unmanaged.txt`);
   assert.equal((await arr("history", { archive: 1, nzo_ids: repairOnly })).history.noofslots, 0);
-  // A whole download PAR2 matches by length and first 16 KiB is repaired under the described name.
   const copyJob = await add("Corrupt copy", ["corrupt-copy", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
   const copyResult = await finished(copyJob);
   assert.equal(copyResult.status, "Completed", copyResult.fail_message);
@@ -3688,7 +3626,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     name: "delete", value: copyJob, del_files: 1,
   })).nzo_ids, [copyJob]);
   await until(async () => (await bucket.list({ prefix: `${copyRoot}/` })).objects.length === 0);
-  // A later set's absent file gets its own copy of a file an earlier set verified.
   const sharedJob = await add("Shared PAR2 bytes", ["shared-a-par2", "shared-b-par2", "shared-c-par2", "shared-a"], 0, "",
     { pp: "1" });
   const sharedResult = await finished(sharedJob);
@@ -3699,7 +3636,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   for (const name of ["a.bin", "b.bin", "c6.bin"]) {
     assert.deepEqual(Buffer.from(await (await bucket.get(`${sharedRoot}/${name}`)).arrayBuffer()), sharedBytes);
   }
-  // A file the set already names through an alias is no candidate for its other file.
   const aliasJob = await add("Aliased PAR2 candidates",
     ["alias-a2-par2", "alias-b2-par2", "alias-c2-par2", "alias-a2", "alias-obfuscated"], 0, "", { pp: "1" });
   const aliasResult = await finished(aliasJob);
@@ -3792,7 +3728,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const reducedIndex = await retryIndex.text();
   assert.match(reducedIndex, /<segment[^>]+>missing-alpha<\/segment>/);
   assert.doesNotMatch(reducedIndex, /<segment[^>]+>par2<\/segment>/);
-  // The 11-byte and 17-byte missing files occupy two and three 8-byte blocks.
   assert.match(hopelessResult.fail_message, /Insufficient PAR2 recovery: 5 missing or damaged blocks, 3 recovery blocks available/);
   assert.deepEqual(await arr("history", { name: "archive", value: hopeless }), { status: true, nzo_ids: [hopeless] });
   assert.equal((await arr("history", { archive: 1, nzo_ids: hopeless })).history.slots[0].status, "Failed");
@@ -3978,8 +3913,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const stageJob = await add(stageJournalFixture, quarantineExtras, 0, "", { pp: "0" });
   const stageResult = await finished(stageJob);
   assert.equal(stageResult.status, "Completed", stageResult.fail_message);
-  // Each file ending in its first part is journaled in one D1 round trip. The first file also
-  // finds the live upload an earlier attempt left, aborts it and clears its journal row.
   const liveKey = `_staging/${stageJob}-d0/file`;
   const stagedFiles = Array.from(quarantineExtras, (_, index) => `_staging/${stageJob}-d${index}/file`);
   const trips = [...stageTrips.get(stageJob) ?? []].filter(([object]) => /-d\d+\/file$/.test(object));
@@ -4014,8 +3947,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.ok(repairedAudit.some((event) => event.phase === "Extracting archives"));
   assert.deepEqual((await staging.list()).objects, []);
 
-  // The 32 MiB dictionary wraps twice. The member mixes literal runs,
-  // short repeated matches and a match 24 MiB behind the output cursor.
   const mixed = await add("Paged RAR literals", ["rar-literals"], 0);
   const mixedResult = await finished(mixed);
   assert.equal(mixedResult.status, "Completed", mixedResult.fail_message);
@@ -4029,7 +3960,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.ok(mixedAudit.every(({ phase }) => phase !== "Extracting archives"));
   assert.deepEqual((await staging.list()).objects, []);
 
-  // The 256 MiB dictionary also carries history across 128 MiB slice boundaries.
   const resumeObservations = observations.length;
   const resumed = await add("Resumed RAR", ["rar-resume"], 0);
   const resumedResult = await finished(resumed);
@@ -4328,7 +4258,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   });
   automation.inbox = { prefix: "inbox/fixture/", minutes: 30, category: "movies" };
   automation.category_rules.movies.priority = -2;
-  // The first page has no NZB candidates. All 12 objects on the second page do.
   const inboxKey = "inbox/fixture/watched.nzb";
   const fillerKeys = Array.from({ length: 12 }, (_, i) => `inbox/fixture/ignored-${i}.txt`);
   await Promise.all(fillerKeys.map((name) => staging.put(name, "not a NZB")));
@@ -4346,17 +4275,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const seenKeys = Array.from({ length: 9 }, (_, i) => `inbox/fixture/seen-${i}.nzb`);
   const seenIds = await Promise.all(seenKeys.map((key) => putInbox(key, index(["plain"]))));
   for (const [i, id] of seenIds.entries()) {
-    // Both an ordinary deleted job and an ignored version must be skipped.
     await (i % 2 === 0
       ? db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden) VALUES (?, 'Seen inbox item', 'movies', -2, 1, 'deleted', 'Deleted', 1)")
       : db.prepare("INSERT INTO inbox_ignored (id) VALUES (?)")).bind(id).run();
   }
   await db.prepare("UPDATE inbox_scan SET prefix = ?, next_scan = unixepoch() + 900").bind(automation.inbox.prefix).run();
-  // Use an already overdue rule. Saving the schedule fences off past rules
-  // until the test deliberately rewinds the cursor and revision together.
   const utc = new Date(Date.now() - 2 * 60_000);
   const scheduleMinute = Math.floor(+utc / 60_000);
-  // Settings writes can wake the coordinator. Keep the action consumed through setup.
   await db.batch([
     db.prepare("UPDATE feed_poll SET next_poll = unixepoch() + 900"),
     db.prepare("UPDATE queue_control SET scheduled_minute = ?").bind(scheduleMinute),
@@ -4383,8 +4308,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(manual).first()).state, "paused");
 
   const episodesBefore = feedRequests.filter((path) => path === "/episodes.xml").length;
-  // Preview and grab each read the feed once. Under load a poll has run before
-  // the rewind and created the jobs, so wait for the rewound poll's own read.
   if (episodesBefore !== 2) {
     console.error(`feed polled before the scheduled rewind: ${JSON.stringify({
       episodesBefore,
@@ -4421,11 +4344,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   ]);
 
   assert.equal(await db.prepare("SELECT count(*) AS total FROM jobs WHERE name = 'watched'").first("total"), 0);
-  // The same NZB was downloaded earlier. Drop global fingerprint enforcement for
-  // the inbox check so a second scan exercises the independent R2 version fence.
   savedAutomation.reject_duplicates = false;
   savedAutomation.scheduled_actions = [];
-  // Reproduce the durable state left after a failed index write and cleanup.
   await db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden) VALUES (?, 'Failed inbox intake', 'movies', -2, 1, 'deleted', 'Intake failed', 1)")
     .bind(inboxId).run();
   await api("/api/settings", { method: "PUT", body: JSON.stringify(savedAutomation) });
@@ -4473,7 +4393,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const intakeJobs = [manual, inboxId, malformedReplacement, watchedReplacement, changedId, ...automatic.map(({ id }) => id)];
   await api(`/api?mode=queue&name=delete&value=${intakeJobs.join(",")}`);
   await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, inbox: null }) });
-  // The coordinator cleans staged indexes asynchronously after queue deletion.
   await until(async () => {
     const indexes = await Promise.all(intakeJobs.map((id) => staging.head(`_indexes/${id}.nzb`)));
     return indexes.every((index) => index === null);
@@ -4510,7 +4429,6 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.ok(await bucket.head(`_indexes/${expired}.nzb`));
   const retained = await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(expired).first();
   assert.ok(retained.sealed_password);
-  // A finished job may outlive its instance. Point at an instance ID that does not exist.
   await db.prepare("UPDATE jobs SET attempt = 1000 WHERE id = ?").bind(expired).run();
   await api(`/api?mode=history&name=delete&value=${expired}`);
   const removed = await until(async () => {
@@ -4710,7 +4628,7 @@ async function sfvManifestSmoke(bucket, staging, settings) {
     const lines = [
       `Case.txt ${crc(upper)}\n`,
       mode === "conflict" ? `Case.txt ${crc(lower)}\n` : `case.txt ${mode === "badcase" ? crc(upper) : crc(lower)}\n`,
-      "CASE.TXT 00000000\n", // Ambiguous folded lookup must not check either file.
+      "CASE.TXT 00000000\n",
       `Case.txt ${crc(upper)}\n`,
     ];
     const manifests = lines.map((line, index) => [
@@ -4801,21 +4719,16 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-names-index>", ["names.par2", par2Index(files)]);
   const headsBefore = stagedHeads.length;
   const wide = await published("PAR2 digest names", [...articles, "parity-names-index"], files);
-  // Every file fits one part, so each single put's own response confirms its staged object.
   const singlePutHeads = stagedHeads.slice(headsBefore).filter((key) => key.startsWith(`_staging/${lastJob}-d`));
   assert.deepEqual(singlePutHeads, [], `${articles.length + 1} single-part downloads need no HEAD`);
   console.log(`Committed ${articles.length + 1} single-part downloads with 0 staged-object HEADs`);
 
-  // Both absent names describe the same bytes. With two recovery blocks the set
-  // can restore both files, and must leave the ambiguous download under its old name.
-  // Generated with par2 create -s16 -c2 -n1 and concatenated index and recovery packets.
   const identical = Buffer.from("ambiguous bytes!");
   parts.set("<parity-ambiguous-input>", ["opaque.bin", identical]);
   parts.set("<parity-ambiguous-index>", ["ambiguous.par2", await read(root, "tests/fixtures/ambiguous-names.par2")]);
   const ambiguous = await published("PAR2 ambiguous names", ["parity-ambiguous-input", "parity-ambiguous-index"],
     [["left.bin", identical], ["right.bin", identical], ["opaque.bin", identical]]);
 
-  // This set sorts after swap.par2, so the only matching input is the repaired output.
   const copy = ["film-copy-21.bin", film];
   const copyIndex = par2Index([copy]);
   assert.ok(Buffer.compare(copyIndex.subarray(32, 48), parts.get("<swap-par2>")[1].subarray(32, 48)) > 0);
@@ -4910,8 +4823,6 @@ async function publicationJournalSmoke(db, bucket, staging, settings) {
   await save();
 }
 
-// The archives shard runs 8 files. For the 300-file proof, run this file with the
-// `extracted-scopes` shard after `ops/workerd-smoke.sh` builds the Workers.
 async function extractedScopeSmoke(bucket, staging, settings) {
   const saved = settings.output;
   settings.output = { ...saved, verify_extracted_parity: true };
@@ -4925,7 +4836,6 @@ async function extractedScopeSmoke(bucket, staging, settings) {
     body.writeUInt32LE(position);
     return [`file-${String(position).padStart(3, "0")}.bin`, body];
   });
-  // A second set in its own directory repairs a damaged file and restores a missing one.
   const members = [
     ...covered.map(([name, body]) => [`content/${name}`, body]),
     ["content/files.par2", par2Index(covered)],
@@ -4981,7 +4891,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await extractedScopeSmoke(bucket, staging, settings);
   await publishClaim(db, bucket, settings);
 
-  // Exercise post-processing against synthetic article bodies and both destinations.
   const defaults = structuredClone(settings.output);
   const savedPasswords = settings.passwords;
   settings.passwords = [];
@@ -4990,7 +4899,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await saveSettings();
   parts.set("<direct-destination>", ["direct.zip", storedZip([["message.txt", empty], ["zero.txt", Buffer.alloc(0)]])]);
   const publishStart = par2Requests.length;
-  // Volumes too small to copy ranges from are copied part by part without composing.
   const directDestination = await add("Archive to destination", ["direct-destination"], 0, "", { pp: "3" });
   const destinationResult = await finished(directDestination);
   assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
@@ -5002,7 +4910,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
   assert.deepEqual(composeCalls, []);
 
-  // The streamed publish route coalesces adjacent ranges and checks each volume's length.
   const repairWorker = await mf.getWorker("repair");
   const streamKey = "fixture/streamed-part";
   const sourceA = "_staging/streamed-part/a";
@@ -5041,8 +4948,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await staging.delete([sourceA, sourceB]);
   await bucket.delete(streamKey);
 
-  // A split stored ZIP is composed in place: whole parts are copied by R2, and the member's
-  // CRC-32 comes from the parts recorded while downloading, across a resumed download step.
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
   const retryDeleteStart = composeProbeDeletes.length;
@@ -5057,7 +4962,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const composedCalls = composeCalls.slice(composeStart);
   assert.ok(composedCalls.includes("head"), "staged volumes are matched before copying");
   assert.equal(composedCalls.filter((call) => call === "copy").length, 2, "parts inside one volume are copied by R2");
-  // The part spanning volumes, and after.txt from a volume too small to copy ranges from.
   assert.equal(composedCalls.filter((call) => call === "upload").length, 2);
   assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
   assert.equal(composeUploads.size, 0);
@@ -5068,7 +4972,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(retryDeletes.length, 2);
   assert.equal(retryDeletes[0], retryDeletes[1], "a failed delete retries the same probe");
   assert.deepEqual(composeProbeErrors, []);
-  // An unresolved delete falls back and logs the exact key that the lifecycle rule can remove.
   const failedDeleteStart = composeProbeDeletes.length;
   const cleanupComposeStart = composeCalls.length;
   const cleanupPar2Start = par2Requests.length;
@@ -5086,7 +4989,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   await staging.delete(failedDeletes[0]);
-  // When R2 refuses a composed upload, the stored members are copied part by part instead.
   composeAvailable = false;
   const refusedStart = composeCalls.length;
   const refusedPar2 = par2Requests.length;
@@ -5099,7 +5001,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
   assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
-  // A copy R2 keeps rejecting after the upload opened is aborted, and the member is copied instead.
   composeCopyStatus = 429;
   const throttledStart = composeCalls.length;
   const throttledPar2 = par2Requests.length;
@@ -5115,7 +5016,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(composeUploads.size, 0);
   assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
-  // A volume rewritten while it is copied, even with the same bytes, is not completed from.
   composeRewriteSource = true;
   const rewrittenStart = composeCalls.length;
   const rewrittenPar2 = par2Requests.length;
@@ -5130,9 +5030,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(composeUploads.size, 0);
   assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
-  // A refusal in a batch of small members leaves the siblings composed there in place and
-  // copies only the refused member.
-  // The padding makes the volume large enough to compose from.
   const padding = randomBytes(6 * 1024 * 1024);
   const oneRefusedZip = storedZip([["padding.bin", padding], ["first.txt", "first"], ["second.txt", "second"],
     ["third.txt", "third"]]);
@@ -5161,7 +5058,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   for (const name of ["first", "second", "third"]) {
     const object = await bucket.get(`${oneRefusedFolder}${name}.txt`);
     assert.equal(await object.text(), name);
-    // The fixture completes composed objects with one put; the fallback copy is multipart.
     assert.equal(object.etag.includes("-"), name === "second", `${name}.txt written once, by its own path`);
   }
   const damagedDirect = storedZip([["message.txt", empty]]);
@@ -5196,7 +5092,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
   const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
   assert.deepEqual(indexReads, [indexKeys, []], "both indexes are read once across both early-publication steps");
-  // The uncached parser reads the truncated index once and the valid one twice per archive.
   const baselineIndexGets = 6;
   const indexGets = indexReads.flat().length;
   assert.ok(indexGets * 2 <= baselineIndexGets);
@@ -5222,8 +5117,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
   assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
-  // Planning trusts NZB hints, so pack.zip is published early; the downloaded Pack.zip then
-  // claims its volume, and the failing job withdraws what it published.
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
     { pp: "3" });
   const earlyAmbiguousResult = await finished(earlyAmbiguous);
@@ -5234,8 +5127,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     JSON.stringify(earlyAmbiguousResult.stage_log));
   assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${earlyAmbiguous}-` })).objects.length, 0);
-  // Two files that claim one volume cannot be ordered, so neither extraction nor the
-  // archive check runs on them: names that differ only in case, or two names for a volume.
   parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
   parts.set("<case-lower>", ["pack.zip", storedZip([["lower.txt", "lower"]])]);
   parts.set("<alias-first>", ["bundle.7z", Buffer.from("first volume")]);
@@ -5254,7 +5145,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     assert.equal((await bucket.list({ prefix: `tv/${title}-${job}/` })).objects.length, 0, title);
     assert.equal((await staging.list({ prefix: `_staging/${job}-` })).objects.length, 0, title);
   }
-  // A format the policy leaves packed passes through as files, whatever their names.
   settings.output = { ...settings.output, unpack_7z: false };
   await saveSettings();
   const packedVolume = await add("Same volume packed", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
@@ -5264,8 +5154,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     [`tv/Same volume packed-${packedVolume}/bundle.7z`, `tv/Same volume packed-${packedVolume}/bundle.7z.000`]);
   settings.output = { ...settings.output, unpack_7z: true };
   await saveSettings();
-  // A later set naming the verified pack.zip as Pack.zip takes it over rather than adding a
-  // second claimant to the volume, so the archive still extracts.
   const caseAlias = await add("Case alias archive", ["case-pack-par2", "case-upper-par2", "case-pack"], 0, "", { pp: "3" });
   const caseAliasResult = await finished(caseAlias);
   assert.equal(caseAliasResult.status, "Completed", caseAliasResult.fail_message);
@@ -5279,7 +5167,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(firstFile.latency_ms >= 0, JSON.stringify(earlyReceipt));
   assert.equal(earlyReceipt.stages.fetch.steps, 4, "each archive and index uses one fetch step");
   assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 5, JSON.stringify(earlyReceipt));
-  // Verify the exit announcement directly. A slow runner can delay either queue alarm path.
   const queue = await mf.getDurableObjectNamespace("QUEUE", "control");
   const coordinator = queue.get(queue.idFromName("queue"));
   const settled = await coordinator.fetch(`https://queue.internal/fixture-settled?id=${early}`);
@@ -5290,8 +5177,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const stagedSets = await add("Archive boundary pause", [
     "direct-pause-first.z01", "direct-pause-first.zip", "direct-pause-second.z01", "direct-pause-second.zip", "direct-pause-tail",
   ], -2);
-  // Start the second archive first, but finish the first archive first. With one
-  // extraction slot, the pause at first.zip must let the first archive unpack.
   await arr("move_nzf_bulk", { name: "top", value: stagedSets, nzf_ids: "file-3" });
   await arr("queue", { name: "resume", value: stagedSets });
   const stagedResult = await finished(stagedSets);
@@ -5325,7 +5210,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(invalid);
   assert.equal(await (await bucket.get(invalid.key)).text(), "<invalid>");
 
-  // Eight downloaded singles, each its own staging scope, share one journal read.
   const singlesJob = await add(singlesPublish, singlesPublishIds, 0, "", { pp: "0" });
   const singlesResult = await finished(singlesJob);
   assert.equal(singlesResult.status, "Completed", singlesResult.fail_message);
@@ -5415,13 +5299,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const encryptedCheck = await add("Verify encrypted fixture", ["verify-encrypted"], 0, "", { pp: "1" });
   assert.equal((await finished(encryptedCheck)).status, "Completed");
   assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}/encrypted.zip`));
-  // The archive check sees every volume of a group PAR2 covers only in part.
   const splitCheck = await add("Verify partly covered split", ["split-par2", "split-first", "split-last"], 0, "", { pp: "1" });
   const splitResult = await finished(splitCheck);
   assert.equal(splitResult.status, "Completed", splitResult.fail_message);
   assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}/` })).objects
     .map(({ key }) => key.split("/").at(-1)).sort(), ["split.z01", "split.zip"]);
-  // Opaque RAR grouping still joins a covered volume to the others before the check.
   const opaqueCheck = await add("Verify partly covered RAR", ["opaque-rar-par2", "opaque-rar-first", "opaque-rar-last"], 0, "",
     { pp: "1" });
   const opaqueResult = await finished(opaqueCheck);
@@ -5461,7 +5343,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   console.log("SFV validation used 0 candidate versus 3 legacy data range GETs and preserved checksum failures");
   for (const [name, ids, failure] of [
     ["Reject corrupt archive", ["bad-checksum-zip"], /checksum/i],
-    // A PAR2 set that covers other files leaves the archive to the archive check.
     ["Reject partly verified archive", ["partial-par2", "partial-notes", "bad-checksum-zip"], /checksum/i],
     ["Reject partly covered split", ["split-par2", "split-damaged", "split-last"], /checksum/i],
     ["Reject unsafe archive", ["unsafe-tar"], /invalid archive/],
@@ -5558,7 +5439,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.deepEqual(Buffer.from(await restored.arrayBuffer()), mkv);
   assert.equal(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`), null);
 
-  // Remove previously saved fixture passwords so exhaustion and user input are exercised.
   settings.passwords = [];
   settings.output = { ...defaults, password_action: "pause" };
   await saveSettings();
@@ -5632,7 +5512,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal((await finished(allParity)).status, "Completed");
   assert.ok(calls.slice(callStart).some(([id]) => id === "<recovery>"));
   assert.ok(await bucket.head(`tv/Retained parity-${allParity}/set.vol1+3.par2`));
-  // A retained index that shares a volume's name does not vouch for that volume.
   settings.output.collision = "suffix";
   await saveSettings();
   const indexAlias = await add("Retained index alias", ["split-damaged", "split-last", "split-index-alias"], 0, "",
@@ -5641,7 +5520,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(indexAliasResult.status, "Failed", "the damaged split.z01 is not published");
   assert.match(indexAliasResult.fail_message, /checksum/i);
   assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}/` })).objects.length, 0);
-  // Retained PAR2 files stay out of archive grouping, so the healthy archive passes.
   const healthyAlias = await add("Retained index beside volume", ["split-first", "split-last", "split-index-alias"], 0, "",
     { pp: "1" });
   const healthyAliasResult = await finished(healthyAlias);
@@ -5753,7 +5631,6 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   for (const id of recoveredIds) assert.equal(await staging.head(`_indexes/${id}.nzb`), null);
   await arr("queue", { name: "delete", value: rebuilt.join(",") });
   await until(async () => (await staging.list()).objects.length === 5);
-  // Interrupted benchmark runs leave their open uploads journaled.
   const started = Date.now();
   const interrupted = await Promise.all([0, 1, 2].map(async (i) => {
     const key = `_benchmarks/dead-run-${i}`;
@@ -5857,7 +5734,6 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
       if (!delivery.finished) assert.ok(delivery.delay > 0 && delivery.delay <= 20, delivery);
       assert.ok(!line.includes("fixture-rejected-payload") && !line.includes("fixture-transport-exception"));
       if (outcome === "rejected_response") {
-        // Retire this event after its first delivery and queue tick have both been observed.
         await configure(true, url.href, -3);
         await db.prepare("UPDATE service_notifications SET next_attempt = unixepoch() WHERE sequence = ?")
           .bind(delivery.sequence).run();
@@ -5867,7 +5743,6 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
         assert.equal(providerRequests.filter(({ payload }) => payload.message === message).length, 1);
         assert.equal(deliveryLogs().length, before + 1);
       }
-      // Remove this fixture before the next case so a due retry cannot send again.
       await db.prepare("DELETE FROM service_notifications WHERE target = ?").bind(isolatedTarget.name).run();
       deliveryCases.delete(message);
     }
@@ -6263,7 +6138,6 @@ async function stepStatsSmoke(db) {
   const id = await add("Step stats", files, 0, "", { pp: "0" });
   const result = await finished(id);
   assert.equal(result.status, "Completed", result.fail_message);
-  // The step writes its counters once, after all of its files, with the same totals.
   assert.deepEqual((await db.prepare("SELECT host FROM fixture_stats_writes").all()).results,
     [{ host: "news.example.net" }]);
   assert.deepEqual(await db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").all()

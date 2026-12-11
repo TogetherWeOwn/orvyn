@@ -49,17 +49,15 @@ BENCHMARK_WORKER_SCRIPTS = "nzb-control,nzb-articles,nzb-par2,nzb-egress"
 BENCHMARK_STAGING_BUCKET = "nzb-staging"
 BENCHMARK_COMPLETED_BUCKET = "nzb-completed"
 APP_BASE_PATH = "/downloads"
-# D1 and both R2 buckets are in Western Europe; pipelines start there.
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
-# Stored ZIP members are composed in R2 with the R2_S3_* secrets the release adds.
 PUBLISH_COMPOSE = "off"
 [triggers]
 crons = ["*/15 * * * *"]
 
 [limits]
 cpu_ms = 300000
-# Workflow instances share this budget across steps; receipts add one D1 write per step.
+# Workflow instances share this budget across steps.
 subrequests = 1000000
 
 [build]
@@ -96,7 +94,6 @@ class_name = "PipelineLauncher"
 name = "LANES"
 class_name = "DownloadLane"
 
-# Article batches go straight to the provider sessions owned by the Articles Worker.
 [[durable_objects.bindings]]
 name = "PROVIDERS"
 class_name = "ProviderConnections"

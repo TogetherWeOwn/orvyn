@@ -1,7 +1,5 @@
 import { QueueCoordinator as Coordinator } from "../build/index.js";
 
-// Run actual coordinator alarms with an isolated D1 binding. Hold the outbox
-// rows at enqueue so the fixture can check the recipient and settings snapshot.
 class D1Database {
   constructor(db) {
     this.db = db;
@@ -45,7 +43,6 @@ export class QueueCoordinator {
     this.coordinator = new Coordinator(state, { ...env, DB: this.binding });
   }
 
-  // The driver explicitly runs each tick.
   async alarm() {}
 
   async settings(name, providers, recipient) {
@@ -111,7 +108,6 @@ export class QueueCoordinator {
       }
       case "/pause": {
         await pause(1);
-        // Make at least two ticks contend for the same observation revision.
         const { promise, resolve } = Promise.withResolvers();
         let batches = 0;
         this.binding.beforeBatch = () => ++batches === 1 ? promise : resolve();
@@ -137,8 +133,6 @@ export class QueueCoordinator {
         break;
       case "/replace-recipient":
         await pause(1);
-        // Save settings after the old recipient has been prepared, before its
-        // transaction reaches D1. A stale tick must leave the transition pending.
         this.binding.beforeBatch = async () => {
           this.binding.beforeBatch = undefined;
           await this.settings("new", false, "new");

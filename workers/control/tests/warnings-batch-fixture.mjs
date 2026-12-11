@@ -1,8 +1,6 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import Control from "../build/index.js";
 
-// Runs the real Control module against a D1 binding that counts round trips and
-// configuration reads, and reports both in response headers.
 export default class extends WorkerEntrypoint {
   async fetch(request) {
     let calls = 0;
@@ -10,7 +8,6 @@ export default class extends WorkerEntrypoint {
     const seen = [];
     const real = new WeakMap();
     const note = (query) => {
-      // The credential check and background diagnostics bookkeeping are not part of the route.
       if (query.startsWith("SELECT scope,digest")) {
         calls--;
         return;
@@ -51,12 +48,10 @@ export default class extends WorkerEntrypoint {
       },
     });
     const env = Object.assign(Object.create(this.env), { DB });
-    // Hold background work until the route's own reads are counted.
     const background = [];
     const ctx = Object.create(this.ctx);
     let route;
     ctx.waitUntil = (promise) => {
-      // Reads after the first background task belong to bookkeeping, not the route.
       route ??= { calls, configReads, seen: [...seen] };
       background.push(promise);
     };

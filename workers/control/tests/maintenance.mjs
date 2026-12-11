@@ -1,4 +1,3 @@
-// Run after building Control: node workers/control/tests/maintenance.mjs <wrangler-bin>
 import assert from "node:assert/strict";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";

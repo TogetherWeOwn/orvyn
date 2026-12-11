@@ -2,14 +2,11 @@ import assert from "node:assert/strict";
 import { createDecipheriv, createHash } from "node:crypto";
 import { failedPrefix, moved, renamed } from "./publish-claim-fixture.mjs";
 
-// Statements a step issues to claim its destination and prefix before the first destination
-// byte: one write now, one row read and two writes before the claim shared one statement.
 const claimed = { reads: 0, writes: 1 };
 const separate = { reads: 1, writes: 2 };
 
 const digest = (body) => createHash("sha256").update(body).digest("hex");
 
-// The sealed destination carries a random nonce, so compare what it decrypts to.
 export function unsealDestination(configKey, id, sealed) {
   const raw = Buffer.from(sealed, "base64");
   const decipher = createDecipheriv("aes-256-gcm", Buffer.from(configKey, "base64"), raw.subarray(0, 12));
@@ -25,7 +22,6 @@ export async function publishClaimSmoke(context) {
   const savedOutput = settings.output;
   const savedDestination = settings.destination;
   const savedPasswords = settings.passwords;
-  // A configured password list keeps archives off the streaming route this proof measures.
   settings.passwords = [];
   settings.output = { ...savedOutput, direct_unpack: true, deobfuscate: true };
   const external = {
@@ -83,7 +79,6 @@ export async function publishClaimSmoke(context) {
       assert.equal(result.status, "Failed", mode);
       assert.deepEqual(actual, [], mode);
       assert.equal(job.publication_destination, null, mode);
-      // The failure clears the refused prefix, so no destination or prefix stays recorded.
       assert.equal(job.output_prefix, null, mode);
     } else {
       assert.equal(result.status, "Completed", `${mode}: ${result.fail_message}`);
@@ -109,7 +104,6 @@ export async function publishClaimSmoke(context) {
     return found.length === attempts && found.every((step) => sameClaim(step, wanted));
   });
 
-  // One claim statement per archive step, with the same destination, prefix, keys and bytes.
   const tv = (name) => (id) => `tv/${name}-${id}/`;
   const paired = await run("paired", {
     root: tv("Publish claim paired"),
@@ -122,8 +116,6 @@ export async function publishClaimSmoke(context) {
   const total = paired.observed.reduce((sum, step) => sum + step.reads + step.writes, 0);
   assert.equal(total, baseline ? 12 : 4, "claim statements across a four-archive job");
 
-  // The step result is lost after the first archive was published: the retry finds the
-  // prefix and destination already saved and keeps them.
   const retried = await run("retry", {
     root: tv("Publish claim retry"),
     expect: {
@@ -135,8 +127,6 @@ export async function publishClaimSmoke(context) {
   summary.retry = retried.observed.map(({ name, attempt, reads, writes }) => ({ name, attempt, reads, writes }));
   assert.equal(count(retried.observed, archiveSteps[0])[1].row.output_prefix, retried.job.output_prefix);
 
-  // A category or name change after the phase claim still publishes under the new value:
-  // the one-statement write matches no row, and the step reads the job again.
   const category = await run("category", {
     root: (id) => `${moved}/Publish claim category-${id}/`,
     expect: {
@@ -158,7 +148,6 @@ export async function publishClaimSmoke(context) {
   assert.equal(rename.job.name, renamed);
   summary.rename = rename.observed.map(({ name, reads, writes }) => ({ name, reads, writes }));
 
-  // A cancelled job claims nothing and publishes nothing.
   const cancelled = await run("cancel", {
     root: tv("Publish claim cancel"),
     expect: {
@@ -167,7 +156,6 @@ export async function publishClaimSmoke(context) {
   });
   summary.cancel = cancelled.observed.map(({ name, reads, writes }) => ({ name, reads, writes }));
 
-  // A saved prefix under the failed-output root is refused before any write.
   const failed = await run("failed", {
     root: (id) => `${failedPrefix.slice(1)}-${id}/`,
     expect: {
@@ -176,7 +164,6 @@ export async function publishClaimSmoke(context) {
   });
   summary.failed = failed.observed.map(({ name, attempt, reads, writes }) => ({ name, attempt, reads, writes }));
 
-  // An external S3 destination records the same sealed destination and keys.
   const s3 = await run("s3", {
     count: 2,
     destination: { kind: "s3", external },
@@ -187,7 +174,6 @@ export async function publishClaimSmoke(context) {
   });
   summary.s3 = s3.observed.map(({ name, reads, writes }) => ({ name, reads, writes }));
 
-  // A job with no archive claims through the standalone-file step: one write for both columns.
   const body = Buffer.from("publish claim plain\n");
   parts.set("<publish-claim-plain>", ["plain.txt", body]);
   const plain = await run("plain", {
