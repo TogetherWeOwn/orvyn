@@ -1,6 +1,3 @@
-//! Fingerprints the dashboard so browsers can cache its assets forever and
-//! revalidate the page shell cheaply.
-
 use std::{collections::BTreeMap, env, fmt::Write as _, fs, path::PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -29,7 +26,6 @@ fn main() {
     }
     let full_messages = serde_json::to_string(&messages).expect("full Spanish catalog");
     let catalog = fingerprint(&full_messages);
-    // Drop tag indentation from the response without joining lines.
     let page = read("index.html")
         .split_inclusive('\n')
         .map(|line| {
@@ -74,7 +70,6 @@ fn main() {
     }
 }
 
-/// First 16 hex characters of the SHA-256 digest.
 fn fingerprint(text: &str) -> String {
     Sha256::digest(text.as_bytes())[..8]
         .iter()
@@ -84,7 +79,6 @@ fn fingerprint(text: &str) -> String {
         })
 }
 
-/// The page may carry exactly one inline script; the CSP allows it by hash.
 fn inline_script(page: &str) -> &str {
     let mut parts = page.split("<script>");
     let (_, Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {

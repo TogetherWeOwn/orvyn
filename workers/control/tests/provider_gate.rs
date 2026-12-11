@@ -20,8 +20,6 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-/// Counts every usage query and cooldown read. Both answer from the current state, which the
-/// replay changes while a batch waits.
 #[derive(Default)]
 struct Counting {
     used: Cell<u64>,
@@ -45,8 +43,6 @@ impl Reads for Counting {
     }
 }
 
-/// One batch against a quota-capped provider: first pass, the optional wait (which runs
-/// `during_wait`), then the second pass. Mirrors the batch handler's order of reads.
 fn batch(reads: &Counting, waited: bool, during_wait: impl FnOnce(&Counting)) -> Option<Refusal> {
     block_on(async {
         if let Some(refusal) = quota(reads, true).await? {
