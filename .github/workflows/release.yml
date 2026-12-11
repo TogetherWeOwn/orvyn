@@ -1,10 +1,5 @@
 name: Release
 
-# Version tags for what is live. Every merge to main already deploys production
-# (deploy-production.yml); this workflow never deploys. A nightly tags the newest main
-# commit whose `deploy / production` status succeeded, a stable release tags that same live
-# commit with the next version, and each publishes the GitHub release. A pushed v* tag
-# publishes its release the same way. Nothing here gates a deploy.
 
 on:
   push:
@@ -31,13 +26,8 @@ on:
         required: false
         type: string
 
-# Serialize nightlies (scheduled and manual) so overlapping runs cannot build
-# the same commit twice or publish out of order. Stable tag releases get their
-# own group so a nightly never blocks them. Running publishers are never
-# canceled, and queue: max keeps every pending run instead of the default
-# newest-wins single slot, so a queued stable tag can never be silently
-# dropped. Automatic nightlies recheck the release gap after leaving the queue.
-# The tag prefix keeps products of one repository from queueing behind each other.
+# queue: max keeps every pending run instead of the default newest-wins single slot,
+# so a queued stable tag can never be silently dropped.
 concurrency:
   group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly' || inputs.channel == 'preview') && 'nightly' || 'stable' }}
   cancel-in-progress: false
@@ -48,11 +38,6 @@ permissions:
   id-token: none
 
 jobs:
-  # Picks the commit the release tags. Nightlies and manual stable releases tag the
-  # live commit, the newest main commit with a successful `deploy / production` status.
-  # Tag pushes tag their own commit. Scheduled runs also decide here whether a nightly is due.
-  # The PAUSE_NIGHTLY repository variable skips scheduled runs only; every later
-  # job needs this one, so a skip here skips the whole run.
   resolve_commit:
     name: Resolve release commit
     if: github.repository == 'TogetherWeOwn/orvyn' && (github.event_name != 'schedule' || vars.PAUSE_NIGHTLY != 'true')
@@ -75,7 +60,6 @@ jobs:
           DISPATCH_CHANNEL: ${{ inputs.channel }}
           DISPATCH_VERSION: ${{ inputs.version }}
         with:
-          # Every call here is a read; retry GitHub's transient 5xx and dropped connections.
           retries: 3
           script: |
             const {
@@ -167,11 +151,6 @@ jobs:
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${DISPATCH_CHANNEL:-preview}" == "preview" ]]; then
-            # Manual-only test train: exercises the release flow up to a draft
-            # release for a commit end users must never receive. Never scheduled.
-            # Same versioning as nightly under its own prerelease identifier.
-            # A preview release stays a draft (see "Publish prerelease") and
-            # nothing is published or deployed for it, so no install can be offered one.
             nightly_date="$(date -u -d "$NIGHTLY_DATE" +%Y%m%d)"
 
             node .github/scripts/resolve-release.cjs version \
@@ -191,11 +170,8 @@ jobs:
                 echo "workflow_dispatch stable releases need a version input or a published nightly." >&2
                 exit 1
               fi
-              # semver ships the version as given. calver keeps its day and takes that day's
-              # next free counter, so a second stable release on one day bumps N.
               node .github/scripts/resolve-release.cjs stable --version "$raw" --github-output
             else
-              # A pushed tag (a hotfix or a manual release) is the version, exactly as tagged.
               node .github/scripts/resolve-release.cjs stable \
                 --version "${GITHUB_REF_NAME#""}" --from-tag --github-output
             fi
@@ -212,8 +188,6 @@ jobs:
             --current-tag "${{ steps.release_meta.outputs.tag }}" \
             --github-output
 
-  # Tags and publishes the release record for the live commit.
-  # A service has no assets; the release is the tag and its notes.
   release:
     name: Publish GitHub Release
     needs: [preflight]
@@ -227,15 +201,9 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.ref }}
-          # Release notes need history back to the previous tag, not file contents.
           fetch-depth: 0
           filter: blob:none
 
-      # A preview release gets a warning instead of generated notes. Generated
-      # notes would list every commit since the previous preview, which is
-      # unmerged branch history no one should read as a changelog, and would
-      # make the release look like any other build to someone browsing the
-      # releases page.
       - name: Write preview release notes
         if: needs.preflight.outputs.release_channel == 'preview'
         shell: bash
@@ -278,9 +246,7 @@ jobs:
           make_latest: ${{ needs.preflight.outputs.make_latest }}
           token: ${{ github.token }}
 
-      # The action keeps a stable release a draft until its assets finish uploading, but publishes a
-      # prerelease first. Consumers react as soon as they see a release, so a prerelease also goes
-      # public only once every asset is attached. Previews stay drafts, because a draft has no git tag.
+      # Previews stay drafts, because a draft has no git tag.
       - name: Publish prerelease
         if: needs.preflight.outputs.is_prerelease == 'true' && needs.preflight.outputs.release_channel != 'preview'
         env:
@@ -303,8 +269,6 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
-      # A no-op until the DISCORD_RELEASE_WEBHOOK_URL secret exists. Announcing
-      # never fails a release that is already public.
       - name: Announce release on Discord
         continue-on-error: true
         env:

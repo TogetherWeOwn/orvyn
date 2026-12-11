@@ -106,7 +106,7 @@ class Force(unittest.TestCase):
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-sonari-cache-kv", "id": "k1"}])
-        rc, out = run(cf, "--apply")  # first sight: marker written, kept
+        rc, out = run(cf, "--apply")
         self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
         cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
         run(cf, "--apply")
@@ -148,9 +148,9 @@ class P(unittest.TestCase):
                     return 200, {"result": {"buckets": [{"name": "b2"}]}, "result_info": {}}
                 return 200, {"result": {"buckets": [{"name": "b1"}]}, "result_info": {"cursor": "c1"}}
             n = int(url.split("page=")[1].split("&")[0])
-            if "d1" in url:  # 150 dbs, no total_pages
+            if "d1" in url:
                 return 200, {"result": [{"name": f"d{i}"} for i in range((n-1)*100, min(n*100, 150))], "result_info": {"total_count": 150}}
-            return 200, {"result": [{"id": "same"}] * 100}  # ignores paging
+            return 200, {"result": [{"id": "same"}] * 100}
         cf = S.Cloudflare("t", "a", http=http)
         self.assertEqual(len(cf.get_all("d1/database")), 150)
         self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])

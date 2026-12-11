@@ -30,8 +30,6 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
-            // Only listed authors get a label; open issues number in the thousands,
-            // so unvouched is the default and stays unlabelled.
             const labelByStatus = { vouched: "vouch:trusted", denounced: "vouch:denounced" };
             const managedLabelNames = new Set(["vouch:trusted", "vouch:unvouched", "vouch:denounced"]);
 
@@ -82,13 +80,9 @@ jobs:
                 core.info(`Issue #${issue.number} (${issue.user.login}): ${status} -> ${next}`);
               }
 
-              // Only a newly opened issue is closed. One filed before its author was denounced
-              // may already have a fix on the way, so the sweep leaves those to maintainers.
-              // Someone else reopening it is a maintainer keeping it open.
               const reopenedByOther =
                 context.payload.action === "reopened" &&
                 context.payload.sender.login.toLowerCase() !== issue.user.login.toLowerCase();
-              // The PR rules refuse a list that names a login both ways, so nothing closes for one here.
               const trusted =
                 issue.user.type === "Bot" ||
                 ["OWNER", "MEMBER", "COLLABORATOR"].includes(issue.author_association) ||

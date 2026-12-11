@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Deploys the four Workers built by build-workers.sh as one PR preview test site,
-# `ts-<project>-pr<N>` on workers.dev (preview.yml). Creates the site's D1 database and R2
-# buckets once, then every push redeploys over them in the order deploy-workers.sh uses. The
-# fixture API_KEY and CONFIG_KEY are random and set only when the site is first created, so
-# data sealed with CONFIG_KEY survives later pushes. preview-cleanup.yml deletes the site.
-#
-# Usage: deploy-preview.sh <pr-number> <sha of the PR head, used as the version tag>
-# Runs from the default branch with the PR's built Worker files laid over workers/ (preview.yml).
-# Env: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, WORKERS_DEV_SUBDOMAIN; optional
-# PREVIEW_CF_ACCESS_TEAM_DOMAIN and PREVIEW_CF_ACCESS_AUD (without them control denies requests).
 set -euo pipefail
 { set +x; } 2>/dev/null
 
@@ -27,7 +17,6 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 wrangler=(npm exec --yes --package=wrangler@4.169.0 -- wrangler)
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
 
-# One D1 database and two R2 buckets per site, created once.
 db_id=$("${wrangler[@]}" d1 list --json | jq -r --arg n "$prefix-db" '.[] | select(.name == $n) | .uuid')
 if [[ -z $db_id ]]; then
   "${wrangler[@]}" d1 create "$prefix-db" --location weur
@@ -49,7 +38,6 @@ par2=workers/par2-repair/wrangler.preview.toml
 egress=workers/egress/wrangler.preview.toml
 env_args=(--env staging)
 
-# A site without a control Worker is new: give control and articles one shared fixture CONFIG_KEY.
 control_secrets=
 articles_secrets=
 trap 'rm -f -- "${control_secrets:-}" "${articles_secrets:-}"' EXIT
@@ -73,7 +61,7 @@ fi
 
 "${wrangler[@]}" d1 migrations apply DB --config "$control" "${env_args[@]}" --remote
 
-deploy() { # <config> [secrets file]
+deploy() {
   local extra=()
   [[ -z ${2:-} ]] || extra=(--secrets-file "$2")
   "${wrangler[@]}" deploy --config "$1" "${env_args[@]}" --keep-vars "${extra[@]}" --tag "$sha" --message "$run_url"

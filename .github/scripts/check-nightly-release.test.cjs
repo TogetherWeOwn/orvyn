@@ -73,7 +73,6 @@ for (const comparisonStatus of ["behind", "diverged"]) {
   });
 }
 
-// `pages` holds the GraphQL release pages; `releases` is shorthand for one page.
 function fixture({ releases = [nightly(MINIMUM_RELEASE_GAP_HOURS + 1)], pages = [releases], comparisonStatus = "ahead" } = {}) {
   const calls = [];
   const cursors = [];

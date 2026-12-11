@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Writes the four Wrangler configs of one PR preview site. Stdlib only.
-
-A preview is the repository's `[env.staging]` blocks renamed to the test-site prefix
-`ts-<project>-<key>` (see docs/operations/00_development.md#test-sites): one Worker, Workflow,
-D1 database and pair of R2 buckets per key, control on workers.dev, no custom domain, no
-cron, no composed publication. Each config is written next to the one it came from, so the
-relative paths in it (entry, assets, migrations) keep working; deploy it with `--env staging`.
-
-Usage: preview_config.py --key pr12 --database-id UUID [--var NAME=VALUE ...] [--project orvyn]
-"""
 import argparse, re, sys
 from pathlib import Path
 
@@ -39,7 +29,6 @@ def render(role, text, prefix, database_id, extra_vars=()):
     if section not in text:
         raise ValueError(f"{CONFIGS[role]} has no [env.staging] block")
     head, tail = text.split(section, 1)
-    # The D1 database shares its literal name with the control Worker, so rename it first.
     tail = tail.replace(STAGING_D1, f'database_name = "{prefix}-db"\ndatabase_id = "{database_id}"')
     for old, new in site_names(prefix).items():
         tail = tail.replace(old, new)

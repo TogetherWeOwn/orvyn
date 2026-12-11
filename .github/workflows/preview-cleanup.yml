@@ -1,11 +1,7 @@
 name: Clean up preview
 
-# Tears down test site `ts-orvyn-pr<N>` when `preview` is removed or the PR closes. The
-# hourly test-site sweep (test-site-sweep.yml) is the backstop for a teardown that fails.
-#
 # This runs under pull_request_target, so the workflow and the sweep script come from the
-# default branch. No PR code runs here, which is why it needs no approval and why a PR cannot
-# edit its own teardown to reach secrets.
+# default branch.
 on:
   pull_request_target:
     types: [unlabeled, closed]
@@ -30,8 +26,7 @@ jobs:
         (github.event.action == 'closed' && contains(github.event.pull_request.labels.*.name, 'preview'))
       )
     # Job-level so that events which skip this job never take the group's pending slot.
-    # GitHub replaces a pending run in a group with a newer one, which would drop a queued
-    # teardown. Same group as the deploy, so a teardown never overlaps its own PR's deploy.
+    # GitHub replaces a pending run in a group with a newer one, which would drop a queued teardown.
     concurrency:
       group: preview-${{ github.event.pull_request.number || inputs.pull_request }}
       cancel-in-progress: false

@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# Deploys the four Workers built by build-workers.sh to production. deploy-production.yml runs
-# it on every merge to main. Order: D1 migrations, then the service-only Workers, then the
-# public control Worker; each version is tagged with the commit SHA and checked.
-#
-# Usage: deploy-workers.sh production <sha>
 set -euo pipefail
-# Credentials are expanded below; never trace them.
 { set +x; } 2>/dev/null
 
 target=${1:?Expected production}
@@ -27,7 +21,6 @@ declare +x compose_s3_access_key_id="$R2_S3_ACCESS_KEY_ID" compose_s3_secret_acc
 declare +x rum_site_token="${WEB_ANALYTICS_SITE_TOKEN:-}"
 unset R2_S3_ACCESS_KEY_ID R2_S3_SECRET_ACCESS_KEY WEB_ANALYTICS_SITE_TOKEN
 export WRANGLER_SEND_METRICS=false
-# build-workers.sh already built every bundle; the wrangler [build] commands skip on this.
 export WRANGLER_BUILD_PREBUILT=1
 
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
@@ -36,7 +29,6 @@ control=workers/control/wrangler.toml
 egress=workers/egress/wrangler.toml
 configs=("$egress" workers/control/wrangler.articles.toml workers/par2-repair/wrangler.toml "$control")
 run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-local}"
-# Add control-only bindings to the exact version being deployed.
 secrets=$(umask 077 && mktemp)
 status_error=
 trap 'rm -f -- "$secrets" "${status_error:-}"' EXIT
@@ -52,7 +44,6 @@ unset compose_s3_access_key_id compose_s3_secret_access_key rum_site_token
 printf '## %s deployment\n\nRevision %s\n\n' "$target" "$sha" >> "$summary"
 test "$(git rev-parse HEAD)" = "$sha"
 
-# Validate all bundles and collect rollback versions before touching D1.
 for config in "${configs[@]}"; do
   "${wrangler[@]}" deploy --config "$config" "${env_args[@]}" --dry-run
   if status=$("${wrangler[@]}" deployments status --config "$config" "${env_args[@]}" --json 2>"$status_error"); then
@@ -71,7 +62,6 @@ printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"
 "${wrangler[@]}" d1 migrations apply DB --config "$control" "${env_args[@]}" --remote
 printf -- '- D1 migrations applied or already current\n' >> "$summary"
 
-# Update the service-only Workers before the public control Worker.
 for config in "${configs[@]}"; do
   extra=()
   if [[ $config == "$control" ]]; then

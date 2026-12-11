@@ -1,15 +1,9 @@
 name: Deploy production
 
-# Every merge to main deploys the four Workers to production, with no approval step.
-# Required checks and review happen before the merge; D1 changes ship as rollback-safe
-# expand/contract migrations (the Migrations job in ci.yml). Pull requests preview in
-# preview.yml instead of a shared staging deploy.
 on:
   push:
     branches:
       - main
-  # Redeploys main after a variable or secret change. Roll back a bad deploy with a
-  # revert merge, or with `wrangler rollback` (docs/operations/03_release.md#recovering).
   workflow_dispatch:
 
 permissions:
@@ -46,7 +40,6 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
-      # Reads the cache the CI Build job saves on main, so the Wasm build starts warm.
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

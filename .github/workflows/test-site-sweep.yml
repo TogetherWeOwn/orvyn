@@ -1,10 +1,5 @@
 name: test-site-sweep
 
-# Owner rule 2026-12-04: parallel test sites live on *.workers.dev only and are
-# deleted automatically. Deletes each test site's Workers, Workflows, D1, R2,
-# queues, KV and Hyperdrive once its PR is merged/closed, it is idle 24 h, or it
-# is 72 h old. Deterministic, no AI.
-
 on:
   schedule:
     - cron: "17 * * * *"
