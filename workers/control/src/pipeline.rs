@@ -94,7 +94,7 @@ fn download_key(scope: &str) -> String {
     format!("_staging/{scope}/file")
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PartReceipt {
     cursor: download::Cursor,
     etag: Option<String>,
@@ -134,14 +134,7 @@ impl StagedGeneration {
 struct DownloadCheckpoint<'a> {
     upload: std::borrow::Cow<'a, str>,
     first: u16,
-    receipt: PartReceipt,
-}
-
-#[derive(Serialize)]
-struct CheckpointRef<'a> {
-    upload: &'a str,
-    first: u16,
-    receipt: &'a PartReceipt,
+    receipt: std::borrow::Cow<'a, PartReceipt>,
 }
 
 impl DownloadCheckpoint<'_> {
@@ -149,7 +142,7 @@ impl DownloadCheckpoint<'_> {
         DownloadCheckpoint {
             upload: self.upload.into_owned().into(),
             first: self.first,
-            receipt: self.receipt,
+            receipt: std::borrow::Cow::Owned(self.receipt.into_owned()),
         }
     }
 }
@@ -994,9 +987,9 @@ impl Pipeline {
         let (mut part, mut receipt) = if let Some(stored) = stored {
             let part = parts.start + 1 + stored.receipt.next_etags.len() as u16;
             if part >= parts.end || stored.receipt.done {
-                return Ok(stored.receipt);
+                return Ok(stored.receipt.into_owned());
             }
-            (part, stored.receipt)
+            (part, stored.receipt.into_owned())
         } else {
             (
                 parts.start,
@@ -1104,10 +1097,10 @@ impl Pipeline {
                     done_bytes: receipt.cursor.received,
                     complete: damaged.then_some(0),
                 };
-                let journal = serde_json::to_string(&CheckpointRef {
-                    upload: upload.as_str(),
+                let journal = serde_json::to_string(&DownloadCheckpoint {
+                    upload: upload.as_str().into(),
                     first: parts.start,
-                    receipt: &receipt,
+                    receipt: std::borrow::Cow::Borrowed(&receipt),
                 })?;
                 context
                     .db
