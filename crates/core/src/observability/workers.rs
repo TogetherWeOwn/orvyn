@@ -134,7 +134,6 @@ impl Observation {
         self.rss_claim_attempted.set(Some(attempted));
     }
 
-    /// Classify a failure reported inside a successful HTTP response.
     pub fn set_application_error_class(&self, class: &'static str) {
         self.application_error_class.set(Some(class));
     }
@@ -288,7 +287,6 @@ pub fn deployed_failure(env: &Env, status: u16, class: &'static str) {
         let version = env.get_binding::<WorkerVersionMetadata>("WORKER_VERSION");
         let tag = version.ok().map(|version| version.tag());
         let mut event = context.event(status, Some(class), context.job_ref.as_ref(), None);
-        // A release can deploy a tested bundle from an equivalent Git tree.
         event.commit = tag
             .as_deref()
             .filter(|sha| super::hex(sha, 40))
@@ -371,21 +369,17 @@ fn serving_commit<'a>(
     deployment_tag: Option<&'a str>,
     build_sha: Option<&'a str>,
 ) -> Option<&'a str> {
-    // A release can deploy a tested bundle from an equivalent Git tree.
     deployment_tag
         .filter(|sha| super::hex(sha, 40))
         .or(build_sha)
 }
 
-/// Complete a private HTTP invocation without letting raw Worker errors reach
-/// the runtime's exception logs.
 pub async fn http(
     context: Context,
     future: impl Future<Output = Result<Response>>,
 ) -> Result<Response> {
     let response = match scope(Some(context.clone()), future).await {
         Ok(response) => response,
-        // Not 503: internal callers read 503 as a provider cooldown.
         Err(_) => Response::error("Internal service unavailable", 500)?,
     };
     context.finish(response.status_code());
