@@ -3,6 +3,18 @@ use serde_json::{json, Map, Value};
 
 pub const SCHEMA: &str = "job-receipt/v1";
 const MB: f64 = 1_000_000.0;
+// A receipt write must never hold a finished step open or push it past its timeout.
+const WRITE_LIMIT_MS: u64 = 2_000;
+// Time kept before the step deadline for the Workflow checkpoint.
+const CHECKPOINT_MARGIN_MS: u64 = 60_000;
+
+pub fn write_budget(deadline: Option<u64>, ended: u64) -> u64 {
+    deadline
+        .unwrap_or(0)
+        .saturating_sub(CHECKPOINT_MARGIN_MS)
+        .saturating_sub(ended)
+        .min(WRITE_LIMIT_MS)
+}
 
 pub fn stage(phase: &str) -> &'static str {
     match phase {

@@ -11,12 +11,9 @@ use worker::{
 
 use crate::{analytics::METRICS, db::Db, meter::Meter};
 pub use report::route_label;
-use report::{group, joined_query, receipt, stage, JobRow, JoinedRow, StageRow, SCHEMA};
-
-// A receipt write must never hold a finished step open or push it past its timeout.
-const WRITE_LIMIT_MS: u64 = 2_000;
-// Time kept before the step deadline for the Workflow checkpoint.
-const CHECKPOINT_MARGIN_MS: u64 = 60_000;
+use report::{
+    group, joined_query, receipt, stage, write_budget, JobRow, JoinedRow, StageRow, SCHEMA,
+};
 
 pub async fn record_step(
     env: &Env,
@@ -30,11 +27,7 @@ pub async fn record_step(
         return;
     };
     let ended = crate::meter::now().max(started);
-    let limit = deadline
-        .unwrap_or(0)
-        .saturating_sub(CHECKPOINT_MARGIN_MS)
-        .saturating_sub(ended)
-        .min(WRITE_LIMIT_MS);
+    let limit = write_budget(deadline, ended);
     if limit == 0 {
         nzb_core::observability::note("stage_receipt_deadline");
         return;
