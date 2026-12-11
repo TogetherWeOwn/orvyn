@@ -1,11 +1,7 @@
-# Files Macroscope skips during code review and in Check Run Agents.
 # This file REPLACES Macroscope's built-in defaults rather than extending them,
-# so the defaults are reproduced below (from docs.macroscope.com, Code Review),
-# followed by this repository's own entries at the end.
-# One glob per line; not Markdown, and excluded from cargo fmt for that reason.
+# so the defaults are reproduced below (from docs.macroscope.com, Code Review).
+# One glob per line; not Markdown.
 
-# ---- Macroscope defaults ----
-# === Vendored / dependency directories ===
 **/.git/**
 **/__pycache__/**
 **/.pytest_cache/**
@@ -34,12 +30,10 @@
 **/third_party/**
 **/Pods/**
 **/.bundle/**
-# === Root-anchored ambiguous directories ===
 build/**
 out/**
 env/**
 ENV/**
-# === Generated / build-output directories (match anywhere) ===
 **/target/**
 **/dist/**
 **/generated/**
@@ -48,14 +42,11 @@ ENV/**
 **/generated-sources/**
 **/generated-src/**
 **/src/main/generated/**
-# === Minified build output ===
 **/*.min.js
 **/*.min.css
 **/*.bundle.js
-# === Yarn PnP loader files ===
 **/.pnp.cjs
 **/.pnp.loader.mjs
-# === Generated protobuf / codegen files ===
 **/*_pb.d.ts
 **/*_pb.js
 **/*.pb.go
@@ -74,7 +65,6 @@ ENV/**
 **/*.gen.tsx
 **/*.gen.js
 **/*.gen.jsx
-# === Package manager files ===
 **/go.mod
 **/package.json
 **/*.pbxproj
@@ -86,13 +76,11 @@ ENV/**
 **/bun.lock
 **/.eslintrc
 **/.eslintignore
-# === Lock / sum files ===
 **/go.sum
 **/package-lock.json
 **/pnpm-lock.yaml
 **/yarn.lock
 **/Package.resolved
-# === Images ===
 **/*.jpg
 **/*.jpeg
 **/*.png
@@ -102,13 +90,11 @@ ENV/**
 **/*.webp
 **/*.bmp
 **/*.tiff
-# === Fonts ===
 **/*.woff
 **/*.woff2
 **/*.ttf
 **/*.eot
 **/*.otf
-# === Media ===
 **/*.mp3
 **/*.mp4
 **/*.wav
@@ -118,14 +104,12 @@ ENV/**
 **/*.flac
 **/*.ogg
 **/*.srt
-# === Archives ===
 **/*.zip
 **/*.tar
 **/*.gz
 **/*.rar
 **/*.7z
 **/*.bz2
-# === Documents ===
 **/*.pdf
 **/*.doc
 **/*.docx
@@ -133,7 +117,6 @@ ENV/**
 **/*.xlsx
 **/*.ppt
 **/*.pptx
-# === Data / serialized ===
 **/*.db
 **/*.sqlite
 **/*.sqlite3
@@ -143,12 +126,10 @@ ENV/**
 **/*.npy
 **/*.pkl
 **/*.jsonl
-# === ML models ===
 **/*.onnx
 **/*.tflite
 **/*.h5
 **/*.safetensors
-# === Compiled / binary ===
 **/*.exe
 **/*.dll
 **/*.so
@@ -159,11 +140,9 @@ ENV/**
 **/*.o
 **/*.a
 **/*.wasm
-# === Certificates / keys ===
 **/*.cer
 **/*.pem
 **/*.p12
-# === Platform-specific / non-reviewable ===
 **/*.stringsdict
 **/*.snap
 **/*.adoc
@@ -180,9 +159,7 @@ ENV/**
 **/*.csv
 **/*.grpc.reflection
 **/*.js.map
-# === Go ===
 **/*_test.go
-# === TypeScript / JavaScript ===
 **/*.test.ts
 **/*.test.tsx
 **/*.test.js
@@ -212,10 +189,8 @@ ENV/**
 **/*.integration.mjs
 **/*.integration.cjs
 **/__tests__/**
-# === Python ===
 **/test_*.py
 **/*_test.py
-# === Java / Kotlin ===
 **/*Test.java
 **/*Tests.java
 **/*Spec.java
@@ -230,27 +205,22 @@ ENV/**
 **/src/test/kotlin/**
 **/src/androidTest/**
 **/src/integrationTest/**
-# === Swift ===
 **/*Tests.swift
 **/*UITests.swift
 **/*Tests/**
 **/*UITests/**
-# === Rust ===
 **/tests/*.rs
 **/*_test.rs
 **/test_*.rs
-# === Ruby ===
 **/*_test.rb
 **/*_spec.rb
 **/test_*.rb
-# === Generic test directories ===
 **/test/**
 **/tests/**
 **/spec/**
 **/specs/**
 **/e2e/**
 
-# ---- orvyn ----
 - `Cargo.lock`
 - `vendor/**` (patched third-party archive crates)
 - `crates/par2/fixtures/**` and `crates/unpack/fixtures/**` (binary test fixtures)

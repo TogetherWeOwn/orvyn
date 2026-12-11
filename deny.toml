@@ -1,5 +1,3 @@
-# Supply-chain policy, checked by `make deny` and by CI on pull requests. Add an exception only
-# with a comment saying why. Replaces the pre-blueprint `cargo audit --deny yanked` CI step.
 [graph]
 all-features = true
 
@@ -13,19 +11,15 @@ ignore = [
 [licenses]
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "bzip2-1.0.6", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.93
-# The allow list is a policy, not a list of what is used today.
 unused-allowed-license = "allow"
-# The workspace crates are private (publish = false) and carry no licence field.
 private = { ignore = true }
 
 [bans]
 multiple-versions = "warn"
-# `*` accepts any version, including a hijacked one. Warn, not deny: the patched copies in
-# vendor/ (unrar-rs, sevenz-rust2, lzma-rust2) depend on crates/window by path, and cargo-deny
-# does not exempt path dependencies of crates that are not `publish = false`. Registry wildcards
-# still show up as warnings in every run.
+# Warn, not deny: the patched copies in vendor/ (unrar-rs, sevenz-rust2, lzma-rust2) depend on
+# crates/window by path, and cargo-deny does not exempt path dependencies of crates that are not
+# `publish = false`.
 wildcards = "warn"
-# Workspace crates depend on each other and on vendor/ by path; path dependencies are not wildcards.
 allow-wildcard-paths = true
 
 [sources]
