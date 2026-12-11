@@ -1,5 +1,3 @@
-//! Decode a yEnc article into borrowed or owned storage.
-
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -32,13 +30,11 @@ struct Header {
     part: Option<u64>,
 }
 
-/// A located yEnc begin line and the cursor immediately after it.
 pub struct Begin<'a> {
     fields: &'a [u8],
     lines: Lines<'a>,
 }
 
-/// Find the first yEnc begin line in an article, leaving its body unread.
 pub fn begin(article: &[u8]) -> Option<Begin<'_>> {
     let mut lines = lines(article);
     let fields = lines.find_map(|line| line.strip_prefix(b"=ybegin "))?;
@@ -269,8 +265,6 @@ fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> usize {
     use core::arch::wasm32::{
         i8x16_bitmask, u8x16_eq, u8x16_splat, u8x16_sub, v128_load, v128_store,
     };
-    // Both references cover a full vector. Bytes from the first escape onward are
-    // overwritten by subsequent iterations before they enter the checksum.
     unsafe {
         let bytes = v128_load(input.as_ptr().cast());
         let escapes = i8x16_bitmask(u8x16_eq(bytes, u8x16_splat(b'=')));
@@ -341,7 +335,6 @@ mod tests {
         assert_eq!(filename(article), None);
         let mut output = [0];
         let info = decode(article, &mut output).unwrap();
-        // Without a trailer checksum the decoder still reports the body CRC.
         assert_eq!(info.crc32, crc32fast::hash(&output));
         assert_eq!(decode_owned(article).unwrap(), (output.to_vec(), info));
         assert_eq!(
@@ -436,7 +429,6 @@ mod tests {
             }
             input.extend_from_slice(b"\r\n");
         }
-        // CRC32 of the byte sequence 0 through 255.
         input.extend_from_slice(b"=yend size=256 crc32=29058c73\r\n");
         let mut output = [0; 258];
         assert_eq!(

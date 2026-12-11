@@ -1,5 +1,3 @@
-//! Workers connector for direct TLS or SOCKS5 with verified origin TLS.
-
 use std::cell::Cell;
 #[cfg(feature = "socks5")]
 use std::cell::RefCell;
@@ -285,7 +283,6 @@ async fn open(
     let permit = limit.acquire()?;
     let (socket, reader) = if limit.byob_reads {
         let raw = connect(endpoint, security).map_err(|_| Error::Socket)?;
-        // A stream without BYOB support keeps the socket's own reader.
         let reader = raw
             .readable()
             .ok()
@@ -353,7 +350,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
 
 struct OwnedSocket {
     socket: Option<(Socket, OwnedSemaphorePermit)>,
-    /// Reads the socket instead of its default reader when set.
     reader: Option<ByobReader>,
 }
 
@@ -402,7 +398,6 @@ impl AsyncRead for OwnedSocket {
     }
 }
 
-/// Largest read from a socket, matching the NNTP reader's buffer.
 pub const SOCKET_READ: u32 = 64 * 1024;
 
 /// Reads a byte stream through a BYOB reader into one reused buffer. The runtime's
@@ -412,10 +407,8 @@ pub const SOCKET_READ: u32 = 64 * 1024;
 pub struct ByobReader {
     reader: web_sys::ReadableStreamByobReader,
     chunk: u32,
-    /// The buffer returned by the last read, reused by the next one.
     buffer: Option<ArrayBuffer>,
     pending: Option<JsFuture>,
-    /// Bytes read but not yet returned, and how many of them were already returned.
     filled: Option<(Uint8Array, u32)>,
     done: bool,
 }
@@ -616,8 +609,6 @@ mod tests {
         assert!(reading.capped(NonZeroU16::MIN).byob_reads);
     }
 
-    /// A stream that enqueues `chunks` of the given sizes, numbering bytes from zero, and
-    /// counts how often it was cancelled in `globalThis.cancelled`.
     fn stream(kind: &str, chunks: &[u32]) -> web_sys::ReadableStream {
         let body = format!(
             "globalThis.cancelled = 0; let next = 0; const sizes = {chunks:?};
@@ -626,7 +617,6 @@ mod tests {
                     const size = sizes.shift();
                     if (size === undefined) {{
                         controller.close();
-                        // A pending BYOB read settles once its view is returned.
                         return controller.byobRequest?.respond(0);
                     }}
                     controller.enqueue(Uint8Array.from({{ length: size }}, () => next++ & 255));
@@ -657,7 +647,6 @@ mod tests {
         let mut first = [0; 3];
         reader.read_exact(&mut first).await.unwrap();
         assert_eq!(first[..], numbered(0..3));
-        // Crosses chunk boundaries with reads no longer than the reader's chunk.
         let mut middle = vec![0; 310];
         reader.read_exact(&mut middle).await.unwrap();
         assert_eq!(middle, numbered(3..313));

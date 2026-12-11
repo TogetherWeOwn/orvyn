@@ -1,5 +1,3 @@
-//! NNTP framing, yEnc decoding, and TLS connections for Cloudflare Workers.
-
 pub mod nntp;
 pub mod yenc;
 

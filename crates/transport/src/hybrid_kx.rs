@@ -1,12 +1,3 @@
-//! Hybrid post-quantum TLS 1.3 key exchange `X25519MLKEM768` (group 0x11EC).
-//!
-//! Client share: ML-KEM-768 encapsulation key (1184 bytes) || X25519 public key (32).
-//! Server share: ML-KEM-768 ciphertext (1088 bytes) || X25519 public key (32).
-//! Shared secret: ML-KEM shared key (32 bytes) || X25519 shared secret (32).
-//!
-//! The X25519 half reuses the provider's own X25519 group, so the size-capped
-//! articles Wasm carries no second X25519 implementation.
-
 use std::sync::OnceLock;
 
 use getrandom::SysRng;
@@ -21,9 +12,6 @@ const MLKEM_PUBLIC: usize = 1184;
 const MLKEM_CIPHERTEXT: usize = 1088;
 const X25519_LEN: usize = 32;
 
-/// Puts X25519MLKEM768 first, built on the X25519 group already in `groups`.
-/// The classic groups stay as fallback, and X25519 rides along as a second
-/// key share, so classic-only servers need no HelloRetryRequest.
 pub(crate) fn prepend(groups: &mut Vec<&'static dyn SupportedKxGroup>) {
     static HYBRID: OnceLock<X25519MlKem768> = OnceLock::new();
     if let Some(&classic) = groups.iter().find(|g| g.name() == NamedGroup::X25519) {
@@ -38,8 +26,6 @@ struct X25519MlKem768 {
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        // An ML-KEM entropy failure becomes a TLS error. (The provider's own
-        // X25519 start below still panics on one.)
         let decapsulation = DecapsulationKey::try_generate_from_rng(&mut SysRng)
             .map_err(|_| Error::FailedToGetRandomBytes)?;
         let classic = self.classic.start()?;
@@ -126,21 +112,18 @@ impl ActiveKeyExchange for Active {
     }
 }
 
-/// Server role for in-memory handshakes in tests.
 #[cfg(test)]
 pub(crate) mod server {
     use super::*;
     pub(crate) use getrandom::rand_core::UnwrapErr;
     pub(crate) use ml_kem::{ml_kem_768::EncapsulationKey, Encapsulate};
 
-    /// The client group (X25519MLKEM768 first) over the provider's own groups.
     pub(crate) fn client() -> &'static dyn SupportedKxGroup {
         let mut groups = rustls_rustcrypto::provider().kx_groups;
         prepend(&mut groups);
         groups[0]
     }
 
-    /// X25519MLKEM768 with a server role.
     pub(crate) fn group() -> &'static dyn SupportedKxGroup {
         static SERVER: OnceLock<Server> = OnceLock::new();
         SERVER.get_or_init(|| Server(client()))
@@ -211,18 +194,15 @@ mod tests {
         assert!(short.complete(&server.pub_key[1..]).is_err());
         assert!(group().start_and_complete(&[0; 1215]).is_err());
         assert!(hybrid.start_and_complete(&[0; 1216]).is_err());
-        // An all-zero (small-order) X25519 point never yields a shared secret.
         let mut zero = server.pub_key.clone();
         zero[MLKEM_CIPHERTEXT..].fill(0);
         assert!(hybrid.start().unwrap().complete(&zero).is_err());
         let kx = hybrid.start().unwrap();
         assert!(kx.complete_hybrid_component(&[0; 32]).is_err());
         assert!(!hybrid.usable_for_version(ProtocolVersion::TLSv1_2));
-        // One shared instance, however often configs are built.
         assert!(std::ptr::addr_eq(hybrid, client()));
     }
 
-    /// Built without `combine`: catches the two halves being swapped.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn secret_is_mlkem_then_x25519() {
@@ -242,11 +222,6 @@ mod tests {
         assert_eq!(kx.complete(&server_share).unwrap().secret_bytes(), expected);
     }
 
-    /// Client key-exchange time per handshake on wasm32 (V8, like workerd).
-    /// Excludes the ~1.2 KB larger ClientHello and connection setup, which a
-    /// new connection also pays; established connections pay nothing extra.
-    /// Run:
-    /// `cargo test --release -p nzb-transport --lib --target wasm32-unknown-unknown -- --include-ignored kx_cpu --nocapture`.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
     #[ignore]
@@ -263,7 +238,6 @@ mod tests {
             let started = Date::now();
             for _ in 0..ROUNDS {
                 let client = group.start().unwrap();
-                // Peer shares are valid but unrelated, so only the cost counts.
                 let _ = client.complete(&server.pub_key);
             }
             let per = (Date::now() - started) * 1000.0 / f64::from(ROUNDS);

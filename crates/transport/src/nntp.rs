@@ -1,5 +1,3 @@
-//! Read-only NNTP with bounded batches and ordered replies.
-
 use std::io;
 
 use thiserror::Error;
@@ -9,11 +7,8 @@ const MAX_COMMAND_BYTES: usize = 512;
 const MAX_STATUS_BYTES: usize = 512;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PIPELINE: usize = 16;
-/// Initial body capacity, enough for a typical article without reallocation.
 const ARTICLE_RESERVE: usize = 1024 * 1024;
-/// Compact short replies before the pipeline holds them alongside other bodies.
 const COMPACT_ARTICLE_BYTES: usize = 512 * 1024;
-/// Socket read buffer. Larger reads let most article lines frame without awaiting.
 const READ_BUFFER: usize = 64 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -46,7 +41,6 @@ pub enum Error {
     Timeout,
 }
 
-/// Provider login. Debug output redacts both fields.
 pub struct Credentials {
     username: String,
     password: String,
@@ -138,8 +132,6 @@ pub enum Response {
     Body(Vec<u8>),
 }
 
-/// A client over an already connected stream. Production callers can use the
-/// Workers connector to establish and verify TLS before starting NNTP.
 pub struct Client<S> {
     wire: Option<Wire<S>>,
     limits: Limits,
@@ -207,8 +199,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         if requests.len() > self.limits.pipeline_depth {
             return Err(Error::BatchTooLarge);
         }
-        // Keep the command buffer across batches on this connection. The depth
-        // and line limits bound the serialized bytes, including on invalid input.
         let batch = &mut self.commands;
         batch.clear();
         for request in requests {
@@ -257,7 +247,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         Ok(())
     }
 
-    /// Sends QUIT, reads its response, and shuts down the stream.
     pub async fn quit(mut self) -> Result<(), Error> {
         let mut wire = self.wire.take().ok_or(Error::Closed)?;
         let code = wire.command("QUIT", "").await?;
@@ -326,8 +315,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         let mut article = Vec::with_capacity(limit.min(ARTICLE_RESERVE));
         let mut line = Vec::new();
         loop {
-            // Frame every complete line already buffered without another read. A line split
-            // across reads takes the general path below.
             if let Some(done) = self.buffered_lines(&mut article, limit)? {
                 if done {
                     break;
@@ -364,9 +351,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Ok(article)
     }
 
-    /// Appends each complete buffered line of an article body, applying the same limits and
-    /// dot-stuffing rules as the line reader. Returns `Some(true)` at the terminating dot,
-    /// `Some(false)` after framing at least one line, and `None` when no line is complete.
     fn buffered_lines(
         &mut self,
         article: &mut Vec<u8>,
@@ -391,7 +375,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                     break;
                 }
                 [b'.', b'.', ..] => {
-                    // Copy the preceding validated lines and skip the stuffing byte.
                     article.extend_from_slice(&bytes[copy_start..consumed]);
                     copy_start = consumed + 1;
                     wire.len() - 1
@@ -411,7 +394,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Ok(Some(done))
     }
 
-    /// Copies one wire line, including its terminator. Returns `None` if it exceeds the limit.
     async fn read_line(
         &mut self,
         limit: usize,
@@ -851,7 +833,6 @@ mod tests {
         let task = tokio::spawn(async move {
             open(&mut peer).await;
             expect(&mut peer, b"BODY <a>\r\n").await;
-            // Exceed the duplex buffer so the client has started framing the body.
             peer.write_all(b"222 body\r\n").await.unwrap();
             peer.write_all(&[b'x'; 256]).await.unwrap();
             seen.send(()).unwrap();
