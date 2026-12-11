@@ -1,5 +1,5 @@
 import datetime as dt, io, contextlib, json, unittest
-import os, runpy
+import importlib.util, os, re, runpy, time
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
@@ -184,6 +184,31 @@ class SelfTestTransport(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(S, "http", request), patch.object(S, "main", run_sweep), \
              patch("subprocess.run", side_effect=probes), contextlib.redirect_stdout(io.StringIO()):
             runpy.run_path(str(script), run_name="__main__")
+
+class D1Rehearsal(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "d1_fixture_restore", Path(__file__).resolve().parents[3] / "ops" / "d1_fixture_restore.py")
+        self.d1 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.d1)
+        self.rehearsal = self.d1.Rehearsal("a", "t", Path("."), time.monotonic() + 60)
+
+    def test_resources_are_one_site_in_the_preview_sweep_namespace(self):
+        preview = (Path(__file__).resolve().parents[1] / "deploy-preview.sh").read_text()
+        namespace = re.search(r'prefix="(ts-[a-z0-9]+-)\$key"', preview)[1]
+        prefix = self.rehearsal.prefix
+        self.assertEqual(S.site_key(prefix + "-db", namespace), prefix)
+
+    def test_cleanup_is_armed_before_a_create_whose_reply_is_lost(self):
+        def request(method, path, body=None, *, allow_missing=False):
+            if method == "POST":
+                raise self.d1.RehearsalError("reply lost")
+        self.rehearsal.request = request
+        with self.assertRaises(self.d1.RehearsalError):
+            self.rehearsal.create("d1/database", "db")
+        name = self.rehearsal.prefix + "-db"
+        self.assertIn(name, self.rehearsal.resources)
+        self.assertEqual(self.rehearsal.pending_create, name)
 
 
 if __name__ == "__main__":
