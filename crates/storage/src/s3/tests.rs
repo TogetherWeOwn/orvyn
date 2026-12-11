@@ -15,6 +15,34 @@ fn time() -> DateTime<Utc> {
 }
 
 #[test]
+fn r2_endpoints_take_only_a_lowercase_hex_account() {
+    let r2 = |account: &str| {
+        S3Config::r2(
+            account,
+            "test-bucket",
+            Credentials::new("test-access", "test-signing-key"),
+        )
+    };
+    let account = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        r2(account).unwrap().host,
+        format!("{account}.r2.cloudflarestorage.com")
+    );
+    for account in [
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcdeg",
+        "attacker.example/0123456789abcde",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+    ] {
+        assert!(
+            matches!(r2(account), Err(StorageError::Configuration(_))),
+            "{account}"
+        );
+    }
+}
+
+#[test]
 fn credentials_stay_out_of_debug_output() {
     let shown = format!("{:?}", Credentials::new("test-access", "test-signing-key"));
     assert!(!shown.contains("test-access") && !shown.contains("test-signing-key"));
