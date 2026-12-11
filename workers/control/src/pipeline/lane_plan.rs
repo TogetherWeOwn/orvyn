@@ -14,6 +14,35 @@ pub(super) fn slots(sizes: impl IntoIterator<Item = u64>, lanes: usize) -> Vec<u
         .collect()
 }
 
+pub(super) struct Lane {
+    pub missing: usize,
+    pub unfinished: bool,
+    pub damaged: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Order {
+    missing: usize,
+    stopped: bool,
+}
+
+impl Order {
+    pub(super) fn stopped(self) -> bool {
+        self.stopped
+    }
+
+    pub(super) fn admit(&mut self, lane: Option<Lane>, allowance: usize) -> bool {
+        let Some(lane) = lane.filter(|_| !self.stopped) else {
+            self.stopped = true;
+            return false;
+        };
+        self.missing += lane.missing;
+        let counts = self.missing <= allowance && !lane.unfinished;
+        self.stopped = !counts || lane.damaged;
+        counts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

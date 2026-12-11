@@ -3505,28 +3505,20 @@ impl Pipeline {
             .map_or(0, |request| request.missing_allowance);
         let results: std::cell::RefCell<Vec<Option<Result<Option<StepReceipt>>>>> =
             std::cell::RefCell::new((0..requests.len()).map(|_| None).collect());
-        let signalled = std::cell::Cell::new((0usize, 0usize, false));
+        let signalled = std::cell::Cell::new((0usize, lane_plan::Order::default()));
         let advance = || {
             let results = results.borrow();
-            let (mut next, mut missing, mut stopped) = signalled.get();
+            let (mut next, mut order) = signalled.get();
             while let Some(Some(result)) = results.get(next) {
-                match result {
-                    Ok(Some(receipt)) if !stopped => {
-                        missing += receipt.missing;
-                        if missing <= allowance && !lane_unfinished(receipt) {
-                            for file in &receipt.committed {
-                                ready.commit(file.index, &file.artifact);
-                            }
-                            stopped = lane_damaged(receipt);
-                        } else {
-                            stopped = true;
-                        }
+                let receipt = result.as_ref().ok().and_then(Option::as_ref);
+                if order.admit(receipt.map(lane_outcome), allowance) {
+                    for file in receipt.into_iter().flat_map(|receipt| &receipt.committed) {
+                        ready.commit(file.index, &file.artifact);
                     }
-                    _ => stopped = true,
                 }
                 next += 1;
             }
-            signalled.set((next, missing, stopped));
+            signalled.set((next, order));
         };
         let call = |position: usize, slot: usize, mut request: StepRequest| {
             let (namespace, results, advance) = (&namespace, &results, &advance);
@@ -3580,7 +3572,7 @@ impl Pipeline {
                     if proof_slots.map_or(position, |(_, slots)| slots[position]) != slot {
                         continue;
                     }
-                    if position >= lanes && signalled.get().2 {
+                    if position >= lanes && signalled.get().1.stopped() {
                         break;
                     }
                     call(position, slot, request.clone()).await;
@@ -3589,31 +3581,30 @@ impl Pipeline {
         });
         futures_util::future::join_all(calls).await;
         let mut receipts = Vec::new();
-        let mut missing = 0;
+        let mut order = lane_plan::Order::default();
         for result in results.into_inner() {
-            let Some(result) = result else {
+            let Some(result) = result.filter(|_| !order.stopped()) else {
                 break;
             };
             let Some(receipt) = result? else {
                 return Ok(None);
             };
-            missing += receipt.missing;
-            let unfinished =
-                lane_unfinished(&receipt) || missing > allowance || lane_damaged(&receipt);
+            order.admit(Some(lane_outcome(&receipt)), allowance);
             receipts.push(receipt);
-            if unfinished {
-                break;
-            }
         }
         Ok(Some(join_lanes(receipts)))
     }
 }
 
-fn lane_damaged(receipt: &StepReceipt) -> bool {
-    receipt
-        .committed
-        .iter()
-        .any(|file| !file.artifact.complete && parity_name(&file.artifact.name).is_none())
+fn lane_outcome(receipt: &StepReceipt) -> lane_plan::Lane {
+    lane_plan::Lane {
+        missing: receipt.missing,
+        unfinished: lane_unfinished(receipt),
+        damaged: receipt
+            .committed
+            .iter()
+            .any(|file| !file.artifact.complete && parity_name(&file.artifact.name).is_none()),
+    }
 }
 
 fn lane_unfinished(receipt: &StepReceipt) -> bool {
