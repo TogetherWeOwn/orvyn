@@ -149,14 +149,11 @@ async fn deliver_one(env: &Env, db: &Db, row: &Delivery) -> Result<bool> {
         .iter()
         .find(|target| target.name == row.target)
     else {
-        // The delivery no longer has a corresponding target in its sealed snapshot.
         return Ok(true);
     };
     let Some(priority) = target.priority(message.kind, &message.category) else {
         return Ok(true);
     };
-    // When settings are unchanged since the row was queued, the decoded
-    // snapshot is the current configuration; decode again only if they differ.
     let sealed = config::sealed_current(db).await?;
     let changed;
     let current = if sealed.as_deref() == Some(row.sealed.as_str()) {
@@ -190,7 +187,6 @@ const NEXT_DELAY: &str =
     "SELECT max(1, next_attempt - unixepoch()) AS delay FROM service_notifications
          WHERE finished = 0 ORDER BY next_attempt, sequence LIMIT 1";
 
-/// Returns the time until pending work, in seconds.
 pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
     let delivery: Option<Delivery> = db
         .prepare(
@@ -211,7 +207,6 @@ pub async fn deliver(env: &Env, db: &Db) -> Result<Option<u64>> {
     if finished && !success {
         nzb_core::observability::note("service_notification_exhausted");
     }
-    // Finish the row and read the next wake-up in one round trip.
     #[derive(Deserialize)]
     struct Next {
         delay: u64,
@@ -272,7 +267,6 @@ impl QueueObservation {
         .await
     }
 
-    /// Returns false when another observation or settings save won the race.
     pub async fn record(
         &self,
         db: &Db,

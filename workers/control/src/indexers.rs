@@ -297,8 +297,6 @@ fn size_string(bytes: Option<u64>) -> String {
 }
 
 fn compat_result(indexer: &Indexer, item: FeedItem, query: &Search, now: i64) -> serde_json::Value {
-    // The protected download resolves the ID again against saved settings and keeps the
-    // provider's signed or credential-bearing release link out of client responses.
     let download = Serializer::new(String::from("/api?"))
         .append_pair("mode", "nzbsearch")
         .append_pair("name", "download")

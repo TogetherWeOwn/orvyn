@@ -94,7 +94,6 @@ pub async fn all_exhausted<'a>(
         return Ok(false);
     }
     let args = configured_args(servers.iter().copied())?;
-    // Let SQLite stop as soon as it finds a provider with quota remaining.
     quota_statement(
         db,
         CONFIGURED,

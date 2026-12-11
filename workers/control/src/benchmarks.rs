@@ -146,7 +146,6 @@ async fn run_local(env: &Env, db: &Db) -> Result<serde_json::Value> {
     let bytes = decode_fixture()?;
     let expected = Sha256::digest(&bytes);
     let upload = store.begin(&key).await.map_err(worker_error)?;
-    // Journaled like every other upload, so the staging sweep aborts it if this invocation dies.
     let tracked = db
         .sql(
             "INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, ?, ?)",
@@ -163,7 +162,6 @@ async fn run_local(env: &Env, db: &Db) -> Result<serde_json::Value> {
         Err(err) => Err(err),
     };
     let elapsed_ms = Date::now() - started;
-    // Completion may have succeeded even if its response was lost.
     let aborted = result.is_ok() || store.abort(&key, &upload).await.is_ok();
     let removed = store.delete(&key).await;
     if aborted && removed.is_ok() {
@@ -193,7 +191,6 @@ async fn forget_upload(db: &Db, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Aborts uploads journaled by benchmark runs that started before `cutoff` and never finished.
 pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result<()> {
     let store = R2Store(env.bucket("STAGING")?);
     let uploads = db
@@ -207,7 +204,6 @@ pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result
         .results::<crate::db::Upload>()?;
     let mut cleaned = Vec::with_capacity(uploads.len());
     for upload in uploads {
-        // An entry that cannot be cleaned now stays journaled for the next sweep.
         if let Some(id) = &upload.upload_id {
             if store.abort(&upload.object_key, id).await.is_err() {
                 continue;

@@ -48,7 +48,6 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
         object_keys: String,
     }
     let completed = env.bucket("COMPLETED")?;
-    // The correlated LIMIT walks the (job_id, object_key) primary key for each due job.
     let jobs: Vec<Pending> = db
         .prepare(
             "SELECT id, publication_destination,
@@ -94,8 +93,6 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
                     let mut deletes = stream::iter(&keys)
                         .map(|key| store.delete(key))
                         .buffer_unordered(S3_DELETE_CONCURRENCY);
-                    // Settle all requests before retrying. Keep the whole batch journaled
-                    // if any delete failed so a later pass can retry it idempotently.
                     let mut result = Ok(());
                     while let Some(deleted) = deletes.next().await {
                         result = result.and(deleted);
@@ -118,8 +115,6 @@ pub async fn clean_pending(env: &Env, db: &Db, settings: &config::Settings) -> R
             Err(_) => defer_cleanup(db, id).await?,
         }
     }
-    // Each statement acknowledges only the keys sent to storage for that job.
-    // If the transaction fails, keep the same retry backoff as a failed delete.
     if !acknowledgments.is_empty() && db.0.batch(acknowledgments).await.is_err() {
         for id in acknowledged_jobs {
             defer_cleanup(db, id).await?;

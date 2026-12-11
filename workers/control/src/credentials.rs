@@ -68,8 +68,6 @@ fn bootstrap(env: &Env) -> Option<String> {
     (!raw.trim().is_empty()).then(|| digest(&raw))
 }
 
-/// Skip queue and history reads for a non-reader key. The API still authorizes the request
-/// with `Keys::identify` and the Access role before using any batch results.
 pub(crate) struct QueueReadGate {
     supplied: String,
     bootstrap: Option<String>,

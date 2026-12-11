@@ -118,7 +118,6 @@ struct CachedKeys {
     fetched_at: f64,
     generation: u64,
     set: KeySet,
-    // Imported verification keys live and die with the key set they came from.
     imported: HashMap<String, CryptoKey>,
 }
 
@@ -228,8 +227,7 @@ fn identity(claims: &Value) -> Option<String> {
 }
 
 fn login_id(claims: &Value) -> Option<String> {
-    // Service-token assertions lack a user's email. The identity never enters
-    // notification payloads or logs.
+    // Service-token assertions lack a user's email.
     claims["email"].as_str().filter(|email| !email.is_empty())?;
     let subject = claims["sub"]
         .as_str()
@@ -347,7 +345,6 @@ async fn verify(config: &Config, token: &str) -> bool {
         && claims.valid(config)
 }
 
-/// Keeps an imported key only while the key set it came from is still current.
 fn remember_key(issuer: &str, generation: u64, kid: &str, key: &CryptoKey) {
     KEYS.with_borrow_mut(|cached| {
         if let Some(cached) = cached

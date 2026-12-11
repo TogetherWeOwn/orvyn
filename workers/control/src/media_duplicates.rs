@@ -75,8 +75,6 @@ impl Intake {
     }
 }
 
-// Keep the test and the admission write inside one D1 statement. An intake
-// reservation counts even while the owning request is still writing its NZB.
 pub const VERDICT: &str = "CASE WHEN incoming.action <> 0 AND EXISTS (
     SELECT 1 FROM jobs AS other
     WHERE other.media_key = incoming.media_key AND other.media_key <> ''
@@ -137,8 +135,6 @@ impl Identity {
                 return None;
             }
         }
-        // Prefer the last plausible year before the release metadata, to allow
-        // titles such as a film ending in a four-digit number.
         let (index, year) = parts
             .iter()
             .enumerate()

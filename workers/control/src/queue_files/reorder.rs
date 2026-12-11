@@ -35,8 +35,6 @@ pub(super) fn move_up(
     let mut moved = Vec::with_capacity(order.len());
     for (position, &id) in order.iter().enumerate() {
         if is_selected(id) {
-            // Stop at the previous selected file. Fill the intervening positions
-            // with unselected files in their original order.
             let gap = position
                 .saturating_sub(distance)
                 .saturating_sub(moved.len());
@@ -72,8 +70,6 @@ mod tests {
 
     #[test]
     fn file_movement_preserves_saved_order_semantics() {
-        // A saved order may omit IDs or contain duplicates. Moving either way
-        // must preserve even the relative order of duplicate occurrences.
         let saved = [5, 0, 3, 5, 4, 1, 0];
         assert!(file_selection(&saved, 6, &BTreeSet::from([2])).is_none());
         assert!(file_selection(&saved, 6, &BTreeSet::from([6])).is_none());
@@ -128,8 +124,6 @@ mod tests {
             );
             assert_eq!(moved, baseline);
 
-            // Count order IDs read during membership and movement, plus each
-            // moved ID read/written in slice rotations and both down reversals.
             let reversals = if backwards { 2 * saved.len() } else { 0 };
             let baseline_visits = membership_visits + saved.len() + rotation_moves + reversals;
             let baseline_moves = rotation_moves + reversals;

@@ -47,7 +47,6 @@ pub(crate) async fn read_index(
     read_index_unless(env, staging, id, grab_index, None).await
 }
 
-/// Reads the index, skipping the body when its etag still equals `known`.
 async fn read_index_unless(
     env: &Env,
     staging: &Bucket,
@@ -87,8 +86,6 @@ thread_local! {
     static INDEXES: RefCell<IndexCache> = RefCell::default();
 }
 
-/// Loads the index with `order` applied, parsing it only when this isolate
-/// has not already parsed the same R2 object.
 pub(crate) async fn load_index_cached(
     env: &Env,
     staging: &Bucket,
@@ -120,8 +117,6 @@ pub(crate) async fn load_index_cached(
             }
         };
         match INDEXES.with_borrow_mut(|cache| cache.resolve(&key, order, fetched)) {
-            // Another step in this isolate replaced the entry during the read;
-            // the second, unconditional read always returns the body.
             Err(CacheError::MissingBody) if conditional => continue,
             result => {
                 return result.map(Some).map_err(|err| {
@@ -142,7 +137,6 @@ pub(crate) async fn index_exists(env: &Env, id: &str) -> Result<bool> {
         || env.bucket("COMPLETED")?.head(key).await?.is_some())
 }
 
-/// The coordinator calls this after the writer stops and all journaled uploads are gone.
 pub(crate) async fn finish(
     env: &Env,
     staging: &Bucket,
@@ -154,8 +148,6 @@ pub(crate) async fn finish(
     let key = index_key(id);
     let staged = grab_index.unwrap_or(&key);
     if retain_index {
-        // Keep the original in a reserved namespace in the permanent bucket.
-        // Copy before deleting so an interrupted cleanup can be repeated safely.
         if let Some(index) = staging.get(staged).execute().await? {
             if index.size() > MAX_INDEX as u64 {
                 return Err(error("Oversized NZB in staging"));
@@ -171,8 +163,6 @@ pub(crate) async fn finish(
     }
     staging.delete(staged).await?;
 
-    // Reclaim objects even if their journal entry was lost. The separator prevents
-    // one job's prefix from matching another job ID.
     let prefix = format!("{ARTIFACT_PREFIX}{id}-");
     loop {
         let page = staging
@@ -186,7 +176,6 @@ pub(crate) async fn finish(
             return Ok(());
         }
         staging.delete_multiple(keys).await?;
-        // The writer has stopped, so a deleted final page leaves nothing to list.
         if !page.truncated() {
             return Ok(());
         }
@@ -196,7 +185,6 @@ pub(crate) async fn finish(
 pub(crate) async fn sweep(env: &Env, db: &Db, scheduled_at: u64) -> Result<()> {
     let cutoff = scheduled_at.saturating_sub(ORPHAN_AGE_MS);
     let staging = env.bucket("STAGING")?;
-    // Benchmark uploads never hold back the rest of the sweep.
     let benchmark_cleanup = crate::benchmarks::abort_interrupted(env, db, cutoff).await;
     // A bucket can have unfinished multipart uploads even when no objects
     // are listed. Always check their journal before skipping the prefix scans.
@@ -260,8 +248,6 @@ async fn sweep_owners(db: &Db, ids: BTreeSet<&str>) -> Result<BTreeMap<String, S
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // Failed jobs can retry with the same ID. Their artifacts are removed under
-    // the coordinator's terminal cleanup fence. Grab indexes use their own rule.
     // The JSON parameter lets a full page fit in one D1 statement.
     let result = db
         .sql(
@@ -294,7 +280,6 @@ pub(crate) fn staging_owner(key: &str) -> Option<&str> {
     } else if let Some(index) = key.strip_prefix(INDEX_PREFIX) {
         index.strip_suffix(".nzb")?
     } else {
-        // Existing artifact scopes append a hyphen and a stage name to the job ID.
         let scope = key.strip_prefix(ARTIFACT_PREFIX)?.split_once('/')?.0;
         scope.rsplit_once('-')?.0
     };

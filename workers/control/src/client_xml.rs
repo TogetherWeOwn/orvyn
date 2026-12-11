@@ -25,8 +25,6 @@ pub(crate) async fn encode(mut response: Response, mode: &str) -> Result<Respons
 }
 
 fn element(xml: &mut String, name: &str, value: &Value) {
-    // All compatibility keys are defined in the Worker. Constrain element names
-    // here as well in case a future response includes keys from remote data.
     let valid_name = name.bytes().enumerate().all(|(index, byte)| {
         byte.is_ascii_alphabetic()
             || byte == b'_'

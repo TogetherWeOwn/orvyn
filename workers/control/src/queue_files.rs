@@ -70,8 +70,6 @@ pub(crate) async fn retry_index(env: &Env, db: &Db, id: &str) -> Result<Response
         file_order: Option<String>,
         finished: String,
     }
-    // Read the completed file IDs of the same attempt in one row. A scalar
-    // subquery reads the same D1 rows as two queries, while a UNION reads twice as many.
     let Some(Snapshot {
         grab_index_key,
         file_order,
@@ -146,8 +144,6 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
         },
         Progress(FileProgress),
     }
-    // Read the job and its current attempt together. Return the job once and
-    // keep the progress in separate rows so the result does not need a large aggregate.
     let snapshot = db
         .sql(
             "WITH job AS MATERIALIZED (
@@ -183,8 +179,6 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
             SnapshotRow::Job { .. } => Err(error("Unexpected job in file snapshot")),
         })
         .collect::<Result<Vec<_>>>()?;
-    // The dialog re-reads the list after every move, so reuse the parsed index
-    // while its R2 etag is unchanged instead of downloading and parsing it again.
     let Some(index) = staging::load_index_cached(
         env,
         &env.bucket("STAGING")?,
