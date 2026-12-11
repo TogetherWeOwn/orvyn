@@ -270,6 +270,7 @@ async fn stream_part(
         .buffered(4);
     let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
     let body = ranges
+        // Backend error text stays out of the JavaScript stream.
         .map_err(|_| worker::Error::RustError("staging range read failed".into()))
         .inspect_ok({
             let crc = crc.clone();

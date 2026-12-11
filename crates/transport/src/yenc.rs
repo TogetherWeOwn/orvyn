@@ -265,6 +265,8 @@ fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> usize {
     use core::arch::wasm32::{
         i8x16_bitmask, u8x16_eq, u8x16_splat, u8x16_sub, v128_load, v128_store,
     };
+    // Both references cover a full vector. Bytes from the first escape onward are
+    // overwritten by subsequent iterations before they enter the checksum.
     unsafe {
         let bytes = v128_load(input.as_ptr().cast());
         let escapes = i8x16_bitmask(u8x16_eq(bytes, u8x16_splat(b'=')));

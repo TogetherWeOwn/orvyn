@@ -365,6 +365,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
     }
 
     async fn record(&mut self, key: &str, upload_id: Option<&str>) -> Result<()> {
+        // Remember it locally even if persisting the new state fails.
         self.entries
             .insert(key.into(), upload_id.map(str::to_owned));
         self.journal.track(key, upload_id).await

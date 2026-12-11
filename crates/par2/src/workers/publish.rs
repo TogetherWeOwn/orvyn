@@ -105,6 +105,8 @@ async fn copy_range(
 
     let mut read = 0;
     loop {
+        // Once the requested length has been read, require EOF before closing
+        // the upload. A short range must not borrow bytes from the next range.
         let remaining = (span.length - read) as u32;
         let length = remaining.clamp(1, buffer.length());
         let result: ReadableStreamReadResult =
