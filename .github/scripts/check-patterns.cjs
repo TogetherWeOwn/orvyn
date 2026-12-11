@@ -22,6 +22,13 @@ const RULES = [
     fix: "Put logic that needs no I/O in crates/* and test it there instead of including Worker source with #[path].",
   },
   {
+    name: "short-circuiting join in the pipeline",
+    pattern: /\b(try_join_all|try_join|try_for_each_concurrent|try_collect)\b/g,
+    paths: /^workers\/control\/src\/pipeline(\.rs|\/)/,
+    max: 1,
+    fix: "Run every sibling write to its end before returning an error (join, join_all, or drain the stream), so none outlives the step or drops an upload before its ID is journaled. Only read-only probes may short-circuit.",
+  },
+  {
     name: "product name",
     pattern: /orvyn/gi,
     paths: /^(crates|workers)\//,

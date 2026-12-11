@@ -16,6 +16,15 @@ test("a host test that includes Worker source counts", () => {
   assert.deepEqual(matches(rule("Worker source included into a host test"), source), [1]);
 });
 
+test("a short-circuiting join counts only in the pipeline", () => {
+  const join = rule("short-circuiting join in the pipeline");
+  const source = "let (a, b) = try_join(commit, next).await?;\nlet all = futures_util::future::join_all(calls).await;\ntry_join_all(calls).await?;\n";
+  assert.deepEqual(matches(join, source), [1, 3]);
+  assert.ok(join.paths.test("workers/control/src/pipeline.rs"));
+  assert.ok(join.paths.test("workers/control/src/pipeline/compose.rs"));
+  assert.ok(!join.paths.test("workers/control/src/pipelines.rs"));
+});
+
 test("the product name counts in any case, outside the Wrangler configs", () => {
   const name = rule("product name");
   assert.deepEqual(matches(name, 'const TITLE: &str = "Orvyn";\n// ORVYN\nlet app = branding.app_name;\n'), [1, 2]);
