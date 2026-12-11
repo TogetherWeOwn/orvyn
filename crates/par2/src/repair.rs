@@ -1135,6 +1135,7 @@ mod tests {
             part(1, vec![]),
             part(1, vec![span("other/a", 0, 1)]),
             part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES + 2)]),
+            part(1, vec![span("_staging/job/a", 0, (1 << 20) + 2)]),
             part(1, vec![span("_staging/job/a", 1 << 53, 2)]),
             part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES); 17]),
         ] {
@@ -1238,5 +1239,26 @@ mod tests {
             futures_executor::block_on(job.execute(&store, &CancellationToken::new())).unwrap();
         assert_eq!(output, [0x75, 0x03, 0x32, 0xb0]);
         assert_eq!(*store.reads.borrow(), [(0, 4), (6, 2)]);
+    }
+
+    #[test]
+    fn stripes_still_answer_the_eight_mib_requests_of_earlier_coordinators() {
+        let store = Ranges {
+            data: &[1, 2],
+            reads: RefCell::default(),
+        };
+        let job = StripeJob {
+            length: 256 * 1024,
+            outputs: 32,
+            terms: vec![Term {
+                key: "_staging/a".into(),
+                offset: 0,
+                bytes: 2,
+                factors: vec![1; 32],
+            }],
+        };
+        let output =
+            futures_executor::block_on(job.execute(&store, &CancellationToken::new())).unwrap();
+        assert_eq!(output.len(), 8 << 20);
     }
 }

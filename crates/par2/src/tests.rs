@@ -566,6 +566,7 @@ struct Copier<'a> {
     tamper: bool,
     quiet: bool,
     legacy: bool,
+    failing_hash: bool,
 }
 
 impl VerificationExecutor for Copier<'_> {
@@ -574,6 +575,11 @@ impl VerificationExecutor for Copier<'_> {
         job: VerificationJob,
         cancel: &CancellationToken,
     ) -> Result<VerificationReply> {
+        if let (true, VerificationJob::Hash { spans, .. }) = (self.failing_hash, &job) {
+            if !spans.is_empty() {
+                return Err(Error::Worker("source hash failed".into()));
+            }
+        }
         HashHops {
             storage: self.storage,
             legacy: self.legacy,
@@ -628,13 +634,15 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
     let mut damaged = original.clone();
     damaged[3 * block_size + 5] ^= 0x10;
     damaged.truncate(damaged.len() - 1);
-    for (tamper, quiet, legacy) in [
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (tamper, quiet, legacy, failing_hash) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
     ] {
         let storage = support::Memory::default();
         let cancel = CancellationToken::new();
@@ -663,6 +671,7 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
                     tamper,
                     quiet,
                     legacy,
+                    failing_hash,
                 };
                 let repaired = verified
                     .repair_plan(&storage, &cancel)
@@ -674,14 +683,14 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
             },
         ))
         .unwrap();
+        let case =
+            format!("tamper={tamper} quiet={quiet} legacy={legacy} failing_hash={failing_hash}");
         if tamper {
-            assert!(
-                matches!(result, Err(Error::RepairChecksum)),
-                "tamper={tamper} quiet={quiet} legacy={legacy}"
-            );
+            assert!(matches!(result, Err(Error::RepairChecksum)), "{case}");
         } else {
-            assert!(result.unwrap(), "quiet={quiet} legacy={legacy}");
+            assert!(result.unwrap(), "{case}");
         }
+        assert_eq!(storage.pending(), (0, 0), "{case}");
     }
 }
 
