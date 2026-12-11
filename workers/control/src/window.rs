@@ -26,8 +26,6 @@ use crate::{bounded, error};
 const PAGES_PER_SHARD: usize = 32;
 const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
 const WIDE_CHUNK_BYTES: usize = 64 * 1024;
-// One SQLite row per history fragment, so a cold fragment read loads only its
-// own blob. Older writers left 64 KiB and 1 MiB rows, which reads still accept.
 const SQL_CHUNK_BYTES: usize = FRAGMENT_BYTES;
 const ROWS_PER_STATEMENT: usize = 64;
 const MAX_WRITE_PAGES: usize = 2;
@@ -58,8 +56,6 @@ static READ_CHECKPOINT_PAGE: LazyLock<String> =
     LazyLock::new(|| read_checkpoint_page("checkpoint_fragments", FRAGMENTS_PER_PAGE));
 static PACKED_CHECKPOINT: LazyLock<CheckpointQueries> =
     LazyLock::new(|| CheckpointQueries::new("checkpoint_chunks", 16 * 1024));
-// Store 16 history fragments per row while preserving fragment-sized reads
-// across the Wasm boundary. Keep the 16 KiB table for in-flight checkpoints.
 static WIDE_CHECKPOINT: LazyLock<CheckpointQueries> =
     LazyLock::new(|| CheckpointQueries::new("checkpoint_blocks", WIDE_CHUNK_BYTES));
 static COLUMN_CHECKPOINT: LazyLock<CheckpointQueries> = LazyLock::new(CheckpointQueries::columns);
@@ -189,7 +185,6 @@ static READ_CHECKPOINT_FRAGMENTS: LazyLock<String> = LazyLock::new(|| {
 });
 
 fn local_fragment_query(join: &str, fragment: &str, chunk_bytes: usize) -> String {
-    // Keep the requested order and cross the Wasm boundary once per batch.
     format!(
         "SELECT CAST(group_concat({fragment}, '' ORDER BY CAST(requested.key AS INTEGER)) AS BLOB)
          FROM json_each(?1) AS requested
@@ -209,8 +204,6 @@ static WRITE_CHECKPOINT_PAGE: LazyLock<String> = LazyLock::new(|| {
 });
 
 fn local_write_query(target: &str, key: &str, chunk_bytes: usize) -> String {
-    // Split each pair of 1 MiB bindings in SQLite instead of crossing the
-    // Wasm boundary once per row.
     format!(
         "WITH RECURSIVE chunks(n) AS (
              SELECT 0 UNION ALL SELECT n + 1 FROM chunks WHERE n + 1 < {chunks_per_page}
@@ -245,7 +238,6 @@ static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
          ORDER BY CAST(requested.key AS INTEGER)"
     )
 });
-// Each statement binds the page and ROWS_PER_STATEMENT rows starting at `?2`.
 static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
     (0..PAGE_BYTES / SQL_CHUNK_BYTES)
         .step_by(ROWS_PER_STATEMENT)
@@ -259,8 +251,6 @@ static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Each object retains the last page batch in RAM. Its private SQLite spill
-/// survives idle eviction, which can occur while later volumes download.
 #[cfg(feature = "archive-worker")]
 #[worker::durable_object]
 pub struct DictionaryShard {
@@ -270,7 +260,6 @@ pub struct DictionaryShard {
     continuation: Mutex<()>,
 }
 
-/// A page held in RAM. The pages of one PUT share its request body.
 #[cfg(feature = "archive-worker")]
 struct HotPage {
     index: usize,
@@ -366,8 +355,6 @@ impl DictionaryShard {
             return self.fragments(&fragments);
         }
         let path = request.path();
-        // The pool chooses one write format for its fresh, per-attempt shards.
-        // Existing callers still write and read the original layout.
         let chunked = path.starts_with("/chunked-pages/");
         let Some(pages) = path
             .strip_prefix(if chunked {
@@ -427,8 +414,6 @@ impl DictionaryShard {
                 let bytes = std::rc::Rc::new(bytes);
                 let written = bytes.clone();
                 let replaced = pages.clone();
-                // Replace each page's rows atomically, so a page never mixes
-                // row sizes and a failed write keeps the previous version.
                 transaction(&self.state, move || {
                     for (page, data) in replaced
                         .into_iter()
@@ -480,9 +465,6 @@ impl DictionaryShard {
             }
         }
         if !cold.is_empty() {
-            // One SQLite query handles all cold fragments in request order.
-            // Current writers store one row per fragment. Shards written by
-            // older versions hold 64 KiB or 1 MiB rows.
             let requested: Vec<_> = cold.iter().map(|(index, _)| *index).collect();
             let storage = self.state.storage();
             let mut destinations = cold.into_iter().map(|(_, destination)| destination);
@@ -636,7 +618,6 @@ impl DictionaryPool {
                 .or_default()
                 .push((position, index % FRAGMENTS_PER_SHARD));
         }
-        // Checkpoint slots are separate windows, but share the same RPC budget.
         let mut requests = stream::iter(
             shards
                 .into_iter()
@@ -655,14 +636,11 @@ impl DictionaryPool {
     pub async fn close(&self) {
         let live: Vec<_> = self.live.borrow().iter().copied().collect();
         for (window, shard) in live {
-            // The shard's alarm covers a lost request or interrupted extraction.
             let _ = self.discard(window, shard).await;
         }
     }
 }
 
-/// Each page has two durable slots. A slice writes the opposite of the
-/// committed slot, so a failed callback can retry from the same checkpoint.
 pub(crate) struct CheckpointPool {
     backing: CheckpointBacking,
     committed: Vec<u8>,
@@ -706,8 +684,6 @@ impl CheckpointLayout {
     }
 
     fn open_legacy(sql: &worker::SqlStorage) -> Result<Self> {
-        // Earlier Workers store the committed slots in pages. Keep using
-        // that table for existing jobs.
         let tables = sql
             .exec(
                 "SELECT name FROM sqlite_schema
@@ -722,9 +698,6 @@ impl CheckpointLayout {
             if tables.len() == 1 {
                 return Ok(Self::Legacy);
             }
-            // An older Worker can create an empty table before a failed
-            // resume. If it wrote any pages, neither table alone can prove
-            // that it holds every page named by the committed slots.
             if sql
                 .exec("SELECT 1 FROM pages LIMIT 1", None)?
                 .raw()
@@ -779,8 +752,6 @@ impl CheckpointPool {
     ) -> Result<Self> {
         let fresh = slots.is_none();
         let mut slots = slots.unwrap_or_else(|| vec![0; WINDOW_PAGES]);
-        // Store the layout version with the committed slots. An older Worker
-        // rejects this longer vector before it can write to a committed slot.
         let versioned = (slots.len() == WINDOW_PAGES + 1 && local.is_some())
             .then(|| CheckpointLayout::from_version(slots.pop().expect("layout byte")))
             .transpose()?;
@@ -829,8 +800,6 @@ impl CheckpointPool {
 
     pub(crate) async fn discard_all(env: &Env, scope: &str) -> Result<()> {
         let pool = DictionaryPool::named(env, format!("rar5-pages-{scope}"), false)?;
-        // A slice can be interrupted before its slot changes are journaled.
-        // Delete both slots for every shard in the job-owned namespace.
         stream::iter((0..=1).flat_map(|slot| (0..SHARDS).map(move |shard| (slot, shard))))
             .map(|(slot, shard)| pool.discard(slot, shard))
             .buffer_unordered(4)
@@ -921,8 +890,6 @@ impl WindowPool for CheckpointPool {
                 if bytes.len() != PAGE_BYTES {
                     return Err(io::Error::other("invalid dictionary page length"));
                 }
-                // Only the alternate slot is touched. If any row write fails,
-                // the R2 checkpoint still names the previous complete page.
                 let (first, second) = bytes.split_at(LEGACY_CHUNK_BYTES);
                 storage
                     .sql()
@@ -1040,8 +1007,6 @@ fn write_page(sql: &worker::SqlStorage, page: usize, data: &[u8], chunked: bool)
     Ok(())
 }
 
-/// Run synchronous storage writes in `transactionSync`, which rolls all of
-/// them back if `body` fails.
 fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
     let storage = Reflect::get(state.as_raw(), &"storage".into())?;
     let run: Function = Reflect::get(&storage, &"transactionSync".into())?.dyn_into()?;
@@ -1053,8 +1018,6 @@ fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Re
     Ok(())
 }
 
-/// Read a sized internal body with one copy into Wasm memory. Stream an
-/// unsized body so the limit applies before the entire body is buffered.
 async fn whole_body(body: &JsValue, limit: usize) -> Result<Vec<u8>> {
     let headers: web_sys::Headers = Reflect::get(body, &"headers".into())?.unchecked_into();
     let Some(length) = headers.get("content-length")? else {
