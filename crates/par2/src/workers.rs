@@ -1,5 +1,3 @@
-//! Private service-binding transport for independent repair stripes.
-
 use futures_util::{stream, StreamExt, TryStreamExt};
 use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CancellationToken, RangeStore, StorageError};
@@ -99,7 +97,6 @@ impl ServiceExecutor {
         Ok((reply.etag, crc32))
     }
 
-    /// POST a JSON job and return a small response body.
     async fn call(
         &self,
         path: &str,
@@ -249,8 +246,6 @@ pub async fn serve(
     }
 }
 
-/// Upload a part of `target` while its ranges stream in from staging.
-/// Returns the part's ETag and the CRC-32 of the bytes it uploaded.
 async fn stream_part(
     mut job: PartJob,
     total: usize,
@@ -258,7 +253,6 @@ async fn stream_part(
     target: &R2Store,
     coalesce: bool,
 ) -> Result<(String, u32)> {
-    // The coordinator uploads layouts with more ranges itself.
     if job.ranges.len() > MAX_PART_RANGES {
         return Err(Error::Invalid("repair part layout"));
     }
@@ -276,7 +270,6 @@ async fn stream_part(
         .buffered(4);
     let crc = std::rc::Rc::new(std::cell::Cell::new(crc32fast::Hasher::new()));
     let body = ranges
-        // Backend error text stays out of the JavaScript stream.
         .map_err(|_| worker::Error::RustError("staging range read failed".into()))
         .inspect_ok({
             let crc = crc.clone();

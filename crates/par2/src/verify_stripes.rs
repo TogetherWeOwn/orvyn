@@ -14,12 +14,9 @@ pub(crate) const STRIPE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUMS: usize = 256;
 const FIRST_BYTES: u64 = 16 * 1024;
-/// Block checks in flight.
 const IN_FLIGHT: usize = 5;
-/// Block-check bodies buffered per request: 8 MiB in flight.
 const BLOCK_READ_BYTES: u64 = 4 * 1024 * 1024;
 const BLOCK_READS_IN_FLIGHT: usize = 2;
-/// Open the next R2 responses while the current bodies transfer.
 const BLOCK_OPENS_IN_FLIGHT: usize = 4;
 /// Whole-file MD5 bytes per chained request. Each hop is a serial round trip,
 /// so the chain takes few long hops. Each 2 MiB read spends most of its time
@@ -124,7 +121,6 @@ impl VerificationJob {
                     return Err(Error::Invalid("verification stripe layout"));
                 }
                 let mut result = Vec::with_capacity(checksums.len());
-                // Read ahead through the blocks that are fully staged.
                 let start = first.saturating_mul(*block_size);
                 let stop = (0..checksums.len() as u64)
                     .filter_map(|index| {
@@ -264,8 +260,6 @@ impl VerificationJob {
 
 type Chunks<'a> = Pin<Box<dyn Stream<Item = Result<(u64, Vec<u8>)>> + 'a>>;
 
-/// Ordered reads of `[start, stop)` with several ranges in flight, so hashing
-/// overlaps the next reads. Positions must be requested in increasing order.
 struct StripeReader<'a> {
     chunks: Chunks<'a>,
     position: u64,
@@ -297,8 +291,6 @@ impl<'a> StripeReader<'a> {
         }
     }
 
-    /// Read consecutive file bytes from `start`, laid out as `(key, offset,
-    /// length)` ranges of staged objects.
     fn over<S: RangeStore>(
         store: &'a S,
         start: u64,
@@ -334,7 +326,6 @@ impl<'a> StripeReader<'a> {
 
     async fn at(&mut self, position: u64, end: u64) -> Result<&[u8]> {
         while position < self.position || position - self.position >= self.data.len() as u64 {
-            // Release the exhausted chunk before waiting for the next one.
             self.data = Vec::new();
             let Some(chunk) = self.chunks.next().await else {
                 return Err(Error::Invalid("verification read past its stripe"));
@@ -440,12 +431,6 @@ impl RecoverySet<'_> {
                 });
                 continue;
             }
-            // The file digests alone decide completeness, as in local
-            // verification; block results only plan repair. A download digest
-            // is the MD5 of these staged bytes and did not match above, so the
-            // file is already known to be incomplete. Otherwise chain the
-            // whole-file hash first: when it matches, every block is verified
-            // and the bytes are not read again.
             if source.bytes() == file.length
                 && digest.is_none()
                 && verify_hash(executor, source, file, cancel).await?
@@ -502,7 +487,6 @@ impl RecoverySet<'_> {
         }
     }
 
-    /// Everything a verification result of file `index` depends on.
     fn description(&self, index: usize) -> Digest {
         let file = &self.files()[index];
         let checksums = self.checksums(index);
@@ -532,13 +516,11 @@ pub struct CheckedFile {
     bytes: u64,
     description: Digest,
     complete: bool,
-    /// Blocks that did not verify; every other block did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     failed: Vec<(u32, BlockStatus)>,
 }
 
 impl CheckedFile {
-    /// The staged object this result describes.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -552,7 +534,6 @@ impl CheckedFile {
             }
             *block = status;
         }
-        // A complete file has no failed blocks.
         (!self.complete || self.failed.is_empty()).then_some((self.complete, blocks))
     }
 }
@@ -599,17 +580,11 @@ pub(crate) async fn verify_hash(
     )
 }
 
-/// A whole-file hash: whether it matched the PAR2 file digests and, for a
-/// laid-out file, the CRC-32 of the bytes read. A service that ignores spans
-/// leaves the CRC absent, and then the match says nothing.
 pub(crate) struct HashChain {
     pub(crate) matches: bool,
     pub(crate) crc32: Option<u32>,
 }
 
-/// Chain the whole-file MD5 of `file` through bounded requests. The bytes
-/// are `key` itself unless `spans_for(start, end)` lays out where each hop's
-/// file range `[start, end)` is staged.
 pub(crate) async fn hash_chain(
     executor: &impl VerificationExecutor,
     key: &str,
@@ -669,9 +644,6 @@ pub(crate) async fn hash_chain(
                 crc32,
             });
         }
-        // A service from before multi-stripe hops hashes one stripe and
-        // reports no end. It also ignores spans, so laid-out hops need the
-        // end they asked for.
         offset = match end {
             None if !layout => offset + STRIPE_BYTES,
             Some(end) if layout && end != stop => {

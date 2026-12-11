@@ -30,11 +30,9 @@ const OUTPUTS_PER_JOB: usize = 32;
 const MIN_STRIPE_BYTES: usize = 64 * 1024;
 const MAX_STRIPE_BYTES: usize = 1024 * 1024;
 const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-/// Earlier coordinators asked for up to 8 MiB per stripe.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
 const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
-/// Parts with more or longer ranges are uploaded by the coordinator itself.
 const MAX_PART_REQUEST: usize = 512 * 1024;
 pub(crate) const MAX_PART_RANGES: usize = 2048;
 const ZEROES: [u8; 8192] = [0; 8192];
@@ -124,9 +122,6 @@ impl StripeJob {
             }
         }
 
-        // A stripe can cover hundreds of consecutive small PAR2 blocks, so
-        // adjacent inputs share one read. Reads overlap with each other and
-        // with the field arithmetic; addition order does not matter.
         let mut batches = Vec::new();
         let mut terms = self.terms.as_slice();
         while let Some((first, rest)) = terms.split_first() {
@@ -220,12 +215,10 @@ impl PartJob {
         }
     }
 
-    /// Check every key and length and return the part size.
     pub(crate) fn validate(&self) -> Result<usize> {
         self.validate_target(staged_key)
     }
 
-    /// As [Self::validate] for a part of a final object outside staging.
     #[cfg_attr(
         not(target_arch = "wasm32"),
         allow(dead_code, reason = "only the Worker route publishes parts")
@@ -236,9 +229,6 @@ impl PartJob {
         })
     }
 
-    /// Merge ordered, contiguous reads within one staging object. The wire
-    /// ranges stay at 1 MiB so an older publication service can still copy them.
-    /// Call only after validating the part and applying the service's range cap.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn coalesce_published_ranges(&mut self) {
         let mut merged: Vec<Span> = Vec::new();
@@ -326,7 +316,6 @@ pub trait StripeExecutor {
     ) -> Result<(String, Option<u32>)>;
 }
 
-/// Execute stripes against a local staging binding, useful for small repair jobs.
 pub struct InlineExecutor<'a, S>(pub &'a S);
 
 impl<S: RangeStore> VerificationExecutor for InlineExecutor<'_, S> {
@@ -432,10 +421,6 @@ impl<'a> Verification<'a> {
             }
         }
 
-        // Reduce each candidate against the existing pivots. A later recovery
-        // exponent can replace a dependent row from a sparse set of volumes.
-        // Only a slice that adds a pivot is read and checked, and a damaged
-        // one falls through to the next exponent.
         let mut recovery = Vec::with_capacity(missing);
         let mut basis: Vec<Option<Vec<u16>>> = vec![None; missing];
         let mut matrix = Vec::with_capacity(missing);
@@ -509,16 +494,12 @@ struct Scratch {
 }
 
 impl Scratch {
-    // The upload is stripe-major. All complete stripes together contain
-    // one byte per output for each preceding byte in the block.
     fn offset(&self, slot: usize, offset: u64) -> u64 {
         let width = (self.block_bytes - offset).min(self.width as u64);
         offset * self.outputs as u64 + width * slot as u64
     }
 }
 
-/// A block to rebuild: its row in the inverse matrix, its length in the file
-/// and the PAR2 checksum of the zero-padded block.
 type Missing<'a> = (usize, u64, &'a SliceChecksum);
 
 type Factors<'a> = (Source<'a>, Vec<u16>);
@@ -748,8 +729,6 @@ impl<'a> RepairPlan<'a> {
             if part_bytes > PART_SIZE as u64 {
                 return Err(Error::Limit("repaired file size"));
             }
-            // The whole-file hash reads the same ranges as the part copies,
-            // beside them, in long ranges of one object each.
             let mut long: Vec<Layout<'_>> = Vec::new();
             for &(key, offset, length) in &merged {
                 match long.last_mut() {
@@ -760,7 +739,6 @@ impl<'a> RepairPlan<'a> {
                 }
             }
             let long_starts = range_starts(&long);
-            // Each hop's request stays within what a part request may carry.
             let laid_out = !long.is_empty()
                 && long.len() <= MAX_PART_RANGES
                 && long.iter().map(|range| range.0.len() + 64).sum::<usize>() <= MAX_PART_REQUEST;
@@ -778,7 +756,6 @@ impl<'a> RepairPlan<'a> {
                 .await
                 .map(Some)
             };
-            // CRC-32 of the bytes each part copy uploaded, by part number.
             let copied = RefCell::new(Vec::new());
             let copy = job.stage_parts(
                 name,
@@ -809,9 +786,6 @@ impl<'a> RepairPlan<'a> {
                     }
                 },
             );
-            // Let the copy finish even when the hash fails first, so its
-            // upload is registered for cleanup before this step returns. A
-            // failed copy needs no digest, so it drops the read-only hash.
             let (hash, copy) = (std::pin::pin!(hash), std::pin::pin!(copy));
             let (hashed, artifact) = match select(hash, copy).await {
                 Either::Left((hashed, copy)) => (hashed, copy.await?),
@@ -820,23 +794,17 @@ impl<'a> RepairPlan<'a> {
                     (hash.await, artifact)
                 }
             };
-            // A source hash that failed, for example on a service that
-            // ignores spans and reads past a short source, falls back to
-            // hashing the committed object.
             let hashed = match hashed {
                 Err(Error::Storage(StorageError::Cancelled)) => {
                     return Err(StorageError::Cancelled.into())
                 }
                 hashed => hashed.ok().flatten(),
             };
-            // Slice checksums and file digests can come from different
-            // revisions of a file with the same PAR2 ID.
             let verified = match hashed {
                 Some(HashChain {
                     matches: false,
                     crc32: Some(_),
                 }) => return Err(Error::RepairChecksum),
-                // The hashed source bytes must be the uploaded bytes.
                 Some(HashChain {
                     matches: true,
                     crc32: Some(source),
@@ -845,8 +813,6 @@ impl<'a> RepairPlan<'a> {
                     Some(_) => return Err(Error::RepairChecksum),
                     None => false,
                 },
-                // A service without laid-out hashes, or a layout too long
-                // to send: hash the committed object.
                 _ => false,
             };
             if !verified && !verify_hash(executor, &artifact, file, cancel).await? {
@@ -858,10 +824,8 @@ impl<'a> RepairPlan<'a> {
     }
 }
 
-/// A staged range of file bytes: key, offset and length.
 type Layout<'a> = (&'a str, u64, u64);
 
-/// File positions where each consecutive range starts.
 fn range_starts(ranges: &[Layout<'_>]) -> Vec<u64> {
     ranges
         .iter()
@@ -873,8 +837,6 @@ fn range_starts(ranges: &[Layout<'_>]) -> Vec<u64> {
         .collect()
 }
 
-/// The staged ranges holding file bytes `[offset, end)`. Callers bound the
-/// window to a part or a hash hop, so each span fits in memory.
 fn window(ranges: &[Layout<'_>], starts: &[u64], offset: u64, end: u64) -> Vec<Span> {
     let first = starts.partition_point(|&start| start <= offset) - 1;
     ranges[first..]
@@ -893,8 +855,6 @@ fn window(ranges: &[Layout<'_>], starts: &[u64], offset: u64, end: u64) -> Vec<S
         .collect()
 }
 
-/// The whole-file CRC-32 of the uploaded parts, if every part reported one
-/// and they cover the file.
 fn uploaded_crc(mut parts: Vec<(u16, Option<u32>, u64)>, length: u64) -> Option<u32> {
     parts.sort_unstable_by_key(|&(number, _, _)| number);
     let mut crc = crc32fast::Hasher::new();
@@ -931,8 +891,6 @@ async fn stage_stream(
     }
 }
 
-/// Spread a block over enough stripes to keep every request slot busy.
-/// Blocks that fit whole stay whole, so adjacent blocks share their reads.
 fn stripe_width(block_bytes: u64, outputs: usize) -> usize {
     let limit =
         (STRIPE_OUTPUT_BYTES / outputs).min(MAX_STRIPE_BYTES) / MIN_STRIPE_BYTES * MIN_STRIPE_BYTES;
@@ -1169,8 +1127,6 @@ mod tests {
         };
         let valid = part(1, vec![span("_staging/job/a", 0, MAX_STRIPE_BYTES)]);
         assert_eq!(valid.validate().unwrap(), MAX_STRIPE_BYTES);
-        // Only the service route limits the range count; the coordinator
-        // copies layouts with more ranges itself.
         let many = part(1, vec![span("_staging/job/a", 0, 2); MAX_PART_RANGES + 1]);
         assert_eq!(many.validate().unwrap(), 2 * (MAX_PART_RANGES + 1));
         for invalid in [
@@ -1185,7 +1141,6 @@ mod tests {
             assert!(matches!(invalid.validate(), Err(Error::Invalid(_))));
         }
 
-        // Published parts target final keys and still read only staging.
         let published = |key: &str, source: &str| {
             PartJob::new(key.into(), "upload".into(), 1, [(source.into(), 0, 4)])
         };
