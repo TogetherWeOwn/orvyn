@@ -5666,7 +5666,10 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   assert.deepEqual((await staging.list()).objects.map(({ key }) => key).sort(),
     [heldIndex, heldArtifact, failedArtifact].sort(), "the sweep keeps a failed job's artifacts for its retry");
   await staging.delete(failedArtifact);
-  await db.prepare("DELETE FROM jobs WHERE id = ?").bind(failedJob).run();
+  await db.batch([
+    db.prepare("DELETE FROM job_audit WHERE job_id = ?").bind(failedJob),
+    db.prepare("DELETE FROM jobs WHERE id = ?").bind(failedJob),
+  ]);
   await api(`/api?mode=queue&name=delete&value=${held}`);
   await until(async () => (await staging.list()).objects.length === 0);
 
