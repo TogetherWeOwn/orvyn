@@ -13,7 +13,9 @@ use crate::{analytics::METRICS, db::Db, meter::Meter};
 pub use report::route_label;
 use report::{group, joined_query, receipt, stage, JobRow, JoinedRow, StageRow, SCHEMA};
 
+// A receipt write must never hold a finished step open or push it past its timeout.
 const WRITE_LIMIT_MS: u64 = 2_000;
+// Time kept before the step deadline for the Workflow checkpoint.
 const CHECKPOINT_MARGIN_MS: u64 = 60_000;
 
 pub async fn record_step(

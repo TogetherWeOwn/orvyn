@@ -98,6 +98,13 @@ impl WorkerFetch for Direct {
     }
 }
 
+/// Publish each member to its final key once its CRC-32 matches the catalog.
+/// `crcs` maps staged volume keys to the CRC-32 of each `PART_SIZE` slice.
+/// Returns the positions in `outputs` of the members left for the caller to copy:
+/// all of them when the S3 API cannot be trusted to copy the bound staging
+/// objects, or those R2 refused to open a final object for, or whose upload
+/// failed and was aborted before completion, so nothing of it was written,
+/// together with every member of later batches.
 #[allow(
     clippy::too_many_arguments,
     reason = "the buckets, layout, checksums and journal are independent"
@@ -151,6 +158,9 @@ pub(super) async fn publish(
         }
         Ok(Some((generations, trusted)))
     };
+    // Matching ETags could also come from another bucket holding the same keys: a random probe
+    // written through each binding must be what the S3 API sees under the configured name. The
+    // probes run while the staged volumes are matched.
     let (sources, same_staging, same_completed) = futures_util::join!(
         sources,
         same_bucket(&composer.source, staging, "STAGING"),
@@ -188,6 +198,7 @@ pub(super) async fn publish(
             .await?
         };
         if crc != member.crc32 {
+            // Reported like a decoder checksum failure, before anything is written.
             return Err(nzb_unpack::Error::Invalid("ZIP member checksum mismatch"));
         }
         *target.sources.borrow_mut() = layout
@@ -209,6 +220,7 @@ pub(super) async fn publish(
             Err(_) if target.abandoned() && !cancel.is_cancelled() => return Ok(Composed::Left),
             result => result?,
         }
+        // The composed object must be in the bound completed bucket, where cleanup finds it.
         let published =
             completed
                 .0
@@ -292,6 +304,7 @@ async fn same_bucket(api: &S3Store<WorkerHttp<Direct>>, bound: &R2Store, binding
         Ok(_) => api.head(&probe).await.ok().flatten(),
         Err(_) => None,
     };
+    // A failed put may have committed, and deleting the same key twice is safe.
     if bound.0.delete(&probe).await.is_err() && bound.0.delete(&probe).await.is_err() {
         worker::console_error!("R2 compose probe cleanup failed in {binding} for {probe}; copying");
         return false;
@@ -401,6 +414,8 @@ impl MultipartStore for Opening<'_> {
     }
 }
 
+/// A definite rejection, as for revoked or under-scoped credentials. A failed
+/// transport or server error may have created the upload, so it is retried.
 fn refused<T>(result: &nzb_storage::Result<T>) -> bool {
     matches!(result, Err(StorageError::S3Status { status, .. }) if (400..500).contains(status))
 }

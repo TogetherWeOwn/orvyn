@@ -389,6 +389,8 @@ async fn apply(
             &[next.as_str().into()],
         )?);
     }
+    // The cursor and effects commit together. A second alarm or a concurrent settings
+    // write invalidates this batch, so it cannot replay actions over newer operator input.
     statements.push(db.sql(
         &format!("UPDATE queue_control SET scheduled_minute = ?3 WHERE id = 1 AND {GUARD}"),
         &[

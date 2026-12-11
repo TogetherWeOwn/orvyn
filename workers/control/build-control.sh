@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Keep `set -e` active inside `$(...)`, so a failed download or checksum stops the build.
 shopt -s inherit_errexit
 
 cd "$(dirname "$0")"
@@ -48,6 +49,8 @@ find_wasm_opt() {
       --output "$tmp/binaryen.tar.gz" \
       "https://github.com/WebAssembly/binaryen/releases/download/version_$binaryen/binaryen-version_$binaryen-$target.tar.gz" || return 1
     echo "$sha256  $tmp/binaryen.tar.gz" | sha256sum --check --status || return 1
+    # Unpack outside the cache and move the finished file in, so the cache that
+    # worker-build also reads never holds a partial or unchecked binary.
     tar -xzf "$tmp/binaryen.tar.gz" --strip-components=2 -C "$tmp" "binaryen-version_$binaryen/bin/wasm-opt" || return 1
     mkdir -p "$root/bin" || return 1
     mv "$tmp/wasm-opt" "$root/bin/wasm-opt" || return 1

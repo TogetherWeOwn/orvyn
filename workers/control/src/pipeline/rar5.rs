@@ -279,6 +279,8 @@ impl Pipeline {
         self.phase("Direct Unpack", async |context| {
             let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
             if let Some(catalog) = catalog {
+                // A failed RPC can leave a slice running. Drain it before reading the
+                // upload journal so it cannot reserve a new upload during abandonment.
                 cleanup_rar5_dictionary(
                     &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
                 ).await?;
@@ -505,6 +507,8 @@ async fn direct_output(
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
         return Ok(None);
     }
+    // Lock path edits against the job snapshot used to choose the multipart key.
+    // Repeating the claim on a catalog retry is safe.
     let claim = context
         .db
         .sql(
@@ -755,6 +759,7 @@ async fn run_slice(
         state.slots = Some(pool.commit().await?);
     }
     state.next += 1;
+    // This atomic R2 put commits the dictionary slots and output parts together.
     context.write_checkpoint(&state_scope, &state).await?;
     Ok(if state.finished {
         Slice::Finished

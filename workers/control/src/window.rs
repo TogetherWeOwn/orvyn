@@ -56,6 +56,8 @@ static READ_CHECKPOINT_PAGE: LazyLock<String> =
     LazyLock::new(|| read_checkpoint_page("checkpoint_fragments", FRAGMENTS_PER_PAGE));
 static PACKED_CHECKPOINT: LazyLock<CheckpointQueries> =
     LazyLock::new(|| CheckpointQueries::new("checkpoint_chunks", 16 * 1024));
+// Store 16 history fragments per row while preserving fragment-sized reads
+// across the Wasm boundary. Keep the 16 KiB table for in-flight checkpoints.
 static WIDE_CHECKPOINT: LazyLock<CheckpointQueries> =
     LazyLock::new(|| CheckpointQueries::new("checkpoint_blocks", WIDE_CHUNK_BYTES));
 static COLUMN_CHECKPOINT: LazyLock<CheckpointQueries> = LazyLock::new(CheckpointQueries::columns);
@@ -251,6 +253,8 @@ static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .collect()
 });
 
+/// Each object retains the last page batch in RAM. Its private SQLite spill
+/// survives idle eviction, which can occur while later volumes download.
 #[cfg(feature = "archive-worker")]
 #[worker::durable_object]
 pub struct DictionaryShard {
@@ -414,6 +418,8 @@ impl DictionaryShard {
                 let bytes = std::rc::Rc::new(bytes);
                 let written = bytes.clone();
                 let replaced = pages.clone();
+                // Replace each page's rows atomically, so a page never mixes
+                // row sizes and a failed write keeps the previous version.
                 transaction(&self.state, move || {
                     for (page, data) in replaced
                         .into_iter()
@@ -636,11 +642,14 @@ impl DictionaryPool {
     pub async fn close(&self) {
         let live: Vec<_> = self.live.borrow().iter().copied().collect();
         for (window, shard) in live {
+            // The shard's alarm covers a lost request or interrupted extraction.
             let _ = self.discard(window, shard).await;
         }
     }
 }
 
+/// Each page has two durable slots. A slice writes the opposite of the
+/// committed slot, so a failed callback can retry from the same checkpoint.
 pub(crate) struct CheckpointPool {
     backing: CheckpointBacking,
     committed: Vec<u8>,
@@ -684,6 +693,8 @@ impl CheckpointLayout {
     }
 
     fn open_legacy(sql: &worker::SqlStorage) -> Result<Self> {
+        // Earlier Workers store the committed slots in pages. Keep using
+        // that table for existing jobs.
         let tables = sql
             .exec(
                 "SELECT name FROM sqlite_schema
@@ -698,6 +709,9 @@ impl CheckpointLayout {
             if tables.len() == 1 {
                 return Ok(Self::Legacy);
             }
+            // An older Worker can create an empty table before a failed
+            // resume. If it wrote any pages, neither table alone can prove
+            // that it holds every page named by the committed slots.
             if sql
                 .exec("SELECT 1 FROM pages LIMIT 1", None)?
                 .raw()
@@ -890,6 +904,8 @@ impl WindowPool for CheckpointPool {
                 if bytes.len() != PAGE_BYTES {
                     return Err(io::Error::other("invalid dictionary page length"));
                 }
+                // Only the alternate slot is touched. If any row write fails,
+                // the R2 checkpoint still names the previous complete page.
                 let (first, second) = bytes.split_at(LEGACY_CHUNK_BYTES);
                 storage
                     .sql()
@@ -1007,6 +1023,8 @@ fn write_page(sql: &worker::SqlStorage, page: usize, data: &[u8], chunked: bool)
     Ok(())
 }
 
+/// Run synchronous storage writes in `transactionSync`, which rolls all of
+/// them back if `body` fails.
 fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Result<()> {
     let storage = Reflect::get(state.as_raw(), &"storage".into())?;
     let run: Function = Reflect::get(&storage, &"transactionSync".into())?.dyn_into()?;

@@ -168,6 +168,7 @@ async fn run_local(env: &Env, db: &Db) -> Result<serde_json::Value> {
     .map_err(worker_error)?;
     let result = round_trip(&store, &key, &upload, &bytes, &expected).await;
     let elapsed_ms = Date::now() - started;
+    // Completion may have succeeded even if its response was lost.
     let aborted = result.is_ok() || store.abort(&key, &upload).await.is_ok();
     let removed = store.delete(&key).await;
     if aborted && removed.is_ok() {
@@ -210,6 +211,7 @@ pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result
         .results::<crate::db::Upload>()?;
     let mut cleaned = Vec::with_capacity(uploads.len());
     for upload in uploads {
+        // An entry that cannot be cleaned now stays journaled for the next sweep.
         if let Some(id) = &upload.upload_id {
             if store.abort(&upload.object_key, id).await.is_err() {
                 continue;

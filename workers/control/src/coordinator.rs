@@ -228,6 +228,8 @@ pub struct QueueCoordinator {
     orphan_mutation: futures_util::lock::Mutex<()>,
     settling: std::cell::RefCell<Option<(String, u64)>>,
     soon: Cell<bool>,
+    /// Set once this instance has passed its handover fence. A deploy, including a change of
+    /// `PLACEMENT_HINT`, starts a new instance, which checks the fence again.
     handed_over: Cell<bool>,
 }
 
@@ -1412,10 +1414,14 @@ impl QueueCoordinator {
         let mut uploads = page().await?;
         if !uploads.is_empty() {
             use futures_util::TryStreamExt;
+            // A RAR5 slice drained below may journal one more upload, so a page with a RAR5
+            // manifest is rechecked on the next tick.
             let rar5 = uploads
                 .iter()
                 .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
             let last_page = uploads.len() < CLEANUP_PAGE as usize && !rar5;
+            // Ask the slice owner to drain in-flight writes before deleting
+            // its checkpoint or the staged member it was filling.
             for entry in &uploads {
                 crate::pipeline::cleanup_rar5_dictionary(&self.env, id, &entry.object_key).await?;
             }
@@ -1873,6 +1879,7 @@ pub(crate) async fn admit(
         Either::Left((committed, put)) => (committed, Put::Pending(put)),
         Either::Right((stored, commit)) => (commit.await, Put::Done(stored)),
     };
+    // A batch error may follow a commit, so the index stays for the job it may serve.
     let committed = match committed {
         Ok(committed) => committed,
         Err(failure) => {

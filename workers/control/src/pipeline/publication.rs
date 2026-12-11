@@ -235,6 +235,9 @@ impl Pipeline {
             {
                 return Ok(None);
             }
+            // Journal the scope before any destination write: it marks the job as publishing
+            // early, which keeps post-processing cancellation available, and its manifest key
+            // is removed with the rest of staging.
             context
                 .journal()
                 .track(&manifest_key(scope), None)
@@ -559,6 +562,8 @@ impl Pipeline {
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
             let inline = inline && matches!(&settings.destination, config::Destination::R2);
+            // An inline claim may already have saved the prefix that publication will use,
+            // so names are checked against it rather than one derived from a renamed job.
             let root = match job.output_prefix.as_deref().filter(|_| inline) {
                 Some(prefix) => prefix.to_owned(),
                 None => root_path(policy, sort.as_ref(), directory, &job.name, context.id),
