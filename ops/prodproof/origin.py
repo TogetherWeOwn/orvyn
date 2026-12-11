@@ -263,16 +263,16 @@ class Relay(socketserver.BaseRequestHandler):
         user = read(read(1)[0])
         password = read(read(1)[0])
         if not (hmac.compare_digest(user, server.user) & hmac.compare_digest(password, server.password)):
-            client.sendall(b"\x01\x01")
             server.count("refused")
+            client.sendall(b"\x01\x01")
             return
         client.sendall(b"\x01\x00")
         version, command, _, kind = read(4)
         host = read(read(1)[0]) if kind == 3 else None
         port = int.from_bytes(read(2), "big") if kind == 3 else None
         if version != 5 or command != 1 or host != server.origin_host or port != server.origin_port:
-            client.sendall(b"\x05\x02\x00\x01" + bytes(6))
             server.count("refused")
+            client.sendall(b"\x05\x02\x00\x01" + bytes(6))
             return
         upstream = socket.create_connection(server.upstream, timeout=30)
         with upstream:
