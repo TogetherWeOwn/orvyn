@@ -1,5 +1,3 @@
-"""Cloudflare REST, D1, GraphQL and R2 (S3 SigV4) clients using only the standard library."""
-
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -39,7 +37,6 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def request(url, method="GET", body=None, headers=None, timeout=60, stream=False, retry=None):
-    """HTTPS only, no redirects. Only idempotent requests are retried unless ``retry`` says so."""
     if urllib.parse.urlsplit(url).scheme != "https":
         raise ValueError("refusing a non-HTTPS request")
     if retry is None:
@@ -91,14 +88,12 @@ class Cloudflare:
         return found[0]
 
     def sql(self, database, query, *params):
-        # Reads are safe to retry; a write is retried only when it is an idempotent DELETE.
         idempotent = query.lstrip().upper().startswith(("SELECT", "DELETE"))
         result = self.call(f"/d1/database/{database}/query", "POST", {"sql": query, "params": list(params)},
                            retry=idempotent)
         return [row for statement in result for row in statement.get("results", [])]
 
     def serving(self, script):
-        """Return [(version_id, percentage, git tag)] for the active deployment."""
         deployments = self.call(f"/workers/scripts/{script}/deployments")["deployments"]
         out = []
         for version in deployments[0]["versions"]:
@@ -108,7 +103,6 @@ class Cloudflare:
         return out
 
     def bindings(self, script):
-        """The live D1 and R2 bindings of a deployed Worker: binding name -> database id or bucket."""
         out = {}
         for item in self.call(f"/workers/scripts/{script}/settings")["bindings"]:
             if item["type"] == "d1":
@@ -118,7 +112,6 @@ class Cloudflare:
         return out
 
     def domains(self, service):
-        """Hostnames attached to a Worker as custom domains."""
         return {item["hostname"] for item in self.call("/workers/domains?" + urllib.parse.urlencode(
             {"service": service})) if item.get("service") == service}
 
@@ -132,7 +125,6 @@ class Cloudflare:
         raise RuntimeError("too many API tokens to list")
 
     def revoke_tokens(self, name, user=False):
-        """Delete every token with exactly this name (run names are unique)."""
         for item in self.tokens(user=user):
             if item.get("name") == name:
                 self.call(f"/{'user/' if user else ''}tokens/{item['id']}", "DELETE", account=not user)
@@ -149,7 +141,6 @@ class Cloudflare:
 
     @contextmanager
     def r2_grant(self, buckets, label, hours=2):
-        """Short-lived bucket-scoped R2 credentials, revoked and verified gone on exit."""
         expires = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
         label = label[:120]
         try:
@@ -164,7 +155,7 @@ class Cloudflare:
                 }],
             })
         except BaseException:
-            self.revoke_tokens(label)  # the create may have committed before its response was lost
+            self.revoke_tokens(label)
             raise
         try:
             s3 = S3(f"https://{self.account}.r2.cloudflarestorage.com", token["id"],
@@ -189,7 +180,6 @@ def _quote(value, safe="-_.~"):
 
 def sign_v4(method, url, headers, payload_hash, access_key, secret_key, region="auto",
             service="s3", now=None):
-    """Return headers with an AWS Signature Version 4 Authorization header."""
     now = now or datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     day = stamp[:8]
@@ -243,7 +233,6 @@ class S3:
         return cursor
 
     def list(self, bucket, prefix):
-        """Every object key and size under prefix."""
         out, query, seen = {}, {"list-type": "2", "prefix": prefix}, set()
         while True:
             root = self._xml(bucket, query)
@@ -254,7 +243,6 @@ class S3:
             query = {**query, "continuation-token": self._advance(seen, root.findtext("{*}NextContinuationToken"))}
 
     def folders(self, bucket):
-        """Top-level folder prefixes of a bucket (delimiter listing)."""
         out, query, seen = [], {"list-type": "2", "delimiter": "/", "prefix": ""}, set()
         while True:
             root = self._xml(bucket, query)
@@ -264,7 +252,6 @@ class S3:
             query = {**query, "continuation-token": self._advance(seen, root.findtext("{*}NextContinuationToken"))}
 
     def uploads(self, bucket, prefix):
-        """Incomplete multipart uploads under prefix."""
         out, query, seen = [], {"uploads": "", "prefix": prefix}, set()
         while True:
             root = self._xml(bucket, query)
@@ -276,7 +263,6 @@ class S3:
             query = {**query, "key-marker": key, "upload-id-marker": upload}
 
     def sha256(self, bucket, key):
-        """Stream the object and return (bytes, hex SHA-256) without buffering it."""
         digest, size = hashlib.sha256(), 0
         with self._send("GET", self._url(bucket, key), stream=True, retry=False) as response:
             while chunk := response.read(1 << 20):

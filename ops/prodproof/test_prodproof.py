@@ -1,5 +1,3 @@
-"""Offline tests: python3 -m unittest discover -s ops/prodproof"""
-
 from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
@@ -178,7 +176,6 @@ class OriginTest(unittest.TestCase):
 
 
 class SharedCertificateTest(unittest.TestCase):
-    """The wildcard certificate is requested once and reused until it nears expiry."""
 
     LEGO = """#!/bin/sh
 here=$(dirname "$0")
@@ -199,7 +196,6 @@ echo '{}' > "$base.json"
         def call(self, path, method="GET", body=None, account=True, retry=None):
             if path == "/user/tokens":
                 self.tokens.append(body["name"])
-                # What the DNS-01 request publishes while it runs.
                 self.records[f"r{len(self.records)}"] = {
                     "name": SharedCertificateTest.NAME, "type": "TXT",
                     "created_on": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
@@ -223,7 +219,6 @@ echo '{}' > "$base.json"
         (self.root / "lego").chmod(0o700)
         (self.root / "days").write_text("90")
         self.cloud = self.Cloud()
-        # Another ACME client's record for the same name must survive every cleanup.
         self.cloud.records["foreign"] = {"name": self.NAME, "type": "TXT", "created_on": "2026-01-01T00:00:00Z"}
 
     def tearDown(self):
@@ -245,7 +240,6 @@ echo '{}' > "$base.json"
         self.assertEqual(first[0].name, "_.proof.example.test.crt")
         self.assertEqual(len(self.calls()), 1)
         self.assertIn("--domains *.proof.example.test --cert.name _.proof.example.test", self.calls()[0])
-        # A request that leaves only a certificate inside the renewal margin fails the run.
         (self.root / "days").write_text("10")
         first[0].unlink()
         with self.assertRaises(RuntimeError):
@@ -259,13 +253,11 @@ echo '{}' > "$base.json"
 
     def test_damaged_or_mismatched_entries_are_replaced(self):
         crt, key = self.lease("a")._certificate("zone")
-        # A request killed between lego's writes leaves a certificate beside a key it does not match.
         self.lease("b")._request("zone", "*.proof.example.test", "other")
         (crt.parent / "other.crt").replace(crt)
         self.assertFalse(origin._valid_for((crt, key), origin.RENEW_BEFORE))
         self.lease("c")._certificate("zone")
         self.assertTrue(origin._valid_for((crt, key), origin.RENEW_BEFORE))
-        # A truncated certificate with its metadata left behind is replaced too.
         crt.write_text("")
         self.lease("d")._certificate("zone")
         self.assertTrue(origin._valid_for((crt, key), origin.RENEW_BEFORE))
@@ -274,7 +266,6 @@ echo '{}' > "$base.json"
     def test_a_failed_request_reports_its_own_error_and_retire_clears_its_record(self):
         (self.root / "fail").touch()
         lease = self.lease("a")
-        # Token creation publishes the run's record; then the request fails and so does DNS cleanup.
         original = self.cloud.revoke_tokens
 
         def revoke(name, user=False):
@@ -299,7 +290,6 @@ echo '{}' > "$base.json"
 
 
 class FirewallRecoveryTest(unittest.TestCase):
-    """Retirement removes exactly the run's ACCEPT rules, wherever they are, and only then clears the marker."""
 
     HOST = "a1b2.proof.example.test"
 
@@ -329,7 +319,6 @@ class FirewallRecoveryTest(unittest.TestCase):
 
         @staticmethod
         def held(fd):
-            # True when the inherited descriptor is the firewall lock and holds it exclusively.
             probe = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
             try:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -372,12 +361,10 @@ class FirewallRecoveryTest(unittest.TestCase):
                          {"chain": "inserted", "ports": [1, 2], "backend": "iptables"})
         expires = datetime.strptime(recorded["expires"], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
         self.assertLess(abs(expires - datetime.now(timezone.utc) - origin.FIREWALL_EXPIRY).total_seconds(), 60)
-        # Every rule stops matching at the journaled expiry, and root flock holds the run's lock.
         for rule in self.tables.chains["inserted"]:
             self.assertEqual(rule[rule.index("--datestop") + 1], recorded["expires"])
         self.assertEqual(self.tables.flocked, [str(lease.directory / "firewall.lock")] * 2)
         self.assertEqual(len(self.tables.chains["inserted"]), 2)
-        # Each insert dies with the harness before exec and inherits the held firewall lock.
         self.assertEqual(self.tables.guarded, [(True, [True]), (True, [True])])
 
     def test_recovery_ignores_the_configured_chain(self):
@@ -391,7 +378,6 @@ class FirewallRecoveryTest(unittest.TestCase):
                     if lease._rule(port) not in self.tables.chains["inserted"]:
                         self.insert("inserted", lease._rule(port))
                 self.lease(host=self.HOST, firewall=recorded)
-                # Recovery runs with an operator config that now names another existing chain.
                 self.tables.chains.setdefault("elsewhere", [])
                 recovered = self.lease(chain="elsewhere")
                 self.assertEqual(recovered.retire(), [])
@@ -430,14 +416,12 @@ class FirewallRecoveryTest(unittest.TestCase):
             lease._open_firewall([1, 2])
         self.assertEqual(len(self.tables.chains["inserted"]), 1)
         self.use(self.tables)
-        # A new process recovers from lease.json alone, with a config naming another chain.
         recovered = self.lease(chain="elsewhere")
         self.assertEqual(recovered.retire(), [])
         self.assertEqual(self.tables.chains["inserted"], [])
         self.assertFalse(recovered.state["firewall"])
 
     def test_a_look_alike_process_does_not_block_cleanup(self):
-        # Only the inherited lock counts: a process merely naming the host and iptables is ignored.
         lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
         self.insert("inserted", lease._rule(1))
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
@@ -461,7 +445,6 @@ class FirewallRecoveryTest(unittest.TestCase):
         lease._open_firewall([1])
         self.assertEqual(lease.state["firewall"]["backend"], "iptables-legacy")
         self.assertEqual(len(legacy.chains["inserted"]), 1)
-        # The host's alternative now points at nft, and only nft is found on PATH.
         origin._backend, origin._backends = (lambda: "iptables-nft"), (lambda: ["iptables-nft"])
         recovered = self.lease(chain="elsewhere")
         self.assertEqual(recovered.retire(), [])
@@ -481,7 +464,6 @@ class FirewallRecoveryTest(unittest.TestCase):
                            firewall={"chain": "inserted", "ports": [1], "backend": "iptables-nft"})
         nft("iptables-nft", "-w", "5", "-I", "inserted", "1", *lease._rule(1))
         [error] = lease.retire()
-        # The readable variant is cleaned; the marker stays while the other is unverified.
         self.assertEqual(nft.chains["inserted"], [])
         self.assertIn("unverified iptables-legacy", error)
         self.assertTrue(lease.state["firewall"])
@@ -502,8 +484,6 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.assertEqual(lease.state["firewall"], {"chain": "inserted", "ports": [1, 2]})
 
     def test_retire_waits_for_a_child_holding_the_firewall_lock(self):
-        # Covers the instant inside exec where the child's command line is not yet visible:
-        # it still holds the inherited lock, whatever /proc shows.
         lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
         lock = lease._firewall_lock()
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -527,7 +507,6 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.assertFalse(recovered.state["firewall"])
 
     def test_retire_waits_while_the_command_holds_the_lock_after_its_wrapper_dies(self):
-        # What happens when a timeout kills sudo: flock's command keeps the lock it inherited.
         lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1]})
         os.close(lease._firewall_lock())
         wrapper = subprocess.Popen(["flock", "-s", str(lease.directory / "firewall.lock"),
@@ -696,7 +675,6 @@ class FakeS3:
 
 
 class FakeWorld:
-    """A deployed target that completes every job, publishing the fixture members."""
 
     def __init__(self, plan, corrupt=False, leave_staging=False, extra_file=False,
                  crash_after_submit=False):
@@ -713,7 +691,6 @@ class FakeWorld:
         for key in proof.INTEGRATIONS:
             self.config[key] = []
 
-    # Cloudflare
     account = "acct"
 
     def database_id(self, name):
@@ -757,7 +734,6 @@ class FakeWorld:
                     if row["name"].startswith(params[1])]
         return []
 
-    # Target
     name = "staging"
 
     @property
@@ -771,13 +747,13 @@ class FakeWorld:
     def save_settings(self, edit):
         config, _ = self.settings()
         if self.restore_conflict and any(srv["host"].startswith("fixture") for srv in config["servers"]):
-            raise RuntimeError("PUT /api/settings: HTTP 409")  # the restoring write conflicts
+            raise RuntimeError("PUT /api/settings: HTTP 409")
         if self.before_configure and not any(srv["host"].startswith("fixture") for srv in config["servers"]):
             self.before_configure(config)
         edit(config)
         if self.configure_fault == "rejected" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
             self.configure_fault = None
-            self.config["servers"][0]["enabled"] = False  # an operator edit wins the revision race
+            self.config["servers"][0]["enabled"] = False
             raise cloud.HttpError("PUT", "https://control.example/api/settings", 412)
         if self.configure_fault == "lost" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
             self.configure_fault = None
@@ -882,10 +858,10 @@ class Socks5RelayTest(unittest.TestCase):
         original, origin.HANDSHAKE_SECONDS = origin.HANDSHAKE_SECONDS, 0.5
         try:
             with socket.create_connection(self.relay.server_address, timeout=10) as conn:
-                conn.sendall(b"\x05")  # one byte, then stall
+                conn.sendall(b"\x05")
                 time.sleep(0.2)
                 conn.sendall(b"\x01")
-                self.assertEqual(conn.recv(10), b"")  # closed by the deadline, not the per-read timeout
+                self.assertEqual(conn.recv(10), b"")
         finally:
             origin.HANDSHAKE_SECONDS = original
 
@@ -1006,7 +982,6 @@ class ReadbackTest(unittest.TestCase):
 
 class RunTest(unittest.TestCase):
     def setUp(self):
-        # Match the CLI's journal creation mode for runs driven directly by tests.
         self.addCleanup(os.umask, os.umask(0o077))
 
     def run_proof(self, world, cases=("zip",)):
@@ -1121,7 +1096,6 @@ class RunTest(unittest.TestCase):
                 crashed.preflight()
                 crashed.hold_queue()
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
-                # An operator adds a provider while the run is down; recovery must keep it.
                 world.config["servers"].append({"host": "new", "port": 563, "enabled": True})
                 state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
                 world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
@@ -1151,7 +1125,7 @@ class RecoveryJournalTest(unittest.TestCase):
         run.hold_queue()
         run.configure(FakeLease(None, None, None).open({}, 1))
         job = world.submit(f"{run.tag}-zip.nzb", b"", priority=proof.FORCE)
-        run.state.pop("prefixes")  # The legacy format did not record output prefixes.
+        run.state.pop("prefixes")
         run.journal(jobs={"zip": job})
         world.calls.clear()
         world.r2_grant = Mock(wraps=world.r2_grant)
@@ -1269,7 +1243,6 @@ class RecoveryJournalTest(unittest.TestCase):
             lock(recovery, stack)
             (run.directory / "state.json").chmod(0o644)
 
-        # The CLI may read the lease for its label, but the recovery must never retire it.
         lease = Mock(state={})
         with patch.object(proof.Run, "lock", lock_then_change_mode), patch.object(origin, "Lease", return_value=lease):
             status, output = self.recover("cli", run, world)
@@ -1455,7 +1428,6 @@ class RoundTwoTest(RunTest):
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
                 job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
                 crashed.journal(jobs={"zip": job})
-                # The job was cancelled after publishing; the product removed its output itself.
                 world.jobs[job].update(state="deleted", output=None)
                 for key in list(world.s3.objects):
                     if job in key[1] and not key[1].startswith("_indexes/"):

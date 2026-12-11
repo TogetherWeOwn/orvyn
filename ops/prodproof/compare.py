@@ -1,5 +1,3 @@
-"""Offline comparison of two successful single-job archive proof receipts."""
-
 from collections import Counter
 import hashlib
 import json
@@ -39,7 +37,6 @@ def read_json(path):
 
 
 def signed_fixture(args):
-    # Verify a copy so the file checked by OpenSSL is exactly what we parse and hash.
     raw = Path(args.manifest).read_bytes()
     with TemporaryDirectory() as directory:
         manifest = Path(directory) / "manifest.json"

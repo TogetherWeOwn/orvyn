@@ -209,7 +209,6 @@ def lookup(cloud, start, end, scripts, ref):
     if len(events) >= limit:
         raise Unavailable("request ID results reached the query limit")
     for row in events:
-        # Project only the Worker-authored, redacted route label and metadata.
         src = row["source"]
         worker = row["$metadata"]["service"]
         if src.get("ref") != ref or worker not in scripts or "route" not in src:
@@ -298,8 +297,6 @@ def watch(cloud, plan, sha):
     for minutes in range(CHECK_MINUTES, WATCH_MINUTES + 1, CHECK_MINUTES):
         end = start + timedelta(minutes=minutes)
         time.sleep(max(0, (end - utc_now()).total_seconds() + LAG_SECONDS))
-        # Include unversioned platform failures in the health check. The final
-        # report is filtered to the exact versions verified above.
         check = {"failures": []}
         collect(check, "health", lambda: worker_metrics(cloud, start, end, dict.fromkeys(scripts)))
         if "health" in check:

@@ -1,5 +1,3 @@
-"""Regression tests for the Cloudflare release readout."""
-
 from datetime import timedelta
 import importlib.util
 from pathlib import Path

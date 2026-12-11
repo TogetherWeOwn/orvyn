@@ -1,5 +1,3 @@
-"""Compact the signed parity-name coverage input for a cloud replay."""
-
 import hashlib
 import json
 from pathlib import Path
@@ -44,7 +42,6 @@ def parity_index(files):
 
 
 def compact_coverage(source: Path, destination: Path):
-    """Repartition the verified ZIP bytes and rebuild their PAR2 name index."""
     manifest = json.loads((source / "expected.json").read_text())
     archives = {}
     for entry in sorted(manifest["files"], key=lambda entry: entry["name"]):
@@ -81,8 +78,6 @@ def compact_coverage(source: Path, destination: Path):
 
 
 def check_replay_budget(jobs, files, articles):
-    # Allow for initialization/cleanup, per-job state and index/audit writes,
-    # per-file progress, staging and receipts, and article accounting.
     estimate = 512 + 256 * jobs + 24 * files + 4 * articles
     if estimate > ROW_CAP:
         raise ValueError(f"parity replay estimates {estimate} D1 writes (cap {ROW_CAP}); run scale locally")

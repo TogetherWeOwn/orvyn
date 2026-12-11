@@ -1,5 +1,3 @@
-"""Use Wrangler and Cloudflare response fixtures to exercise the read-only CLI."""
-
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO

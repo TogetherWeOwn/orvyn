@@ -1,5 +1,3 @@
-"""Post-release probe watch: HTTP probes every interval plus Workers invocation outcomes."""
-
 from datetime import datetime, timedelta, timezone
 import time
 
@@ -14,7 +12,6 @@ query ($account: string!, $start: Time!, $end: Time!, $scripts: [string!]!) {
   } }
 }
 """
-# A client hanging up is not a Worker failure.
 BENIGN = {"success", "clientDisconnected"}
 
 
@@ -23,7 +20,6 @@ def iso(moment):
 
 
 def outcomes(cloud, scripts, start, end, required, attempts=4, delay=60, clock=time):
-    """Invocation rows for the window; ``required`` scripts must show traffic (the probes hit them)."""
     for attempt in range(attempts):
         try:
             data = cloud.graphql(QUERY, {"account": cloud.account, "start": iso(start), "end": iso(end),

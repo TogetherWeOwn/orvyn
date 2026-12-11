@@ -1,5 +1,3 @@
-"""Authenticated client for one deployed control Worker (dashboard + JSON API)."""
-
 import json
 import urllib.parse
 
@@ -19,7 +17,6 @@ class Target:
         self.url = url.rstrip("/")
         self.access = {"CF-Access-Client-Id": secret(config["access_client_id"]),
                        "CF-Access-Client-Secret": secret(config["access_client_secret"])}
-        # Ordered candidates: a rotation may have swapped the primary key mid-run.
         self.keys = [key for key in (optional_secret(ref) for ref in config["api_keys"]) if key]
         if not self.keys:
             raise RuntimeError(f"{name}: no API key resolved")
@@ -73,7 +70,6 @@ class Target:
         return self.json(f"/api/audit/{urllib.parse.quote(job)}")
 
     def probe(self):
-        """One end-to-end health probe: dashboard, version, queue and media-client routes."""
         failures = []
         checks = [("/", "text/html")]
         if self.deployment.base_path:

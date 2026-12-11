@@ -1,5 +1,3 @@
-"""Regression tests for the offline proof comparison command."""
-
 from contextlib import redirect_stdout
 from copy import deepcopy
 import io

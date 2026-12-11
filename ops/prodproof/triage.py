@@ -1,17 +1,3 @@
-"""Classify a failed receipt before any LLM reads it.
-
-Deterministic rules come first. Only an unmatched failure goes to the Workers AI
-decision model (Clef), and only its probabilities are kept. Classes:
-
-- ``wait``: nothing is wrong yet (lock held, release not serving). Re-run later.
-- ``transient``: network or platform blip. Re-run once.
-- ``credentials``: an Access token or API key needs rotation. Owner-side secret.
-- ``platform-limit``: a documented Workers limit was hit. Record as an honest floor.
-- ``regression``: the product produced wrong bytes or left state behind. Block release.
-- ``harness``: the proof tooling itself failed. Fix the harness.
-- ``unknown``: an agent must read the receipt.
-"""
-
 import json
 import re
 
@@ -58,7 +44,6 @@ QUESTIONS = {
 
 
 def clef(failure, config, timeout=30):
-    """Ask the decision model; return a class only when it is confident."""
     if not config:
         return None
     url = (f"https://api.cloudflare.com/client/v4/accounts/{config['account']}/ai/run/@cf/cloudflare/clef")
@@ -70,7 +55,7 @@ def clef(failure, config, timeout=30):
         raw = json.loads(body)
         answers = raw.get("result", raw)["answers"]
         scores = {key: float(answers[key]["noul"]) for key in QUESTIONS}
-    except Exception:  # noqa: BLE001 - the model is optional
+    except Exception:
         return None
     if scores["transient"] >= 0.8 and scores["regression"] <= 0.2:
         return {"class": "transient", "action": "re-run once; escalate if it repeats", "by": "clef", "scores": scores}
