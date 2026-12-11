@@ -151,6 +151,23 @@ impl S3Config {
         })
     }
 
+    pub fn r2(account: &str, bucket: &str, credentials: Credentials) -> Result<Self> {
+        if account.len() != 32
+            || !account
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(StorageError::Configuration("invalid R2 account ID"));
+        }
+        Self::new(
+            &format!("https://{account}.r2.cloudflarestorage.com"),
+            "auto",
+            bucket,
+            AddressingStyle::Path,
+            credentials,
+        )
+    }
+
     fn sends_unsigned_payload(&self, body: &[u8]) -> bool {
         self.endpoint.scheme() == "https"
             && body.len() > UNSIGNED_PAYLOAD_MIN

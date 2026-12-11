@@ -6,7 +6,7 @@ use std::{
 use futures_util::StreamExt;
 use nzb_storage::{
     publish_parts,
-    s3::{AddressingStyle, Credentials, S3Config, S3Store},
+    s3::{Credentials, S3Config, S3Store},
     workers::{R2Store, WorkerFetch, WorkerHttp},
     CancellationToken, MultipartStore, Part, PublicationJournal, RangeStore, StorageError,
     PART_SIZE,
@@ -41,32 +41,24 @@ impl Composer {
         if !switched_on(env) {
             return None;
         }
-        let account = value("R2_S3_ACCOUNT_ID")?.trim().to_owned();
-        let valid = account.len() == 32
-            && account
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        let endpoint = format!("https://{account}.r2.cloudflarestorage.com");
+        let account = value("R2_S3_ACCOUNT_ID")?;
         let (access, secret) = (
             value("R2_S3_ACCESS_KEY_ID")?,
             value("R2_S3_SECRET_ACCESS_KEY")?,
         );
         let config = |bucket: &str| {
-            S3Config::new(
-                &endpoint,
-                "auto",
+            S3Config::r2(
+                account.trim(),
                 bucket,
-                AddressingStyle::Path,
                 Credentials::new(access.trim(), secret.trim()),
             )
         };
         let staging_bucket = value("BENCHMARK_STAGING_BUCKET")?.trim().to_owned();
         match (
-            valid,
             config(value("BENCHMARK_COMPLETED_BUCKET")?.trim()),
             config(&staging_bucket),
         ) {
-            (true, Ok(completed), Ok(staging)) => Some(Self {
+            (Ok(completed), Ok(staging)) => Some(Self {
                 store: S3Store::new(completed, WorkerHttp(Direct(env.clone()))),
                 source: S3Store::new(staging, WorkerHttp(Direct(env.clone()))),
                 staging_bucket,
