@@ -522,7 +522,6 @@ pub async fn send(
         return Err(error("invalid notification endpoint"));
     }
     headers.set("content-type", content_type)?;
-    // Keep the transport result nested so only expiry of the shared timer is a timeout.
     let delivery = integrations::timed(async {
         Ok(http
             .send(url, Method::Post, headers, body.as_bytes())

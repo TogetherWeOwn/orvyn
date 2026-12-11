@@ -5,7 +5,6 @@ mod part_crc;
 
 use part_crc::PartCrc;
 
-/// The staged multipart part size (`nzb_storage::multipart::PART_SIZE`).
 const PART: usize = 16 * 1024 * 1024;
 
 struct Part {
@@ -14,8 +13,6 @@ struct Part {
     hashed: usize,
 }
 
-/// Splits decoded articles into parts the way `FileStream::append` does: each part takes
-/// `body[consumed..]` up to the part's remaining room and resumes the split article next.
 fn assemble(articles: &[(Vec<u8>, Option<u32>)], tracked: bool) -> Vec<Part> {
     let (mut index, mut consumed) = (0, 0);
     let mut parts = Vec::new();
@@ -84,7 +81,6 @@ fn check(name: &str, articles: &[(Vec<u8>, Option<u32>)], max_hashed: usize) -> 
 
 #[test]
 fn aligned_parts_hash_no_bytes() {
-    // 512 KiB articles fill each 16 MiB part exactly.
     let parts = check("aligned", &articles([512 * 1024; 64], true), 0);
     assert_eq!(parts.len(), 2);
     assert!(parts.iter().all(|part| part.body.len() == PART));
@@ -92,8 +88,6 @@ fn aligned_parts_hash_no_bytes() {
 
 #[test]
 fn straddling_parts_hash_only_boundary_slices() {
-    // A typical 750,000-byte article straddles each boundary; a part hashes only the
-    // tail of the article split at its start and the head of the one split at its end.
     let articles = articles([750_000; 60], true);
     let parts = check("straddling", &articles, 2 * 750_000);
     assert_eq!(parts.len(), 3);
@@ -116,7 +110,6 @@ fn partial_last_part_matches_its_bytes() {
 
 #[test]
 fn articles_without_a_carried_crc_are_hashed() {
-    // An Articles Worker from before carried CRCs sends none; its bytes are hashed in full.
     let articles = articles([750_000; 30], false);
     let parts = check("legacy worker", &articles, PART);
     assert_eq!(parts[0].hashed, PART);
@@ -133,7 +126,6 @@ fn gap_fill_and_mixed_sources_combine_in_order() {
     body.extend_from_slice(&[0; 1_000]);
     assert_eq!(crc.article(&articles[1].0, None, 0..5), 5);
     body.extend_from_slice(&articles[1].0);
-    // A carried CRC is ignored for a slice of its article.
     assert_eq!(
         crc.article(&articles[2].0, articles[2].1, 10..900_000),
         899_990
@@ -145,7 +137,6 @@ fn gap_fill_and_mixed_sources_combine_in_order() {
 #[test]
 fn legacy_incomplete_and_empty_receipts_record_no_crc() {
     let articles = articles([750_000; 30], true);
-    // A legacy receipt neither records a CRC nor hashes any bytes.
     assert!(assemble(&articles, false)
         .iter()
         .all(|part| part.crc.is_none() && part.hashed == 0));
@@ -157,8 +148,6 @@ fn legacy_incomplete_and_empty_receipts_record_no_crc() {
 
 #[test]
 fn skipped_parts_hash_nothing_further() {
-    // Missing articles and gap fill mark a part partial; it then records no CRC, so the
-    // rest of its bytes are not hashed.
     let articles = articles([100, 750_000], false);
     let mut crc = PartCrc::new(true);
     assert_eq!(crc.article(&articles[0].0, None, 0..100), 100);

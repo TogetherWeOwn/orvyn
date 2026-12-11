@@ -1,5 +1,3 @@
-//! Per-task usage counters for stage receipts and route attribution.
-//!
 //! A Worker isolate interleaves requests and Workflow steps. `scope` installs a
 //! meter only while its own future is polled, so concurrent work in the same
 //! isolate never shares counters.
@@ -22,9 +20,7 @@ pub struct Meter {
     pub started_ms: Cell<Option<u64>>,
     pub attempt: Cell<u32>,
     pub first_output_ms: Cell<Option<u64>>,
-    /// When the last input of the output being published landed in staging.
     pub inputs_landed_ms: Cell<Option<u64>>,
-    /// Time from that landing to the first published file.
     pub first_output_lag_ms: Cell<Option<u64>>,
     pub route_io: Option<RouteIo>,
 }
@@ -76,7 +72,6 @@ thread_local! {
     static DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Exposes a Workflow step's deadline (epoch ms) to the code it runs, per poll like `scope`.
 pub struct Deadline<F> {
     at: u64,
     inner: Pin<Box<F>>,
@@ -141,7 +136,6 @@ fn bump<T: Copy + std::ops::Add<Output = T>>(cell: &Cell<T>, by: T) {
     cell.set(cell.get() + by);
 }
 
-/// D1 queries counted so far by the current task's meter.
 pub fn d1_queries() -> u32 {
     CURRENT.with_borrow(|meter| meter.as_ref().map_or(0, |meter| meter.d1_queries.get()))
 }
@@ -188,7 +182,6 @@ pub fn output(bytes: u64) {
     });
 }
 
-/// Records when the last input of the files about to be published landed.
 pub fn inputs_landed(at: Option<u64>) {
     with(|meter| meter.inputs_landed_ms.set(at));
 }

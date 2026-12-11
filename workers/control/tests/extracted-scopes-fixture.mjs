@@ -1,4 +1,3 @@
-// Counts staging journal reads during the extracted PAR2 verification step.
 const verifyStep = /^verify extracted archive \d+$/;
 const journalRead = "SELECT object_key, upload_id FROM staging_uploads";
 

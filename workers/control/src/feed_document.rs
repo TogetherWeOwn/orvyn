@@ -1,5 +1,3 @@
-//! Feed and indexer response parsing that touches no Worker API, so native tests can run it.
-
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::DateTime;
 use roxmltree::Document;
@@ -13,7 +11,6 @@ thread_local! {
     pub static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The one place a feed or indexer response becomes an XML document.
 pub fn parse(xml: &str) -> Option<Document<'_>> {
     #[cfg(test)]
     PARSES.with(|parses| parses.set(parses.get() + 1));
@@ -131,7 +128,6 @@ pub fn feed_items(
         .collect())
 }
 
-/// The newznab `response` element's `total`, when the channel carries one.
 pub fn response_total(document: &Document<'_>) -> Option<u64> {
     document
         .root_element()
@@ -146,8 +142,6 @@ pub fn response_total(document: &Document<'_>) -> Option<u64> {
         .and_then(|total| total.parse::<u64>().ok())
 }
 
-/// One indexer response parsed once: the items on the indexer's own origin, capped at
-/// `limit`, and the total it reports (the item count when it reports none).
 pub fn search_page(
     xml: &str,
     base: &Url,

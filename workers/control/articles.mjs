@@ -5,7 +5,6 @@ export class ProviderConnections extends DurableObject {
 
   async #load() {
     const { ProviderConnections: Provider } = await import("./articles-build/index.js");
-    // Concurrent first events share one Rust object, including its connection pool.
     return this.#provider ??= new Provider(this.ctx, this.env);
   }
 

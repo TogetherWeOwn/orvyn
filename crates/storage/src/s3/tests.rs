@@ -15,6 +15,40 @@ fn time() -> DateTime<Utc> {
 }
 
 #[test]
+fn r2_endpoints_take_only_a_lowercase_hex_account() {
+    let r2 = |account: &str| {
+        S3Config::r2(
+            account,
+            "test-bucket",
+            Credentials::new("test-access", "test-signing-key"),
+        )
+    };
+    let account = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        r2(account).unwrap().host,
+        format!("{account}.r2.cloudflarestorage.com")
+    );
+    for account in [
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcdeg",
+        "attacker.example/0123456789abcde",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+    ] {
+        assert!(
+            matches!(r2(account), Err(StorageError::Configuration(_))),
+            "{account}"
+        );
+    }
+}
+
+#[test]
+fn credentials_stay_out_of_debug_output() {
+    let shown = format!("{:?}", Credentials::new("test-access", "test-signing-key"));
+    assert!(!shown.contains("test-access") && !shown.contains("test-signing-key"));
+}
+
+#[test]
 fn path_style_signature_matches_botocore_s3_reference() {
     let config = config("https://object.example:8443/api/", AddressingStyle::Path).unwrap();
     let request = config
@@ -295,7 +329,6 @@ fn https_parts_hash_no_body_bytes_and_other_bodies_stay_hashed() {
     assert_eq!(request.payload_hash, "UNSIGNED-PAYLOAD");
     assert_eq!(hashed_bytes() - before, 0, "was a full pass over 16 MiB");
 
-    // http endpoints keep the body hash.
     let http = config("http://object.example", AddressingStyle::Path).unwrap();
     let before = hashed_bytes();
     let request = http
@@ -304,7 +337,6 @@ fn https_parts_hash_no_body_bytes_and_other_bodies_stay_hashed() {
     assert_eq!(request.payload_hash, hex::encode(Sha256::digest(&part)));
     assert_eq!(hashed_bytes() - before, PART);
 
-    // Bodies of 64 KiB or less keep the body hash over https.
     let small = vec![2u8; UNSIGNED_PAYLOAD_MIN];
     let before = hashed_bytes();
     let request = https
@@ -380,7 +412,6 @@ mod rejection {
         );
         assert_eq!(hashed_bytes() - before, PART);
 
-        // The host is remembered: later parts go out signed with no further retry.
         assert_eq!(
             block_on(store.upload_part("k", "u", 2, &part)).unwrap(),
             "\"two\""
@@ -390,7 +421,6 @@ mod rejection {
             [signed],
             "no UNSIGNED-PAYLOAD attempt after the rejection"
         );
-        // A different host still starts unsigned.
         let other = S3Store::new(
             config("https://reject-other.example", AddressingStyle::Path).unwrap(),
             &http,

@@ -1,5 +1,3 @@
-"""Live proof for the test-site sweep: create one throwaway workers.dev test
-site, check it answers, let the sweep delete it, check it is gone. No AI."""
 import json, os, subprocess, sys, time, uuid
 sys.path.insert(0, os.path.dirname(__file__))
 import test_site_sweep as S

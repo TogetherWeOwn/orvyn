@@ -1,5 +1,3 @@
-"""Run the reviewed sweep behind a restricted SSH key on the operations host."""
-
 import argparse
 import json
 import os

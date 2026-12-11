@@ -4,8 +4,6 @@ import { QueueCoordinator as Coordinator } from "../build/index.js";
 const origin = "https://hooks.example.net";
 const hook = (name, path) => ({ name, url: `${origin}/${path}` });
 
-// Each case seeds delivery rows, then runs queue ticks until the outbox is empty or its ticks are spent.
-// `age` is how many seconds overdue each row is, which fixes the delivery order.
 export const cases = {
   success: { hooks: [hook("a", "ok")], ticks: 1 },
   retry: { hooks: [hook("a", "fail")], ticks: 2, force: true },
@@ -13,7 +11,6 @@ export const cases = {
   missing: { hooks: [hook("a", "ok")], rows: ["ghost"], ticks: 1 },
   multi: { hooks: [hook("a", "ok"), hook("b", "ok"), hook("c", "ok")], ticks: 3 },
   legacy: { hooks: [hook("a", "ok")], legacy: true, ticks: 1 },
-  // The delivered row is deleted and the deadline read must already see the later row.
   mixed: { hooks: [hook("a", "ok"), hook("b", "ok")], offsets: [-30, 3600], ticks: 1 },
   idle: { hooks: [hook("a", "ok")], future: 3600, ticks: 1 },
 };
@@ -44,7 +41,6 @@ export class QueueCoordinator {
     this.keyReads = 0;
     this.sent = [];
     const fixture = this;
-    // A statement counts as one D1 round trip when it runs. A batch is one round trip however many statements it holds.
     const statement = (sql, real) => ({
       sql,
       real,
@@ -72,7 +68,6 @@ export class QueueCoordinator {
       }
     })();
     const counted = { ...env, DB: db, EGRESS: egress };
-    // Every sealed-configuration decode reads the key, so the reads count decodes.
     Object.defineProperty(counted, "CONFIG_KEY", {
       enumerable: true,
       get: () => (fixture.keyReads++, fixture.configKey),
@@ -81,12 +76,10 @@ export class QueueCoordinator {
   }
 
   trip(list) {
-    // Only the delivery statements are measured; other queue reads are the same in every mode.
     const found = list.filter(Boolean);
     if (found.length) this.trips.push(found);
   }
 
-  // The driver runs each tick explicitly.
   async alarm() {}
 
   async seal(config) {
@@ -145,7 +138,6 @@ export class QueueCoordinator {
   }
 
   async fetch() {
-    // One tick first decodes the live configuration, so later ticks only decode delivery snapshots.
     const live = await this.seal({
       servers: [], destination: { kind: "r2" }, completed_path: "", categories: ["default"],
     });

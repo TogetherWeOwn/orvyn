@@ -75,5 +75,71 @@ class PreviewConfig(unittest.TestCase):
             self.assertEqual(name.split("-")[2], "pr12")
 
 
+SERVICE_ONLY = ("articles", "par2", "egress")
+BINDING_KINDS = (
+    "vars", "d1_databases", "r2_buckets", "kv_namespaces", "queues", "durable_objects", "workflows",
+    "services", "analytics_engine_datasets", "version_metadata", "worker_loaders", "hyperdrive", "ai",
+)
+
+
+def checked_in():
+    return {worker: tomllib.loads((P.ROOT / path).read_text()) for worker, path in P.CONFIGS.items()}
+
+
+def environments(config):
+    return {"production": config, "staging": config["env"]["staging"]}
+
+
+def binding_names(value):
+    if isinstance(value, list):
+        return sorted(item.get("binding") or item["name"] for item in value)
+    if "bindings" in value:
+        return binding_names(value["bindings"])
+    if "binding" in value:
+        return [value["binding"]]
+    return sorted(value)
+
+
+def violations(configs):
+    found = []
+    for worker, config in configs.items():
+        envs = environments(config)
+        live, test_site = (
+            {kind: binding_names(env[kind]) for kind in BINDING_KINDS if kind in env} for env in envs.values()
+        )
+        for kind in sorted(live.keys() | test_site.keys()):
+            if live.get(kind) != test_site.get(kind):
+                found.append(f"{worker} {kind}: production {live.get(kind)} != env.staging {test_site.get(kind)}")
+        for name, env in envs.items():
+            where = f"{worker} {name}"
+            if "containers" in env:
+                found.append(f"{where}: containers are not used; fan out across Workers and Durable Objects")
+            if env.get("observability", {}).get("redact_query_string") is not True:
+                found.append(f"{where}: observability.redact_query_string must be true")
+            if env.get("observability", {}).get("logs", {}).get("invocation_logs") is not False:
+                found.append(f"{where}: observability.logs.invocation_logs must be false")
+            if "POLL_DIVISOR" in env.get("vars", {}):
+                found.append(f"{where}: POLL_DIVISOR is for the workerd smoke only")
+            if worker in SERVICE_ONLY and (env.get("workers_dev") is not False or env.get("routes")):
+                found.append(f"{where}: answers service bindings only, so workers_dev = false and no routes")
+    if configs["control"].get("assets", {}).get("run_worker_first") is not True:
+        found.append("control: assets.run_worker_first must be true so Access checks every asset")
+    for name in ("production", "staging"):
+        hints = {worker: environments(configs[worker])[name].get("vars", {}).get("PLACEMENT_HINT") for worker in ("control", "articles")}
+        if hints["control"] != hints["articles"]:
+            found.append(f"{name}: PLACEMENT_HINT differs between control and articles: {hints}")
+    return found
+
+
+class CheckedInConfig(unittest.TestCase):
+    def test_checked_in_configs_hold_every_invariant(self):
+        self.assertEqual(violations(checked_in()), [])
+
+    def test_a_binding_missing_from_staging_is_reported(self):
+        configs = checked_in()
+        configs["par2"]["env"]["staging"]["r2_buckets"].pop()
+        self.assertEqual(len(violations(configs)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

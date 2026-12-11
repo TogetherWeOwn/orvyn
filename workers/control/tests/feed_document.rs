@@ -18,7 +18,6 @@ fn parses() -> usize {
     PARSES.with(|parses| parses.get())
 }
 
-/// 200 items (the feed cap) padded to about 500 KiB; every third one points at another origin.
 fn fixture(response: &str) -> String {
     let padding = "x".repeat(1780);
     let items: String = (0..260)
@@ -43,7 +42,6 @@ fn fixture(response: &str) -> String {
     )
 }
 
-/// The previous shape of an indexer search: the feed parsed once for items, again for the total.
 fn parsed_twice(xml: &str, base: &Url) -> Result<(Vec<FeedItem>, u64), &'static str> {
     let document = parse(xml).ok_or("invalid feed XML")?;
     let items: Vec<_> = feed_items(&document, base, public)?
@@ -117,7 +115,6 @@ fn one_parse_per_search_with_the_same_result_as_two() {
 fn origin_filter_runs_before_the_truncation() {
     let xml = fixture("");
     let page = search_page(&xml, &base(), 1000, public).unwrap();
-    // 200 items survive the feed cap, 67 of them (every third) are on another origin.
     assert_eq!(page.0.len(), 200 - 67);
     assert_eq!(page.1, page.0.len() as u64);
 }

@@ -1,6 +1,3 @@
-//! Count the bytes a page store bridge allocates or copies in the decoder's
-//! thread when the window evicts, reloads or completes a page.
-
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -50,7 +47,6 @@ fn count(bytes: usize) {
     });
 }
 
-/// Run `work` on the pool's side of the bridge, outside the window's count.
 fn remote<T>(work: impl FnOnce() -> T) -> T {
     PAUSED.with(|paused| paused.set(true));
     let value = work();
@@ -61,12 +57,9 @@ fn remote<T>(work: impl FnOnce() -> T) -> T {
 #[derive(Default)]
 struct Pool {
     pages: HashMap<usize, Vec<u8>>,
-    // Bytes the bridge copied in the decoder's thread without allocating.
     copied: usize,
 }
 
-/// A bridge whose pool returns each page as a freshly received buffer and
-/// copies written pages into its own transport body.
 struct Bridge {
     pool: Arc<Mutex<Pool>>,
     owned: bool,
@@ -122,7 +115,6 @@ fn page(value: u8) -> Vec<u8> {
         .collect()
 }
 
-/// Returns the bytes the bridge allocated or copied during `work`.
 fn measure(pool: &Mutex<Pool>, work: impl FnOnce()) -> usize {
     let copied = pool.lock().unwrap().copied;
     let start = ALLOCATED.with(Cell::get);
@@ -153,18 +145,15 @@ fn run(owned: bool) -> Costs {
     window.write(2 * PAGE_BYTES, &third);
     window.checkpoint().unwrap();
 
-    // The resident page is dirty, so loading another spills it.
     let head = remote(|| page(4));
     window.write(2 * PAGE_BYTES, &head[..PAGE_BYTES / 2]);
     let write = measure(&pool, || window.write(0, &head[..16]));
 
-    // The resident page is clean after a checkpoint, so its buffer is spare.
     window.checkpoint().unwrap();
     let mut out = [0; 16];
     let read = measure(&pool, || window.read(PAGE_BYTES, &mut out));
     assert_eq!(out, second[..16]);
 
-    // A rewritten head leaves the stored tail to be read on demand.
     window.write(2 * PAGE_BYTES, &head[..16]);
     let complete = measure(&pool, || {
         window.read(2 * PAGE_BYTES + PAGE_BYTES - 16, &mut out)

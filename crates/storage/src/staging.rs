@@ -65,8 +65,6 @@ pub enum Destination<'a, R, S> {
 }
 
 impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
-    /// Upload a decoded stream while recording its final key and multipart state
-    /// for the coordinator's retry and cancellation cleanup.
     pub async fn upload(
         &self,
         key: &str,
@@ -101,9 +99,6 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
                 part_size: PART_SIZE,
                 buffers: 2,
             },
-            // A live decoder can hold an archive dictionary while the transport
-            // copies request bodies. Keep both active parts small and retain the
-            // original size limit by using serial full-size parts for large entries.
             Self::ExternalS3(_) if bytes <= DECODED_PART_SIZE as u64 * MAX_PARTS as u64 => {
                 TransferWindow {
                     part_size: DECODED_PART_SIZE,
@@ -137,7 +132,6 @@ impl StagedArtifact {
         self.bytes
     }
 
-    /// Stream this committed artifact to its final key under durable ownership.
     pub async fn publish_journaled(
         &self,
         store: &impl StagingStore,
@@ -227,7 +221,6 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         })
     }
 
-    /// Rehydrate a committed artifact from checkpoint metadata in this scope.
     pub fn artifact(&self, name: &str, bytes: u64) -> Result<StagedArtifact> {
         let key = format!("{}{name}", self.prefix);
         if !matches!(self.entries.get(&key), Some(None)) {
@@ -236,7 +229,6 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         Ok(StagedArtifact { key, bytes })
     }
 
-    /// Stage ordered decoded article payloads as one object.
     pub async fn stage(
         &mut self,
         artifact_name: &str,
@@ -253,12 +245,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
 
         self.record(&key, None).await?;
         check_cancel(self.cancel)?;
-        let upload_id = self.store.begin(&key).await?;
-        if let Err(error) = self.record(&key, Some(&upload_id)).await {
-            // Cleanup may only see the durable journal, which lacks this ID.
-            let _ = self.store.abort(&key, &upload_id).await;
-            return Err(error);
-        }
+        let store = self.store;
+        let upload_id = begin_recorded(store, &key, async |upload_id: &str| {
+            self.record(&key, Some(upload_id)).await
+        })
+        .await?;
         let bytes = transfer(
             self.store,
             &key,
@@ -308,12 +299,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
 
         self.record(&key, None).await?;
         check_cancel(self.cancel)?;
-        let upload_id = self.store.begin(&key).await?;
-        if let Err(error) = self.record(&key, Some(&upload_id)).await {
-            // Cleanup may only see the durable journal, which lacks this ID.
-            let _ = self.store.abort(&key, &upload_id).await;
-            return Err(error.into());
-        }
+        let store = self.store;
+        let upload_id = begin_recorded(store, &key, async |upload_id: &str| {
+            self.record(&key, Some(upload_id)).await
+        })
+        .await?;
         let cancel = self.cancel;
         let parts: Vec<_> = stream::iter(0..count)
             .map(|index| {
@@ -382,8 +372,6 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
     }
 }
 
-/// The journal records of several staged artifacts, read in batches instead of
-/// one [StagingJob::resume] per scope, for rehydrating committed artifacts.
 pub struct StagedScopes {
     requested: BTreeSet<String>,
     entries: BTreeMap<String, Option<String>>,
@@ -564,7 +552,10 @@ pub(crate) async fn publish_multipart(
     journal: &impl PublicationJournal,
     transfer: impl AsyncFnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    let upload_id = begin_recorded_upload(store, key, journal).await?;
+    let upload_id = begin_recorded(store, key, async |upload_id: &str| {
+        journal.record_upload(key, upload_id).await
+    })
+    .await?;
     let result = transfer(&upload_id).await;
     if result.is_err() {
         return with_cleanup(
@@ -580,13 +571,19 @@ pub(crate) async fn publish_multipart(
     result
 }
 
-pub(crate) async fn begin_recorded_upload(
+/// Begins a multipart upload and records its ID with `record`, aborting the
+/// upload when recording fails: cleanup only finds uploads whose IDs were recorded.
+pub async fn begin_recorded(
     store: &impl MultipartStore,
     key: &str,
-    journal: &impl PublicationJournal,
+    record: impl AsyncFnOnce(&str) -> Result<()>,
 ) -> Result<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place a multipart upload begins"
+    )]
     let upload_id = store.begin(key).await?;
-    if let Err(error) = journal.record_upload(key, &upload_id).await {
+    if let Err(error) = record(&upload_id).await {
         return with_cleanup(
             Err(error),
             store

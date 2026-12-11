@@ -155,7 +155,6 @@ def deploy_history(api, script, start):
 
 
 def release_intervals(histories, start, end):
-    """Keep cutovers and split deployments as gaps in release attribution."""
     active = [None] * len(histories)
     changes = sorted((at, i, sha) for i, history in enumerate(histories) for at, sha in history if at < end)
     intervals = [(start, None)]
@@ -208,7 +207,6 @@ def job_class(job):
 
 
 def job_overlaps(jobs, minutes):
-    """Find the elapsed overlap of each observed attempt with each queried minute."""
     active = defaultdict(list)
     for i, job in enumerate(jobs):
         lo, hi = int(job["started"]), int(job["finished"])
@@ -220,7 +218,6 @@ def job_overlaps(jobs, minutes):
 
 
 def allocate(jobs, analytics, releases, cohorts):
-    """Allocate the legacy estimates and reconcile the same source counters by minute."""
     starts = [lo for lo, _, _ in releases]
     active = job_overlaps(jobs, sorted(analytics))
     costs = [Counter() for _ in jobs]
@@ -329,7 +326,6 @@ def collect(api, plan, start, end):
         "worker": list(plan.scripts), "doTime": list(owned), "doCalls": list(owned),
         "r2": [plan.staging_bucket, plan.completed_bucket], "d1": [plan.database_id],
     }
-    # Query every minute even when Analytics Engine has no finished attempt.
     queries = [(kind, names, max(start, day), min(end, day + DAY))
                for day in range(start // DAY * DAY, end, DAY)
                for kind, names in resources.items()]
@@ -372,7 +368,6 @@ def main():
             print(json.dumps({"target": args.target, "window": [iso(start), iso(end)], **output}, indent=2))
             return 0
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
-        # Keep paths, response payloads, and token values out of the report.
         detail = str(error) if isinstance(error, (cloud.HttpError, ValueError)) else type(error).__name__
         print(f"job cost receipt unavailable ({detail})", file=sys.stderr)
         return 1

@@ -1,5 +1,3 @@
-//! Per-job stage receipts and per-route usage attribution.
-
 mod report;
 
 use std::time::Duration;
@@ -13,12 +11,9 @@ use worker::{
 
 use crate::{analytics::METRICS, db::Db, meter::Meter};
 pub use report::route_label;
-use report::{group, joined_query, receipt, stage, JobRow, JoinedRow, StageRow, SCHEMA};
-
-// A receipt write must never hold a finished step open or push it past its timeout.
-const WRITE_LIMIT_MS: u64 = 2_000;
-// Time kept before the step deadline for the Workflow checkpoint.
-const CHECKPOINT_MARGIN_MS: u64 = 60_000;
+use report::{
+    group, joined_query, receipt, stage, write_budget, JobRow, JoinedRow, StageRow, SCHEMA,
+};
 
 pub async fn record_step(
     env: &Env,
@@ -32,12 +27,7 @@ pub async fn record_step(
         return;
     };
     let ended = crate::meter::now().max(started);
-    // Without a known step deadline the write is skipped rather than risk a timeout.
-    let limit = deadline
-        .unwrap_or(0)
-        .saturating_sub(CHECKPOINT_MARGIN_MS)
-        .saturating_sub(ended)
-        .min(WRITE_LIMIT_MS);
+    let limit = write_budget(deadline, ended);
     if limit == 0 {
         nzb_core::observability::note("stage_receipt_deadline");
         return;
@@ -68,7 +58,6 @@ pub async fn record_step(
                     u8::from(failed).into(),
                     (meter.bytes.get() as f64).into(),
                     ((ended - started) as f64).into(),
-                    // Count this write too.
                     (meter.d1_queries.get() + 1).into(),
                     meter.service_calls.get().into(),
                     (meter.wire_bytes.get() as f64).into(),
@@ -100,7 +89,6 @@ pub async fn record_step(
     }
 }
 
-// Jobs permanently removed from history stay out of receipts.
 async fn receipts(db: &Db, jobs: &str, args: &[JsValue]) -> Result<Vec<(JobRow, Vec<StageRow>)>> {
     let rows: Vec<JoinedRow> = db.sql(&joined_query(jobs), args)?.all().await?.results()?;
     Ok(group(rows))
@@ -134,7 +122,6 @@ pub async fn list(db: &Db, since_ms: u64, limit: u32) -> Result<Response> {
     Response::from_json(&serde_json::json!({ "receipts": receipts }))
 }
 
-/// Record each settled Workflow attempt even when the stage receipt cannot be read.
 pub fn job_outcome(env: &Env, job: &crate::db::Job) {
     let cause = job
         .failure_message()
@@ -147,8 +134,6 @@ pub fn job_outcome(env: &Env, job: &crate::db::Job) {
     let reference = job
         .failure_ref()
         .unwrap_or_else(|| Reference::job(&job.id).step("download pipeline"));
-    // Discarded attempts have no history entry. Keep their finish event joinable
-    // to the same outcome reference even when Analytics Engine is unavailable.
     if job.state == "deleted" {
         Observation::job_outcome("queue", &job.id, "finish job", Some(reference.clone()))
             .failure_status(200, cause);
@@ -173,8 +158,6 @@ pub fn job_outcome(env: &Env, job: &crate::db::Job) {
     }
 }
 
-/// Emits the finished job's receipt to Analytics Engine from the terminal snapshot, so a retry that
-/// starts meanwhile cannot mix attempts. D1 keeps the receipt itself.
 pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64) {
     let Ok(metrics) = env.analytics_engine(METRICS) else {
         return;
@@ -245,7 +228,6 @@ pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64
                 overhead("after_last_step_ms"),
                 overhead("outside_steps_ms"),
                 number(&receipt["decoded_bytes"]),
-                // Matches the job point's attempt, as retries share the index.
                 f64::from(job.attempt),
             ])
             .write_to(&metrics)

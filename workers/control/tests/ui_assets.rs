@@ -82,7 +82,6 @@ fn served_script_polls_with_a_chained_timeout() {
     let (asset, policy) = route(&script).expect("fingerprinted script route");
     assert_eq!(policy, IMMUTABLE);
     let body = asset.body();
-    // The fingerprint in the route is derived from exactly these bytes.
     assert_eq!(short_hash(body), Asset::Script.fingerprint());
     assert!(
         body.contains("refreshTimer = setTimeout("),

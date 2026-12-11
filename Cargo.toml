@@ -44,7 +44,6 @@ inherits = "release"
 opt-level = "z"
 strip = "debuginfo"
 
-# Preserve release optimization for hot decoders and whole-file checks.
 # The release package overrides are inherited by this profile.
 [profile.control.package.crc32fast]
 opt-level = "s"
@@ -72,23 +71,18 @@ opt-level = 3
 [profile.articles.package.crc32fast]
 opt-level = "s"
 
-# Blueprint lints, added to the existing workspace manifest. They apply to a crate only once it
-# opts in with `[lints] workspace = true`. crates/core, workers/egress and workers/par2-repair
-# are opted in; the rest follow one crate at a time as their warnings are fixed (https://github.com/TogetherWeOwn/orvyn/issues/302).
+# These lints apply to a crate only once it opts in with `[lints] workspace = true`; the other
+# crates opt in as their warnings are fixed (https://github.com/TogetherWeOwn/orvyn/issues/302).
 [workspace.lints.rust]
 unsafe_code = "warn"
 
 [workspace.lints.clippy]
 # Lower priority so the specific lints below win over the group.
 all = { level = "warn", priority = -1 }
-# Leftover debugging and unfinished code must not reach main.
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-# A panic in production code is a bug report; return an error instead.
 unwrap_used = "warn"
-# Every `#[allow]` must say why, like require-suppression-reason in the other stacks.
 allow_attributes_without_reason = "warn"
-# Output goes through the logger so it can be filtered.
 print_stdout = "warn"
 print_stderr = "warn"

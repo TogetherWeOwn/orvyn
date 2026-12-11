@@ -19,7 +19,6 @@ const modules = [
         this.coordinator = new Coordinator(state, { ...env, PLACEMENT_HINT });
       }
 
-      // Drive each alarm explicitly to keep the rollout order deterministic.
       async alarm() {}
 
       async fetch(request) {
@@ -95,7 +94,6 @@ try {
   await alarm("queue-weur");
   assert.equal(await bucket.head(stagedKey), null);
 
-  // Use undecodable fixture snapshots to exercise the retry path without outbound traffic.
   await db.prepare(`INSERT INTO notification_outbox (job_id, hook, sealed, attempts, next_attempt)
     VALUES ('handover-fixture', 'legacy', 'fixture', 4, unixepoch() + 120)`).run();
   await db.prepare(`INSERT INTO webhook_deliveries (job_id, attempt, hook, sealed, payload)
@@ -121,7 +119,6 @@ try {
   assert.equal(await alarm("queue-weur"), null, "exhausting the outbox leaves no polling alarm");
   assert.equal(await db.prepare("SELECT next_attempt FROM notification_outbox").first(), null);
 
-  // The regional object has the rollback configuration while the legacy object still has the hint.
   await setHints("weur", "");
   const staleWake = await send("queue", "commands", JSON.stringify({ action: "wake_current" }));
   assert.equal(await staleWake.json(), false);

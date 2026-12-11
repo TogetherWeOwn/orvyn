@@ -15,13 +15,8 @@ const RECOVERY: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 const HEADER: usize = 64;
 const MAX_NAME: usize = 4096;
 const MAX_CREATOR: usize = 4096;
-/// From this block size, recovery payloads are indexed from their headers and
-/// checked only when repair planning selects them. Below it, hashing a payload
-/// costs about as much as a request.
 const DEFERRED_BLOCK_SIZE: u64 = 1024 * 1024;
-/// Recovery headers fetched together, one range request each.
 const RUN_BATCH: u64 = 16;
-/// Other copies kept per exponent in case the first one is damaged.
 const MAX_ALTERNATES: usize = 2;
 
 /// Identify a set from the first packet header. Full packet checksums
@@ -81,7 +76,6 @@ struct Main {
     files: Vec<Digest>,
 }
 
-/// The packet checksum of a recovery slice whose payload has not been read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unchecked {
     set_id: Digest,
@@ -92,11 +86,8 @@ struct Unchecked {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoverySlice {
     pub(crate) volume: usize,
-    /// Start of the payload, after the exponent.
     pub(crate) offset: u64,
-    /// Set for slices indexed from their headers alone.
     unchecked: Option<Unchecked>,
-    /// Further unchecked copies of the same exponent.
     alternates: Vec<RecoverySlice>,
 }
 
@@ -110,7 +101,6 @@ impl RecoverySlice {
         }
     }
 
-    /// Whether the payload still matches its packet checksum.
     async fn intact(
         &self,
         store: &impl RangeStore,
@@ -168,14 +158,11 @@ struct Index {
     slice_count: usize,
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
-    /// Hash recovery payloads while indexing instead of deferring them, for a
-    /// volume already held in memory.
     eager_recovery: bool,
 }
 
 impl<'a> RecoverySet<'a> {
-    /// Index ordered PAR2 volumes. Recovery payloads are hashed in place and
-    /// retained as ranges. The first valid Main packet selects the recovery set.
+    /// Index ordered PAR2 volumes. The first valid Main packet selects the recovery set.
     pub async fn read(
         store: &impl RangeStore,
         volumes: &'a [&'a StagedArtifact],
@@ -193,8 +180,6 @@ impl<'a> RecoverySet<'a> {
                 result => result?,
             }
             if index.main.is_some() {
-                // Index in volume order from byte zero so packets before Main
-                // still count. Reuse the window when indexing starts here.
                 if number == 0 {
                     first_reader = Some(reader);
                 }
@@ -210,8 +195,6 @@ impl<'a> RecoverySet<'a> {
                 .unwrap_or_else(|| Window::growing(store, volume));
             let result = index.read_volume(&mut reader, number, cancel, false).await;
             match result {
-                // Validated metadata stays usable, but the unreadable volume
-                // cannot supply recovery bytes later.
                 Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
                     index.recovery.retain(|_, slice| slice.volume != number);
                 }
@@ -247,8 +230,6 @@ impl<'a> RecoverySet<'a> {
         self.recovery.len()
     }
 
-    /// The first copy of a slice whose payload matches its checksum, as the
-    /// volume and offset to read it from.
     pub(crate) async fn intact_slice(
         &self,
         slice: &RecoverySlice,
@@ -257,7 +238,6 @@ impl<'a> RecoverySet<'a> {
     ) -> Result<Option<(&'a StagedArtifact, u64)>> {
         for copy in std::iter::once(slice).chain(&slice.alternates) {
             let volume = self.volumes[copy.volume];
-            // An unreadable copy is as unusable as a damaged one.
             match copy.intact(store, volume, self.block_size, cancel).await {
                 Ok(true) => return Ok(Some((volume, copy.offset))),
                 Ok(false) => {}
@@ -330,7 +310,6 @@ impl Index {
         let mut position = 0;
         let mut hash_budget = size.saturating_mul(2);
         while let Some(candidate) = find_packet(reader, position, cancel).await? {
-            // Resume past a false signature without trusting its length.
             position = candidate + 1;
             let mut header = [0; HEADER];
             reader.fill(candidate, &mut header).await?;
@@ -452,9 +431,6 @@ impl Index {
         }
     }
 
-    /// Index the back-to-back recovery packets that start at `first` from
-    /// their headers, without reading the payloads. Returns where scanning
-    /// resumes. The packet checksum is checked when the slice is selected.
     async fn read_recovery_run(
         &mut self,
         reader: &Window<'_, impl RangeStore>,

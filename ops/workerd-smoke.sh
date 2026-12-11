@@ -21,7 +21,6 @@ if [[ "$build" == true ]]; then
     echo "Install worker-build 0.9.0 as described in docs/operations/00_development.md." >&2
     exit 1
   fi
-  # Reuse Cargo's local build cache and leave the bundle's size optimization to CI.
   (
     cd workers
     export RUSTFLAGS='-C target-feature=+simd128'

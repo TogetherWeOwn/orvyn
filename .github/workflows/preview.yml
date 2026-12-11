@@ -1,14 +1,5 @@
 name: Deploy preview
 
-# Labeling a same-repository PR `preview` deploys it as test site `ts-orvyn-pr<N>` on
-# workers.dev (D1, R2 and the four Workers of its own), and every later push to the PR
-# redeploys it. Teardown is in preview-cleanup.yml.
-#
-# PR code runs only in the `build` job, which has no secrets and no environment. The
-# `deploy` job holds the Cloudflare credentials and runs the scripts, Wrangler configs and
-# environment rules of the default branch (this workflow runs under pull_request_target, so it
-# comes from main too); it takes only the built Worker files from the PR, never its `*.toml`
-# or dotfiles. A PR that changes a Wrangler config previews with main's config.
 on:
   pull_request_target:
     types: [labeled, synchronize, reopened]
@@ -19,14 +10,11 @@ permissions:
 jobs:
   build:
     name: Build preview
-    # Same-repo PRs into main only: fork PRs never reach the credentials. On `labeled`
-    # events, only the preview label itself starts a build.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
       contains(github.event.pull_request.labels.*.name, 'preview') &&
       (github.event.action != 'labeled' || github.event.label.name == 'preview')
-    # A newer push replaces a build still running for the same PR.
     concurrency:
       group: preview-build-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -74,8 +62,8 @@ jobs:
       - name: Build Workers
         run: bash .github/scripts/build-workers.sh
 
-      # Only the Worker sources and build output travel to the deploy job. Wrangler configs
-      # and dotfiles stay behind: a config can run a build command with the credentials.
+      # Wrangler configs and dotfiles stay behind: a config can run a build command
+      # with the credentials.
       - name: Pack Workers
         run: tar --create --gzip --file "$RUNNER_TEMP/pr-workers.tgz" --exclude='*.toml' --exclude='.*' workers
 
@@ -90,14 +78,12 @@ jobs:
   deploy:
     name: Deploy preview
     needs: build
-    # Same group as the teardown, so a teardown never overlaps its own PR's deploy.
     concurrency:
       group: preview-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["Rick7C2","togetherweown[bot]","two-ops-orvyn[bot]"]'), github.actor) && vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
-    # Holds the non-production Cloudflare credentials; the sweep job uses it too. The
-    # environment admits main only, and this workflow runs from main.
+    # The environment admits main only, and this workflow runs from main.
     environment:
       name: staging
     permissions:
@@ -143,7 +129,6 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
-          # Optional: an Access application on the site; without them control denies requests.
           PREVIEW_CF_ACCESS_TEAM_DOMAIN: ${{ vars.PREVIEW_CF_ACCESS_TEAM_DOMAIN }}
           PREVIEW_CF_ACCESS_AUD: ${{ vars.PREVIEW_CF_ACCESS_AUD }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

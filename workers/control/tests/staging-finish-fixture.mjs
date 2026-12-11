@@ -33,7 +33,6 @@ export class QueueCoordinator {
     this.coordinator = new Coordinator(state, { ...env, STAGING: this.observe(env.STAGING) });
   }
 
-  // The driver explicitly runs each tick to inspect the failed state before retry.
   async alarm() {}
 
   observe(bucket) {

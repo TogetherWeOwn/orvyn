@@ -1,6 +1,11 @@
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import job_cost
 
@@ -115,6 +120,21 @@ class JobCostTest(unittest.TestCase):
         self.assertEqual(job_cost.usage_counts("r2", {
             "dimensions": {"actionType": "DeleteObjects"}, "sum": {"requests": 10},
         }, {}), {"r2FreeRequests": 10})
+
+    def test_failure_report_names_only_the_error_type(self):
+        stderr = io.StringIO()
+        with TemporaryDirectory() as tmp:
+            env = Path(tmp) / "token.env"
+            env.write_text(f"CLOUDFLARE_ACCOUNT_ID={'a' * 32}\nCLOUDFLARE_API_TOKEN=tok-SECRET\n")
+            argv = ["job_cost", "--token-env", str(env), "--since", "2026-12-01T00:00Z", "--until", "2026-12-02T00:00Z"]
+            plan = SimpleNamespace(metrics_dataset="dataset", database_id="db")
+            with (patch.object(sys, "argv", argv), patch.object(job_cost.deployment, "load", return_value=plan),
+                  patch.object(job_cost, "collect", side_effect=RuntimeError("tok-SECRET /home/x")),
+                  redirect_stderr(stderr)):
+                self.assertEqual(job_cost.main(), 1)
+        self.assertIn("RuntimeError", stderr.getvalue())
+        self.assertNotIn("tok-SECRET", stderr.getvalue())
+        self.assertNotIn("/home/x", stderr.getvalue())
 
 
 if __name__ == "__main__":

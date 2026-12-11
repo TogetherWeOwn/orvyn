@@ -98,8 +98,6 @@ let sharedPreferences;
 let preferences;
 let refreshTimer;
 let fastTicks = 0;
-// An idle dashboard (empty queue, no dialog) polls no faster than this, and never
-// faster than the saved refresh interval.
 const idleRefreshMs = 10_000;
 let key = "";
 let generation = 0;
@@ -396,7 +394,6 @@ function applyDashboardPreferences() {
   try {
     localStorage.setItem("dashboard-theme", theme);
   } catch {
-    // The setting can still apply to this page.
   }
   date = new Intl.DateTimeFormat(preferences.language, {
     dateStyle: date_style, timeStyle: "short",
@@ -458,7 +455,6 @@ submit(unlock, async () => {
       banner.hidden = false;
     }
   } catch {
-    // Update information is optional and does not affect the dashboard.
   }
 });
 
@@ -739,8 +735,6 @@ function jobRow(job, history, paused, columns) {
         }
       }
       actions.append(jobAction("Cancel", "delete", job, false));
-      // Early publication sets the output root before post-processing; final publication
-      // fixes it while the job prepares output.
       if (job.running && job.post_processing > 0 && (!job.output_prefix || job.phase !== "Preparing output") && [
         "Waiting for post-processing", "Verifying and repairing", "Extracting archives", "Preparing output",
         "Withdrawing early output",
@@ -1075,9 +1069,6 @@ function render(jobs, query = jobsPath()) {
   byId("access-status").textContent = t(jobs.access === "verified" ? "Verified" : "Local development bypass");
 }
 
-// A chained timeout instead of an interval: each poll is armed from the end of the previous
-// one. An empty queue with no dialog open backs off to idleRefreshMs; anything else, and the
-// poll after any user action, uses the saved refresh interval.
 function pollDelay() {
   const base = preferences.refresh_seconds * 1000;
   const dialogOpen = historyDetail.open || fileDialog.open || editor.open;
@@ -1090,7 +1081,6 @@ function schedulePoll() {
   if (!key || !preferences) return;
   refreshTimer = setTimeout(() => {
     if (fastTicks > 0) fastTicks -= 1;
-    // A hidden tab stops polling; becoming visible refreshes and re-arms the timer.
     if (document.visibilityState === "visible") requestRefresh();
   }, pollDelay());
 }
@@ -1476,8 +1466,6 @@ window.addEventListener("hashchange", () => showPage(true));
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") refresh();
 });
-// Settings forms, dialog actions and row buttons all mutate; return to the saved cadence for
-// the next poll whichever of them fired, including ones that do not refresh by themselves.
 document.addEventListener("submit", quicken, true);
 document.addEventListener("click", ({ target }) => {
   if (target instanceof Element && target.closest("button, input[type=submit], input[type=button]")) quicken();

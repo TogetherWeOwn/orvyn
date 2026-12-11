@@ -14,7 +14,6 @@ pub(super) struct Normalized {
     position: u64,
     directory_start: u64,
     directory: Vec<u8>,
-    /// Where the original central directory begins. Member bodies end before it.
     pub(super) body_limit: u64,
 }
 
@@ -25,8 +24,6 @@ struct Directory {
     split: bool,
 }
 
-/// Convert ZIP disk-relative metadata to absolute offsets. Member bodies
-/// remain in their original R2 ranges, including entries spanning disks.
 pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
     let end = read_end(&mut reader)?;
     if end.size > CENTRAL_LIMIT || end.entries > MAX_ENTRIES as u64 {
@@ -51,7 +48,6 @@ pub(super) fn normalize(mut reader: Reader) -> Result<Normalized> {
     }
     reader.seek(SeekFrom::Start(end.offset))?;
     let mut directory = Vec::with_capacity(end.size as usize);
-    // Keep read-ahead inside the declared directory, even when it spans volumes.
     let mut scan = BufReader::with_capacity(DIRECTORY_BUFFER_BYTES, reader.by_ref().take(end.size));
     let mut remaining = end.size;
     for _ in 0..end.entries {

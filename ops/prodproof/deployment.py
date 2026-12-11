@@ -1,11 +1,3 @@
-"""Deployment identifiers from the Wrangler files and operator settings from a local file.
-
-Worker, database, bucket and Workflow names are read from the checked-in Wrangler
-configuration so this tool never repeats them. Credentials, hostnames that are not in
-Wrangler, the fixture origin and lock paths live in an operator file outside the
-repository (``PRODPROOF_CONFIG``).
-"""
-
 from dataclasses import dataclass
 import json
 import os
@@ -116,7 +108,6 @@ def register_secret(value):
 
 
 def redact(text):
-    """Replace every resolved secret in text, longest first, so none reaches a receipt or stdout."""
     text = str(text)
     for value in sorted(_SECRETS, key=len, reverse=True):
         text = text.replace(value, "***")
@@ -124,7 +115,6 @@ def redact(text):
 
 
 def secret(ref):
-    """Resolve ``{"file": path, "key": NAME}`` (env file) or ``{"file": path, "json": NAME}``."""
     if isinstance(ref, str):
         return register_secret(ref)
     path = Path(ref["file"]).expanduser()

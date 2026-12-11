@@ -50,7 +50,6 @@ def clef_config(operator):
 
 
 def verdict(receipt):
-    """The single line an agent reads instead of logs."""
     words = ["PASS" if receipt["ok"] else "FAIL", "prodproof", receipt["command"], receipt["target"]]
     if receipt.get("sha"):
         words.append(receipt["sha"][:12])
@@ -156,7 +155,6 @@ def cmd_watch(args):
 
 
 def cmd_recover(args):
-    """Undo a crashed run from its journal: settings, queue pause, jobs, grants, origin."""
     operator = deployment.operator(args.config)
     client = cloud_api.Cloudflare(operator["cloudflare"])
     directory = Path(args.directory)
@@ -173,8 +171,6 @@ def cmd_recover(args):
     plan = deployment.load(state["target"])
     tgt = target_api.Target(state["target"], operator["targets"][state["target"]], plan)
     try:
-        # Read through the lease's own checks; an untrusted lease only loses the receipt label here,
-        # and recover() reports it as an origin cleanup error.
         lease_state = origin.Lease(client, operator["origin"], directory).state
     except (OSError, ValueError):
         lease_state = {}

@@ -33,7 +33,6 @@ pub(crate) struct History {
     pub(crate) operations: Vec<Operation>,
     pub(crate) literals: Vec<u8>,
     pub(crate) reads: Vec<usize>,
-    // Cached fragments that queued operations read.
     pinned: Vec<usize>,
     marks: Vec<u8>,
     pub(crate) pending_bytes: usize,
@@ -134,15 +133,12 @@ impl History {
 
     pub(crate) fn remember(&mut self, index: usize, bytes: Cow<'_, [u8]>) {
         let generation = self.generations[index / FRAGMENTS_PER_PAGE];
-        // A refreshed fragment moves to the newest slot, so the rest of a
-        // batch cannot recycle it.
         let current = self.slots[index];
         if current != NO_SLOT {
             self.fragments[current as usize].index = FREED;
             self.slots[index] = NO_SLOT;
         }
         let mut slot = self.next_slot;
-        // At most MAX_FRAGMENTS are pinned and CACHE_FRAGMENTS is larger.
         while slot < self.fragments.len()
             && self
                 .marks

@@ -5,7 +5,6 @@ use crate::Result;
 #[cfg(target_arch = "wasm32")]
 use crate::{Result, StorageError};
 
-/// Maximum single staging read. Larger reads use successive ranges.
 pub const MAX_RANGE_BYTES: usize = crate::PART_SIZE;
 
 /// Return the multipart-aligned range containing a position in an object.

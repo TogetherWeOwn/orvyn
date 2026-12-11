@@ -1,9 +1,5 @@
 import Control from "../build/index.js";
 
-// Wraps the real Control Worker's bindings so a test can count how often it
-// unseals the saved configuration and how many serial D1 rounds a request needs.
-// Every unseal reads the CONFIG_KEY secret once. A D1 round starts whenever a
-// call begins while no other call is in flight, so reads issued together count once.
 const proof = { keyReads: 0, rounds: 0, inflight: 0 };
 
 async function tracked(work) {

@@ -1,5 +1,3 @@
-//! Cloudflare bindings for R2 storage, Durable Object cleanup records and S3 fetch.
-
 use std::{collections::BTreeMap, future::Future};
 
 use chrono::{DateTime, Utc};
@@ -12,7 +10,7 @@ use worker::{
 use crate::{
     multipart::{check_cancel, MAX_PARTS},
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
-    staging::{begin_recorded_upload, publish_multipart, reserve_publication},
+    staging::{begin_recorded, publish_multipart, reserve_publication},
     ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, Part,
     PublicationJournal, RangeStore, Result, StagedArtifact, StagingStore, StorageError, PART_SIZE,
 };
@@ -79,7 +77,10 @@ impl R2Store {
         journal: &impl PublicationJournal,
     ) -> Result<String> {
         reserve_publication(self, key, cancel, journal).await?;
-        begin_recorded_upload(self, key, journal).await
+        begin_recorded(self, key, async |upload_id: &str| {
+            journal.record_upload(key, upload_id).await
+        })
+        .await
     }
 
     /// Uploads a part from an owned buffer or a fixed-length stream.
@@ -151,8 +152,6 @@ impl R2Store {
         publish_multipart(self, key, journal, async |id| {
             let error = backend("publish staged R2 ranges");
             let upload = self.0.resume_multipart_upload(key, id).map_err(error)?;
-            // Each lane can have both a read and a write open. Two lanes
-            // leave room for the job's cancellation checks.
             let parts = stream::iter((0..bytes).step_by(PART_SIZE).enumerate())
                 .map(|(index, offset)| {
                     let upload = &upload;
@@ -221,7 +220,6 @@ impl MultipartStore for R2Store {
             .await
     }
 
-    /// Moves the buffer into the runtime request instead of copying it first.
     async fn upload_owned_part(
         &self,
         key: &str,
@@ -272,7 +270,6 @@ fn accept_missing_r2_upload(result: worker::Result<()>) -> worker::Result<()> {
     }
 }
 
-/// Whether an R2 multipart call failed because the upload no longer exists.
 fn missing_r2_upload(error: &worker::Error, operation: &str) -> bool {
     const NO_SUCH_UPLOAD_CODE: f64 = 10024.0;
     let message = match error {
@@ -285,7 +282,6 @@ fn missing_r2_upload(error: &worker::Error, operation: &str) -> bool {
     if message.starts_with(operation) && message.ends_with(" (10024)") {
         return true;
     }
-    // Keep the original JS object so a structured numeric code is also recognized.
     let raw = error.to_js_value();
     let code = Reflect::get(&raw, &"code".into()).ok();
     code.is_some_and(|code| {
@@ -368,7 +364,6 @@ impl PreparedRange {
 
 impl Drop for PreparedRange {
     fn drop(&mut self) {
-        // A failed or cancelled verifier can leave prepared bodies unread.
         if let Some(body) = self.0.as_ref().and_then(Object::body) {
             if let Ok(ResponseBody::Stream(stream)) = body.response_body() {
                 drop(JsFuture::from(stream.cancel()));

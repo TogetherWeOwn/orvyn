@@ -32,19 +32,12 @@ const MANIFEST_JOURNAL_BATCH: usize = 64;
 const SIGNATURE_READS_IN_FLIGHT: usize = 4;
 const CATALOG_READS_IN_FLIGHT: usize = 2;
 
-/// Paths of an archive published in the step that checks them, which bounds that step's D1
-/// queries for its outputs.
 const MAX_CHECKED_PATHS: usize = 64;
 
-/// The result of a publication step that checked the archives' paths first.
 #[derive(Deserialize, Serialize)]
 pub(super) enum CheckedPublication {
-    /// The first archive was published to this path.
     Published(String),
-    /// The paths are known, but the archive publishes in its own step: it has many outputs or
-    /// post-processing was paused.
     Deferred,
-    /// A path depends on content, or the job was cancelled; nothing was published.
     Staged,
 }
 
@@ -59,7 +52,6 @@ pub(super) enum Publication {
     Cancelled,
 }
 
-/// Keep publication within the preparation step for a few single-part files.
 pub(super) fn fits_inline(files: &[Artifact]) -> bool {
     (1..=3).contains(&files.len())
         && files
@@ -71,8 +63,6 @@ pub(super) fn scope(id: &str, position: usize) -> String {
     format!("{id}-publish{position}")
 }
 
-/// These policies determine final names and acceptance from each entry header.
-/// Content-dependent checks and job-wide rewrites use the staged output plan.
 pub(super) fn streamable(policy: &Policy) -> bool {
     policy.direct_unpack
         && !policy.pause_download_during_processing
@@ -111,12 +101,6 @@ impl Phase<'_> {
         Ok(())
     }
 
-    /// Records the destination and the output prefix of this job in one statement, keeping a
-    /// value an earlier step or attempt already saved, and returns the prefix now stored.
-    /// `claimed` is the job row the root was derived from: the write only matches while that
-    /// row still has the category, name and prefix the root came from, because a category or
-    /// name change can land between the phase claim and publication. `None` means the root
-    /// came from a fresh read of the row, so the write needs no guard.
     async fn claim_output(
         &self,
         destination: &config::Destination,
@@ -224,9 +208,6 @@ impl Pipeline {
         .await
     }
 
-    /// Publishes an archive whose volumes all match the job's PAR2 descriptions before the
-    /// rest of the job has downloaded. Returns `None` inside the option when the archive is not
-    /// provably intact or its final names are not known yet; the regular path then handles it.
     pub(super) async fn publish_verified(
         &self,
         scope: &str,
@@ -269,30 +250,22 @@ impl Pipeline {
         .await
     }
 
-    /// Checks that every archive publishes under paths known before extraction, then streams
-    /// the first archive to the destination in the same step. A path that depends on content
-    /// returns no path, and the archives take the staged route instead.
     pub(super) async fn extract_checked_to_destination(
         &self,
         scope: &str,
         archives: &[Archive],
     ) -> Result<Option<CheckedPublication>> {
-        // Post-processing stays cancellable while the paths are read.
         self.phase("Preparing output", async |context| {
             let settings = context.settings()?;
             let Some(first) = archives.first() else {
                 return Err(error("no archive to publish"));
             };
-            // Catalog lookups are read-only. Consume them in archive order so a later
-            // failure cannot override an earlier decision to use staged extraction.
             let mut catalogs = stream::iter(archives)
                 .map(|archive| static_paths(context, &settings.output, archive))
                 .buffered(CATALOG_READS_IN_FLIGHT);
             let mut first_paths = 0;
             while let Some(catalog) = catalogs.next().await {
                 let Some(paths) = catalog? else {
-                    // An earlier attempt of this step that set the output prefix may have
-                    // written to the destination, so the step keeps its route and retries.
                     let started = context
                         .db
                         .job(context.id)
@@ -307,14 +280,12 @@ impl Pipeline {
                     first_paths = paths.max(1);
                 }
             }
-            // The separate step waits for a pause on entry, as publication did before.
             if first_paths > MAX_CHECKED_PATHS
                 || crate::scheduler::post_processing_paused(context.db).await?
             {
                 return Ok(CheckedPublication::Deferred);
             }
             if !context.db.begin_publication(context.id).await? {
-                // Cancelled while the paths were read: the staged route's next step stops.
                 return Ok(CheckedPublication::Staged);
             }
             let path = self
@@ -361,8 +332,6 @@ impl Pipeline {
                     )
                 })
             };
-            // The phase claim already returned this job's row, so one statement records the
-            // destination and the prefix without reading it again.
             let claimed = context.job;
             let root = derive(claimed);
             if root.starts_with(super::FAILED_PREFIX) {
@@ -374,8 +343,6 @@ impl Pipeline {
             {
                 Some(stored) => (stored, claimed.bytes),
                 None => {
-                    // A category or name change landed after the claim: derive the root from
-                    // the current row, as a read in this step would have.
                     let job = context
                         .db
                         .job(context.id)
@@ -451,8 +418,6 @@ impl Pipeline {
                 }
                 Ok((format!("{root}/{name}"), canonical))
             };
-            // Stored ZIP members are copied range by range; anything else, or
-            // a catalog that cannot be read here, goes through the decoder.
             let stored = match (&destination, archive.format.as_str()) {
                 (Destination::R2(_), "zip") => nzb_unpack::stored_zip(
                     &context.store,
@@ -603,8 +568,6 @@ impl Pipeline {
                 Some(prefix) => prefix.to_owned(),
                 None => root_path(policy, sort.as_ref(), directory, &job.name, context.id),
             };
-            // A retry after a partial publish continues the plan its first attempt saved,
-            // so a rename since then cannot publish a file again under another name.
             if let Some(prefix) = job.output_prefix.as_deref().filter(|_| inline) {
                 let saved = context
                     .find_checkpoint::<Vec<Artifact>>(&scope(context.id, 0))
@@ -625,7 +588,6 @@ impl Pipeline {
             let mut batches = vec![singles];
             let mut files = batches[0].len();
             let mut bytes = 0;
-            // Apply the aggregate limits and resolve collisions in archive order.
             let mut manifests = stream::iter(scopes)
                 .map(|scope| context.read_manifest(scope))
                 .buffered(MANIFEST_READS_IN_FLIGHT);
@@ -654,7 +616,6 @@ impl Pipeline {
                 batch.retain(|artifact| !policy.cleanup_extension(&artifact.name));
             }
 
-            // Judge only deliverable filenames, after cleanup and signature-based renaming.
             if let Some(outcome) = filter(policy, &mut batches)? {
                 return Ok(outcome);
             }
@@ -689,7 +650,6 @@ impl Pipeline {
                         *attempt += 1;
                         let (folder, leaf) = base.rsplit_once('/').unwrap_or(("", &base));
                         let (stem, ext) = output::stem_ext(leaf);
-                        // Reserve the end of the stem for the suffix when its original name is long.
                         let suffix = format!(" ({attempt})");
                         let limit = 239usize.saturating_sub(ext.len() + suffix.len());
                         let stem = &stem[..stem.floor_char_boundary(limit)];
@@ -721,7 +681,6 @@ impl Pipeline {
                     });
                 }
             }
-            // A held queue leaves the inline manifest for the ordinary publication step.
             let mut saved = 0;
             if inline {
                 match publish_standalone_r2(context, &settings, &root, &batches[0], true).await? {
@@ -738,7 +697,6 @@ impl Pipeline {
                 let keys: Vec<_> = (offset..offset + pending.len())
                     .map(|position| manifest_key(&scope(context.id, position)))
                     .collect();
-                // Cleanup can find every object in this batch even if a put fails partway.
                 journal.track_objects(&keys).await.map_err(storage_error)?;
                 for (key, batch) in keys.into_iter().zip(pending) {
                     if context.cancel.is_cancelled() {
@@ -782,8 +740,6 @@ async fn publish_standalone_r2(
     }
     let destination =
         crate::history::seal_destination(context.env, context.id, &settings.destination)?;
-    // A held post-processing queue returns a NULL root so preparation saves its
-    // manifest and lets the ordinary publication step wait for the pause.
     let claim = context.db.sql(
         "WITH gate(open) AS (
              SELECT (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1
@@ -805,7 +761,6 @@ async fn publish_standalone_r2(
             .iter()
             .map(|file| (file.scope.as_str(), file.key.as_str())),
     );
-    // Save the resolved names before any object is published so a retry reuses them.
     let plan = scope(context.id, 0);
     let manifest = async {
         if save {
@@ -832,8 +787,6 @@ async fn publish_standalone_r2(
         db: context.db,
         job_id: context.id,
     };
-    // Two copies leave connections for cancellation polling. Collect every result so
-    // an error in one copy cannot drop a sibling while it is committing its upload.
     let results = stream::iter(artifacts)
         .map(|file| async {
             let staged = context.open_from(&staging, file).await?;
@@ -891,8 +844,6 @@ async fn resubmit_indexes(
     let journal = context.journal();
     let mut scopes = BTreeMap::new();
     for (position, file) in files.iter().enumerate() {
-        // Load each scope on first use so malformed indexes still fall back before
-        // opening any later scope.
         let scope = match scopes.entry(file.scope.as_str()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(
@@ -1036,7 +987,6 @@ async fn rename(
     let mut names = BTreeMap::new();
     let mut changes = Vec::new();
     {
-        // Yield signatures in sorted order so part numbers and sidecars keep their names.
         let mut signatures = stream::iter(batch.iter().enumerate())
             .filter(|(_, artifact)| {
                 futures_util::future::ready(!policy.rename_ignored(&artifact.name))
@@ -1130,7 +1080,6 @@ async fn archive_names_are_static(
     Ok(static_paths(context, policy, archive).await?.is_some())
 }
 
-/// The number of paths in the archive's catalog when none of them depends on content.
 async fn static_paths(
     context: &Phase<'_>,
     policy: &Policy,

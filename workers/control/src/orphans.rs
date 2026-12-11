@@ -139,7 +139,6 @@ pub async fn apply(
 
 async fn delete(staging: &Bucket, id: &str) -> Result<&'static str> {
     let index = index_key(id);
-    // Let all three reads settle before releasing the mutation lock on error.
     let (head, artifacts, grabs) = futures_util::join!(
         staging.head(&index),
         staging
@@ -187,8 +186,6 @@ async fn recover(
         return Ok(("missing_index", None));
     };
     let bytes = body.bytes().await?;
-    // A recovered job uses a new staging namespace. The original remains eligible
-    // for the age-based sweep even if its objects are being removed concurrently.
     let mut digest = Sha256::new();
     digest.update(b"recovered-index\0");
     digest.update(id.as_bytes());

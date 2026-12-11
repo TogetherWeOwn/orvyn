@@ -1,14 +1,9 @@
-//! Dashboard page and static assets. `build.rs` fingerprints them, so asset
-//! URLs change with their content and browsers can keep them forever.
-
 use sha2::{Digest, Sha256};
 
 pub const SPANISH_CATALOG: &str = include_str!(concat!(env!("OUT_DIR"), "/es.json"));
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const PAGE_HASH: &str = env!("DASHBOARD_PAGE_HASH");
 
-/// Allow the deterministic inline script by hash and the Web Analytics beacon
-/// by its script and collector paths.
 pub const CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'none'; script-src 'self' 'sha256-",
     env!("DASHBOARD_INLINE_SCRIPT_SHA256"),
@@ -19,12 +14,8 @@ pub const CONTENT_SECURITY_POLICY: &str = concat!(
      frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'"
 );
 
-/// Fingerprinted URL whose content matches this build.
-/// `private`: assets sit behind the Access check, so shared caches must not keep them.
 pub const IMMUTABLE: &str = "private, max-age=31536000, immutable";
-/// The page shell and unfingerprinted URLs that pages cached before fingerprinting use.
 pub const REVALIDATE: &str = "no-cache";
-/// Fingerprint from another build, seen while a deploy rolls out.
 pub const UNCACHEABLE: &str = "no-store";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +36,6 @@ impl Asset {
         Self::SpanishJobsCatalog,
     ];
 
-    /// Path stem and extension around the optional `.<fingerprint>`.
     fn name(self) -> (&'static str, &'static str) {
         match self {
             Self::Script => ("/app", ".js"),
@@ -96,7 +86,6 @@ impl Asset {
     }
 }
 
-/// Resolves a mount-relative path to an asset and the cache policy its URL earns.
 pub fn route(path: &str) -> Option<(Asset, &'static str)> {
     Asset::ALL.into_iter().find_map(|asset| {
         let (stem, extension) = asset.name();
@@ -118,7 +107,6 @@ pub fn route(path: &str) -> Option<(Asset, &'static str)> {
     })
 }
 
-/// Renders the page; `app_name` must already be HTML-escaped.
 pub fn render(app_name: &str, rum_token: Option<&str>) -> String {
     let mut page = PAGE.replace("{{app_name}}", app_name);
     add_rum(&mut page, rum_token);
@@ -140,7 +128,6 @@ pub fn add_rum(page: &mut String, token: Option<&str>) {
     }
 }
 
-/// Strong validator for the rendered page without hashing the whole page per request.
 pub fn etag(app_name: &str, rum_token: Option<&str>) -> String {
     let mut hash = Sha256::new();
     hash.update(app_name.as_bytes());

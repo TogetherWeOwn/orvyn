@@ -49,8 +49,6 @@ struct Page {
     lease: u64,
 }
 
-/// Scans one inbox page when a scan is due. Returns `None` when no page was
-/// scanned, otherwise whether more pages remain.
 pub async fn scan(
     queue: &QueueCoordinator,
     env: &Env,
@@ -164,7 +162,6 @@ pub async fn scan(
     }
     let more = listed.truncated();
     let cursor = listed.cursor().map_or(JsValue::NULL, Into::into);
-    // A manual scan requested during this page can still start the next pass.
     db.sql(
         "UPDATE inbox_scan SET cursor = ?1, lease = 0,
             next_scan = CASE WHEN ?2 OR next_scan = 0 THEN 0 ELSE (unixepoch() / 900 + ?3) * 900 END

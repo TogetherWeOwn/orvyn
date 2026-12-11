@@ -37,7 +37,6 @@ fn stream_error(_: JsValue) -> Error {
     Error::Worker("native publication stream failed".into())
 }
 
-/// Copy a validated part without moving the R2 body through Wasm memory.
 pub(super) async fn stream_part(
     job: PartJob,
     total: usize,
@@ -72,8 +71,6 @@ pub(super) async fn stream_part(
     let (etag, ()) = match try_join(upload, copy).await {
         Ok(result) => result,
         Err(error) => {
-            // End both streams if a read, write or upload failed. The caller
-            // still owns the multipart upload and its cleanup journal.
             let _ = join(
                 JsFuture::from(writer.abort()),
                 JsFuture::from(hasher.abort()),

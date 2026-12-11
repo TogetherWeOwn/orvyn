@@ -1,5 +1,3 @@
-/// Assigns the full download order to stable slots. Pick the least loaded slot first so a
-/// small parity file does not leave its lane idle while a peer downloads a large volume.
 pub(super) fn slots(sizes: impl IntoIterator<Item = u64>, lanes: usize) -> Vec<usize> {
     let mut queued = vec![0u64; lanes];
     sizes
@@ -16,9 +14,78 @@ pub(super) fn slots(sizes: impl IntoIterator<Item = u64>, lanes: usize) -> Vec<u
         .collect()
 }
 
+pub(super) struct Lane {
+    pub missing: usize,
+    pub unfinished: bool,
+    pub damaged: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Order {
+    missing: usize,
+    stopped: bool,
+}
+
+impl Order {
+    pub(super) fn stopped(self) -> bool {
+        self.stopped
+    }
+
+    pub(super) fn admit(&mut self, lane: Option<Lane>, allowance: usize) -> bool {
+        let Some(lane) = lane.filter(|_| !self.stopped) else {
+            self.stopped = true;
+            return false;
+        };
+        self.missing += lane.missing;
+        let counts = self.missing <= allowance && !lane.unfinished;
+        self.stopped = !counts || lane.damaged;
+        counts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn admitted(lanes: Vec<Option<Lane>>, allowance: usize) -> (Vec<bool>, bool) {
+        let mut order = Order::default();
+        let admitted = lanes
+            .into_iter()
+            .map(|lane| order.admit(lane, allowance))
+            .collect();
+        (admitted, order.stopped())
+    }
+
+    fn lane(missing: usize, unfinished: bool, damaged: bool) -> Option<Lane> {
+        Some(Lane {
+            missing,
+            unfinished,
+            damaged,
+        })
+    }
+
+    #[test]
+    fn no_lane_counts_after_one_that_is_open_damaged_failed_or_past_the_allowance() {
+        let ok = || lane(0, false, false);
+        assert_eq!(admitted(vec![ok(), ok()], 0), (vec![true, true], false));
+        assert_eq!(
+            admitted(vec![ok(), lane(0, false, true), ok()], 0),
+            (vec![true, true, false], true)
+        );
+        assert_eq!(
+            admitted(vec![lane(0, true, false), ok()], 0),
+            (vec![false, false], true)
+        );
+        assert_eq!(admitted(vec![None, ok()], 0), (vec![false, false], true));
+        assert_eq!(
+            admitted(vec![lane(1, false, false), lane(1, false, false), ok()], 1),
+            (vec![true, false, false], true)
+        );
+        assert_eq!(
+            admitted(vec![lane(2, false, false)], 1),
+            (vec![false], true)
+        );
+    }
 
     #[test]
     fn small_files_do_not_take_the_place_of_large_volumes() {

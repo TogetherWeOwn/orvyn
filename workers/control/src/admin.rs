@@ -63,7 +63,6 @@ impl SettingsChange<'_> {
             return Self::Schedule;
         }
 
-        // Compare the fully resolved settings so new operational fields are included by default.
         previous.dashboard.clone_from(&settings.dashboard);
         previous.interface_language = settings.interface_language;
         previous.alerts.clone_from(&settings.alerts);
@@ -74,7 +73,6 @@ impl SettingsChange<'_> {
             old.notes.clone_from(&new.notes);
         }
         for (old, new) in previous.webhooks.iter_mut().zip(&settings.webhooks) {
-            // Redacted readback mirrors explicit events into the legacy flags.
             if old.events.is_some() && new.events.is_some() {
                 old.completed = new.completed;
                 old.failed = new.failed;
@@ -283,7 +281,6 @@ impl Alert {
 
 async fn alerts(env: &Env, db: &Db) -> Result<Vec<Alert>> {
     let sealed = config::sealed_current(db).await?;
-    // The configuration blob is read once; the revision id hashes the same value.
     let revision =
         URL_SAFE_NO_PAD.encode(&Sha256::digest(sealed.as_deref().unwrap_or_default())[..12]);
     let settings = &config::decode(env, sealed)?;

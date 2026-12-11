@@ -1,5 +1,3 @@
-//! PAR2 packet indexing, staged-file verification and independent repair stripes.
-
 mod gf;
 mod packets;
 mod repair;
@@ -48,8 +46,6 @@ const MAX_BLOCKS: usize = 32_768;
 const MAX_FILES: usize = 4_096;
 type Digest = [u8; 16];
 
-/// Reads per window range, in flight together; a lone range read mostly
-/// waits for its first byte. Small objects keep one read.
 const WINDOW_READS: u64 = 4;
 const MIN_WINDOW_READ: u64 = 1024 * 1024;
 const INITIAL_WINDOW: u64 = 64 * 1024;
@@ -57,12 +53,8 @@ const INITIAL_WINDOW: u64 = 64 * 1024;
 struct Window<'a, S> {
     store: &'a S,
     artifact: &'a StagedArtifact,
-    /// Consecutive pieces of the current range, starting at `offset`.
     offset: u64,
     pieces: Vec<Vec<u8>>,
-    /// Length of the next window when the scan reads ahead of itself, so a
-    /// PAR2 volume read does not fetch recovery payloads that it will skip.
-    /// Each contiguous refill doubles it; `None` reads multipart-aligned parts.
     growth: Option<u64>,
 }
 
@@ -77,7 +69,6 @@ impl<'a, S: RangeStore> Window<'a, S> {
         }
     }
 
-    /// A window that starts small and grows while the scan stays contiguous.
     fn growing(store: &'a S, artifact: &'a StagedArtifact) -> Self {
         Self {
             growth: Some(INITIAL_WINDOW),

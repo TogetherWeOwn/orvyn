@@ -1,7 +1,3 @@
-// Nightly tags look like `<TAG_PREFIX>vX.Y.Z-nightly.YYYYMMDD.RUN` (semver) or
-// `<TAG_PREFIX>vYYYY.MMDD.N-nightly.RUN` (calver); either way the part before `-nightly.` is the
-// version the nightly previews. The prefix is empty for a single-product repository and names the
-// package in a monorepo (for example `core-api-`).
 const TAG_PREFIX = "";
 const MINIMUM_RELEASE_GAP_HOURS = 20;
 const MINIMUM_RELEASE_GAP_MS = MINIMUM_RELEASE_GAP_HOURS * 60 * 60 * 1000;
@@ -50,8 +46,7 @@ async function assertReleaseSource({ github, context, releaseChannel }) {
 
 const isNightlyTag = (tag) => NIGHTLY_TAG.test(tag);
 
-// Only the three fields the gate reads. The REST list also returns every asset,
-// which made a full scan tens of megabytes.
+// The REST list also returns every asset, which made a full scan tens of megabytes.
 const RELEASES_QUERY = `
   query ($owner: String!, $repo: String!, $cursor: String) {
     repository(owner: $owner, name: $repo) {
@@ -63,9 +58,8 @@ const RELEASES_QUERY = `
   }
 `;
 
-// Returns the nightly with the newest publishedAt. Release order follows the
-// tagged commit date, not publication, so every page is read unless `isSettled`
-// says the newest nightly seen so far already decides the caller's answer.
+// Release order follows the tagged commit date, not publication, so every page is read
+// unless `isSettled` says the newest nightly seen so far already decides the caller's answer.
 async function findLatestNightly({ github, context, isSettled = () => false }) {
   let latest;
   let cursor = null;
@@ -84,12 +78,9 @@ async function findLatestNightly({ github, context, isSettled = () => false }) {
   return latest;
 }
 
-// The status deploy-production.yml posts on every commit it deploys.
 const LIVE_STATUS_CONTEXT = "deploy / production";
 const LIVE_SEARCH_DEPTH = 30;
 
-// The live commit is the newest default-branch commit whose latest `deploy / production`
-// status succeeded. A newer commit whose deploy failed or is still running is not live yet.
 async function resolveLiveCommit({ github, context, core }) {
   const { data: commits } = await github.rest.repos.listCommits({
     ...context.repo,
@@ -116,7 +107,6 @@ async function resolveLiveCommit({ github, context, core }) {
 
 async function shouldReleaseNightly({ github, context, core, sha = context.sha, now = Date.now() }) {
   const isInGap = (release) => now - Date.parse(release.publishedAt) < MINIMUM_RELEASE_GAP_MS;
-  // Any nightly inside the gap means the newest one is too, so stop reading.
   const lastNightly = await findLatestNightly({ github, context, isSettled: isInGap });
 
   if (!lastNightly) {

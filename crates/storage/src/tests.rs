@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests drive stores directly")]
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -67,7 +69,6 @@ impl MultipartStore for MockStore {
         etag
     }
 
-    /// Like R2, the store keeps the buffer it is given.
     async fn upload_owned_part(
         &self,
         _: &str,
@@ -237,7 +238,6 @@ fn coalesces_articles_and_retains_only_the_final_r2_object() {
     let state = store.state.borrow();
     assert!(journal.entries.borrow().is_empty());
     assert!(state.uploads.is_empty());
-    // Every part moved its buffer into the store instead of lending a copy.
     assert_eq!(state.borrowed_parts, 0);
     assert_eq!(state.files.len(), 1);
     let output = &state.files["downloads/archive"];
@@ -422,7 +422,6 @@ fn durable_stage_aborts_upload_whose_id_was_not_saved() {
             ..
         })
     ));
-    // The coordinator's cleanup reads only the journal, so the upload must already be gone.
     assert!(store.state.borrow().uploads.is_empty());
     block_on(cleanup_job(&store, &journal, "durable-error")).unwrap();
     assert_clean(&store, &journal);
@@ -624,7 +623,7 @@ fn overlaps_external_uploads_with_backpressure_and_completes_in_part_order() {
     ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(transfer.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(http.calls.borrow().len(), 3); // initiate, parts 1 and 2
+    assert_eq!(http.calls.borrow().len(), 3);
     assert_eq!(chunks.get(), 2);
 
     http.release_part(2);
@@ -1016,14 +1015,12 @@ fn rehydrates_requested_artifacts_from_their_journal_records() {
         scopes.artifact("job-1-d10", "c", 1).unwrap().unwrap().key(),
         "_staging/job-1-d10/c"
     );
-    // As on a resumed scope: unrecorded and unfinished keys are foreign.
     for (scope, name) in [("job-1-d1", "open"), ("job-1-d0", "gone")] {
         assert!(matches!(
             scopes.artifact(scope, name, 1),
             Some(Err(StorageError::ForeignArtifact))
         ));
     }
-    // Artifacts that were not requested are left to the caller.
     assert!(scopes.artifact("job-1-repair", "d", 1).is_none());
     assert!(scopes.artifact("job-1-d0", "b", 1).is_none());
 
@@ -1032,7 +1029,6 @@ fn rehydrates_requested_artifacts_from_their_journal_records() {
     assert!(block_on(StagedScopes::load(&journal, [("bad/scope", "a")])).is_err());
 }
 
-/// A store that only borrows part bytes, like the S3 client.
 struct Lending<'a>(&'a MockStore);
 
 impl MultipartStore for Lending<'_> {

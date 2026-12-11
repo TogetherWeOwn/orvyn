@@ -1,5 +1,3 @@
-//! Verify and unpack a downloaded NZB archive group before its staging job ends.
-
 use std::collections::BTreeMap;
 
 use nzb_par2::{RecoverySet, StripeExecutor, VerificationExecutor};
@@ -47,8 +45,6 @@ pub async fn unpack_group<B: StagingStore + RangeStore, J: CleanupJournal>(
     let mut repaired: BTreeMap<usize, StagedArtifact> = BTreeMap::new();
     let set = match RecoverySet::read(store, group.parity, cancel).await {
         Ok(set) => Some(set),
-        // A job without a usable parity index can still pass the archive
-        // decoder's own integrity checks.
         Err(nzb_par2::Error::MissingIndex(_)) => None,
         Err(error) => return Err(error.into()),
     };

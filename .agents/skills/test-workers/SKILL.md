@@ -5,7 +5,7 @@ description: Verify an Orvyn change end to end on the host, from unit tests to t
 
 # Test the Workers
 
-1. `cargo test -p <crate> <name>` for the test that covers the change. For code that runs in Wasm, also run that crate's wasm tests (see `docs/operations/00_development.md`).
+1. `cargo test -p <crate> <name>` for the test that covers the change. For code that runs in Wasm, also run that crate's wasm tests (the `Run WebAssembly tests` step in `.github/workflows/ci.yml`).
 2. `bash .github/scripts/build-workers.sh` (needs worker-build 0.9.0) to build the four Workers and check the Wasm budgets.
 3. `bash ops/workerd-smoke.sh --built` to run them against stubbed NNTP, S3, RSS and webhook endpoints.
 

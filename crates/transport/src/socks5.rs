@@ -1,5 +1,3 @@
-//! SOCKS5 negotiation followed by TLS authenticated for the origin host.
-
 use thiserror::Error;
 
 /// Credentials for SOCKS5 username/password authentication. The SOCKS5
@@ -132,10 +130,7 @@ mod tunnel {
             TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
         };
         let mut provider = rustls_rustcrypto::provider();
-        // The config below always uses server authentication only. Excluding
-        // private-key loading lets article builds drop TLS certificate signing.
         provider.key_provider = &NoClientKeys;
-        // Offer hybrid post-quantum X25519MLKEM768 first; classic groups follow.
         crate::hybrid_kx::prepend(&mut provider.kx_groups);
         if let Some(policy) = policy {
             provider.cipher_suites.retain(|suite| match policy {
@@ -159,7 +154,6 @@ mod tunnel {
         Ok(builder.with_root_certificates(roots).with_no_client_auth())
     }
 
-    /// The returned stream is available only after the verified TLS handshake.
     pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         mut stream: S,
         origin: Origin,
@@ -170,8 +164,6 @@ mod tunnel {
         secure(stream, origin, config).await
     }
 
-    /// Attempt the faster software cipher. Return the socket only when a new
-    /// connection using the normal TLS configuration may be compatible.
     #[cfg(target_arch = "wasm32")]
     pub(crate) async fn connect_chacha<S: AsyncRead + AsyncWrite + Unpin>(
         mut stream: S,
@@ -470,7 +462,7 @@ mod tunnel {
                     peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                         .await
                         .unwrap();
-                    assert_eq!(peer.read_u8().await.unwrap(), 22); // TLS handshake record.
+                    assert_eq!(peer.read_u8().await.unwrap(), 22);
                     peer.write_all(b"200 plaintext NNTP\r\n").await.unwrap();
                 });
                 let target = Origin::new("origin.test", 563).unwrap();

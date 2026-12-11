@@ -16,7 +16,6 @@ pub struct ParityName<'a> {
     pub range: Option<(u32, u32)>,
 }
 
-/// Interpret conventional archive suffixes without changing the original name.
 pub fn archive_volume(name: &str) -> Option<ArchiveVolume<'_>> {
     let (base, ext) = name.rsplit_once('.')?;
     let (base, format, index) = match ext {

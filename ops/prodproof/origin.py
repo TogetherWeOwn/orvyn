@@ -1,13 +1,3 @@
-"""Fixture publishing: a read-only, authenticated NNTP/TLS origin for synthetic articles.
-
-``publish`` turns fixture files into yEnc articles under random message IDs and an NZB.
-``Lease`` provisions a short-lived public endpoint for one proof run (DNS-only record,
-a shared CA-issued wildcard certificate obtained via lego DNS-01 with a scoped expiring
-token only when missing or near expiry, one firewall rule)
-and records each resource in ``lease.json`` so ``retire`` can remove all of them even
-after a crash.
-"""
-
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -39,7 +29,6 @@ GROUP = "alt.binaries.test"
 SHIFT = bytes((byte + 42) & 255 for byte in range(256))
 DNS_EDIT = "4755a26eedb94da69e1066d98aa820be"
 ZONE_READ = "c8fed203ed3043cba015a93ad1616f1f"
-# Renew the shared certificate once it has less than this left, well before any run could outlast it.
 RENEW_BEFORE = timedelta(days=14)
 REQUEST_SECONDS = 300
 
@@ -56,7 +45,6 @@ class Article:
 
 
 def publish(directory, nzb_path, token=None):
-    """Index the fixture files in ``directory`` as articles and write the NZB."""
     token = token or secrets.token_hex(12)
     items = {}
     date = str(int(datetime.now(timezone.utc).timestamp()))
@@ -229,7 +217,6 @@ HANDSHAKE_SECONDS = 10
 
 
 def _exact(sock, size, deadline=None):
-    """Read exactly ``size`` bytes; with ``deadline`` (monotonic), the whole read must finish by then."""
     data = b""
     while len(data) < size:
         if deadline is not None:
@@ -276,16 +263,16 @@ class Relay(socketserver.BaseRequestHandler):
         user = read(read(1)[0])
         password = read(read(1)[0])
         if not (hmac.compare_digest(user, server.user) & hmac.compare_digest(password, server.password)):
-            client.sendall(b"\x01\x01")
             server.count("refused")
+            client.sendall(b"\x01\x01")
             return
         client.sendall(b"\x01\x00")
         version, command, _, kind = read(4)
         host = read(read(1)[0]) if kind == 3 else None
         port = int.from_bytes(read(2), "big") if kind == 3 else None
         if version != 5 or command != 1 or host != server.origin_host or port != server.origin_port:
-            client.sendall(b"\x05\x02\x00\x01" + bytes(6))
             server.count("refused")
+            client.sendall(b"\x05\x02\x00\x01" + bytes(6))
             return
         upstream = socket.create_connection(server.upstream, timeout=30)
         with upstream:
@@ -304,10 +291,6 @@ class Relay(socketserver.BaseRequestHandler):
 
 
 class Socks5Relay(socketserver.ThreadingTCPServer):
-    """An authenticated SOCKS5 proxy in front of the fixture origin, so a proof can exercise the
-    Workers' SOCKS5 + end-to-end TLS transport. It refuses every destination but the origin,
-    admits at most ``sessions`` connections at once (refused before a thread starts), and
-    ``close`` ends every open session."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -357,7 +340,7 @@ class Socks5Relay(socketserver.ThreadingTCPServer):
     def process_request_thread(self, request, client_address):
         try:
             self.finish_request(request, client_address)
-        except Exception:  # noqa: BLE001, S110 - a bad client only ends its own session
+        except Exception:
             pass
         finally:
             self.untrack(request)
@@ -367,7 +350,6 @@ class Socks5Relay(socketserver.ThreadingTCPServer):
                 self.handlers.discard(threading.current_thread())
 
     def close(self, wait=10):
-        """Stop accepting, then end every open session and wait for its handler."""
         self.server_close()
         with self._lock:
             sockets, handlers = list(self.open_sockets), list(self.handlers)
@@ -409,9 +391,7 @@ def _alive(pid, marker, started=None):
 
 
 def _valid_for(files, margin):
-    """True when the certificate is valid for at least ``margin`` and belongs to the key.
-
-    lego writes the two files separately, so a request killed between the writes can leave
+    """lego writes the two files separately, so a request killed between the writes can leave
     a new certificate beside the old key; such a pair is treated as missing.
     """
     certificate, key = files
@@ -429,7 +409,6 @@ def _valid_for(files, margin):
 
 
 def _owned(fd, what, mask):
-    """Refuse an opened file or directory recovery must not act on: not this user's, or open to others."""
     info = os.fstat(fd)
     if info.st_uid != os.getuid() or info.st_mode & mask:
         raise PermissionError(f"{what} must be owned by uid {os.getuid()} and private (mode & {mask:o} == 0)")
@@ -437,33 +416,27 @@ def _owned(fd, what, mask):
 
 
 def _backend():
-    """The iptables variant ``iptables`` currently selects, named explicitly so recovery uses it
-    even if the host's alternative changes later."""
     out = subprocess.run(["iptables", "-V"], capture_output=True, text=True, timeout=10, check=False).stdout
     return "iptables-nft" if "nf_tables" in out else "iptables-legacy" if "legacy" in out else "iptables"
 
 
 def _backends():
-    """Every installed iptables variant: a rule is searched for in each, whichever one inserted it."""
     found = [name for name in ("iptables-nft", "iptables-legacy")
              if shutil.which(name, path=os.pathsep.join([os.environ.get("PATH", ""), "/usr/sbin", "/sbin"]))]
     return found or ["iptables"]
 
 
 INSERT_WAIT = 60
-# Longer than any proof run; a rule that outlives every cleanup stops matching after this.
 FIREWALL_EXPIRY = timedelta(hours=6)
 
 
 def _variant(name):
-    """An iptables binary name taken from the journal: only the known variants."""
     if name not in ("iptables", "iptables-nft", "iptables-legacy"):
         raise ValueError(f"invalid iptables variant {name!r}")
     return name
 
 
 def _chain(name):
-    """An iptables chain name that cannot be read as an option."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,28}", name):
         raise ValueError(f"invalid firewall chain {name!r}")
     return name
@@ -475,12 +448,6 @@ def _sudo(*args, preexec_fn=None, pass_fds=()):
 
 
 class Lease:
-    """One proof run's public fixture endpoint.
-
-    Each resource is journaled in ``lease.json`` as an intent before it is created, and
-    retirement reconciles by the run's unique hostname, so a create whose response was
-    lost, or a crash between steps, still gets cleaned up.
-    """
 
     def __init__(self, cloud, config, directory):
         self.cloud, self.config = cloud, config
@@ -490,14 +457,10 @@ class Lease:
         self.state = self._load()
         self.server = None
         self.relay = None
-        # The shared certificate needs one directory across runs; leases from before it
-        # kept their per-host certificate in the run directory.
         self.acme = Path(config.get("acme_path") or Path.home() / ".local/state/prodproof/acme")
         self.legacy_acme = Path(config["acme_path"]) if config.get("acme_path") else self.directory / "acme"
 
     def _dir(self, create=False):
-        """The run directory, opened once and checked, so every journal read and write and the
-        firewall lock stay in the directory that was checked even if a path component changes."""
         if self._dfd is None:
             if create:
                 self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -565,8 +528,6 @@ class Lease:
                               text=True, check=True).stdout.strip()
 
     def open(self, items, connections, socks5=False):
-        """Serve the fixtures. With ``socks5``, also start an authenticated SOCKS5 relay that
-        reaches only this origin, on the config's ``socks_port`` (default ``port`` + 1)."""
         cfg = self.config
         label = cfg.get("label", "proof")
         if not re.fullmatch(r"[a-z0-9-]{1,20}", label):
@@ -611,13 +572,10 @@ class Lease:
         return self.state
 
     def _open_firewall(self, ports):
-        # Journal the chain before inserting, so recovery removes from the chain actually used
-        # even if the operator config changes in between.
         chain, backend = _chain(self.config.get("chain", "ufw-user-input")), _backend()
         expires = (datetime.now(timezone.utc) + FIREWALL_EXPIRY).strftime("%Y-%m-%dT%H:%M:%S")
         lock = self._firewall_lock()
         try:
-            # Shared, so the root flock below can join it; retirement needs it exclusively.
             fcntl.flock(lock, fcntl.LOCK_SH)
             self._save(firewall={"chain": chain, "ports": ports, "backend": backend, "expires": expires})
             for port in ports:
@@ -632,13 +590,10 @@ class Lease:
             os.close(lock)
 
     def _certificate(self, zone):
-        """Return the shared wildcard certificate, requesting it only when needed.
-
-        Every run serves one certificate for ``*.<label>.<zone>`` kept under ``acme_path``,
+        """Every run serves one certificate for ``*.<label>.<zone>`` kept under ``acme_path``,
         because the CA caps new certificates per registered domain each week and one per
         run exhausts that cap for the whole zone. A request for the same name set counts
-        as a renewal, which that cap exempts. The lock keeps concurrent runs from
-        requesting it twice.
+        as a renewal, which that cap exempts.
         """
         name = self.state["wildcard"]
         stem = self.acme / "certificates" / name.replace("*", "_")
@@ -668,11 +623,6 @@ class Lease:
         return path, [record for record in records if record["name"] == name and record["type"] == "TXT"]
 
     def _clear_challenge(self):
-        """Remove only the TXT records this run's request created.
-
-        A record is ours when it was absent before the request and created inside the
-        request's window, so records of other ACME clients for the same name stay.
-        """
         journal = self.state.get("challenge")
         if not journal:
             return
@@ -722,8 +672,6 @@ class Lease:
                 self._save(lego_pid=None)
             done = True
         finally:
-            # Each cleanup runs even if another fails; what is left stays journaled for retire,
-            # and a cleanup error never hides the request's own failure.
             failures = []
             try:
                 self.cloud.revoke_tokens(self.state["token_name"], user=True)
@@ -744,7 +692,6 @@ class Lease:
         return out
 
     def retire(self):
-        """Remove every run-owned resource. Safe to repeat and to run after a crash."""
         errors = []
         if not self.state.get("host"):
             return errors
@@ -752,7 +699,6 @@ class Lease:
         steps = []
         if pid := self.state.get("lego_pid"):
             def provisioning():
-                # A certificate request still running would recreate what we are about to remove.
                 marker, started = self.state.get("wildcard", host), self.state.get("lego_started")
                 if _alive(pid, marker, started):
                     os.kill(pid, signal.SIGKILL)
@@ -776,7 +722,6 @@ class Lease:
                 self.relay = None
             steps.append(("relay", stop_relay))
         if recorded := self.state.get("firewall"):
-            # Leases from before the ports were journaled recorded only ``True``.
             ports = recorded["ports"] if isinstance(recorded, dict) else \
                 [self.state.get("port", cfg["port"])] + ([self.state["socks_port"]] if self.state.get("socks_port") else [])
             ports = {str(port) for port in ports}
@@ -784,9 +729,6 @@ class Lease:
                 _backends() + ([recorded["backend"]] if isinstance(recorded, dict) and "backend" in recorded else [])))
 
             def tagged():
-                # Every chain of the filter table in every iptables variant, so a renamed or
-                # reconfigured chain, or a changed iptables alternative, cannot hide a rule.
-                # A variant that cannot be listed is reported, and does not stop the others.
                 rules, unverified = [], []
                 for backend in backends:
                     try:
@@ -802,7 +744,6 @@ class Lease:
                     try:
                         words = shlex.split(line)
                     except ValueError:
-                        # Someone else's rule we cannot parse; ours are generated and always parse.
                         if host in line:
                             raise
                         continue
@@ -820,7 +761,7 @@ class Lease:
 
             def firewall():
                 # An insert started by a harness that was killed can still land; its sudo holds the
-                # firewall lock until iptables exits. Judge the table only once the lock is free.
+                # firewall lock until iptables exits.
                 lock = self._firewall_lock()
                 try:
                     deadline = time.monotonic() + INSERT_WAIT
@@ -844,9 +785,6 @@ class Lease:
                             _sudo(_variant(backend), "-w", "5", "-D", _chain(chain), *rule)
                         except Exception as error:  # noqa: BLE001 - keep removing the rest
                             failed.append(f"delete in {backend} {chain}: {type(error).__name__}: {error}")
-                # Other verdicts carrying the hostname (an operator's DROP, say) are left alone;
-                # an ACCEPT for any other port is not ours to judge and keeps the marker, as does
-                # any variant that could not be listed.
                 rules, unverified = tagged()
                 left = accepting(rules)
                 if left or unverified or failed:
@@ -864,8 +802,6 @@ class Lease:
         if self.state.get("dns") and self.state.get("zone"):
             def dns():
                 path = f"/zones/{self.state['zone']}/dns_records"
-                # The hostname is unique to this run, so every record under it is ours,
-                # including an ACME TXT record left by an interrupted lego run.
                 for name in (host, "_acme-challenge." + host):
                     for record in self._zone_call(path + "?" + urllib.parse.urlencode({"name": name})):
                         if record["name"] == name:
@@ -876,12 +812,10 @@ class Lease:
             steps.append(("dns", dns))
         if self.state.get("challenge"):
             def challenge():
-                # The lock waits out any other run's request before records are judged.
                 with self._lock():
                     self._clear_challenge()
             steps.append(("challenge", challenge))
         if self.state.get("certificate"):
-            # Only leases from before the shared certificate own a per-host certificate.
             def certificate():
                 certificates = self.legacy_acme / "certificates"
                 if (certificates / f"{host}.crt").exists():

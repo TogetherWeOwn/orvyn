@@ -1,6 +1,3 @@
-//! Deploy as a private service bound to the coordinator, the job staging
-//! bucket and the R2 completed bucket.
-
 #[cfg(target_arch = "wasm32")]
 #[path = "../../analytics.rs"]
 mod analytics;
@@ -44,7 +41,6 @@ async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response> {
             }
             Err(error) => Err(error),
         };
-        // The correlated HTTP handler reports backend errors as 500.
         let status = response.as_ref().map_or(500, Response::status_code);
         record_request(&env, route, status);
         analytics::record_failure(&env, "par2", status);

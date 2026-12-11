@@ -1,8 +1,5 @@
 name: D1 backup
 
-# Kept from the pre-blueprint repository: a daily export of the production D1 database to a
-# private R2 bucket, verified after upload (.github/scripts/backup.sh).
-
 on:
   schedule:
     - cron: "23 4 * * *"

@@ -1,10 +1,20 @@
-//! Receipt assembly. Kept free of Worker types so host tests can include it.
-
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 pub const SCHEMA: &str = "job-receipt/v1";
 const MB: f64 = 1_000_000.0;
+// A receipt write must never hold a finished step open or push it past its timeout.
+const WRITE_LIMIT_MS: u64 = 2_000;
+// Time kept before the step deadline for the Workflow checkpoint.
+const CHECKPOINT_MARGIN_MS: u64 = 60_000;
+
+pub fn write_budget(deadline: Option<u64>, ended: u64) -> u64 {
+    deadline
+        .unwrap_or(0)
+        .saturating_sub(CHECKPOINT_MARGIN_MS)
+        .saturating_sub(ended)
+        .min(WRITE_LIMIT_MS)
+}
 
 pub fn stage(phase: &str) -> &'static str {
     match phase {
@@ -19,8 +29,6 @@ pub fn stage(phase: &str) -> &'static str {
     }
 }
 
-/// Selects jobs from `{jobs}` (a subquery over `jobs`) with their current attempt's stage rows,
-/// in one statement so a concurrent completion cannot pair a job with another attempt's stages.
 pub fn joined_query(jobs: &str) -> String {
     format!(
         "SELECT j.id, j.attempt, j.state, j.bytes, j.created, j.finished, j.started_at_ms,
@@ -58,7 +66,6 @@ pub struct JoinedRow {
     first_output_lag_ms: Option<u64>,
 }
 
-/// Groups joined rows into jobs (in query order) and their stage rows.
 pub fn group(rows: Vec<JoinedRow>) -> Vec<(JobRow, Vec<StageRow>)> {
     let mut jobs: Vec<(JobRow, Vec<StageRow>)> = Vec::new();
     for row in rows {
@@ -139,7 +146,6 @@ fn rate(bytes: u64, ms: u64) -> Value {
     json!((bytes as f64 / MB / (ms as f64 / 1000.0) * 100.0).round() / 100.0)
 }
 
-/// Milliseconds of `[start, end]` covered by at least one stage's first-to-last span.
 fn covered<'a>(rows: impl IntoIterator<Item = &'a StageRow>, start: u64, end: u64) -> u64 {
     let mut spans: Vec<(u64, u64)> = rows
         .into_iter()
@@ -219,10 +225,6 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         .or(fetch.map(|row| row.bytes))
         .unwrap_or(0);
     let wall_ms = finished_ms.map(|end| end.saturating_sub(started_ms));
-    // Job time spent outside metered steps: before the first one starts (queue activation and
-    // Workflow start), after the last one ends (Workflow exit and queue cleanup), and in total.
-    // The total excludes the union of stage spans, since stages such as fetch and extract can
-    // run at the same time and summing their wall would count that time twice.
     let overhead = match (bounds, finished_ms) {
         (Some((first, last)), Some(end)) => json!({
             "before_first_step_ms": first.saturating_sub(started_ms),
@@ -242,7 +244,6 @@ pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Val
         "bytes": job.bytes,
         "decoded_bytes": decoded,
         "time_to_first_file_ms": first_output.map(|at| at.saturating_sub(started_ms)),
-        // From the moment the first published file's last input landed in staging.
         "first_file_lag_ms": first_file_lag,
         "first_file": first_output.map(|published| json!({
             "last_volume_landed_ms": last_volume_landed,
@@ -385,8 +386,6 @@ const WORDS: &[&str] = &[
     "webhooks",
 ];
 
-/// Labels a request path for attribution from fixed route words only, so request data never
-/// reaches analytics. Any other segment becomes `:id`; an unknown mode becomes `other`.
 pub fn route_label(path: &str, mode: Option<&str>) -> String {
     if path == "/api" {
         let mode = mode.filter(|mode| MODES.contains(mode)).unwrap_or("other");
@@ -423,10 +422,18 @@ mod tests {
             last_ms,
             ..StageRow::default()
         };
-        // Fetch 2–8 s and extract 3–7 s overlap, publish 9–12 s is clipped to the 10 s job.
         let rows = [span(2_000, 8_000), span(3_000, 7_000), span(9_000, 12_000)];
         assert_eq!(covered(&rows, 0, 10_000), 7_000);
         assert_eq!(covered(&[], 0, 10_000), 0);
+    }
+
+    #[test]
+    fn a_receipt_write_waits_only_within_a_known_deadline() {
+        let ended = 1_000_000;
+        assert_eq!(write_budget(None, 5), 0);
+        assert_eq!(write_budget(Some(ended + 60_000), ended), 0);
+        assert_eq!(write_budget(Some(ended + 60_500), ended), 500);
+        assert_eq!(write_budget(Some(ended + 600_000), ended), 2_000);
     }
 
     #[test]
@@ -520,7 +527,6 @@ mod tests {
         assert_eq!(value["rates"]["fetch_mb_s"], 2.0);
         assert_eq!(value["rates"]["origin_mb_s_per_connection"], 4.2);
         assert!(value["stages"]["publish"].get("wire_ms").is_none());
-        // Overlapping fetch and publish steps both ran 10.0–11.0 s against a 10–20 s job.
         assert_eq!(value["overhead"]["before_first_step_ms"], 0);
         assert_eq!(value["overhead"]["after_last_step_ms"], 9_000);
         assert_eq!(value["overhead"]["outside_steps_ms"], 9_000);

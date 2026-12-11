@@ -1,5 +1,3 @@
-//! Extract staged archive volumes into the job's configured R2 or S3 destination.
-
 mod bridge;
 mod codecs;
 mod input;
@@ -123,7 +121,6 @@ pub async fn stage_archive<B: StagingStore + RangeStore, J: CleanupJournal>(
     stage_archive_with_pool(store, job, volumes, prefix, password, cancel, None::<&()>).await
 }
 
-/// Decode with a remote history pool for large RAR and 7z dictionaries.
 pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJournal>(
     store: &B,
     job: &mut StagingJob<'_, B, J>,
@@ -201,9 +198,6 @@ pub async fn opaque_rar_sets<B: RangeStore>(
         return Ok(Vec::new());
     }
     let sizes = volumes.iter().map(|file| file.bytes()).collect::<Vec<_>>();
-    // Small sets fetch every volume head, and the tail of each RAR5 volume the
-    // probe will demand, four reads at a time before the probe loop walks them.
-    // Larger sets and RAR4 tails keep on-demand reads.
     let catalog_store = rar5::prefetch_catalog(store, volumes, cancel, 0).await?;
     let (send, receive) = oneshot::channel();
     let receiver = bridge::start(move |bridge| {
@@ -319,7 +313,6 @@ pub struct StoredMember {
     pub crc32: u32,
 }
 
-/// The volumes of a ZIP archive whose members can be copied without decoding.
 #[derive(Debug)]
 pub struct StoredZip {
     volumes: Vec<(String, u64)>,
@@ -355,8 +348,6 @@ impl StoredZip {
         length: u64,
     ) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
         let end = offset.saturating_add(length);
-        // Find the first exclusive end above the offset, skipping any empty
-        // volumes at that boundary while keeping the original volume indices.
         let first = self.volume_offsets[1..].partition_point(|&stop| stop <= offset);
         let mut position = offset;
         self.volume_offsets[first..]
@@ -472,7 +463,6 @@ pub async fn stored_zip(
         validate_path(prefix)?;
     }
     let mut volumes = volumes.to_vec();
-    // The same volume list checks as the decoder.
     if volumes.is_empty()
         || volumes.len() > MAX_VOLUMES
         || volumes.iter().any(|volume| volume.bytes() == 0)
@@ -543,7 +533,6 @@ fn signature_format(signature: &[u8]) -> Option<Format> {
     }
 }
 
-/// Whether the input begins with a supported NZB bundle signature.
 pub fn is_index_bundle(input: &[u8]) -> bool {
     signature_format(input).is_some()
 }
@@ -840,12 +829,8 @@ struct Events<'a, S, P, V> {
     receiver: mpsc::UnboundedReceiver<Event>,
     cancel: &'a CancellationToken,
     pool: Option<&'a P>,
-    // The range after a sequential read, fetched while the codec decodes.
     ahead: Option<Ahead<'a>>,
-    // Volume and end offset of the last plain read.
     last_read: Option<(usize, u64)>,
-    // Resumed RAR5 input walks a complete, ordered set of staged volumes.
-    // Zero retains ordinary read-ahead for catalog and streaming callers.
     packed_volumes: usize,
 }
 
@@ -860,7 +845,6 @@ struct Ahead<'a> {
 }
 
 impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
-    /// Wait for the codec's next request while any read-ahead completes.
     async fn receive(&mut self) -> Result<Event> {
         loop {
             let pending = self.ahead.as_mut().filter(|ahead| ahead.bytes.is_none());
@@ -901,7 +885,6 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                 read, bytes: None, ..
             }) => match select(pin!(self.cancel.cancelled()), read).await {
                 Either::Left(_) => return Err(StorageError::Cancelled.into()),
-                // Retry a failed speculative read on demand.
                 Either::Right((Ok(bytes), _)) => bytes,
                 Either::Right((Err(_), _)) => self.read_now(volume, offset, length).await?,
             },
@@ -914,8 +897,6 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                 part_range
             };
             let (key, size) = locate(&mut self.volumes, self.cancel, volume).await?;
-            // Only cache refills prefetch the next range. The smaller catalog
-            // probes must stay within their read budget.
             if range(offset, size) != (offset, length) {
                 return Ok(bytes);
             }
@@ -989,8 +970,6 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
                         self.store.read_range(key, second.offset, second.length),
                     )
                     .await;
-                    // Retry a speculative storage error on demand. Invalid
-                    // volume metadata is rejected before either read.
                     let _ = reply.send(Ok((bytes?, ahead.ok())));
                 }
                 Event::ReadPage(window, page, reply) => {
@@ -1073,7 +1052,6 @@ impl<'a> Output<'a> {
                 "decoded entry was shorter than declared",
             ));
         }
-        // Nothing follows the last chunk, so send it without a replacement.
         let bytes = std::mem::take(&mut self.buffer);
         if !bytes.is_empty() {
             self.bridge.call(|reply| Event::Write(bytes, reply))?;
@@ -1082,9 +1060,6 @@ impl<'a> Output<'a> {
     }
 }
 
-/// Buffer capacity for the next chunk of an entry with `remaining` bytes
-/// still to be written: a small entry must not reserve a full chunk, and an
-/// entry with nothing left needs no buffer at all.
 fn output_capacity(remaining: u64) -> usize {
     remaining.min(OUTPUT_CHUNK as u64) as usize
 }

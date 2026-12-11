@@ -4,8 +4,6 @@ import { readdir, readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Pass the Wrangler executable for local D1, or an isolated fixture site's URL.
-// The optional Control directory supplies a separately built baseline bundle.
 const [target, mode = "candidate", controlDir] = process.argv.slice(2);
 const root = new URL("../", import.meta.url);
 const remote = target.startsWith("https://");

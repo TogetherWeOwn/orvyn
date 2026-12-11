@@ -1,12 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// Identity returned by the write that staged a file's object.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct StagedGeneration {
     pub(super) etag: String,
     pub(super) version: String,
-    /// Size and upload time the single put returned. `None` in a checkpoint journaled before
-    /// they were kept, and for a completed multipart upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14,8 +11,6 @@ pub(super) struct StagedGeneration {
 }
 
 impl StagedGeneration {
-    /// When this write landed, if it staged exactly `bytes`. Otherwise the caller must HEAD
-    /// the object to confirm it.
     pub(super) fn landed(&self, bytes: u64) -> Option<u64> {
         self.uploaded_ms.filter(|_| self.size == Some(bytes))
     }

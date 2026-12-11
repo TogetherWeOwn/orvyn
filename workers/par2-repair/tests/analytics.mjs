@@ -1,4 +1,3 @@
-// Run after building the PAR2 Worker: node workers/par2-repair/tests/analytics.mjs <wrangler-bin>
 import assert from "node:assert/strict";
 import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";

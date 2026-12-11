@@ -1,5 +1,3 @@
-//! Archive volume naming and grouping. Kept free of Worker types so host tests can include it.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Group<T> {
@@ -11,13 +9,9 @@ pub struct Group<T> {
 pub struct Grouped<T> {
     pub groups: Vec<Group<T>>,
     pub singles: Vec<T>,
-    /// Format and files of each group in which two files claim one volume: names that
-    /// differ only in case, or two numbering schemes for the same volume. Their order is
-    /// unknown, so they are neither grouped nor single.
     pub ambiguous: Vec<(&'static str, Vec<T>)>,
 }
 
-/// Plan archives in first NZB appearance order, keeping each volume's original position.
 pub fn group_hints<'a>(hints: impl IntoIterator<Item = &'a str>) -> Vec<Group<(usize, &'a str)>> {
     let hints = hints
         .into_iter()
@@ -29,7 +23,6 @@ pub fn group_hints<'a>(hints: impl IntoIterator<Item = &'a str>) -> Vec<Group<(u
     groups
 }
 
-/// Visit each planned volume index once, then check files outside the archive.
 pub fn all_archive_or_parity(
     file_count: usize,
     volume_indices: impl IntoIterator<Item = usize>,
@@ -45,8 +38,6 @@ pub fn all_archive_or_parity(
         .all(|(index, volume)| volume || is_parity(index))
 }
 
-/// Groups archive volumes by base name and format, ignoring ASCII case, and orders each
-/// group by volume number.
 pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     let mut found = BTreeMap::<(String, &'static str), Vec<(u32, T)>>::new();
     let mut singles = Vec::new();
@@ -68,7 +59,6 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     for (key, mut volumes) in found {
         volumes.sort_by_key(|entry| entry.0);
         if volumes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            // Callers may publish ambiguous files under their own names.
             occupied.extend(
                 volumes
                     .iter()
@@ -102,7 +92,6 @@ pub fn group<T>(files: Vec<T>, name: impl Fn(&T) -> &str) -> Grouped<T> {
     }
 }
 
-/// Base name, format and volume number of a lowercase archive volume name.
 pub fn archive_volume(name: &str) -> Option<(&str, &'static str, u32)> {
     let (base, extension) = name.rsplit_once('.')?;
     match extension {

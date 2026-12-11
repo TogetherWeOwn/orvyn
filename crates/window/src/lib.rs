@@ -1,5 +1,3 @@
-//! Bounded write-back cache for a decoder's logical history window.
-
 use std::{borrow::Cow, io, sync::Arc};
 
 mod history;
@@ -12,9 +10,7 @@ pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WINDOW_BYTES: usize = 1024 * 1024 * 1024;
 const CACHE_PAGES: usize = 4;
 pub const CACHE_BYTES: usize = CACHE_PAGES * PAGE_BYTES;
-// History deferred before one batched fragment read.
 const BATCH_BYTES: usize = 2 * PAGE_BYTES;
-// Pages a batch can write when it starts inside a page.
 const BATCH_PAGES: usize = BATCH_BYTES / PAGE_BYTES + 1;
 
 /// A fresh store belongs to exactly one decoder window.
@@ -70,7 +66,6 @@ pub type WindowFactory = Arc<dyn Fn(usize) -> io::Result<PagedWindow> + Send + S
 enum Source {
     Resident,
     Cached,
-    // Resident now but possibly evicted while the batch is applied.
     Copy,
     Fetch,
 }
@@ -78,12 +73,7 @@ enum Source {
 struct Page {
     index: usize,
     dirty: bool,
-    // Bytes from `fresh` to the end still live only in the store. The decoder
-    // writes history sequentially, so a page it wraps into need not be read
-    // until something asks for its older tail.
     fresh: usize,
-    // Batched history copied fragments from this resident page, so a later
-    // write must invalidate them.
     shared: bool,
     bytes: Vec<u8>,
 }
@@ -97,7 +87,6 @@ impl Page {
 pub struct PagedWindow {
     len: usize,
     store: Box<dyn PageStore>,
-    // The most recently accessed page stays at index zero.
     cache: Vec<Page>,
     resident: Vec<Option<usize>>,
     capacity: usize,
@@ -177,8 +166,6 @@ impl PagedWindow {
         Ok(())
     }
 
-    /// Make `index` the active page with `start..end` readable, or writable
-    /// when `write` is set.
     fn load_range(
         &mut self,
         index: usize,
@@ -216,9 +203,6 @@ impl PagedWindow {
         } else {
             None
         };
-        // Cached fragments describe the page as it was last spilled. Once it
-        // is resident again it can change. A partial page keeps them for its
-        // stored tail until the head reaches the end or the tail is read.
         if let Some(page) = queued {
             self.invalidate(index);
             self.insert(page);
@@ -230,8 +214,6 @@ impl PagedWindow {
             bytes.fill(0);
             bytes
         } else if write && start == 0 {
-            // The tail is read from the store only if older history is needed
-            // before the decoder overwrites it.
             fresh = end;
             spare.unwrap_or_else(|| vec![0; PAGE_BYTES])
         } else {
@@ -260,20 +242,17 @@ impl PagedWindow {
         }
     }
 
-    /// Read the stored tail of a partially rewritten page.
     fn complete(&mut self, position: usize) -> io::Result<()> {
         let page = &mut self.cache[position];
         if page.fresh == PAGE_BYTES {
             return Ok(());
         }
         merge_tail(&mut *self.store, page)?;
-        // Fragments read while the page was partial may predate its new head.
         let index = page.index;
         self.invalidate(index);
         Ok(())
     }
 
-    /// Invalidate fragments copied from the active page before it changes.
     fn modify(&mut self) {
         let page = &mut self.cache[0];
         if std::mem::take(&mut page.shared) {
@@ -282,7 +261,6 @@ impl PagedWindow {
         }
     }
 
-    /// Extend the rewritten prefix of the active page.
     fn grow(&mut self, end: usize) {
         let page = &mut self.cache[0];
         if end <= page.fresh {
@@ -291,7 +269,6 @@ impl PagedWindow {
         let completed = page.fresh < PAGE_BYTES && end == PAGE_BYTES;
         page.fresh = end;
         if completed {
-            // Fragments read from the store for the old tail are now stale.
             let index = page.index;
             self.invalidate(index);
         }
@@ -526,9 +503,6 @@ impl PagedWindow {
         }
     }
 
-    /// Copy a match from a different page straight into the active page.
-    /// Only use a single contiguous source region here. The general copy
-    /// handles matches spanning pages, fragments or an unhydrated tail.
     fn copy_from_history(&mut self, source: usize, dest: usize, len: usize) -> bool {
         let Some((active, rest)) = self.cache.split_first_mut() else {
             return false;
@@ -574,8 +548,6 @@ impl PagedWindow {
         true
     }
 
-    /// Apply matches entirely inside the active page without a temporary
-    /// buffer or a cache lookup for each half of the copy.
     fn copy_hot(&mut self, source: usize, dest: usize, len: usize) -> bool {
         let Some(page) = self.cache.first_mut() else {
             return false;
@@ -660,9 +632,6 @@ impl PagedWindow {
         }
 
         let history = self.history.as_ref().expect("batched history");
-        // Every fragment this copy adds ends up either read or pinned. Keep
-        // their sum within one request, because copying a resident fragment
-        // can recycle the cache slot of one counted as cached.
         if history.queued_count() + fragments.len() > MAX_FRAGMENTS {
             let added = fragments
                 .clone()
@@ -691,7 +660,6 @@ impl PagedWindow {
                 Source::Fetch => {
                     history.queue_read(index);
                 }
-                // A later fetch in this batch must not recycle its slot.
                 Source::Cached => {
                     history.pin(index);
                 }
@@ -720,9 +688,6 @@ impl PagedWindow {
             .push(Operation::Copy { source, dest, len });
     }
 
-    /// Where a deferred copy will find a fragment when the batch is applied.
-    /// Applying a batch loads at most `BATCH_PAGES` pages, so it can evict
-    /// that many least recently used pages and the queued spill.
     fn source(&self, index: usize) -> Source {
         let page = index * FRAGMENT_BYTES / PAGE_BYTES;
         let within = index * FRAGMENT_BYTES % PAGE_BYTES;
@@ -744,7 +709,6 @@ impl PagedWindow {
         } else if self.written[page] {
             Source::Fetch
         } else {
-            // Never-written history reads as zeroes.
             Source::Resident
         }
     }
@@ -862,7 +826,6 @@ impl PagedWindow {
                 done += count;
                 continue;
             }
-            // Fetch the rest of a cold read in the same request.
             let last = (offset + out.len()).div_ceil(FRAGMENT_BYTES);
             let indices: Vec<_> = std::iter::once(index)
                 .chain(
@@ -900,8 +863,6 @@ fn short_page() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "short dictionary page")
 }
 
-/// Fill the stored tail of a partially rewritten page, copying whichever of
-/// the new head or the stored tail is smaller.
 fn merge_tail(store: &mut dyn PageStore, page: &mut Page) -> io::Result<()> {
     let mut stored = store.read_owned(page.index, None)?;
     if stored.len() != PAGE_BYTES {
@@ -1058,14 +1019,12 @@ mod tests {
                 window = window.with_batched_history();
             }
             lap(&mut window, pages, 1);
-            // The second lap overwrites each page from its start.
             window.write(0, b"new");
             window.write(3, b"er");
             assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
             let mut head = [0; 6];
             window.read(0, &mut head);
             assert_eq!(&head, b"newer\x01");
-            // A match from the old tail still sees the previous lap.
             window.copy_forward(PAGE_BYTES - 2, 5, 2);
             assert_eq!(window.byte(5), 1);
             assert_eq!(window.byte(PAGE_BYTES - 1), 1);
@@ -1093,9 +1052,6 @@ mod tests {
             .with_batched_history();
         lap(&mut window, pages, 0);
         let before = batches.load(Ordering::Relaxed);
-        // Copy from every page while writing two more pages of history, so
-        // applying the batch evicts the least recently used page and spills
-        // the queued page.
         let mut dest = 0;
         for source in 0..pages {
             window.copy_forward(source * PAGE_BYTES + 7, dest, 1);
@@ -1111,8 +1067,6 @@ mod tests {
         assert!(window.status().is_ok());
     }
 
-    /// Replays a decoder's sequential history writes and long matches against
-    /// a flat buffer over several laps of a small window.
     #[test]
     fn batched_history_matches_a_flat_window() {
         let pages = CACHE_PAGES * 2 + 3;
@@ -1168,7 +1122,6 @@ mod tests {
                 if next(512) == 0 {
                     window.checkpoint().unwrap();
                 }
-                // Rewrite older history too, which a decoder never does.
                 if next(32) == 0 {
                     let at = next(total.min(len));
                     let byte = next(256) as u8;
@@ -1196,9 +1149,6 @@ mod tests {
             .with_batched_history();
         lap(&mut window, pages, 1);
         window.checkpoint().unwrap();
-        // Queue a write that wraps into page 0, then a match from the old
-        // tail of page 0.
-        // A match from another resident page starts the batch.
         window.copy_forward(len - 3 * PAGE_BYTES, len - 16, 8);
         window.write(len - 8, &[7; 8]);
         window.write(0, &[9; 8]);
@@ -1238,7 +1188,6 @@ mod tests {
             .with_batched_history();
         lap(&mut window, CACHE_PAGES, 1);
         window.checkpoint().unwrap();
-        // The batch copies a fragment from the least recently used page.
         let dest = (CACHE_PAGES - 1) * PAGE_BYTES + 12;
         window.copy_forward(7, dest, 1);
         assert_eq!(window.byte(dest), 1);
@@ -1288,7 +1237,6 @@ mod tests {
         window.fill(PAGE_BYTES, PAGE_BYTES, 0);
         assert_eq!(window.history.as_ref().unwrap().queued_count(), 1);
 
-        // The next copy flushes the existing batch and the backend read fails.
         window.copy_forward(0, PAGE_BYTES, PAGE_BYTES);
         assert_eq!(window.status().unwrap_err().to_string(), "page lost");
         assert!(!window.history.as_ref().unwrap().queued(0));

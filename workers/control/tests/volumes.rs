@@ -61,7 +61,6 @@ fn overlap_routes(names: &[&str]) -> ((bool, usize), (bool, usize)) {
             .inspect(|_| marked += 1),
         is_parity,
     );
-    // At most one membership read per file after marking the volume indices.
     ((previous, previous_visits), (current, marked + names.len()))
 }
 
@@ -102,7 +101,6 @@ fn overlap_membership_preserves_fallbacks() {
             &["fixture.part2.rar", "fixture.part1.rar", "other.rar"],
             false,
         ),
-        // A missing part with no NZB entry remains a runtime fallback.
         (
             &["fixture.part3.rar", "fixture.part1.rar", "fixture.par2"],
             true,
@@ -143,10 +141,8 @@ fn orders_volumes_across_case_and_naming_schemes() {
 #[test]
 fn reports_groups_where_two_files_claim_one_volume() {
     for names in [
-        // Names that differ only in case.
         &["Pack.part01.rar", "pack.part01.rar", "pack.part02.rar"][..],
         &["Pack.zip", "pack.zip"],
-        // Two names for the first volume.
         &["pack.7z", "pack.7z.000", "pack.7z.001"],
         &["pack.part1.rar", "pack.r00"],
         &["pack.part01.rar", "pack.part001.rar"],
@@ -176,8 +172,6 @@ fn ambiguous_group_does_not_affect_other_archives() {
 
 #[test]
 fn prefixes_avoid_ambiguous_files() {
-    // Nested extraction publishes ambiguous files under their own names, so an archive
-    // whose prefix matches one of them extracts elsewhere.
     let grouped = group(&["x.rar", "X.rar", "x.rar.part1.rar", "x.rar.part2.rar"]);
     assert_eq!(
         grouped.groups,
@@ -209,7 +203,6 @@ fn direct_hints_keep_positions_without_index_strings() {
     .collect::<Vec<_>>();
     assert_eq!(names.len(), 512);
 
-    // The old planner grouped owned names with the index encoded in the artifact scope.
     let mut encodes = 0;
     let mut parses = 0;
     let old_hints = names
@@ -256,7 +249,6 @@ fn direct_hints_keep_positions_without_index_strings() {
         ["zulu", "alpha", "archive-2-rar_", "bulk"]
     );
 
-    // The downloader starts Zulu first, but the other small sets finish first.
     let order = [0, 5, 1, 2, 6, 8, 3, 4, 7]
         .into_iter()
         .chain(9..512)

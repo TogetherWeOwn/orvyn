@@ -234,7 +234,6 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     let media_client = method == Method::Get && path == "/api/media-client";
     let role = access.role();
     let required = permissions::required(method.clone(), path, &params);
-    // Queue and history listings read the page in the credential batch.
     let page_read = match (
         path,
         &method,
@@ -266,7 +265,6 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
                 page_snapshot = Some((query, history, results));
                 (keys, None)
             }
-            // An error in the page read must not take precedence over a 401 or 403.
             Err(_) => (route_io(Binding::D1, Keys::load(env, &db)).await?, None),
         }
     } else {
@@ -373,7 +371,6 @@ pub fn route_label(env: &Env, req: &Request) -> String {
     };
     let mount = base_path(env).unwrap_or_default();
     let path = url.path()[mounted_base(url.path(), &mount).len()..].trim_end_matches('/');
-    // Match dispatch, where the last `mode` parameter wins.
     let mode = (path == "/api")
         .then(|| url.query_pairs().filter(|(key, _)| key == "mode").last())
         .flatten()
@@ -1812,7 +1809,6 @@ async fn handle_jobs(env: &Env, value: &str, change: JobChange) -> Result<Option
     if let Some(handled) = coordinator::job_batch(env, &ids, &change).await? {
         return Ok(Some(handled));
     }
-    // A coordinator still on the previous deployment takes one command per ID.
     Ok(Some(
         handle_job_ids(env, ids, |id| change.command(id)).await?,
     ))
@@ -2340,9 +2336,6 @@ fn queue_fields(
 
 async fn compatible_status(env: &Env, db: &Db) -> Result<Response> {
     let filters = JobFilters::default();
-    // The quota window comes from the saved configuration. Query it with the
-    // last decoded settings in the same round as the sealed read, and repeat
-    // it only if the decoded settings change the window.
     let guess = config::last_decoded("live").unwrap_or_default();
     let (sealed, stats, controls, mut quota, counters) = futures_util::try_join!(
         config::sealed_current(db),
@@ -2784,8 +2777,6 @@ async fn register_single_index(
                 }
                 Err(error) => return error.response(),
             };
-        // A single upload can reuse the auth batch's settings. If they changed before
-        // admission, validate against a fresh snapshot just as for a separate lookup.
         settings = config::decode(env, current.clone())?;
         sealed = current;
         refresh_if_stale = false;
@@ -2794,12 +2785,10 @@ async fn register_single_index(
         Ok((added, store)) => (Ok(added), store),
         Err(error) => (Err(error), None),
     };
-    // A job committed before an admission error still needs to be dispatched.
     let woken = match context {
         Some(context) => {
             if let Some(store) = store {
                 let env = env.clone();
-                // The queue starts the job once its index is stored.
                 context.wait_until(observability::capture(async move {
                     store.finish(&env).await;
                     wake_queue(&env, "/api?mode=addfile").await;

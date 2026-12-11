@@ -1,12 +1,3 @@
-"""One end-to-end proof run against a deployed target.
-
-preflight -> fixture publish -> submit -> SHA-256 readback -> history and file removal
--> staging/journal cleanup audit. The run pauses ordinary dispatch and submits fixtures
-at Force priority, so real jobs never start with the fixture provider. Every mutation is
-journaled in ``state.json`` before it is made; ``restore`` (and ``recover`` after a
-crash) undoes exactly what the journal records and nothing else.
-"""
-
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import copy
@@ -63,7 +54,6 @@ def wait(probe, timeout, interval=5):
 
 
 def phases(audit):
-    """Seconds spent in each phase, oldest first, from the job audit trail."""
     events = sorted((event for event in audit if isinstance(event.get("at"), int)), key=lambda e: e["at"])
     out = []
     for current, following in zip(events, events[1:] + [None], strict=True):
@@ -73,7 +63,6 @@ def phases(audit):
 
 
 def owned(settings):
-    """The settings fields a proof run changes, in a comparable form."""
     return {
         "servers": {f"{s['host']}:{s['port']}": bool(s.get("enabled")) for s in settings["servers"]},
         "reject_duplicates": settings.get("reject_duplicates"),
@@ -84,7 +73,6 @@ def owned(settings):
 
 
 def restore_owned(config, baseline, fixture):
-    """Put back only what the run changed; keep anything else edited meanwhile."""
     config["servers"] = [s for s in config["servers"] if f"{s['host']}:{s['port']}" != fixture]
     for server in config["servers"]:
         key = f"{server['host']}:{server['port']}"
@@ -104,7 +92,6 @@ def owned_restored(settings, baseline, fixture):
 
 
 def read_recovery_journal(directory):
-    """Check the run directory and journal on the descriptors used to read state."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     path = directory / "state.json"
     with ExitStack() as stack:
@@ -141,7 +128,6 @@ class Run:
         for label, job in self.state["jobs"].items():
             self.receipt["jobs"].setdefault(label, {"id": job})
 
-    # -- bookkeeping -----------------------------------------------------------------
     @property
     def jobs(self):
         return self.state["jobs"]
@@ -166,14 +152,12 @@ class Run:
         return found[0] if found else None
 
     def tagged_jobs(self):
-        """Every job whose name carries this run's tag, including ones whose submit response was lost."""
         check(TAG.fullmatch(self.tag), "restore", "invalid run tag")
         rows = self.cloud.sql(self.database, "SELECT id, name FROM jobs WHERE substr(name, 1, ?) = ?",
                               len(self.tag) + 1, self.tag + "-")
         return {row["name"]: row["id"] for row in rows if JOB.fullmatch(row["id"])}
 
     def output_root(self, job, output):
-        """The job-specific prefix under the completed path, or None if output is not job-owned."""
         base = self.state.get("completed_path", "").rstrip("/") + "/"
         if not output or not output.startswith(base):
             return None
@@ -185,12 +169,10 @@ class Run:
         return rows[0] if rows else {"paused": 0, "pause_until": None}
 
     def held(self):
-        """Ordinary dispatch is stopped until an operator resumes it (no timed pause)."""
         control = self.queue_control()
         return bool(control["paused"]) and control["pause_until"] is None
 
     def foreign_dispatch(self):
-        """Jobs that are not ours but started while the fixture provider was configured."""
         if "window_start_ms" not in self.state:
             return []
         ours = list(self.jobs.values()) or [""]
@@ -201,7 +183,6 @@ class Run:
         return [row["id"] for row in rows]
 
     def guard(self, step):
-        """The fixture window stays closed: dispatch held and no other job started."""
         foreign = self.foreign_dispatch()
         check(not foreign, step, f"other jobs started during the proof window: {foreign}")
         check(self.held(), step, "ordinary dispatch resumed during the proof window")
@@ -210,7 +191,6 @@ class Run:
         rows = self.cloud.sql(self.database, "SELECT object_key FROM completed_objects WHERE job_id = ?", job)
         return [row["object_key"] for row in rows]
 
-    # -- steps -----------------------------------------------------------------------
     def lock(self, stack):
         path = self.operator["targets"][self.target.name]["lock"]
         handle = stack.enter_context(open(path, "a"))
@@ -221,7 +201,6 @@ class Run:
         self.step("lock", path=path)
 
     def identity(self, step):
-        """The URL, control Worker and database all belong to the journaled deployment."""
         host = urllib.parse.urlsplit(self.target.url).hostname
         check(self.state["control"] == self.deployment.control and self.state["database"] == self.database
               and self.state["host"] == host, step, "the configured target no longer matches the run journal")
@@ -243,13 +222,11 @@ class Run:
         return out
 
     def unsafe(self, settings):
-        """Settings under which fixture jobs could touch real data; checked on every revision used."""
         problems = []
         if settings["destination"]["kind"] != "r2":
             problems.append(f"destination is {settings['destination']['kind']}, readback needs r2")
         if active := [key for key in INTEGRATIONS if settings.get(key)]:
             problems.append(f"fixture jobs would trigger configured {', '.join(active)}")
-        # Fixture rows would evict real history or count against a transfer quota.
         if settings.get("history_max_entries"):
             problems.append("history retention limit is set")
         if settings.get("monthly_quota_bytes"):
@@ -295,7 +272,6 @@ class Run:
                                      for label, m in self.manifests.items()}, articles=len(self.items))
 
     def hold_queue(self):
-        """Stop ordinary dispatch; Force-priority fixtures still run."""
         if self.held():
             self.journal(paused_by_run=False)
         else:
@@ -318,7 +294,6 @@ class Run:
         def edit(config):
             problems = self.unsafe(config)
             check(not problems, "configure", "; ".join(problems))
-            # Journal the exact revision being changed, so restore covers anything added before it.
             self.baseline = copy.deepcopy(config)
             self.journal(baseline=owned(config), settings_intent=True, fixture_provider=fixture)
             for provider in config["servers"]:
@@ -336,7 +311,6 @@ class Run:
             self.target.save_settings(edit)
         except HttpError as error:
             if 400 <= error.status < 500:
-                # A definite rejection (for example a revision conflict) changed nothing.
                 self.journal(settings_intent=False)
             raise
         self.journal(settings_applied=True, settings_intent=False)
@@ -369,7 +343,6 @@ class Run:
                 return row if row and row["state"] in TERMINAL and not row["cleanup"] else None
             row = wait(done, remaining, interval=10)
             entry["audit"] = phases(self.target.audit(job))
-            # The stage receipt is removed with history, so keep it with the proof.
             try:
                 entry["stage_receipt"] = self.target.json(f"/api/receipts/{job}")
             except Exception as error:  # noqa: BLE001 - measurement is best effort
@@ -418,7 +391,6 @@ class Run:
         self.step("readback", matched=total, expected=total)
 
     def delete_history(self, job, row, root):
-        """Remove the history entry; delete files only when every journaled key is job-owned."""
         keys = self.published_keys(job)
         observed = self.state.setdefault("observed_keys", {})
         self.journal(observed_keys={**observed, job: sorted(set(observed.get(job, [])) | set(keys))})
@@ -441,13 +413,10 @@ class Run:
         self.step("remove", jobs=len(self.jobs))
 
     def leftovers(self, s3, label, job, prefix):
-        """Every job-owned namespace and journal, plus the terminal row flags."""
         staging, completed = self.deployment.staging_bucket, self.deployment.completed_bucket
         found = {}
         scopes = [(staging, f"_staging/{job}-"), (staging, f"_indexes/{job}.nzb"), (staging, f"_indexes/grab/{job}/"),
                   (completed, f"failed/{job}/"), (completed, f"/failed/{job}/")]
-        # Output folders are named after the submission, so the unique run tag finds them even
-        # when the journaled prefix was lost.
         scopes += [(completed, f"{folder}{self.tag}-{label}-{job}/") for folder in s3.folders(completed)]
         if prefix:
             scopes.append((completed, prefix))
@@ -481,7 +450,6 @@ class Run:
         self.step("cleanup_audit", clean=not leftovers)
         check(not leftovers, "cleanup_audit", f"leftovers {leftovers}")
 
-    # -- always-run restoration (also used by recover) --------------------------------
     def restore(self, s3):
         errors = self.receipt["cleanup_errors"]
 
@@ -495,7 +463,6 @@ class Run:
 
         if self.state.get("settings_intent") and not self.state.get("settings_applied"):
             def confirm():
-                # The write's response was lost: restore only if the fixture provider actually landed.
                 current, _ = self.target.settings()
                 landed = any(f"{s['host']}:{s['port']}" == self.state["fixture_provider"] for s in current["servers"])
                 self.journal(settings_applied=landed, settings_intent=False)
@@ -513,7 +480,6 @@ class Run:
             attempt("settings", settings)
 
         def reconcile():
-            # A submit whose response was lost can still land; keep looking until it shows up.
             for _ in range(12):
                 for name, job in self.tagged_jobs().items():
                     label = name.removeprefix(self.tag + "-").removesuffix(".nzb")
@@ -538,7 +504,6 @@ class Run:
                     if row and row["finished"] is not None and not row["cleanup"]:
                         return row
                     if row and row["state"] not in TERMINAL:
-                        # Cancel only unfinished work; a completed job still cleaning up keeps its history.
                         self.target.mode("queue", "POST", name="delete", value=job)
                     return None
                 row = self.row(job)
@@ -581,7 +546,6 @@ class Run:
                             raise RuntimeError("rows remain")
                 attempt(f"provider counters {table}", counters)
         for job in self.jobs.values():
-            # Removed proof jobs stay completed; take them out of transfer-quota accounting.
             attempt(f"quota {job}", lambda job=job: self.cloud.sql(
                 self.database, """UPDATE jobs SET quota_epoch = -1 WHERE id = ? AND substr(name, 1, ?) = ?
                                   AND history_removed = 1""", job, len(self.tag) + 1, self.tag + "-"))
@@ -590,7 +554,6 @@ class Run:
             if s3 is None:
                 errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
                 continue
-            # The pipeline keeps a history copy of the index when completed NZBs are retained.
             attempt(f"history index {job}", lambda job=job: s3.delete(
                 self.deployment.completed_bucket, f"_indexes/{job}.nzb"))
             if "cleanup" not in entry:
@@ -601,7 +564,6 @@ class Run:
                 attempt(f"cleanup audit {job}", audit_job)
         self.step("restore", errors=len(errors))
 
-    # -- driver ----------------------------------------------------------------------
     def execute(self):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
@@ -623,8 +585,6 @@ class Run:
                     self.lock(held)
                 except ProofFailure as error:
                     return self.finish(error, journal=False)
-                # The lock stays held until the final journal write, so a recovery can never
-                # interleave with this run's last state.
                 try:
                     with ExitStack() as stack:
                         self.journal()
@@ -657,7 +617,6 @@ class Run:
                         except (Exception, KeyboardInterrupt, Interrupted) as error:
                             failure = ProofFailure(current, f"{type(error).__name__}: {error}")
                         finally:
-                            # Finish active reads before deleting objects or revoking the grant.
                             stopping = True
                             readers.close()
                             self.receipt["origin"] = lease.stats()
@@ -682,21 +641,17 @@ class Run:
         return self.receipt
 
     def recover(self):
-        """Undo a crashed run from its journal. The journal and lease are read under the lock."""
         with ExitStack() as stack:
             try:
                 self.lock(stack)
                 self.load(read_recovery_journal(self.directory))
                 self.identity("recover")
             except ProofFailure as error:
-                # Another process owns this run, or the target changed: leave its journal alone.
                 return self.finish(error, journal=False)
             errors = self.receipt["cleanup_errors"]
             try:
                 lease = origin.Lease(self.cloud, self.operator["origin"], self.directory)
             except (OSError, ValueError) as error:
-                # An untrusted lease journal blocks only the origin cleanup; settings, queue, jobs
-                # and grants come from the run's own journal and are still restored.
                 lease = None
                 errors.append(redact(f"origin lease: {type(error).__name__}: {error}"))
             grant = f"proof {self.tag}"

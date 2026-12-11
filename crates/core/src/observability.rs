@@ -1,5 +1,3 @@
-//! Correlation IDs and an allowlisted Workers Logs event schema.
-
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -61,7 +59,6 @@ impl Reference {
         Self(value)
     }
 
-    /// Encodes the reference alongside a failure in the existing job history field.
     pub fn failure(&self, message: &str) -> String {
         format!("[{}] {message}", self.as_str())
     }

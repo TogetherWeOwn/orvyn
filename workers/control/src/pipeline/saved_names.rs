@@ -1,14 +1,7 @@
-/// An output file identified by where it was staged.
 pub(super) trait Staged {
-    /// Staging scope, staged object key and size.
     fn identity(&self) -> (&str, &str, u64);
 }
 
-/// A retried publication continues the plan its first attempt saved, so files it already
-/// published keep their names even if a rename since then would derive others. The saved
-/// plan applies only when every file in it is still staged for this job. It was validated
-/// for paths and collisions when it was saved.
-/// Inline publication has at most three staged files, so scan them without allocating.
 pub(super) fn covered<T: Staged>(staged: &[T], saved: &[T]) -> bool {
     !saved.is_empty()
         && saved.iter().all(|planned| {
@@ -45,7 +38,6 @@ mod tests {
     fn a_plan_over_the_staged_files_is_continued() {
         let staged = [file("a", 10), file("b", 5), file("c", 1)];
         assert!(covered(&staged, &[file("b", 5), file("a", 10)]));
-        // Cleanup or the collision policy may have dropped a staged file from the plan.
         assert!(covered(&staged, &[file("c", 1)]));
     }
 

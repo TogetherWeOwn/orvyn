@@ -1,7 +1,8 @@
 #![cfg(target_arch = "wasm32")]
-// The Control, archive and Articles modules share configuration, storage and
-// protocol types. Each Wasm link retains code reachable from its own exports.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "the control, archive and articles builds each use a subset of the shared modules"
+)]
 
 mod archive_client;
 #[cfg(feature = "archive-worker")]
@@ -146,7 +147,6 @@ async fn scheduled(event: worker::ScheduledEvent, env: Env, _: worker::ScheduleC
         maintenance(&env, event.schedule() as u64),
     )
     .await;
-    // Keep an Analytics Engine write failure out of the tick's observation.
     for &task in &failed {
         analytics::record_failure(&env, task, 500);
     }
@@ -162,22 +162,17 @@ async fn maintenance(env: &Env, scheduled_at: u64) -> Vec<&'static str> {
         failed.push("queue_wake");
     }
     let Ok(db) = db::Db::new(env) else {
-        // Both prunes and the sweep's ownership checks depend on this binding.
         failed.push("d1_binding");
         return failed;
     };
     let diagnostic_cutoff = diagnostics::retention_cutoff();
     let notification_cutoff = notifications::events::retention_cutoff();
-    // Both ranges are indexed. If the read fails, let the original deletes
-    // determine which tasks failed and keep the two prunes independent.
     let due = retention_due(&db, diagnostic_cutoff, notification_cutoff).await;
     if due.as_ref().is_none_or(|due| due.diagnostics_due != 0)
         && diagnostics::prune(&db, diagnostic_cutoff).await.is_err()
     {
         failed.push("diagnostics_prune");
     }
-    // Warning dismissals have no expiry index. Scan them on the first
-    // scheduled quarter of each hour while keeping notification expiry prompt.
     let warnings_due = (scheduled_at / (15 * 60 * 1000)).is_multiple_of(4);
     if notifications::events::prune(
         &db,

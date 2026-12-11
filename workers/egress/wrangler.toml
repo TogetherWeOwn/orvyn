@@ -5,7 +5,6 @@ workers_dev = false
 preview_urls = false
 routes = []
 
-# The loader's isolated transport receives opaque HTTP requests by RPC.
 [[worker_loaders]]
 binding = "TRANSPORT"
 

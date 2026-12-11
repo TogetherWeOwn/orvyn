@@ -21,9 +21,7 @@ pub(crate) enum Event {
     ReadAhead(ReadRange, ReadRange, Reply<(Vec<u8>, Option<Vec<u8>>)>),
     ReadPage(u32, usize, Reply<Vec<u8>>),
     ReadFragments(u32, Vec<usize>, Reply<Vec<Vec<u8>>>),
-    /// Replies with the written buffer for reuse.
     WritePage(u32, usize, Vec<u8>, Reply<Vec<u8>>),
-    /// Replies with the second buffer for reuse.
     WritePagePair(u32, [(usize, Vec<u8>); 2], Reply<Vec<u8>>),
     ReleaseWindow(u32),
     Rar5Catalog(Option<crate::Rar5Member>),
@@ -113,7 +111,6 @@ mod platform {
         fn wait_for_archive_io(promise: &Promise) -> JsValue;
     }
 
-    // The task is taken synchronously on entry, before the first suspension.
     thread_local! {
         static TASK: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
     }

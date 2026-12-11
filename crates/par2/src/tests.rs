@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests drive stores directly")]
+
 use std::cell::Cell;
 
 use futures_util::stream;
@@ -33,7 +35,6 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
         let set = RecoverySet::read(&index_ranges, &volumes, &cancel)
             .await
             .unwrap();
-        // The small Main-first index and the recovery volume each need one GET.
         assert_eq!(index_ranges.reads.get(), 2);
         assert_eq!(set.block_size(), 8);
         assert_eq!(set.recovery_slices(), 3);
@@ -109,11 +110,6 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
         let [fixed_alpha, fixed_beta] = fixed.as_slice() else {
             panic!("expected both repaired files");
         };
-        // All three missing blocks share one read of each of two intact
-        // blocks and three parity blocks. Assembly then reads alpha's two
-        // intact blocks around its rebuilt one, and beta's adjacent rebuilt
-        // blocks as one range. Each file's digest reads the same ranges
-        // beside the copies.
         assert_eq!(ranges.reads.get(), 5 + 4 + 4);
         assert_eq!(
             storage.get(fixed_alpha.key()).unwrap(),
@@ -250,8 +246,6 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 short_at: Some(MAX_RANGE_BYTES as u64),
                 cancel_on_read: None,
             };
-            // The Main and file metadata were validated before the short range.
-            // Recovery slices from that volume must still be discarded.
             let set = RecoverySet::read(&ranges, &volumes, &cancel).await.unwrap();
             assert_eq!(set.files().len(), 2);
             assert!(set.recovery.is_empty());
@@ -293,8 +287,6 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 .await?;
             storage.delete(unreadable.key()).await?;
 
-            // The first recovery header straddles a range boundary. A second
-            // recovery header declares a bad length and the third is truncated.
             let mut damaged = vec![0; nzb_storage::MAX_RANGE_BYTES - 3];
             let start = damaged.len();
             damaged.extend_from_slice(&PARITY[..952]);
@@ -439,9 +431,6 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
                 .unwrap();
             assert_eq!(storage.get(output[0].key()).unwrap(), first);
             assert_eq!(storage.get(output[1].key()).unwrap(), second);
-            // Each block spans six 192 KiB stripes with two parity reads
-            // each. Assembly then reads each file's six interleaved stripes,
-            // and each file's digest reads them again beside the copies.
             assert_eq!(ranges.reads.get(), 6 * 2 + 2 * 6 + 2 * 6);
             Ok(())
         },
@@ -449,8 +438,6 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
     .unwrap();
 }
 
-// Two one-block files with consecutive recovery rows. Row zero XORs the
-// blocks, and row one applies the first two PAR2 field bases (2 and 4).
 fn two_file_parity(block_size: usize, first: &[u8], second: &[u8]) -> Vec<u8> {
     parity(block_size, &[(b"one!", first), (b"two!", second)], 2)
 }
@@ -470,7 +457,6 @@ fn gf_mul(a: u16, b: u16) -> u16 {
     product as u16
 }
 
-/// A PAR2 index for `files` with recovery rows `0..rows` over all blocks.
 fn parity(block_size: usize, files: &[(&[u8; 4], &[u8])], rows: u32) -> Vec<u8> {
     use md5::{Digest as _, Md5};
 
@@ -575,14 +561,12 @@ fn multi_part_repair_copies_intact_and_rebuilt_ranges_in_order() {
     .unwrap();
 }
 
-/// Repairs through the inline executor. `tamper` uploads every part with
-/// its first byte flipped, `quiet` copies report no checksum, and `legacy`
-/// hashes like a service that ignores spans.
 struct Copier<'a> {
     storage: &'a support::Memory,
     tamper: bool,
     quiet: bool,
     legacy: bool,
+    failing_hash: bool,
 }
 
 impl VerificationExecutor for Copier<'_> {
@@ -591,6 +575,11 @@ impl VerificationExecutor for Copier<'_> {
         job: VerificationJob,
         cancel: &CancellationToken,
     ) -> Result<VerificationReply> {
+        if let (true, VerificationJob::Hash { spans, .. }) = (self.failing_hash, &job) {
+            if !spans.is_empty() {
+                return Err(Error::Worker("source hash failed".into()));
+            }
+        }
         HashHops {
             storage: self.storage,
             legacy: self.legacy,
@@ -644,15 +633,16 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
     let index = parity(block_size, &[(b"big!", &original)], 2);
     let mut damaged = original.clone();
     damaged[3 * block_size + 5] ^= 0x10;
-    // A short source makes a service that ignores spans read past its end.
     damaged.truncate(damaged.len() - 1);
-    for (tamper, quiet, legacy) in [
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (tamper, quiet, legacy, failing_hash) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
     ] {
         let storage = support::Memory::default();
         let cancel = CancellationToken::new();
@@ -681,6 +671,7 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
                     tamper,
                     quiet,
                     legacy,
+                    failing_hash,
                 };
                 let repaired = verified
                     .repair_plan(&storage, &cancel)
@@ -692,14 +683,14 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
             },
         ))
         .unwrap();
+        let case =
+            format!("tamper={tamper} quiet={quiet} legacy={legacy} failing_hash={failing_hash}");
         if tamper {
-            assert!(
-                matches!(result, Err(Error::RepairChecksum)),
-                "tamper={tamper} quiet={quiet} legacy={legacy}"
-            );
+            assert!(matches!(result, Err(Error::RepairChecksum)), "{case}");
         } else {
-            assert!(result.unwrap(), "quiet={quiet} legacy={legacy}");
+            assert!(result.unwrap(), "{case}");
         }
+        assert_eq!(storage.pending(), (0, 0), "{case}");
     }
 }
 
@@ -722,23 +713,16 @@ fn described(id: u8, md5: u8, name: &str) -> File {
 fn file_names_describe_one_file_across_sets() {
     let mut names = FileNames::default();
     assert!(names.claim(&[named(1, "a.bin"), named(2, "b.bin")]));
-    // Another set describing the same file is fine.
     assert!(names.claim(&[named(1, "a.bin")]));
-    // A different file under a claimed name, in a later set or the same one.
     assert!(!names.claim(&[named(3, "a.bin")]));
     assert!(!FileNames::default().claim(&[named(1, "x"), named(2, "x")]));
-    // The same ID with other contents past the first 16 KiB.
     let mut names = FileNames::default();
     assert!(names.claim(&[described(1, 1, "a.bin")]));
     assert!(!names.claim(&[described(1, 2, "a.bin")]));
-    // Distinct files that differ only in case keep distinct outputs.
     let mut names = FileNames::default();
     assert!(names.claim(&[described(1, 1, "Notes.txt"), described(2, 2, "notes.txt")]));
 }
 
-/// `index` with one file's whole-file MD5 replaced. Its file ID, set ID and
-/// slice checksums are unchanged: the ID covers only the name, length and
-/// first 16 KiB.
 fn with_file_md5(index: &[u8], name: &[u8], md5: [u8; 16]) -> Vec<u8> {
     use md5::{Digest as _, Md5};
 
@@ -762,7 +746,6 @@ fn with_file_md5(index: &[u8], name: &[u8], md5: [u8; 16]) -> Vec<u8> {
     index
 }
 
-/// Fails every part copy and counts hash hops that ran on after one failed.
 struct FailingCopier<'a> {
     storage: &'a support::Memory,
     failed: Cell<bool>,
@@ -775,7 +758,6 @@ impl VerificationExecutor for FailingCopier<'_> {
         job: VerificationJob,
         cancel: &CancellationToken,
     ) -> Result<VerificationReply> {
-        // Each hop yields once, so the copies run while it is in flight.
         let mut yielded = false;
         std::future::poll_fn(|context| {
             if std::mem::replace(&mut yielded, true) {
@@ -853,7 +835,6 @@ fn a_failed_copy_stops_the_source_hash() {
     assert!(matches!(result, Err(Error::Invalid("part copy"))));
     assert!(executor.failed.get());
     assert_eq!(executor.late_hops.get(), 0);
-    // The failed upload was aborted and its journal cleared.
     assert_eq!(storage.pending(), (0, 0));
 }
 
@@ -872,7 +853,6 @@ fn append_packet(packets: &mut Vec<u8>, set: &[u8], kind: &[u8; 16], body: &[u8]
     packets.extend(body);
 }
 
-/// Runs verification jobs in-process and counts whole-file hash requests.
 struct InlineVerifier<'a> {
     storage: &'a support::Memory,
     hashes: Cell<usize>,
@@ -945,7 +925,6 @@ fn parallel_verification_matches_local_verification() {
     .unwrap();
 }
 
-/// Runs verification jobs in-process and counts every request.
 struct CountingVerifier<'a> {
     storage: &'a support::Memory,
     jobs: Cell<usize>,
@@ -999,7 +978,6 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
                 .await
                 .unwrap();
             assert!(executor.jobs.get() > 0);
-            // Results cross a Workflow step as JSON.
             let checked: Vec<CheckedFile> =
                 serde_json::from_str(&serde_json::to_string(&first.checked()).unwrap()).unwrap();
             executor.jobs.set(0);
@@ -1011,8 +989,6 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
             assert_eq!(again.files()[alpha].complete, complete);
             assert_eq!(again.files()[alpha].blocks, first.files()[alpha].blocks);
 
-            // A result for the same key and length under another PAR2
-            // description is checked again.
             let mut changed = serde_json::to_value(&checked).unwrap();
             for file in changed.as_array_mut().unwrap() {
                 let first = &mut file["description"][0];
@@ -1027,9 +1003,6 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
             assert_eq!(described.files()[alpha].complete, complete);
             executor.jobs.set(0);
 
-            // Another index that differs only in the whole-file MD5 gives
-            // another description, so the same staged object is checked
-            // again and no longer matches.
             let edited = with_file_md5(INDEX, b"alpha.bin", [0x5a; 16]);
             let edited_index = job
                 .stage(&format!("edited-{complete}"), stream::iter([Ok(edited)]))
@@ -1047,7 +1020,6 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
             assert!(!fresh.files()[alpha].complete);
             executor.jobs.set(0);
 
-            // Other staged bytes are checked again.
             let other = set
                 .verify_parallel_reusing(
                     &executor,
@@ -1065,7 +1037,6 @@ fn a_later_pass_reuses_results_only_for_the_same_staged_bytes() {
     .unwrap();
 }
 
-/// Runs verification jobs in-process over a store that counts bytes read.
 struct ReadBytes<'a> {
     storage: &'a support::Memory,
     bytes: Cell<u64>,
@@ -1146,14 +1117,12 @@ fn an_intact_file_is_read_once_and_a_damaged_one_still_plans_repair() {
                 assert_eq!(check.files()[0].complete, local.files()[0].complete);
                 assert_eq!(check.files()[0].blocks, local.files()[0].blocks);
                 if complete {
-                    // The whole-file hash settles every block: one read of the file.
                     assert_eq!(executor.bytes.get(), length as u64);
                     assert_eq!(executor.blocks.get(), 0);
                 } else {
                     assert!(executor.blocks.get() > 0);
                 }
 
-                // A later pass reuses the same results without reading.
                 let checked: Vec<CheckedFile> =
                     serde_json::from_str(&serde_json::to_string(&check.checked()).unwrap())
                         .unwrap();
@@ -1215,10 +1184,8 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
         };
         assert_eq!(digest, <[u8; 16]>::from(Md5::digest(&data)));
         assert_eq!(end, Some(data.len() as u64));
-        // Spans must lay out exactly the hashed range.
         let short = vec![span(head.key(), 0, split), span(tail.key(), 3, 1)];
         assert!(job(short).execute(&storage, &cancel).await.is_err());
-        // An object length past the range bound is refused before any read.
         let implicit = VerificationJob::Hash {
             key: head.key().into(),
             length: 1 << 53,
@@ -1231,7 +1198,6 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
             implicit.execute(&storage, &cancel).await,
             Err(Error::Invalid("verification hash checkpoint"))
         ));
-        // Spans ending at or past the range bound are refused before any read.
         for start in [(1 << 53) - 1, (1 << 53) - (data.len() - split) as u64] {
             let far = vec![
                 span(head.key(), 0, split),
@@ -1247,8 +1213,6 @@ fn whole_file_hash_reads_a_laid_out_file_across_objects() {
     .unwrap();
 }
 
-/// Runs whole-file hash hops in-process. `legacy` answers like a service from
-/// before multi-stripe hops: it ignores the requested length and reports no end.
 struct HashHops<'a> {
     storage: &'a support::Memory,
     legacy: bool,
@@ -1343,9 +1307,6 @@ fn rebuilt_file_rejects_forged_digest(packet: &[u8; 16]) {
     let first = b"one";
     let second = b"two";
     let mut parity = two_file_parity(8, first, second);
-    // Change the first file's slice digest or whole-file digest and re-sign
-    // the packet, so the index stays valid but disagrees with the recovery
-    // data. Both digests follow the 16-byte file ID.
     let kind = parity.windows(16).position(|kind| kind == packet).unwrap();
     let start = kind - 48;
     let length = u64::from_le_bytes(parity[start + 8..start + 16].try_into().unwrap()) as usize;
@@ -1401,7 +1362,6 @@ fn file_digests_decide_completeness_despite_a_stale_slice_checksum() {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
     let mut parity = two_file_parity(8, b"one", b"two");
-    // Re-sign the first IFSC packet with a stale slice digest.
     let kind = parity
         .windows(16)
         .position(|kind| kind == b"PAR 2.0\0IFSC\0\0\0\0")
@@ -1429,8 +1389,6 @@ fn file_digests_decide_completeness_despite_a_stale_slice_checksum() {
             .verify_parallel(&executor, |name| (name == b"one!").then_some(&one), &cancel)
             .await
             .unwrap();
-        // The matching file digests settle the file; its blocks are not
-        // read, so the stale slice digest is never consulted.
         assert_eq!(check.files()[0].blocks, [BlockStatus::Verified]);
         assert!(check.files()[0].complete);
         assert_eq!(executor.hashes.get(), 1);
@@ -1459,7 +1417,6 @@ fn coordinator_copies_parts_with_more_ranges_than_the_service_accepts() {
                 .await?;
             let key = "_staging/ranges/copy";
             let upload = storage.begin(key).await?;
-            // Every other 2-byte range, so none can merge.
             let part = PartJob {
                 key: key.into(),
                 upload_id: upload.clone(),
@@ -1586,7 +1543,6 @@ fn verification_reads_ahead_in_order_across_block_and_chunk_edges() {
     .unwrap();
 }
 
-/// Counts allocations of one watched size on the current thread.
 struct SizeCounter;
 
 thread_local! {
@@ -1631,8 +1587,6 @@ impl RangeStore for Blobs {
 fn stripe_terms_share_one_input_buffer() {
     let length = 64 * 1024;
     let plane_bytes = length / 2;
-    // Full-width inputs, then narrower odd ones that must not see the
-    // previous input's words.
     let widths = [length, length, 4099, length, 1, 30_001, length];
     let factors = [
         [1u16, 2],
@@ -1679,8 +1633,6 @@ fn stripe_terms_share_one_input_buffer() {
     let output = futures_executor::block_on(job.execute(&store, &cancel)).unwrap();
     let (_, planes) = WATCHED.replace(None).unwrap();
 
-    // Two planes per output sum plus one reused input pair, whatever the
-    // number of terms.
     assert_eq!(planes, 2 * 2 + 2);
     let expected: Vec<u8> = expected
         .iter()
@@ -1689,7 +1641,6 @@ fn stripe_terms_share_one_input_buffer() {
     assert_eq!(output, expected);
 }
 
-/// Counts the bytes that range reads return.
 struct ByteCounter<'a> {
     storage: &'a support::Memory,
     bytes: Cell<u64>,
@@ -1711,8 +1662,6 @@ impl RangeStore for ByteCounter<'_> {
 const LARGE_BLOCK: usize = 1024 * 1024;
 const LARGE_ROWS: usize = 8;
 
-/// A three-block file, its one-volume set with eight recovery slices and a
-/// copy of the file with `damaged` of its blocks changed.
 fn large_block_set(damaged: &[usize]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let original: Vec<u8> = (0..3 * LARGE_BLOCK)
         .map(|index| (index * 7 + index / 4099) as u8)
@@ -1725,8 +1674,6 @@ fn large_block_set(damaged: &[usize]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (original, volume, source)
 }
 
-/// Flips a payload byte in recovery slice `row` of a volume that ends with
-/// the `LARGE_ROWS` slices.
 fn damage_slice(volume: &mut [u8], row: usize) {
     let packet = 64 + 4 + LARGE_BLOCK;
     let start = volume.len() - (LARGE_ROWS - row) * packet;
@@ -1750,7 +1697,6 @@ fn large_block_recovery_is_checked_only_when_selected() {
             .await
             .unwrap();
         assert_eq!(set.recovery_slices(), LARGE_ROWS);
-        // Headers and the first small windows, not eight 1 MiB payloads.
         assert!(counter.bytes.get() < 128 * 1024, "{}", counter.bytes.get());
         let verified = set
             .verify(&storage, |_| Some(&source), &cancel)

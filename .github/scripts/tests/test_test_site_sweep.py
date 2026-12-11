@@ -1,5 +1,5 @@
 import datetime as dt, io, contextlib, json, unittest
-import os, runpy
+import importlib.util, os, re, runpy, time
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
@@ -106,7 +106,7 @@ class Force(unittest.TestCase):
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-sonari-cache-kv", "id": "k1"}])
-        rc, out = run(cf, "--apply")  # first sight: marker written, kept
+        rc, out = run(cf, "--apply")
         self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
         cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
         run(cf, "--apply")
@@ -148,9 +148,9 @@ class P(unittest.TestCase):
                     return 200, {"result": {"buckets": [{"name": "b2"}]}, "result_info": {}}
                 return 200, {"result": {"buckets": [{"name": "b1"}]}, "result_info": {"cursor": "c1"}}
             n = int(url.split("page=")[1].split("&")[0])
-            if "d1" in url:  # 150 dbs, no total_pages
+            if "d1" in url:
                 return 200, {"result": [{"name": f"d{i}"} for i in range((n-1)*100, min(n*100, 150))], "result_info": {"total_count": 150}}
-            return 200, {"result": [{"id": "same"}] * 100}  # ignores paging
+            return 200, {"result": [{"id": "same"}] * 100}
         cf = S.Cloudflare("t", "a", http=http)
         self.assertEqual(len(cf.get_all("d1/database")), 150)
         self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
@@ -184,6 +184,31 @@ class SelfTestTransport(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(S, "http", request), patch.object(S, "main", run_sweep), \
              patch("subprocess.run", side_effect=probes), contextlib.redirect_stdout(io.StringIO()):
             runpy.run_path(str(script), run_name="__main__")
+
+class D1Rehearsal(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "d1_fixture_restore", Path(__file__).resolve().parents[3] / "ops" / "d1_fixture_restore.py")
+        self.d1 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.d1)
+        self.rehearsal = self.d1.Rehearsal("a", "t", Path("."), time.monotonic() + 60)
+
+    def test_resources_are_one_site_in_the_preview_sweep_namespace(self):
+        preview = (Path(__file__).resolve().parents[1] / "deploy-preview.sh").read_text()
+        namespace = re.search(r'prefix="(ts-[a-z0-9]+-)\$key"', preview)[1]
+        prefix = self.rehearsal.prefix
+        self.assertEqual(S.site_key(prefix + "-db", namespace), prefix)
+
+    def test_cleanup_is_armed_before_a_create_whose_reply_is_lost(self):
+        def request(method, path, body=None, *, allow_missing=False):
+            if method == "POST":
+                raise self.d1.RehearsalError("reply lost")
+        self.rehearsal.request = request
+        with self.assertRaises(self.d1.RehearsalError):
+            self.rehearsal.create("d1/database", "db")
+        name = self.rehearsal.prefix + "-db"
+        self.assertIn(name, self.rehearsal.resources)
+        self.assertEqual(self.rehearsal.pending_create, name)
 
 
 if __name__ == "__main__":

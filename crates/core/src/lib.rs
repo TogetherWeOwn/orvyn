@@ -1,12 +1,7 @@
-//! Core domain types and runtime branding configuration.
-
 pub mod observability;
 
-/// Runtime branding loaded from configuration or environment bindings so
-/// changing the deployment display name never requires source edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppBranding {
-    /// Display name for the Web UI, page titles, and API status payloads.
     pub app_name: String,
 }
 
@@ -19,10 +14,8 @@ impl Default for AppBranding {
 }
 
 impl AppBranding {
-    /// Environment / configuration key used to override the display name.
     pub const ENV_APP_NAME: &'static str = "APP_NAME";
 
-    /// Fallback display name when `APP_NAME` is unset or blank.
     pub const DEFAULT_APP_NAME: &'static str = "NZB Worker";
 
     /// Builds branding from an optional configured value, falling back to
@@ -36,8 +29,6 @@ impl AppBranding {
         Self { app_name }
     }
 
-    /// Loads branding from an environment-style lookup callback (such as
-    /// `std::env::var` or a Cloudflare Worker `Env` binding).
     pub fn from_lookup<F>(lookup: F) -> Self
     where
         F: FnOnce(&str) -> Option<String>,

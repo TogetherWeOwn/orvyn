@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Rehearse the D1 backup restore on freshly created Cloudflare resources."""
-
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -117,7 +115,6 @@ class Rehearsal:
         self.opener = build_opener(NoRedirect())
         self.scratch = scratch
         self.deadline = deadline
-        # The hourly test-site sweep discovers leftovers by this deployment prefix.
         self.prefix = f"ts-orvyn-d1{uuid4().hex[:16]}"
         self.resources = {}
         self.pending_create = None
@@ -155,7 +152,6 @@ class Rehearsal:
         path = f"{collection}/{name}"
         if self.request("GET", path, allow_missing=True) is not None:
             raise RehearsalError(f"disposable resource name already exists: {name}")
-        # Arm cleanup by name before POST in case creation succeeds but the reply is lost.
         self.pending_create = name
         self.resources[name] = path
         result = self.request("POST", collection, {"name": name})["result"]

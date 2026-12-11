@@ -4,8 +4,6 @@ const Module = require("node:module");
 const path = require("node:path");
 const test = require("node:test");
 
-// The scheme is fixed per repository, but both are tested here, so switching a repository's
-// scheme never ships untested code. Each load gets its own copy of the module.
 const SOURCE = path.join(__dirname, "resolve-release.cjs");
 function load(scheme, style = "semver") {
   const text = fs

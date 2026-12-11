@@ -247,7 +247,6 @@ pub(crate) struct RunOutcome {
     pub feed_poll_requested: bool,
 }
 
-/// Applies due scheduled actions and reports their effects on the queue snapshot.
 pub(crate) async fn run(
     db: &Db,
     env: &Env,
@@ -264,7 +263,6 @@ pub(crate) async fn run(
     let state = state(db).await?;
     let mut cursor = state.scheduled_minute;
     let minute = now / MINUTE_MS;
-    // The Worker cron can recover a missed alarm. Older events are left alone.
     let mut from = ((cursor + 1).max(0) as u64)
         .max(state.schedule_revision_minute)
         .max(minute.saturating_sub(15));
@@ -285,8 +283,6 @@ pub(crate) async fn run(
             .map(|rule| rule.action.clone())
             .collect();
         let next = apply(db, env, settings, &sealed, cursor, due, &actions).await?;
-        // A losing batch also invalidates the probe: another invocation may
-        // have applied the action or changed settings since it was read.
         outcome.changed = true;
         let Some(next) = next else {
             *settings = config::current(env, db).await?;

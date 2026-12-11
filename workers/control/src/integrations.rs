@@ -27,7 +27,6 @@ use crate::{
 
 const MAX_FEED_BYTES: usize = 512 * 1024;
 const FEED_SOURCES_IN_FLIGHT: usize = 2;
-// Cap the actual JSON bind value, including any expansion from escaped titles.
 const MAX_SKIP_ACTIVITY_BYTES: usize = 256 * 1024;
 const RETRIES: u8 = 5;
 
@@ -197,7 +196,6 @@ fn select_item<'a>(
                 accept.get_or_insert(rule.filter);
             }
             (FeedAction::Accept, RuleMatch::NeedsSize) if accept.is_none() => {
-                // An earlier accept may assign a different category.
                 size_dependent_accept = true;
             }
             (FeedAction::Require | FeedAction::Reject, RuleMatch::NeedsSize) => needs_size = true,
@@ -262,7 +260,6 @@ async fn fetch_feed(http: outbound::Client<'_>, feed: &Feed) -> Result<FetchedFe
     let mut identities = HashSet::new();
     let mut links = HashSet::new();
     let mut unavailable = 0;
-    // Keep source precedence for IDs and links when a mirror responds first.
     let mut sources = stream::iter(std::iter::once(&feed.url).chain(&feed.alternate_urls))
         .map(|url| fetch_source(http, url))
         .buffered(FEED_SOURCES_IN_FLIGHT);
@@ -305,7 +302,6 @@ fn now_seconds() -> i64 {
 }
 
 fn feed_id(feed: &Feed) -> String {
-    // Retain the published ledger identity for existing single-URL feeds.
     URL_SAFE_NO_PAD.encode(Sha256::digest(feed.url.as_bytes()))
 }
 
@@ -548,8 +544,6 @@ async fn poll_feed(
         }
     }
 
-    // Only zero is terminal. A soft rejection can become eligible, and a
-    // pending retry can become due while earlier entries are being fetched.
     let consumed = if candidates.is_empty() {
         HashSet::new()
     } else {
@@ -588,7 +582,6 @@ async fn poll_feed(
             wasm_bindgen::JsValue::from_str(&feed_id),
             item.identity.as_str().into(),
         ];
-        // The atomic reservation also covers grabs that finish after the lookup.
         let reserved: Option<u64> = db
             .sql(
                 "INSERT INTO feed_items (feed, item, retry_after, title, outcome)
@@ -680,8 +673,6 @@ async fn poll_feed(
         records.push_str(&encode(first)?);
         while let Some(item) = skipped.peek() {
             let record = encode(item)?;
-            // Reserve room for the comma and closing bracket. A single item
-            // always fits: the parser caps titles and hashes the item ID.
             if records.len() + record.len() + 2 > MAX_SKIP_ACTIVITY_BYTES {
                 break;
             }
@@ -716,8 +707,6 @@ pub async fn poll(
     if !settings.feeds.iter().any(|feed| feed.enabled) {
         return Ok(false);
     }
-    // Claim the latest interval boundary to catch up if its cron wake was missed.
-    // An explicit poll sets next_poll to zero, which is due at any time.
     let interval = i32::from(settings.feed_poll_minutes.max(15)) * 60;
     let interval_seconds = i64::from(interval);
     let boundary = observed_at / interval_seconds * interval_seconds;
@@ -728,8 +717,6 @@ pub async fn poll(
     if !should_claim {
         return Ok(false);
     }
-    // Recheck with D1's current clock and deadline. Concurrent wakes can share
-    // the same snapshot, but only the UPDATE winner polls the feeds.
     let due: Option<u64> = db
         .sql(
             "UPDATE feed_poll SET next_poll = (unixepoch() / 900 + 1) * 900
@@ -803,8 +790,6 @@ pub async fn deliver(env: &Env, db: &Db, settings: &Settings) -> Result<Option<u
     deliver_one(env, db, settings, next).await
 }
 
-/// Attempts one delivery, then records its outcome and reads the next wake
-/// deadline in a single D1 batch.
 async fn deliver_one(
     env: &Env,
     db: &Db,
@@ -815,7 +800,6 @@ async fn deliver_one(
         .await
         .unwrap_or(false);
     let attempts = next.attempts + 1;
-    // The old outbox remains readable while Workers from before the migration drain.
     let (table, key) = if next.payload.is_some() {
         (
             "webhook_deliveries",
@@ -873,7 +857,6 @@ async fn send_notification(
     http: outbound::Client<'_>,
     next: &Delivery,
 ) -> Result<bool> {
-    // Hooks of one job share a sealed snapshot, so back-to-back deliveries decode it once.
     let settings = config::decode_cached(env, "webhook", Some(next.sealed.clone()))?;
     let hook = settings
         .webhooks

@@ -1,20 +1,11 @@
-//! GF(2^16) multiply-accumulate over PAR2 little-endian words.
-//!
-//! Inputs and accumulators are split into a low-byte plane and a high-byte
-//! plane. A product is then the XOR of four 16-entry nibble lookups per output
-//! byte, which maps directly onto WebAssembly `i8x16.swizzle`.
-
 pub(crate) const POLYNOMIAL: u32 = 0x1100b;
 const LANE: usize = 16;
 
-/// Words of a byte range, split by byte significance and zero-padded to a
-/// whole number of SIMD lanes.
 pub(crate) struct Planes {
     lo: Vec<u8>,
     hi: Vec<u8>,
 }
 
-/// The leading words of [`Planes`] that hold one input.
 #[derive(Clone, Copy)]
 pub(crate) struct Words<'a> {
     lo: &'a [u8],
@@ -30,7 +21,6 @@ impl Planes {
         }
     }
 
-    /// Split little-endian words. An odd final byte is a low byte.
     #[cfg(test)]
     pub(crate) fn split(bytes: &[u8]) -> Self {
         let mut planes = Self::zeroed(bytes.len());
@@ -38,8 +28,6 @@ impl Planes {
         planes
     }
 
-    /// Overwrite the leading words with `bytes`, zero-padded to whole lanes,
-    /// so one buffer serves every input up to its own width.
     pub(crate) fn load(&mut self, bytes: &[u8]) -> Words<'_> {
         let words = bytes.len().div_ceil(2).next_multiple_of(LANE);
         assert!(words <= self.lo.len(), "GF input is wider than its planes");
@@ -68,7 +56,6 @@ impl Planes {
         }
     }
 
-    /// Write the first `out.len()` bytes back as little-endian words.
     pub(crate) fn join(&self, out: &mut [u8]) {
         let done = simd::join(&self.lo, &self.hi, out);
         for (index, byte) in out.iter_mut().enumerate().skip(done) {
@@ -80,7 +67,6 @@ impl Planes {
         }
     }
 
-    /// Add `factor * input` to these words. The input may be shorter.
     pub(crate) fn mul_add(&mut self, input: Words<'_>, factor: u16) {
         let words = input.lo.len();
         assert!(words <= self.lo.len(), "GF input is wider than its output");
@@ -112,7 +98,6 @@ fn xor(out: &mut [u8], input: &[u8]) {
     }
 }
 
-/// `factor * x^i` for each bit of a 16-bit word.
 fn basis(factor: u16) -> [u16; 16] {
     let mut basis = [0; 16];
     let mut value = u32::from(factor);
@@ -126,8 +111,6 @@ fn basis(factor: u16) -> [u16; 16] {
     basis
 }
 
-/// For nibble `k` of a word, table `2k` holds the low product bytes and table
-/// `2k + 1` the high product bytes. Nibbles 0 and 1 come from the low byte.
 #[cfg_attr(
     not(all(target_arch = "wasm32", target_feature = "simd128")),
     allow(dead_code)
@@ -176,7 +159,6 @@ pub(crate) fn scalar_mul_add(
     }
 }
 
-/// Builds without simd128 convert every word with the scalar loops.
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 mod simd {
     pub(super) fn split(_: &[u8], _: &mut [u8], _: &mut [u8]) -> usize {

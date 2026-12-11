@@ -22,7 +22,6 @@ impl ArchiveIntakeDecoder {
         if bytes.len() > MAX_INDEX {
             return INVALID_ARCHIVE.into();
         }
-        // Return fixed codes as RPC values so transport errors stay distinct.
         let bundle = match nzb_unpack::index_bundle(
             &bytes,
             (!password.is_empty()).then_some(password),

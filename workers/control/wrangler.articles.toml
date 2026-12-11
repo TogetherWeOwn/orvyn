@@ -49,7 +49,6 @@ dataset = "nzb_control_metrics"
 binding = "WORKER_VERSION"
 
 [vars]
-# Provider sessions open beside the pipelines, which start near D1 and R2.
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
 
@@ -77,7 +76,6 @@ binding = "WORKER_VERSION"
 PLACEMENT_HINT = "weur"
 BYOB_READS = "1"
 
-# Sample spans from staging proof runs to limit shared ingestion.
 [env.staging.observability]
 enabled = true
 head_sampling_rate = 1.0

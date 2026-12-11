@@ -1,13 +1,3 @@
-// Fails a pull request whose D1 migration cannot be rolled back with the Workers. Production
-// deploys on every merge to main, so the previous release must keep working against the new
-// schema: expand first, contract in a later release (docs/operations/03_release.md#migrations).
-//
-// A migration may not
-//   - drop or rename a table or column that the code live on the base commit still mentions;
-//     stop using it in one release, drop it in the next;
-//   - add a NOT NULL column without a DEFAULT, which the live code cannot fill.
-//
-// Usage: node check-migrations.cjs <base-sha>   (run in the pull request's checkout)
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 
@@ -24,7 +14,6 @@ const created = new RegExp(String.raw`\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(
 
 const stripComments = (sql) => sql.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
 
-// `isUsed(name)` says whether the live code still mentions the table or column.
 function findViolations(sql, isUsed) {
   const text = stripComments(sql);
   const madeHere = new Set([...text.matchAll(created)].map((m) => m[1].toLowerCase()));
@@ -34,7 +23,6 @@ function findViolations(sql, isUsed) {
     if (!trimmed) continue;
     for (const [pattern, verb, group = 1] of dropOrRename) {
       const match = pattern.exec(trimmed);
-      // A column rule reports its second name; the first is the table it belongs to.
       const name = match && match[group];
       if (name && !madeHere.has(name.toLowerCase()) && isUsed(name)) {
         found.push(`${verb} "${name}", which the live code still uses: ${trimmed.slice(0, 100)}`);

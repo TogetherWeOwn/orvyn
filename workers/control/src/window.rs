@@ -26,8 +26,6 @@ use crate::{bounded, error};
 const PAGES_PER_SHARD: usize = 32;
 const LEGACY_CHUNK_BYTES: usize = PAGE_BYTES / 2;
 const WIDE_CHUNK_BYTES: usize = 64 * 1024;
-// One SQLite row per history fragment, so a cold fragment read loads only its
-// own blob. Older writers left 64 KiB and 1 MiB rows, which reads still accept.
 const SQL_CHUNK_BYTES: usize = FRAGMENT_BYTES;
 const ROWS_PER_STATEMENT: usize = 64;
 const MAX_WRITE_PAGES: usize = 2;
@@ -189,7 +187,6 @@ static READ_CHECKPOINT_FRAGMENTS: LazyLock<String> = LazyLock::new(|| {
 });
 
 fn local_fragment_query(join: &str, fragment: &str, chunk_bytes: usize) -> String {
-    // Keep the requested order and cross the Wasm boundary once per batch.
     format!(
         "SELECT CAST(group_concat({fragment}, '' ORDER BY CAST(requested.key AS INTEGER)) AS BLOB)
          FROM json_each(?1) AS requested
@@ -209,8 +206,6 @@ static WRITE_CHECKPOINT_PAGE: LazyLock<String> = LazyLock::new(|| {
 });
 
 fn local_write_query(target: &str, key: &str, chunk_bytes: usize) -> String {
-    // Split each pair of 1 MiB bindings in SQLite instead of crossing the
-    // Wasm boundary once per row.
     format!(
         "WITH RECURSIVE chunks(n) AS (
              SELECT 0 UNION ALL SELECT n + 1 FROM chunks WHERE n + 1 < {chunks_per_page}
@@ -245,7 +240,6 @@ static FRAGMENT_QUERY: LazyLock<String> = LazyLock::new(|| {
          ORDER BY CAST(requested.key AS INTEGER)"
     )
 });
-// Each statement binds the page and ROWS_PER_STATEMENT rows starting at `?2`.
 static WRITE_ROWS: LazyLock<Vec<String>> = LazyLock::new(|| {
     (0..PAGE_BYTES / SQL_CHUNK_BYTES)
         .step_by(ROWS_PER_STATEMENT)
@@ -270,7 +264,6 @@ pub struct DictionaryShard {
     continuation: Mutex<()>,
 }
 
-/// A page held in RAM. The pages of one PUT share its request body.
 #[cfg(feature = "archive-worker")]
 struct HotPage {
     index: usize,
@@ -366,8 +359,6 @@ impl DictionaryShard {
             return self.fragments(&fragments);
         }
         let path = request.path();
-        // The pool chooses one write format for its fresh, per-attempt shards.
-        // Existing callers still write and read the original layout.
         let chunked = path.starts_with("/chunked-pages/");
         let Some(pages) = path
             .strip_prefix(if chunked {
@@ -480,9 +471,6 @@ impl DictionaryShard {
             }
         }
         if !cold.is_empty() {
-            // One SQLite query handles all cold fragments in request order.
-            // Current writers store one row per fragment. Shards written by
-            // older versions hold 64 KiB or 1 MiB rows.
             let requested: Vec<_> = cold.iter().map(|(index, _)| *index).collect();
             let storage = self.state.storage();
             let mut destinations = cold.into_iter().map(|(_, destination)| destination);
@@ -636,7 +624,6 @@ impl DictionaryPool {
                 .or_default()
                 .push((position, index % FRAGMENTS_PER_SHARD));
         }
-        // Checkpoint slots are separate windows, but share the same RPC budget.
         let mut requests = stream::iter(
             shards
                 .into_iter()
@@ -779,8 +766,6 @@ impl CheckpointPool {
     ) -> Result<Self> {
         let fresh = slots.is_none();
         let mut slots = slots.unwrap_or_else(|| vec![0; WINDOW_PAGES]);
-        // Store the layout version with the committed slots. An older Worker
-        // rejects this longer vector before it can write to a committed slot.
         let versioned = (slots.len() == WINDOW_PAGES + 1 && local.is_some())
             .then(|| CheckpointLayout::from_version(slots.pop().expect("layout byte")))
             .transpose()?;
@@ -829,8 +814,6 @@ impl CheckpointPool {
 
     pub(crate) async fn discard_all(env: &Env, scope: &str) -> Result<()> {
         let pool = DictionaryPool::named(env, format!("rar5-pages-{scope}"), false)?;
-        // A slice can be interrupted before its slot changes are journaled.
-        // Delete both slots for every shard in the job-owned namespace.
         stream::iter((0..=1).flat_map(|slot| (0..SHARDS).map(move |shard| (slot, shard))))
             .map(|(slot, shard)| pool.discard(slot, shard))
             .buffer_unordered(4)
@@ -1053,8 +1036,6 @@ fn transaction(state: &State, body: impl FnOnce() -> Result<()> + 'static) -> Re
     Ok(())
 }
 
-/// Read a sized internal body with one copy into Wasm memory. Stream an
-/// unsized body so the limit applies before the entire body is buffered.
 async fn whole_body(body: &JsValue, limit: usize) -> Result<Vec<u8>> {
     let headers: web_sys::Headers = Reflect::get(body, &"headers".into())?.unchecked_into();
     let Some(length) = headers.get("content-length")? else {

@@ -1,18 +1,3 @@
-"""Deterministic fixture sets with an expected-output manifest.
-
-Every payload byte is SHAKE-256 of a seed, so the expected member digests are known
-before anything is uploaded. A fixture directory holds the posted files plus
-``expected.json``::
-
-    {"case": str, "root": str (optional), "proof_fixture": str (optional),
-     "files": [{"name", "bytes", "sha256"}],
-     "members": [{"path", "bytes", "sha256"}]}
-
-``members`` are the paths the pipeline must publish, relative to the job output
-folder plus the optional ``root`` folder. Readback requires exactly that key set.
-Any directory with that manifest can be used as a custom case.
-"""
-
 import hashlib
 import json
 import os
@@ -50,7 +35,6 @@ def _run(*command, cwd):
 
 
 def build(case, directory, seed="prodproof v1"):
-    """Create ``directory`` with the posted files and ``expected.json`` for ``case``."""
     if case not in CASES:
         raise ValueError(f"unknown fixture case {case}; choose from {', '.join(CASES)}")
     directory = Path(directory).resolve()
@@ -64,7 +48,6 @@ def build(case, directory, seed="prodproof v1"):
             if not shutil.which("par2"):
                 raise RuntimeError("the repair case needs the par2 command")
             _run("par2", "create", "-q", "-q", "-r10", "-n1", f"{stem}.par2", archive.name, cwd=directory)
-            # Damage one byte inside the first member after parity exists; repair must restore it.
             with archive.open("r+b") as handle:
                 handle.seek(2 * MIB + 77)
                 original = handle.read(1)
@@ -85,7 +68,6 @@ def build(case, directory, seed="prodproof v1"):
     manifest = {
         "case": case,
         "seed": seed,
-        # The pipeline publishes an archive's members under a folder named after the archive.
         "root": stem,
         "files": [{"name": path.name, "bytes": path.stat().st_size,
                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}

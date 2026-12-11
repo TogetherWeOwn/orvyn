@@ -81,8 +81,6 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
-/// Transfer one stream with backpressure. The caller owns aborting on error,
-/// after every submitted request has settled.
 pub(crate) async fn transfer(
     store: &impl MultipartStore,
     key: &str,
@@ -110,7 +108,6 @@ pub(crate) async fn transfer(
 
     let mut result = async {
         loop {
-            // Drive the submitted requests even when the source waits for more bytes.
             let cancelled = pin!(cancel.cancelled());
             let next_chunk = pin!(input.next());
             let mut read = pin!(select(cancelled, next_chunk));

@@ -42,8 +42,6 @@ async function preview(env, ctx, name) {
   let started;
   let inFlight = 0;
   let maxInFlight = 0;
-  // Only the upstream responses are simulated. The saved-feed route, parser,
-  // fetch scheduler and merge all run in the actual Control Wasm module.
   const egress = new (class Fetcher {
     async send(request) {
       started ??= performance.now();

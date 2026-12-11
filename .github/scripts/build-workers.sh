@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Builds the four Worker bundles (control, archive, articles, par2, egress) for wasm32 with
-# worker-build 0.9.0 and enforces the raw Wasm size budgets. CI's Build job and both deploy
-# jobs run this, so what ships is what CI measured. Moved from the pre-blueprint
-# .github/workflows/worker-build.yml; the budgets are unchanged.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../workers"
@@ -10,12 +6,9 @@ if [[ "$(worker-build --version)" != "0.9.0" ]]; then
   echo "Install worker-build 0.9.0: cargo install --locked worker-build --version 0.9.0" >&2
   exit 1
 fi
-# simd128 plus the CARGO_HOME remap (see wasm-rustflags.sh), so the sizes below match
-# on every machine.
 RUSTFLAGS=$(bash ./wasm-rustflags.sh)
 export RUSTFLAGS
 
-# budget <wasm> <max bytes>
 budget() {
   local size
   size=$(wc -c < "$1")

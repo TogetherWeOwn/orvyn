@@ -1,5 +1,3 @@
-//! X25519MLKEM768 hybrid key exchange through the production TLS configs.
-
 use super::*;
 
 const POLICIES: [Option<Tls13Cipher>; 4] = [
@@ -37,8 +35,6 @@ mod handshake {
     };
     use std::io::{Read, Write};
 
-    // Key exchange is real on both sides; authentication is stubbed
-    // so the test needs no certificate or private key.
     #[derive(Debug)]
     struct AnyServer;
 
@@ -165,8 +161,6 @@ mod handshake {
         type Data = rustls::server::ServerConnectionData;
     }
 
-    /// Runs the handshake and returns the first ClientHello flight,
-    /// the number of client flights, and the negotiated group.
     fn handshake(
         policy: Option<Tls13Cipher>,
         mut server: ServerConnection,
@@ -204,7 +198,6 @@ mod handshake {
         u16::from_be_bytes([bytes[at], bytes[at + 1]])
     }
 
-    /// (group, key length) of each key_share entry, and supported_groups.
     fn client_hello_groups(record: &[u8]) -> (Vec<(u16, usize)>, Vec<u16>) {
         assert_eq!((record[0], record[5]), (22, 1), "ClientHello record");
         let mut at = 9 + 2 + 32;
@@ -255,14 +248,11 @@ mod handshake {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn classic_only_servers_still_connect() {
         for policy in POLICIES {
-            // The X25519 share is already in the first flight: no retry.
             let (_, flights, group) = handshake(policy, server(&[NamedGroup::X25519], TLS13));
             assert_eq!((flights, group), (2, NamedGroup::X25519));
-            // A P-256-only server asks for a new share (HelloRetryRequest).
             let (_, flights, group) = handshake(policy, server(&[NamedGroup::secp256r1], TLS13));
             assert_eq!((flights, group), (3, NamedGroup::secp256r1));
         }
-        // TLS 1.2 cannot carry the hybrid group; the default policy falls back.
         let tls12 = server(
             &[NamedGroup::X25519MLKEM768, NamedGroup::X25519],
             &[&rustls::version::TLS12],
@@ -271,8 +261,6 @@ mod handshake {
     }
 }
 
-/// Interop with an independent X25519MLKEM768 server (needs network):
-/// `cargo test -p nzb-transport --lib -- --ignored interop`.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore]

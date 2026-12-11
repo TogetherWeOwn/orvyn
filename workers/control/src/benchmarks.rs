@@ -145,23 +145,28 @@ async fn run_local(env: &Env, db: &Db) -> Result<serde_json::Value> {
     let store = R2Store(env.bucket("STAGING")?);
     let bytes = decode_fixture()?;
     let expected = Sha256::digest(&bytes);
-    let upload = store.begin(&key).await.map_err(worker_error)?;
-    // Journaled like every other upload, so the staging sweep aborts it if this invocation dies.
-    let tracked = db
-        .sql(
+    let upload = nzb_storage::begin_recorded(&store, &key, async |upload: &str| {
+        let backend = |err: worker::Error| nzb_storage::StorageError::Backend {
+            operation: "record benchmark upload",
+            message: err.to_string(),
+        };
+        db.sql(
             "INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, ?, ?)",
             &[
                 key.as_str().into(),
-                upload.as_str().into(),
+                upload.into(),
                 (started as u64 as f64).into(),
             ],
-        )?
+        )
+        .map_err(backend)?
         .run()
-        .await;
-    let result = match tracked {
-        Ok(_) => round_trip(&store, &key, &upload, &bytes, &expected).await,
-        Err(err) => Err(err),
-    };
+        .await
+        .map_err(backend)?;
+        Ok(())
+    })
+    .await
+    .map_err(worker_error)?;
+    let result = round_trip(&store, &key, &upload, &bytes, &expected).await;
     let elapsed_ms = Date::now() - started;
     // Completion may have succeeded even if its response was lost.
     let aborted = result.is_ok() || store.abort(&key, &upload).await.is_ok();
@@ -193,7 +198,6 @@ async fn forget_upload(db: &Db, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Aborts uploads journaled by benchmark runs that started before `cutoff` and never finished.
 pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result<()> {
     let store = R2Store(env.bucket("STAGING")?);
     let uploads = db

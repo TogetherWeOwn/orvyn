@@ -1,5 +1,3 @@
-"""Regression tests for the offline proof comparison command."""
-
 from contextlib import redirect_stdout
 from copy import deepcopy
 import io
@@ -7,8 +5,11 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import compare
 from job_cost import iso
 import prodproof
 
@@ -124,6 +125,18 @@ class CompareTest(unittest.TestCase):
                 self.assertFalse(report["ok"])
                 self.assertIn(problem, report["error"])
                 self.assertNotIn("stages", report)
+
+    def test_parses_the_bytes_openssl_verified(self):
+        run = subprocess.run
+
+        def verify_then_swap(*args, **kwargs):
+            result = run(*args, **kwargs)
+            Path(self.manifest).write_text(json.dumps({"case": "swapped"}))
+            return result
+        with patch.object(compare.subprocess, "run", verify_then_swap):
+            fixture, _ = compare.signed_fixture(SimpleNamespace(
+                manifest=self.manifest, signature=self.signature, public_key=self.key))
+        self.assertEqual(fixture, self.fixture)
 
     def test_reject_changed_manifest(self):
         path = Path(self.manifest)
