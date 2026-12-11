@@ -221,6 +221,7 @@ ENV/**
 **/specs/**
 **/e2e/**
 
-- `Cargo.lock`
-- `vendor/**` (patched third-party archive crates)
-- `crates/par2/fixtures/**` and `crates/unpack/fixtures/**` (binary test fixtures)
+Cargo.lock
+vendor/**
+crates/par2/fixtures/**
+crates/unpack/fixtures/**
