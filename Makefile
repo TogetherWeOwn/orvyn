@@ -18,6 +18,7 @@ fmt-check:
 
 lint:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
+	node .github/scripts/check-patterns.cjs
 
 typecheck:
 	cargo check --workspace --all-targets --locked

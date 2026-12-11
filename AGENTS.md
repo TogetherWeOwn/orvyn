@@ -29,7 +29,6 @@ Say owner for the person running Orvyn, client for a `*arr`-compatible program u
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
 1. **Leaking a secret.** API keys, provider passwords, proxy passwords, S3 keys and tokens live in Worker secrets, D1 (encrypted) and GitHub environment secrets only; local Worker settings go in the git-ignored `workers/control/.dev.vars`. Never commit one, never echo one in a log, PR or comment.
 1. **Naming an upstream newsreader.** Never reference external newsreader projects by name anywhere: code, comments, tests, docs, commit messages, PR titles or bodies. CI fails on the names it knows.
-1. **Hardcoding the product name.** Orvyn must stay rename-proof: never put the repository or product name in crate names, identifiers, Worker source, UI text, API payloads or tests. Read it from `APP_NAME`; deployment identifiers stay in the Wrangler configs.
 1. **Reaching for Containers.** All work stays in Workers and Durable Objects. A memory or CPU limit is solved by fanning out, sharding or the dictionary pool, never by a container.
 1. **Using cloud D1 as a bench.** Seed at most 5,000 rows per disposable D1. Run scale and timing work on local D1.
 

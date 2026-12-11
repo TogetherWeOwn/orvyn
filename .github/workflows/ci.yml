@@ -55,6 +55,9 @@ jobs:
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
 
+      - name: Check code patterns
+        run: node .github/scripts/check-patterns.cjs
+
       - name: No upstream newsreader names
         run: |
           if git grep -nIi 'sab[n]zbd'; then
