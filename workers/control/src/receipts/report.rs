@@ -428,6 +428,15 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_write_waits_only_within_a_known_deadline() {
+        let ended = 1_000_000;
+        assert_eq!(write_budget(None, 5), 0);
+        assert_eq!(write_budget(Some(ended + 60_000), ended), 0);
+        assert_eq!(write_budget(Some(ended + 60_500), ended), 500);
+        assert_eq!(write_budget(Some(ended + 600_000), ended), 2_000);
+    }
+
+    #[test]
     fn labels_routes_without_identifiers() {
         assert_eq!(route_label("/api/jobs", None), "/api/jobs");
         assert_eq!(
