@@ -62,21 +62,14 @@ pub(crate) use rar5::RAR5_DESTINATION_SUFFIX;
 
 pub const MAX_INDEX: usize = 2 * 1024 * 1024;
 pub const MAX_FILES: usize = 512;
-/// How often a running phase checks whether its job is being cancelled.
 const CANCEL_WATCH_SECONDS: u64 = 10;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
 const MAX_DOWNLOAD_STEPS: usize = 22_000;
 const PARTS_PER_STEP: u16 = 3;
-/// Files downloaded at once by a grouped step, each in its own lane object. Lanes can share
-/// an isolate, so this also bounds their combined part and article buffers.
 const DOWNLOAD_LANES: usize = 3;
-/// Parts one lane call downloads before returning its file open. This keeps each lane
-/// invocation well inside its D1 query limit; the next step resumes the file.
 const LANE_PARTS: u16 = 64;
-/// Deadline for a lane called without one, as by a step from an older version.
 const LANE_DEADLINE_MS: u64 = 15 * 60 * 1000;
-/// Small files share download steps; this bounds the step's checkpoint size.
 const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
@@ -84,14 +77,9 @@ const STEP_D1_BUDGET: u32 = 400;
 /// File probes in flight while verification sorts parity from data, below
 /// the runtime's six open connections per invocation.
 const PROBES_IN_FLIGHT: usize = 6;
-/// Archives a job may publish early, each in its own Workflow step.
 const MAX_EARLY_ARCHIVES: usize = 32;
-/// Total volumes whose paths are checked in the first publication step, which bounds
-/// the catalog's D1 queries added to that step.
 const MAX_CHECKED_VOLUMES: usize = 8;
-/// Pages of journaled outputs one withdrawal step deletes, kept within the D1 query limit.
 const WITHDRAW_PAGES: usize = 12;
-/// Post-processing can still be cancelled while early output is withdrawn.
 const WITHDRAW_PHASE: &str = "Withdrawing early output";
 
 #[derive(Deserialize)]
@@ -99,7 +87,6 @@ struct StagedKey {
     object_key: String,
 }
 const PREFLIGHT_WINDOW: usize = 256;
-/// Bound the per-file provider setup even when every file has only one article.
 const MAX_PREFLIGHT_FILES_PER_STEP: usize = 8;
 
 fn download_key(scope: &str) -> String {
@@ -115,17 +102,13 @@ struct PartReceipt {
     done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<checks::DigestCheckpoint>,
-    /// CRC-32 of each non-empty part committed by this receipt, in part order. `None` in a
-    /// receipt journaled before part CRCs were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<Vec<u32>>,
-    /// Identity returned by the single put that wrote this receipt's bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     single_put: Option<StagedGeneration>,
 }
 
 impl StagedGeneration {
-    /// A completed multipart upload. Its response is not used to confirm the object.
     fn completed(object: worker::Object) -> Self {
         Self {
             etag: object.etag(),
@@ -135,7 +118,6 @@ impl StagedGeneration {
         }
     }
 
-    /// A single put, whose response also confirms the object's size and upload time.
     fn put(object: worker::Object) -> Self {
         Self {
             size: Some(object.size()),
@@ -152,7 +134,6 @@ struct DownloadCheckpoint<'a> {
     receipt: PartReceipt,
 }
 
-/// Serializes exactly as [`DownloadCheckpoint`] without taking the receipt.
 #[derive(Serialize)]
 struct CheckpointRef<'a> {
     upload: &'a str,
@@ -173,18 +154,15 @@ impl DownloadCheckpoint<'_> {
 #[derive(Default)]
 struct StoredFile {
     checkpoint: Option<DownloadCheckpoint<'static>>,
-    /// Recorded when the file was committed.
     committed: Option<Adopted>,
 }
 
 struct Adopted {
     name: String,
     complete: bool,
-    /// Bytes received from the provider, as recorded by the download progress.
     received: u64,
 }
 
-/// A file whose download continues in the next step.
 #[derive(Clone, Serialize, Deserialize)]
 struct OpenFile {
     index: usize,
@@ -192,29 +170,20 @@ struct OpenFile {
     cursor: download::Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<checks::DigestCheckpoint>,
-    /// Committed multipart part numbers and their ETags.
     parts: Vec<(u16, String)>,
-    /// CRC-32 of every committed part from the first, or `None` once a part lacks one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<Vec<u32>>,
     next: u16,
 }
 
-/// Input of one download step: files in download order with their progress offset and size.
 #[derive(Clone, Serialize, Deserialize)]
 struct StepRequest {
     files: Vec<(usize, u64, u64)>,
     open: Option<OpenFile>,
-    /// Files after which the step must end, such as scheduled processing pauses.
     stop_after: BTreeSet<usize>,
-    /// Byte budget of the step, in multipart parts.
     parts: u16,
-    /// Damaged bytes after which the step must end so recovery capacity is checked first.
     damage_check: Option<u64>,
-    /// Missing articles the job may still tolerate. Past it the step stops before committing
-    /// or signalling another file, so nothing is published from a job that has failed.
     missing_allowance: usize,
-    /// Download lanes running at once, which split the bandwidth caps. Zero means one.
     #[serde(default)]
     share: u32,
     #[serde(default)]
@@ -222,10 +191,6 @@ struct StepRequest {
 }
 
 impl StepRequest {
-    /// Splits a grouped step into whole-file requests for its first `files` files. Each lane
-    /// keeps the step's limits and paces to its share of the bandwidth caps. Lanes report job
-    /// progress from the step's starting offset, so concurrent files never count the bytes
-    /// of files still downloading before them.
     fn lanes(&self, lanes: usize, files: usize) -> Vec<StepRequest> {
         let start = self.files.first().map_or(0, |file| file.1);
         self.files
@@ -245,8 +210,6 @@ impl StepRequest {
     }
 }
 
-/// Joins lane receipts in file order. Files after the first one a lane left unfinished are
-/// not reported; their committed uploads are adopted again by the step that reaches them.
 fn join_lanes(receipts: Vec<StepReceipt>) -> StepReceipt {
     let mut joined = StepReceipt::default();
     for receipt in receipts {
@@ -288,12 +251,8 @@ struct Artifact {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
-    /// CRC-32 of each `PART_SIZE` slice of a complete download and its staged object identity.
-    /// Absent for repaired or adopted files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<compose::PartCrcs>,
-    /// When the downloaded file was committed to staging. A retried commit records a new
-    /// time, so it is not part of the artifact's identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
 }
@@ -330,7 +289,6 @@ struct FilePlan {
     early_recovery: bool,
     #[serde(default)]
     output_planning: bool,
-    /// Old ingest checkpoints keep the original publication step names.
     #[serde(default)]
     inline_r2_publication: bool,
     #[serde(default)]
@@ -343,16 +301,12 @@ struct FilePlan {
     direct_destination: bool,
     #[serde(default)]
     grouped_download: bool,
-    // Existing Workflow instances replay their saved file plan.
     #[serde(default)]
     overlap_rar5: bool,
-    /// Old file plans keep the separate catalog step for multi-archive jobs.
     #[serde(default)]
     check_multi_archive_paths: bool,
-    /// Old file plans replay the standalone publication checkpoint even when it is empty.
     #[serde(default)]
     skip_empty_standalone: bool,
-    /// Old file plans replay the original per-window preflight checkpoints.
     #[serde(default)]
     pack_preflight: bool,
 }
@@ -397,20 +351,16 @@ impl Hold {
 #[serde(untagged)]
 enum Verified {
     Files(Vec<Artifact>),
-    /// Files no usable PAR2 set covers, which still need the archive check, and the files a
-    /// set did verify.
     Fallback {
         unchecked_archives: Vec<Artifact>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         verified: Vec<Artifact>,
-        /// PAR2 files kept for publication, which are never archive volumes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         retained: Vec<Artifact>,
     },
     NeedRecovery {
         blocks: usize,
         group: Option<String>,
-        /// Block results the pass after recovery reuses.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checked: Vec<CheckedFile>,
     },
@@ -443,8 +393,6 @@ impl Phase<'_> {
         self.job.attempt
     }
 
-    /// The job's configuration snapshot, read when the phase started. A job's
-    /// snapshot does not change while it holds the queue slot.
     pub fn settings(&self) -> Result<config::Settings> {
         config::decode(self.env, self.snapshot.clone())
     }
@@ -453,12 +401,10 @@ impl Phase<'_> {
         self.snapshot.as_deref().map(config::digest)
     }
 
-    /// The live controls read with the phase, handed out once.
     pub fn take_live(&self) -> Option<LiveControls> {
         self.live.borrow_mut().take()
     }
 
-    /// Each STAT source can seed its controls from the phase read while it is fresh.
     pub(crate) fn preflight_live(&self) -> Option<LiveControls> {
         self.live.borrow().clone()
     }
@@ -492,7 +438,6 @@ impl Phase<'_> {
             .map_err(storage_error)
     }
 
-    /// [Self::open], from `scopes` when it loaded the artifact's scope.
     async fn open_from(
         &self,
         scopes: &StagedScopes,
@@ -504,7 +449,6 @@ impl Phase<'_> {
         }
     }
 
-    /// Validate the archive's staged keys in batches, preserving volume order.
     async fn open_archive(&self, archive: &Archive) -> Result<Vec<StagedArtifact>> {
         let scopes = StagedScopes::load(
             &self.journal(),
@@ -523,8 +467,6 @@ impl Phase<'_> {
     }
 
     async fn index(&self) -> Result<Rc<NzbDocument>> {
-        // An upload's index write may land just after its job is released to the queue, so a
-        // missing index is read again briefly before the step falls back to its retry backoff.
         let mut waits = 0;
         loop {
             let index = staging::load_index_cached(
@@ -584,9 +526,7 @@ impl Pipeline {
                 | "Publishing"
                 | "Retaining failed repair files"
         );
-        // Publishing changes the phase after its pause and notification checks.
         let records_phase = name != "Publishing";
-        // Counters left by an earlier download in this isolate are written once due.
         crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
@@ -663,8 +603,6 @@ impl Pipeline {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
-        // Each step writes the counters it added up once, before a retry or the next
-        // step can run in another isolate.
         crate::download::flush_stats(&db, true).await;
         if cancelled {
             Ok(None)
@@ -746,8 +684,6 @@ impl Pipeline {
         .await
     }
 
-    /// Downloads files in order until the step's byte budget is spent, committing each file
-    /// that finishes. Opening and committing a file share the step that downloads it.
     async fn download_step(
         &self,
         request: &StepRequest,
@@ -763,15 +699,12 @@ impl Pipeline {
             let mut receipt = StepReceipt::default();
             let mut open = request.open.clone();
             let part_size = nzb_storage::PART_SIZE as u64;
-            // A step never writes the progress row of a file before it starts that file.
             let mut checkpoints = self
                 .stored_checkpoints(context, request.files.iter().map(|&(index, ..)| index))
                 .await?;
             for &(index, prior, bytes) in &request.files {
                 let remaining = budget.saturating_sub(used);
                 if used > 0 && remaining < part_size {
-                    // A file's size is only known once decoded, so another file starts only
-                    // while a whole part still fits in the budget.
                     break;
                 }
                 let scope = format!("{}-d{index}", self.id);
@@ -802,8 +735,6 @@ impl Pipeline {
                     Some(_) => return Err(error("download step resumed out of order")),
                     None => OpenFile {
                         index,
-                        // A retried step reuses the upload of a file it already finished.
-                        // Otherwise the upload opens once the first part needs one.
                         upload: match &stored {
                             Some(stored) if stored.first == 1 => stored.upload.to_string(),
                             _ => String::new(),
@@ -850,7 +781,6 @@ impl Pipeline {
                     }
                     file.next += 1;
                 }
-                // A receipt journaled before part CRCs were recorded leaves the file without them.
                 file.crcs = file.crcs.take().zip(part.crcs).map(|(mut crcs, more)| {
                     crcs.extend(more);
                     crcs
@@ -882,8 +812,6 @@ impl Pipeline {
                         prior + bytes,
                     )
                     .await?;
-                // Direct Unpack and early publication may start on this file while the step
-                // continues. A replayed step signals the same file again from its receipt.
                 ready.commit(index, &artifact);
                 if !artifact.complete && parity_name(&artifact.name).is_none() {
                     damaged = damaged.saturating_add(artifact.bytes.max(bytes).max(1));
@@ -908,9 +836,6 @@ impl Pipeline {
         .await
     }
 
-    /// Reads the progress rows of the step's files for this attempt in one query: each file's
-    /// download checkpoint and, once the file is committed, its name and completeness. Files
-    /// without a row are absent from the list.
     async fn stored_checkpoints(
         &self,
         context: &Phase<'_>,
@@ -966,8 +891,6 @@ impl Pipeline {
         Ok(stored)
     }
 
-    /// A file committed by an earlier pipeline version, which cleared its checkpoint at commit.
-    /// Its staged object is adopted instead of opening a second upload for it.
     async fn adopt_committed(
         &self,
         context: &Phase<'_>,
@@ -1008,7 +931,6 @@ impl Pipeline {
         journal.track(&key, None).await.map_err(storage_error)?;
         let upload = context.store.begin(&key).await.map_err(storage_error)?;
         if let Err(err) = journal.track(&key, Some(&upload)).await {
-            // Cleanup reads the journal, which lacks this ID.
             if context.store.abort(&key, &upload).await.is_err() {
                 nzb_core::observability::note("staging_multipart_abort_failed");
             }
@@ -1017,8 +939,6 @@ impl Pipeline {
         Ok(upload)
     }
 
-    /// Journals a staged object written without a multipart upload. An upload an earlier
-    /// attempt opened for the key is aborted first, so the row records the object alone.
     async fn stage_object(&self, context: &Phase<'_>, key: &str) -> Result<()> {
         let journal = context.journal();
         let Some(upload) = journal.stage(key).await.map_err(storage_error)? else {
@@ -1086,8 +1006,6 @@ impl Pipeline {
             .take(240)
             .collect();
         let key = download_key(scope);
-        // Commit the first part before prefetching articles belonging to later parts. A retry
-        // of a later part resumes from its journal.
         let more_parts = |part: u16| {
             if part == 1 {
                 0
@@ -1098,13 +1016,9 @@ impl Pipeline {
         if part >= parts.end {
             return Ok(receipt);
         }
-        // Legacy receipts never gain a partial list of CRCs on resume, so their parts hash
-        // nothing.
         let tracked = receipt.crcs.is_some();
         let first = download.part(more_parts(part), tracked);
         let mut fetched = Some(if upload.is_empty() && part == 1 {
-            // The staged object is journaled while its first articles download, so a file that
-            // ends in this part is written by one put as soon as they arrive.
             let (tracked, first) =
                 futures_util::future::join(self.stage_object(context, &key), first).await;
             tracked?;
@@ -1118,18 +1032,12 @@ impl Pipeline {
             let done = eof || damaged;
             let last =
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
-            // The part CRC folds in each whole article's yEnc CRC, so only boundary slices
-            // were hashed.
             let crc = crc.receipt(!cursor.partial);
-            // The part is uploaded and journaled while the next part's articles download.
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
                     if context.cancel.is_cancelled() {
                         return Err(storage_error(nzb_storage::StorageError::Cancelled));
                     }
-                    // A file that ends in its first part is staged with one put, even when
-                    // empty, so the object always matches this attempt's checkpoint. It needs
-                    // no multipart upload, so none is opened before its articles arrive.
                     let body = if damaged { Vec::new() } else { body };
                     let bytes = body.len() as u64;
                     let object = context.store.put(&key, body).await.map_err(storage_error)?;
@@ -1187,16 +1095,10 @@ impl Pipeline {
                     )
                     .await
             };
-            // A long transfer yields its file at a journaled part once the invocation nears its
-            // D1 query limit; the next step resumes it.
             if last {
                 commit.await?;
                 break;
             }
-            // Grouped lanes overlap a part's upload with the next part's articles once its
-            // buffer is handed off to R2, whichever source serves them. The first part can
-            // still hold its bytes while waiting for an upload ID.
-            // Both halves settle before an error returns so a retry never races a part upload.
             fetched = Some(if share > 1 && part == 1 {
                 commit.await?;
                 download.part(more_parts(part + 1), tracked).await?
@@ -1214,8 +1116,6 @@ impl Pipeline {
         Ok(receipt)
     }
 
-    /// Completes the staged upload. Safe to repeat: a finished upload is only checked. The
-    /// download checkpoint stays, so a retried step can find the finished upload again.
     async fn commit_download(
         &self,
         context: &Phase<'_>,
@@ -1228,16 +1128,10 @@ impl Pipeline {
         let cursor = &file.cursor;
         let key = download_key(&scope);
         let journal = context.journal();
-        // A file staged with a single put never opened a multipart upload, and its object is
-        // already journaled.
         let single = file.upload.is_empty();
-        // A retried commit keeps the time the file first landed.
         let mut landed = None;
-        // Only a write response can bind CRCs to an object. A HEAD after an already
-        // completed multipart upload can confirm its size but cannot supply that binding.
         let mut generation = single_put;
         if single {
-            // The put's own response confirms the object unless this checkpoint predates it.
             landed = generation
                 .as_ref()
                 .and_then(|put| put.landed(cursor.offset));
@@ -1247,8 +1141,6 @@ impl Pipeline {
                         landed = Some(object.uploaded().as_millis());
                     }
                     Some(_) => return Err(error("staged file size does not match its checkpoint")),
-                    // A single put always leaves an object, even for an empty file, so a
-                    // missing object with checkpointed bytes cannot be committed as complete.
                     None if cursor.offset != 0 => return Err(error("staged file is missing")),
                     None => {
                         self.stage_object(context, &key).await?;
@@ -1279,9 +1171,6 @@ impl Pipeline {
                     etag: etag.clone(),
                 })
                 .collect::<Vec<_>>();
-            // Completing first replaces any object an earlier attempt's single put left at the
-            // key, even one of the same size. Only an upload this job already completed fails,
-            // and its object must then match the checkpoint.
             generation = context
                 .store
                 .complete_if_open(&key, &file.upload, &parts)
@@ -1404,8 +1293,6 @@ impl Pipeline {
                 format!("Insufficient PAR2 recovery: {missing} missing or damaged blocks, {available} recovery blocks available")
             };
 
-            // A filename hint alone cannot rule out an obfuscated parity volume.
-            // Read only the first article of each pending file when an abort is possible.
             if !remaining.is_empty() {
                 let index = context.index().await?;
                 let settings = context.settings()?;
@@ -1443,8 +1330,6 @@ impl Pipeline {
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
-            // Batched journal reads cover every download, and the range reads
-            // run in parallel: one at a time per file dominates jobs with many files.
             let scopes = StagedScopes::load(
                 &context.journal(),
                 downloads
@@ -1468,7 +1353,6 @@ impl Pipeline {
                         .await
                         .map_err(storage_error)?;
                     let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&head).into();
-                    // A copy, so the 16 KiB read is freed with `head`.
                     let prefix = head[..head.len().min(64)].to_vec();
                     Ok::<_, worker::Error>(Some((staged, prefix, first_16k)))
                 })
@@ -1483,8 +1367,6 @@ impl Pipeline {
                     Some(((artifact.scope.clone(), artifact.key.clone()), *digest))
                 })
                 .collect();
-            // Downloads are written once. Repair outputs reuse keys across
-            // passes, so only download results carry to the next pass.
             let downloaded: BTreeSet<String> = probes
                 .iter()
                 .flatten()
@@ -1530,17 +1412,13 @@ impl Pipeline {
             let journal = context.journal();
             let mut job = context.fresh(&journal, &scope).await?;
             let mut group = 0;
-            // Filenames across every set of this pass.
             let mut claimed = FileNames::default();
-            // Names the sets so far describe, exactly as the files are keyed.
             let mut covered = BTreeSet::new();
             for parity_group in parity.values() {
                 let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
                     Ok(set) => set,
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
-                    // One file ID described two ways: the same conflict as
-                    // two descriptions under one name.
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
                         return failed::unrepairable(err, policy.retain_failed_output)
                             .map(|repair_failure| Verified::Unrepairable { repair_failure });
@@ -1688,7 +1566,6 @@ impl Pipeline {
             }
 
             if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
-                // An unverified index could hide an entire missing file or set.
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: Some(unverified.clone()),
@@ -1780,7 +1657,6 @@ impl Pipeline {
         output_planning: bool,
     ) -> Result<Option<bool>> {
         if direct && crate::scheduler::post_processing_paused(&Db::new(&self.env)?).await? {
-            // The normal extraction phase will use the complete staged archive after resume.
             return Ok(Some(false));
         }
         self.phase(
@@ -1932,10 +1808,6 @@ impl Pipeline {
         .await
     }
 
-    /// Deletes every final object this job has published so far.
-    /// Deletes up to `WITHDRAW_PAGES` pages of this job's published objects. Once none remain,
-    /// it also removes the early-publication markers and the provisional output root, so the
-    /// regular path starts as if nothing had been published. Returns true when done.
     async fn withdraw_published(&self) -> Result<Option<bool>> {
         self.phase(WITHDRAW_PHASE, async |context| {
             for _ in 0..WITHDRAW_PAGES {
@@ -2023,7 +1895,6 @@ impl Pipeline {
                 db: context.db,
                 job_id: self.id.as_str(),
             };
-            // Each downloaded single is its own scope; read every record in batches.
             let staging = StagedScopes::load(
                 &journal,
                 artifacts
@@ -2033,7 +1904,6 @@ impl Pipeline {
             .await
             .map_err(storage_error)?;
             for artifact in artifacts {
-                // A downloaded file is its own input; extracted files share their archive's.
                 crate::meter::inputs_landed(artifact.landed_ms.or(landed));
                 let staged = staging
                     .artifact(&artifact.scope, &artifact.key, artifact.bytes)
@@ -2078,7 +1948,6 @@ impl Pipeline {
     }
 }
 
-// worker-build exports Rust classes through its JavaScript adapter.
 #[cfg(feature = "archive-worker")]
 #[wasm_bindgen]
 #[derive(Default)]
@@ -2127,8 +1996,6 @@ impl PipelineRunner {
                     context.failure(crate::failure::cause(&safe).unwrap_or("pipeline_failed"));
                     context.reference().failure(&safe)
                 };
-                // A definitive input or recovery failure is a job outcome. The
-                // Workflow runtime should reserve exceptions for execution failures.
                 if matches!(
                     crate::failure::cause(&safe),
                     Some(
@@ -2155,8 +2022,6 @@ impl PipelineRunner {
     }
 }
 
-/// Tells the queue that this pipeline is returning, so its terminal status is picked up at once.
-/// Best effort: the regular queue tick still collects it if this is lost or slow.
 async fn settle(env: &Env, id: String) {
     let notify = crate::coordinator::command(env, crate::coordinator::Command::Settle { id });
     if !matches!(
@@ -2512,9 +2377,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     }
 
-    // At pp=1, the staged objects a PAR2 set verified: an archive whose volumes are all
-    // verified skips the archive check. Objects, not names, as a retained index may share
-    // a name with a download.
     let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
@@ -2551,7 +2413,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     .await
                 }
             };
-            // Damage fails the job here unless failed output is retained.
             if verified.is_err()
                 && (early_incomplete || !published.is_empty())
                 && withdraw_early(&pipeline, workflow).await?.is_none()
@@ -2574,7 +2435,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         .collect::<BTreeSet<_>>();
                     unchecked_archives.extend(verified);
                     if pp == 1 {
-                        // Retained PAR2 files skip archive grouping.
                         break (unchecked_archives, true, covered, retained);
                     }
                     unchecked_archives.extend(retained);
@@ -2585,8 +2445,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     group,
                     checked: results,
                 } => {
-                    // Staged downloads are immutable, so the next pass reuses
-                    // these block results and only checks new volumes.
                     checked = Rc::new(results);
                     (blocks, group)
                 }
@@ -2606,8 +2464,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     parity_name(&sizes[index].hint).as_deref() != Some(&group)
                 });
             }
-            // Use hinted slice counts to avoid rechecking after each undersized
-            // volume. Increase the minimum batch size after bad or overlapping data.
             let mut advertised = 0usize;
             let minimum = 1usize << round.min(9);
             let take = deferred
@@ -2678,7 +2534,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         singles.extend(retained);
         let mut unordered = false;
         for (format, volumes) in ambiguous {
-            // A format the policy leaves packed passes through as files, as on any group.
             if format_enabled(&policy, format) && !all_covered(&covered, &volumes) {
                 unordered = true;
             } else {
@@ -2686,8 +2541,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
         if unordered {
-            // Neither extraction nor the archive check can order these volumes.
-            // Planning grouped by NZB hints, so an archive may have been published early.
             if (early_incomplete || !published.is_empty())
                 && withdraw_early(&pipeline, workflow).await?.is_none()
             {
@@ -2751,9 +2604,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         });
         singles.extend(disabled);
     }
-    // At pp=1 a group PAR2 verified throughout is published as files, as when PAR2 covers
-    // the whole job; a group with any other volume is checked. This follows opaque RAR
-    // grouping, which may join a verified volume to unverified ones.
     if !covered.is_empty() {
         archives.retain(|archive| {
             let checked = !all_covered(&covered, &archive.volumes);
@@ -2836,8 +2686,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && !verify_only
         && !archives.is_empty()
         && singles.is_empty();
-    // With nothing published early, a job with few volumes checks its paths in the first
-    // publication step, which saves a separate step for small jobs.
     let mut check_in_publication = false;
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
@@ -2882,8 +2730,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         .any(|archive| same_archive(archive, &early.archive))
                 }))
     {
-        // Early publication stopped part way, or the verified download no longer matches what
-        // was published early: withdraw it all and publish through the regular path.
         if withdraw_early(&pipeline, workflow).await?.is_none() {
             return Ok(cancelled);
         }
@@ -2976,7 +2822,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         });
     }
     let mut scopes = Vec::with_capacity(archives.len());
-    // When each extracted archive's last volume landed, for the first-file lag.
     let mut scope_landed = Vec::with_capacity(archives.len());
     for (position, archive) in archives.into_iter().enumerate() {
         let landed = archive.last_volume_landed_ms();
@@ -3113,8 +2958,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
     }
-    // The archive step can claim the destination itself. Preparation still saves the empty
-    // manifest so an older deployment can resume this Workflow after a rollback.
     let skip_empty_standalone = output_planning
         && sizes.first().is_some_and(|file| file.skip_empty_standalone)
         && matches!(settings.destination, config::Destination::R2)
@@ -3203,8 +3046,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     })
 }
 
-/// Maps a publication plan that stops before publishing to the job outcome. `None` means the
-/// plan is ready to publish.
 fn verified_preserves(verified: &Verified, archive: &Archive) -> bool {
     match verified {
         Verified::Files(files) => archive.volumes.iter().all(|volume| files.contains(volume)),
@@ -3271,32 +3112,23 @@ fn prepared_outcome(
     }))
 }
 
-/// An early publication stands only for the identical archive: same prefix, format and staged
-/// volumes in order. A repaired or regrouped archive differs.
 fn same_archive(left: &Archive, right: &Archive) -> bool {
     left == right
 }
 
-/// Early publication needs a job whose files are all PAR2 files or volumes of planned
-/// archives, so the verified file set cannot add standalone files or regroup volumes.
-/// Whether two names claim one output: equal ignoring ASCII case, or one archive volume.
 fn same_slot(left: &str, right: &str) -> bool {
     let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
     left == right
         || archive_volume(&left).is_some_and(|volume| archive_volume(&right) == Some(volume))
 }
 
-/// Whether a PAR2 set verified every one of these staged files.
 fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bool {
     volumes
         .iter()
         .all(|volume| covered.contains(&(volume.scope.clone(), volume.key.clone())))
 }
 
-/// Withdraws everything the job published early. `None` when the job was cancelled.
 async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {
-    // Each step removes a bounded number of pages; these rounds cover every output, with
-    // one more to observe that none remain.
     let rounds = publication::MAX_OUTPUTS.div_ceil(24 * WITHDRAW_PAGES) + 1;
     for round in 0..rounds {
         let Some(done) = step(workflow, &format!("withdraw early publication {round}"), {
@@ -3452,8 +3284,6 @@ async fn download_batch(
             }
         }
         let part = request.open.as_ref().map_or(1, |file| file.next);
-        // After the first damaged file the job downloads serially, so each recovery capacity
-        // check runs before any later file starts, as early recovery expects.
         let lanes = if grouped
             && (request.files.len() > 1 || proof_slots.is_some())
             && damaged_bytes == 0
@@ -3473,8 +3303,6 @@ async fn download_batch(
             };
             request.lanes(lanes, files)
         });
-        // The first download checkpoint owns the dispatch event. Workflow replays
-        // skip its callback and download retries carry a later attempt number.
         let recovery = recovery.take();
         let Some(receipt) = step_with_timeout_and_attempt(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
@@ -3492,7 +3320,6 @@ async fn download_batch(
                             .map(|version| version.tag());
                         observability::par2_recovery_dispatch(dispatch, tag.as_deref());
                     }
-                    // A speed limit or pause keeps the step serial, so waves stay paced.
                     let paced = match &lane_requests {
                         Some(_) => download::paced(&pipeline.env, &Db::new(&pipeline.env)?).await?,
                         None => true,
@@ -3550,8 +3377,6 @@ async fn download_batch(
                 damaged_bytes =
                     damaged_bytes.saturating_add(artifact.bytes.max(files[index].bytes).max(1));
                 if early_recovery && !abort_download_only && damaged_bytes >= check_after {
-                    // Check the first damaged file, then wait for the damaged byte count to
-                    // double so rereading previous files stays linear in downloaded bytes.
                     check_after = damaged_bytes.saturating_mul(2);
                     check = Some(index);
                 }
@@ -3598,8 +3423,6 @@ async fn download_batch(
 }
 
 impl Pipeline {
-    /// Lanes available to a grouped download step: one without the lane binding. The optional
-    /// `DOWNLOAD_LANES` var lowers the count; `1` turns lanes off without a code rollback.
     fn lane_count(&self, local_provider: bool) -> usize {
         let bound = worker::js_sys::Reflect::get(&self.env, &"LANES".into())
             .is_ok_and(|binding| !binding.is_undefined() && !binding.is_null());
@@ -3618,9 +3441,6 @@ impl Pipeline {
             .map_or(DOWNLOAD_LANES, |lanes| lanes.clamp(1, max))
     }
 
-    /// Downloads each request's file in its own lane object and joins the receipts. Lanes are
-    /// separate invocations, so their article reads, decoding, hashing and part uploads run in
-    /// parallel. Each lane journals its parts, and a retried step resumes every file.
     async fn download_lanes(
         &self,
         requests: Vec<StepRequest>,
@@ -3637,13 +3457,7 @@ impl Pipeline {
             .map_or(0, |request| request.missing_allowance);
         let results: std::cell::RefCell<Vec<Option<Result<Option<StepReceipt>>>>> =
             std::cell::RefCell::new((0..requests.len()).map(|_| None).collect());
-        // Lanes finished in file order so far, the missing articles they reported, and
-        // whether one of them stopped further signals.
         let signalled = std::cell::Cell::new((0usize, 0usize, false));
-        // Direct Unpack and early publication may start on a file as soon as it and every
-        // file before it in the step have committed. As in a serial step, no file is signalled
-        // after an earlier one failed, stayed open, arrived damaged or took the job past its
-        // missing articles.
         let advance = || {
             let results = results.borrow();
             let (mut next, mut missing, mut stopped) = signalled.get();
@@ -3655,8 +3469,6 @@ impl Pipeline {
                             for file in &receipt.committed {
                                 ready.commit(file.index, &file.artifact);
                             }
-                            // A damaged file ends the signals, as it ends a serial step: its
-                            // recovery check runs before any later file can be published.
                             stopped = lane_damaged(receipt);
                         } else {
                             stopped = true;
@@ -3672,8 +3484,6 @@ impl Pipeline {
             let (namespace, results, advance) = (&namespace, &results, &advance);
             async move {
                 let result = async {
-                    // A retry reaches the same object and waits for any earlier attempt on
-                    // that file. Proof files use their fixed slot in the full download order.
                     let file = request.files.first().map_or(position, |file| file.0);
                     let name = match proof_slots {
                         Some((host, _)) => format!("provider/{host}/{slot}"),
@@ -3720,8 +3530,6 @@ impl Pipeline {
                     if proof_slots.map_or(position, |(_, slots)| slots[position]) != slot {
                         continue;
                     }
-                    // Finish initial peers even if an earlier peer returned immediately.
-                    // Beyond those peers only start a file while ordered receipts can advance.
                     if position >= lanes && signalled.get().2 {
                         break;
                     }
@@ -3729,12 +3537,7 @@ impl Pipeline {
                 }
             }
         });
-        // Every lane runs to its end before the step returns, so none outlives the step.
         futures_util::future::join_all(calls).await;
-        // Results count in file order. A lane after an unfinished one is not reported, as in
-        // a serial step; its committed upload is adopted again when the job reaches it.
-        // Past the job's missing-article allowance the result is final, so a later lane's
-        // error cannot replace the completion-threshold failure.
         let mut receipts = Vec::new();
         let mut missing = 0;
         for result in results.into_inner() {
@@ -3742,12 +3545,9 @@ impl Pipeline {
                 break;
             };
             let Some(receipt) = result? else {
-                // A cancelled job ends its lanes without a receipt.
                 return Ok(None);
             };
             missing += receipt.missing;
-            // A damaged file ends the step, as in a serial step, so its recovery check runs
-            // before any later file in this group is signalled or published.
             let unfinished =
                 lane_unfinished(&receipt) || missing > allowance || lane_damaged(&receipt);
             receipts.push(receipt);
@@ -3759,7 +3559,6 @@ impl Pipeline {
     }
 }
 
-/// Whether a lane committed a damaged file other than parity.
 fn lane_damaged(receipt: &StepReceipt) -> bool {
     receipt
         .committed
@@ -3767,7 +3566,6 @@ fn lane_damaged(receipt: &StepReceipt) -> bool {
         .any(|file| !file.artifact.complete && parity_name(&file.artifact.name).is_none())
 }
 
-/// Whether a lane left its file uncommitted.
 fn lane_unfinished(receipt: &StepReceipt) -> bool {
     receipt.committed.is_empty() || receipt.open.is_some() || receipt.damaged
 }
@@ -3777,7 +3575,6 @@ struct LaneRequest {
     job: String,
     request: StepRequest,
     download_only: bool,
-    /// The calling Workflow step's deadline, so the lane records its stage receipt.
     #[serde(default)]
     deadline: Option<u64>,
 }
@@ -3788,13 +3585,10 @@ enum LaneReply {
     Failed(String),
 }
 
-/// Runs one file of a grouped download step in its own invocation. Progress lives in the
-/// job's D1 checkpoints and staged uploads. A retry of the file uses the same lane object.
 #[cfg(feature = "archive-worker")]
 #[worker::durable_object]
 pub struct DownloadLane {
     env: Env,
-    /// One download at a time per file, so a retry never writes beside a stale attempt.
     busy: futures_util::lock::Mutex<()>,
 }
 
@@ -3804,8 +3598,6 @@ async fn proof_lane_permit() -> futures_util::lock::OwnedMutexGuard<()> {
 
     use futures_util::lock::Mutex;
 
-    // Two co-located proof lanes fit their bounded article wave and both multipart buffers
-    // into the isolate. Additional lanes wait while keeping their own file ordering lock.
     thread_local! {
         static PERMITS: [Arc<Mutex<()>>; 2] = std::array::from_fn(|_| Arc::new(Mutex::new(())));
     }
@@ -3826,8 +3618,6 @@ impl worker::DurableObject for DownloadLane {
     }
 
     async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
-        // Publication has no lane state. Each part gets its own invocation
-        // before making the R2 calls through the PAR2 binding.
         if request.path() == "/publish" {
             let context =
                 nzb_core::observability::Observation::request("lane", "/publish", &request, true);
@@ -3855,9 +3645,6 @@ impl worker::DurableObject for DownloadLane {
                 env: self.env.clone(),
                 id: lane.job,
             };
-            // The step reports its failure message, as the same step would without lanes.
-            // The lane runs under its step's deadline, which also lets it record the fetch
-            // stage receipt the step would have written.
             let deadline = lane
                 .deadline
                 .unwrap_or_else(|| crate::meter::now() + LANE_DEADLINE_MS);
@@ -3967,17 +3754,14 @@ impl Archive {
     }
 }
 
-/// Groups archive volumes. Files that claim another file's volume stay single.
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {
     let (archives, mut singles, ambiguous) = group_volumes(files);
     singles.extend(ambiguous.into_iter().flat_map(|(_, volumes)| volumes));
     (archives, singles)
 }
 
-/// Format and files of each group in which two files claim one volume.
 type Unordered = Vec<(&'static str, Vec<Artifact>)>;
 
-/// Groups archive volumes and returns files that claim another file's volume separately.
 fn group_volumes(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>, Unordered) {
     let grouped = volumes::group(files, |file| file.name.as_str());
     let archives = grouped
@@ -4023,8 +3807,6 @@ pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Block results carried to the next step stay well inside its output limit;
-/// files past the budget are checked again.
 const REUSE_BYTES: usize = 256 * 1024;
 
 fn reusable(checked: &[CheckedFile]) -> usize {
@@ -4051,8 +3833,6 @@ async fn match_parity_names(
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
-    // Keep length separate to skip probing staged objects of unrelated sizes.
-    // A present digest with no name is ambiguous within that length.
     let mut expected = BTreeMap::<_, HashMap<_, Option<_>>>::new();
     let mut named = BTreeSet::new();
     for file in set.files() {
@@ -4068,8 +3848,6 @@ async fn match_parity_names(
             }
         }
     }
-    // A staged file this set already names, possibly under an alias an earlier set gave
-    // it, is not a candidate for another of its files.
     let named_objects = named
         .iter()
         .filter_map(|name| files.get(*name))
@@ -4085,8 +3863,6 @@ async fn match_parity_names(
         {
             continue;
         }
-        // Probed downloads are already hashed; files repaired earlier in
-        // this pass are read here.
         let digest = match first_16k.get(&(artifact.scope.clone(), artifact.key.clone())) {
             Some(&digest) => digest,
             None => {
@@ -4104,20 +3880,15 @@ async fn match_parity_names(
         }
     }
     for (target, mut names) in matches {
-        // Names an earlier set gave one staged file are a single candidate.
         let objects = names
             .iter()
             .map(|name| (&files[name].scope, &files[name].key))
             .collect::<BTreeSet<_>>();
         if objects.len() == 1 {
-            // Prefer a name no earlier set describes, which this set may take over.
             names.sort_by_key(|name| earlier.contains(name));
             names.truncate(1);
         }
         if let [old] = names.as_slice() {
-            // A file an earlier set describes keeps its name; this set gets its own copy.
-            // A copy whose name claims the same output or archive volume as the original
-            // would conflict with it, so that file takes the new name as before.
             if earlier.contains(old) && !same_slot(old, target) {
                 let mut artifact = files[old].clone();
                 artifact.name = target.into();
@@ -4142,8 +3913,6 @@ async fn normalize_archive_outputs(
 ) -> Result<()> {
     use nzb_storage::RangeStore;
 
-    // A single opaque payload can inherit the download title once its bytes
-    // identify a supported media format. Leave ambiguous multi-file names alone.
     let [artifact] = artifacts else { return Ok(()) };
     let leaf = artifact.name.rsplit('/').next().unwrap_or(&artifact.name);
     let stem = leaf.split_once('.').map_or(leaf, |(stem, _)| stem);
