@@ -3660,7 +3660,10 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual((await protectedObjects.all()).results, sharedJournal);
   assert.equal(await db.prepare("SELECT remove_output_after FROM jobs WHERE id = ?")
     .bind(sharedJob).first("remove_output_after"), null);
+  await db.prepare("INSERT INTO completed_objects VALUES (?, ?)").bind(legacyOutput, "tv/legacy/a.txt").run();
   await arr("history", { name: "delete", value: legacyOutput });
+  assert.equal(await db.prepare("SELECT count(*) AS count FROM completed_objects WHERE job_id = ?")
+    .bind(legacyOutput).first("count"), 0, "history removed without its files drops its object journal");
   settings.output.retain_failed_output = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const retainedIds = ["alpha", "missing", ...quarantineExtras, "par2"];
@@ -5115,6 +5118,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyDamagedResult = await finished(damaged);
   assert.equal(earlyDamagedResult.status, "Failed");
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
+  assert.ok(!earlyReads.some(({ reads }) => reads.includes(`_staging/${damaged}-d2/file`)),
+    "the damaged archive is never published early");
   assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
@@ -5631,6 +5636,12 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   for (const id of recoveredIds) assert.equal(await staging.head(`_indexes/${id}.nzb`), null);
   await arr("queue", { name: "delete", value: rebuilt.join(",") });
   await until(async () => (await staging.list()).objects.length === 5);
+  const failedJob = `job-${randomBytes(16).toString("base64url")}`;
+  const failedArtifact = `_staging/${failedJob}-d0/file`;
+  await db.prepare(
+    "INSERT INTO jobs(id,name,category,priority,bytes,state,finished) VALUES (?, 'Failed before sweep', 'tv', 0, 1, 'failed', unixepoch())",
+  ).bind(failedJob).run();
+  await staging.put(failedArtifact, "fixture");
   const started = Date.now();
   const interrupted = await Promise.all([0, 1, 2].map(async (i) => {
     const key = `_benchmarks/dead-run-${i}`;
@@ -5652,7 +5663,10 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
     await assert.rejects(upload.complete([part]));
     assert.equal(await staging.head(key), null);
   }
-  assert.deepEqual((await staging.list()).objects.map(({ key }) => key), [heldIndex, heldArtifact]);
+  assert.deepEqual((await staging.list()).objects.map(({ key }) => key).sort(),
+    [heldIndex, heldArtifact, failedArtifact].sort(), "the sweep keeps a failed job's artifacts for its retry");
+  await staging.delete(failedArtifact);
+  await db.prepare("DELETE FROM jobs WHERE id = ?").bind(failedJob).run();
   await api(`/api?mode=queue&name=delete&value=${held}`);
   await until(async () => (await staging.list()).objects.length === 0);
 
