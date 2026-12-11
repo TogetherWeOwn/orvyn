@@ -1,5 +1,8 @@
 #![cfg(target_arch = "wasm32")]
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "the control, archive and articles builds each use a subset of the shared modules"
+)]
 
 mod archive_client;
 #[cfg(feature = "archive-worker")]
