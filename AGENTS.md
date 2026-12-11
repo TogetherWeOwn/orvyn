@@ -38,7 +38,7 @@ The most common defect in this repo is a change that works on the path you teste
 
 - **API.** A route, field or error change keeps the `*arr`-compatible API working for existing clients, at root and under `APP_BASE_PATH`.
 - **Dashboard.** UI text stays translatable (the Spanish catalog ships with the assets).
-- **Bindings and deploys.** A new binding, bucket, Durable Object class or secret lands in the Wrangler config for both production and `[env.staging]` (the template PR previews are made from), and in `.github/scripts/deploy-workers.sh` when it needs a secret.
+- **Secrets.** A new Worker secret lands in `.github/scripts/deploy-workers.sh`.
 - **Migrations.** A D1 schema change is a new numbered file in `workers/control/migrations`. Production deploys on merge, so it must be rollback-safe: expand now, contract in a later release.
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 

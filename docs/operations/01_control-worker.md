@@ -30,8 +30,6 @@ With a read-only mount, use copy import and disable client-side source deletion.
 
 For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the `BENCHMARK_API_TOKEN` Worker secret, scoped to the deployment account with Analytics Read.
 
-Leave `POLL_DIVISOR` unset in deployments; only the workerd smoke sets it.
-
 ## Deploys
 
 The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
@@ -74,7 +72,7 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 
 Cloudflare does not roll a Worker back past a Durable Object migration. Control versions from migration `v3` onward define `PipelineLauncher` and `DownloadLane`, so an earlier control version cannot be restored that way. To return downloads to one file at a time, started from the queue object, deploy the serving control version again with `DOWNLOAD_LANES` set to `1` and `PLACEMENT_HINT` set to an empty string. The Articles Worker's `PLACEMENT_HINT` only places provider objects created later. Code that is older again ships as a new version that still exports both classes.
 
-`PLACEMENT_HINT` must hold the same value on control and articles. It also names the queue coordinator, and a renamed coordinator waits out Cloudflare's post-deploy overlap before it ticks (`HANDOVER_FENCE` in `workers/control/src/coordinator.rs`), so dispatch pauses for about six minutes after the name changes. To roll back to a control version older than the coordinator handover (migration `0023_queue_coordinator.sql`):
+`PLACEMENT_HINT` names the queue coordinator, and a renamed coordinator waits out Cloudflare's post-deploy overlap before it ticks (`HANDOVER_FENCE` in `workers/control/src/coordinator.rs`), so dispatch pauses for about six minutes after the name changes. To roll back to a control version older than the coordinator handover (migration `0023_queue_coordinator.sql`):
 
 1. Set `PLACEMENT_HINT` to an empty string on the serving version.
 2. Wait until `queue_control.previous_coordinator` is `NULL` and `coordinator` is `queue`, about six minutes later. The regional object clears that column itself, after deleting its alarm, so a `NULL` means it has stopped. Its logs show `queue_coordinator_retired`.
