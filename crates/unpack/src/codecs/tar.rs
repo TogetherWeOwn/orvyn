@@ -86,7 +86,6 @@ pub(super) fn decode(mut reader: impl Read, bridge: &Bridge) -> Result<()> {
     let mut header = [0u8; BLOCK];
     let mut copy_buffer = vec![0; COPY_BYTES];
     let mut next_path = None;
-    // Bound metadata and directory records as well as the number of files.
     for _ in 0..=MAX_ENTRIES * 2 {
         reader.read_exact(&mut header)?;
         if header.iter().all(|&byte| byte == 0) {
@@ -199,7 +198,6 @@ mod tests {
 
     impl Read for CountPayloadReads<'_> {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            // Count even a short read at a cache boundary within a payload.
             if self.position < MEMBERS * RECORD_SIZE && self.position % RECORD_SIZE >= BLOCK {
                 self.calls.fetch_add(1, Ordering::Relaxed);
             }
@@ -271,7 +269,6 @@ mod tests {
             assert_eq!(members, MEMBERS);
             assert_eq!(ranges, archive.len().div_ceil(PART_SIZE));
         });
-        // The previous io::copy path used at least one read per 8 KiB.
         let baseline = MEMBERS * MEMBER_SIZE / (8 * 1024);
         let actual = calls.load(Ordering::Relaxed);
         assert!(actual <= baseline / 4, "{actual} payload reads");

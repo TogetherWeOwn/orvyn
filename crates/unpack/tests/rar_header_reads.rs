@@ -1,6 +1,3 @@
-//! Range reads issued while a multi-volume RAR catalog is parsed. The catalog
-//! walk visits every volume twice (ordering, then opening), so each head and
-//! tail range should reach the store once.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;
@@ -30,13 +27,10 @@ const RAR4_SINGLE: &[u8] = include_bytes!("../fixtures/compressed.rar");
 
 type Read = (String, u64, usize);
 
-/// A store that records every range it serves and can fail chosen reads.
 struct Counting<'a> {
     store: &'a support::Memory,
     reads: RefCell<Vec<Read>>,
-    /// Fail the read of this key at this offset instead of serving it.
     fail: Option<(String, u64)>,
-    /// Serve this key's reads one byte short instead of the requested length.
     short: Option<String>,
 }
 
@@ -76,18 +70,14 @@ impl RangeStore for Counting<'_> {
     }
 }
 
-/// What a decode produced and the store reads it took.
 #[derive(Debug, PartialEq)]
 struct Run {
     outputs: Result<Vec<(String, Vec<u8>)>, String>,
-    /// Reads made before the first output entry began, minus the format probe.
     header: usize,
-    /// Reads made after the first output entry began.
     data: usize,
     reads: Vec<Read>,
 }
 
-/// Decode `volumes` staged in the given order. `configure` can fail reads.
 fn decode(
     volumes: &[Vec<u8>],
     password: Option<&str>,
@@ -123,7 +113,6 @@ fn decode(
             .map(|outputs| outputs.into_iter().map(|(_, entry)| entry).collect())
             .map_err(|error| error.to_string());
             let reads = store.reads.into_inner();
-            // The format check reads the first volume's signature once.
             let before = began.into_inner().unwrap_or(reads.len());
             let header = before.saturating_sub(1);
             let data = reads.len() - before;
@@ -145,7 +134,6 @@ async fn stage(
 ) -> nzb_storage::Result<Vec<StagedArtifact>> {
     let mut staged = Vec::new();
     for (index, volume) in volumes.iter().enumerate() {
-        // Keys carry no volume order or extension.
         staged.push(
             job.stage(
                 &format!("opaque-{:03}", (index * 7919) % 1000),
@@ -165,7 +153,6 @@ fn vint(mut value: u64, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-/// A RAR5 block: header CRC, header size, then the fields.
 fn rar5_block(fields: &[u8]) -> Vec<u8> {
     let mut sized = Vec::new();
     vint(fields.len() as u64, &mut sized);
@@ -175,9 +162,7 @@ fn rar5_block(fields: &[u8]) -> Vec<u8> {
     block
 }
 
-/// Stored RAR5 volumes that split one file of `size` bytes into `count` parts.
 fn rar5_set(count: usize, volume_bytes: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
-    // Leave room for the headers around each part's data.
     let part = volume_bytes - 96;
     let payload: Vec<u8> = (0..part * count)
         .map(|index| (index * 31 + index / 251) as u8)
@@ -233,7 +218,6 @@ fn rar5_set(count: usize, volume_bytes: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     (volumes, payload)
 }
 
-/// RAR4 block: header CRC16, type, flags, size, then the fields.
 fn rar4_block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
     let mut block = vec![kind];
     block.extend(flags.to_le_bytes());
@@ -243,8 +227,6 @@ fn rar4_block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
     [crc.to_le_bytes().as_slice(), &block].concat()
 }
 
-/// Stored RAR4 volumes splitting one file. Only numbered volumes say where
-/// they belong, so unnumbered ones must be supplied in order.
 fn rar4_set(count: usize, volume_bytes: usize, numbered: bool) -> (Vec<Vec<u8>>, Vec<u8>) {
     let part = volume_bytes - 128;
     let payload: Vec<u8> = (0..part * count)
@@ -312,9 +294,6 @@ fn reversed<T: Clone>(items: &[T]) -> Vec<T> {
 const VOLUME: usize = 200 * 1024;
 const FAILED: &str = "staged object is missing";
 
-/// Check a decode against the output and read counts of a set whose catalog
-/// is walked twice. `header` was twice the volume count before ranges were
-/// remembered; `data` has never changed.
 #[track_caller]
 fn check(
     volumes: &[Vec<u8>],
@@ -337,13 +316,11 @@ fn check(
 #[test]
 fn generated_volumes_are_a_valid_archive() {
     let (volumes, bytes) = rar5_set(3, 4096);
-    // Each volume is one range: 6 header reads before.
     check(&volumes, None, Ok(payload(bytes)), 3, 3);
 }
 
 #[test]
 fn seven_volume_fixture_reads_each_catalog_range_once() {
-    // 14 header reads before; the reversed set saved one by a cache hit.
     check(&fixture(0..7), None, Ok(text()), 7, 7);
     check(&fixture((0..7).rev()), None, Ok(text()), 7, 7);
 }
@@ -351,7 +328,6 @@ fn seven_volume_fixture_reads_each_catalog_range_once() {
 #[test]
 fn reads_each_range_of_a_thirty_two_volume_set_once() {
     let (volumes, bytes) = rar5_set(32, VOLUME);
-    // 128 header reads before.
     check(&volumes, None, Ok(payload(bytes.clone())), 64, 32);
     check(&reversed(&volumes), None, Ok(payload(bytes)), 64, 32);
 }
@@ -359,8 +335,6 @@ fn reads_each_range_of_a_thirty_two_volume_set_once() {
 #[test]
 fn saving_is_capped_at_sixty_four_reads() {
     let (volumes, bytes) = rar5_set(100, VOLUME);
-    // 4N = 400 header reads before. Only the first 64 ranges are remembered,
-    // so the second pass still reads the other 136 of the 200.
     check(&volumes, None, Ok(payload(bytes.clone())), 400 - 64, 100);
     check(&reversed(&volumes), None, Ok(payload(bytes)), 400 - 64, 100);
 }
@@ -369,7 +343,6 @@ fn saving_is_capped_at_sixty_four_reads() {
 fn rar4_sets_read_each_range_once() {
     let (unnumbered, bytes) = rar4_set(8, VOLUME, false);
     let (numbered, _) = rar4_set(8, VOLUME, true);
-    // 32 header reads before.
     check(&unnumbered, None, Ok(payload(bytes.clone())), 16, 8);
     check(&numbered, None, Ok(payload(bytes.clone())), 16, 8);
     check(&reversed(&numbered), None, Ok(payload(bytes)), 16, 8);
@@ -482,7 +455,6 @@ fn storage_errors_surface_unchanged() {
     let run = failed(3, 0);
     assert_eq!(run.outputs, Err(FAILED.to_owned()));
     assert_eq!(run.header, 7);
-    // The tail range is reached after the heads of volumes 0..=4.
     let run = failed(5, 196_608);
     assert_eq!(run.outputs, Err(FAILED.to_owned()));
     assert_eq!(run.header, 12);

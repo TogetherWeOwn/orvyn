@@ -29,7 +29,6 @@ use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, P
 
 const SLICE_BYTES: u64 = 128 * 1024 * 1024;
 const SLICE_CACHE_PAGES: usize = 8;
-// Each chunk suspends the decoder once to hand output to the multipart writer.
 const OUTPUT_CHUNK: usize = 1024 * 1024;
 const MIN_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -63,7 +62,6 @@ impl Rar5Member {
 
     pub fn can_decode(&self, progress: Option<&Rar5Progress>) -> bool {
         let budget = self.input_budget(progress);
-        // Avoid another checkpoint for a small remainder when a larger prefix will follow.
         budget >= PART_SIZE as u64 || (progress.is_none() && budget != 0)
     }
 
@@ -148,7 +146,6 @@ pub async fn large_rar5_member<B: RangeStore>(
     cancel: &CancellationToken,
 ) -> Result<Option<Rar5Member>> {
     match catalog_member(store, volumes, cancel, MIN_MEMBER_BYTES).await {
-        // The regular extractor retains its existing archive and password rules.
         Err(Error::Rar(unrar_rs::RarError::Io(error))) => Err(Error::Io(error)),
         Err(
             Error::Format
@@ -196,8 +193,6 @@ impl CatalogRange {
     }
 }
 
-// Let the existing volume parser walk the prefetched bytes and report the
-// first unavailable read. The full catalog still owns validation and retries.
 struct CatalogHeader<'a> {
     prefix: io::Cursor<&'a [u8]>,
     size: u64,
@@ -267,8 +262,6 @@ pub(crate) async fn prefetch_catalog<'a, B: RangeStore>(
     cancel: &CancellationToken,
     minimum: u64,
 ) -> Result<CatalogInput<'a, B>> {
-    // At most 2 MiB of headers and 2 MiB of demanded tails. Walk each prefix
-    // independently so split archives can keep four storage reads in flight.
     let packed = volumes
         .iter()
         .fold(0u64, |total, volume| total.saturating_add(volume.bytes()));
@@ -634,8 +627,6 @@ fn decode(
         verified: verified_input,
         crc: Hasher::new_with_initial(input_crc32),
     };
-    // The resumable extractor decodes a single member, so its one window can
-    // use a larger page cache than the per-coder default.
     let allocator = window::RarAllocator(window::factory_with_pages(
         bridge.clone(),
         batches,
@@ -652,9 +643,6 @@ fn decode(
         version: member.version,
         unpacked: member.size,
         input_budget,
-        // Stop just after a multipart boundary when the decoder reaches its
-        // output budget. A match can cross the boundary, and a pending filter
-        // or the input budget can still leave a larger tail for the caller.
         output_budget: output_budget.saturating_sub(output_bytes % PART_SIZE as u64),
     };
     let slice = decode_rar5_slice(&mut input, &mut output, options, &limits, decoder)
@@ -719,9 +707,6 @@ impl Read for Packed {
         if read == 0 {
             return Ok(0);
         }
-        // The decoder refills its bitstream in smaller increments than an R2
-        // part. Reuse the reader's aligned cache across those refills so the
-        // next range can be fetched while the current range is decoded.
         volume.seek(SeekFrom::Start(start))?;
         volume.read_exact(&mut out[..read])?;
         let end = self.offset + read as u64;
@@ -768,9 +753,6 @@ struct Output {
     limit: u64,
 }
 
-/// Buffer capacity for the next chunk when `remaining` bytes can still be
-/// written: a short tail must not reserve a full chunk, and a member with
-/// nothing left needs no buffer at all.
 fn output_capacity(remaining: u64) -> usize {
     remaining.min(OUTPUT_CHUNK as u64) as usize
 }
@@ -786,7 +768,6 @@ impl Output {
         }
     }
 
-    /// Send the last chunk of the slice without allocating a replacement.
     fn finish(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.bytes);
         if !bytes.is_empty() {
@@ -894,9 +875,6 @@ mod tests {
 
         use super::*;
 
-        // The slice writer sizes each chunk by what its member still has to emit:
-        // the tail of a member does not reserve a full chunk, and the end of a
-        // slice sends its last chunk without allocating a replacement.
         fn run_output(
             written: u64,
             limit: u64,
@@ -945,7 +923,6 @@ mod tests {
             assert_eq!(writes, [4096]);
             assert_eq!(requested, 4096, "one exact buffer and no replacement");
 
-            // A final flush of a finished member sends its bytes and allocates nothing.
             let (requested, writes) = run_output(0, 4096, 4096, |output| output.flush());
             assert_eq!(writes, [4096]);
             assert_eq!(requested, 4096);
@@ -953,8 +930,6 @@ mod tests {
 
         #[test]
         fn slice_end_does_not_replace_the_last_chunk() {
-            // A slice that stops with its member unfinished sends the partial
-            // chunk and allocates nothing further.
             let limit = 8 * OUTPUT_CHUNK as u64;
             let (requested, writes) = run_output(0, limit, 4096, |output| output.finish());
             assert_eq!(writes, [4096]);
@@ -970,7 +945,6 @@ mod tests {
             assert_eq!(writes, [OUTPUT_CHUNK, tail]);
             assert_eq!(requested, OUTPUT_CHUNK + tail);
 
-            // A slice resumed late in a member only reserves what is left.
             let (requested, writes) =
                 run_output(limit - 4096, limit, 4096, |output| output.finish());
             assert_eq!(writes, [4096]);

@@ -448,7 +448,6 @@ fn seven_zip(
             if entry.is_directory() {
                 return Ok(true);
             }
-            // Windows reparse points and Unix symbolic links carry special data.
             if seven_zip_link(entry.windows_attributes()) {
                 return Err(sevenz_rust2::Error::Other("7z link entry".into()));
             }
@@ -470,7 +469,6 @@ fn seven_zip(
 }
 
 fn seven_zip_catalog(reader: &mut Reader, password: &Password) -> Result<Archive> {
-    // Bound both the raw and decoded catalog before allocating payload decoders.
     const HEADER_LIMIT_KIB: usize = 512;
     let catalog =
         match Archive::read_with_memory_limit(reader, &Password::empty(), HEADER_LIMIT_KIB) {
@@ -560,16 +558,12 @@ fn zip_paths(reader: Reader) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-/// Locate every member's body when all members are stored without encryption.
-/// Offsets are positions in the logical concatenation of the volumes.
 pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<StoredMember>>> {
     let reader = Reader::new(bridge.clone(), sizes)?;
-    // Probe with small ranges and a fixed budget; past it, the decoder decides.
     reader.set_catalog_budget(Some((64 * 1024, 16 * 1024 * 1024)))?;
     let reader = split_zip::normalize(reader)?;
     let body_limit = reader.body_limit;
     let mut archive = open_normalized(reader)?;
-    // The normaliser and the ZIP library locate the directory independently.
     let body_limit = body_limit.min(archive.central_directory_start());
     let mut members = Vec::new();
     let mut previous_end = 0;
@@ -578,8 +572,6 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
         if entry.is_dir() {
             continue;
         }
-        // Members in archive order keep header probes moving forward, so
-        // each staged range is fetched at most once.
         if entry.header_start() < previous_end {
             return Ok(None);
         }
@@ -603,7 +595,6 @@ pub(crate) fn stored_zip(sizes: &[u64], bridge: &Bridge) -> Result<Option<Vec<St
             .map_err(zip_error)?
             .data_start()
             .ok_or(Error::Invalid("ZIP member offset"))?;
-        // The copy reads original bytes, so a body may not reach the directory.
         if offset.checked_add(size).is_none_or(|end| end > body_limit) {
             return Err(Error::Invalid("ZIP member overlaps its directory"));
         }

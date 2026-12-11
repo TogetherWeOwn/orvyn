@@ -46,7 +46,6 @@ struct StoredPart {
 
 impl StoredPart {
     fn range(&self, offset: u64) -> ReadRange {
-        // Bound speculative memory independently from downloader range sizes.
         const READ_AHEAD_BYTES: u64 = 1024 * 1024;
         ReadRange {
             volume: self.volume,
@@ -56,9 +55,6 @@ impl StoredPart {
     }
 }
 
-/// Catalog ranges read while a budget is set. Ordering the volumes of a set and
-/// then opening them parse the same head and tail ranges, but the cache holds
-/// one range. The first ranges stay so the second, in-order pass finds them.
 #[derive(Default)]
 struct Memo {
     ranges: Vec<CachedRange>,
@@ -75,7 +71,6 @@ impl Memo {
         })
     }
 
-    /// Only a complete range is remembered; a failed or short read never is.
     fn insert(&mut self, range: &CachedRange) {
         if self.ranges.len() < Self::MAX_RANGES
             && self.bytes + range.bytes.len() <= Self::MAX_BYTES
@@ -102,8 +97,6 @@ struct Cache {
     packed: bool,
 }
 
-// Two packed ranges can be live while the decoder fills an R2 multipart part.
-// Bound them separately from the multipart and dictionary buffers.
 pub(crate) fn packed_range(position: u64, size: u64) -> (u64, usize) {
     const BYTES: u64 = 4 * 1024 * 1024;
     let start = position / BYTES * BYTES;
@@ -358,7 +351,6 @@ impl Read for Reader {
             cache.current = cache.ahead.take().expect("prefetched range");
             start
         } else {
-            // Only the decoder uses this cache. Storage replies never acquire the lock.
             cache.refill(
                 &self.input.bridge,
                 volume_id,
@@ -407,7 +399,6 @@ mod tests {
 
     const VOLUME: u64 = 200 * 1024;
     const HEAD: (u64, usize) = (0, CATALOG_RANGE_BYTES as usize);
-    // The last 8 KiB of a volume.
     const TAIL: (u64, usize) = (3 * CATALOG_RANGE_BYTES, 8 * 1024);
 
     type Fetch = (usize, u64, usize);
@@ -418,8 +409,6 @@ mod tests {
             .collect()
     }
 
-    /// Run `body` as the decoder and answer its range reads. `answer` returns
-    /// `None` to serve the true bytes.
     fn serve(
         volumes: usize,
         body: impl FnOnce(Reader) -> io::Result<()> + Send + 'static,
@@ -461,7 +450,6 @@ mod tests {
         content(index, offset, 1)[0]
     }
 
-    /// Read the first and last bytes of every volume, as a parser does.
     fn walk(reader: &Reader) -> io::Result<()> {
         for (index, volume) in reader.volumes().enumerate() {
             assert_eq!(read_at(&volume, 0)?, expect_at(index, 0));
@@ -482,11 +470,9 @@ mod tests {
             |reader| {
                 reader.set_catalog_budget(budget())?;
                 walk(&reader)?;
-                // Replacing the budget starts the second pass with the memo intact.
                 reader.set_catalog_budget(budget())?;
                 walk(&reader)?;
                 walk(&reader)?;
-                // Dropping the budget ends the catalog phase and forgets the ranges.
                 reader.set_catalog_budget(None)?;
                 reader.set_catalog_budget(budget())?;
                 walk(&reader)
@@ -512,7 +498,6 @@ mod tests {
             },
             |_, _| None,
         );
-        // Whole-volume reads of the non-catalog path, one per alternation.
         assert_eq!(reads.len(), 4, "{reads:?}");
         assert!(reads
             .iter()
@@ -526,15 +511,11 @@ mod tests {
             |reader| {
                 reader.set_catalog_budget(budget())?;
                 let volumes: Vec<_> = reader.volumes().collect();
-                // The store fails the first attempt at volume 0's head.
                 assert!(read_at(&volumes[0], 0).is_err());
-                // It serves volume 1's head one byte short.
                 let short = read_at(&volumes[1], 0).unwrap_err();
                 assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
-                // Each retry reaches the store and then succeeds.
                 assert_eq!(read_at(&volumes[0], 0)?, expect_at(0, 0));
                 assert_eq!(read_at(&volumes[1], 0)?, expect_at(1, 0));
-                // Only the complete retries are remembered.
                 assert_eq!(read_at(&volumes[1], VOLUME - 1)?, expect_at(1, VOLUME - 1));
                 assert_eq!(read_at(&volumes[0], 0)?, expect_at(0, 0));
                 assert_eq!(read_at(&volumes[1], 0)?, expect_at(1, 0));
@@ -570,7 +551,6 @@ mod tests {
             },
             |_, _| None,
         );
-        // Volumes 0..32 hold the 64 remembered ranges. The rest are read twice.
         assert_eq!(reads.len(), 2 * VOLUMES + 2 * (VOLUMES - 32), "{reads:?}");
         assert_eq!(
             reads[2 * VOLUMES..2 * VOLUMES + 2],

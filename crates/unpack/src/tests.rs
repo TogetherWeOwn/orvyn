@@ -86,7 +86,6 @@ fn retries_rar5_slice_from_committed_dictionary_and_checksum() {
                 slots: RefCell::default(),
                 fail_on_rewrite: false,
             };
-            // End inside a page so the next slice rewrites a committed page.
             let budget = nzb_storage::PART_SIZE as u64 + 1;
             let first = crate::rar5::decode_rar5_range_with_budget(
                 &storage,
@@ -195,7 +194,6 @@ fn rar5_catalog_preserves_storage_errors() {
                     crate::rar5::catalog_member(&unavailable, &volumes, &cancel, 0).await,
                     Err(Error::Storage(nzb_storage::StorageError::MissingObject))
                 ));
-                // Both speculative reads fail, then the parser retries its first read.
                 assert_eq!(unavailable.0.replace(0), 3);
 
                 let cancelled = CancellationToken::new();
@@ -249,7 +247,6 @@ fn rar5_catalog_reads_only_requested_tails() {
             let mut volumes = Vec::new();
             for (index, volume) in SPLIT_RAR5.iter().enumerate() {
                 let mut bytes = volume.to_vec();
-                // Bytes after the end block are outside the archive.
                 bytes.resize(CATALOG_RANGE_BYTES as usize + 64, 0);
                 volumes.push(
                     job.stage(&format!("part{index}"), stream::iter([Ok(bytes)]))
@@ -262,7 +259,6 @@ fn rar5_catalog_reads_only_requested_tails() {
                 reads: RefCell::default(),
                 cancel_on_tail: None,
             };
-            // The archive uses stored compression, so it takes the ordinary extraction route.
             assert!(crate::rar5::catalog_member(&traced, &refs, &cancel, 0)
                 .await
                 .unwrap()
@@ -277,7 +273,6 @@ fn rar5_catalog_reads_only_requested_tails() {
             let last = SPLIT_RAR5.last().unwrap();
             let (prefix, end) = last.split_at(last.len() - 8);
             let mut delayed_end = prefix.to_vec();
-            // A skippable unknown block moves ENDARC to the aligned tail range.
             let header = [5, 0x7f, 6, 0x80, 0x80, 4];
             delayed_end.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
             delayed_end.extend_from_slice(&header);
@@ -310,8 +305,6 @@ fn rar5_catalog_reads_only_requested_tails() {
             let _ = job
                 .stage("malformed", stream::iter([Ok(malformed)]))
                 .await?;
-            // Only the header is backed by the fixture store. The declared size
-            // enables the public entry point's large-archive prefetch.
             let malformed = job.artifact("malformed", 256 * 1024 * 1024)?;
             refs[0] = &malformed;
             *refs.last_mut().unwrap() = volumes.last().unwrap();
@@ -407,9 +400,7 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
         reads: RefCell<Vec<(String, u64)>>,
         in_flight: Cell<usize>,
         max_in_flight: Cell<usize>,
-        // A round starts whenever a read begins with nothing else in flight.
         rounds: Cell<usize>,
-        // Cancels the token once this many reads have started.
         cancel_at: Cell<Option<(usize, &'a CancellationToken)>>,
     }
 
@@ -455,8 +446,6 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
                 let volume = SPLIT_RAR5[index % SPLIT_RAR5.len()];
                 let (prefix, end) = volume.split_at(volume.len() - 8);
                 let mut bytes = prefix.to_vec();
-                // A skippable unknown block moves the end block to the aligned
-                // tail range, so each probe needs a head and a tail read.
                 let header = [5, 0x7f, 6, 0x80, 0x80, 4];
                 bytes.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
                 bytes.extend_from_slice(&header);
@@ -483,8 +472,6 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
             assert_eq!(store.max_in_flight.get(), 4);
             assert!(store.rounds.get() <= 16, "{} rounds", store.rounds.get());
 
-            // Truncated, non-RAR and cancelled inputs behave as before. Thirty
-            // staged volumes plus two others stay inside the 32-volume prefetch.
             let mut mixed = Vec::new();
             for (index, bytes) in [
                 SPLIT_RAR5[0][..SPLIT_RAR5[0].len() / 2].to_vec(),
@@ -507,11 +494,9 @@ fn opaque_rar_probe_prefetches_heads_and_tails_four_at_a_time() {
                 opaque_rar_sets(&store, &inputs, &cancel).await.unwrap(),
                 plain
             );
-            // The prefetch ran: every volume head is read once, four at a time.
             assert!(store.reads.borrow().len() - before >= inputs.len());
             assert_eq!(store.max_in_flight.get(), 4);
 
-            // Cancelling while the prefetch is in flight reports the same error.
             let cancelled = CancellationToken::new();
             store
                 .cancel_at
@@ -653,21 +638,15 @@ fn prefetches_the_next_range_of_a_sequential_read() {
                 sender
                     .unbounded_send(Event::Read(0, offset as u64, length, reply))
                     .unwrap();
-                // Serve the read, then wait for the codec's next request.
                 assert!(events.next().now_or_never().is_none());
                 let read = read.await.unwrap().unwrap();
                 assert_eq!(read, bytes[offset..offset + length]);
             }
-            // The second sequential read starts the third while the codec
-            // decodes, and the third starts the fourth, which the final
-            // out-of-order read discards.
             assert_eq!(
                 *store.started.borrow(),
                 [0, RANGE, 2 * RANGE, 3 * RANGE, 4 * RANGE].map(|offset| offset as u64)
             );
 
-            // Catalog probes read smaller ranges and never fetch the next part,
-            // even when sequential reads end on a part boundary.
             const PROBE: usize = 64 * 1024;
             store.started.borrow_mut().clear();
             for offset in [RANGE - 2 * PROBE, RANGE - PROBE] {
@@ -943,8 +922,6 @@ fn zip_members(paths: &[&str]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-// Split the encrypted fixture across the body and across the first
-// directory entry's variable fields.
 fn split_zip_fixture() -> [Vec<u8>; 3] {
     let mut zip = ZIP.to_vec();
     let end = zip
@@ -1117,9 +1094,6 @@ fn extracts_paged_rar_and_seven_zip_dictionaries() {
     }
 }
 
-/// A spanned ZIP whose stored members cross `disk` sized volumes. As
-/// spanning tools write it, offsets are disk relative and the final volume
-/// holds only the central directory.
 #[cfg(not(target_arch = "wasm32"))]
 fn spanned_stored_zip(members: &[(&str, &[u8])], disk: usize) -> Vec<Vec<u8>> {
     let mut data = b"PK\x07\x08".to_vec();
@@ -1211,7 +1185,6 @@ fn locates_stored_members_across_spanned_zip_volumes() {
                 ]
             );
 
-            // The decoder reads the same archive, and other archives are not stored layouts.
             let decoded = stage_archive(&store, job, &order, "", |_| None, &cancel)
                 .await
                 .unwrap();
@@ -1376,8 +1349,6 @@ fn stored_layouts_need_ordered_members_and_nonempty_volumes() {
         let store = support::Memory::default();
         let cancel = CancellationToken::new();
         let ordered = zip_members(&["a.txt", "b.txt"]);
-        // Swap the two equally sized central records so the catalog lists
-        // the second body first.
         let mut swapped = ordered.clone();
         let first = ordered
             .windows(4)
@@ -1417,8 +1388,6 @@ fn stored_layouts_need_ordered_members_and_nonempty_volumes() {
     });
 }
 
-/// Profile the resumable RAR5 path over local volumes:
-/// `RAR5_PROBE_DIR=/path cargo test --release -p nzb-unpack rar5_probe -- --ignored --nocapture`
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore]
@@ -1606,7 +1575,6 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
             .collect(),
         Vec::new(),
     );
-    // Starts 7 bytes into the first slice of `a` and ends inside `c`.
     let (offset, size) = (7u64, joined.len() as u64 - 7 - 100);
     let member = StoredMember {
         path: "member".into(),
@@ -1626,7 +1594,6 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
     };
 
     assert_eq!(crc(&|_| true), expected);
-    // The unaligned head of `a` and the partial tail in `c`; every whole slice is combined.
     assert_eq!(
         *volumes.reads.borrow(),
         [
@@ -1649,7 +1616,6 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
     assert_eq!(crc(&|_| false), expected);
     assert_eq!(volumes.reads.borrow().len(), 6);
 
-    // A checksum list that does not match the volume's slice count is ignored.
     let short = vec![0u32; 1];
     volumes.reads.borrow_mut().clear();
     let lookup = |key: &str| {
@@ -1667,7 +1633,6 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
         expected
     );
 
-    // A wrong slice checksum changes the result, so the caller's comparison fails.
     let mut damaged = crcs.clone();
     damaged.get_mut("b").unwrap()[1] ^= 1;
     let lookup = |key: &str| Some(damaged[key].as_slice());
@@ -1689,7 +1654,6 @@ fn stored_member_checksums_read_only_ends_and_volumes_without_part_checksums() {
     );
 }
 
-/// Counts large allocations made by a thread while it is measured.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod counting {
     use std::{
@@ -1697,7 +1661,6 @@ pub(crate) mod counting {
         cell::Cell,
     };
 
-    /// Smaller requests are bookkeeping, not buffers.
     const LARGE: usize = 1024;
 
     thread_local! {
@@ -1721,7 +1684,6 @@ pub(crate) mod counting {
         }
     }
 
-    // SAFETY: every method forwards to the system allocator unchanged.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             record(layout.size());
@@ -1746,7 +1708,6 @@ pub(crate) mod counting {
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
 
-    /// Run `work` and report the large allocations requested by this thread.
     pub(crate) fn measure<T>(work: impl FnOnce() -> T) -> (T, Tally) {
         BYTES.set(0);
         COUNT.set(0);
@@ -1819,7 +1780,6 @@ mod output_capacity {
         writer.finish().unwrap().into_inner()
     }
 
-    /// Write events as (path, declared size, chunk lengths) plus the bytes.
     type Members = Vec<(String, u64, Vec<usize>, Vec<u8>)>;
 
     fn serve(
@@ -1884,8 +1844,6 @@ mod output_capacity {
             assert_eq!(chunks, &[MEMBER]);
             assert_eq!(bytes, &payload(index));
         }
-        // Each member needs one 4 KiB buffer, not a 128 KiB buffer plus a
-        // replacement (about 262 MB for the archive).
         assert!(
             tally.bytes <= 8_000_000,
             "{format:?} requested {} bytes in {} buffers",
@@ -1922,8 +1880,6 @@ mod output_capacity {
                 finish.bytes += finished.bytes;
                 finish.count += finished.count;
             }
-            // Report the begin tally's bytes through the finish tally's
-            // otherwise unused byte count.
             *measured.lock().unwrap() = counting::Tally {
                 bytes: begin.bytes,
                 count: finish.count,
@@ -1981,7 +1937,6 @@ mod output_capacity {
         assert_eq!(members.len(), sizes.len());
         for ((member, &size), data) in members.iter().zip(&sizes).zip(&expected) {
             assert_eq!(member.1, size as u64);
-            // Chunks fill to the chunk size and only the last may be shorter.
             let mut chunks = vec![OUTPUT_CHUNK; size / OUTPUT_CHUNK];
             if size % OUTPUT_CHUNK != 0 {
                 chunks.push(size % OUTPUT_CHUNK);

@@ -52,8 +52,6 @@ pub fn publication_paths(prefix: &str, paths: &[&str]) -> Result<Vec<(usize, Str
         }
     }
 
-    // Strip one wrapper directory only when every member shares it. The
-    // remaining relative paths and supplemental files preserve the release layout.
     let wrapper = relative
         .first()
         .and_then(|first| first.split_once('/'))

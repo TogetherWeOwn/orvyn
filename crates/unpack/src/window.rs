@@ -65,8 +65,6 @@ pub(crate) fn factory(bridge: Bridge, batch_reads: bool) -> WindowFactory {
     factory_with_pages(bridge, batch_reads, None)
 }
 
-/// `pages` overrides the page cache for a decoder that owns the isolate's
-/// dictionary budget.
 pub(crate) fn factory_with_pages(
     bridge: Bridge,
     batch_reads: bool,
@@ -118,8 +116,6 @@ impl PageStore for Remote {
             .map(drop)
     }
 
-    // The bridge moves page buffers to the pool and back, so a page crosses
-    // it without a copy and the window reuses the written buffer.
     fn read_owned(&mut self, page: usize, _: Option<Vec<u8>>) -> io::Result<Vec<u8>> {
         let bytes = self
             .bridge
