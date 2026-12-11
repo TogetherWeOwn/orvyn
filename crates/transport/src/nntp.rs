@@ -132,6 +132,8 @@ pub enum Response {
     Body(Vec<u8>),
 }
 
+/// A client over an already connected stream. Production callers can use the
+/// Workers connector to establish and verify TLS before starting NNTP.
 pub struct Client<S> {
     wire: Option<Wire<S>>,
     limits: Limits,

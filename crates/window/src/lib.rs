@@ -117,6 +117,8 @@ impl PagedWindow {
         })
     }
 
+    /// Keep `pages` resident pages instead of `CACHE_BYTES`. Callers that
+    /// budget several windows in one isolate keep the default.
     pub fn with_cache_pages(mut self, pages: usize) -> Self {
         self.capacity = pages.max(1);
         self

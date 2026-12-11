@@ -57,6 +57,8 @@ impl PublicationJournal for UntrackedPublication {
     }
 }
 
+/// Runtime destination choice. Construct the external backend from the job's
+/// current S3 configuration, then reuse it for all artifacts in the job.
 pub enum Destination<'a, R, S> {
     R2(&'a R),
     ExternalS3(&'a S),

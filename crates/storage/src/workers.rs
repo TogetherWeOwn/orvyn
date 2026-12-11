@@ -97,6 +97,7 @@ impl R2Store {
         Ok(part.etag())
     }
 
+    /// Writes a whole object in one request, for data that fits in a single part.
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<Object> {
         self.0
             .put(key, bytes)

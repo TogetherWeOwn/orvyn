@@ -374,6 +374,8 @@ fn serving_commit<'a>(
         .or(build_sha)
 }
 
+/// Complete a private HTTP invocation without letting raw Worker errors reach
+/// the runtime's exception logs.
 pub async fn http(
     context: Context,
     future: impl Future<Output = Result<Response>>,
