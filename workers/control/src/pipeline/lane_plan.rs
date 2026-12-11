@@ -47,6 +47,46 @@ impl Order {
 mod tests {
     use super::*;
 
+    fn admitted(lanes: Vec<Option<Lane>>, allowance: usize) -> (Vec<bool>, bool) {
+        let mut order = Order::default();
+        let admitted = lanes
+            .into_iter()
+            .map(|lane| order.admit(lane, allowance))
+            .collect();
+        (admitted, order.stopped())
+    }
+
+    fn lane(missing: usize, unfinished: bool, damaged: bool) -> Option<Lane> {
+        Some(Lane {
+            missing,
+            unfinished,
+            damaged,
+        })
+    }
+
+    #[test]
+    fn no_lane_counts_after_one_that_is_open_damaged_failed_or_past_the_allowance() {
+        let ok = || lane(0, false, false);
+        assert_eq!(admitted(vec![ok(), ok()], 0), (vec![true, true], false));
+        assert_eq!(
+            admitted(vec![ok(), lane(0, false, true), ok()], 0),
+            (vec![true, true, false], true)
+        );
+        assert_eq!(
+            admitted(vec![lane(0, true, false), ok()], 0),
+            (vec![false, false], true)
+        );
+        assert_eq!(admitted(vec![None, ok()], 0), (vec![false, false], true));
+        assert_eq!(
+            admitted(vec![lane(1, false, false), lane(1, false, false), ok()], 1),
+            (vec![true, false, false], true)
+        );
+        assert_eq!(
+            admitted(vec![lane(2, false, false)], 1),
+            (vec![false], true)
+        );
+    }
+
     #[test]
     fn small_files_do_not_take_the_place_of_large_volumes() {
         let volumes = [1, 200, 200, 200, 200, 1, 200, 200, 200, 200];
