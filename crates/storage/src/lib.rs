@@ -1,5 +1,3 @@
-//! Job-scoped R2 staging and bounded-memory publication to R2 or S3.
-
 mod multipart;
 mod range;
 pub mod s3;

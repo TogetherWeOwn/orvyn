@@ -1,5 +1,3 @@
-//! In-memory fixtures for the cross-crate staged processing tests.
-
 use std::{cell::RefCell, collections::BTreeMap};
 
 use futures_util::stream;
@@ -20,7 +18,6 @@ impl Memory {
         self.objects.borrow().get(key).cloned()
     }
 
-    /// Multipart uploads still open and cleanup journal records still held.
     #[allow(dead_code, reason = "only the PAR2 tests check cleanup")]
     pub fn pending(&self) -> (usize, usize) {
         (self.uploads.borrow().len(), self.records.borrow().len())
@@ -92,7 +89,6 @@ impl RangeStore for Memory {
         assert!(length <= MAX_RANGE_BYTES);
         let objects = self.objects.borrow();
         let data = objects.get(key).ok_or(StorageError::MissingObject)?;
-        // Like R2, a range past the end of an object fails.
         data.get(offset as usize..offset as usize + length)
             .map(<[u8]>::to_vec)
             .ok_or(StorageError::SizeMismatch {

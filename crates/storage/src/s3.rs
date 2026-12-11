@@ -1,5 +1,3 @@
-//! Runtime-configured S3 multipart uploads and Signature Version 4.
-
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -18,15 +16,11 @@ const AWS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// Bodies at or below this size keep a signed payload hash.
 const UNSIGNED_PAYLOAD_MIN: usize = 64 * 1024;
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 thread_local! {
-    /// Hosts that rejected `UNSIGNED-PAYLOAD`; they keep the body hash for the
-    /// rest of this isolate.
     static HASHED_PAYLOAD_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Body bytes run through SHA-256 for `x-amz-content-sha256` in this thread.
     #[cfg(test)]
     static BODY_BYTES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -43,7 +37,6 @@ pub enum AddressingStyle {
     VirtualHosted,
 }
 
-/// Credentials are intentionally excluded from debug formatting.
 pub struct Credentials {
     access_key: String,
     secret_key: String,
@@ -152,8 +145,6 @@ impl S3Config {
         })
     }
 
-    /// Whether `body` can go out with `UNSIGNED-PAYLOAD`: a large body over TLS
-    /// to a host that has not rejected it. The canonical request stays signed.
     fn sends_unsigned_payload(&self, body: &[u8]) -> bool {
         self.endpoint.scheme() == "https"
             && body.len() > UNSIGNED_PAYLOAD_MIN
@@ -357,7 +348,6 @@ impl<H: S3Http> S3Store<H> {
         if !unsigned || !rejects_unsigned_payload(&reply) {
             return Ok(reply);
         }
-        // Remember the host and resend once with the body hash.
         HASHED_PAYLOAD_HOSTS.with(|hosts| hosts.borrow_mut().insert(self.config.host.clone()));
         let request = self.config.sign_payload(
             method,
