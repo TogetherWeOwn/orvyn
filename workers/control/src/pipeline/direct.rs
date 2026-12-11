@@ -121,8 +121,6 @@ pub(super) fn pause_after(
             (last_position, plan)
         })
         .collect::<Vec<_>>();
-    // A later-finishing set must not occupy the extraction slot while the
-    // downloader is paused behind an earlier, complete set.
     positioned.sort_by_key(|(last_position, _)| *last_position);
     positioned
         .into_iter()
@@ -233,8 +231,6 @@ pub(super) async fn run(
                             } else {
                                 Ok(None)
                             };
-                            // Speculative extraction never publishes and cannot make
-                            // an otherwise repairable download fail.
                             Ok(matches!(result, Ok(Some(true))))
                         }
                     }
@@ -257,7 +253,6 @@ pub(super) async fn run(
         .await
 }
 
-/// An archive published to the final destination while the job was still downloading.
 pub(super) struct Published {
     pub(super) archive: Archive,
     pub(super) scope: String,
@@ -267,18 +262,10 @@ pub(super) struct Published {
 #[derive(serde::Deserialize, serde::Serialize)]
 enum Early {
     Published(String),
-    /// Not provably intact yet; nothing was written.
     Skipped,
-    /// Publication started but did not finish, so the destination may hold part of it.
     Incomplete,
 }
 
-/// Streams each planned archive to the final destination as soon as all of its volumes have
-/// landed and match the job's PAR2 descriptions. Archives are published in plan order so name
-/// collisions are checked against every earlier archive. An archive that is not provably
-/// intact is left to the regular path after PAR2 verification and repair. Returns the
-/// published archives and whether any publication stopped part way; the caller then withdraws
-/// everything published early.
 pub(super) async fn publish_verified(
     pipeline: &Pipeline,
     workflow: &WorkflowStep,
@@ -327,7 +314,6 @@ pub(super) async fn publish_verified(
                     for &index in parity.iter() {
                         parity_files.extend(files.wait(index).await);
                     }
-                    // Early publication never fails a job the regular path could finish.
                     Ok(
                         match pipeline
                             .publish_verified(
@@ -342,7 +328,6 @@ pub(super) async fn publish_verified(
                         {
                             Ok(Some(Some(path))) => Early::Published(path),
                             Ok(Some(None)) => Early::Skipped,
-                            // Cancelled or failed after the checks: output may be partial.
                             Ok(None) | Err(_) => {
                                 worker::console_warn!(
                                     "Could not finish publishing a verified archive early"

@@ -10,7 +10,6 @@ use crate::{
     runtime::step_with_timeout,
 };
 
-// Completed roots always start with a relative category directory.
 pub(crate) const FAILED_PREFIX: &str = "/failed/";
 
 #[derive(Deserialize, Serialize)]
@@ -142,8 +141,6 @@ pub(crate) async fn failed_output(env: &Env, db: &Db, path: &str) -> Result<Resp
     } else {
         -1
     };
-    // Replacing the final slash with '0' gives the exclusive upper bound
-    // of the slash-terminated prefix in the journal's binary key order.
     let end = format!("{prefix}0");
     prefix.push('/');
     #[derive(Deserialize)]

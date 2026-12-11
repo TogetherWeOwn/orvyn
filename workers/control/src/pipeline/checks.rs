@@ -99,9 +99,6 @@ impl Pipeline {
             let manifest = context.read_manifest(source).await?;
             let probed =
                 |artifact: &Artifact| parity_name(&artifact.name).is_some() && artifact.bytes >= 64;
-            // One batched journal read instead of resuming the scope per file, and
-            // none without PAR2. The target scope is reset below, so its records
-            // are left to `open`.
             let any_parity = manifest.iter().any(probed);
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -286,7 +283,6 @@ pub(super) async fn verify_sfv(
         output::stem_ext(name).1.eq_ignore_ascii_case("sfv")
             && (1..=MAX_SFV_BYTES).contains(&manifest.bytes)
     });
-    // Apply each manifest and its errors in path order, even if a later read finishes first.
     let mut manifests = stream::iter(candidates)
         .map(async |(_, manifest)| {
             let staged = context.open(manifest).await?;
@@ -415,13 +411,11 @@ async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
     Ok(crc.finalize())
 }
 
-/// PAR2 index candidates considered by early publication, in download-plan order.
 const MAX_EARLY_INDEXES: usize = 8;
 const MAX_EARLY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 struct EarlyIndex {
     set: RecoverySet<'static>,
-    // An index with a non-UTF-8 name stops early publication, unlike an unreadable index.
     names: Option<EarlyIndexNames>,
 }
 
@@ -452,8 +446,6 @@ impl EarlyIndex {
 
 type ParsedIndex = Option<Rc<EarlyIndex>>;
 
-/// Lazily load each eligible immutable download once in this pass. Workflow replay
-/// starts with an empty cache and can load indexes even when earlier steps were replayed.
 #[derive(Default)]
 pub(super) struct EarlyIndexes(Mutex<BTreeMap<(String, String), ParsedIndex>>);
 
@@ -477,10 +469,6 @@ impl EarlyIndexes {
     }
 }
 
-/// True when one PAR2 index from the job verifies `archive` exactly. The archive's volumes have
-/// distinct names, the index names each of them exactly once and no other volume of the same
-/// archive, every file the index describes belongs to the job, and every volume verifies as
-/// complete: by download digest under quick verification, otherwise by reading its slices.
 pub(super) async fn volumes_match_parity(
     pipeline: &Pipeline,
     context: &Phase<'_>,
@@ -531,7 +519,6 @@ pub(super) async fn volumes_match_parity(
         {
             continue;
         }
-        // Folded uniqueness rejects exact duplicates too, so membership implies one description.
         if names.folded.len() != names.ordered.len()
             || !names.folded.iter().all(|name| job_files.contains(name))
             || !archive

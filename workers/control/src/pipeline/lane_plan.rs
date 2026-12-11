@@ -1,5 +1,3 @@
-/// Assigns the full download order to stable slots. Pick the least loaded slot first so a
-/// small parity file does not leave its lane idle while a peer downloads a large volume.
 pub(super) fn slots(sizes: impl IntoIterator<Item = u64>, lanes: usize) -> Vec<usize> {
     let mut queued = vec![0u64; lanes];
     sizes

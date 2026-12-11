@@ -24,7 +24,6 @@ use super::{
 };
 use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 
-// Both the input and output are bounded independently within each handoff.
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
 const OUTPUT_UPLOADS: usize = 2;
@@ -165,7 +164,6 @@ impl Pipeline {
                 let catalog_scope = format!("{scope}-catalog");
                 let mut catalog: Option<Catalog> = context.find_checkpoint(&catalog_scope).await?;
                 if crate::scheduler::post_processing_paused(context.db).await? {
-                    // A previous attempt may already own a multipart upload.
                     return Ok(if catalog.is_some() {
                         Overlap::Abandoned
                     } else {
@@ -195,8 +193,6 @@ impl Pipeline {
                             }
                             let full = member.volume_count() == plan.indices.len();
                             if let Some(previous) = &catalog {
-                                // A retry starts the parser again, keeping the durable catalog
-                                // and cursor when they are already ahead of this prefix.
                                 if !full && previous.member.extends(&member) {
                                     return Ok(true);
                                 }
@@ -248,8 +244,6 @@ impl Pipeline {
                                         break;
                                     }
                                     Ok(Some(Slice::NeedInput)) => break,
-                                    // Verification and the normal extractor can still finish
-                                    // this job. Avoid retrying a corrupt prefix before repair.
                                     Ok(None) | Err(_) => return Ok(false),
                                 }
                             }
@@ -285,8 +279,6 @@ impl Pipeline {
         self.phase("Direct Unpack", async |context| {
             let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
             if let Some(catalog) = catalog {
-                // A failed RPC can leave a slice running. Drain it before reading the
-                // upload journal so it cannot reserve a new upload during abandonment.
                 cleanup_rar5_dictionary(
                     &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
                 ).await?;
@@ -513,8 +505,6 @@ async fn direct_output(
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
         return Ok(None);
     }
-    // Lock path edits against the job snapshot used to choose the multipart key.
-    // Repeating the claim on a catalog retry is safe.
     let claim = context
         .db
         .sql(
@@ -571,9 +561,6 @@ async fn request_slice(env: &Env, request: SliceRequest, route: &str) -> Result<
     Ok(response)
 }
 
-/// A scope whose journaled state says its dictionary lives in the runner's own SQLite never
-/// created a shard object, so cleanup can skip the shard deletes. Anything else, including a
-/// missing, oversized, unreadable or corrupt state and any R2 error, keeps the full discard.
 async fn local_dictionary_scope(env: &Env, scope: &str) -> bool {
     read_local_dictionary(env, scope).await.unwrap_or(false)
 }
@@ -733,7 +720,6 @@ async fn run_slice(
                 journal.track(&object, None).await.map_err(storage_error)?;
                 let upload = context.store.begin(&object).await.map_err(storage_error)?;
                 if let Err(err) = journal.track(&object, Some(&upload)).await {
-                    // Cleanup reads the journal, which lacks this ID.
                     let _ = context.store.abort(&object, &upload).await;
                     return Err(storage_error(err));
                 }
@@ -774,7 +760,6 @@ async fn run_slice(
         state.slots = Some(pool.commit().await?);
     }
     state.next += 1;
-    // This atomic R2 put commits the dictionary slots and output parts together.
     context.write_checkpoint(&state_scope, &state).await?;
     Ok(if state.finished {
         Slice::Finished
@@ -1021,8 +1006,6 @@ async fn send_part(
             drained,
         })
         .map_err(|_| failed())?;
-    // Let the decoder refill once the body drains, while its upload
-    // confirmation can still be in flight.
     let active = match select(consumed, active).await {
         Either::Left((Ok(()), active)) => active,
         Either::Left((Err(_), active)) => return active.await.map_err(|_| failed()),

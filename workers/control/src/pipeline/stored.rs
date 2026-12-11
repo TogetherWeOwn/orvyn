@@ -1,22 +1,13 @@
-//! Publish ZIP members that are stored without compression by copying their
-//! staged byte ranges into final multipart parts in parallel PAR2-service
-//! requests, instead of streaming every byte through one decoder.
-
 use nzb_par2::{workers::ServiceExecutor, PartJob};
 use nzb_storage::{
     publish_parts, workers::R2Store, CancellationToken, PublicationJournal, StorageError,
 };
 use nzb_unpack::{StoredMember, StoredZip};
 
-/// The wire format caps each range at 1 MiB. The service can join them before reading.
 const SPAN: u64 = 1024 * 1024;
 const LARGE_JOB_BYTES: u64 = 1024 * 1024 * 1024;
-/// Part requests in flight for small jobs, as for repair part copies.
-/// Members are published one at a time, so a failure never drops another
-/// member's upload before its ID is journaled.
 const PARTS_IN_FLIGHT: usize = 4;
 const PUBLICATION_LANES: usize = 4;
-/// Bound the number of outstanding requests across all publication lanes.
 const LANED_PARTS_IN_FLIGHT: usize = 20;
 const DIRECT_PARTS_IN_FLIGHT: usize = 6;
 
@@ -64,8 +55,6 @@ impl Reads {
     }
 }
 
-/// Publish each member to its final key. Every member's CRC-32 is checked
-/// against the bytes the parts uploaded before its upload completes.
 pub(super) async fn publish(
     destination: &R2Store,
     executor: &ServiceExecutor,
@@ -145,7 +134,6 @@ async fn publish_member(
     )
     .await;
     match result {
-        // Reported like a decoder checksum failure.
         Err(_) if damaged.get() => Err(nzb_unpack::Error::Invalid("ZIP member checksum mismatch")),
         result => Ok(result?),
     }

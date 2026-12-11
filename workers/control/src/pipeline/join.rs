@@ -100,7 +100,6 @@ impl Pipeline {
                             .store
                             .read_range(input.key(), offset, length)
                             .await?;
-                        // Validate the same prefix as before, using the bytes about to be staged.
                         if transport_stream
                             && offset == 0
                             && bytes
