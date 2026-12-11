@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stdout, suppress
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -18,7 +18,8 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+import urllib.error
 import urllib.parse
 from zipfile import ZipFile
 
@@ -280,6 +281,16 @@ echo '{}' > "$base.json"
         self.assertEqual(origin.Lease(self.cloud, lease.config, self.root / "a").retire(), [])
         self.assertEqual(list(self.cloud.records), ["foreign"])
         self.assertEqual(self.cloud.tokens, [])
+
+    def test_retire_kills_a_running_certificate_request(self):
+        lease = self.lease("a")
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", lease.state["wildcard"]])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        lease._save(lego_pid=child.pid, lego_started=origin._started(child.pid))
+        with patch.object(origin.time, "sleep"):
+            self.assertEqual(lease.retire(), [])
+        self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
 
     def test_a_reused_pid_is_not_taken_for_the_request(self):
         started = origin._started(os.getpid())
@@ -1014,6 +1025,21 @@ class RunTest(unittest.TestCase):
         self.assertEqual(world.paused, 0)
         self.assertTrue(receipt["settings_identical"])
 
+    def test_run_lock_is_held_through_the_final_journal_write(self):
+        finish, held = proof.Run.finish, []
+
+        def probed_finish(run, failure, journal=True):
+            with open(run.operator["targets"]["staging"]["lock"], "a") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+            return finish(run, failure, journal)
+        with patch.object(proof.Run, "finish", probed_finish):
+            self.assertTrue(self.run_proof(FakeWorld(deployment.load("staging")))["ok"])
+        self.assertEqual(held, [True])
+
     def test_socks5_transport_points_the_fixture_provider_at_the_relay(self):
         world = FakeWorld(deployment.load("staging"))
         seen = []
@@ -1251,6 +1277,15 @@ class RecoveryJournalTest(unittest.TestCase):
         world.r2_grant.assert_not_called()
         self.assertEqual(world.calls, [])
 
+    def test_cli_recover_with_an_untrusted_lease_still_restores_the_target(self):
+        run, world = self.crashed_run()
+        with patch.object(origin, "Lease", side_effect=PermissionError("not private")):
+            status, output = self.recover("cli", run, world)
+        self.assertEqual(status, 1, output)
+        self.assertIn("origin lease: PermissionError", output)
+        self.assertEqual(world.paused, 0)
+        self.assertEqual(world.settings()[0], run.baseline)
+
     def test_cli_recovers_origin_when_journal_is_absent(self):
         run, world = self.crashed_run()
         (run.directory / "state.json").unlink()
@@ -1268,7 +1303,39 @@ class RecoveryJournalTest(unittest.TestCase):
 class SafetyTest(unittest.TestCase):
     def test_redaction(self):
         deployment.register_secret("s3cr3t-value")
+        deployment.register_secret("s3cr3t")
         self.assertEqual(deployment.redact("header s3cr3t-value leaked"), "header *** leaked")
+
+    def test_only_idempotent_requests_are_retried(self):
+        url = "https://api.example/x"
+        for method, attempts in (("POST", 1), ("GET", 2)):
+            lost = urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+            with (self.subTest(method=method), patch.object(cloud.time, "sleep"),
+                  patch.object(cloud._OPENER, "open", side_effect=[lost, MagicMock(status=200)]) as opened):
+                with suppress(cloud.HttpError):
+                    cloud.request(url, method)
+                self.assertEqual(opened.call_count, attempts)
+        cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
+        with patch.object(cloud.Cloudflare, "call", return_value=[]) as call:
+            cf.sql("db", "UPDATE jobs SET quota_epoch = -1")
+            cf.sql("db", "SELECT 1")
+        self.assertEqual([c.kwargs["retry"] for c in call.call_args_list], [False, True])
+
+    def test_r2_grant_is_revoked_after_a_lost_create_and_verified_gone(self):
+        cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
+        cf.account, cf.call, cf.revoke_tokens = "acct", Mock(side_effect=ConnectionError("lost")), Mock()
+        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x"):
+            pass
+        cf.revoke_tokens.assert_called_once_with("x")
+        cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
+        cf.call, cf.tokens = Mock(), Mock(return_value=[{"id": "t", "name": "x"}])
+        with self.assertRaises(RuntimeError):
+            cf.revoke_tokens("x")
+
+    def test_a_timed_pause_does_not_hold_the_queue(self):
+        run = proof.Run.__new__(proof.Run)
+        run.queue_control = lambda: {"paused": 1, "pause_until": 1}
+        self.assertFalse(run.held())
 
     def test_http_and_redirects_are_refused(self):
         with self.assertRaises(ValueError):
@@ -1328,6 +1395,13 @@ class RoundTwoTest(RunTest):
         receipt = self.run_proof(world)
         self.assertFalse(receipt["ok"])
         self.assertIn("other jobs started", receipt["failure"]["reason"])
+
+    def test_dispatch_resumed_after_settle_fails_the_proof(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.on_readback = lambda: setattr(world, "paused", 0)
+        receipt = self.run_proof(world)
+        self.assertFalse(receipt["ok"])
+        self.assertIn("ordinary dispatch resumed", receipt["failure"]["reason"])
 
     def test_files_are_kept_when_journaled_keys_leave_the_job_root(self):
         world = FakeWorld(deployment.load("staging"))
@@ -1471,12 +1545,15 @@ class RoundThreeTest(RunTest):
         self.assertEqual(world.paused, 0)
 
     def test_safety_is_rechecked_on_the_revision_being_edited(self):
-        world = FakeWorld(deployment.load("staging"))
-        world.before_configure = lambda config: config.update(history_max_entries=10)
-        receipt = self.run_proof(world)
-        self.assertEqual(receipt["failure"]["step"], "configure")
-        self.assertIn("history retention", receipt["failure"]["reason"])
-        self.assertFalse(any(s["host"].startswith("fixture") for s in world.config["servers"]))
+        for setting, reason in (({"history_max_entries": 10}, "history retention"),
+                                ({"monthly_quota_bytes": 1}, "transfer quota")):
+            with self.subTest(reason=reason):
+                world = FakeWorld(deployment.load("staging"))
+                world.before_configure = lambda config, setting=setting: config.update(setting)
+                receipt = self.run_proof(world)
+                self.assertEqual(receipt["failure"]["step"], "configure")
+                self.assertIn(reason, receipt["failure"]["reason"])
+                self.assertFalse(any(s["host"].startswith("fixture") for s in world.config["servers"]))
 
     def test_rebound_database_is_refused(self):
         world = FakeWorld(deployment.load("staging"))
