@@ -2536,9 +2536,7 @@ impl<'a> FileStream<'a> {
             output: &settings.output,
             wave_limit: (usize::from(settings.download.article_cache_mib) * 1024 * 1024
                 / ARTICLE_BYTES)
-                .min(if lane_reads_here {
-                    MAX_WAVE / 2
-                } else if grouped {
+                .min(if lane_reads_here || grouped {
                     MAX_WAVE / 2
                 } else if share > 1 {
                     MAX_WAVE / 4
