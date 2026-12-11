@@ -1,5 +1,3 @@
-//! Parse NZB indexes and normalize each file's segments into download order.
-
 use std::{borrow::Cow, ops::Range};
 
 mod names;
@@ -21,7 +19,6 @@ pub struct NzbDocument {
     total_segments: usize,
 }
 
-/// Byte ranges from a validated NZB, indexed by original file position.
 pub struct NzbXmlFiles<'a> {
     xml: &'a str,
     ranges: Vec<Range<usize>>,
@@ -34,8 +31,6 @@ pub struct NzbFile {
     /// Seconds since the Unix epoch.
     pub date: u64,
     pub groups: Vec<String>,
-    /// Sorted by the one-based segment number. Gaps identify articles absent
-    /// from the index and are preserved for downstream repair.
     segments: Vec<NzbSegment>,
     total_bytes: u64,
 }
@@ -230,8 +225,6 @@ impl NzbDocument {
     }
 }
 
-/// Apply every check of [`NzbDocument::from_root`] without collecting
-/// metadata, groups or segments.
 fn validate_root(root: Node<'_, '_>) -> Result<(), NzbError> {
     let namespace = root.tag_name().namespace();
     if root.tag_name().name() != "nzb" || !matches!(namespace, None | Some(NZB_NAMESPACE)) {
@@ -271,7 +264,6 @@ fn validate_root(root: Node<'_, '_>) -> Result<(), NzbError> {
     Ok(())
 }
 
-/// Validate one `<file>`; returns its advertised byte total and segment count.
 fn validate_file(node: Node<'_, '_>) -> Result<(u64, usize), NzbError> {
     text_attribute(node, "file", "subject")?;
     text_attribute(node, "file", "poster")?;
@@ -304,8 +296,6 @@ fn validate_file(node: Node<'_, '_>) -> Result<(u64, usize), NzbError> {
         count += 1;
     }
     if !ordered {
-        // Rare: out-of-order segments. Collect only the numbers to find a
-        // duplicate; every segment was already validated above.
         let mut numbers: Vec<u32> = Vec::with_capacity(count);
         numbers.extend(structural_children(segments_node).filter_map(|segment| {
             segment
@@ -359,7 +349,6 @@ impl NzbFile {
         let mut total_bytes = 0;
         let mut segments = Vec::new();
         let mut ordered = true;
-        // Segment numbers are nonzero.
         let mut previous_number = 0;
         for segment in structural_children(segments_node) {
             let segment = NzbSegment::parse(expect(segment?, "segment")?)?;
@@ -423,8 +412,6 @@ impl NzbSegment {
     }
 }
 
-/// Validate one `<segment>` and return its number, byte count and bare
-/// message ID, borrowing the text in the common single-text-node case.
 fn segment_parts<'a>(node: Node<'a, '_>) -> Result<(u32, u64, Cow<'a, str>), NzbError> {
     let number = number_attribute::<std::num::NonZeroU32>(node, "segment", "number")?.get();
     let bytes = number_attribute(node, "segment", "bytes")?;
@@ -455,7 +442,6 @@ fn strip_brackets(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Validate one `<group>` and return its trimmed newsgroup name.
 fn group_name<'a>(group: Node<'a, '_>) -> Result<Cow<'a, str>, NzbError> {
     let name = leaf_text(group)?;
     if name.is_empty() || name.chars().any(char::is_whitespace) {

@@ -239,7 +239,6 @@ fn ordered_and_shuffled_large_indexes_have_the_same_plan() {
     const SEGMENTS: u32 = 20_000;
     let segments: Vec<_> = (1..=SEGMENTS)
         .map(|index| {
-            // Deliberately leave gaps between segment numbers.
             let number = index * 2;
             format!(r#"<segment number="{number}" bytes="9">part{number}@example</segment>"#)
         })
@@ -532,7 +531,6 @@ fn validation_walk_matches_the_full_parse_for_every_fixture() {
             file(&SEGMENT.replace("part@example", value))
         ));
     }
-    // Several defects at once: the first one in walk order must win.
     let bad_group = ok.replace("alt.binaries.example", "alt binaries");
     let bad_id = SEGMENT.replace("part@example", "x y");
     let two_max = file(&format!(

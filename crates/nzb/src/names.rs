@@ -16,7 +16,6 @@ pub struct ParityName<'a> {
     pub range: Option<(u32, u32)>,
 }
 
-/// Interpret conventional archive suffixes without changing the original name.
 pub fn archive_volume(name: &str) -> Option<ArchiveVolume<'_>> {
     let (base, ext) = name.rsplit_once('.')?;
     let (base, format, index) = match ext {
@@ -81,8 +80,6 @@ pub fn parity_name(name: &str) -> Option<ParityName<'_>> {
     Some(range.unwrap_or(ParityName { base, range: None }))
 }
 
-/// Find a posting's filename hint. An article's yEnc name and PAR2 metadata
-/// remain authoritative when the hint is absent or ambiguous.
 pub fn subject_filename(subject: &str) -> Option<&str> {
     let quoted = || subject.split(['"', '“', '”']);
     let explicit = || quoted().skip(1).step_by(2).map(trim_posting);

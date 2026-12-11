@@ -1,6 +1,3 @@
-//! `NzbXmlFiles::parse` only validates, so it must not build per-segment
-//! strings or collect segments the way a full `NzbDocument` does.
-
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -109,7 +106,6 @@ fn nzb() -> String {
 #[test]
 fn validation_does_not_collect_segments() {
     let xml = nzb();
-    // Warm one-time thread state outside the measured windows.
     drop(NzbXmlFiles::parse(&xml).unwrap());
 
     let (files, validated) = measure(|| NzbXmlFiles::parse(&xml).unwrap());
