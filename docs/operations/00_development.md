@@ -41,7 +41,7 @@ Test sites live on workers.dev only, named `ts-<project>-<key>` with `<key>` eit
 1. Pick the prefix `P=ts-orvyn-<key>`, with `<key>` as a row slug.
 2. Build the bundles with `bash .github/scripts/build-workers.sh`.
 3. Create the database and buckets (`wrangler d1 create $P-db`, `wrangler r2 bucket create $P-input`, `wrangler r2 bucket create $P-output`), then write the configs with `python3 .github/scripts/preview_config.py --key <key> --database-id <uuid>`. They land next to the originals as `wrangler.preview*.toml` and are git-ignored.
-4. Deploy in the order `deploy-workers.sh` uses, with `--env staging`: `wrangler d1 migrations apply DB --remote` on the control config, then the articles, par2 and egress Workers, then control. Set fixture-only `API_KEY` and `CONFIG_KEY` secrets with `wrangler secret put`; never reuse production values.
+4. Deploy in the order `deploy-workers.sh` uses, with `--env staging`: `wrangler d1 migrations apply DB --remote` on the control config, then each Worker in the script's `configs` order. Set fixture-only `API_KEY` and `CONFIG_KEY` secrets with `wrangler secret put`; never reuse production values.
 5. Seed with synthetic data only (at most 5,000 rows, as above).
 
 Delete a site when you are done with `python3 .github/scripts/test_site_sweep.py --project orvyn --only ts-orvyn-<key> --force --apply`; the hourly sweep removes anything left behind.

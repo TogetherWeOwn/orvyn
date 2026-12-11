@@ -8,7 +8,7 @@ Orvyn is a private, pure-Rust Usenet download service on Cloudflare Workers. It 
 - **Credentials stay private.** Provider logins, API keys and destination keys stay in Worker secrets and encrypted storage, never in logs, commits or responses.
 - **Standalone.** Orvyn shares no code, bindings or databases with other projects; anything that connects to it uses its generic API or webhooks.
 - **Fast and cheap.** Pure Rust on wasm32 with SIMD; a cost improvement that is worth doing is done now.
-- **Measured.** Every request is traceable, and telemetry records counts, never content or credentials.
+- **Measured.** Requests carry an `x-request-id`, and telemetry records counts, never content or credentials.
 
 ## A note from Ricky
 
@@ -81,7 +81,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 
 ## Internal docs by area
 
-Read the matching doc before changing code in that area; code review enforces them.
+Read the matching doc before changing code in that area.
 
 | Area | Read first |
 | ---- | ---------- |
@@ -94,6 +94,6 @@ Read the matching doc before changing code in that area; code review enforces th
 
 - Complexity belongs in `crates/*`, which are pure and tested on the host. The Workers only wire them to Cloudflare and pass work between stages.
 - Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
-- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
+- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show, in 1–4 lines.
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
