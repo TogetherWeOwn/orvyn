@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -21,6 +22,7 @@ function jobs(text) {
   return found;
 }
 
+const workflow = (file) => workflows.find((w) => w.file === file).text;
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
 const steps = (block) => block.split(/^ {6}- /m).slice(1);
 const canWrite = (block) =>
@@ -75,6 +77,18 @@ for (const { file, text } of workflows) {
         assert.ok(!canWrite(block) && !/: write\b/.test(block), `${name} checks out PR code with write access`);
       }
     });
+
+    test(`${file}: pull_request_target checks out only a same-repository pull request's code`, () => {
+      for (const [name, block] of Object.entries(jobs(text))) {
+        if (!/ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)/.test(block)) continue;
+        const condition = /^ {4}if:(.*\n(?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
+        assert.match(
+          condition,
+          /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/,
+          `${name} checks out a fork's code`,
+        );
+      }
+    });
   }
 }
 
@@ -88,5 +102,69 @@ test("every job that checks out code does not keep the token unless it pushes", 
         }
       }
     }
+  }
+});
+
+test("ci.yml: Check needs every other job", () => {
+  const all = jobs(workflow("ci.yml"));
+  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(all.check)[1].split(",").map((name) => name.trim());
+  assert.deepEqual(
+    needs.filter(Boolean).sort(),
+    Object.keys(all)
+      .filter((name) => name !== "check")
+      .sort(),
+  );
+});
+
+test("ci.yml: Check lets a job skip only when changes cleared every gate it stands for", () => {
+  const program = /jq -e '([^']+)'/.exec(jobs(workflow("ci.yml")).check)[1];
+  const gate = (outputs) =>
+    spawnSync("jq", ["-e", program], {
+      input: JSON.stringify({
+        changes: { result: "success", outputs },
+        lint: { result: "success", outputs: {} },
+        build: { result: "skipped", outputs: {} },
+      }),
+    }).status;
+  assert.equal(gate({ typecheck: "false", build: "false", test: "true" }), 0);
+  assert.notEqual(gate({ typecheck: "false", build: "true", test: "true" }), 0);
+  assert.notEqual(gate({ typecheck: "true", build: "false", test: "true" }), 0);
+});
+
+test("a preview teardown waits for its own pull request's deploy", () => {
+  for (const [file, name] of [
+    ["preview.yml", "deploy"],
+    ["preview-cleanup.yml", "cleanup_pr"],
+  ]) {
+    assert.match(
+      header(jobs(workflow(file))[name]),
+      /^ {4}concurrency:\n {6}group: preview-\$\{\{ github\.event\.pull_request\.number\b.*\n {6}cancel-in-progress: false\n/m,
+      `${file} ${name} does not share the preview-<number> group`,
+    );
+  }
+});
+
+test("deploy scripts record rollback points, migrate, then deploy the control Worker last", () => {
+  const production = readFileSync(join(__dirname, "deploy-workers.sh"), "utf8");
+  assert.match(production, /^configs=\(.* "\$control"\)$/m, "deploy-workers.sh deploys control before another Worker");
+  const order = ["--dry-run", "d1 time-travel info", "d1 migrations apply", '--tag "$sha"'];
+  const at = order.map((step) => production.indexOf(step));
+  assert.ok(
+    at.every((index, n) => index >= 0 && (n === 0 || index > at[n - 1])),
+    `deploy-workers.sh must run ${order.join(", then ")}`,
+  );
+  const preview = readFileSync(join(__dirname, "deploy-preview.sh"), "utf8");
+  const migrate = preview.indexOf("d1 migrations apply");
+  const deploys = [...preview.matchAll(/^deploy "\$(\w+)"/gm)];
+  assert.ok(migrate >= 0 && deploys.every((deploy) => deploy.index > migrate), "deploy-preview.sh deploys before migrating");
+  assert.equal(deploys.at(-1)?.[1], "control", "deploy-preview.sh deploys control before another Worker");
+});
+
+test("deploy scripts turn tracing off before they read a credential", () => {
+  for (const file of readdirSync(__dirname).filter((f) => /^deploy-.*\.sh$/.test(f))) {
+    const text = readFileSync(join(__dirname, file), "utf8");
+    const quiet = text.indexOf("{ set +x; } 2>/dev/null");
+    assert.ok(quiet >= 0 && quiet < text.search(/TOKEN|KEY/), `${file} can trace a credential`);
+    assert.doesNotMatch(text, /\bset -[a-z]*x|xtrace/, `${file} turns tracing on`);
   }
 });
