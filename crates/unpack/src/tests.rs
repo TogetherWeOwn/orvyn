@@ -353,6 +353,37 @@ fn lists_unencrypted_seven_zip_paths_and_rejects_encrypted_entries() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn seven_zip_links_are_refused_and_never_published() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let destination = Destination::<_, support::Memory>::R2(&storage);
+    futures_executor::block_on(run_job(&storage, &storage, "link", &cancel, async |job| {
+        let volume = job
+            .stage(
+                "archive",
+                stream::iter([Ok(include_bytes!("../fixtures/link.7z").to_vec())]),
+            )
+            .await?;
+        assert!(extract(
+            &storage,
+            job,
+            &[&volume],
+            &destination,
+            "link",
+            |_| None,
+            &cancel
+        )
+        .await
+        .is_err());
+        Ok(())
+    }))
+    .unwrap();
+    assert!(storage.get("link/link.txt").is_none());
+    assert!(storage.get("link/payload.txt").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn discovers_reversed_opaque_rar_volumes_without_filenames() {
     futures_executor::block_on(async {
         let storage = support::Memory::default();
