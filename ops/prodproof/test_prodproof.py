@@ -1502,12 +1502,13 @@ class RoundTwoTest(RunTest):
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
                 job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
                 crashed.journal(jobs={"zip": job})
-                world.jobs[job].update(state="deleted", output=None)
+                world.jobs[job].update(state="deleted", output=None, cleanup=1)
                 for key in list(world.s3.objects):
                     if job in key[1] and not key[1].startswith("_indexes/"):
                         world.s3.objects.pop(key)
                 world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
-                receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+                with patch.object(proof.time, "sleep", lambda _: world.jobs[job].update(cleanup=0)):
+                    receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
                 origin.Lease = original
         self.assertTrue(receipt["ok"], receipt.get("failure"))
