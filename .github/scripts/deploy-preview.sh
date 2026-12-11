@@ -38,6 +38,9 @@ par2=workers/par2-repair/wrangler.preview.toml
 egress=workers/egress/wrangler.preview.toml
 env_args=(--env staging)
 
+# The fixture API_KEY and CONFIG_KEY are random and set only when the site is first created, so
+# data sealed with CONFIG_KEY survives later pushes.
+# A site without a control Worker is new: give control and articles one shared fixture CONFIG_KEY.
 control_secrets=
 articles_secrets=
 trap 'rm -f -- "${control_secrets:-}" "${articles_secrets:-}"' EXIT

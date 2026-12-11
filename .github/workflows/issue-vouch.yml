@@ -80,6 +80,9 @@ jobs:
                 core.info(`Issue #${issue.number} (${issue.user.login}): ${status} -> ${next}`);
               }
 
+              // Only a newly opened issue is closed. One filed before its author was denounced
+              // may already have a fix on the way, so the sweep leaves those to maintainers.
+              // Someone else reopening it is a maintainer keeping it open.
               const reopenedByOther =
                 context.payload.action === "reopened" &&
                 context.payload.sender.login.toLowerCase() !== issue.user.login.toLowerCase();
