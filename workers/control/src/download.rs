@@ -43,33 +43,22 @@ use crate::{
 
 const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
-// Three grouped lanes previously held up to four articles each. That budget
-// stays the isolate-wide bound on grouped articles.
 const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
 const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
-/// How long a session waits for the next batch of a running download.
 const ACTIVE_SESSION_MS: u64 = 5_000;
-/// How long a batch waits for provider connections before reporting the provider busy.
 const CAPACITY_WAIT_MS: u64 = 10_000;
 const CAPACITY_POLL_MS: u64 = 20;
-/// How long a download trusts its last read of the pause state, speed limit and
-/// enabled servers before reading them again.
 const CONTROL_REFRESH_MS: u64 = 5_000;
-/// Minimum interval between download rate samples for one job. The queue
-/// treats a sample as current for 10 seconds.
 const RATE_SAMPLE_MS: u64 = 3_000;
-/// Per-server counters are added up in the isolate and written once they are this old,
-/// when a file fails or is cancelled, and when their step ends.
 const STATS_FLUSH_MS: u64 = 15_000;
 
 #[derive(Default)]
 struct PendingStats {
     servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
-    /// When the oldest unwritten counter was added.
     since: u64,
 }
 
@@ -92,8 +81,6 @@ fn add_stats(server: &config::Server, counters: &ServerCounters) {
     });
 }
 
-/// Writes the counters added up in this isolate. Unless `force` is set, it only
-/// writes once the oldest of them is `STATS_FLUSH_MS` old.
 pub(crate) async fn flush_stats(db: &Db, force: bool) {
     let now = worker::Date::now().as_millis();
     let servers = PENDING_STATS.with_borrow_mut(|pending| {
@@ -109,7 +96,6 @@ pub(crate) async fn flush_stats(db: &Db, force: bool) {
     }
     if db.add_server_stats(&servers).await.is_err() {
         observability::note("server_counters_write_failed");
-        // Keep the counts for the next write, which is due after another interval.
         PENDING_STATS.with_borrow_mut(|pending| {
             pending.since = now;
             for (key, totals) in servers {
@@ -165,15 +151,10 @@ struct Batch {
     posted_at: u64,
     #[serde(default)]
     stat: bool,
-    /// Digest of the job snapshot the caller holds; lets the article service
-    /// and the provider object reuse a configuration they already decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<String>,
-    /// The caller aggregates per-server counters itself and wants them returned.
     #[serde(default)]
     return_counters: bool,
-    /// Download lanes sharing the provider. Each batch takes at most its share of the
-    /// connections so the other lanes' batches read at the same time.
     #[serde(default)]
     lanes: u32,
 }
@@ -184,8 +165,6 @@ pub struct ArticleMeta {
     pub offset: u64,
     pub size: u64,
     pub bytes: usize,
-    /// CRC32 of the decoded body from its yEnc decode. Absent from an older Articles
-    /// Worker, in which case the body is hashed again when its part is assembled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
 }
@@ -240,7 +219,6 @@ impl RawEnvelope {
         let offset = self.batch.articles.len();
         self.batch.articles.extend(lane.batch.articles);
         self.batch.wire_bytes += lane.batch.wire_bytes;
-        // The receipt divides wire bytes by connection time, not batch wall time.
         self.batch.wire_ms = self
             .batch
             .wire_ms
@@ -275,8 +253,6 @@ impl RawEnvelope {
 
     fn outcome(&self) -> observability::ArticleBatchOutcome {
         let count = self.batch.articles.len();
-        // A failed pipeline can leave several article positions unresolved.
-        // The server counters count the failure once and can include QUIT errors.
         observability::ArticleBatchOutcome {
             missing: (self.counters.articles_missing as usize).min(count),
             provider_errors: self.batch.errors.len().min(count),
@@ -285,7 +261,6 @@ impl RawEnvelope {
     }
 }
 
-// This handler is exported by a service-only Worker with no public route.
 #[cfg(feature = "articles-worker")]
 #[wasm_bindgen]
 #[derive(Default)]
@@ -312,8 +287,6 @@ impl ArticleService {
                 Err(_) => Response::error("Article batch unavailable", 502),
             }?;
             let status = response.status_code();
-            // The caller handles capacity (429), disconnects (409), quota (423) and
-            // provider cooldown (503) normally.
             if status >= 500 && status != 503 {
                 crate::analytics::record_failure(&env, "articles", status);
             }
@@ -382,7 +355,6 @@ async fn decode_batch(
     let mut counters = raw.counters;
     let mut output = Vec::new();
     let mut scratch = if matches!(&payload.stream, BodyStream::Byob(_)) {
-        // Size the buffer for the largest frame we can reach before a size error.
         let capacity = raw
             .batch
             .articles
@@ -420,8 +392,6 @@ async fn decode_batch(
         }
     }
     payload.finish().await?;
-    // The provider observes STAT results and decodes the usual BODY response.
-    // For raw BODY frames, only the consumer knows which bodies were rejected.
     if !stat {
         observability::article_batch_outcome(env, outcome);
     }
@@ -441,8 +411,7 @@ async fn provider_object(
     body: String,
 ) -> Result<Response> {
     let namespace = env.durable_object("PROVIDERS")?;
-    // One object owns each provider's sessions, connection cap and blocks. The hint places
-    // only an object created now; an existing one keeps its location and state.
+    // The hint places only an object created now; an existing one keeps its location and state.
     let stub = match crate::runtime::placement_hint(env) {
         Some(hint) => namespace.get_by_name_with_location_hint(&server.connection_group(), hint)?,
         None => namespace
@@ -460,7 +429,6 @@ async fn provider_object(
     .await
 }
 
-// The proof harness leases a fresh eight-character hostname under its reserved zone.
 fn proof_host(env: &Env, server: &config::Server) -> bool {
     env.var("PROVIDER_SHARD_ZONE").is_ok_and(|value| {
         server
@@ -521,8 +489,7 @@ pub async fn provider_command(
             .unwrap_or("Provider operation failed");
         return crate::api::failure(message, status);
     }
-    // Service binding responses have immutable headers. The public Worker adds
-    // its security headers before returning this response.
+    // Service binding responses have immutable headers.
     let headers = response.headers().entries().collect();
     Ok(response.with_headers(headers))
 }
@@ -650,14 +617,8 @@ impl ProviderConnections {
             self.close_idle(server);
             return Response::error("Provider is cooling down", 503);
         }
-        // Bound aggregate response memory across unrelated callers of this object.
         let count = batch.ids.len();
         let mut limit = self.connections.capped(cap);
-        // All lanes share this provider object's permits, including sockets
-        // held by concurrent requests and idle sessions. One service call can
-        // therefore fill the configured cap without duplicating live controls.
-        // Concurrent download lanes queue briefly for capacity here instead of
-        // retrying the whole call later.
         let free = |limit: &ConnectionLimit| {
             let active = limit.occupancy().saturating_sub(self.idle.borrow().len());
             let share = usize::try_from(batch.lanes.max(1)).unwrap_or(usize::MAX);
@@ -680,10 +641,7 @@ impl ProviderConnections {
             waited = true;
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         };
-        // Reserve before any further await, so concurrent batches cannot both pass the
-        // response-memory bound.
         let reservation = InFlight::new(self.in_flight.clone(), count);
-        // Settings saved while this batch waited apply to the sockets it opens.
         let fresh = if waited {
             Some(config::ArticleSettings::current(&self.env, &db).await?)
         } else {
@@ -710,8 +668,6 @@ impl ProviderConnections {
                 }
             }
         }
-        // Quota used up, or a block set, while this batch waited applies before it opens a
-        // connection. A batch that never waited has nothing new to read.
         let second = StoredReads {
             db: &db,
             live,
@@ -731,8 +687,6 @@ impl ProviderConnections {
             None => {}
         }
         let session = self.session(server);
-        // Sessions stay open between the back-to-back batches of a download. Providers that
-        // allow reuse also keep them across short pauses.
         let keep = saved.is_some_and(|live| {
             live.with_proxy(current.outbound_proxy.as_ref())
                 .same_connection(server)
@@ -767,7 +721,6 @@ impl ProviderConnections {
                             Some(NntpError::Closed | NntpError::Io(_) | NntpError::Timeout)
                         )
                     {
-                        // A stale idle connection has produced no article results.
                         read_articles(server, ids, batch.stat, limit, charged, None, keep).await
                     } else {
                         Ok(first)
@@ -866,8 +819,6 @@ impl ProviderConnections {
             }
             return Ok(response);
         }
-        // Decode where the sockets read their frames. This avoids copying all
-        // raw bodies across an additional Worker boundary in the usual mode.
         let mut envelope = combined.decoded();
         let mut counters = combined.counters;
         let positions = combined
@@ -941,7 +892,6 @@ impl ProviderConnections {
             return Some(idle.swap_remove(index).client);
         }
         if self.connections.occupancy() == cap {
-            // Idle leases for a sibling endpoint must not block an active batch.
             idle.pop();
         }
         None
@@ -1186,13 +1136,11 @@ struct Cooldown {
     manual: String,
 }
 
-/// The D1 usage sum and Durable Object cooldown keys behind one provider's batch checks.
 struct StoredReads<'a> {
     db: &'a Db,
     live: &'a config::Server,
     storage: &'a worker::Storage,
     keys: &'a Cooldown,
-    /// The time the first pass already read; the second pass reads the clock again.
     now: Option<u64>,
 }
 
@@ -1422,7 +1370,6 @@ fn encode_batch(
     let mut bytes = Vec::with_capacity(4 + header.len());
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend(header);
-    // Keep the provider's memory reservation until its response has drained.
     let frames = std::iter::once(bytes).chain(output);
     Response::from_stream(stream::unfold(
         (frames, reservation),
@@ -1442,7 +1389,6 @@ struct BatchBody {
 
 enum BodyStream {
     Chunks(worker::ByteStream),
-    /// Reads each frame with as few runtime reads as the arriving bytes allow.
     Byob(nzb_transport::workers::ByobReader),
 }
 
@@ -1463,7 +1409,6 @@ impl BatchBody {
     fn new(response: &mut Response, byob: bool) -> Result<Self> {
         let reader = match response.body() {
             worker::ResponseBody::Stream(stream) if byob => {
-                // A body without BYOB support falls back to its chunk stream.
                 nzb_transport::workers::ByobReader::new(stream, ARTICLE_BYTES as u32).ok()
             }
             _ => None,
@@ -1606,7 +1551,6 @@ impl LaneProvider {
         index: usize,
         ids: &[&str],
     ) -> Result<BatchResult> {
-        // The wave already checked live controls. A delayed retry can outlive that read.
         let now = worker::Date::now().as_millis();
         let current = match &source.controls {
             Some(controls)
@@ -1741,7 +1685,6 @@ async fn fetch_batch(
             .with_body(Some(body.as_str().into()));
         crate::meter::service_call();
         let result = if source.providers {
-            // The provider object resolves the server from the same snapshot itself.
             let target = source
                 .servers
                 .get(server)
@@ -1809,7 +1752,6 @@ async fn fetch_batch(
     if envelope.articles.len() != ids.len() {
         return Err(error("invalid article count"));
     }
-    // Batches from a Worker without transfer timing add neither bytes nor time to the rate.
     if let Some(ms) = envelope.wire_ms {
         crate::meter::wire(u64::from(envelope.wire_bytes), u64::from(ms));
     }
@@ -1913,22 +1855,14 @@ struct ArticleSource<'a> {
     cancel: &'a CancellationToken,
     controls: Option<DownloadControls>,
     next_peer: usize,
-    /// Digest of the job snapshot, sent with each article batch.
     snapshot: Option<String>,
     local: Option<LaneProvider>,
-    /// Controls read with the phase or the latest rate and progress sample.
     seed: Option<crate::db::LiveControls>,
-    /// Concurrent download lanes sharing the job's bandwidth caps. Each lane paces itself to
-    /// its share so the job as a whole stays within the configured limits.
     share: u32,
-    /// Batches go straight to the provider object instead of through the Articles Worker.
     providers: bool,
-    /// Batch bodies are read through a BYOB reader.
     byob: bool,
 }
 
-/// Whether downloads are paused or held to a speed limit now. Paced jobs download one file
-/// at a time so each article wave keeps to the cap from its first batch.
 pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
     let live = db.live_controls().await?;
     let settings = config::decode_cached(env, "live", live.sealed)?;
@@ -1941,7 +1875,6 @@ pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
             .any(|server| server.bytes_per_second != 0))
 }
 
-/// A lane's part of a bytes-per-second cap. Zero stays unlimited.
 fn shared_limit(limit: u32, share: u32) -> u32 {
     if limit == 0 {
         0
@@ -2039,7 +1972,6 @@ impl ArticleSource<'_> {
         progress: u64,
     ) -> nzb_storage::Result<VecDeque<Option<Fetched>>> {
         let mut articles: Vec<_> = (0..segments.len()).map(|_| None).collect();
-        // Keep the unresolved count alongside the articles across quota rechecks.
         let mut remaining = articles.len();
         let mut rechecked_open_quota = false;
         loop {
@@ -2054,8 +1986,6 @@ impl ArticleSource<'_> {
             {
                 return Ok(articles.into());
             }
-            // The provider may spend its last available bytes after our cached
-            // quota check. Preserve received articles and wait before retrying gaps.
             if quota {
                 if self.refresh_controls().await?.quota_reached {
                     self.controls().await?;
@@ -2063,7 +1993,6 @@ impl ArticleSource<'_> {
                     continue;
                 }
                 if !rechecked_open_quota {
-                    // A reset may have landed between the denial and the read.
                     rechecked_open_quota = true;
                     continue;
                 }
@@ -2166,7 +2095,6 @@ impl ArticleSource<'_> {
                     }
                     if response.blocked {
                         if response.untested {
-                            // A block or quota leaves later waves untested.
                             let next = group * wave_size + wave.len();
                             for &position in &pending[next..] {
                                 errors[position] = true;
@@ -2311,7 +2239,6 @@ impl ArticleSource<'_> {
             let delay = global_delay.max(deadline.saturating_sub(now));
             flush_stats(self.db, false).await;
             if wire_bytes != 0 && rate_sample_due(self.id, now) {
-                // Lanes download at about the same rate, so one lane's sample scales to the job.
                 let rate = sent / now.saturating_sub(start).max(1).saturating_add(delay)
                     * u64::from(self.share);
                 if let Some(live) = self
@@ -2372,8 +2299,6 @@ fn download_error(message: &str) -> StorageError {
     }
 }
 
-/// Position at a committed multipart boundary. The next step can refetch
-/// an article split by that boundary without re-fetching preceding parts.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Cursor {
     segment: usize,
@@ -2394,7 +2319,6 @@ pub struct FileStream<'a> {
     grouped: bool,
     article_slots: Option<OwnedSemaphorePermit>,
     max_size: u64,
-    // Each service wave is bounded by both provider connections and body bytes.
     fetched: usize,
     wave_limit: usize,
     prior: u64,
@@ -2403,8 +2327,6 @@ pub struct FileStream<'a> {
 }
 
 impl FileStream<'_> {
-    /// Returns the next part's bytes, whether the file ended, and the part's CRC32.
-    /// `tracked` is false for a legacy receipt, whose parts never record a CRC.
     pub async fn part(
         &mut self,
         more_parts: usize,
@@ -2414,8 +2336,6 @@ impl FileStream<'_> {
         let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
         let appended = self.append(&mut body, &mut crc, more_parts).await;
-        // A failed or cancelled file writes its counters now. A finished file leaves
-        // them to the write at the end of its step.
         flush_stats(self.source.db, appended.is_err()).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
         Ok((body, done, crc))
@@ -2449,8 +2369,6 @@ impl FileStream<'_> {
                     }
                     break;
                 }
-                // Fill across part boundaries within this checkpoint. The NZB
-                // sizes are hints; the cursor still records any split article.
                 let expected = segments[self.cursor.segment].bytes.max(1);
                 let count = (remaining + more_parts * PART_SIZE)
                     .div_ceil(expected.min(PART_SIZE as u64) as usize)
@@ -2507,7 +2425,6 @@ impl FileStream<'_> {
                         "decoded file exceeds the size advertised by its index",
                     ));
                 }
-                // The cursor is journaled with every part and needs no article CRC.
                 self.cursor.meta = Some(ArticleMeta {
                     crc32: None,
                     ..meta.clone()
@@ -2622,10 +2539,8 @@ impl<'a> FileStream<'a> {
                 .min(if lane_reads_here {
                     MAX_WAVE / 2
                 } else if grouped {
-                    // Two lanes' batches fit the provider object's article bound at once.
                     MAX_WAVE / 2
                 } else if share > 1 {
-                    // Lanes can share an isolate, so each holds fewer articles.
                     MAX_WAVE / 4
                 } else if !concurrent && settings.download.direct_decode {
                     MAX_WAVE
