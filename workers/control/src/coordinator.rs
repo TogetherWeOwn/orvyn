@@ -77,7 +77,6 @@ pub enum Command {
         minutes: u32,
     },
     Wake,
-    /// Sent by a retiring object. Only the object configured to take over may accept it.
     WakeCurrent,
     PollFeeds,
     ScanInbox,
@@ -121,7 +120,6 @@ pub enum Command {
         ids: Vec<String>,
         priority: i32,
     },
-    /// Applies one job change to each listed ID in order and returns the IDs it changed.
     JobBatch {
         ids: Vec<String>,
         change: JobChange,
@@ -150,14 +148,11 @@ pub enum Command {
     SpeedLimit {
         limit: Option<i64>,
     },
-    /// Sent by a pipeline as it returns, so its terminal status is collected without waiting
-    /// for the regular queue tick.
     Settle {
         id: String,
     },
 }
 
-/// A per-job change that a [`Command::JobBatch`] applies to several IDs in one request.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum JobChange {
@@ -192,10 +187,8 @@ pub(crate) struct PriorityResult {
     pub position: Option<u32>,
 }
 
-/// Polls only the Workflow status while a pipeline that announced its exit has not settled.
 const SETTLE_WINDOW_MS: u64 = 30_000;
 const SETTLE_FAST_MS: u64 = 2_000;
-/// Staged objects removed per cleanup pass, and how many are removed at once.
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
 
@@ -233,12 +226,8 @@ pub struct QueueCoordinator {
     env: Env,
     applied_history_limit: Cell<u32>,
     orphan_mutation: futures_util::lock::Mutex<()>,
-    /// The job whose pipeline announced its exit, and when.
     settling: std::cell::RefCell<Option<(String, u64)>>,
-    /// Set by a tick that left follow-up work (finalized job, cleanup pages) for the next one.
     soon: Cell<bool>,
-    /// Set once this instance has passed its handover fence. A deploy, including a change of
-    /// `PLACEMENT_HINT`, starts a new instance, which checks the fence again.
     handed_over: Cell<bool>,
 }
 
@@ -374,7 +363,6 @@ impl QueueCoordinator {
                 db.sort_queue(sort, descending).await?;
                 true
             }
-            // Older Control invocations can still send the single-job command during a deploy.
             Command::Priority { id, priority } => !set_priority(&db, vec![id], priority).await?.ids.is_empty(),
             Command::PriorityBatch { ids, priority } => {
                 let result = set_priority(&db, ids, priority).await?;
@@ -421,7 +409,6 @@ impl QueueCoordinator {
         Response::from_json(&changed)
     }
 
-    /// Applies a change that targets one job and reports whether that job changed.
     #[cfg(not(feature = "articles-worker"))]
     async fn change_job(&self, db: &Db, id: &str, change: &JobChange) -> Result<bool> {
         Ok(match change {
@@ -476,8 +463,6 @@ impl QueueCoordinator {
         })
     }
 
-    /// Whether this object is the deployment's coordinator. An object left under an earlier
-    /// name, such as one created before `PLACEMENT_HINT` was set, is not.
     #[cfg(not(feature = "articles-worker"))]
     fn current(&self) -> Result<bool> {
         let namespace = self.env.durable_object("QUEUE")?;
@@ -485,10 +470,6 @@ impl QueueCoordinator {
         Ok(current == self.state.id())
     }
 
-    /// Waits for version propagation and for the outgoing object's alarm to acknowledge
-    /// retirement. The acknowledgement also drains the old tick before this one can start
-    /// touching shared staging keys. The first placed coordinator inherits the legacy name
-    /// as its predecessor even when no earlier version wrote a handover record.
     #[cfg(not(feature = "articles-worker"))]
     async fn handover_delay(&self, db: &Db, retry: Duration) -> Result<Option<Duration>> {
         if self.handed_over.get() {
@@ -523,8 +504,6 @@ impl QueueCoordinator {
             return Ok(Some(remaining.max(Duration::from_millis(100))));
         }
         if let Some(previous) = claim.previous_coordinator {
-            // The previous object clears the record itself once it has retired; until then it
-            // is woken again on every tick.
             if command_to::<bool>(&self.env, &previous, None, Command::Wake)
                 .await
                 .is_err()
@@ -537,8 +516,6 @@ impl QueueCoordinator {
         Ok(None)
     }
 
-    /// Clears the handover record when it names this object, after its alarm is gone, so the
-    /// record shows that the previous coordinator has stopped.
     #[cfg(not(feature = "articles-worker"))]
     async fn acknowledge_retirement(&self) -> Result<()> {
         let db = Db::new(&self.env)?;
@@ -571,8 +548,6 @@ impl QueueCoordinator {
     async fn run_alarm(&self) -> Result<Response> {
         let tick = crate::runtime::poll_interval(&self.env, Duration::from_secs(10));
         if !self.current()? {
-            // During a rollback the recipient can still be on the preceding configuration.
-            // Retry locally until it accepts the wake as the current object.
             if !matches!(command(&self.env, Command::WakeCurrent).await, Ok(true)) {
                 self.wake(tick).await?;
                 return Response::ok("handover");
@@ -610,8 +585,6 @@ impl QueueCoordinator {
         Response::ok("ok")
     }
 
-    /// While an announced pipeline exit is still running, returns the next poll delay instead
-    /// of running a full tick. Any lookup error falls back to the tick.
     #[cfg(not(feature = "articles-worker"))]
     async fn settle_delay(&self, db: &Db) -> Option<Duration> {
         let (id, since) = self.settling.borrow().clone()?;
@@ -663,7 +636,6 @@ impl QueueCoordinator {
     }
 
     async fn grab(&self, db: &Db, settings: &config::Settings) -> Result<bool> {
-        // An expired lease can be reclaimed after a Worker stops mid-request.
         #[derive(Deserialize)]
         struct Expired {
             id: String,
@@ -869,7 +841,6 @@ impl QueueCoordinator {
             }
             return Ok(expired);
         }
-        // A cancelled, expired or duplicate lease owns only its own object.
         staging.delete(&key).await?;
         let duplicate = self
             .fail_grab(
@@ -986,9 +957,6 @@ impl QueueCoordinator {
             ))
             .await?;
         }
-        // Each step below runs only when the probe, or an earlier step of this
-        // tick, shows it has work. `touched` records job changes made by this tick;
-        // applied scheduled actions can change any job or queue control.
         let mut touched = schedule.changed;
         if probe.stale_intake != 0 || touched {
             touched |= changed(
@@ -1034,7 +1002,6 @@ impl QueueCoordinator {
             !settings.media_duplicates.enabled() || media_duplicates::index_older_jobs(db).await?;
         let grabs = media_ready && (probe.grabs != 0 || touched);
         let grab_finished = grabs && self.grab(db, &settings).await?;
-        // A grab claims or fails an ingesting job even when it reports no result.
         touched |= grabs;
         let history_limit = settings.history_max_entries;
         if history_limit > 0
@@ -1045,7 +1012,6 @@ impl QueueCoordinator {
             db.retain_history(history_limit).await?;
         }
         self.applied_history_limit.set(history_limit);
-        // Applied scheduled actions can change the pause state and speed limit.
         let control = if schedule.changed {
             let (paused, limit, until) =
                 futures_util::try_join!(db.paused(), db.speed_limit(), db.pause_until())?;
@@ -1080,7 +1046,6 @@ impl QueueCoordinator {
             }
         }
         let (polled, inbox_pending) = if media_ready {
-            // A scheduled poll can reset the deadline after the snapshot was read.
             let next_poll = if schedule.feed_poll_requested {
                 Some(0)
             } else {
@@ -1091,14 +1056,12 @@ impl QueueCoordinator {
                     .await?;
             let inbox_pending = match crate::inbox::scan(self, &self.env, db, &settings).await {
                 Ok(scanned) => {
-                    // A scanned page may have added jobs even when it was the last one.
                     touched |= scanned.is_some();
                     scanned.unwrap_or(false)
                 }
                 Err(_) => {
                     observability::note("inbox_scan_failed");
                     self.wake(Duration::from_secs(120)).await?;
-                    // A failed scan may have added jobs before it stopped.
                     touched = true;
                     false
                 }
@@ -1109,8 +1072,6 @@ impl QueueCoordinator {
             (false, false)
         };
         touched |= polled || inbox_pending;
-        // Read the prior revision before the quota check so competing observations
-        // cannot use an older quota result to advance a newer revision.
         let observed = events::watches_queue(&settings);
         let observation = if observed {
             events::QueueObservation::read(db).await
@@ -1135,8 +1096,6 @@ impl QueueCoordinator {
         let eligible = (now / 1_000).saturating_sub(delay);
         let observation = async {
             if let Some(snapshot) = observation? {
-                // A settings save or scheduled action can change the sealed settings
-                // mid-tick. Retry with queue controls computed from the new settings.
                 if probe.sealed.as_deref() != Some(snapshot.sealed.as_str())
                     || !snapshot
                         .record(db, &settings, bandwidth.paused, quota_reached)
@@ -1250,7 +1209,6 @@ impl QueueCoordinator {
     ) -> std::result::Result<(), WorkflowSyncFailure> {
         let instance_id = instance_id(&job);
         let instance = if job.started == 0 {
-            // Deterministic instance ID makes a retry after an ambiguous create response safe.
             let instance = Workflow::start(&self.env, &instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
@@ -1363,7 +1321,6 @@ impl QueueCoordinator {
                     .and_then(|meta| meta.changes)
                     .is_some_and(|changes| changes > 0)
                 {
-                    // Clean up and finish the job on the next tick rather than the regular one.
                     self.soon.set(true);
                 }
                 if nested_jobs > 0 {
@@ -1429,7 +1386,6 @@ impl QueueCoordinator {
             return Ok(());
         }
         if job.state == "deleted" && job.running == 0 && job.started == 1 {
-            // A paused job can be removed after its workflow has released the queue slot.
             let instance = Workflow::new(&self.env)?
                 .instance(&instance_id(&job))
                 .await?;
@@ -1456,24 +1412,16 @@ impl QueueCoordinator {
         let mut uploads = page().await?;
         if !uploads.is_empty() {
             use futures_util::TryStreamExt;
-            // A RAR5 slice drained below may journal one more upload, so a page with a RAR5
-            // manifest is rechecked on the next tick.
             let rar5 = uploads
                 .iter()
                 .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
             let last_page = uploads.len() < CLEANUP_PAGE as usize && !rar5;
-            // Ask the slice owner to drain in-flight writes before deleting
-            // its checkpoint or the staged member it was filling.
             for entry in &uploads {
                 crate::pipeline::cleanup_rar5_dictionary(&self.env, id, &entry.object_key).await?;
             }
             if rar5 {
-                // A drained slice may have recorded an upload ID for a row in this page.
                 uploads = page().await?;
             }
-            // Multipart uploads are aborted one by one; the page's objects are then deleted
-            // in one call and its journal rows forgotten in one statement. Any failure keeps
-            // the whole page journaled so the next tick retries it idempotently.
             futures_util::stream::iter(uploads.iter().map(Ok::<_, worker::Error>))
                 .try_for_each_concurrent(CLEANUP_CONCURRENCY, |entry| {
                     let store = &store;
@@ -1498,8 +1446,6 @@ impl QueueCoordinator {
             )?
             .run()
             .await?;
-            // A short page was the last one, so the job finishes in this tick rather than
-            // waiting for the next one to find the journal empty.
             if !last_page {
                 self.soon.set(true);
                 return Ok(());
@@ -1581,7 +1527,6 @@ impl QueueCoordinator {
                 )?);
             }
         }
-        // Download checkpoints hold upload IDs and ETags only a running pipeline needs.
         statements.push(db.sql(
             "UPDATE job_file_progress SET download_checkpoint = NULL
              WHERE job_id = ?1 AND download_checkpoint IS NOT NULL
@@ -1615,12 +1560,9 @@ impl QueueCoordinator {
             .and_then(|meta| meta.changes)
             .is_some_and(|changes| changes > 0);
         if first_finish {
-            // Let the next queued job start without waiting for the regular tick.
             self.soon.set(true);
         }
         if first_finish && !held && job.started == 1 && job.finished.is_none() {
-            // The finish time in milliseconds: the stored column holds seconds, which would cut
-            // up to a second from a short job's wall and its time outside steps.
             crate::receipts::job_outcome(&self.env, &job);
             crate::receipts::finished(&self.env, db, &job, finished).await;
         }
@@ -1636,8 +1578,6 @@ impl QueueCoordinator {
     }
 }
 
-/// Removes up to one page of the job's journaled final objects, keeping those that belong to a
-/// completed job or to retained failed output. Returns true once none remain to remove.
 pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> {
     {
         use crate::pipeline::FAILED_PREFIX;
@@ -1719,7 +1659,6 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
             let mut deletes = stream::iter(&external)
                 .map(|key| store.delete(key))
                 .buffer_unordered(crate::history::S3_DELETE_CONCURRENCY);
-            // Settle every request before failing so the whole page stays journaled for retry.
             let mut result = Ok(());
             while let Some(deleted) = deletes.next().await {
                 result = result.and(deleted);
@@ -1749,7 +1688,6 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
     }
 }
 
-/// What the queue has to do, read in one statement at the start of a tick.
 struct Probe {
     sealed: Option<String>,
     observed_at: i64,
@@ -1855,7 +1793,6 @@ pub(crate) enum UploadAdmission {
 
 type StoreFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
 
-/// An index write started beside the intake batch.
 enum Put {
     Pending(StoreFuture),
     Done(Result<()>),
@@ -1879,7 +1816,6 @@ fn store_index(env: &Env, id: &str, bytes: Vec<u8>) -> StoreFuture {
     })
 }
 
-/// The index write of a job already released to the queue, finished after the response.
 pub(crate) struct IndexStore {
     id: String,
     put: StoreFuture,
@@ -1887,9 +1823,6 @@ pub(crate) struct IndexStore {
 }
 
 impl IndexStore {
-    /// Waits for the write and retries it once. If both attempts fail, a job that has not
-    /// started is failed with the reason, so the client that received its ID sees the outcome.
-    /// A started job fails on its own once the index read exhausts the step's retries.
     pub(crate) async fn finish(self, env: &Env) {
         let Self { id, put, xml } = self;
         if put.await.is_ok() || store_index(env, &id, xml.into_bytes()).await.is_ok() {
@@ -1913,15 +1846,6 @@ impl IndexStore {
     }
 }
 
-/// Admits an uploaded index straight from the API Worker, without a hop to the coordinator's
-/// object. Its job ID is new, so the NZB is staged while the reservation, notification and
-/// queue release commit in one batch. A request that stops partway leaves at most an
-/// unreferenced staged object under a fresh ID or a queued job whose first step retries until
-/// its index lands.
-///
-/// With `defer`, an added job's index write may still be running when this returns, and the
-/// caller must finish the returned store, after the response, before it wakes the queue.
-/// Otherwise the write completes first, and a failed write withdraws the job.
 pub(crate) async fn admit(
     env: &Env,
     db: &Db,
@@ -1949,7 +1873,6 @@ pub(crate) async fn admit(
         Either::Left((committed, put)) => (committed, Put::Pending(put)),
         Either::Right((stored, commit)) => (commit.await, Put::Done(stored)),
     };
-    // A batch error may follow a commit, so the index stays for the job it may serve.
     let committed = match committed {
         Ok(committed) => committed,
         Err(failure) => {
@@ -1975,8 +1898,6 @@ pub(crate) async fn admit(
             put.settle()
                 .await
                 .map_err(|_| error("could not store the NZB"))?;
-            // This snapshot was read during the fenced batch. Use it for notifications
-            // while retaining the settings that validated and prepared the job.
             let latest = config::decode(env, current.clone()).unwrap_or_else(|_| {
                 observability::note("intake_notification_failed");
                 config::Settings::default()
@@ -2032,9 +1953,6 @@ async fn staging_delete(env: &Env, id: &str) -> Result<()> {
     env.bucket("STAGING")?.delete(index_key(id)).await
 }
 
-/// Withdraws a job whose index could not be stored after its intake batch committed,
-/// together with its pending `JobAdded` notification. A job already started keeps running,
-/// keeps its notification and fails once its index read exhausts the step's retries.
 async fn withdraw_upload(db: &Db, id: &str) -> Result<()> {
     let statements = vec![
         db.sql(
@@ -2176,7 +2094,6 @@ async fn admit_index(
         }
         return Ok(ready);
     }
-    // Notification targets are read after staging, so a target rotated meanwhile is used.
     let mut statements = Vec::new();
     statements.extend(added_notification(env, db, &job).await);
     statements.push(release(db, id, IntakeFence::Unchecked)?);
@@ -2192,8 +2109,6 @@ async fn admit_index(
     Ok(added)
 }
 
-/// The statement that reserves a hidden `ingesting` row for an index, applying the duplicate,
-/// name and media rules current in `settings`.
 fn reservation(
     db: &Db,
     settings: &config::Settings,
@@ -2266,7 +2181,6 @@ fn fixture_binding(fixture: Option<crate::failure::ProofFixture>) -> JsValue {
     fixture.map_or(JsValue::NULL, |fixture| fixture.as_str().into())
 }
 
-/// The statement that releases a reserved row to the queue.
 fn release(db: &Db, id: &str, fence: IntakeFence<'_>) -> Result<worker::D1PreparedStatement> {
     let [check, sealed] = fence.bindings();
     db.sql(
@@ -2283,7 +2197,6 @@ fn release(db: &Db, id: &str, fence: IntakeFence<'_>) -> Result<worker::D1Prepar
     )
 }
 
-/// The `JobAdded` notification for an index, read from the configuration current now.
 async fn added_notification(
     env: &Env,
     db: &Db,
@@ -2381,13 +2294,11 @@ async fn set_priority(db: &Db, ids: Vec<String>, priority: i32) -> Result<Priori
         ),
         &[requested],
     )?;
-    // Rank the updated queue in the same transaction so competing writes cannot
-    // change the position between the mutation and the read.
     let results = db.0.batch(vec![update, positions]).await?;
     let [updated, positions] = <[worker::D1Result; 2]>::try_from(results)
         .map_err(|_| error("missing queue priority result"))?;
 
-    // SQLite does not guarantee RETURNING order. Each updated ID is consumed once.
+    // SQLite does not guarantee RETURNING order.
     let mut updated: std::collections::HashSet<_> = updated
         .results::<Updated>()?
         .into_iter()
@@ -2427,9 +2338,6 @@ async fn wake_storage(storage: &worker::Storage, delay: Duration) -> Result<()> 
     Ok(())
 }
 
-/// The single queue coordinator's object name. Every queue command runs several D1 queries,
-/// so with `PLACEMENT_HINT` set the object is named for and created in that region; the
-/// unhinted name keeps deployments without the var on their existing object.
 fn coordinator_name(env: &Env) -> String {
     crate::runtime::placement_hint(env).map_or_else(
         || LEGACY_NAME.into(),
@@ -2464,14 +2372,11 @@ pub(crate) async fn priority_batch(
     .await?;
     match response.status_code() {
         200 => response.json().await.map(Some),
-        // A coordinator still on the previous deployment rejects this path before any write.
         404 => Ok(None),
         _ => Err(error("queue coordinator unavailable")),
     }
 }
 
-/// Applies `change` to every ID in one coordinator request. `None` means the coordinator is
-/// still on a deployment without the batch route and has written nothing.
 pub(crate) async fn job_batch(
     env: &Env,
     ids: &[&str],
