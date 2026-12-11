@@ -12,4 +12,4 @@ Test the rules in `crates/*` on the host: NNTP and yEnc, NZB parsing, PAR2, arch
 
 ## Suites
 
-CI runs every suite in [`ci.yml`](../../.github/workflows/ci.yml); [00 · Development](../operations/00_development.md#checks) lists the local commands. The `ops/prodproof` tests and the release proof harness run only by hand ([control Worker runbook](../operations/01_control-worker.md#release-proof-harness)).
+CI runs every suite in [`ci.yml`](../../.github/workflows/ci.yml); [00 · Development](../operations/00_development.md#checks) lists the local commands. The release proof harness runs only by hand ([control Worker runbook](../operations/01_control-worker.md#release-proof-harness)).

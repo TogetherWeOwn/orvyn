@@ -77,6 +77,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools
           PYTHONPATH=.github/scripts python3 -m unittest discover -s .github/scripts/tests
+          python3 -m unittest discover -s ops/prodproof
 
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
