@@ -129,7 +129,6 @@ pub struct ServerCounters {
     pub errors: u32,
 }
 
-/// Per-server counters added up across article batches.
 #[derive(Clone, Copy, Default)]
 pub struct ServerTotals {
     pub bytes: u64,
@@ -231,7 +230,6 @@ pub struct Dashboard {
     pub recent_completed: u64,
 }
 
-/// The live configuration and queue speed limit as read at `read_at` (ms).
 #[derive(Clone)]
 pub struct LiveControls {
     pub sealed: Option<String>,
@@ -323,8 +321,6 @@ impl QueueSort {
             Self::Size => "bytes",
             Self::Remaining => "max(0, bytes - done_bytes)",
             Self::Age => "CASE WHEN posted_at = 0 THEN NULL ELSE -posted_at END",
-            // One job downloads at a time. At the observed rate, estimated
-            // durations have the same order as the jobs' remaining bytes.
             Self::Eta => "max(0, bytes - done_bytes)",
         };
         let direction = if descending { "DESC" } else { "ASC" };
@@ -378,9 +374,6 @@ impl Db {
             .await
     }
 
-    /// Enters a pipeline phase in one statement: the job row, its configuration
-    /// snapshot and the live queue controls. A running job can enter the phase
-    /// while cancellation and any applicable post-processing pause are clear.
     pub async fn claim_phase(
         &self,
         id: &str,
@@ -426,7 +419,6 @@ impl Db {
         }))
     }
 
-    /// Reads the live configuration and the queue speed limit in one statement.
     pub async fn live_controls(&self) -> Result<LiveControls> {
         let now = worker::Date::now().as_millis();
         let row: Option<LiveControlsRow> = self
@@ -508,7 +500,6 @@ impl Db {
         .await
     }
 
-    /// Adds counters for several servers in one statement.
     pub async fn add_server_stats(
         &self,
         servers: &BTreeMap<(String, u16), ServerTotals>,
@@ -770,8 +761,6 @@ impl Db {
         Ok(())
     }
 
-    /// Always persists the file checkpoint. Job progress is sampled while the range runs
-    /// and advanced to the checkpoint when it ends.
     pub async fn file_progress(
         &self,
         id: &str,
@@ -849,7 +838,6 @@ impl Db {
         Ok(())
     }
 
-    /// Publishes rate and progress and reads back the live controls in the same statement.
     pub async fn sample_download_controls(
         &self,
         id: &str,
@@ -903,7 +891,6 @@ impl Db {
             .transpose()
     }
 
-    /// Reads everything the dashboard's job view needs in one round trip.
     pub async fn dashboard(
         &self,
         queue_list: D1PreparedStatement,
@@ -919,8 +906,6 @@ impl Db {
         }
         let [history_list, history_count] = history;
         let control = self.prepare(QUEUE_CONTROLS);
-        // The dashboard metrics cover the whole visible queue, while the
-        // filtered count covers all matching rows, including off-page rows.
         let totals = self.bind_queue_stats(
             &format!(
                 "SELECT {QUEUE_STATS},
@@ -1024,8 +1009,6 @@ impl Db {
         struct Removed {
             id: String,
         }
-        // All three statements use the same bounded selection in a single transaction.
-        // Discard metadata before modifying the job rows so both writes see the same candidates.
         let selected = format!(
             "WITH selected AS MATERIALIZED (
                SELECT id, output IS NOT NULL AS has_output,
@@ -1143,9 +1126,6 @@ impl Db {
     }
 
     pub async fn move_job(&self, id: &str, target: &str, position: Option<u32>) -> Result<bool> {
-        // Materialize the original order before writing any new ranks. The moving job takes
-        // the destination's priority so the scheduler and displayed queue use the same order.
-        // Always update the source so a valid same-position move still reports success.
         let result = self.sql(
             &format!("WITH ranked AS MATERIALIZED (
                 SELECT id, priority, state, running, row_number() OVER (
@@ -1183,7 +1163,6 @@ pub struct Journal<'a> {
 }
 
 impl Journal<'_> {
-    /// Registers a batch of ordinary R2 objects in one atomic statement.
     pub async fn track_objects(&self, keys: &[String]) -> nzb_storage::Result<()> {
         let keys = serde_json::to_string(keys).map_err(|err| journal_error(err.into()))?;
         self.db
@@ -1215,9 +1194,6 @@ pub struct Upload {
 }
 
 impl Journal<'_> {
-    /// Journals an object staged without a multipart upload in one D1 round trip. A row that
-    /// already holds an upload ID keeps it and the ID is returned, so the caller can abort that
-    /// upload before clearing the row.
     pub async fn stage(&self, key: &str) -> nzb_storage::Result<Option<String>> {
         #[derive(Deserialize)]
         struct Live {

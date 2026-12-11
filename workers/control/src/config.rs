@@ -1373,8 +1373,6 @@ pub(crate) fn decode(env: &Env, value: Option<String>) -> Result<Settings> {
     decode_settings(env, value)
 }
 
-// The service-only Worker decrypts the same saved configuration and job
-// snapshots as control. It needs only the NNTP settings and decoder mode.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct ArticleSettings {
@@ -1385,7 +1383,6 @@ pub(crate) struct ArticleSettings {
 
 impl ArticleSettings {
     pub async fn current(env: &Env, db: &Db) -> Result<std::rc::Rc<Self>> {
-        // Check D1 on each batch so live provider changes take effect immediately.
         cached(&DECODED_ARTICLES, env, "live", sealed_current(db).await?)
     }
 
@@ -1407,7 +1404,6 @@ impl ArticleSettings {
             snapshot: Option<String>,
             live: Option<String>,
         }
-        // Anchor the read on the job to distinguish a missing job from a NULL snapshot.
         let row: BatchSettings = db
             .sql(
                 "SELECT snapshot, (SELECT sealed FROM configuration WHERE id = 1) AS live
@@ -1428,8 +1424,6 @@ impl ArticleSettings {
         id: &str,
         expected: Option<&str>,
     ) -> Result<std::rc::Rc<Self>> {
-        // A running job's snapshot is immutable. A matching digest lets us
-        // reuse the snapshot already decoded for this job in the isolate.
         let scope = format!("job:{id}");
         if let Some(settings) =
             expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
@@ -1491,8 +1485,6 @@ pub async fn live_bandwidth(env: &Env, db: &Db) -> Result<Bandwidth> {
     Ok(settings.bandwidth(live.speed_limit, worker::Date::now().as_millis()))
 }
 
-/// A short content digest of a sealed configuration. Isolates that receive it
-/// can reuse a configuration they already decoded from the same sealed value.
 pub fn digest(sealed: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(sealed.as_bytes())[..16]
@@ -1501,7 +1493,6 @@ pub fn digest(sealed: &str) -> String {
         .collect()
 }
 
-/// A configuration this isolate decoded, keyed by scope and sealed-value digest.
 struct Decoded<T> {
     scope: String,
     digest: String,
@@ -1529,8 +1520,6 @@ fn decoded<T: 'static>(
     })
 }
 
-/// Decodes a sealed configuration that was just read, reusing this isolate's
-/// decoded copy when the sealed value is unchanged.
 pub fn decode_cached(
     env: &Env,
     scope: &str,
@@ -1539,9 +1528,6 @@ pub fn decode_cached(
     cached(&DECODED, env, scope, sealed)
 }
 
-/// The configuration this isolate last decoded for a scope, whatever its
-/// digest. Readers use it to guess values they must query before the sealed
-/// read returns, then confirm the guess against the decoded result.
 pub fn last_decoded(scope: &str) -> Option<std::rc::Rc<Settings>> {
     DECODED.with_borrow(|entries| {
         entries

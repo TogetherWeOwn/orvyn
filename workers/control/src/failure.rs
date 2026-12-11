@@ -1,10 +1,6 @@
-//! Failure messages that may leave the Worker: Workflow errors, job history,
-//! webhooks and *arr responses. Host-tested in `tests/failure.rs`.
-
 use nzb_core::observability::split_failure;
 use serde::{Deserialize, Serialize};
 
-/// An operator's explicit test intent, fixed at admission and retained on retries.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofFixture {
@@ -86,7 +82,6 @@ pub fn safe_failure(message: &str) -> String {
         message if message.starts_with("PAR2 repair needs ") => {
             "PAR2 repair needs more recovery data".into()
         }
-        // Storage-limit notifications match these shapes after sanitising.
         message if limit(message) == Some(Limit::Full) => "S3 destination returned HTTP 507".into(),
         message if limit(message) == Some(Limit::Parts) => {
             "multipart upload exceeds the destination part limit".into()
@@ -95,7 +90,6 @@ pub fn safe_failure(message: &str) -> String {
     }
 }
 
-/// Stable labels for telemetry. Unknown errors stay visible as unattributed.
 pub fn cause(message: &str) -> Option<&'static str> {
     let (_, message) = split_failure(message);
     Some(match message {
@@ -158,9 +152,6 @@ fn recovery_counts(message: &str) -> Option<String> {
     Some(format!("Insufficient PAR2 recovery: {missing} missing or damaged blocks, {available} recovery blocks available"))
 }
 
-/// Failures that mean the destination ran out of space or parts, including the
-/// fixed messages `safe_failure` keeps for them. Only whole known shapes match,
-/// because other failures can quote file names.
 pub fn storage_limit(message: &str) -> bool {
     limit(message).is_some()
 }
@@ -223,8 +214,6 @@ fn destination_full(message: &str) -> bool {
         })
 }
 
-/// The debug list of cleanup steps that also failed, such as an abort that
-/// answered 507 after the upload itself failed differently.
 fn cleanup_failures(message: &str) -> Option<&str> {
     message
         .strip_prefix("cleanup failed (")?
@@ -232,8 +221,6 @@ fn cleanup_failures(message: &str) -> Option<&str> {
         .map(|(failures, _)| failures)
 }
 
-/// The debug form of the operation error a `StorageError::Cleanup` wraps. It is
-/// always printed last, so earlier cleanup failures cannot supply it.
 fn cleanup_cause(message: &str) -> Option<&str> {
     message
         .strip_prefix("cleanup failed (")?

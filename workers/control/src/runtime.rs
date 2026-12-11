@@ -1,4 +1,3 @@
-//! JavaScript ABI for the platform Workflow binding and durable step callback.
 use std::{future::Future, rc::Rc, time::Duration};
 
 use futures_util::future::LocalBoxFuture;
@@ -14,8 +13,6 @@ use worker::{
 use crate::error;
 pub use crate::failure::safe_failure;
 
-/// Divides background poll intervals by the optional `POLL_DIVISOR` var.
-/// Deployments leave it unset; the workerd smoke sets it to shorten its waits.
 pub fn poll_interval(env: &Env, base: Duration) -> Duration {
     env.var("POLL_DIVISOR")
         .ok()
@@ -24,13 +21,10 @@ pub fn poll_interval(env: &Env, base: Duration) -> Duration {
         .map_or(base, |divisor| base / divisor)
 }
 
-/// Durable Object location hints accepted by the platform.
 const LOCATION_HINTS: [&str; 10] = [
     "wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr",
 ];
 
-/// The region named by the optional `PLACEMENT_HINT` var, normally where the deployment's D1
-/// primary and R2 buckets live. Pipelines and provider sessions are created there.
 pub fn placement_hint(env: &Env) -> Option<&'static str> {
     configured_placement_hint(env, true)
 }
@@ -80,7 +74,6 @@ impl LaunchFailure {
     }
 }
 
-/// Creates Workflow instances from its own location. One object exists per placement hint.
 #[cfg_attr(
     not(any(feature = "articles-worker", feature = "archive-worker")),
     worker::durable_object
@@ -110,7 +103,6 @@ impl worker::DurableObject for PipelineLauncher {
                 .await
         }
         .await;
-        // The queue reports the outcome once, including failures before or after this RPC.
         let response = match result {
             Ok(_) => worker::Response::empty()?,
             Err(failure) => worker::Response::from_json(&failure)?.with_status(500),
@@ -192,7 +184,6 @@ impl Workflow {
         job_id: &str,
     ) -> std::result::Result<Instance, LaunchFailure> {
         let workflow = Self::new(env).map_err(|_| LaunchFailure::Binding)?;
-        // The coordinator already checks the hint when choosing its object name.
         let Some(hint) = configured_placement_hint(env, false) else {
             return workflow.ensure_started(id, job_id).await;
         };
@@ -286,7 +277,6 @@ async fn await_call(result: std::result::Result<Promise, JsValue>) -> Result<JsV
     Ok(JsFuture::from(result?).await?)
 }
 
-/// Parses Workflow durations such as "2 hours" or "7 days" into milliseconds.
 fn duration_ms(text: &str) -> u64 {
     let (count, unit) = text.split_once(' ').unwrap_or((text, "seconds"));
     let count: u64 = count.parse().unwrap_or(0);
@@ -397,7 +387,6 @@ async fn run_step(
     await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await
 }
 
-/// Attach failures detected after reading a checkpoint to the step that produced it.
 pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
     let context = observability::current()
         .expect("Workflow observation")
