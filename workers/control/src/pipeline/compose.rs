@@ -327,6 +327,10 @@ impl Opening<'_> {
 
 impl MultipartStore for Opening<'_> {
     async fn begin(&self, key: &str) -> nzb_storage::Result<String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delegates to the wrapped store inside begin_recorded"
+        )]
         let result = self.store.begin(key).await;
         self.refused.set(refused(&result));
         self.began.set(result.is_ok());

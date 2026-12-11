@@ -717,12 +717,7 @@ async fn run_slice(
                         .await
                         .map_err(storage_error)?;
                 }
-                journal.track(&object, None).await.map_err(storage_error)?;
-                let upload = context.store.begin(&object).await.map_err(storage_error)?;
-                if let Err(err) = journal.track(&object, Some(&upload)).await {
-                    let _ = context.store.abort(&object, &upload).await;
-                    return Err(storage_error(err));
-                }
+                let upload = context.begin_tracked_upload(&object).await?;
                 state.upload = Some(upload.clone());
                 context.write_checkpoint(&state_scope, &state).await?;
                 upload

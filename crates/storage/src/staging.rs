@@ -245,11 +245,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
 
         self.record(&key, None).await?;
         check_cancel(self.cancel)?;
-        let upload_id = self.store.begin(&key).await?;
-        if let Err(error) = self.record(&key, Some(&upload_id)).await {
-            let _ = self.store.abort(&key, &upload_id).await;
-            return Err(error);
-        }
+        let store = self.store;
+        let upload_id = begin_recorded(store, &key, async |upload_id: &str| {
+            self.record(&key, Some(upload_id)).await
+        })
+        .await?;
         let bytes = transfer(
             self.store,
             &key,
@@ -299,11 +299,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
 
         self.record(&key, None).await?;
         check_cancel(self.cancel)?;
-        let upload_id = self.store.begin(&key).await?;
-        if let Err(error) = self.record(&key, Some(&upload_id)).await {
-            let _ = self.store.abort(&key, &upload_id).await;
-            return Err(error.into());
-        }
+        let store = self.store;
+        let upload_id = begin_recorded(store, &key, async |upload_id: &str| {
+            self.record(&key, Some(upload_id)).await
+        })
+        .await?;
         let cancel = self.cancel;
         let parts: Vec<_> = stream::iter(0..count)
             .map(|index| {
@@ -551,7 +551,10 @@ pub(crate) async fn publish_multipart(
     journal: &impl PublicationJournal,
     transfer: impl AsyncFnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    let upload_id = begin_recorded_upload(store, key, journal).await?;
+    let upload_id = begin_recorded(store, key, async |upload_id: &str| {
+        journal.record_upload(key, upload_id).await
+    })
+    .await?;
     let result = transfer(&upload_id).await;
     if result.is_err() {
         return with_cleanup(
@@ -567,13 +570,19 @@ pub(crate) async fn publish_multipart(
     result
 }
 
-pub(crate) async fn begin_recorded_upload(
+/// Begins a multipart upload and records its ID with `record`, aborting the
+/// upload when recording fails: cleanup only finds uploads whose IDs were recorded.
+pub async fn begin_recorded(
     store: &impl MultipartStore,
     key: &str,
-    journal: &impl PublicationJournal,
+    record: impl AsyncFnOnce(&str) -> Result<()>,
 ) -> Result<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place a multipart upload begins"
+    )]
     let upload_id = store.begin(key).await?;
-    if let Err(error) = journal.record_upload(key, &upload_id).await {
+    if let Err(error) = record(&upload_id).await {
         return with_cleanup(
             Err(error),
             store

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "tests drive stores directly")]
+
 use std::cell::Cell;
 
 use futures_util::stream;

@@ -10,7 +10,7 @@ use worker::{
 use crate::{
     multipart::{check_cancel, MAX_PARTS},
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
-    staging::{begin_recorded_upload, publish_multipart, reserve_publication},
+    staging::{begin_recorded, publish_multipart, reserve_publication},
     ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, Part,
     PublicationJournal, RangeStore, Result, StagedArtifact, StagingStore, StorageError, PART_SIZE,
 };
@@ -77,7 +77,10 @@ impl R2Store {
         journal: &impl PublicationJournal,
     ) -> Result<String> {
         reserve_publication(self, key, cancel, journal).await?;
-        begin_recorded_upload(self, key, journal).await
+        begin_recorded(self, key, async |upload_id: &str| {
+            journal.record_upload(key, upload_id).await
+        })
+        .await
     }
 
     /// Uploads a part from an owned buffer or a fixed-length stream.

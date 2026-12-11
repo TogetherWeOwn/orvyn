@@ -2,3 +2,7 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true
+
+disallowed-methods = [
+    { path = "nzb_storage::multipart::MultipartStore::begin", reason = "begin uploads with nzb_storage::begin_recorded, which aborts the upload when its ID cannot be recorded for cleanup" },
+]

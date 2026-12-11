@@ -9,8 +9,8 @@ pub mod workers;
 pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, PART_SIZE};
 pub use range::{part_range, RangeStore, MAX_RANGE_BYTES};
 pub use staging::{
-    cleanup_job, publish_parts, run_job, CleanupJournal, Destination, PublicationJournal,
-    StagedArtifact, StagedScopes, StagingJob,
+    begin_recorded, cleanup_job, publish_parts, run_job, CleanupJournal, Destination,
+    PublicationJournal, StagedArtifact, StagedScopes, StagingJob,
 };
 pub use tokio_util::sync::CancellationToken;
 

@@ -416,6 +416,21 @@ impl Phase<'_> {
         }
     }
 
+    async fn begin_tracked_upload(&self, key: &str) -> Result<String> {
+        let journal = self.journal();
+        journal.track(key, None).await.map_err(storage_error)?;
+        nzb_storage::begin_recorded(&self.store, key, async |upload: &str| {
+            journal.track(key, Some(upload)).await
+        })
+        .await
+        .inspect_err(|err| {
+            if matches!(err, nzb_storage::StorageError::Cleanup { .. }) {
+                nzb_core::observability::note("staging_multipart_abort_failed");
+            }
+        })
+        .map_err(storage_error)
+    }
+
     async fn fresh<'a>(
         &'a self,
         journal: &'a Journal<'_>,
@@ -920,7 +935,6 @@ impl Pipeline {
 
     async fn open_upload(&self, context: &Phase<'_>, scope: &str) -> Result<String> {
         let key = download_key(scope);
-        let journal = context.journal();
         let tracked = context.db.sql(
             "SELECT upload_id FROM staging_uploads WHERE job_id = ? AND object_key = ? AND upload_id IS NOT NULL",
             &[self.id.as_str().into(), key.as_str().into()],
@@ -928,15 +942,7 @@ impl Pipeline {
         if let Some(upload) = tracked {
             return Ok(upload);
         }
-        journal.track(&key, None).await.map_err(storage_error)?;
-        let upload = context.store.begin(&key).await.map_err(storage_error)?;
-        if let Err(err) = journal.track(&key, Some(&upload)).await {
-            if context.store.abort(&key, &upload).await.is_err() {
-                nzb_core::observability::note("staging_multipart_abort_failed");
-            }
-            return Err(storage_error(err));
-        }
-        Ok(upload)
+        context.begin_tracked_upload(&key).await
     }
 
     async fn stage_object(&self, context: &Phase<'_>, key: &str) -> Result<()> {
