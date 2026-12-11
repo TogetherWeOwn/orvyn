@@ -15,6 +15,12 @@ fn time() -> DateTime<Utc> {
 }
 
 #[test]
+fn credentials_stay_out_of_debug_output() {
+    let shown = format!("{:?}", Credentials::new("test-access", "test-signing-key"));
+    assert!(!shown.contains("test-access") && !shown.contains("test-signing-key"));
+}
+
+#[test]
 fn path_style_signature_matches_botocore_s3_reference() {
     let config = config("https://object.example:8443/api/", AddressingStyle::Path).unwrap();
     let request = config
