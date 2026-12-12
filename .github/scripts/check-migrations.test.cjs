@@ -47,8 +47,11 @@ test("a NOT NULL column without a default fails", () => {
   assert.equal(check("ALTER TABLE jobs ADD owner TEXT NOT NULL;").length, 1);
 });
 
-test("comments do not count", () => {
+test("comments and string values do not count as schema changes", () => {
   assert.deepEqual(check("-- DROP TABLE old_jobs;\n/* ALTER TABLE jobs DROP COLUMN legacy_note; */ SELECT 1;"), []);
+  assert.deepEqual(check("INSERT INTO audit VALUES ('don''t -- DROP TABLE jobs;');"), []);
+  assert.equal(check("INSERT INTO audit VALUES ('/* CREATE TABLE jobs */'); DROP TABLE jobs;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD label TEXT NOT NULL CHECK(label <> '--default');").length, 1);
 });
 
 test("SQLite shorthand and schema-qualified forms are caught", () => {

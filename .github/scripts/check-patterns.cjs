@@ -35,13 +35,18 @@ const RULES = [
     fix: "Link the module from workers/control/tests/workerd.mjs or a helper with a literal path. Keep one-off proofs out of the repository.",
     find(paths, read) {
       const dir = "workers/control/tests/";
+      const quotedOrComment = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g;
       const reference = /["'`](?:\.\/|tests\/|\.\/tests\/)([^/"'`\n]+\.mjs)["'`]/g;
+      const relativeUrl = /\bnew\s+URL\(\s*["'`]([^/"'`\n]+\.mjs)["'`]\s*,\s*import\.meta\.url\s*\)/g;
       const unused = new Set(paths);
       const pending = [dir + "workerd.mjs"];
       while (pending.length) {
         const path = pending.pop();
         if (!unused.delete(path)) continue;
-        for (const [, file] of read(path).matchAll(reference)) pending.push(dir + file);
+        const source = read(path).replace(quotedOrComment, (text, comment) => comment ? " " : text);
+        for (const pattern of [reference, relativeUrl]) {
+          for (const [, file] of source.matchAll(pattern)) pending.push(dir + file);
+        }
       }
       return [...unused];
     },

@@ -12,10 +12,15 @@ const dropOrRename = [
 const created = new RegExp(String.raw`\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?${NAME}`, "gi");
 
 const quotedOrComment = /'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|(\/\*[\s\S]*?\*\/|--[^\n]*)/g;
-const stripComments = (sql) => sql.replace(quotedOrComment, (text, comment) => (comment ? " " : text));
+function stripComments(sql, { maskStrings = false } = {}) {
+  return sql.replace(quotedOrComment, (text, comment) => {
+    if (comment) return " ";
+    return maskStrings && text.startsWith("'") ? "''" : text;
+  });
+}
 
 function findViolations(sql, isUsed) {
-  const text = stripComments(sql);
+  const text = stripComments(sql, { maskStrings: true });
   const madeHere = new Set([...text.matchAll(created)].map((m) => m[1].toLowerCase()));
   const found = [];
   for (const statement of text.split(";")) {
