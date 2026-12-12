@@ -13,7 +13,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -2248,6 +2248,62 @@ async function checkProviderTiers(bucket, settings) {
     await save(settings);
   }
   console.log("Eight provider tiers and partial peer fallback passed");
+}
+
+async function clientSmoke(bucket) {
+  const clients = [["/api", "plain"], ["/fixture/downloads/api", "feed-sized"]];
+  for (const [path] of clients) {
+    const { version } = await api(`${path}?mode=version`);
+    assert.equal(version, "4.5.0");
+    assert.equal((await api(`${path}/media-client`)).api_path, path);
+    assert.deepEqual((await api(`${path}?mode=queue`)).queue.slots, []);
+    console.log(path, "ready", version, "empty queue");
+  }
+  if (shard === "doctor") return;
+
+  await fixtureSettings();
+  for (const [path, article] of clients) {
+    const post = (query, body) => api(`${path}?mode=${query}`, { method: "POST", body });
+    const { nzo_ids: [id] } = await post(`addfile&name=${article}.nzb&cat=tv&priority=-2&pp=0`, index([article]));
+    const queue = async () => (await api(`${path}?mode=queue&nzo_ids=${id}`)).queue.slots;
+    const checkPaused = async (action, name) => {
+      const [slot] = await queue();
+      assert.deepEqual([slot.nzo_id, slot.filename, slot.status], [id, name, "Paused"]);
+      console.log(path, action, id, slot.filename, slot.status);
+    };
+    await checkPaused("addfile", article);
+    const name = `Edited-${article}`;
+    await post(`queue&name=rename&value=${id}&value2=${name}`);
+    await checkPaused("rename", name);
+
+    const history = async (archive = 0) =>
+      (await api(`${path}?mode=history&nzo_ids=${id}&archive=${archive}`)).history.slots;
+    await post(`queue&name=resume&value=${id}`);
+    const job = await until(async () => (await history())[0]);
+    assert.equal(job.nzo_id, id);
+    assert.equal(job.status, "Completed", job.fail_message);
+    assert.deepEqual(await queue(), []);
+    const folder = `tv/${name}-${id}`;
+    assert.equal(job.storage, `/media/incoming/${folder}`);
+    const [file, expected] = parts.get(`<${article}>`);
+    const object = await bucket.get(`${folder}/${file}`);
+    assert.ok(object && Buffer.from(await object.arrayBuffer()).equals(expected),
+      `${path} job ${id} has missing or incorrect output`);
+    console.log(path, "resume", id, job.status, job.storage, file, object.size, "bytes verified");
+
+    await post(`history&name=archive&value=${id}`);
+    assert.deepEqual(await history(), []);
+    assert.equal((await history(1))[0].nzo_id, id);
+    console.log(path, "archive", id, "archived only");
+    await post(`history&name=restore&value=${id}`);
+    assert.deepEqual(await history(1), []);
+    const [restored] = await history();
+    assert.equal(restored.nzo_id, id);
+    assert.equal(restored.status, "Completed");
+    assert.equal(restored.storage, job.storage);
+    assert.equal((await bucket.head(object.key))?.etag, object.etag);
+    console.log(path, "restore", id, restored.storage, "unchanged ETag");
+  }
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
@@ -6171,6 +6227,7 @@ try {
   const control = await mf.getWorker("control");
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
   let settings;
+  if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
