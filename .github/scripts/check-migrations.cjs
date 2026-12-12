@@ -15,8 +15,29 @@ const quotedOrComment = /'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|(\/\*[
 function stripComments(sql, { maskStrings = false } = {}) {
   return sql.replace(quotedOrComment, (text, comment) => {
     if (comment) return " ";
-    return maskStrings && text.startsWith("'") ? "''" : text;
+    if (!maskStrings) return text;
+    return /^["`\[]\w+["`\]]$/.test(text) ? text : "''";
   });
+}
+
+function needsDefault(statement) {
+  const tokens = statement.replace(quotedOrComment, "?").toUpperCase().match(/\w+|\S/g);
+  if (tokens[0] !== "ALTER" || tokens[1] !== "TABLE" || !tokens.includes("ADD")) return false;
+  let depth = 0;
+  let required = false;
+  let hasDefault = false;
+  for (const [i, token] of tokens.entries()) {
+    if (token === "(") depth++;
+    if (token === ")") depth--;
+    if (depth) continue;
+    if (token === "NOT" && tokens[i + 1] === "NULL") required = true;
+    if (token === "DEFAULT") {
+      let value = i + 1;
+      while (tokens[value] === "(") value++;
+      hasDefault = value < tokens.length && tokens[value] !== "NULL";
+    }
+  }
+  return required && !hasDefault;
 }
 
 function findViolations(sql, isUsed) {
@@ -33,8 +54,8 @@ function findViolations(sql, isUsed) {
         found.push(`${verb} "${name}", which the live code still uses: ${trimmed.slice(0, 100)}`);
       }
     }
-    if (/\bADD\s+(?:COLUMN\s+)?[^,]*\bNOT\s+NULL\b/i.test(trimmed) && !/\bDEFAULT\b/i.test(trimmed)) {
-      found.push(`adds a NOT NULL column without a DEFAULT: ${trimmed.slice(0, 100)}`);
+    if (needsDefault(trimmed)) {
+      found.push(`adds a NOT NULL column without a non-null DEFAULT: ${trimmed.slice(0, 100)}`);
     }
   }
   return found;

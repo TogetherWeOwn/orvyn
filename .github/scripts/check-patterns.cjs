@@ -2,6 +2,7 @@
 
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
+const { stripTypeScriptTypes } = require("node:module");
 
 const TEST_FILE = /(^|\/)(tests\/|tests\.rs$|test_support\.rs$)/;
 
@@ -35,15 +36,15 @@ const RULES = [
     fix: "Link the module from workers/control/tests/workerd.mjs or a helper with a literal path. Keep one-off proofs out of the repository.",
     find(paths, read) {
       const dir = "workers/control/tests/";
-      const quotedOrComment = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g;
       const reference = /["'`](?:\.\/|tests\/|\.\/tests\/)([^/"'`\n]+\.mjs)["'`]/g;
-      const relativeUrl = /\bnew\s+URL\(\s*["'`]([^/"'`\n]+\.mjs)["'`]\s*,\s*import\.meta\.url\s*\)/g;
+      const relativeUrl = /\bnew\s+URL\s*\(\s*["'`]([^/"'`\n]+\.mjs)["'`]\s*,\s*import\.meta\.url\s*,?\s*\)/g;
       const unused = new Set(paths);
       const pending = [dir + "workerd.mjs"];
       while (pending.length) {
         const path = pending.pop();
         if (!unused.delete(path)) continue;
-        const source = read(path).replace(quotedOrComment, (text, comment) => comment ? " " : text);
+        // Node's transform parses regex literals and emits the module without comments.
+        const source = stripTypeScriptTypes(read(path), { mode: "transform" });
         for (const pattern of [reference, relativeUrl]) {
           for (const [, file] of source.matchAll(pattern)) pending.push(dir + file);
         }

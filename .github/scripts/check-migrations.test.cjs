@@ -16,6 +16,9 @@ test("adding tables, nullable columns, defaulted NOT NULL columns and indexes is
       CREATE TABLE audit (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
       ALTER TABLE jobs ADD COLUMN note TEXT;
       ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE jobs ADD destination TEXT CHECK(destination IS NULL OR destination = 'default' OR output IS NOT NULL);
+      ALTER TABLE jobs ADD tags TEXT NOT NULL CHECK(tags NOT LIKE '%;%') DEFAULT '';
+      ALTER TABLE jobs ADD marker TEXT NOT NULL DEFAULT 'NULL';
       CREATE INDEX jobs_note ON jobs (note);
       DROP INDEX jobs_old_index;
     `),
@@ -42,15 +45,21 @@ test("a scratch table made and dropped in the same file is safe", () => {
   assert.deepEqual(check("CREATE TABLE old_jobs (id INTEGER); INSERT INTO old_jobs VALUES (1); DROP TABLE old_jobs;"), []);
 });
 
-test("a NOT NULL column without a default fails", () => {
+test("a required column needs a non-null default for existing writers", () => {
   assert.equal(check("ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL;").length, 1);
   assert.equal(check("ALTER TABLE jobs ADD owner TEXT NOT NULL;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD tags TEXT NOT NULL CHECK(tags NOT LIKE '%;%') DEFAULT NULL;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD mode TEXT CHECK(mode IN ('default', 'manual')) NOT NULL;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD owner TEXT DEFAULT (null) NOT NULL;").length, 1);
+  assert.equal(check('ALTER TABLE main . "jobs" ADD COLUMN "default" TEXT NOT NULL;').length, 1);
 });
 
 test("comments and string values do not count as schema changes", () => {
   assert.deepEqual(check("-- DROP TABLE old_jobs;\n/* ALTER TABLE jobs DROP COLUMN legacy_note; */ SELECT 1;"), []);
   assert.deepEqual(check("INSERT INTO audit VALUES ('don''t -- DROP TABLE jobs;');"), []);
   assert.equal(check("INSERT INTO audit VALUES ('/* CREATE TABLE jobs */'); DROP TABLE jobs;").length, 1);
+  assert.equal(check('CREATE TABLE history(stmt TEXT DEFAULT "CREATE TABLE jobs"); DROP TABLE "jobs";').length, 1);
+  assert.deepEqual(check('CREATE TABLE history(stmt TEXT DEFAULT "note; DROP TABLE jobs;");'), []);
   assert.equal(check("ALTER TABLE jobs ADD label TEXT NOT NULL CHECK(label <> '--default');").length, 1);
 });
 

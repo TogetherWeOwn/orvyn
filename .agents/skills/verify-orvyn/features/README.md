@@ -8,4 +8,4 @@ Use the [launch and doctor steps](../SKILL.md#launch) first. Run `bash ops/worke
 | [Edit and resume a job](queue.md) | `rename` preserves the pause. `resume` publishes the expected bytes. |
 | [Archive and restore history](history.md) | `archive` and `restore` move the record without changing its file. |
 
-Check both `/api` and `/fixture/downloads/api` for every row. Match the job ID within each path. If a prerequisite or entry point fails, record the command, path and missing state. Leave later steps unverified.
+Check both `/api` and `/fixture/downloads/api` for every row. The submissions must have distinct IDs. Follow each ID through its own queue and history results. Archiving the second job must leave the first in ordinary history with its file intact. If a prerequisite or entry point fails, record the command, path and missing state. Leave later steps unverified.

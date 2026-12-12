@@ -2262,24 +2262,39 @@ async function clientSmoke(bucket) {
   if (shard === "doctor") return;
 
   await fixtureSettings();
-  const outputs = new Map();
-  const checkFiles = async () => {
-    for (const [key, etag] of outputs) {
+  const downloads = new Map();
+  const history = async (path, id, archived = false) => {
+    const { history: { slots } } = await api(`${path}?mode=history&nzo_ids=${id}&archive=${Number(archived)}`);
+    assert.ok(slots.length <= 1, `Extra history rows for ${id}`);
+    if (slots.length) assert.equal(slots[0].nzo_id, id);
+    return slots[0];
+  };
+  const checkDownloads = async (archivedId) => {
+    for (const [id, { path, storage, key, etag }] of downloads) {
+      const archived = id === archivedId;
+      assert.equal(await history(path, id, !archived), undefined, `Job ${id} in the wrong history`);
+      const job = await history(path, id, archived);
+      assert.equal(job?.status, "Completed", `Missing or incomplete job ${id}`);
+      assert.equal(job.storage, storage);
       assert.equal((await bucket.head(key))?.etag, etag, `Missing or changed output: ${key}`);
     }
   };
   for (const [path, article] of clients) {
     const post = (query, body) => api(`${path}?mode=${query}`, { method: "POST", body });
     const { nzo_ids: ids } = await post(`addfile&name=${article}.nzb&cat=tv&priority=-2&pp=0`, index([article]));
+    assert.ok(Array.isArray(ids));
     assert.equal(ids.length, 1);
     const [id] = ids;
+    assert.ok(!downloads.has(id), `Reused job ID: ${id}`);
     const change = async (mode, action) => {
       const result = await post(`${mode}&name=${action}&value=${id}`);
       assert.deepEqual(result.nzo_ids, [id]);
     };
     const queue = async () => (await api(`${path}?mode=queue&nzo_ids=${id}`)).queue.slots;
     const checkPaused = async (action, name) => {
-      const [slot] = await queue();
+      const slots = await queue();
+      assert.equal(slots.length, 1);
+      const [slot] = slots;
       assert.deepEqual([slot.nzo_id, slot.filename, slot.status], [id, name, "Paused"]);
       console.log(path, action, id, slot.filename, slot.status);
     };
@@ -2288,11 +2303,8 @@ async function clientSmoke(bucket) {
     await post(`queue&name=rename&value=${id}&value2=${name}`);
     await checkPaused("rename", name);
 
-    const history = async (archive = 0) =>
-      (await api(`${path}?mode=history&nzo_ids=${id}&archive=${archive}`)).history.slots;
     await change("queue", "resume");
-    const job = await until(async () => (await history())[0]);
-    assert.equal(job.nzo_id, id);
+    const job = await until(() => history(path, id));
     assert.equal(job.status, "Completed", job.fail_message);
     assert.deepEqual(await queue(), []);
     const folder = `tv/${name}-${id}`;
@@ -2301,22 +2313,15 @@ async function clientSmoke(bucket) {
     const object = await bucket.get(`${folder}/${file}`);
     assert.ok(object && Buffer.from(await object.arrayBuffer()).equals(expected),
       `${path} job ${id} has missing or incorrect output`);
-    outputs.set(object.key, object.etag);
+    downloads.set(id, { path, storage: job.storage, key: object.key, etag: object.etag });
     console.log(path, "resume", id, job.status, job.storage, file, object.size, "bytes verified");
 
     await change("history", "archive");
-    assert.deepEqual(await history(), []);
-    assert.equal((await history(1))[0].nzo_id, id);
-    await checkFiles();
+    await checkDownloads(id);
     console.log(path, "archive", id, "archived only");
     await change("history", "restore");
-    assert.deepEqual(await history(1), []);
-    const [restored] = await history();
-    assert.equal(restored.nzo_id, id);
-    assert.equal(restored.status, "Completed");
-    assert.equal(restored.storage, job.storage);
-    await checkFiles();
-    console.log(path, "restore", id, restored.storage, "unchanged ETag");
+    await checkDownloads();
+    console.log(path, "restore", id, job.storage, "unchanged ETag");
   }
 }
 
