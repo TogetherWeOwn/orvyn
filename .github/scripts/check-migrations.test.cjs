@@ -58,7 +58,7 @@ test("SQLite shorthand and schema-qualified forms are caught", () => {
   assert.equal(check("DROP TABLE main.old_jobs;").length, 1);
 });
 
-test("a drop is judged against the base commit's code, not the pull request's", (t) => {
+test("migrations extend the base schema and keep the base code working", (t) => {
   const repo = mkdtempSync(join(tmpdir(), "check-migrations-"));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const env = {
@@ -81,16 +81,33 @@ test("a drop is judged against the base commit's code, not the pull request's", 
     return git("rev-parse", "HEAD");
   };
   git("init", "-q");
-  const base = commit({ "workers/jobs.rs": "row.legacy_note\n" });
-  commit({
-    "workers/jobs.rs": "row.note\n",
-    "workers/control/migrations/0001_drop.sql": "ALTER TABLE jobs DROP COLUMN legacy_note;\n",
-  });
-  const run = spawnSync(process.execPath, [join(__dirname, "check-migrations.cjs"), base], {
+  const initial = "workers/control/migrations/0001_jobs.sql";
+  const schema = "CREATE TABLE jobs (legacy_note TEXT DEFAULT '--pending');\n";
+  const base = commit({ "workers/jobs.rs": "row.legacy_note\n", [initial]: schema });
+  const checkHead = () => spawnSync(process.execPath, [join(__dirname, "check-migrations.cjs"), base], {
     cwd: repo,
     env,
     encoding: "utf8",
   });
+  commit({
+    [initial]: "-- Existing jobs\n" + schema,
+    "workers/control/migrations/0003_note.sql": "ALTER TABLE jobs ADD COLUMN note TEXT;\n",
+  });
+  const expand = checkHead();
+  assert.equal(expand.status, 0, expand.stdout + expand.stderr);
+
+  commit({
+    "workers/jobs.rs": "row.note\n",
+    [initial]: schema.replace("pending", "done"),
+    "workers/control/migrations/0001_other.sql": "SELECT 1;\n",
+    "workers/control/migrations/0003_other.sql": "SELECT 1;\n",
+    "workers/control/migrations/0004_drop.sql": "ALTER TABLE jobs DROP COLUMN legacy_note;\n",
+    "workers/control/migrations/change.sql": "SELECT 1;\n",
+  });
+  const run = checkHead();
   assert.equal(run.status, 1, run.stderr);
+  for (const file of ["0001_jobs.sql", "0001_other.sql", "0003_other.sql", "change.sql"]) {
+    assert.ok(run.stdout.includes(`file=workers/control/migrations/${file}::`), run.stdout);
+  }
   assert.match(run.stdout, /drops column "legacy_note"/);
 });

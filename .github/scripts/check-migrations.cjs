@@ -1,5 +1,4 @@
 const { execFileSync } = require("node:child_process");
-const { readFileSync } = require("node:fs");
 
 const MIGRATIONS = "workers/control/migrations/";
 const NAME = String.raw`[\`"\[]?([A-Za-z_][A-Za-z0-9_]*)[\`"\]]?`;
@@ -12,7 +11,8 @@ const dropOrRename = [
 ];
 const created = new RegExp(String.raw`\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?${NAME}`, "gi");
 
-const stripComments = (sql) => sql.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+const quotedOrComment = /'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|(\/\*[\s\S]*?\*\/|--[^\n]*)/g;
+const stripComments = (sql) => sql.replace(quotedOrComment, (text, comment) => (comment ? " " : text));
 
 function findViolations(sql, isUsed) {
   const text = stripComments(sql);
@@ -39,14 +39,24 @@ function git(...args) {
   return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
+function migrations(rev) {
+  const files = new Map();
+  const tree = git("ls-tree", "-rz", "--format=%(objectname) %(path)", rev, "--", MIGRATIONS);
+  for (const entry of tree.split("\0")) {
+    if (!entry.endsWith(".sql")) continue;
+    const space = entry.indexOf(" ");
+    files.set(entry.slice(space + 1), entry.slice(0, space));
+  }
+  return files;
+}
+
 function main(base) {
   if (!/^[0-9a-f]{40}$/.test(base ?? "")) {
     console.log("No pull request base commit; migrations were checked before this merge.");
     return 0;
   }
-  const files = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", base, "HEAD", "--", MIGRATIONS)
-    .split("\n")
-    .filter((file) => file.endsWith(".sql"));
+  const applied = migrations(base);
+  const pending = migrations("HEAD");
   const isUsed = (name) => {
     try {
       git("grep", "-qwiF", name, base, "--", "workers", "crates", `:!${MIGRATIONS}`);
@@ -56,13 +66,32 @@ function main(base) {
     }
   };
   let failed = false;
-  for (const file of files) {
-    for (const problem of findViolations(readFileSync(file, "utf8"), isUsed)) {
-      console.log(`::error file=${file}::Not rollback-safe: ${problem}`);
-      failed = true;
+  const fail = (file, problem) => {
+    console.log(`::error file=${file}::Not rollback-safe: ${problem}`);
+    failed = true;
+  };
+  const number = (file) => /^(\d{4})_[^/]+\.sql$/.exec(file.slice(MIGRATIONS.length))?.[1];
+  const sql = (blob) => git("cat-file", "blob", blob);
+  const statements = (blob) => stripComments(sql(blob)).trim();
+  let last = "0000";
+  for (const [file, blob] of applied) {
+    const current = pending.get(file);
+    if (!current || (current !== blob && statements(current) !== statements(blob))) {
+      fail(file, "Restore the applied migration and put schema changes in a new numbered file.");
     }
+    pending.delete(file);
+    last = number(file) ?? last;
   }
-  console.log(`${files.length} migration file(s) checked.`);
+  for (const [file, blob] of pending) {
+    const next = number(file);
+    if (!next || next <= last) {
+      fail(file, `Use a new NNNN_name.sql migration in ${MIGRATIONS} with a number above ${last}.`);
+      continue;
+    }
+    last = next;
+    for (const problem of findViolations(sql(blob), isUsed)) fail(file, problem);
+  }
+  console.log(`${pending.size} new migration file(s) checked.`);
   return failed ? 1 : 0;
 }
 
