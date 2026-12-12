@@ -1,4 +1,5 @@
 pub mod observability;
+pub mod provider_shards;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppBranding {

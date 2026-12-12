@@ -15,6 +15,7 @@ use futures_util::{
 use nzb_core::observability;
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
+use nzb_core::provider_shards as shards;
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -32,7 +33,6 @@ use worker::{durable_object, DurableObject};
 use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result, State};
 
 mod provider_gate;
-mod shards;
 
 use crate::{
     bounded, config,
@@ -1151,8 +1151,10 @@ impl ProviderConnections {
             return;
         };
         for shard in targets {
-            // A lane object that is gone learns of the command from its next lease.
-            let _ = provider_object(&self.env, server, "satellite", body.clone(), shard).await;
+            let result = provider_object(&self.env, server, "satellite", body.clone(), shard).await;
+            if !matches!(result, Ok(response) if (200..300).contains(&response.status_code())) {
+                observability::note("provider_command_forward_failed");
+            }
         }
     }
 

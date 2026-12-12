@@ -1,25 +1,18 @@
-//! Per-lane provider objects.
-//!
-//! One provider object is one isolate: its sockets, TLS, SOCKS5 relay and yEnc decoding all
-//! run on one thread, so every download lane that reads through it shares that thread. A
-//! grouped download gives each lane its own object instead. The original object (shard 0)
-//! stays the authority for the provider: it owns the cooldowns and hands the other objects
-//! their connections as short leases, so the provider's connection cap holds across all of
-//! them.
+//! Grouped lanes lease connections from the original provider object.
 
 /// Objects per provider that grouped lanes may use besides the original one.
-pub(super) const MAX_SHARDS: u8 = 4;
+pub const MAX_SHARDS: u8 = 4;
 /// Sockets one object can hold open at once.
-pub(super) const POOL: u16 = 4;
+pub const POOL: u16 = 4;
 /// How long a lease holds connections that were not renewed.
-pub(super) const LEASE_TTL_MS: u64 = 30_000;
+pub const LEASE_TTL_MS: u64 = 30_000;
 /// How long a lease is reused before the object asks again, which is also how long a
 /// cooldown set elsewhere takes to reach it.
-pub(super) const LEASE_RENEW_MS: u64 = 5_000;
+pub const LEASE_RENEW_MS: u64 = 5_000;
 
 /// The object one lane reads through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Plan {
+pub struct Plan {
     /// 1-based object number; 0 is the original object.
     pub shard: u8,
     pub shards: u8,
@@ -29,7 +22,7 @@ pub(super) struct Plan {
 
 /// Spreads `share` concurrent lanes over up to `MAX_SHARDS` objects, never more than the
 /// provider has connections. `None` keeps the lane on the original object.
-pub(super) fn plan(lane: u32, share: u32, cap: u8) -> Option<Plan> {
+pub fn plan(lane: u32, share: u32, cap: u8) -> Option<Plan> {
     let shards = share.min(u32::from(MAX_SHARDS)).min(u32::from(cap));
     if shards < 2 {
         return None;
@@ -44,7 +37,7 @@ pub(super) fn plan(lane: u32, share: u32, cap: u8) -> Option<Plan> {
 
 /// The provider's connections an object may use: the cap split across the objects, as far as
 /// one object's sockets reach.
-pub(super) fn wanted(cap: u8, shards: u8, shard: u8) -> u16 {
+pub fn wanted(cap: u8, shards: u8, shard: u8) -> u16 {
     let shards = shards.max(1);
     let index = shard.saturating_sub(1);
     let split = cap / shards + u8::from(index < cap % shards);
@@ -53,7 +46,7 @@ pub(super) fn wanted(cap: u8, shards: u8, shard: u8) -> u16 {
 
 /// Connections the other objects hold, kept by the original object.
 #[derive(Default)]
-pub(super) struct Leases {
+pub struct Leases {
     /// Connections and expiry of each object's lease, by object number less one.
     held: [(u16, u64); MAX_SHARDS as usize],
 }
@@ -106,7 +99,7 @@ impl Leases {
 
 /// An object's last lease from the original object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Held {
+pub struct Held {
     pub granted: u16,
     pub at: u64,
     pub wanted: u16,

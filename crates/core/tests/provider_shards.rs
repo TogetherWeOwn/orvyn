@@ -1,8 +1,6 @@
-#[path = "../src/download/shards.rs"]
-#[allow(dead_code)]
-mod shards;
-
-use shards::{plan, wanted, Held, Leases, Plan, LEASE_RENEW_MS, LEASE_TTL_MS, MAX_SHARDS, POOL};
+use nzb_core::provider_shards::{
+    plan, wanted, Held, Leases, Plan, LEASE_RENEW_MS, LEASE_TTL_MS, MAX_SHARDS, POOL,
+};
 
 #[test]
 fn lanes_spread_over_separate_objects() {
