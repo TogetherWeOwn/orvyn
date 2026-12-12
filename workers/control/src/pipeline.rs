@@ -131,6 +131,7 @@ struct DownloadCheckpoint<'a> {
     upload: std::borrow::Cow<'a, str>,
     first: u16,
     receipt: std::borrow::Cow<'a, PartReceipt>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     tail: Option<[u8; 32]>,
     checksum: [u8; 32],
 }
@@ -140,6 +141,83 @@ impl DownloadCheckpoint<'_> {
         let bytes =
             serde_json::to_vec(&(source, &self.upload, self.first, &self.receipt, self.tail))?;
         Ok(Sha256::digest(bytes).into())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyCheckpoint {
+    upload: String,
+    first: u16,
+    receipt: PartReceipt,
+}
+
+impl LegacyCheckpoint {
+    fn validate(&self, file: &nzb_index::NzbFile, received: u64) -> Result<()> {
+        let receipt = &self.receipt;
+        let cursor = &receipt.cursor;
+        let invalid = || error("invalid legacy download checkpoint");
+        if !(1..=10_000).contains(&self.first)
+            || cursor.received != received
+            || cursor.received > cursor.offset
+            || (!receipt.done && self.upload.is_empty())
+        {
+            return Err(invalid());
+        }
+        if receipt.done && !cursor.partial {
+            if !cursor.at_end(file) || cursor.received != cursor.offset {
+                return Err(invalid());
+            }
+            if self.upload.is_empty() {
+                if self.first != 1 || receipt.single_put.is_none() {
+                    return Err(invalid());
+                }
+            } else if receipt.etag.is_none()
+                || receipt.next_etags.iter().any(Option::is_none)
+                || usize::from(self.first) + receipt.next_etags.len()
+                    != cursor.offset.div_ceil(nzb_storage::PART_SIZE as u64) as usize
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+enum StoredCheckpoint {
+    Current(DownloadCheckpoint<'static>),
+    Legacy(LegacyCheckpoint),
+}
+
+#[derive(Deserialize)]
+struct CheckpointRow {
+    file_id: usize,
+    download_checkpoint: String,
+    checkpoint_version: u8,
+    done_bytes: u64,
+    bytes: u64,
+    posted_at: u64,
+}
+
+impl CheckpointRow {
+    fn decode(self, file: &nzb_index::NzbFile) -> Result<StoredCheckpoint> {
+        let json = &self.download_checkpoint;
+        if self.checkpoint_version > 1 {
+            return Err(error("unknown download checkpoint version"));
+        }
+        if self.checkpoint_version == 0 {
+            if let Ok(old) = serde_json::from_str::<LegacyCheckpoint>(json) {
+                if serde_json::to_string(&old)? != *json
+                    || self.bytes != file.total_bytes()
+                    || self.posted_at != file.date
+                {
+                    return Err(error("legacy download checkpoint or source changed"));
+                }
+                old.validate(file, self.done_bytes)?;
+                return Ok(StoredCheckpoint::Legacy(old));
+            }
+        }
+        Ok(StoredCheckpoint::Current(serde_json::from_str(json)?))
     }
 }
 
@@ -201,6 +279,7 @@ fn join_lanes(receipts: Vec<StepReceipt>) -> StepReceipt {
         joined.committed.extend(receipt.committed);
         if unfinished {
             joined.open = receipt.open;
+            joined.restart = receipt.restart;
             break;
         }
     }
@@ -220,6 +299,8 @@ struct StepReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open: Option<OpenFile>,
     missing: usize,
+    #[serde(default)]
+    restart: bool,
     #[serde(default)]
     damaged: bool,
 }
@@ -706,14 +787,32 @@ impl Pipeline {
                     break;
                 }
                 let scope = format!("{}-d{index}", self.id);
-                let stored = checkpoints.remove(&context.file_id(index));
+                let stored = match checkpoints.remove(&context.file_id(index)) {
+                    Some(row) => {
+                        let file = nzb
+                            .files()
+                            .get(index)
+                            .ok_or_else(|| error("missing indexed file"))?;
+                        Some(row.decode(file)?)
+                    }
+                    None => None,
+                };
+                if open.is_some()
+                    && matches!(&stored, Some(StoredCheckpoint::Legacy(old)) if !old.receipt.done)
+                {
+                    receipt.restart = true;
+                    return Ok(receipt);
+                }
                 let mut file = match open.take() {
                     Some(file) if file.index == index => file,
                     Some(_) => return Err(error("download step resumed out of order")),
                     None => OpenFile {
                         index,
                         upload: match &stored {
-                            Some(stored) if stored.first == 1 => stored.upload.to_string(),
+                            Some(StoredCheckpoint::Current(c)) if c.first == 1 => {
+                                c.upload.to_string()
+                            }
+                            Some(StoredCheckpoint::Legacy(c)) if c.receipt.done => c.upload.clone(),
                             _ => String::new(),
                         },
                         cursor: download::Cursor::default(),
@@ -815,25 +914,20 @@ impl Pipeline {
         &self,
         context: &Phase<'_>,
         numbers: impl Iterator<Item = usize>,
-    ) -> Result<HashMap<usize, DownloadCheckpoint<'static>>> {
-        #[derive(Deserialize)]
-        struct Row {
-            file_id: usize,
-            download_checkpoint: String,
-        }
+    ) -> Result<HashMap<usize, CheckpointRow>> {
         let ids = numbers
             .map(|number| context.file_id(number))
             .collect::<Vec<_>>();
         let rows = context.db.sql(
-            "SELECT job_file_progress.file_id, job_file_progress.download_checkpoint
+            "SELECT job_file_progress.file_id, job_file_progress.download_checkpoint,
+                    job_file_progress.checkpoint_version, job_file_progress.done_bytes,
+                    job_file_progress.bytes, job_file_progress.posted_at
              FROM job_file_progress
              JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
              WHERE job_id = ?1 AND file_id IN (SELECT value FROM json_each(?2))",
             &[self.id.as_str().into(), serde_json::to_string(&ids)?.into()],
-        )?.all().await?.results::<Row>()?;
-        rows.into_iter()
-            .map(|row| Ok((row.file_id, serde_json::from_str(&row.download_checkpoint)?)))
-            .collect()
+        )?.all().await?.results::<CheckpointRow>()?;
+        Ok(rows.into_iter().map(|row| (row.file_id, row)).collect())
     }
 
     async fn open_upload(&self, context: &Phase<'_>, scope: &str) -> Result<String> {
@@ -871,7 +965,7 @@ impl Pipeline {
         multipart: (&str, &mut String),
         prior: u64,
         (concurrent, download_only, share, local_provider): (bool, bool, u32, bool),
-        stored: Option<DownloadCheckpoint<'static>>,
+        stored: Option<StoredCheckpoint>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
         let file = index
@@ -886,7 +980,19 @@ impl Pipeline {
             ..PartReceipt::default()
         };
         let mut tail = None;
-        if let Some(stored) = stored {
+        if let Some(StoredCheckpoint::Legacy(old)) = stored {
+            if old.receipt.done {
+                if old.first != part || old.upload != *upload {
+                    return Err(error("legacy download checkpoint out of order"));
+                }
+                return Ok(PartReceipt {
+                    digest: None,
+                    crcs: None,
+                    single_put: None,
+                    ..old.receipt
+                });
+            }
+        } else if let Some(StoredCheckpoint::Current(stored)) = stored {
             if stored.checksum != stored.checksum(source)? || stored.upload != upload.as_str() {
                 return Err(error("download checkpoint or source changed"));
             }
@@ -3206,6 +3312,7 @@ async fn download_batch(
     });
     let mut position = 0;
     let mut open: Option<OpenFile> = None;
+    let mut restarting = None;
     while position < order.len() {
         if state.steps >= MAX_DOWNLOAD_STEPS {
             return Err(error("NZB exceeds the workflow step budget"));
@@ -3245,7 +3352,12 @@ async fn download_batch(
         } else {
             1
         };
-        let name = format!("download from file {first} part {part}");
+        let retry = if restarting == Some(first) {
+            " restarted"
+        } else {
+            ""
+        };
+        let name = format!("download from file {first}{retry} part {part}");
         let lane_requests = (lanes > 1).then(|| {
             let files = if proof_slots.is_some() {
                 request.files.len()
@@ -3303,6 +3415,15 @@ async fn download_batch(
             return Ok(false);
         };
         state.steps += 1;
+        if receipt.restart {
+            let previous = request.open.ok_or_else(|| error("missing open download"))?;
+            completion.missing = completion
+                .missing
+                .checked_sub(previous.cursor.missing_articles)
+                .ok_or_else(|| error("invalid open download progress"))?;
+            restarting = Some(first);
+            continue;
+        }
         completion
             .record(receipt.missing)
             .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;

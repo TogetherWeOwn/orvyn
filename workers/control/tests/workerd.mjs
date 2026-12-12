@@ -470,7 +470,7 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(?:large|abort-fixture)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(?:large|abort-fixture|legacy|stripped)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
   const offset = Number(largeSegment[1]) * segmentBytes;
   return ["large.bin", filler.subarray(0, Math.min(segmentBytes, largeBytes - offset)), offset, largeBytes];
@@ -1430,7 +1430,7 @@ export class DownloadPipeline extends Pipeline {
     let nested;
     let singles;
     let failNestedRead = jobName === "NZB wrapper";
-    let interruptMultipart = jobName === "Multipart";
+    let interruptMultipart = ["Multipart", "legacy", "stripped"].includes(jobName);
     const db = new Proxy(DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
@@ -1438,6 +1438,12 @@ export class DownloadPipeline extends Pipeline {
             interruptMultipart = false;
             return { bind: (...args) => ({ run: async () => {
               await target.prepare(sql).bind(...args).run();
+              if (jobName !== "Multipart") {
+                await target.prepare(
+                  "UPDATE job_file_progress SET download_checkpoint = json_remove(download_checkpoint, '$.checksum', '$.tail'), " +
+                  "checkpoint_version = ? WHERE job_id = ? AND file_id = ?",
+                ).bind(jobName === "legacy" ? 0 : 1, args[0], args[1]).run();
+              }
               throw new Error("fixture lost the first multipart checkpoint response");
             } }) };
           }
@@ -2009,6 +2015,7 @@ async function migrate(db) {
     "0024_benchmark_uploads.sql",
     "0025_quota_history.sql",
     "0026_proof_fixtures.sql",
+    "0027_checkpoint_version.sql",
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -3965,6 +3972,16 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
   assert.deepEqual((await staging.list()).objects, []);
+  for (const [name, status, reads] of [["legacy", "Completed", 2], ["stripped", "Failed", 1]]) {
+    const { nzo_ids: [id] } = await api(`/api?mode=addfile&name=${name}.nzb&pp=0`, {
+      method: "POST", body: largeIndex(name),
+    });
+    const result = await finished(id);
+    assert.equal(result.status, status, result.fail_message);
+    assert.equal(calls.filter(([article]) => article === `<${name}-0>`).length, reads);
+    const object = await bucket.head(`default/${name}-${id}/large.bin`);
+    assert.equal(object?.size, status === "Completed" ? largeBytes : undefined);
+  }
   await installStagingAbortFaults(db);
   const { nzo_ids: [abortJob] } = await api(`/api?mode=addfile&name=${encodeURIComponent(stagingAbortFixture)}.nzb&pp=0`, {
     method: "POST", body: largeIndex("abort-fixture"),

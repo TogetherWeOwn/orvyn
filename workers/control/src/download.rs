@@ -2311,6 +2311,17 @@ pub struct Cursor {
     pub missing_articles: usize,
 }
 
+impl Cursor {
+    pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
+        self.segment == file.segments().len()
+            && self.consumed == 0
+            && self
+                .meta
+                .as_ref()
+                .is_none_or(|meta| self.offset == meta.size)
+    }
+}
+
 pub struct FileStream<'a> {
     source: ArticleSource<'a>,
     file: &'a nzb_index::NzbFile,
@@ -2499,12 +2510,7 @@ impl FileStream<'_> {
                 self.advance();
             }
         }
-        Ok(self.cursor.segment == segments.len()
-            && self
-                .cursor
-                .meta
-                .as_ref()
-                .is_none_or(|meta| self.cursor.offset == meta.size))
+        Ok(self.cursor.at_end(self.file))
     }
 
     fn advance(&mut self) {
