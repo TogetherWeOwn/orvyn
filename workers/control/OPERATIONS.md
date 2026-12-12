@@ -1551,12 +1551,6 @@ background work during active minutes. The receipt exposes the count of sampled
 job records and keeps per-job figures based on observed attempts. It reports
 CPU-seconds per staged decimal GB alongside the average per job.
 
-Each serving interval's `smallJobLatency` summarizes completed small jobs. It
-reports p50, nearest-rank p95 and observed sample counts in milliseconds for job
-wall time, time to first published file and lag from that file's last staged
-input. Missing file timings are omitted from the corresponding sample, and an
-empty sample has null percentiles.
-
 `usageAccounting` covers the full window, including days with no receipts.
 It reports the queried counters, the sum assigned to release classes, and the
 unattributed total. Each class exposes its unrounded `accountedUsage`. A
