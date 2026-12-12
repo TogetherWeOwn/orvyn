@@ -52,6 +52,10 @@ See [00_development.md](docs/operations/00_development.md) for setup, the checks
 
 ## Verifying
 
+| Rule | Enforcement |
+| ---- | ----------- |
+| Route configured URLs through `outbound::Client` to keep credentials in URL paths out of traces. | [Wasm Clippy](clippy.toml) rejects `Fetch::send` and `WorkerGlobalScope::fetch_with_request`. |
+
 - Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
 - Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix).
 - Give user-visible Worker changes one integrated pass in a real client: `test-workers` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the checks you ran and their output, and the smoke sections that ran.
