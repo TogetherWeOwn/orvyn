@@ -55,6 +55,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, the checks
 | Rule | Enforcement |
 | ---- | ----------- |
 | Route configured URLs through `outbound::Client` to keep credentials in URL paths out of traces. | [Wasm Clippy](clippy.toml) rejects `Fetch::send` and `WorkerGlobalScope::fetch_with_request`. |
+| Connect Control smoke modules to `workerd.mjs` with literal paths. | [check-patterns.cjs](.github/scripts/check-patterns.cjs) follows imports and fixture paths. |
 
 - Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
 - Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix).
