@@ -385,14 +385,13 @@ const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
 const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
 const filler = Buffer.alloc(segmentBytes, 0x61);
 const segmentCount = Math.ceil(largeBytes / segmentBytes);
-const sfvPartBytes = 16 * 1024 * 1024;
-const sfvLarge = Buffer.alloc(sfvPartBytes + 53, 0x61);
-sfvLarge.fill(0x62, sfvPartBytes);
+const partBytes = 16 * 1024 * 1024;
+const sfvLarge = Buffer.alloc(partBytes + 53, 0x61);
+sfvLarge.fill(0x62, partBytes);
 const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
 const sfvReads = new Map();
 const sfvManifestReads = new Map();
 const extractedScopeReads = new Map();
-let firstSegmentCalls = 0;
 let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
@@ -560,7 +559,6 @@ async function articles(request) {
   if (ids.includes("<recovery-cancel>") && !releaseRecovery) {
     await new Promise((resolve) => { releaseRecovery = resolve; });
   }
-  if (ids.includes("<large-0>")) firstSegmentCalls += 1;
   if (ids.includes("<spanned-0-30>") && spannedFailures < 2) {
     spannedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
@@ -1432,9 +1430,17 @@ export class DownloadPipeline extends Pipeline {
     let nested;
     let singles;
     let failNestedRead = jobName === "NZB wrapper";
+    let interruptMultipart = jobName === "Multipart";
     const db = new Proxy(DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
+          if (interruptMultipart && sql.startsWith("INSERT INTO job_file_progress")) {
+            interruptMultipart = false;
+            return { bind: (...args) => ({ run: async () => {
+              await target.prepare(sql).bind(...args).run();
+              throw new Error("fixture lost the first multipart checkpoint response");
+            } }) };
+          }
           const journal = nested ?? singles;
           if (journal && sql.includes("SELECT object_key, upload_id FROM staging_uploads")) journal.opens += 1;
           if (checkpointStep && sql.startsWith("SELECT") && sql.includes("job_file_progress.download_checkpoint")) {
@@ -3950,7 +3956,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const multipartId = multipart.nzo_ids[0];
   const finishedMultipart = await finished(multipartId);
   assert.equal(finishedMultipart.status, "Completed", finishedMultipart.fail_message);
-  assert.equal(firstSegmentCalls, 1, "an already committed part must survive the later part retry");
+  const firstPart = Array.from({ length: Math.ceil(partBytes / segmentBytes) }, (_, i) => `<large-${i}>`);
+  assert.deepEqual(calls.map(([id]) => id).filter((id) => firstPart.includes(id)).sort(), firstPart.sort(),
+    "a retry must skip every article in the first part, including the split article");
   assert.equal(simulatedFailures, 2, "the fixture must exhaust the in-step retries");
   const keyName = `default/Multipart-${multipartId}/large.bin`;
   assert.equal((await bucket.head(keyName)).size, largeBytes);
