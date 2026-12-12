@@ -142,6 +142,13 @@ impl DownloadCheckpoint<'_> {
             serde_json::to_vec(&(source, &self.upload, self.first, &self.receipt, self.tail))?;
         Ok(Sha256::digest(bytes).into())
     }
+
+    fn verify(&self, source: (&str, u32, usize, &str), upload: &str) -> Result<()> {
+        if self.checksum != self.checksum(source)? || self.upload != upload {
+            return Err(error("download checkpoint or source changed"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -193,6 +200,7 @@ enum StoredCheckpoint {
 struct CheckpointRow {
     file_id: usize,
     download_checkpoint: String,
+    rollback_checkpoint: Option<String>,
     checkpoint_version: u8,
     done_bytes: u64,
     bytes: u64,
@@ -200,12 +208,16 @@ struct CheckpointRow {
 }
 
 impl CheckpointRow {
-    fn decode(self, file: &nzb_index::NzbFile) -> Result<StoredCheckpoint> {
+    fn decode(
+        self,
+        file: &nzb_index::NzbFile,
+        source: (&str, u32, usize, &str),
+    ) -> Result<StoredCheckpoint> {
         let json = &self.download_checkpoint;
         if self.checkpoint_version > 1 {
             return Err(error("unknown download checkpoint version"));
         }
-        if self.checkpoint_version == 0 {
+        if self.checkpoint_version == 0 || self.rollback_checkpoint.is_some() {
             if let Ok(old) = serde_json::from_str::<LegacyCheckpoint>(json) {
                 if serde_json::to_string(&old)? != *json
                     || self.bytes != file.total_bytes()
@@ -214,6 +226,17 @@ impl CheckpointRow {
                     return Err(error("legacy download checkpoint or source changed"));
                 }
                 old.validate(file, self.done_bytes)?;
+                if let Some(saved) = self.rollback_checkpoint {
+                    let prior: DownloadCheckpoint<'_> = serde_json::from_str(&saved)?;
+                    prior.verify(source, &old.upload)?;
+                    if prior.receipt.done
+                        || old.receipt.cursor.offset < prior.receipt.cursor.offset
+                        || usize::from(old.first) + old.receipt.next_etags.len()
+                            <= usize::from(prior.first) + prior.receipt.next_etags.len()
+                    {
+                        return Err(error("rollback checkpoint did not advance"));
+                    }
+                }
                 return Ok(StoredCheckpoint::Legacy(old));
             }
         }
@@ -793,7 +816,10 @@ impl Pipeline {
                             .files()
                             .get(index)
                             .ok_or_else(|| error("missing indexed file"))?;
-                        Some(row.decode(file)?)
+                        Some(row.decode(
+                            file,
+                            (&scope, context.attempt(), context.file_id(index), &etag),
+                        )?)
                     }
                     None => None,
                 };
@@ -920,7 +946,8 @@ impl Pipeline {
             .collect::<Vec<_>>();
         let rows = context.db.sql(
             "SELECT job_file_progress.file_id, job_file_progress.download_checkpoint,
-                    job_file_progress.checkpoint_version, job_file_progress.done_bytes,
+                    job_file_progress.rollback_checkpoint, job_file_progress.checkpoint_version,
+                    job_file_progress.done_bytes,
                     job_file_progress.bytes, job_file_progress.posted_at
              FROM job_file_progress
              JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
@@ -993,9 +1020,7 @@ impl Pipeline {
                 });
             }
         } else if let Some(StoredCheckpoint::Current(stored)) = stored {
-            if stored.checksum != stored.checksum(source)? || stored.upload != upload.as_str() {
-                return Err(error("download checkpoint or source changed"));
-            }
+            stored.verify(source, upload)?;
             let next = stored.first + 1 + stored.receipt.next_etags.len() as u16;
             if stored.first == parts.start {
                 part = next;

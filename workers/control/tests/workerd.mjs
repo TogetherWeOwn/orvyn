@@ -384,7 +384,6 @@ parts.set("<nested-duplicate>", ["duplicate-wrapper.zip", storedZip([
 const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
 const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
 const filler = Buffer.alloc(segmentBytes, 0x61);
-const segmentCount = Math.ceil(largeBytes / segmentBytes);
 const partBytes = 16 * 1024 * 1024;
 const sfvLarge = Buffer.alloc(partBytes + 53, 0x61);
 sfvLarge.fill(0x62, partBytes);
@@ -420,9 +419,15 @@ let articleFailures = 0;
 let rejectedCooldownBatches = 0;
 const pauseManifests = new Map();
 
+function multipartSize(prefix) {
+  if (prefix === "relabeldone") return partBytes + 13;
+  return prefix === "relabel" ? 2 * partBytes + 13 : largeBytes;
+}
+
 function largeIndex(prefix = "large") {
-  const segments = Array.from({ length: segmentCount }, (_, i) => {
-    const length = Math.min(segmentBytes, largeBytes - i * segmentBytes);
+  const bytes = multipartSize(prefix);
+  const segments = Array.from({ length: Math.ceil(bytes / segmentBytes) }, (_, i) => {
+    const length = Math.min(segmentBytes, bytes - i * segmentBytes);
     return `<segment bytes="${length}" number="${i + 1}">${prefix}-${i}</segment>`;
   });
   return `<nzb><file poster="fixture" date="1" subject="Multipart fixture"><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`;
@@ -470,10 +475,11 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(?:large|abort-fixture|legacy|stripped)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
-  const offset = Number(largeSegment[1]) * segmentBytes;
-  return ["large.bin", filler.subarray(0, Math.min(segmentBytes, largeBytes - offset)), offset, largeBytes];
+  const bytes = multipartSize(largeSegment[1]);
+  const offset = Number(largeSegment[2]) * segmentBytes;
+  return ["large.bin", filler.subarray(0, Math.min(segmentBytes, bytes - offset)), offset, bytes];
 }
 
 async function articles(request) {
@@ -1431,9 +1437,29 @@ export class DownloadPipeline extends Pipeline {
     let singles;
     let failNestedRead = jobName === "NZB wrapper";
     let interruptMultipart = ["Multipart", "legacy", "stripped"].includes(jobName);
+    let rollback = jobName === "relabel" || jobName === "relabeldone";
+    let loseCommit = false;
     const db = new Proxy(DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
+          if (rollback && sql.startsWith("INSERT INTO job_file_progress")) {
+            return { bind: (...args) => {
+              const { upload, first, receipt } = JSON.parse(args[8]);
+              if (receipt.next_etags?.length !== 1) return target.prepare(sql).bind(...args);
+              rollback = false;
+              const legacy = target.prepare(
+                "UPDATE job_file_progress SET position=?, done_bytes=?, download_checkpoint=? WHERE job_id=? AND file_id=?",
+              ).bind(args[2], args[6], JSON.stringify({ upload, first, receipt }), args[0], args[1]);
+              if (jobName === "relabeldone") {
+                loseCommit = true;
+                return legacy;
+              }
+              return { run: async () => {
+                await legacy.run();
+                throw new Error("fixture interrupted the rollback writer");
+              } };
+            } };
+          }
           if (interruptMultipart && sql.startsWith("INSERT INTO job_file_progress")) {
             interruptMultipart = false;
             return { bind: (...args) => ({ run: async () => {
@@ -1554,6 +1580,10 @@ export class DownloadPipeline extends Pipeline {
       } finally {
         downloadSteps -= 1;
         checkpointStep = undefined;
+      }
+      if (loseCommit) {
+        loseCommit = false;
+        throw new Error("fixture lost the rollback commit response");
       }
       sample.files = (result?.committed?.length ?? 0) + (result?.open ? 1 : 0);
       await fetch("https://checkpoint-reads.example.net/", { method: "POST", body: JSON.stringify(sample) });
@@ -2019,6 +2049,10 @@ async function migrate(db) {
   ]) {
     const sql = (await read(root, `migrations/${migration}`)).toString();
     await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
+  }
+  const rollback = await read(root, "migrations/0028_checkpoint_rollback.sql");
+  for (const statement of rollback.toString().split(/^(?=CREATE TRIGGER)/m)) {
+    await db.exec(statement.replace(/\s+/g, " ").trim());
   }
   const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
   await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
@@ -3972,7 +4006,10 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
   assert.deepEqual((await staging.list()).objects, []);
-  for (const [name, status, reads] of [["legacy", "Completed", 2], ["stripped", "Failed", 1]]) {
+  for (const [name, status, reads] of [
+    ["legacy", "Completed", 2], ["stripped", "Failed", 1],
+    ["relabel", "Completed", 2], ["relabeldone", "Completed", 1],
+  ]) {
     const { nzo_ids: [id] } = await api(`/api?mode=addfile&name=${name}.nzb&pp=0`, {
       method: "POST", body: largeIndex(name),
     });
@@ -3980,7 +4017,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     assert.equal(result.status, status, result.fail_message);
     assert.equal(calls.filter(([article]) => article === `<${name}-0>`).length, reads);
     const object = await bucket.head(`default/${name}-${id}/large.bin`);
-    assert.equal(object?.size, status === "Completed" ? largeBytes : undefined);
+    assert.equal(object?.size, status === "Completed" ? multipartSize(name) : undefined);
   }
   await installStagingAbortFaults(db);
   const { nzo_ids: [abortJob] } = await api(`/api?mode=addfile&name=${encodeURIComponent(stagingAbortFixture)}.nzb&pp=0`, {

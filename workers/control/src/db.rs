@@ -778,7 +778,8 @@ impl Db {
                   THEN max(excluded.done_bytes, job_file_progress.done_bytes) ELSE excluded.done_bytes END,
                complete = CASE WHEN excluded.attempt = job_file_progress.attempt
                   THEN coalesce(excluded.complete, job_file_progress.complete) ELSE excluded.complete END,
-               download_checkpoint = excluded.download_checkpoint, checkpoint_version = excluded.checkpoint_version",
+               download_checkpoint = excluded.download_checkpoint,
+               checkpoint_version = excluded.checkpoint_version, rollback_checkpoint = NULL",
             &[
                 id.into(), (file.file_id as u32).into(), (file.position as u32).into(),
                 file.name.as_str().into(), (file.posted_at as f64).into(),
