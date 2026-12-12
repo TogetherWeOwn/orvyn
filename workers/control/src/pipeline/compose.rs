@@ -90,13 +90,6 @@ impl WorkerFetch for Direct {
     }
 }
 
-/// Publish each member to its final key once its CRC-32 matches the catalog.
-/// `crcs` maps staged volume keys to the CRC-32 of each `PART_SIZE` slice.
-/// Returns the positions in `outputs` of the members left for the caller to copy:
-/// all of them when the S3 API cannot be trusted to copy the bound staging
-/// objects, or those R2 refused to open a final object for, or whose upload
-/// failed and was aborted before completion, so nothing of it was written,
-/// together with every member of later batches.
 #[allow(
     clippy::too_many_arguments,
     reason = "the buckets, layout, checksums and journal are independent"
@@ -190,7 +183,6 @@ pub(super) async fn publish(
             .await?
         };
         if crc != member.crc32 {
-            // Reported like a decoder checksum failure, before anything is written.
             return Err(nzb_unpack::Error::Invalid("ZIP member checksum mismatch"));
         }
         *target.sources.borrow_mut() = layout
@@ -208,11 +200,12 @@ pub(super) async fn publish(
         )
         .await;
         match written {
-            Err(_) if target.refused.get() => return Ok(Composed::Left),
-            Err(_) if target.abandoned() && !cancel.is_cancelled() => return Ok(Composed::Left),
+            Err(_) if target.refused.get() => return Ok(Composed::NeedsCopy),
+            Err(_) if target.abandoned() && !cancel.is_cancelled() => {
+                return Ok(Composed::NeedsCopy)
+            }
             result => result?,
         }
-        // The composed object must be in the bound completed bucket, where cleanup finds it.
         let published =
             completed
                 .0
@@ -239,19 +232,19 @@ pub(super) async fn publish(
             .buffered(PARTS_IN_FLIGHT)
             .collect()
             .await;
-        let mut left = Vec::new();
+        let mut copy_indices = Vec::new();
         for (offset, result) in results.into_iter().enumerate() {
-            if let Composed::Left = result? {
-                left.push(start + offset);
+            if let Composed::NeedsCopy = result? {
+                copy_indices.push(start + offset);
             }
         }
         start += batch.len();
-        if !left.is_empty() {
+        if !copy_indices.is_empty() {
             worker::console_warn!(
                 "A composed upload was refused or aborted; copying stored members"
             );
-            left.extend(start..outputs.len());
-            return Ok(left);
+            copy_indices.extend(start..outputs.len());
+            return Ok(copy_indices);
         }
     }
     Ok(Vec::new())
@@ -259,7 +252,7 @@ pub(super) async fn publish(
 
 enum Composed {
     Published,
-    Left,
+    NeedsCopy,
 }
 
 fn batches<'a, T>(outputs: &'a [(&StoredMember, T)]) -> Vec<&'a [(&'a StoredMember, T)]> {

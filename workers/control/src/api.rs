@@ -444,7 +444,6 @@ async fn dashboard_asset(
         Response::empty()?.with_status(304)
     } else if let (Ok(assets), Some(source)) = (env.service("UI_ASSETS"), asset.source_url()) {
         // The binding addresses this version's files and uses Cloudflare's static asset cache.
-        // Keep request headers, including the Access assertion, out of the asset subrequest.
         match assets.fetch(source, None).await {
             Ok(response) if response.status_code() == 200 => {
                 let mut asset_response = Response::from_body(response.body().clone())?;

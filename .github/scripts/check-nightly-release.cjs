@@ -58,8 +58,6 @@ const RELEASES_QUERY = `
   }
 `;
 
-// Release order follows the tagged commit date, not publication, so every page is read
-// unless `isSettled` says the newest nightly seen so far already decides the caller's answer.
 async function findLatestNightly({ github, context, isSettled = () => false }) {
   let latest;
   let cursor = null;

@@ -2,7 +2,6 @@
 all-features = true
 
 [advisories]
-# A yanked crate was withdrawn by its author, usually for a defect.
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "Informational: chrono is unmaintained. nzb-storage and the control Worker use it for timestamps; remove when they move off it." },

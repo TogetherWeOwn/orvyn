@@ -17,7 +17,6 @@ type = "CompiledWasm"
 globs = ["build/index_bg.wasm", "archive-build/index_bg.wasm"]
 fallthrough = false
 
-# Only the explicitly listed runtime modules are part of the upload.
 [[rules]]
 type = "Text"
 globs = []
@@ -229,7 +228,6 @@ enabled = true
 [assets]
 directory = "./ui"
 binding = "UI_ASSETS"
-# Keep the Worker's Access assertion and role checks in front of every asset.
 run_worker_first = true
 
 [version_metadata]

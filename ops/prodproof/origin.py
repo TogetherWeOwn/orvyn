@@ -513,7 +513,6 @@ class Lease:
     def _rule(self, port):
         cfg = self.config
         recorded = self.state.get("firewall")
-        # A rule stops matching at the journaled expiry even if no retirement ever removes it.
         expiry = ["-m", "time", "--datestop", recorded["expires"]] \
             if isinstance(recorded, dict) and recorded.get("expires") else []
         return ["-i", cfg["interface"], "-d", cfg["address"], "-p", "tcp", "--dport", str(port), *expiry,

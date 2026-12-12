@@ -1414,14 +1414,10 @@ impl QueueCoordinator {
         let mut uploads = page().await?;
         if !uploads.is_empty() {
             use futures_util::TryStreamExt;
-            // A RAR5 slice drained below may journal one more upload, so a page with a RAR5
-            // manifest is rechecked on the next tick.
             let rar5 = uploads
                 .iter()
                 .any(|entry| entry.object_key.ends_with("-rar5/manifest.json"));
             let last_page = uploads.len() < CLEANUP_PAGE as usize && !rar5;
-            // Ask the slice owner to drain in-flight writes before deleting
-            // its checkpoint or the staged member it was filling.
             for entry in &uploads {
                 crate::pipeline::cleanup_rar5_dictionary(&self.env, id, &entry.object_key).await?;
             }
@@ -1789,12 +1785,8 @@ impl Probe {
 }
 
 pub(crate) enum UploadAdmission {
-    /// Whether the job was added, and its index store when the caller finishes it later.
     Decided(bool, Option<IndexStore>),
-    StaleSettings {
-        sealed: Option<String>,
-        xml: String,
-    },
+    StaleSettings { sealed: Option<String>, xml: String },
 }
 
 type StoreFuture = Pin<Box<dyn Future<Output = Result<()>>>>;

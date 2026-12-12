@@ -43,7 +43,7 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
             res = body.get("result") or []
-            if isinstance(res, dict):  # R2 buckets
+            if isinstance(res, dict):
                 res = res.get(key or "buckets", [])
             first = json.dumps(res[0], sort_keys=True) if res else None
             if not res or first in seen:  # empty, or an endpoint that ignores paging

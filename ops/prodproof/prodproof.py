@@ -24,15 +24,15 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import cloud as cloud_api  # noqa: E402
-import compare  # noqa: E402
-import deployment  # noqa: E402
-import fixtures  # noqa: E402
-import origin  # noqa: E402
-import proof  # noqa: E402
-import target as target_api  # noqa: E402
-import triage  # noqa: E402
-import watch as watch_api  # noqa: E402
+import cloud as cloud_api
+import compare
+import deployment
+import fixtures
+import origin
+import proof
+import target as target_api
+import triage
+import watch as watch_api
 
 SCHEMA = "prodproof/1"
 

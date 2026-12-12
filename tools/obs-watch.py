@@ -13,8 +13,8 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops" / "prodproof"))
-from cloud import API, HttpError, request  # noqa: E402
-from deployment import load  # noqa: E402
+from cloud import API, HttpError, request
+from deployment import load
 
 ID = re.compile(r"[0-9a-f]{32}", re.I)
 VERSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
@@ -42,8 +42,6 @@ query ($account: string!, $scope: AccountWorkersInvocationsAdaptiveFilter_InputO
 }
 """
 
-# Query each metric over its eligible samples. Missing INP samples, for example,
-# must not move the percentile when a visitor leaves without interacting.
 VITALS = {
     "lcp_ms": ("largestContentfulPaint", 1000),
     "inp_ms": ("interactionToNextPaint", 1000),

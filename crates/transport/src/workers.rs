@@ -257,8 +257,6 @@ async fn open_socks(
         .is_some_and(|(host, relay)| host == origin && relay == proxy);
     let mut socket = open(proxy, SecureTransport::Off, limit).await?;
     if !known_fallback {
-        // The socket runs TLS in software. Prefer ChaCha20 on the automatic
-        // route and remember a provider that needs the full suite list.
         match crate::socks5::connect_chacha(socket, &target, credentials).await? {
             Ok(stream) => return Ok(stream),
             Err(rejected) => {
@@ -310,8 +308,6 @@ async fn open(
     Ok(socket)
 }
 
-/// Opens a TCP socket with the same options as `Socket::builder`, keeping the runtime
-/// object so the caller can lock its readable stream.
 fn connect(
     endpoint: &Endpoint,
     security: SecureTransport,
@@ -530,8 +526,6 @@ impl AsyncRead for ByobReader {
 impl Drop for ByobReader {
     fn drop(&mut self) {
         if !self.done {
-            // Tell the producer that no one will read the rest. The future handles the
-            // promise, whose rejection only means the stream already closed.
             drop(JsFuture::from(self.reader.cancel()));
         }
     }

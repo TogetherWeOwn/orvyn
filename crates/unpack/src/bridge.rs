@@ -1,5 +1,3 @@
-//! Suspend synchronous codec I/O on Workers using WebAssembly JS Promise
-//! Integration. A native decoder thread exercises the same bounded protocol.
 use std::io;
 
 use futures_channel::{mpsc, oneshot};

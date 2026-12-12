@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # T3 runs setup in the background, so agents can start before it ends.
-# `setup-running` holds this PID until setup ends with `setup-done` or
-# `setup-failed`, so agents wait instead of racing it with their own install.
 set -euo pipefail
 
 worktree=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -36,7 +34,6 @@ cd "$worktree"
 git config core.hooksPath .githooks
 cargo fetch --locked 2>&1 | tee "$log"
 
-# Worktrees link main-checkout env files; replace only symlinks so real files always survive.
 # shellcheck disable=SC2043
 for file in workers/control/.dev.vars; do
   source_file="$T3CODE_PROJECT_ROOT/$file"
