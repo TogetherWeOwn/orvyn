@@ -148,8 +148,6 @@ pub(crate) async fn finish(
     let key = index_key(id);
     let staged = grab_index.unwrap_or(&key);
     if retain_index {
-        // Keep the original in a reserved namespace in the permanent bucket.
-        // Copy before deleting so an interrupted cleanup can be repeated safely.
         if let Some(index) = staging.get(staged).execute().await? {
             if index.size() > MAX_INDEX as u64 {
                 return Err(error("Oversized NZB in staging"));
@@ -250,7 +248,6 @@ async fn sweep_owners(db: &Db, ids: BTreeSet<&str>) -> Result<BTreeMap<String, S
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // The JSON parameter lets a full page fit in one D1 statement.
     let result = db
         .sql(
             "SELECT id,

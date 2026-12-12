@@ -31,3 +31,18 @@ test("the product name counts in any case, outside the Wrangler configs", () => 
   assert.ok(name.paths.test("workers/control/ui/app.js"));
   assert.ok(name.skip.test("workers/control/wrangler.articles.toml"));
 });
+
+test("smoke references after regular expressions distinguish live imports from comments", () => {
+  const dir = "workers/control/tests/";
+  const files = new Map([
+    [dir + "workerd.mjs", String.raw`
+      if (/^file:\/\//.test(import.meta.url)) await import("./helper.mjs");
+      const quote = /* delimiter */ /"/g; // await import(new URL("unused.mjs", import.meta.url));
+    `],
+    [dir + "helper.mjs", 'await import(new URL("fixture.mjs", import.meta.url,));'],
+    [dir + "fixture.mjs", ""],
+    [dir + "unused.mjs", ""],
+  ]);
+  const smoke = rule("unreferenced Control smoke module");
+  assert.deepEqual(smoke.find(files.keys(), (path) => files.get(path)), [dir + "unused.mjs"]);
+});

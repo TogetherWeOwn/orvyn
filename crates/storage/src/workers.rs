@@ -476,7 +476,6 @@ impl<H: WorkerFetch> S3Http for WorkerHttp<H> {
                 .set("content-type", "application/xml")
                 .map_err(error)?;
         }
-        // The transport supplies Host from the signed URL and keeps redirects manual.
         let mut response = self
             .0
             .send(&request.url, method, headers, request.body)

@@ -345,7 +345,6 @@ async fn verify(config: &Config, token: &str) -> bool {
         && claims.valid(config)
 }
 
-/// Keeps an imported key only while the key set it came from is still current.
 fn remember_key(issuer: &str, generation: u64, kid: &str, key: &CryptoKey) {
     KEYS.with_borrow_mut(|cached| {
         if let Some(cached) = cached

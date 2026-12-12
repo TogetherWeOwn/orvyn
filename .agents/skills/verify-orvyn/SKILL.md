@@ -1,0 +1,58 @@
+---
+name: verify-orvyn
+description: Verify Orvyn client API workflows in local workerd. Use for NZB submission, queue edits, completed files and history at the root and under APP_BASE_PATH.
+---
+
+# Verify Orvyn client workflows
+
+Read the [feature map](features/README.md). One run covers all three features. Dashboard changes also need a browser walkthrough.
+
+## Launch
+
+Run the blocks in order in one Bash shell at the repository root. Use the [development toolchain](../../../docs/operations/00_development.md#first-checkout) and the cached Wrangler version pinned in [workerd-smoke.sh](../../../ops/workerd-smoke.sh). Reuse a build from the same sources or run `bash .github/scripts/build-workers.sh` once. Separate concurrent builds by worktree.
+
+```bash
+set -euo pipefail
+export npm_config_offline=true NODE_DISABLE_COMPILE_CACHE=1
+mkdir -p target/verify-orvyn
+proof=$(mktemp -d target/verify-orvyn/run.XXXXXX)
+echo "$proof"
+git rev-parse HEAD > "$proof/head"
+sha256sum workers/{control/{build,archive-build,articles-build},par2-repair/build,egress/build}/index{.js,_bg.wasm} > "$proof/bundles.sha256"
+```
+
+Each smoke command starts its own workerd, migrates fresh local D1 and uses temporary R2 buckets. Miniflare assigns ports. The smoke supplies synthetic Access and API credentials. Never attach to a running service or load `.dev.vars`.
+
+## Doctor
+
+Run this first and after an unexpected result. Require both paths to report `ready` and an empty queue, then `workerd smoke passed (doctor)`. The authenticated GETs check the client version, advertised API path and queue. The process exits after the check.
+
+```bash
+sha256sum -c "$proof/bundles.sha256"
+bash ops/workerd-smoke.sh --built doctor | tee "$proof/doctor.log"
+```
+
+## Drive
+
+```bash
+bash ops/workerd-smoke.sh --built client | tee "$proof/client.log"
+```
+
+The drive repeats the doctor on its own instance. It saves fixture settings through the API, then submits a different NZB at each path. Follow each job ID through the map. Require exit zero and `workerd smoke passed (client)`.
+
+## Evidence
+
+Keep the printed directory with the checkout revision, bundle hashes and both logs. Report each path, action, readback and destination check. Keep headers and payloads out of proof. To verify network isolation, record interfaces in a loopback-only namespace or trace connections. The npm flag only controls package fetching.
+
+## Cleanup
+
+The smoke calls `mf.dispose()` in `finally`, including on assertion failure. Wait for exit. If interrupted, stop only the invocation you started through its shell. Keep partial logs on failure. After a successful run, confirm the proof survived teardown.
+
+```bash
+grep -Fx 'workerd smoke passed (doctor)' "$proof/doctor.log"
+grep -Fx 'workerd smoke passed (client)' "$proof/client.log"
+```
+
+## Helpers
+
+Extend [clientSmoke](../../../workers/control/tests/workerd.mjs) for new client actions. Use public requests, compare history with the delivered bytes and stub only external services. For the full suite, follow [test-workers](../test-workers/SKILL.md).

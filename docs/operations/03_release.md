@@ -12,7 +12,7 @@ Pull requests preview as test sites instead of a shared staging deploy ([00 · D
 
 Production deploys the moment a PR merges, so the previous release must keep working against the new schema. Ship a D1 change in two releases:
 
-1. **Expand.** Add tables, nullable columns, columns with a `DEFAULT`, and indexes. Release the code that uses them.
+1. **Expand.** Add tables, nullable columns and indexes. Give each new `NOT NULL` column a non-null default so the previous release can still insert rows. Release the code that uses them.
 2. **Contract.** Once no live code mentions a column or table, drop or rename it in its own PR.
 
 The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) catches the mechanical violations.

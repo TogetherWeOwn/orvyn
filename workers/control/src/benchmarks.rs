@@ -33,7 +33,6 @@ struct Downloads {
 
 pub async fn live(env: &Env, db: &Db) -> Result<Response> {
     let now = Date::now() as u64;
-    // Use a closed window and allow at least five minutes for analytics ingestion.
     let end = (now / WINDOW_STEP_MS * WINDOW_STEP_MS).saturating_sub(WINDOW_STEP_MS);
     let start = end.saturating_sub(DAY_MS);
     let (download, usage) =
@@ -211,7 +210,6 @@ pub(crate) async fn abort_interrupted(env: &Env, db: &Db, cutoff: u64) -> Result
         .results::<crate::db::Upload>()?;
     let mut cleaned = Vec::with_capacity(uploads.len());
     for upload in uploads {
-        // An entry that cannot be cleaned now stays journaled for the next sweep.
         if let Some(id) = &upload.upload_id {
             if store.abort(&upload.object_key, id).await.is_err() {
                 continue;

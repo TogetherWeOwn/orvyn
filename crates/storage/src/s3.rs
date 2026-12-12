@@ -174,8 +174,6 @@ impl S3Config {
             && !HASHED_PAYLOAD_HOSTS.with(|hosts| hosts.borrow().contains(&self.host))
     }
 
-    /// `headers` are extra `x-amz-` headers to sign, with lowercase names that sort
-    /// between `x-amz-content-sha256` and `x-amz-date`.
     fn sign<'a>(
         &self,
         method: Method,
