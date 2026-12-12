@@ -114,3 +114,90 @@ impl Held {
             && now.saturating_sub(self.at) < LEASE_RENEW_MS
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const _: () = assert!(LEASE_RENEW_MS * 2 <= LEASE_TTL_MS);
+
+    #[test]
+    fn lanes_share_only_when_connections_or_objects_run_out() {
+        let routes = |lanes, cap| {
+            (0..lanes)
+                .filter_map(|lane| plan(lane, lanes, cap))
+                .map(|p| (p.shard, p.shards, p.lanes))
+                .collect::<Vec<_>>()
+        };
+        assert!(routes(1, 4).is_empty());
+        assert!(routes(3, 1).is_empty());
+        assert_eq!(routes(3, 4), [(1, 3, 1), (2, 3, 1), (3, 3, 1)]);
+        assert_eq!(routes(3, 2), [(1, 2, 2), (2, 2, 1), (1, 2, 2)]);
+        assert_eq!(
+            routes(5, 8),
+            [(1, 4, 2), (2, 4, 1), (3, 4, 1), (4, 4, 1), (1, 4, 2)]
+        );
+    }
+
+    #[test]
+    fn shares_use_available_connections_without_exceeding_socket_limits() {
+        assert_eq!([1, 2, 3].map(|id| wanted(4, 3, id)), [2, 1, 1]);
+        for cap in 1..=40 {
+            for shards in 1..=MAX_SHARDS {
+                let mut total = 0;
+                for id in 1..=shards {
+                    let share = wanted(cap, shards, id);
+                    assert!(share <= POOL);
+                    total += share;
+                }
+                assert_eq!(total, u16::from(cap).min(u16::from(shards) * POOL));
+            }
+        }
+    }
+
+    #[test]
+    fn renewals_respect_other_leases_and_the_original_objects_sockets() {
+        let mut leases = Leases::default();
+        assert_eq!(leases.grant(1, 2, 4, 1, 0), 2);
+        assert_eq!(leases.grant(2, 2, 4, 1, 0), 1);
+        assert_eq!(leases.grant(3, 1, 4, 1, 0), 0);
+        assert_eq!(leases.grant(1, 2, 4, 1, 100), 2);
+        assert_eq!(leases.total(100), 3);
+    }
+
+    #[test]
+    fn lowering_the_cap_reclaims_connections_on_renewal() {
+        let mut leases = Leases::default();
+        assert_eq!(leases.grant(1, 2, 4, 0, 0), 2);
+        assert_eq!(leases.grant(2, 2, 4, 0, 0), 2);
+        assert_eq!(leases.grant(1, 1, 2, 0, 100), 0);
+        assert_eq!(leases.grant(2, 1, 2, 0, 100), 1);
+        assert_eq!(leases.shards(100), [2]);
+    }
+
+    #[test]
+    fn released_and_expired_leases_free_capacity_and_stop_receiving_commands() {
+        let mut leases = Leases::default();
+        leases.grant(1, 2, 4, 0, 0);
+        leases.grant(3, 2, 4, 0, 0);
+        assert_eq!(leases.shards(0), [1, 3]);
+        leases.grant(1, 0, 4, 0, 10);
+        assert_eq!(leases.shards(LEASE_TTL_MS - 1), [3]);
+        assert_eq!(leases.total(LEASE_TTL_MS - 1), 2);
+        assert!(leases.shards(LEASE_TTL_MS).is_empty());
+        assert_eq!(leases.grant(2, 4, 4, 0, LEASE_TTL_MS), 4);
+    }
+
+    #[test]
+    fn only_a_recent_full_grant_for_the_same_share_can_be_reused() {
+        let held = Held {
+            granted: 2,
+            at: 100,
+            wanted: 2,
+        };
+        assert!(held.fresh(2, 100 + LEASE_RENEW_MS - 1));
+        assert!(!held.fresh(2, 100 + LEASE_RENEW_MS));
+        assert!(!held.fresh(1, 100));
+        assert!(!Held { granted: 1, ..held }.fresh(2, 100));
+    }
+}
