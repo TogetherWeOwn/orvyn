@@ -420,7 +420,7 @@ let rejectedCooldownBatches = 0;
 const pauseManifests = new Map();
 
 function multipartSize(prefix) {
-  if (prefix === "double-rollback") return 3 * partBytes + 13;
+  if (prefix === "double-rollback" || prefix === "dbl0") return 3 * partBytes + 13;
   if (prefix === "relabeldone") return partBytes + 13;
   return prefix === "relabel" ? 2 * partBytes + 13 : largeBytes;
 }
@@ -476,7 +476,7 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone|double-rollback)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone|double-rollback|dbl0)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
   const bytes = multipartSize(largeSegment[1]);
   const offset = Number(largeSegment[2]) * segmentBytes;
@@ -1439,6 +1439,7 @@ export class DownloadPipeline extends Pipeline {
     let failNestedRead = jobName === "NZB wrapper";
     let interruptMultipart = ["Multipart", "legacy", "stripped"].includes(jobName);
     const rollbackParts = jobName === "double-rollback" ? [3, 2]
+      : jobName === "dbl0" ? [2, 0]
       : ["relabel", "relabeldone"].includes(jobName) ? [2] : [];
     let loseCommit = false;
     const db = new Proxy(DB, {
@@ -1447,6 +1448,18 @@ export class DownloadPipeline extends Pipeline {
           if (rollbackParts.length && sql.startsWith("INSERT INTO job_file_progress")) {
             return { bind: (...args) => {
               const { upload, first, receipt } = JSON.parse(args[8]);
+              if (rollbackParts[0] === 0 && receipt.etag) return { run: async () => {
+                const saved = await target.prepare(
+                  "SELECT download_checkpoint FROM job_file_progress WHERE job_id=? AND file_id=?",
+                ).bind(args[0], args[1]).first("download_checkpoint");
+                const prior = JSON.parse(saved);
+                if (prior.upload) {
+                  const key = "_staging/" + args[0] + "-d0/file";
+                  await STAGING.resumeMultipartUpload(key, prior.upload).uploadPart(3, "rollback probe");
+                }
+                rollbackParts.shift();
+                throw new Error("fixture interrupted before saving replacement part one");
+              } };
               if (!receipt.next_etags?.length) return target.prepare(sql).bind(...args);
               const legacy = target.prepare(
                 "UPDATE job_file_progress SET position=?, done_bytes=max(done_bytes, ?), download_checkpoint=? WHERE job_id=? AND file_id=?",
@@ -4013,7 +4026,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   for (const [name, status, reads] of [
     ["legacy", "Completed", 2], ["stripped", "Failed", 1],
     ["relabel", "Completed", 2], ["relabeldone", "Completed", 1],
-    ["double-rollback", "Completed", 3],
+    ["double-rollback", "Completed", 3], ["dbl0", "Completed", 3],
   ]) {
     const { nzo_ids: [id] } = await api(`/api?mode=addfile&name=${name}.nzb&pp=0`, {
       method: "POST", body: largeIndex(name),
