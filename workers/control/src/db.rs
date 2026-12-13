@@ -775,7 +775,9 @@ impl Db {
                attempt = excluded.attempt, position = excluded.position, name = excluded.name,
                posted_at = excluded.posted_at, bytes = excluded.bytes,
                done_bytes = CASE WHEN excluded.attempt = job_file_progress.attempt
-                  THEN max(excluded.done_bytes, job_file_progress.done_bytes) ELSE excluded.done_bytes END,
+                  AND excluded.done_bytes < job_file_progress.done_bytes
+                  AND json_extract(excluded.download_checkpoint, '$.upload') = json_extract(job_file_progress.download_checkpoint, '$.upload')
+                  THEN job_file_progress.done_bytes ELSE excluded.done_bytes END,
                complete = CASE WHEN excluded.attempt = job_file_progress.attempt
                   THEN coalesce(excluded.complete, job_file_progress.complete) ELSE excluded.complete END,
                download_checkpoint = excluded.download_checkpoint,
