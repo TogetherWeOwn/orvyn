@@ -420,6 +420,7 @@ let rejectedCooldownBatches = 0;
 const pauseManifests = new Map();
 
 function multipartSize(prefix) {
+  if (prefix === "double-rollback") return 3 * partBytes + 13;
   if (prefix === "relabeldone") return partBytes + 13;
   return prefix === "relabel" ? 2 * partBytes + 13 : largeBytes;
 }
@@ -475,7 +476,7 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone|double-rollback)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
   const bytes = multipartSize(largeSegment[1]);
   const offset = Number(largeSegment[2]) * segmentBytes;
@@ -1437,20 +1438,23 @@ export class DownloadPipeline extends Pipeline {
     let singles;
     let failNestedRead = jobName === "NZB wrapper";
     let interruptMultipart = ["Multipart", "legacy", "stripped"].includes(jobName);
-    let rollback = jobName === "relabel" || jobName === "relabeldone";
+    const rollbackParts = jobName === "double-rollback" ? [3, 2]
+      : ["relabel", "relabeldone"].includes(jobName) ? [2] : [];
     let loseCommit = false;
     const db = new Proxy(DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
-          if (rollback && sql.startsWith("INSERT INTO job_file_progress")) {
+          if (rollbackParts.length && sql.startsWith("INSERT INTO job_file_progress")) {
             return { bind: (...args) => {
               const { upload, first, receipt } = JSON.parse(args[8]);
-              if (receipt.next_etags?.length !== 1) return target.prepare(sql).bind(...args);
-              rollback = false;
+              if (!receipt.next_etags?.length) return target.prepare(sql).bind(...args);
               const legacy = target.prepare(
-                "UPDATE job_file_progress SET position=?, done_bytes=?, download_checkpoint=? WHERE job_id=? AND file_id=?",
+                "UPDATE job_file_progress SET position=?, done_bytes=max(done_bytes, ?), download_checkpoint=? WHERE job_id=? AND file_id=?",
               ).bind(args[2], args[6], JSON.stringify({ upload, first, receipt }), args[0], args[1]);
-              if (jobName === "relabeldone") {
+              const part = first + receipt.next_etags.length;
+              if (part < rollbackParts[0]) return legacy;
+              rollbackParts.shift();
+              if (receipt.done || part === 3) {
                 loseCommit = true;
                 return legacy;
               }
@@ -4009,6 +4013,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   for (const [name, status, reads] of [
     ["legacy", "Completed", 2], ["stripped", "Failed", 1],
     ["relabel", "Completed", 2], ["relabeldone", "Completed", 1],
+    ["double-rollback", "Completed", 3],
   ]) {
     const { nzo_ids: [id] } = await api(`/api?mode=addfile&name=${name}.nzb&pp=0`, {
       method: "POST", body: largeIndex(name),
