@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { migrate } from "./migrations.mjs";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
@@ -2038,41 +2039,6 @@ async function assertRequestReferences() {
   assert.equal(stripe.headers.get("x-request-id"), ray);
   assert.deepEqual(new Uint8Array(await stripe.arrayBuffer()), new Uint8Array(2));
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
-}
-
-async function migrate(db) {
-  const migration = await read(root, "migrations/0001_control.sql");
-  const lines = migration.toString().split(/^\s*(?=CREATE |INSERT INTO queue_control)/m);
-  for (const statement of lines.filter((line) => line.trim())) {
-    await db.exec(statement.replace(/\s+/g, " ").trim());
-  }
-  for (const migration of [
-    "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
-    "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
-    "0008_automation_intake.sql", "0009_service_notifications.sql",
-    "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
-    "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
-    "0016_media_duplicates.sql",
-    "0017_failed_outputs.sql",
-    "0018_history_deletion.sql",
-    "0019_stage_receipts.sql",
-    "0020_download_checkpoint.sql",
-    "0021_first_file_lag.sql",
-    "0023_queue_coordinator.sql",
-    "0024_benchmark_uploads.sql",
-    "0025_quota_history.sql",
-    "0026_proof_fixtures.sql",
-    "0027_checkpoint_version.sql",
-  ]) {
-    const sql = (await read(root, `migrations/${migration}`)).toString();
-    await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
-  }
-  const rollback = await read(root, "migrations/0028_checkpoint_rollback.sql");
-  for (const statement of rollback.toString().split(/^(?=CREATE TRIGGER)/m)) {
-    await db.exec(statement.replace(/\s+/g, " ").trim());
-  }
-  const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
-  await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
 }
 
 async function configureAutomationFixtures(db, settings) {
@@ -6320,7 +6286,7 @@ async function stepStatsSmoke(db) {
 
 try {
   const db = await mf.getD1Database("DB", "control");
-  await migrate(db);
+  await migrate(db, process.argv[2]);
   const bucket = await mf.getR2Bucket("COMPLETED", "control");
   const staging = await mf.getR2Bucket("STAGING", "control");
   const control = await mf.getWorker("control");

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { migrate } from "./migrations.mjs";
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
@@ -58,14 +59,7 @@ try {
     await mf.setOptions(options(legacy, regional));
     db = await mf.getD1Database("DB");
   };
-  const migrationDir = new URL("migrations/", root);
-  for (const file of (await readdir(migrationDir)).filter((file) => file.endsWith(".sql")).sort()) {
-    const sql = await readFile(new URL(file, migrationDir), "utf8");
-    const statements = file === "0001_control.sql"
-      ? sql.split(/^\s*(?=CREATE |INSERT INTO queue_control)/m)
-      : sql.split(";");
-    await db.batch(statements.filter((statement) => statement.trim()).map((statement) => db.prepare(statement)));
-  }
+  await migrate(db, process.argv[2]);
 
   const handover = () => db.prepare("SELECT coordinator, previous_coordinator FROM queue_control").first();
   const finishWaiting = () => db.prepare("UPDATE queue_control SET coordinator_since = unixepoch() - 330").run();
