@@ -208,11 +208,15 @@ struct CheckpointRow {
 }
 
 impl CheckpointRow {
-    fn decode(
+    async fn resume(
         self,
+        context: &Phase<'_>,
+        open: Option<&OpenFile>,
         file: &nzb_index::NzbFile,
-        source: (&str, u32, usize, &str),
+        scope: &str,
+        etag: &str,
     ) -> Result<StoredCheckpoint> {
+        let source = (scope, context.attempt(), self.file_id, etag);
         let json = &self.download_checkpoint;
         if self.checkpoint_version > 1 {
             return Err(error("unknown download checkpoint version"));
@@ -226,9 +230,10 @@ impl CheckpointRow {
                     return Err(error("legacy download checkpoint or source changed"));
                 }
                 old.validate(file, self.done_bytes)?;
-                if let Some(saved) = self.rollback_checkpoint {
-                    let prior: DownloadCheckpoint<'_> = serde_json::from_str(&saved)?;
-                    prior.verify(source, &old.upload)?;
+                if let Some(saved) = &self.rollback_checkpoint {
+                    let prior: DownloadCheckpoint<'_> = serde_json::from_str(saved)?;
+                    // After a reset, main chooses an upload on its first write.
+                    prior.verify(source, if prior.first == 0 { "" } else { &old.upload })?;
                     if prior.receipt.done
                         || old.receipt.cursor.offset < prior.receipt.cursor.offset
                         || usize::from(old.first) + old.receipt.next_etags.len()
@@ -236,11 +241,69 @@ impl CheckpointRow {
                     {
                         return Err(error("rollback checkpoint did not advance"));
                     }
+                    // Main replays the cached open file. Keep its upload and restore
+                    // the verified boundary before overwriting any later parts.
+                    if let Some(open) = open.filter(|_| !old.receipt.done) {
+                        if old.upload != open.upload || open.next != old.first {
+                            return Err(error("rollback checkpoint out of order"));
+                        }
+                        let next = usize::from(prior.first) + 1 + prior.receipt.next_etags.len();
+                        if next == usize::from(open.next) || prior.first == open.next {
+                            self.rewind(context, scope, &old.upload, &prior).await?;
+                            return Ok(StoredCheckpoint::Current(prior));
+                        }
+                    }
                 }
-                return Ok(StoredCheckpoint::Legacy(old));
+                if old.receipt.done || open.is_some() {
+                    return Ok(StoredCheckpoint::Legacy(old));
+                }
+                // Part zero precedes part one for both readers. Retire the cursor
+                // durably before stage_object can abort the legacy upload.
+                let mut reset = DownloadCheckpoint {
+                    upload: "".into(),
+                    first: 0,
+                    receipt: std::borrow::Cow::Owned(PartReceipt::default()),
+                    tail: None,
+                    checksum: [0; 32],
+                };
+                reset.checksum = reset.checksum(source)?;
+                self.rewind(context, scope, &old.upload, &reset).await?;
+                return Ok(StoredCheckpoint::Current(reset));
             }
         }
         Ok(StoredCheckpoint::Current(serde_json::from_str(json)?))
+    }
+
+    async fn rewind(
+        &self,
+        context: &Phase<'_>,
+        scope: &str,
+        upload: &str,
+        checkpoint: &DownloadCheckpoint<'_>,
+    ) -> Result<()> {
+        let update = context.db.sql(
+            "UPDATE job_file_progress SET done_bytes = ?1, download_checkpoint = ?2,
+               checkpoint_version = 1, rollback_checkpoint = NULL
+             WHERE job_id = ?3 AND file_id = ?4 AND attempt = ?5 AND download_checkpoint = ?6
+               AND attempt = (SELECT attempt FROM jobs WHERE id = ?3 AND running = 1)
+               AND EXISTS (SELECT 1 FROM staging_uploads
+                           WHERE job_id = ?3 AND object_key = ?7 AND upload_id = ?8)",
+            &[
+                (checkpoint.receipt.cursor.received as f64).into(),
+                serde_json::to_string(checkpoint)?.into(),
+                context.id.into(),
+                (self.file_id as u32).into(),
+                context.attempt().into(),
+                self.download_checkpoint.as_str().into(),
+                download_key(scope).into(),
+                upload.into(),
+            ],
+        )?;
+        let result = update.run().await?;
+        if result.meta()?.and_then(|meta| meta.changes) != Some(1) {
+            return Err(error("legacy download checkpoint changed"));
+        }
+        Ok(())
     }
 }
 
@@ -816,10 +879,10 @@ impl Pipeline {
                             .files()
                             .get(index)
                             .ok_or_else(|| error("missing indexed file"))?;
-                        Some(row.decode(
-                            file,
-                            (&scope, context.attempt(), context.file_id(index), &etag),
-                        )?)
+                        Some(
+                            row.resume(context, open.as_ref(), file, &scope, &etag)
+                                .await?,
+                        )
                     }
                     None => None,
                 };
