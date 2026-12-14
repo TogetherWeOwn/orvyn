@@ -60,6 +60,16 @@ done
 
 Each run downloads the known file once without interruption and lists every D1, R2 and queue write the job made. It then submits the file again for each write and step boundary. The job stops for good just before or just after that point, and the Workflow replays the step. Every replay must deliver one file with the original digest and reread no bytes that a valid download checkpoint covered. A lost queue message must still complete. After the final commit, a sweep and the same NZB sent again must read nothing upstream. A corrupt checkpoint or a staged file changed after its checkpoint must fail the job. A changed NZB or changed articles must never splice two sources. Each run writes `evidence.json` under `$proof/resume-manual` or `$proof/resume-app`. The file lists the restart result, digest, upstream reads, reread bytes, queue state and pickup for every point.
 
+## Provider failure
+
+```bash
+for run in sample-failure-manual sample-failure-app; do
+  SAMPLE_PROOF_DIR="$PWD/$proof" bash ops/workerd-smoke.sh --built "$run" | tee "$proof/$run.log"
+done
+```
+
+Each run submits the known file through one path and breaks the stubbed provider. A two-second outage of both providers must still deliver one whole file and one completion notice. An outage that never ends must stop the job with a reason after at most 16 reads of one article: 4 Workflow tries times 2 attempts on each of 2 providers. A Retry after the provider recovers must deliver the file. A part missing on every provider must fail without a file at the destination. A Retry while the part is still missing must fail with the same reason, and a Retry after it returns must deliver the file. Deleting a failed job with its files must remove `_indexes/<id>.nzb`, and a later Retry must return 409. A replayed publish step or a repeated completion command must leave one job, one file and one notice. A client that picks up again after a lost acknowledgment, or repeats the acknowledgment, must read the same bytes at the same location without an upstream read. Workerd then restarts on the same local storage, and the queue, history and completed files must not change. Each run writes `evidence.json` under `$proof/failure-manual` or `$proof/failure-app` with upstream reads, retries and reread bytes for every case.
+
 ## Evidence
 
 Keep the printed directory with the checkout revision, bundle hashes and both logs. Report each path, action, readback and destination check. Keep headers and payloads out of proof. To verify network isolation, record interfaces in a loopback-only namespace or trace connections. The npm flag only controls package fetching.

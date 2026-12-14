@@ -13,7 +13,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -357,6 +357,7 @@ const sampleIndex = (numbers) => `<?xml version="1.0" encoding="utf-8"?>\n<nzb x
   + numbers.map((number) => `<segment bytes="${parts.get(`<sample-${number}>`)[1].length}" number="${number}">sample-${number}</segment>`).join("")
   + `</segments></file></nzb>\n`;
 const articleGates = new Map();
+const sampleFailure = { fault: undefined, log: [], hooks: [] };
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -555,6 +556,12 @@ async function articles(request) {
   }
   for (const id of ids) calls.push([id, server]);
   for (const id of ids) await articleGates.get(id)?.();
+  if (ids.some((id) => id.startsWith("<sample-"))) {
+    const fault = sampleFailure.fault?.(ids, server);
+    for (const id of ids) sampleFailure.log.push({ article: id, server, outcome: fault ?? (parts.has(id) ? "ok" : "missing") });
+    if (fault === "dropped") throw new Error("fixture connection reset");
+    if (fault) return new Response("Article batch unavailable", { status: 502 });
+  }
   const pauseBoundary = ids.find((id) => id === "<direct-pause-second.zip>" || id === "<direct-pause-tail>");
   if (pauseBoundary) {
     const bucket = await mf.getR2Bucket("STAGING", "control");
@@ -758,6 +765,11 @@ const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "sample-failure.example.net") {
+    const { event, id, failure } = JSON.parse(await request.text());
+    sampleFailure.hooks.push({ event, id, failure: failure ?? null });
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "sample-resume.example.net") {
     return Response.json({ action: await sampleResumeEvent(url.pathname.slice(1), await request.json()) });
   }
@@ -1713,7 +1725,7 @@ export class Egress extends BaseEgress {
   },
   ...await modules(egress, "entry.mjs"),
 ];
-const mf = new Miniflare(convertV4MiniflareOptions({
+const miniflareOptions = convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
     dashboardAssetBindingFailed ||= message.includes("Dashboard asset binding failed");
@@ -1813,7 +1825,8 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     },
     signingKeyService,
   ],
-}));
+});
+const mf = new Miniflare(miniflareOptions);
 
 function request(path, { assertion = validAssertion, ...options } = {}) {
   const headers = new Headers(options.headers);
@@ -2755,6 +2768,319 @@ async function sampleResumeSmoke(db, bucket, staging, runSweep) {
   if (process.env.SAMPLE_RESUME_RECORD) return;
   const failed = [...rows, settled, ...rejected].filter((row) => row.problems.length);
   assert.deepEqual(failed.map(({ label, job, point, problems }) => ({ label: label ?? job.label, point, problems })), []);
+}
+
+async function sampleFailureSmoke() {
+  const path = shard === "sample-failure-manual" ? "manual" : "app";
+  const manual = path === "manual";
+  const connect = async () => {
+    const control = await mf.getWorker("control");
+    return {
+      db: await mf.getD1Database("DB", "control"), bucket: await mf.getR2Bucket("COMPLETED", "control"),
+      staging: await mf.getR2Bucket("STAGING", "control"), sweep: (time) => control.scheduled({ scheduledTime: new Date(time) }),
+    };
+  };
+  let live = await connect();
+  const settings = { ...await fixtureSettings(), reject_duplicates: false, webhooks: [{
+    name: "sample", url: "https://sample-failure.example.net/hook", events: ["completed", "failed"],
+    secret: randomBytes(32).toString("base64url"),
+  }] };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  let client = sampleClient(live.bucket, manual, settings);
+  const expected = client.sha256(sampleFile);
+  const numbers = Array.from({ length: sampleSegments }, (_, i) => i + 1);
+  const nzb = sampleIndex(numbers);
+  const size = (article) => {
+    const number = Number(/^<sample-(\d+)>$/.exec(article)[1]);
+    return Math.min(sampleSegmentBytes, sampleFile.length - (number - 1) * sampleSegmentBytes);
+  };
+  const policies = (await api("/api/settings")).servers.map(({ host, policy }) => ({ host, article_attempts: policy.article_attempts }));
+  const stepTries = 4;
+  const bound = stepTries * policies.reduce((sum, { article_attempts }) => sum + article_attempts, 0);
+
+  const call = async (params) => {
+    const response = manual
+      ? await request(`/fixture/downloads/api?${new URLSearchParams(params)}`, { method: "POST", headers: { "X-API-Key": key } })
+      : await request(`/api?${new URLSearchParams({ ...params, apikey: key, output: "json" })}`);
+    return { request: { path: manual ? "/fixture/downloads/api" : "/api", ...params }, status: response.status, body: await response.json() };
+  };
+  const owned = async (store, id) => (await store.list()).objects.filter(({ key }) => key.includes(id))
+    .map(({ key, size }) => ({ key: key.replaceAll(id, "<id>"), size }));
+  const row = (id) => live.db.prepare(`SELECT state, phase, attempt, failure, finished IS NOT NULL AS finished, cleanup, running,
+    output FROM jobs WHERE id = ?`).bind(id).first();
+  const snapshot = async (id) => {
+    const status = await client.view(id);
+    const job = await row(id);
+    let picked;
+    try {
+      picked = await client.pickup(status);
+    } catch (error) {
+      picked = { error: error.message };
+    }
+    const mask = (value) => JSON.parse(JSON.stringify(value ?? null).replaceAll(id, "<id>"));
+    return {
+      status: mask(status), job: mask(job), pickup: mask(picked),
+      destination: await owned(live.bucket, id), staging: await owned(live.staging, id),
+      hooks: sampleFailure.hooks.filter((hook) => hook.id === id).map(({ event, failure }) => ({ event, failure })),
+    };
+  };
+  const account = (from, to) => {
+    const log = sampleFailure.log.slice(from, to).filter(({ article }) => /^<sample-\d+>$/.test(article));
+    const reads = new Map();
+    const outcomes = {};
+    const delivered = new Set();
+    let bytes = 0;
+    let reread = 0;
+    for (const { article, outcome } of log) {
+      reads.set(article, (reads.get(article) ?? 0) + 1);
+      outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+      if (outcome !== "ok") continue;
+      bytes += size(article);
+      if (delivered.has(article)) reread += size(article);
+      delivered.add(article);
+    }
+    return { reads: log.length, retries: log.length - reads.size, outcomes, bytes, reread_bytes: reread,
+      max_reads_per_article: Math.max(0, ...reads.values()) };
+  };
+  const finish = async (id, attempt) => {
+    const history = [];
+    const cron = setInterval(() => live.sweep(Date.now()).catch(() => {}), 5_000);
+    try {
+      await until(async () => {
+        const status = await client.view(id);
+        if (JSON.stringify(status) !== JSON.stringify(history.at(-1))) history.push(status);
+        const job = await row(id);
+        return job.attempt >= attempt && job.finished && !job.cleanup && status?.section === "history";
+      });
+    } catch (error) {
+      history.push({ section: "hung", error: error.message });
+    } finally {
+      clearInterval(cron);
+    }
+    return history;
+  };
+  const whole = (state) => client.complete(state.status) && state.pickup?.length === 1 && state.pickup[0].sha256 === expected
+    && state.pickup[0].bytes === sampleFile.length && state.destination.filter(({ key }) => key.startsWith("tv/")).length === 1;
+  const stopped = (state) => !client.complete(state.status) && state.status?.section === "history" && !!state.status.failure
+    && state.pickup === null && !state.destination.some(({ key }) => key.startsWith("tv/"));
+  const eventually = async (get) => {
+    try {
+      return await until(get);
+    } catch {
+      return false;
+    }
+  };
+  const cases = [];
+  const submitted = async (label, fault, name = `Failure sample ${path} ${label}`) => {
+    sampleFailure.fault = fault;
+    const from = sampleFailure.log.length;
+    const sent = await client.submit(nzb, name);
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    const { attempt } = await row(sent.id);
+    const history = await finish(sent.id, attempt);
+    const entry = { label, id: sent.id, name, from, request: sent.request, status_history: history, result: await snapshot(sent.id),
+      upstream: account(from), actions: [], problems: [] };
+    entry.to = sampleFailure.log.length;
+    if (entry.result.job?.attempt !== attempt) entry.problems.push(`the job retried itself: attempt ${attempt} became ${entry.result.job?.attempt}`);
+    cases.push(entry);
+    return entry;
+  };
+  const act = async (entry, label, params, fault) => {
+    sampleFailure.fault = fault;
+    const from = sampleFailure.log.length;
+    const before = await row(entry.id);
+    const response = await call({ ...params, value: entry.id });
+    const after = await row(entry.id);
+    const history = before && after && after.attempt > before.attempt ? await finish(entry.id, after.attempt) : [];
+    if (!history.length && after) await eventually(async () => !(await row(entry.id))?.cleanup);
+    if (params.name === "delete") await eventually(async () => (await owned(live.staging, entry.id)).length === 0);
+    const action = { label, request: response.request, status: response.status, response: response.body, status_history: history,
+      result: await snapshot(entry.id), upstream: account(from) };
+    entry.actions.push(action);
+    entry.to = sampleFailure.log.length;
+    return action;
+  };
+  const bounded = (entry, upstream) => {
+    if (upstream.max_reads_per_article > bound) {
+      entry.problems.push(`runaway retries: ${upstream.max_reads_per_article} reads of one article, bound ${bound} per attempt`);
+    }
+  };
+
+  const outageMs = 2_000;
+  let outage;
+  let drops = 0;
+  const temporary = await submitted("temporary outage", (ids) => {
+    outage ??= ids.includes("<sample-5>") ? { started: Date.now(), last: 0 } : undefined;
+    if (!outage || Date.now() - outage.started >= outageMs) return undefined;
+    outage.last = Date.now() - outage.started;
+    drops += 1;
+    return drops % 2 ? "refused" : "dropped";
+  });
+  temporary.outage = { ms: outageMs, last_failure_ms: outage?.last ?? null, mode: "both providers fail every sample batch; refused is HTTP 502 from the articles Worker, dropped is a reset connection" };
+  if (!whole(temporary.result)) temporary.problems.push("did not finish as one whole file");
+  if (!temporary.upstream.outcomes.refused) temporary.problems.push("the outage never hit the job");
+  if (temporary.result.hooks.length !== 1) temporary.problems.push(`${temporary.result.hooks.length} completion notices`);
+  bounded(temporary, temporary.upstream);
+
+  const firstPickup = temporary.result.pickup;
+  const ackFrom = sampleFailure.log.length;
+  const again = await snapshot(temporary.id);
+  const location = (await client.view(temporary.id)).location;
+  const ack = await call({ mode: "history", name: "delete", value: temporary.id, del_files: 0 });
+  const retried = await call({ mode: "history", name: "delete", value: temporary.id, del_files: 0 });
+  const reread = await Promise.all((await live.bucket.list({ prefix: `${location.slice(client.completedRoot.length)}/` })).objects
+    .map(async ({ key }) => ({ key: key.replaceAll(temporary.id, "<id>"),
+      sha256: client.sha256(Buffer.from(await (await live.bucket.get(key)).arrayBuffer())) })));
+  const lostAck = {
+    first_pickup: firstPickup, pickup_after_lost_ack: again.pickup, status_after_lost_ack: again.status,
+    ack: { status: ack.status, response: ack.body }, ack_retry: { status: retried.status, response: retried.body },
+    after_ack: await snapshot(temporary.id), reread_at_location: reread, upstream: account(ackFrom),
+  };
+  lostAck.problems = [];
+  if (JSON.stringify(again.pickup) !== JSON.stringify(firstPickup)) lostAck.problems.push("second pickup differs");
+  if (ack.status !== 200 || retried.status !== 200) lostAck.problems.push("acknowledgment or its retry was refused");
+  if (lostAck.upstream.reads) lostAck.problems.push("pickup or acknowledgment read upstream");
+  if (reread.length !== 1 || reread[0].sha256 !== expected) lostAck.problems.push("the file left its reported location after the acknowledgment");
+  temporary.lost_ack = lostAck;
+
+  const longOutage = { failing: true };
+  const persistent = await submitted("outage beyond the retry bound", () => longOutage.failing ? "refused" : undefined);
+  if (!stopped(persistent.result)) persistent.problems.push("an outage beyond the retry bound did not stop with a reason");
+  bounded(persistent, persistent.upstream);
+  longOutage.failing = false;
+  const recovered = await act(persistent, "retry after the provider recovers", { mode: "retry" });
+  if (!whole(recovered.result)) persistent.problems.push("retry after recovery did not finish one whole file");
+
+  const missing = "<sample-7>";
+  const gone = parts.get(missing);
+  parts.delete(missing);
+  const lost = await submitted("permanently missing part", undefined);
+  if (!stopped(lost.result)) lost.problems.push("a missing part did not stop with a reason and no file");
+  bounded(lost, lost.upstream);
+  const retryMissing = await act(lost, "retry while the part is still missing", { mode: "retry" });
+  if (!stopped(retryMissing.result)) lost.problems.push("retry with the part still missing did not stop with a reason");
+  if (retryMissing.result.status?.failure !== lost.result.status?.failure) lost.problems.push("retry changed the failure reason");
+  bounded(lost, retryMissing.upstream);
+  parts.set(missing, gone);
+  const retryFound = await act(lost, "retry after the part is available", { mode: "retry" });
+  if (!whole(retryFound.result)) lost.problems.push("retry with the part available did not finish one whole file");
+
+  parts.delete(missing);
+  const cancelled = await submitted("missing part then cancel", undefined);
+  if (!stopped(cancelled.result)) cancelled.problems.push("a missing part did not stop with a reason and no file");
+  parts.set(missing, gone);
+  const cancel = await act(cancelled, "cancel (delete history and files)", { mode: "history", name: "delete", del_files: 1 });
+  if (cancel.result.status !== null || cancel.result.destination.length || cancel.result.staging.length) {
+    cancelled.problems.push("cancel left a history row, files or staged objects");
+  }
+  const retryCancelled = await act(cancelled, "retry after cancel", { mode: "retry" });
+  if (retryCancelled.status === 200 || retryCancelled.upstream.reads) cancelled.problems.push("a cancelled job could be retried");
+
+  for (const [label, point] of [
+    ["duplicate completion record", { signature: "prepare and publish standalone files | step end", occurrence: 1, when: "after" }],
+    ["duplicate completion notice", null],
+  ]) {
+    const name = `Resume sample ${path} ${label}`;
+    sampleResume.plans.set(name, { point });
+    const entry = await submitted(label, undefined, name);
+    if (!point) {
+      const queue = await mf.getDurableObjectNamespace("QUEUE", "control");
+      const settle = await queue.get(queue.idFromName("queue")).fetch("https://queue.internal/commands", {
+        method: "POST", body: JSON.stringify({ action: "settle", id: entry.id }),
+      });
+      entry.duplicate = { delivered: "a second Settle command to the queue coordinator after the job finished", status: settle.status };
+      await live.sweep(Date.now());
+      await eventually(async () => !(await row(entry.id)).cleanup);
+      entry.result = await snapshot(entry.id);
+    } else {
+      const trace = sampleResume.traces.get(entry.id);
+      entry.duplicate = { delivered: "the Workflow replays the publish step after it recorded completion", cut: trace?.cut?.at ?? null };
+      if (!trace?.cut) entry.problems.push("the publish step was never replayed");
+    }
+    const rows = await live.db.prepare("SELECT count(*) AS n FROM jobs WHERE name = ?").bind(name).first("n");
+    entry.history_rows = rows;
+    if (!whole(entry.result)) entry.problems.push("did not finish as one whole file");
+    if (entry.upstream.reads !== sampleSegments || entry.upstream.reread_bytes) entry.problems.push("read upstream more than once");
+    if (rows !== 1) entry.problems.push(`${rows} jobs for one submission`);
+    if (entry.result.hooks.length !== 1) entry.problems.push(`${entry.result.hooks.length} completion notices`);
+  }
+
+  for (const entry of cases) entry.total = account(entry.from, entry.to);
+  const settledState = async () => {
+    const jobs = (await live.db.prepare(`SELECT id, state, phase, attempt, failure, finished IS NOT NULL AS finished, cleanup, running
+      FROM jobs ORDER BY sequence`).all()).results;
+    const files = await Promise.all((await live.bucket.list()).objects.map(async ({ key, size }) => ({
+      key, size, sha256: client.sha256(Buffer.from(await (await live.bucket.get(key)).arrayBuffer())),
+    })));
+    const dashboard = await api("/fixture/downloads/api/jobs");
+    return {
+      queue: dashboard.queue.map(({ id, state }) => ({ id, state })),
+      history: dashboard.history.map(({ id, state, failure }) => ({ id, state, failure: failure ?? "" })),
+      jobs, completed: files, staging: (await live.staging.list()).objects.map(({ key, size }) => ({ key, size })),
+    };
+  };
+  const before = await settledState();
+  const restartFrom = sampleFailure.log.length;
+  const hooksBefore = sampleFailure.hooks.length;
+  await mf.setOptions(miniflareOptions);
+  live = await connect();
+  client = sampleClient(live.bucket, manual, settings);
+  await live.sweep(Date.now());
+  await live.sweep(Date.now() + 60_000);
+  await setTimeout(2_000);
+  const after = await settledState();
+  const restart = {
+    model: "Miniflare#setOptions restarts workerd with the same local storage, then two cron sweeps run",
+    before, after, upstream: account(restartFrom), new_notices: sampleFailure.hooks.length - hooksBefore,
+    problems: [],
+  };
+  if (!before.jobs.length) restart.problems.push("no jobs before the restart");
+  if (JSON.stringify(before) !== JSON.stringify(after)) restart.problems.push("the final directory or the queue changed across the restart");
+  if (restart.upstream.reads) restart.problems.push("the restart read upstream");
+  if (restart.new_notices) restart.problems.push("the restart sent completion notices again");
+
+  const notices = { counts: [], problems: [] };
+  for (const entry of cases) {
+    const outcomes = new Map([entry.result, ...entry.actions.map(({ result }) => result)]
+      .flatMap(({ job }) => job ? [[job.attempt, job.state]] : []));
+    const sent = sampleFailure.hooks.filter((hook) => hook.id === entry.id).map(({ event }) => event);
+    const count = (state, event) => [[...outcomes.values()].filter((value) => value === state).length,
+      sent.filter((value) => value === event).length];
+    const [completed, failed] = [count("completed", "download.completed"), count("failed", "download.failed")];
+    notices.counts.push({ label: entry.label, expected: { completed: completed[0], failed: failed[0] }, sent: { completed: completed[1], failed: failed[1] } });
+    if (completed[0] !== completed[1] || failed[0] !== failed[1]) notices.problems.push(`${entry.label}: notices do not match finished attempts`);
+  }
+
+  const evidence = {
+    path, input: { nzb, file: "known.bin", bytes: sampleFile.length, sha256: expected, missing_part: missing },
+    retry_bound: { per_article_per_job_attempt: bound, step_tries: stepTries, providers: policies,
+      source: "runtime.rs run_step (1 try + 3 Workflow retries); download.rs retry_batch (article_attempts per provider)" },
+    cases, restart, notices,
+  };
+  if (process.env.SAMPLE_PROOF_DIR) {
+    const dir = `${process.env.SAMPLE_PROOF_DIR}/failure-${path}`;
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/evidence.json`, `${JSON.stringify(evidence, null, 2)}\n`);
+    await writeFile(`${dir}/known.nzb`, nzb);
+  }
+  for (const entry of cases) {
+    console.log(path, entry.label, entry.result.status?.status ?? entry.result.status?.section, entry.result.status?.failure ?? "",
+      `reads ${entry.upstream.reads}`, `retries ${entry.upstream.retries}`, `max/article ${entry.upstream.max_reads_per_article}`,
+      `reread ${entry.upstream.reread_bytes}`, `total reads ${entry.total.reads} bytes ${entry.total.bytes} reread ${entry.total.reread_bytes}`,
+      entry.problems.join("; ") || "ok");
+    for (const action of entry.actions) {
+      console.log(path, " ", action.label, action.status, action.result.status?.status ?? "no history row", action.result.status?.failure ?? "",
+        `reads ${action.upstream.reads}`, `reread ${action.upstream.reread_bytes}`);
+    }
+  }
+  console.log(path, "lost acknowledgment", `ack ${lostAck.ack.status}`, `retry ${lostAck.ack_retry.status}`,
+    `reads ${lostAck.upstream.reads}`, lostAck.problems.join("; ") || "ok");
+  console.log(path, "notices", JSON.stringify(notices.counts.map(({ sent }) => sent)), notices.problems.join("; ") || "ok");
+  console.log(path, "restart", `jobs ${after.jobs.length}`, `files ${after.completed.length}`, `reads ${restart.upstream.reads}`,
+    restart.problems.join("; ") || "ok");
+  if (process.env.SAMPLE_FAILURE_RECORD) return;
+  const failed = [...cases, lostAck, restart, notices].filter(({ problems }) => problems.length);
+  assert.deepEqual(failed.map(({ label, problems }) => ({ label: label ?? "", problems })), []);
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
@@ -6681,6 +7007,7 @@ try {
   if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
   if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
   if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
+  if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
