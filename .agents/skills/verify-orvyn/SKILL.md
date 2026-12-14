@@ -50,6 +50,16 @@ done
 
 Each run submits the same 20-segment NZB on a fresh instance, as the dashboard does under the base path or as a client does at `/api`. While the last article is held, the job must stay in the queue with nothing under `tv/`. The client picks up only a `Completed` history row and must read the original bytes at the reported location. The same NZB without segment 2 must fail by default and return 422 when incomplete NZBs are refused. Each run writes `evidence.json`, the NZBs and the delivered file under `$proof/manual` or `$proof/app`.
 
+## Resume after an interruption
+
+```bash
+for run in sample-resume-manual sample-resume-app; do
+  SAMPLE_PROOF_DIR="$PWD/$proof" bash ops/workerd-smoke.sh --built "$run" | tee "$proof/$run.log"
+done
+```
+
+Each run downloads the known file once without interruption and lists every D1, R2 and queue write the job made. It then submits the file again for each write and step boundary. The job stops for good just before or just after that point, and the Workflow replays the step. Every replay must deliver one file with the original digest and reread no bytes that a valid download checkpoint covered. A lost queue message must still complete. After the final commit, a sweep and the same NZB sent again must read nothing upstream. A corrupt checkpoint or a staged file changed after its checkpoint must fail the job. A changed NZB or changed articles must never splice two sources. Each run writes `evidence.json` under `$proof/resume-manual` or `$proof/resume-app`. The file lists the restart result, digest, upstream reads, reread bytes, queue state and pickup for every point.
+
 ## Evidence
 
 Keep the printed directory with the checkout revision, bundle hashes and both logs. Report each path, action, readback and destination check. Keep headers and payloads out of proof. To verify network isolation, record interfaces in a loopback-only namespace or trace connections. The npm flag only controls package fetching.
