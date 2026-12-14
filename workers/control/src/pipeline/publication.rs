@@ -785,6 +785,12 @@ async fn publish_standalone_r2(
     let results = stream::iter(artifacts)
         .map(|file| async {
             let staged = context.open_from(&staging, file).await?;
+            if let Some(bound) = &file.crcs {
+                let object = context.store.0.head(staged.key()).await?;
+                if !object.is_some_and(|object| object.etag() == bound.etag) {
+                    return Err(error("staged file changed after its download checkpoint"));
+                }
+            }
             let key = format!("{root}/{}", file.name);
             destination
                 .publish_ranges(&context.store, &staged, &key, &context.cancel, &journal)

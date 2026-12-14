@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -345,6 +345,19 @@ for (const [stem, member] of directPauseMembers) {
 }
 parts.set("<direct-pause-tail>", ["tail.txt", empty]);
 parts.set("<nested-leaf>", ["leaf.txt", empty]);
+const sampleSegments = 20;
+const sampleSegmentBytes = 65_536;
+const sampleFile = Buffer.from(Array.from({ length: 19 * sampleSegmentBytes + 12_345 }, (_, i) => (i * 131 + (i >> 9)) % 251));
+for (let number = 1; number <= sampleSegments; number += 1) {
+  const offset = (number - 1) * sampleSegmentBytes;
+  parts.set(`<sample-${number}>`, ["known.bin", sampleFile.subarray(offset, offset + sampleSegmentBytes), offset, sampleFile.length]);
+}
+const sampleIndex = (numbers) => `<?xml version="1.0" encoding="utf-8"?>\n<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">`
+  + `<file poster="fixture" date="1" subject='Known file [1/1] - "known.bin" yEnc (1/20)'><groups><group>alt.test</group></groups><segments>`
+  + numbers.map((number) => `<segment bytes="${parts.get(`<sample-${number}>`)[1].length}" number="${number}">sample-${number}</segment>`).join("")
+  + `</segments></file></nzb>\n`;
+const articleGates = new Map();
+const sampleFailure = { fault: undefined, log: [], hooks: [] };
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -542,6 +555,13 @@ async function articles(request) {
     return new Response(body, { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
+  for (const id of ids) await articleGates.get(id)?.();
+  if (ids.some((id) => id.startsWith("<sample-"))) {
+    const fault = sampleFailure.fault?.(ids, server);
+    for (const id of ids) sampleFailure.log.push({ article: id, server, outcome: fault ?? (parts.has(id) ? "ok" : "missing") });
+    if (fault === "dropped") throw new Error("fixture connection reset");
+    if (fault) return new Response("Article batch unavailable", { status: 502 });
+  }
   const pauseBoundary = ids.find((id) => id === "<direct-pause-second.zip>" || id === "<direct-pause-tail>");
   if (pauseBoundary) {
     const bucket = await mf.getR2Bucket("STAGING", "control");
@@ -745,6 +765,14 @@ const egressProbes = [];
 let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
+  if (url.hostname === "sample-failure.example.net") {
+    const { event, id, failure } = JSON.parse(await request.text());
+    sampleFailure.hooks.push({ event, id, failure: failure ?? null });
+    return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "sample-resume.example.net") {
+    return Response.json({ action: await sampleResumeEvent(url.pathname.slice(1), await request.json()) });
+  }
   if (url.hostname === "publication-journal-proof.example.net") {
     const id = url.pathname.slice(1);
     const proofs = publicationJournalProofs.get(id) ?? [];
@@ -1129,6 +1157,7 @@ const retryEntry = `import Control, { QueueCoordinator as Coordinator, Dictionar
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
 import { publicationJournalFixture } from "./tests/publication-journal-fixture.mjs";
 import { publishClaimFixture } from "./tests/publish-claim-fixture.mjs";
+import { sampleResumeFixture, sampleResumeName } from "./tests/sample-resume-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
@@ -1408,6 +1437,10 @@ export class DownloadPipeline extends Pipeline {
         }));
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
+    if (sampleResumeName.test(jobName)) {
+      const fixture = sampleResumeFixture(this.env, event.payload, jobName);
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
     if (catalogMode) {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
@@ -1644,6 +1677,8 @@ const controlModules = [
     contents: await read(root, "tests/publication-journal-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/publish-claim-fixture.mjs", root)),
     contents: await read(root, "tests/publish-claim-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/sample-resume-fixture.mjs", root)),
+    contents: await read(root, "tests/sample-resume-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/sfv-manifest-fixture.mjs", root)),
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/extracted-scopes-fixture.mjs", root)),
@@ -1690,7 +1725,7 @@ export class Egress extends BaseEgress {
   },
   ...await modules(egress, "entry.mjs"),
 ];
-const mf = new Miniflare(convertV4MiniflareOptions({
+const miniflareOptions = convertV4MiniflareOptions({
   handleStructuredLogs({ message }) {
     secretLogged ||= logCanaries.some((secret) => message.includes(secret));
     dashboardAssetBindingFailed ||= message.includes("Dashboard asset binding failed");
@@ -1790,7 +1825,8 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     },
     signingKeyService,
   ],
-}));
+});
+const mf = new Miniflare(miniflareOptions);
 
 function request(path, { assertion = validAssertion, ...options } = {}) {
   const headers = new Headers(options.headers);
@@ -2323,6 +2359,728 @@ async function clientSmoke(bucket) {
     await checkDownloads();
     console.log(path, "restore", id, job.storage, "unchanged ETag");
   }
+}
+
+function sampleClient(bucket, manual, settings) {
+  const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+  const completedRoot = `${settings.completed_path}/`;
+  const submit = async (nzb, name) => {
+    const form = new FormData();
+    form.set("name", new File([nzb], `${name}.nzb`, { type: "application/x-nzb" }));
+    if (manual) {
+      form.set("password", "");
+      form.set("nzbname", "");
+    }
+    const upload = new Request("https://fixture/", { method: "POST", body: form });
+    const query = new URLSearchParams(manual
+      ? { cat: "tv", priority: "", pp: "", mode: "addfile" }
+      : { mode: "addfile", cat: "tv", priority: "-100", apikey: key, output: "json" });
+    const path = `${manual ? "/fixture/downloads/api" : "/api"}?${query}`;
+    const response = await request(path, {
+      method: "POST", body: await upload.arrayBuffer(),
+      headers: { "Content-Type": upload.headers.get("content-type"), ...(manual ? { "X-API-Key": key } : {}) },
+    });
+    const body = await response.json();
+    return { request: { method: "POST", path: path.replace(key, "<key>"), file: `${name}.nzb`, nzb_sha256: sha256(nzb) },
+      status: response.status, body, id: response.status === 200 ? body.nzo_ids?.[0] : undefined };
+  };
+  const view = async (id) => {
+    if (manual) {
+      const jobs = await api("/fixture/downloads/api/jobs");
+      const queued = jobs.queue.find((job) => job.id === id);
+      const job = queued ?? jobs.history.find((job) => job.id === id);
+      return job && { section: queued ? "queue" : "history", status: job.state, phase: job.phase,
+        done_bytes: job.done_bytes, location: job.output ?? "", attempt: job.attempt, failure: job.failure ?? "" };
+    }
+    const [slot] = (await arr("queue", { nzo_ids: id })).queue.slots;
+    if (slot) return { section: "queue", status: slot.status, phase: slot.status, location: "" };
+    const [row] = (await arr("history", { nzo_ids: id })).history.slots;
+    return row && { section: "history", status: row.status, phase: row.action_line, location: row.storage, failure: row.fail_message };
+  };
+  const complete = (job) => job?.section === "history" && job.status === (manual ? "completed" : "Completed");
+  const pickup = async (job) => {
+    if (!complete(job)) return null;
+    assert.ok(job.location.startsWith(completedRoot), job.location);
+    const { objects } = await bucket.list({ prefix: `${job.location.slice(completedRoot.length)}/` });
+    return Promise.all(objects.map(async ({ key }) => {
+      const data = Buffer.from(await (await bucket.get(key)).arrayBuffer());
+      return { location: `${completedRoot}${key}`, bytes: data.length, sha256: sha256(data) };
+    }));
+  };
+  const follow = async (id, history) => {
+    const record = async () => {
+      const job = await view(id);
+      const line = JSON.stringify(job);
+      if (line !== JSON.stringify(history.at(-1))) history.push(job);
+      return job;
+    };
+    return until(async () => {
+      const job = await record();
+      return job?.section === "history" && job;
+    });
+  };
+  return { sha256, completedRoot, submit, view, complete, pickup, follow };
+}
+
+async function sampleSmoke(bucket, staging) {
+  const manual = shard === "sample-manual";
+  const settings = await fixtureSettings();
+  const { sha256, completedRoot, submit, view, complete, pickup, follow } = sampleClient(bucket, manual, settings);
+  const visible = async () => (await bucket.list({ prefix: "tv/" })).objects.map(({ key }) => key);
+
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  articleGates.set(`<sample-${sampleSegments}>`, () => {
+    reached.resolve();
+    return release.promise;
+  });
+  const nzb = sampleIndex(Array.from({ length: sampleSegments }, (_, i) => i + 1));
+  const sent = await submit(nzb, "Known file");
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const { id } = sent;
+  const history = [];
+  await reached.promise;
+  const held = await view(id);
+  history.push(held);
+  assert.equal(held.section, "queue");
+  const partial = {
+    status: held, requested: calls.filter(([article]) => article.startsWith("<sample-")).length,
+    pickup: await pickup(held), destination: await visible(),
+    staging: (await staging.list()).objects.map(({ key, size }) => ({ key, size })),
+  };
+  assert.equal(partial.pickup, null, "client picked up an unfinished job");
+  assert.deepEqual(partial.destination, [], "unfinished output is visible at the destination");
+  release.resolve();
+  const job = await follow(id, history);
+  assert.ok(complete(job), JSON.stringify(job));
+  const picked = await pickup(job);
+  assert.deepEqual(picked.map(({ bytes, sha256 }) => [bytes, sha256]), [[sampleFile.length, sha256(sampleFile)]]);
+  assert.equal(picked[0].location, `${job.location}/known.bin`);
+
+  const sampleCalls = calls.filter(([article]) => article.startsWith("<sample-"));
+  const ranges = sampleCalls.map(([article, server]) => {
+    const [, data, start] = parts.get(article);
+    return { article, server: settings.servers[server]?.host ?? server, start, end: start + data.length };
+  });
+  const upstreamBytes = ranges.reduce((total, { start, end }) => total + end - start, 0);
+  const retries = sampleCalls.length - new Set(sampleCalls.map(([article]) => article)).size;
+  assert.deepEqual(ranges.map(({ start, end }) => [start, end]).sort((a, b) => a[0] - b[0]), Array.from({ length: sampleSegments },
+    (_, i) => [i * sampleSegmentBytes, Math.min((i + 1) * sampleSegmentBytes, sampleFile.length)]));
+  assert.equal(upstreamBytes, sampleFile.length);
+  assert.equal(retries, 0);
+  const audit = await api(`/api/audit/${id}`);
+
+  const gapNzb = sampleIndex(Array.from({ length: sampleSegments }, (_, i) => i + 1).filter((number) => number !== 2));
+  const gap = await submit(gapNzb, "Known file incomplete");
+  const gapHistory = [];
+  const gapJob = gap.id && await follow(gap.id, gapHistory);
+  assert.ok(!complete(gapJob), `incomplete submission reported success: ${JSON.stringify(gapJob)}`);
+  assert.equal(await pickup(gapJob), null);
+  assert.deepEqual(await visible(), [picked[0].location.slice(completedRoot.length)]);
+
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, allow_incomplete_nzb: false }) });
+  const strict = await submit(gapNzb, "Known file incomplete strict");
+  assert.equal(strict.status, 422, JSON.stringify(strict.body));
+  assert.deepEqual(await visible(), [picked[0].location.slice(completedRoot.length)]);
+
+  const evidence = {
+    path: manual ? "manual" : "app",
+    input: { nzb, file: "known.bin", bytes: sampleFile.length, sha256: sha256(sampleFile) },
+    request: sent.request, response: sent.body, partial, status_history: history, audit,
+    upstream: { ranges, bytes: upstreamBytes, retries, attempt: job.attempt ?? null },
+    pickup: picked,
+    incomplete: {
+      default: { request: gap.request, status: gap.status, response: gap.body, status_history: gapHistory, pickup: null },
+      strict: { request: strict.request, status: strict.status, response: strict.body },
+    },
+  };
+  if (process.env.SAMPLE_PROOF_DIR) {
+    const dir = `${process.env.SAMPLE_PROOF_DIR}/${evidence.path}`;
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/evidence.json`, `${JSON.stringify(evidence, null, 2)}\n`);
+    await writeFile(`${dir}/known.nzb`, nzb);
+    await writeFile(`${dir}/incomplete.nzb`, gapNzb);
+    await writeFile(`${dir}/known.bin`, Buffer.from(await (await bucket.get(picked[0].location.slice(completedRoot.length))).arrayBuffer()));
+  }
+  console.log(evidence.path, "sample", id, job.location, picked[0].sha256, `upstream ${upstreamBytes} bytes`, `retries ${retries}`);
+  console.log(evidence.path, "incomplete", gap.status, gapJob?.status ?? "rejected", gapJob?.failure ?? gap.body.error ?? "", "strict", strict.status);
+}
+
+const sampleResume = { plans: new Map(), traces: new Map() };
+const sampleSignature = (id, name, event) => event.type === "op"
+  ? `${event.step} | ${event.kind} | ${String(event.detail).replaceAll(id, "<id>").replaceAll(name, "<name>")}`
+  : `${event.step} | step ${event.phase}`;
+async function sampleResumeEvent(id, { name, ...event }) {
+  let trace = sampleResume.traces.get(id);
+  if (!trace) sampleResume.traces.set(id, trace = { name, events: [], seen: new Map(), decided: null, cut: null });
+  const plan = sampleResume.plans.get(name) ?? {};
+  if (event.type === "cut") {
+    trace.events.push(event);
+    trace.cut = { at: event.at, ...await plan.onCut?.(id, event) };
+    return "pass";
+  }
+  const signature = sampleSignature(id, name, event);
+  const occurrence = (trace.seen.get(signature) ?? 0) + 1;
+  trace.seen.set(signature, occurrence);
+  trace.events.push({ ...event, signature, occurrence });
+  const point = plan.point;
+  if (trace.decided || point?.signature !== signature || point.occurrence !== occurrence) return "pass";
+  trace.decided = point.when;
+  return point.when;
+}
+
+async function sampleResumeSmoke(db, bucket, staging, runSweep) {
+  const path = shard === "sample-resume-manual" ? "manual" : "app";
+  const settings = { ...await fixtureSettings(), reject_duplicates: false };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const { sha256, submit, view, complete, pickup, follow } = sampleClient(bucket, path === "manual", settings);
+  const expected = sha256(sampleFile);
+  const numbers = Array.from({ length: sampleSegments }, (_, i) => i + 1);
+  const nzb = sampleIndex(numbers);
+  const original = new Map(numbers.map((number) => [number, parts.get(`<sample-${number}>`)]));
+  const changedFile = Buffer.from(sampleFile.map((byte) => byte ^ 0x5a));
+  const changed = (number) => {
+    const [name, data, offset, size] = original.get(number);
+    return [name, changedFile.subarray(offset, offset + data.length), offset, size];
+  };
+  for (const number of numbers) parts.set(`<sample-changed-${number}>`, changed(number));
+  const changedNzb = nzb.replaceAll(/>sample-(\d+)</g, ">sample-changed-$1<");
+  const range = (article) => {
+    const [, data, start] = parts.get(article);
+    return [start, start + data.length];
+  };
+  const jobFiles = async (prefix) => (await bucket.list({ prefix })).objects.map(({ key }) => key);
+  const destinationFiles = async (prefix) => Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => {
+    const data = Buffer.from(await (await bucket.get(key)).arrayBuffer());
+    return { key: key.slice(prefix.length).replace(/^[^/]*\//, ""), bytes: data.length, sha256: sha256(data) };
+  }));
+  const safe = async (get) => {
+    try {
+      return await get();
+    } catch (error) {
+      return { error: error.message };
+    }
+  };
+  const indexKey = async (id) => (await db.prepare("SELECT grab_index_key FROM jobs WHERE id = ?").bind(id).first("grab_index_key"))
+    ?? `_indexes/${id}.nzb`;
+  const progress = (id) => db.prepare(`SELECT p.attempt, j.attempt AS job_attempt, p.done_bytes, p.complete, p.download_checkpoint
+    FROM job_file_progress p JOIN jobs j ON j.id = p.job_id WHERE p.job_id = ?`).bind(id).first();
+
+  const run = async (label, point, mutate) => {
+    const name = `Resume sample ${path} ${label}`;
+    const prefix = `tv/${name}-`;
+    const start = calls.length;
+    let cutReads;
+    sampleResume.plans.set(name, {
+      point,
+      async onCut(id) {
+        cutReads = calls.length;
+        const job = await view(id);
+        const row = await progress(id);
+        let checkpoint = null;
+        try {
+          checkpoint = row?.download_checkpoint && row.attempt === row.job_attempt ? JSON.parse(row.download_checkpoint) : null;
+        } catch {}
+        const snapshot = {
+          status: job, pickup: await safe(() => pickup(job)), destination: await destinationFiles(prefix),
+          staging: (await staging.list({ prefix: `_staging/${id}-` })).objects.map(({ key, size }) => ({ key, size })),
+          reads: cutReads - start,
+          checkpoint: checkpoint && { done: checkpoint.receipt.done, covered: checkpoint.receipt.cursor.received },
+        };
+        snapshot.mutation = await mutate?.(id, row);
+        return snapshot;
+      },
+    });
+    const sent = await submit(nzb, name);
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    const { id } = sent;
+    const history = [];
+    let job;
+    const cron = setInterval(() => runSweep(Date.now()).catch(() => {}), 5_000);
+    try {
+      job = await follow(id, history);
+    } catch (error) {
+      const { PIPELINE } = await mf.getBindings("control");
+      job = { section: "hung", error: error.message, workflow: await safe(async () => (await (await PIPELINE.get(id)).status()).status) };
+      await safe(async () => (await PIPELINE.get(id)).terminate());
+    } finally {
+      clearInterval(cron);
+    }
+    for (const number of numbers) parts.set(`<sample-${number}>`, original.get(number));
+    const trace = sampleResume.traces.get(id);
+    const picked = await safe(() => pickup(job));
+    const reads = calls.slice(start).filter(([article]) => article.startsWith("<sample-")).map(([article]) => article);
+    const counts = new Map();
+    for (const article of reads) counts.set(article, (counts.get(article) ?? 0) + 1);
+    const bytes = (articles) => articles.reduce((total, article) => {
+      const [from, to] = range(article);
+      return total + to - from;
+    }, 0);
+    const reread = [...counts].flatMap(([article, count]) => Array(count - 1).fill(article));
+    const covered = trace?.cut?.checkpoint?.covered ?? 0;
+    const before = new Set(cutReads === undefined ? [] : calls.slice(start, cutReads).map(([article]) => article));
+    const coveredReread = cutReads === undefined ? [] : calls.slice(cutReads).map(([article]) => article)
+      .filter((article) => article.startsWith("<sample-") && before.has(article) && range(article)[1] <= covered);
+    await until(async () => (await staging.list({ prefix: `_staging/${id}-` })).objects.length === 0 || job.section === "hung");
+    return {
+      label, point: point && `${point.when} ${point.signature} #${point.occurrence}`, id,
+      cut: trace?.cut ?? null,
+      result: { status: job, history, pickup: picked, destination: await jobFiles(prefix),
+        staging: (await staging.list({ prefix: `_staging/${id}-` })).objects.map(({ key }) => key) },
+      upstream: { reads: reads.length, bytes: bytes(reads), retries: reads.length - counts.size, reread_bytes: bytes(reread),
+        covered_reread_bytes: bytes(coveredReread), uncovered_reread_bytes: bytes(reread) - bytes(coveredReread) },
+      events: trace?.events.map(({ signature, occurrence, type, at }) => at ?? `${signature} #${occurrence}`) ?? [],
+    };
+  };
+  const whole = (row) => {
+    const files = row.result.pickup;
+    return complete(row.result.status) && Array.isArray(files) && files.length === 1 && files[0].sha256 === expected
+      && files[0].bytes === sampleFile.length && row.result.destination.length === 1;
+  };
+  const problems = (row) => {
+    const found = [];
+    if (!whole(row)) found.push("final output is not one whole file with the sample digest");
+    if (row.upstream.covered_reread_bytes) found.push(`reread ${row.upstream.covered_reread_bytes} checkpointed bytes`);
+    if (row.result.staging.length) found.push("staging left behind");
+    const cut = row.cut;
+    if (row.point && !cut) found.push("interruption point never reached");
+    const early = cut?.pickup;
+    if (early && (early.error || early.length !== 1 || early[0].sha256 !== expected)) found.push("client saw a partial or wrong file during the interruption");
+    if (cut?.destination?.some((file) => file.sha256 !== expected) || cut?.destination?.length > 1) {
+      found.push("destination held a partial or extra file during the interruption");
+    }
+    return found;
+  };
+
+  const discovery = await run("discovery");
+  assert.deepEqual(problems(discovery), [], JSON.stringify(discovery, null, 2));
+  const trace = sampleResume.traces.get(discovery.id).events;
+  // Outside a step only the Workflow engine's replay of run() would model a
+  // crash, which this harness cannot do. A queue message can still be lost.
+  const replayOnly = trace.filter(({ type, step, kind }) => type === "op" && !step && kind !== "queue");
+  const points = trace.filter((event) => !replayOnly.includes(event)).map(({ type, phase, step, signature, occurrence }) => ({
+    signature, occurrence, when: type === "step" ? (phase === "start" ? "before" : "after") : step ? null : "lose",
+  })).flatMap((point) => point.when ? [point] : [{ ...point, when: "before" }, { ...point, when: "after" }]);
+  console.log(path, "discovery", JSON.stringify(trace.map(({ signature, occurrence }) => `${signature} #${occurrence}`), null, 1));
+  const rows = [];
+  for (const [index, point] of points.entries()) {
+    const row = await run(`p${String(index + 1).padStart(2, "0")}`, point);
+    row.problems = problems(row);
+    rows.push(row);
+    console.log(path, row.label, row.point, row.result.status.status ?? row.result.status.section,
+      `reads ${row.upstream.reads}`, `reread ${row.upstream.reread_bytes}`, row.problems.join("; ") || "ok");
+  }
+
+  const checkpointOp = trace.find((event) => event.type === "op" && /INSERT INTO job_file_progress/.test(event.detail));
+  assert.ok(checkpointOp, "the sample writes a download checkpoint");
+  const at = (when) => ({ signature: checkpointOp.signature, occurrence: checkpointOp.occurrence, when });
+  const swapIndex = async (id) => {
+    const key = await indexKey(id);
+    assert.ok(await staging.head(key), key);
+    await staging.put(key, changedNzb);
+    return `replaced ${key.replaceAll(id, "<id>")}`;
+  };
+  const swapArticles = () => {
+    for (const number of numbers) parts.set(`<sample-${number}>`, changed(number));
+    return "every sample article now serves different bytes";
+  };
+  const corrupt = (edit) => async (id, row) => {
+    await db.prepare("UPDATE job_file_progress SET download_checkpoint = ? WHERE job_id = ?").bind(edit(row.download_checkpoint), id).run();
+    return "rewrote download_checkpoint";
+  };
+  const indexGap = "pipeline.rs Pipeline::index and staging.rs load_index_cached reload the NZB on every step, and the checkpoint is not bound to its digest";
+  const articleGap = "download.rs FileStream and pipeline.rs download_range keep nothing durable about article bytes before the part checkpoint";
+  const negatives = {
+    "changed nzb after checkpoint": [at("after"), swapIndex, { gap: indexGap }],
+    "changed nzb before checkpoint": [at("before"), swapIndex, { gap: indexGap }],
+    "changed articles after checkpoint": [at("after"), swapArticles, { unread: true }],
+    "changed articles before checkpoint": [at("before"), swapArticles, { gap: articleGap }],
+    "corrupt checkpoint json": [at("after"), corrupt((text) => text.slice(0, text.length >> 1)), {}],
+    "corrupt checkpoint receipt": [at("after"), corrupt((text) => {
+      const checkpoint = JSON.parse(text);
+      checkpoint.receipt.cursor.received = Math.floor(checkpoint.receipt.cursor.received / 2);
+      checkpoint.receipt.single_put = { ...checkpoint.receipt.single_put, etag: "0".repeat(32), size: 1 };
+      return JSON.stringify(checkpoint);
+    }), {}],
+    "corrupt staged file": [at("after"), async (id) => {
+      const { objects } = await staging.list({ prefix: `_staging/${id}-` });
+      assert.equal(objects.length, 1);
+      await staging.put(objects[0].key, changedFile);
+      return `rewrote ${objects[0].key.replaceAll(id, "<id>")}`;
+    }, {}],
+  };
+  const sources = new Set([expected, sha256(changedFile)]);
+  const rejected = [];
+  for (const [label, [point, mutate, { gap, unread }]] of Object.entries(negatives)) {
+    const row = await run(label.replaceAll(" ", "-"), point, mutate);
+    const files = Array.isArray(row.result.pickup) ? row.result.pickup : [];
+    row.outcome = complete(row.result.status)
+      ? `reported success with ${files.map(({ sha256 }) => sha256 === expected ? "the original file" : `a different file ${sha256}`).join(", ") || "no file"}`
+      : `not reported as success: ${row.result.status.status ?? row.result.status.section} ${row.result.status.failure ?? row.result.status.error ?? ""}`.trim();
+    row.rejected = !complete(row.result.status) && row.result.destination.length === 0;
+    row.expected = gap ? `known gap: ${gap}` : unread ? "the change is never read, so the original file is delivered" : "rejected";
+    row.problems = [];
+    if (gap) {
+      if (row.result.destination.length > 1 || files.some((file) => !sources.has(file.sha256))) row.problems.push("spliced or partial output");
+    } else if (unread) {
+      if (!whole(row) || row.upstream.reread_bytes) row.problems.push("expected the original file with no reread");
+    } else if (!row.rejected) {
+      row.problems.push(row.outcome);
+    }
+    rejected.push(row);
+    console.log(path, "negative", label, row.outcome, `reads ${row.upstream.reads}`, `reread ${row.upstream.reread_bytes}`,
+      row.problems.join("; ") || "as expected");
+  }
+
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, reject_duplicates: true }) });
+  const committed = await run("after-final-commit");
+  const reads = calls.length;
+  await runSweep(Date.now());
+  const again = await submit(nzb, `Resume sample ${path} after-final-commit`);
+  await runSweep(Date.now() + 60_000);
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const after = await view(committed.id);
+  const settled = {
+    job: committed, sweep_and_replay: { status: after, pickup: await pickup(after), resubmit: { status: again.status, response: again.body },
+      upstream_reads: calls.length - reads },
+  };
+  settled.problems = problems(committed);
+  if (again.status !== 409) settled.problems.push(`resubmitting the finished NZB returned ${again.status}`);
+  if (settled.sweep_and_replay.upstream_reads) settled.problems.push("the sweep or the replay read upstream again");
+  if (JSON.stringify(settled.sweep_and_replay.pickup) !== JSON.stringify(committed.result.pickup)) settled.problems.push("pickup changed after the sweep");
+  console.log(path, "after final commit", after.status, `resubmit ${again.status}`, `reads ${settled.sweep_and_replay.upstream_reads}`,
+    settled.problems.join("; ") || "ok");
+
+  const evidence = {
+    path, input: { nzb, file: "known.bin", bytes: sampleFile.length, sha256: expected },
+    model: "Each point hangs the Workflow's work at one durable write or step boundary for good, then fails that step so the Workflow engine replays it.",
+    discovery, points: rows, not_simulated: replayOnly.map(({ signature }) => signature), after_commit: settled, negatives: rejected,
+  };
+  if (process.env.SAMPLE_PROOF_DIR) {
+    const dir = `${process.env.SAMPLE_PROOF_DIR}/resume-${path}`;
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/evidence.json`, `${JSON.stringify(evidence, null, 2)}\n`);
+    await writeFile(`${dir}/known.nzb`, nzb);
+    await writeFile(`${dir}/changed.nzb`, changedNzb);
+  }
+  console.log(path, "resume", `${rows.length} points`, `${rows.filter((row) => !row.problems.length).length} whole without checkpoint rereads`,
+    `${rejected.filter((row) => row.rejected).length}/${rejected.length} changed or corrupt sources rejected`);
+  if (process.env.SAMPLE_RESUME_RECORD) return;
+  const failed = [...rows, settled, ...rejected].filter((row) => row.problems.length);
+  assert.deepEqual(failed.map(({ label, job, point, problems }) => ({ label: label ?? job.label, point, problems })), []);
+}
+
+async function sampleFailureSmoke() {
+  const path = shard === "sample-failure-manual" ? "manual" : "app";
+  const manual = path === "manual";
+  const connect = async () => {
+    const control = await mf.getWorker("control");
+    return {
+      db: await mf.getD1Database("DB", "control"), bucket: await mf.getR2Bucket("COMPLETED", "control"),
+      staging: await mf.getR2Bucket("STAGING", "control"), sweep: (time) => control.scheduled({ scheduledTime: new Date(time) }),
+    };
+  };
+  let live = await connect();
+  const settings = { ...await fixtureSettings(), reject_duplicates: false, webhooks: [{
+    name: "sample", url: "https://sample-failure.example.net/hook", events: ["completed", "failed"],
+    secret: randomBytes(32).toString("base64url"),
+  }] };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  let client = sampleClient(live.bucket, manual, settings);
+  const expected = client.sha256(sampleFile);
+  const numbers = Array.from({ length: sampleSegments }, (_, i) => i + 1);
+  const nzb = sampleIndex(numbers);
+  const size = (article) => {
+    const number = Number(/^<sample-(\d+)>$/.exec(article)[1]);
+    return Math.min(sampleSegmentBytes, sampleFile.length - (number - 1) * sampleSegmentBytes);
+  };
+  const policies = (await api("/api/settings")).servers.map(({ host, policy }) => ({ host, article_attempts: policy.article_attempts }));
+  const stepTries = 4;
+  const bound = stepTries * policies.reduce((sum, { article_attempts }) => sum + article_attempts, 0);
+
+  const call = async (params) => {
+    const response = manual
+      ? await request(`/fixture/downloads/api?${new URLSearchParams(params)}`, { method: "POST", headers: { "X-API-Key": key } })
+      : await request(`/api?${new URLSearchParams({ ...params, apikey: key, output: "json" })}`);
+    return { request: { path: manual ? "/fixture/downloads/api" : "/api", ...params }, status: response.status, body: await response.json() };
+  };
+  const owned = async (store, id) => (await store.list()).objects.filter(({ key }) => key.includes(id))
+    .map(({ key, size }) => ({ key: key.replaceAll(id, "<id>"), size }));
+  const row = (id) => live.db.prepare(`SELECT state, phase, attempt, failure, finished IS NOT NULL AS finished, cleanup, running,
+    output FROM jobs WHERE id = ?`).bind(id).first();
+  const snapshot = async (id) => {
+    const status = await client.view(id);
+    const job = await row(id);
+    let picked;
+    try {
+      picked = await client.pickup(status);
+    } catch (error) {
+      picked = { error: error.message };
+    }
+    const mask = (value) => JSON.parse(JSON.stringify(value ?? null).replaceAll(id, "<id>"));
+    return {
+      status: mask(status), job: mask(job), pickup: mask(picked),
+      destination: await owned(live.bucket, id), staging: await owned(live.staging, id),
+      hooks: sampleFailure.hooks.filter((hook) => hook.id === id).map(({ event, failure }) => ({ event, failure })),
+    };
+  };
+  const account = (from, to) => {
+    const log = sampleFailure.log.slice(from, to).filter(({ article }) => /^<sample-\d+>$/.test(article));
+    const reads = new Map();
+    const outcomes = {};
+    const delivered = new Set();
+    let bytes = 0;
+    let reread = 0;
+    for (const { article, outcome } of log) {
+      reads.set(article, (reads.get(article) ?? 0) + 1);
+      outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+      if (outcome !== "ok") continue;
+      bytes += size(article);
+      if (delivered.has(article)) reread += size(article);
+      delivered.add(article);
+    }
+    return { reads: log.length, retries: log.length - reads.size, outcomes, bytes, reread_bytes: reread,
+      max_reads_per_article: Math.max(0, ...reads.values()) };
+  };
+  const finish = async (id, attempt) => {
+    const history = [];
+    const cron = setInterval(() => live.sweep(Date.now()).catch(() => {}), 5_000);
+    try {
+      await until(async () => {
+        const status = await client.view(id);
+        if (JSON.stringify(status) !== JSON.stringify(history.at(-1))) history.push(status);
+        const job = await row(id);
+        return job.attempt >= attempt && job.finished && !job.cleanup && status?.section === "history";
+      });
+    } catch (error) {
+      history.push({ section: "hung", error: error.message });
+    } finally {
+      clearInterval(cron);
+    }
+    return history;
+  };
+  const whole = (state) => client.complete(state.status) && state.pickup?.length === 1 && state.pickup[0].sha256 === expected
+    && state.pickup[0].bytes === sampleFile.length && state.destination.filter(({ key }) => key.startsWith("tv/")).length === 1;
+  const stopped = (state) => !client.complete(state.status) && state.status?.section === "history" && !!state.status.failure
+    && state.pickup === null && !state.destination.some(({ key }) => key.startsWith("tv/"));
+  const eventually = async (get) => {
+    try {
+      return await until(get);
+    } catch {
+      return false;
+    }
+  };
+  const cases = [];
+  const submitted = async (label, fault, name = `Failure sample ${path} ${label}`) => {
+    sampleFailure.fault = fault;
+    const from = sampleFailure.log.length;
+    const sent = await client.submit(nzb, name);
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    const { attempt } = await row(sent.id);
+    const history = await finish(sent.id, attempt);
+    const entry = { label, id: sent.id, name, from, request: sent.request, status_history: history, result: await snapshot(sent.id),
+      upstream: account(from), actions: [], problems: [] };
+    entry.to = sampleFailure.log.length;
+    if (entry.result.job?.attempt !== attempt) entry.problems.push(`the job retried itself: attempt ${attempt} became ${entry.result.job?.attempt}`);
+    cases.push(entry);
+    return entry;
+  };
+  const act = async (entry, label, params, fault) => {
+    sampleFailure.fault = fault;
+    const from = sampleFailure.log.length;
+    const before = await row(entry.id);
+    const response = await call({ ...params, value: entry.id });
+    const after = await row(entry.id);
+    const history = before && after && after.attempt > before.attempt ? await finish(entry.id, after.attempt) : [];
+    if (!history.length && after) await eventually(async () => !(await row(entry.id))?.cleanup);
+    if (params.name === "delete") await eventually(async () => (await owned(live.staging, entry.id)).length === 0);
+    const action = { label, request: response.request, status: response.status, response: response.body, status_history: history,
+      result: await snapshot(entry.id), upstream: account(from) };
+    entry.actions.push(action);
+    entry.to = sampleFailure.log.length;
+    return action;
+  };
+  const bounded = (entry, upstream) => {
+    if (upstream.max_reads_per_article > bound) {
+      entry.problems.push(`runaway retries: ${upstream.max_reads_per_article} reads of one article, bound ${bound} per attempt`);
+    }
+  };
+
+  const outageMs = 2_000;
+  let outage;
+  let drops = 0;
+  const temporary = await submitted("temporary outage", (ids) => {
+    outage ??= ids.includes("<sample-5>") ? { started: Date.now(), last: 0 } : undefined;
+    if (!outage || Date.now() - outage.started >= outageMs) return undefined;
+    outage.last = Date.now() - outage.started;
+    drops += 1;
+    return drops % 2 ? "refused" : "dropped";
+  });
+  temporary.outage = { ms: outageMs, last_failure_ms: outage?.last ?? null, mode: "both providers fail every sample batch; refused is HTTP 502 from the articles Worker, dropped is a reset connection" };
+  if (!whole(temporary.result)) temporary.problems.push("did not finish as one whole file");
+  if (!temporary.upstream.outcomes.refused) temporary.problems.push("the outage never hit the job");
+  if (temporary.result.hooks.length !== 1) temporary.problems.push(`${temporary.result.hooks.length} completion notices`);
+  bounded(temporary, temporary.upstream);
+
+  const firstPickup = temporary.result.pickup;
+  const ackFrom = sampleFailure.log.length;
+  const again = await snapshot(temporary.id);
+  const location = (await client.view(temporary.id)).location;
+  const ack = await call({ mode: "history", name: "delete", value: temporary.id, del_files: 0 });
+  const retried = await call({ mode: "history", name: "delete", value: temporary.id, del_files: 0 });
+  const reread = await Promise.all((await live.bucket.list({ prefix: `${location.slice(client.completedRoot.length)}/` })).objects
+    .map(async ({ key }) => ({ key: key.replaceAll(temporary.id, "<id>"),
+      sha256: client.sha256(Buffer.from(await (await live.bucket.get(key)).arrayBuffer())) })));
+  const lostAck = {
+    first_pickup: firstPickup, pickup_after_lost_ack: again.pickup, status_after_lost_ack: again.status,
+    ack: { status: ack.status, response: ack.body }, ack_retry: { status: retried.status, response: retried.body },
+    after_ack: await snapshot(temporary.id), reread_at_location: reread, upstream: account(ackFrom),
+  };
+  lostAck.problems = [];
+  if (JSON.stringify(again.pickup) !== JSON.stringify(firstPickup)) lostAck.problems.push("second pickup differs");
+  if (ack.status !== 200 || retried.status !== 200) lostAck.problems.push("acknowledgment or its retry was refused");
+  if (lostAck.upstream.reads) lostAck.problems.push("pickup or acknowledgment read upstream");
+  if (reread.length !== 1 || reread[0].sha256 !== expected) lostAck.problems.push("the file left its reported location after the acknowledgment");
+  temporary.lost_ack = lostAck;
+
+  const longOutage = { failing: true };
+  const persistent = await submitted("outage beyond the retry bound", () => longOutage.failing ? "refused" : undefined);
+  if (!stopped(persistent.result)) persistent.problems.push("an outage beyond the retry bound did not stop with a reason");
+  bounded(persistent, persistent.upstream);
+  longOutage.failing = false;
+  const recovered = await act(persistent, "retry after the provider recovers", { mode: "retry" });
+  if (!whole(recovered.result)) persistent.problems.push("retry after recovery did not finish one whole file");
+
+  const missing = "<sample-7>";
+  const gone = parts.get(missing);
+  parts.delete(missing);
+  const lost = await submitted("permanently missing part", undefined);
+  if (!stopped(lost.result)) lost.problems.push("a missing part did not stop with a reason and no file");
+  bounded(lost, lost.upstream);
+  const retryMissing = await act(lost, "retry while the part is still missing", { mode: "retry" });
+  if (!stopped(retryMissing.result)) lost.problems.push("retry with the part still missing did not stop with a reason");
+  if (retryMissing.result.status?.failure !== lost.result.status?.failure) lost.problems.push("retry changed the failure reason");
+  bounded(lost, retryMissing.upstream);
+  parts.set(missing, gone);
+  const retryFound = await act(lost, "retry after the part is available", { mode: "retry" });
+  if (!whole(retryFound.result)) lost.problems.push("retry with the part available did not finish one whole file");
+
+  parts.delete(missing);
+  const cancelled = await submitted("missing part then cancel", undefined);
+  if (!stopped(cancelled.result)) cancelled.problems.push("a missing part did not stop with a reason and no file");
+  parts.set(missing, gone);
+  const cancel = await act(cancelled, "cancel (delete history and files)", { mode: "history", name: "delete", del_files: 1 });
+  if (cancel.result.status !== null || cancel.result.destination.length || cancel.result.staging.length) {
+    cancelled.problems.push("cancel left a history row, files or staged objects");
+  }
+  const retryCancelled = await act(cancelled, "retry after cancel", { mode: "retry" });
+  if (retryCancelled.status === 200 || retryCancelled.upstream.reads) cancelled.problems.push("a cancelled job could be retried");
+
+  for (const [label, point] of [
+    ["duplicate completion record", { signature: "prepare and publish standalone files | step end", occurrence: 1, when: "after" }],
+    ["duplicate completion notice", null],
+  ]) {
+    const name = `Resume sample ${path} ${label}`;
+    sampleResume.plans.set(name, { point });
+    const entry = await submitted(label, undefined, name);
+    if (!point) {
+      const queue = await mf.getDurableObjectNamespace("QUEUE", "control");
+      const settle = await queue.get(queue.idFromName("queue")).fetch("https://queue.internal/commands", {
+        method: "POST", body: JSON.stringify({ action: "settle", id: entry.id }),
+      });
+      entry.duplicate = { delivered: "a second Settle command to the queue coordinator after the job finished", status: settle.status };
+      await live.sweep(Date.now());
+      await eventually(async () => !(await row(entry.id)).cleanup);
+      entry.result = await snapshot(entry.id);
+    } else {
+      const trace = sampleResume.traces.get(entry.id);
+      entry.duplicate = { delivered: "the Workflow replays the publish step after it recorded completion", cut: trace?.cut?.at ?? null };
+      if (!trace?.cut) entry.problems.push("the publish step was never replayed");
+    }
+    const rows = await live.db.prepare("SELECT count(*) AS n FROM jobs WHERE name = ?").bind(name).first("n");
+    entry.history_rows = rows;
+    if (!whole(entry.result)) entry.problems.push("did not finish as one whole file");
+    if (entry.upstream.reads !== sampleSegments || entry.upstream.reread_bytes) entry.problems.push("read upstream more than once");
+    if (rows !== 1) entry.problems.push(`${rows} jobs for one submission`);
+    if (entry.result.hooks.length !== 1) entry.problems.push(`${entry.result.hooks.length} completion notices`);
+  }
+
+  for (const entry of cases) entry.total = account(entry.from, entry.to);
+  const settledState = async () => {
+    const jobs = (await live.db.prepare(`SELECT id, state, phase, attempt, failure, finished IS NOT NULL AS finished, cleanup, running
+      FROM jobs ORDER BY sequence`).all()).results;
+    const files = await Promise.all((await live.bucket.list()).objects.map(async ({ key, size }) => ({
+      key, size, sha256: client.sha256(Buffer.from(await (await live.bucket.get(key)).arrayBuffer())),
+    })));
+    const dashboard = await api("/fixture/downloads/api/jobs");
+    return {
+      queue: dashboard.queue.map(({ id, state }) => ({ id, state })),
+      history: dashboard.history.map(({ id, state, failure }) => ({ id, state, failure: failure ?? "" })),
+      jobs, completed: files, staging: (await live.staging.list()).objects.map(({ key, size }) => ({ key, size })),
+    };
+  };
+  const before = await settledState();
+  const restartFrom = sampleFailure.log.length;
+  const hooksBefore = sampleFailure.hooks.length;
+  await mf.setOptions(miniflareOptions);
+  live = await connect();
+  client = sampleClient(live.bucket, manual, settings);
+  await live.sweep(Date.now());
+  await live.sweep(Date.now() + 60_000);
+  await setTimeout(2_000);
+  const after = await settledState();
+  const restart = {
+    model: "Miniflare#setOptions restarts workerd with the same local storage, then two cron sweeps run",
+    before, after, upstream: account(restartFrom), new_notices: sampleFailure.hooks.length - hooksBefore,
+    problems: [],
+  };
+  if (!before.jobs.length) restart.problems.push("no jobs before the restart");
+  if (JSON.stringify(before) !== JSON.stringify(after)) restart.problems.push("the final directory or the queue changed across the restart");
+  if (restart.upstream.reads) restart.problems.push("the restart read upstream");
+  if (restart.new_notices) restart.problems.push("the restart sent completion notices again");
+
+  const notices = { counts: [], problems: [] };
+  for (const entry of cases) {
+    const outcomes = new Map([entry.result, ...entry.actions.map(({ result }) => result)]
+      .flatMap(({ job }) => job ? [[job.attempt, job.state]] : []));
+    const sent = sampleFailure.hooks.filter((hook) => hook.id === entry.id).map(({ event }) => event);
+    const count = (state, event) => [[...outcomes.values()].filter((value) => value === state).length,
+      sent.filter((value) => value === event).length];
+    const [completed, failed] = [count("completed", "download.completed"), count("failed", "download.failed")];
+    notices.counts.push({ label: entry.label, expected: { completed: completed[0], failed: failed[0] }, sent: { completed: completed[1], failed: failed[1] } });
+    if (completed[0] !== completed[1] || failed[0] !== failed[1]) notices.problems.push(`${entry.label}: notices do not match finished attempts`);
+  }
+
+  const evidence = {
+    path, input: { nzb, file: "known.bin", bytes: sampleFile.length, sha256: expected, missing_part: missing },
+    retry_bound: { per_article_per_job_attempt: bound, step_tries: stepTries, providers: policies,
+      source: "runtime.rs run_step (1 try + 3 Workflow retries); download.rs retry_batch (article_attempts per provider)" },
+    cases, restart, notices,
+  };
+  if (process.env.SAMPLE_PROOF_DIR) {
+    const dir = `${process.env.SAMPLE_PROOF_DIR}/failure-${path}`;
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/evidence.json`, `${JSON.stringify(evidence, null, 2)}\n`);
+    await writeFile(`${dir}/known.nzb`, nzb);
+  }
+  for (const entry of cases) {
+    console.log(path, entry.label, entry.result.status?.status ?? entry.result.status?.section, entry.result.status?.failure ?? "",
+      `reads ${entry.upstream.reads}`, `retries ${entry.upstream.retries}`, `max/article ${entry.upstream.max_reads_per_article}`,
+      `reread ${entry.upstream.reread_bytes}`, `total reads ${entry.total.reads} bytes ${entry.total.bytes} reread ${entry.total.reread_bytes}`,
+      entry.problems.join("; ") || "ok");
+    for (const action of entry.actions) {
+      console.log(path, " ", action.label, action.status, action.result.status?.status ?? "no history row", action.result.status?.failure ?? "",
+        `reads ${action.upstream.reads}`, `reread ${action.upstream.reread_bytes}`);
+    }
+  }
+  console.log(path, "lost acknowledgment", `ack ${lostAck.ack.status}`, `retry ${lostAck.ack_retry.status}`,
+    `reads ${lostAck.upstream.reads}`, lostAck.problems.join("; ") || "ok");
+  console.log(path, "notices", JSON.stringify(notices.counts.map(({ sent }) => sent)), notices.problems.join("; ") || "ok");
+  console.log(path, "restart", `jobs ${after.jobs.length}`, `files ${after.completed.length}`, `reads ${restart.upstream.reads}`,
+    restart.problems.join("; ") || "ok");
+  if (process.env.SAMPLE_FAILURE_RECORD) return;
+  const failed = [...cases, lostAck, restart, notices].filter(({ problems }) => problems.length);
+  assert.deepEqual(failed.map(({ label, problems }) => ({ label: label ?? "", problems })), []);
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
@@ -6247,6 +7005,9 @@ try {
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
   let settings;
   if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
+  if (shard === "sample-manual" || shard === "sample-app") await sampleSmoke(bucket, staging);
+  if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
+  if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
