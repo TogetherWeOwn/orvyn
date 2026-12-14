@@ -787,13 +787,7 @@ async fn publish_standalone_r2(
             let staged = context.open_from(&staging, file).await?;
             if let Some(bound) = &file.crcs {
                 let object = context.store.0.head(staged.key()).await?;
-                if !object.is_some_and(|object| {
-                    object.etag() == bound.etag
-                        && bound
-                            .version
-                            .as_deref()
-                            .is_none_or(|v| v == object.version())
-                }) {
+                if !object.is_some_and(|object| object.etag() == bound.etag) {
                     return Err(error("staged file changed after its download checkpoint"));
                 }
             }
