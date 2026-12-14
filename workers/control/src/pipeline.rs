@@ -873,8 +873,11 @@ impl Pipeline {
                     break;
                 }
                 let scope = format!("{}-d{index}", self.id);
-                let stored = match checkpoints.remove(&context.file_id(index)) {
-                    Some(row) => {
+                let file_id = context.file_id(index);
+                // At most MAX_FILES_PER_STEP rows. Reuse D1's vector as we consume them.
+                let stored = match checkpoints.iter().position(|row| row.file_id == file_id) {
+                    Some(position) => {
+                        let row = checkpoints.swap_remove(position);
                         let file = nzb
                             .files()
                             .get(index)
@@ -1003,11 +1006,11 @@ impl Pipeline {
         &self,
         context: &Phase<'_>,
         numbers: impl Iterator<Item = usize>,
-    ) -> Result<HashMap<usize, CheckpointRow>> {
+    ) -> Result<Vec<CheckpointRow>> {
         let ids = numbers
             .map(|number| context.file_id(number))
             .collect::<Vec<_>>();
-        let rows = context.db.sql(
+        context.db.sql(
             "SELECT job_file_progress.file_id, job_file_progress.download_checkpoint,
                     job_file_progress.rollback_checkpoint, job_file_progress.checkpoint_version,
                     job_file_progress.done_bytes,
@@ -1016,8 +1019,7 @@ impl Pipeline {
              JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
              WHERE job_id = ?1 AND file_id IN (SELECT value FROM json_each(?2))",
             &[self.id.as_str().into(), serde_json::to_string(&ids)?.into()],
-        )?.all().await?.results::<CheckpointRow>()?;
-        Ok(rows.into_iter().map(|row| (row.file_id, row)).collect())
+        )?.all().await?.results::<CheckpointRow>()
     }
 
     async fn open_upload(&self, context: &Phase<'_>, scope: &str) -> Result<String> {
