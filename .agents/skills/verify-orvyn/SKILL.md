@@ -40,6 +40,16 @@ bash ops/workerd-smoke.sh --built client | tee "$proof/client.log"
 
 The drive repeats the doctor on its own instance. It saves fixture settings through the API, then submits a different NZB at each path. Follow each job ID through the map. Require exit zero and `workerd smoke passed (client)`.
 
+## Known file
+
+```bash
+for run in sample-manual sample-app; do
+  SAMPLE_PROOF_DIR="$PWD/$proof" bash ops/workerd-smoke.sh --built "$run" | tee "$proof/$run.log"
+done
+```
+
+Each run submits the same 20-segment NZB on a fresh instance, as the dashboard does under the base path or as a client does at `/api`. While the last article is held, the job must stay in the queue with nothing under `tv/`. The client picks up only a `Completed` history row and must read the original bytes at the reported location. The same NZB without segment 2 must fail by default and return 422 when incomplete NZBs are refused. Each run writes `evidence.json`, the NZBs and the delivered file under `$proof/manual` or `$proof/app`.
+
 ## Evidence
 
 Keep the printed directory with the checkout revision, bundle hashes and both logs. Report each path, action, readback and destination check. Keep headers and payloads out of proof. To verify network isolation, record interfaces in a loopback-only namespace or trace connections. The npm flag only controls package fetching.

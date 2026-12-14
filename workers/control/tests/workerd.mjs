@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -345,6 +345,18 @@ for (const [stem, member] of directPauseMembers) {
 }
 parts.set("<direct-pause-tail>", ["tail.txt", empty]);
 parts.set("<nested-leaf>", ["leaf.txt", empty]);
+const sampleSegments = 20;
+const sampleSegmentBytes = 65_536;
+const sampleFile = Buffer.from(Array.from({ length: 19 * sampleSegmentBytes + 12_345 }, (_, i) => (i * 131 + (i >> 9)) % 251));
+for (let number = 1; number <= sampleSegments; number += 1) {
+  const offset = (number - 1) * sampleSegmentBytes;
+  parts.set(`<sample-${number}>`, ["known.bin", sampleFile.subarray(offset, offset + sampleSegmentBytes), offset, sampleFile.length]);
+}
+const sampleIndex = (numbers) => `<?xml version="1.0" encoding="utf-8"?>\n<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">`
+  + `<file poster="fixture" date="1" subject='Known file [1/1] - "known.bin" yEnc (1/20)'><groups><group>alt.test</group></groups><segments>`
+  + numbers.map((number) => `<segment bytes="${parts.get(`<sample-${number}>`)[1].length}" number="${number}">sample-${number}</segment>`).join("")
+  + `</segments></file></nzb>\n`;
+const articleGates = new Map();
 
 const subjects = new Map([
   ["rar-first", "large.part00001.rar"],
@@ -542,6 +554,7 @@ async function articles(request) {
     return new Response(body, { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
+  for (const id of ids) await articleGates.get(id)?.();
   const pauseBoundary = ids.find((id) => id === "<direct-pause-second.zip>" || id === "<direct-pause-tail>");
   if (pauseBoundary) {
     const bucket = await mf.getR2Bucket("STAGING", "control");
@@ -2323,6 +2336,146 @@ async function clientSmoke(bucket) {
     await checkDownloads();
     console.log(path, "restore", id, job.storage, "unchanged ETag");
   }
+}
+
+async function sampleSmoke(bucket, staging) {
+  const manual = shard === "sample-manual";
+  const settings = await fixtureSettings();
+  const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+  const completedRoot = `${settings.completed_path}/`;
+  const submit = async (nzb, name) => {
+    const form = new FormData();
+    form.set("name", new File([nzb], `${name}.nzb`, { type: "application/x-nzb" }));
+    if (manual) {
+      form.set("password", "");
+      form.set("nzbname", "");
+    }
+    const upload = new Request("https://fixture/", { method: "POST", body: form });
+    const query = new URLSearchParams(manual
+      ? { cat: "tv", priority: "", pp: "", mode: "addfile" }
+      : { mode: "addfile", cat: "tv", priority: "-100", apikey: key, output: "json" });
+    const path = `${manual ? "/fixture/downloads/api" : "/api"}?${query}`;
+    const response = await request(path, {
+      method: "POST", body: await upload.arrayBuffer(),
+      headers: { "Content-Type": upload.headers.get("content-type"), ...(manual ? { "X-API-Key": key } : {}) },
+    });
+    const body = await response.json();
+    return { request: { method: "POST", path: path.replace(key, "<key>"), file: `${name}.nzb`, nzb_sha256: sha256(nzb) },
+      status: response.status, body, id: response.status === 200 ? body.nzo_ids?.[0] : undefined };
+  };
+  const view = async (id) => {
+    if (manual) {
+      const jobs = await api("/fixture/downloads/api/jobs");
+      const queued = jobs.queue.find((job) => job.id === id);
+      const job = queued ?? jobs.history.find((job) => job.id === id);
+      return job && { section: queued ? "queue" : "history", status: job.state, phase: job.phase,
+        done_bytes: job.done_bytes, location: job.output ?? "", attempt: job.attempt, failure: job.failure ?? "" };
+    }
+    const [slot] = (await arr("queue", { nzo_ids: id })).queue.slots;
+    if (slot) return { section: "queue", status: slot.status, phase: slot.status, location: "" };
+    const [row] = (await arr("history", { nzo_ids: id })).history.slots;
+    return row && { section: "history", status: row.status, phase: row.action_line, location: row.storage, failure: row.fail_message };
+  };
+  const complete = (job) => job?.section === "history" && job.status === (manual ? "completed" : "Completed");
+  const pickup = async (job) => {
+    if (!complete(job)) return null;
+    assert.ok(job.location.startsWith(completedRoot), job.location);
+    const { objects } = await bucket.list({ prefix: `${job.location.slice(completedRoot.length)}/` });
+    return Promise.all(objects.map(async ({ key }) => {
+      const data = Buffer.from(await (await bucket.get(key)).arrayBuffer());
+      return { location: `${completedRoot}${key}`, bytes: data.length, sha256: sha256(data) };
+    }));
+  };
+  const follow = async (id, history) => {
+    const record = async () => {
+      const job = await view(id);
+      const line = JSON.stringify(job);
+      if (line !== JSON.stringify(history.at(-1))) history.push(job);
+      return job;
+    };
+    return until(async () => {
+      const job = await record();
+      return job?.section === "history" && job;
+    });
+  };
+  const visible = async () => (await bucket.list({ prefix: "tv/" })).objects.map(({ key }) => key);
+
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  articleGates.set(`<sample-${sampleSegments}>`, () => {
+    reached.resolve();
+    return release.promise;
+  });
+  const nzb = sampleIndex(Array.from({ length: sampleSegments }, (_, i) => i + 1));
+  const sent = await submit(nzb, "Known file");
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const { id } = sent;
+  const history = [];
+  await reached.promise;
+  const held = await view(id);
+  history.push(held);
+  assert.equal(held.section, "queue");
+  const partial = {
+    status: held, requested: calls.filter(([article]) => article.startsWith("<sample-")).length,
+    pickup: await pickup(held), destination: await visible(),
+    staging: (await staging.list()).objects.map(({ key, size }) => ({ key, size })),
+  };
+  assert.equal(partial.pickup, null, "client picked up an unfinished job");
+  assert.deepEqual(partial.destination, [], "unfinished output is visible at the destination");
+  release.resolve();
+  const job = await follow(id, history);
+  assert.ok(complete(job), JSON.stringify(job));
+  const picked = await pickup(job);
+  assert.deepEqual(picked.map(({ bytes, sha256 }) => [bytes, sha256]), [[sampleFile.length, sha256(sampleFile)]]);
+  assert.equal(picked[0].location, `${job.location}/known.bin`);
+
+  const sampleCalls = calls.filter(([article]) => article.startsWith("<sample-"));
+  const ranges = sampleCalls.map(([article, server]) => {
+    const [, data, start] = parts.get(article);
+    return { article, server: settings.servers[server]?.host ?? server, start, end: start + data.length };
+  });
+  const upstreamBytes = ranges.reduce((total, { start, end }) => total + end - start, 0);
+  const retries = sampleCalls.length - new Set(sampleCalls.map(([article]) => article)).size;
+  assert.deepEqual(ranges.map(({ start, end }) => [start, end]).sort((a, b) => a[0] - b[0]), Array.from({ length: sampleSegments },
+    (_, i) => [i * sampleSegmentBytes, Math.min((i + 1) * sampleSegmentBytes, sampleFile.length)]));
+  assert.equal(upstreamBytes, sampleFile.length);
+  assert.equal(retries, 0);
+  const audit = await api(`/api/audit/${id}`);
+
+  const gapNzb = sampleIndex(Array.from({ length: sampleSegments }, (_, i) => i + 1).filter((number) => number !== 2));
+  const gap = await submit(gapNzb, "Known file incomplete");
+  const gapHistory = [];
+  const gapJob = gap.id && await follow(gap.id, gapHistory);
+  assert.ok(!complete(gapJob), `incomplete submission reported success: ${JSON.stringify(gapJob)}`);
+  assert.equal(await pickup(gapJob), null);
+  assert.deepEqual(await visible(), [picked[0].location.slice(completedRoot.length)]);
+
+  await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, allow_incomplete_nzb: false }) });
+  const strict = await submit(gapNzb, "Known file incomplete strict");
+  assert.equal(strict.status, 422, JSON.stringify(strict.body));
+  assert.deepEqual(await visible(), [picked[0].location.slice(completedRoot.length)]);
+
+  const evidence = {
+    path: manual ? "manual" : "app",
+    input: { nzb, file: "known.bin", bytes: sampleFile.length, sha256: sha256(sampleFile) },
+    request: sent.request, response: sent.body, partial, status_history: history, audit,
+    upstream: { ranges, bytes: upstreamBytes, retries, attempt: job.attempt ?? null },
+    pickup: picked,
+    incomplete: {
+      default: { request: gap.request, status: gap.status, response: gap.body, status_history: gapHistory, pickup: null },
+      strict: { request: strict.request, status: strict.status, response: strict.body },
+    },
+  };
+  if (process.env.SAMPLE_PROOF_DIR) {
+    const dir = `${process.env.SAMPLE_PROOF_DIR}/${evidence.path}`;
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/evidence.json`, `${JSON.stringify(evidence, null, 2)}\n`);
+    await writeFile(`${dir}/known.nzb`, nzb);
+    await writeFile(`${dir}/incomplete.nzb`, gapNzb);
+    await writeFile(`${dir}/known.bin`, Buffer.from(await (await bucket.get(picked[0].location.slice(completedRoot.length))).arrayBuffer()));
+  }
+  console.log(evidence.path, "sample", id, job.location, picked[0].sha256, `upstream ${upstreamBytes} bytes`, `retries ${retries}`);
+  console.log(evidence.path, "incomplete", gap.status, gapJob?.status ?? "rejected", gapJob?.failure ?? gap.body.error ?? "", "strict", strict.status);
 }
 
 async function queueSmoke(db, bucket, staging, runSweep) {
@@ -6247,6 +6400,7 @@ try {
   const runSweep = (time) => control.scheduled({ scheduledTime: new Date(time) });
   let settings;
   if (shard === "doctor" || shard === "client") await clientSmoke(bucket);
+  if (shard.startsWith("sample-")) await sampleSmoke(bucket, staging);
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
