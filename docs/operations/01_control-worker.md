@@ -200,7 +200,7 @@ For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remo
 
 Prowlarr does not import files.
 
-Before you allow upgrades, [make sure you can get old library files back](#keep-old-library-files-recoverable).
+Before you start an app that reads the mount, [check that it can](#check-the-mount-before-you-start-an-app). Before you allow upgrades, [make sure you can get old library files back](#keep-old-library-files-recoverable).
 
 Never map an app that always moves to the bucket mount. On a read-only mount the import fails. For an upgrade, most of these apps delete the old library file before they move the new one, so a failed move leaves neither. On a writable mount the import works, but the finished file is gone from the bucket. Turning off automatic removal prevents neither. Do not put an overlay filesystem over the mount either. Linux does not support changes beneath a mounted overlay, and every new job changes the bucket.
 
@@ -226,19 +226,64 @@ The script compares every byte with the bucket and moves the job into `ready` on
 
 The import takes the working copy, and the finished files stay in the bucket until you delete them.
 
+### Check the mount before you start an app
+
+Start the mount first, then the apps that read it. Before you start an app, read one byte of a finished file through the mount:
+
+```sh
+head -c 1 '/mnt/worker-downloads/tv/job/file.mkv' | wc -c
+```
+
+Use a job that **History** lists as `Completed`. Run the command as the app's user. If the app runs in a container, run it in a container with the same folder mapping, and use the path the app sees. If you have no finished job yet, add a small NZB in Orvyn first.
+
+The mount is readable if the command prints `1`. If it prints `0` or does not answer, leave the app stopped and fix the mount. Seeing the folder is not enough, because it is still there but empty when the mount is down. A container that started before the mount can keep seeing the empty folder, so restart it.
+
+The check covers only that moment. If the mount or the bucket fails later, [look for downloads an app missed](#recover-a-download-an-app-missed).
+
 ### Keep old library files recoverable
 
 An upgrade replaces a file in the library. The bucket still has the new file if the import fails, but the old one can be gone. In apps that use a working copy, set **Recycling Bin** where there is one.
 
-With the settings above, four apps on the read-only mount remove or overwrite the old file before the new one is complete. rclone retries through a short outage. If the bucket stays unreachable, the import fails and can leave a partial file in the library.
+With the settings above, four apps on the read-only mount remove or overwrite the old file before the new one is complete. Mangarr does this only in **Manual Import**. If the bucket stops answering during the copy, the import can fail and leave a partial file in the library. rclone retries some failures, but do not count on it to cover an outage.
 
 - **Sportarr** removes the old file first. Under **Media Management**, set **Recycle Bin Path** to a folder outside the library. Create the folder yourself and let Sportarr write to it. If it is missing or not writable, the old file can be deleted for good. **Recycle Bin Cleanup** empties the bin after 7 days unless you change it.
 - **Issuarr** has no recycle bin. With **Copy**, it writes over a library file that has the same name. **Move duplicates to a folder** does not help, because it only works with **Move**. Back up the library before an upgrade. Use separate copies or snapshots, not hard links, which Issuarr overwrites too.
-- **Comicarr** and **Playerr** have no recycle bin either and replace a file that has the same name. Back up their libraries in the same way.
+- **Comicarr** and **Playerr** have no recycle bin either and replace a file that has the same name. Back up their libraries in the same way. Each time Playerr starts, it imports every completed job that is still listed in Orvyn's **History** again, so archive a job once Playerr has imported it.
+- **Mangarr** has two kinds of import. A normal import copies to a staging folder first, so a failed copy leaves the library file alone. **Manual Import** with **Copy** writes straight over a library file that has the same name, and does not ask first. If that copy fails, the old file is gone. If you set a volume, Mangarr names the file by your naming format, so it can replace a file even when the source name is different. The **Recycle Bin** in Mangarr keeps series you remove, not files that an import overwrites. Back up the series folder before every manual import.
+
+To back up a folder, copy it to a new place outside the library while no import is running:
+
+```sh
+cp -a '/library/Series' '/backup/Series before import'
+```
+
+Use a new name for each backup, so that a damaged file never replaces a good copy. Keep the backup until you have opened the new file.
+
+To restore a file, stop the app, copy the old file back and compare the two:
+
+```sh
+cp -a '/backup/Series before import/file.cbz' '/library/Series/file.cbz'
+cmp '/backup/Series before import/file.cbz' '/library/Series/file.cbz'
+```
+
+`cmp` prints nothing when the files are the same. If the failed import used a new file name, delete that partial file. [Check the mount](#check-the-mount-before-you-start-an-app) before you start the app and import again.
 
 Sportarr does not put the old file back after a failed upgrade. Copy it from the bin and remove the date and time from the front of its name. The bin can also hold a partial file from the failed attempt, so check that the file plays.
 
 Sportarr can read a working copy instead of the mount. It waits until the folder appears, and an outage can no longer interrupt its import. Do not do this with Issuarr, which checks for the file once and then stops looking.
+
+### Recover a download an app missed
+
+Issuarr, Comicarr and Playerr look for a finished download once. If the mount is down or the bucket does not answer at that moment, they can stop looking, and fixing the mount does not make them look again. The finished file stays in the bucket until you delete it.
+
+1. [Check that the mount is readable](#check-the-mount-before-you-start-an-app).
+2. Find the job in Orvyn's **History** and leave it there. Issuarr and Playerr can only find a job that is listed. If you archived it, switch **View** to **Archive** and choose **Restore**.
+3. [Back up the library](#keep-old-library-files-recoverable) if the import can replace a file.
+4. Make the app look again:
+   - **Issuarr**: choose **Restart** in its menu. When it starts, it looks again for its own downloads that are still marked **Snatched** and still listed in Orvyn. **Completed download handling** must be on.
+   - **Playerr**: first choose **Archive** in Orvyn's **History** for every job that Playerr has already imported. Then restart Playerr. It imports every completed job that is still listed and replaces library files with the same name. Do not archive the missed job, or a job that another app has yet to import.
+   - **Comicarr**: no restart is needed. Open **Activity**, then **Needs you**, and choose **Import** on the download. **Folder** must be the job folder as Comicarr sees it. Put the name of the finished file in **File or folder name**, then choose **Import**.
+5. Check that the app recorded the import and that the library file opens. Then archive the job.
 
 ### Turn off automatic removal
 
