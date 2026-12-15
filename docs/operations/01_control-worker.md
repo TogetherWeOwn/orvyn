@@ -26,7 +26,7 @@ rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cac
   --exclude '/_duplicates/**' --exclude '/_indexes/**'
 ```
 
-With a read-only mount, use copy import and disable client-side source deletion. [Verify a Radarr grab and import](#verify-a-radarr-grab-and-import) walks the whole path.
+With a read-only mount, use copy import and disable client-side source deletion. See [Connect a Usenet app](#connect-a-usenet-app) for setup and path mapping.
 
 For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the `BENCHMARK_API_TOKEN` Worker secret, scoped to the deployment account with Analytics Read.
 
@@ -158,16 +158,37 @@ The SQL includes schema, data, and migration history. Check row counts for jobs,
 
 With Python 3.11+, Node.js 24 and npm, export `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for an account where the token can create, read, write and delete test D1 databases, R2 buckets and R2 objects, then run `python3 ops/d1_fixture_restore.py` from the repository root. It creates its own test-site resources, verifies the restore and deletes them; the hourly test-site sweep covers anything left behind. `--check-budget` checks the source fixture locally without Cloudflare credentials. For isolated parity-name replays, use `ops/prodproof/parity_fixture.py` after verifying the signed fixture.
 
-## Verify a Radarr grab and import
+## Connect a Usenet app
 
-The authenticated `GET /api/media-client` endpoint returns the completed path and category mappings that compatibility clients use; set them under **Completed downloads**.
+Choose the Usenet client that uses an API key and sends `addfile` or `addurl` requests to `/api`. In the Servarr apps, look for the profile with a category and a **URL Base** field. These apps share the same JSON API. The list is based on published client behavior and automated Worker checks. Actual imports depend on the app version and its filesystem access.
+
+| Use | Apps and setup references |
+| --- | --- |
+| TV, movies and sports | [Sonarr](https://wiki.servarr.com/sonarr/settings), [Radarr](https://wiki.servarr.com/radarr/settings), [Whisparr](https://github.com/Whisparr/Whisparr), [Bonarr](https://github.com/WallyZ/Bonarr), [Sportarr](https://wiki.sportarr.net/features/download-clients/) |
+| Music | [Lidarr](https://wiki.servarr.com/lidarr/settings) |
+| Books and audio | [Readarr](https://wiki.servarr.com/readarr/settings) (retired), [Bookshelf](https://github.com/pennydreadful/bookshelf), [BookshelfNG](https://github.com/snapetech-org/bookshelfng) (retired), [Chaptarr](https://github.com/Chaptarr/chaptarr), [ChaptarrNG](https://github.com/snapetech-org/chaptarrng), [Librarr](https://github.com/Rorqualx/Librarr), [Listenarr](https://github.com/Listenarrs/Listenarr), [Livrarr](https://github.com/kkodecs/livrarr), [Shelfarr](https://github.com/Pedro-Revez-Silva/shelfarr) |
+| Comics and manga | [Comicarr](https://github.com/frankieramirez/comicarr), [Issuarr](https://github.com/issuarr/issuarr), [Mangarr](https://github.com/Kha-kis/manga-arr) |
+| Games | [Gamearr](https://github.com/Eckobrew/gamearr), [Gamarr](https://github.com/gamarr-app/Gamarr), [Playerr](https://github.com/Maikboarder/Playerr), [Questarr](https://github.com/Doezer/Questarr), [QuestarrNG](https://github.com/snapetech-org/QuestarrNG), [Romarr](https://github.com/sharkhunterr/romarr) |
+| Mixed libraries | [AoNarr](https://github.com/aon082910/AoNarr), [HolyArrs](https://github.com/HolyArrs/HolyArrs) |
+| Direct grabs from manual searches | [Prowlarr](https://wiki.servarr.com/prowlarr/quick-start-guide) sends the download. Configure each library app's own client for automated grabs and imports. |
+
+1. In Orvyn, create a separate category for each app. Leave sorting off for those categories and set the visible history limit to zero so entries stay available through import. **Connect a Usenet app** shows the host, API path, completed path and category folders. The authenticated `GET /api/media-client` returns the same mappings.
+2. Allow the app through Cloudflare Access. For clients without service-token headers, use a trusted gateway that adds the headers and preserves the method, query and body. Use the full Worker API key and an Operator identity for submission, polling and queue management. Keep keys and request URLs out of logs.
+3. In the app's download client settings, enable SSL, enter the host and port (normally 443), and match the category exactly. Leave **URL Base** blank for `/api`, or enter `/downloads` for `/downloads/api`. A client with a fixed `/api` path needs a root endpoint or a gateway mapping. Use **Test** where available. Check `version`, `get_cats`, `get_config` and `fullstatus` if setup fails.
+4. For imports, [mount the completed bucket](#bindings-and-storage) where the app can read it. Map the exact client host and remote `misc.complete_dir` to that mount, or use identical paths if the app has no mapping feature. For example, mapping `/media/incoming` to `/mnt/worker-downloads` makes history's `storage` path `/media/incoming/tv/job` visible at `/mnt/worker-downloads/tv/job`. Preserve the category and job folders. Use a separate library root and writable scratch space if the app requires moves.
+
+Prefer an NZB upload when the indexer is private. Apps that submit by URL, including Mangarr, Playerr and Shelfarr, need a public HTTPS NZB URL reachable by the Worker. Track the returned `nzo_ids` by matching `nzo_id` and category in queue and history. Import only a `Completed` entry with readable files. Verify the app records the same ID and the library file matches the output. See the [Radarr walkthrough](#verify-a-radarr-grab-and-import).
+
+A single-job import acknowledgment (`GET /api?mode=history&name=delete&value=<id>&archive=1&del_files=0`) archives the completed entry once and keeps its files. Leave source deletion off. Requesting `del_files=1` requires Admin and can permanently remove the output and its record. For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remove the failed entry with `archive=0`. Never import a partial folder.
+
+## Verify a Radarr grab and import
 
 1. Run Radarr 7.0.3.10918 on loopback with a temporary data directory and a
    separate empty library. Use the official Linux release with
    `Radarr -nobrowser -data=<data-dir>`. Bind it to `127.0.0.1` and set its
    listening port before startup in `<data-dir>/config.xml`.
-2. Bind a gateway to another loopback port. Forward `/api` to
-   `https://dl.pyr8zdl.com`, preserving the query, HTTP method and multipart
+2. Bind a gateway to another loopback port. Forward `/api` to the
+   configured Worker over HTTPS, preserving the query, HTTP method and multipart
    body. Inject the Access service token headers at the gateway. Add the
    compatible Usenet download client in Radarr with the gateway host and port,
    no URL base, the Worker API key, and the `movies` category. Use the client's

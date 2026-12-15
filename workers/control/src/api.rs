@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::{
-    js_sys::Uint8Array, Context, Env, FormEntry, Headers, Method, Request, RequestInit, Response,
-    Result,
+    js_sys::Uint8Array, Context, Env, FormData, FormEntry, Headers, Method, Request, RequestInit,
+    Response, Result,
 };
 
 use crate::{
@@ -148,7 +148,7 @@ pub async fn error_page(
     Ok(response)
 }
 
-pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result<Response> {
+pub async fn serve(mut req: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let url = req.url()?;
     if !access::host_allowed(env, &url) {
         return failure("Host is not allowed", 421);
@@ -193,7 +193,16 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
     if path != "/api" && !path.starts_with("/api/") {
         return failure("Unknown route", 404);
     }
-    let params: Params = url.query_pairs().into_owned().collect();
+    let mut params: Params = url.query_pairs().into_owned().collect();
+    let incoming = req.headers().get("x-api-key")?;
+    let upload_form = if path == "/api" && req.method() == Method::Post {
+        match submission_form(&mut req, &mut params, incoming.is_some()).await {
+            Ok(form) => form,
+            Err(_) => return failure("Invalid or oversized submission form", 400),
+        }
+    } else {
+        None
+    };
     if path == "/api" {
         match (arg(&params, "mode"), arg(&params, "name")) {
             ("queue" | "history", "") => meter::route_action("list"),
@@ -203,8 +212,6 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             _ => {}
         }
     }
-    let incoming = req.headers().get("x-api-key")?;
-    // Compatibility clients authenticate on the query string. The browser uses a header.
     let started = worker::Date::now().as_millis();
     let supplied = incoming.as_deref().or_else(|| {
         (path == "/api")
@@ -323,7 +330,11 @@ pub async fn serve(req: Request, env: &Env, context: &worker::Context) -> Result
             env,
             params,
             false,
-            Some(UploadContext { context, sealed }),
+            Some(UploadContext {
+                context,
+                sealed,
+                form: upload_form,
+            }),
         )
         .await
     } else if media_client {
@@ -718,7 +729,7 @@ async fn compatible(
         }
         ("queue", "purge") | ("history", "purge") => purge(env, &params, mode == "history").await,
         ("queue", "delete") => delete_queue(env, &db, &params).await,
-        ("history", "delete") => delete_history(env, &db, context, &params).await,
+        ("history", "delete") => delete_history(env, &db, context, req.method(), &params).await,
         ("history", "archive") => mutate(env, arg(&params, "value"), JobChange::Archive).await,
         ("history", "restore") => {
             let value = arg(&params, "value");
@@ -1914,6 +1925,7 @@ async fn delete_history(
     env: &Env,
     db: &Db,
     context: &Context,
+    method: Method,
     params: &Params,
 ) -> Result<Response> {
     use crate::db::HistoryDeletion;
@@ -1925,7 +1937,27 @@ async fn delete_history(
     if !matches!(arg(params, "del_files"), "" | "0" | "false" | "1" | "true") {
         return failure("Invalid completed file deletion option", 400);
     }
-    match arg(params, "value") {
+    let files = delete_completed_files(params);
+    let value = arg(params, "value");
+    // On a single import acknowledgment, archive is the requested action.
+    // Dashboard POSTs and bulk operations use it to select archived rows.
+    if method == Method::Get
+        && query.filters.archive
+        && !query.filters.has_conditions()
+        && valid_id(value.trim())
+    {
+        if !files {
+            let archived = db.sql(
+                "UPDATE jobs SET hidden = 1, history_pinned = 0
+                 WHERE id = ? AND state = 'completed' AND finished IS NOT NULL AND hidden = 0 RETURNING id",
+                &[value.trim().into()],
+            )?.first::<String>(Some("id")).await?;
+            return Response::from_json(&json!({"status": true, "nzo_ids": archived.as_slice()}));
+        }
+        query.filters.archive = false;
+        query.filters.statuses.push("completed".into());
+    }
+    match value {
         "all" => {}
         "page" if !query.filters.ids.is_empty() => {}
         "" | "filtered" if query.filters.has_conditions() => {}
@@ -1947,10 +1979,7 @@ async fn delete_history(
             }
         }
     }
-    match db
-        .delete_history(&query.filters, delete_completed_files(params))
-        .await?
-    {
+    match db.delete_history(&query.filters, files).await? {
         HistoryDeletion::Removed(ids) => {
             if !ids.is_empty() {
                 wake_after_response(env, context, "/api?mode=history");
@@ -2490,6 +2519,7 @@ fn history_slot(job: &Job) -> Value {
 struct UploadContext<'a> {
     context: &'a Context,
     sealed: Option<String>,
+    form: Option<FormData>,
 }
 
 async fn ingest(
@@ -2535,7 +2565,11 @@ async fn ingest(
         }
         return enqueue_grab(env, &params, proof_fixture).await;
     }
-    let Ok(files) = upload_indexes(req, &mut params).await else {
+    let files = match upload.as_ref().and_then(|upload| upload.form.as_ref()) {
+        Some(form) => form_indexes(form).await,
+        None => upload_indexes(req, &mut params).await,
+    };
+    let Ok(files) = files else {
         return failure(
             "Provide up to 24 NZB files or supported archives within the upload limit",
             400,
@@ -3123,6 +3157,55 @@ pub(crate) fn clean_name(name: &str) -> String {
         .to_owned()
 }
 
+// Some clients send the key and action alongside the NZB. After Access,
+// resolve only submission fields before authorizing the action. Reuse the
+// bounded form when reading files, since the body is a single-use stream.
+async fn submission_form(
+    req: &mut Request,
+    params: &mut Params,
+    header_key: bool,
+) -> Result<Option<FormData>> {
+    if !matches!(arg(params, "mode"), "" | "addfile" | "addurl") {
+        return Ok(None);
+    }
+    let content = req.headers().get("content-type")?.unwrap_or_default();
+    let have_key = header_key || params.contains_key("apikey") || params.contains_key("nzbkey");
+    let multipart = content.starts_with("multipart/form-data");
+    let limit = if multipart {
+        if have_key && arg(params, "mode") == "addfile" {
+            return Ok(None);
+        }
+        MAX_INDEX + 64 * 1024
+    } else if content.starts_with("application/x-www-form-urlencoded") {
+        16 * 1024
+    } else {
+        return Ok(None);
+    };
+    let form = read_form(req, &content, limit).await?;
+    if !have_key {
+        if let Some(key) = form.get_field("apikey") {
+            params.insert("apikey".into(), key);
+        }
+    }
+    merge_fields(params, &form, &["mode", "output", "name"]);
+    merge_fields(params, &form, UPLOAD_FIELDS);
+    match arg(params, "mode") {
+        "addfile" if multipart => Ok(Some(form)),
+        "addurl" => Ok(None),
+        _ => Err(error("Expected a file or URL submission")),
+    }
+}
+
+const UPLOAD_FIELDS: &[&str] = &["nzbname", "nzo_id", "cat", "priority", "password", "pp"];
+
+fn merge_fields(params: &mut Params, form: &FormData, fields: &[&str]) {
+    for &key in fields {
+        if let Some(value) = form.get_field(key) {
+            params.entry(key.into()).or_insert(value);
+        }
+    }
+}
+
 async fn upload_indexes(mut req: Request, params: &mut Params) -> Result<Vec<(String, Vec<u8>)>> {
     let content = req.headers().get("content-type")?.unwrap_or_default();
     if !content.starts_with("multipart/form-data") {
@@ -3131,21 +3214,25 @@ async fn upload_indexes(mut req: Request, params: &mut Params) -> Result<Vec<(St
             bounded(req.stream()?, MAX_INDEX).await?,
         )]);
     }
-    let bytes = bounded(req.stream()?, MAX_INDEX + 64 * 1024).await?;
+    let form = read_form(&mut req, &content, MAX_INDEX + 64 * 1024).await?;
+    merge_fields(params, &form, UPLOAD_FIELDS);
+    form_indexes(&form).await
+}
+
+async fn read_form(req: &mut Request, content: &str, limit: usize) -> Result<FormData> {
+    let bytes = bounded(req.stream()?, limit).await?;
     let headers = Headers::new();
-    headers.set("content-type", &content)?;
+    headers.set("content-type", content)?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
         .with_body(Some(Uint8Array::from(bytes.as_slice()).into()));
-    let form = Request::new_with_init("https://upload.internal/", &init)?
+    Request::new_with_init("https://upload.internal/", &init)?
         .form_data()
-        .await?;
-    for key in ["nzbname", "nzo_id", "cat", "priority", "password", "pp"] {
-        if let Some(value) = form.get_field(key) {
-            params.entry(key.into()).or_insert(value);
-        }
-    }
+        .await
+}
+
+async fn form_indexes(form: &FormData) -> Result<Vec<(String, Vec<u8>)>> {
     let entries = ["name", "nzbfile"]
         .into_iter()
         .flat_map(|key| form.get_all(key).unwrap_or_default());

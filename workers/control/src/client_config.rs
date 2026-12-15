@@ -26,8 +26,12 @@ fn view(settings: &Settings) -> Value {
         .iter()
         .enumerate()
         .map(|(index, sorter)| {
+            let categories: Vec<_> = sorter.categories.iter().map(|name| {
+                if name == "default" { "Default" } else { name.as_str() }
+            }).collect();
             json!({
                 "name": index.to_string(), "enable": sorter.enabled, "kind": sorter.kind,
+                "is_active": sorter.enabled, "sort_cats": categories,
                 "categories": sorter.categories, "folder": sorter.folder, "filename": sorter.filename,
                 "minimum_bytes": sorter.minimum_bytes, "part_label": sorter.part_label,
             })
@@ -44,7 +48,7 @@ fn view(settings: &Settings) -> Value {
             "enable_date_sorting": false,
             "enable_movie_sorting": false,
             "history_retention": "",
-            "history_retention_option": if settings.history_max_entries == 0 { "all" } else { "number" },
+            "history_retention_option": if settings.history_max_entries == 0 { "all" } else { "number-archive" },
             "history_retention_number": settings.history_max_entries,
             "log_level": settings.log_level,
             "api_logging": settings.api_logging,

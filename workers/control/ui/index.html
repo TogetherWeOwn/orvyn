@@ -505,9 +505,22 @@
           </div>
         </div>
         <div class="card settings-card">
-          <h2>Sonarr and Radarr</h2>
-          <p>Use the compatible Usenet download client in Sonarr or Radarr. Enter this service’s host over HTTPS and the Worker API key you used to unlock the dashboard. Configure Cloudflare Access for the client, then use its Test button.</p>
-          <p>Mount the destination bucket on the media client. If it uses a different mount path, add a remote path mapping from the completed path shown below.</p>
+          <h2>Connect a Usenet app</h2>
+          <p>Use Sonarr, Radarr, Lidarr, Readarr, Whisparr or Sportarr. Prowlarr can also send downloads directly.</p>
+          <details class="context-help">
+            <summary>More apps with a compatible Usenet client</summary>
+            <ul>
+              <li>Bookshelf, BookshelfNG, Chaptarr, ChaptarrNG, Librarr, Listenarr, Livrarr and Shelfarr for books and audio.</li>
+              <li>Comicarr, Issuarr and Mangarr for comics and manga.</li>
+              <li>Gamearr, Gamarr, Playerr, Questarr, QuestarrNG and Romarr for games.</li>
+              <li>AoNarr, Bonarr and HolyArrs for video or mixed libraries.</li>
+            </ul>
+          </details>
+          <ol>
+            <li>Add a Usenet download client in the app. Use HTTPS, the full API key and a separate category for each app.</li>
+            <li>Allow the app or its gateway through Cloudflare Access. Leave /api out of the URL base and test the connection.</li>
+            <li>For imports, mount the completed bucket on the app’s host. If the paths differ, map the completed path below to the mount.</li>
+          </ol>
           <div id="media-client" role="status"></div>
         </div>
         <div class="card settings-card">
