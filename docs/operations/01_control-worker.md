@@ -198,7 +198,7 @@ For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remo
 | Mangarr | The read-only mount. Set **Import Mode** to **Copy**. |
 | HolyArrs, Listenarr, Livrarr, Playerr, Questarr, QuestarrNG, Romarr, Shelfarr, Sportarr | The read-only mount, with the default import settings. |
 
-Prowlarr does not import files.
+Prowlarr does not import files. Playerr needs [its own folder](#keep-other-apps-files-out-of-playerr), because it ignores categories.
 
 Before you start an app that reads the mount, [check that it can](#check-the-mount-before-you-start-an-app). Before you allow upgrades, [make sure you can get old library files back](#keep-old-library-files-recoverable).
 
@@ -226,6 +226,18 @@ The script compares every byte with the bucket and moves the job into `ready` on
 
 The import takes the working copy, and the finished files stay in the bucket until you delete them.
 
+### Keep other apps' files out of Playerr
+
+A separate category is not enough for Playerr. It ignores the category you set in it and reads one page of Orvyn's **History** with jobs from every app. It tries each completed job on that page and imports any it can read that has an `.nsp`, `.xci`, `.pkg`, `.iso`, `.exe`, `.zip`, `.rar` or `.7z` file.
+
+1. In Orvyn, give Playerr's category a folder that no other category uses.
+2. In Playerr's download client, map only that folder. For example, set **Remote Path** to `/media/incoming/games` and **Local Path** to `/mnt/worker-downloads/games`.
+3. For other jobs, Playerr tries the path that Orvyn reports. Make sure it cannot read them there. Run `ls /media/incoming` as Playerr's user, inside its container if it has one. The command must fail or show only Playerr's folder. If it shows more, map only Playerr's folder into the container. Without a container, mount the bucket at a path other than the one Orvyn reports.
+
+Playerr forgets what it has tried when it stops. At the next start it imports its listed jobs again and replaces library files with the same name. Choose **Archive** in **History** for each Playerr job once you have [checked its library file](#recover-a-download-an-app-missed).
+
+The page holds at most the newest 500 entries, even if you keep unlimited history. Failed jobs and other apps' jobs count too. An older job can return to the page when you archive or delete newer entries.
+
 ### Check the mount before you start an app
 
 Start the mount first, then the apps that read it. Before you start an app, read one byte of a finished file through the mount:
@@ -244,11 +256,11 @@ The check covers only that moment. If the mount or the bucket fails later, [look
 
 An upgrade replaces a file in the library. The bucket still has the new file if the import fails, but the old one can be gone. In apps that use a working copy, set **Recycling Bin** where there is one.
 
-With the settings above, four apps on the read-only mount remove or overwrite the old file before the new one is complete. Mangarr does this only in **Manual Import**. If the bucket stops answering during the copy, the import can fail and leave a partial file in the library. rclone retries some failures, but do not count on it to cover an outage.
+On the read-only mount, four apps remove or overwrite the old file before the new one is complete when they import automatically. They are Sportarr, Issuarr, Comicarr and Playerr. Mangarr is a fifth case, but only in **Manual Import**. If the bucket stops answering during the copy, the import can fail and leave a partial file in the library. rclone retries some failures, but do not count on it to cover an outage.
 
 - **Sportarr** removes the old file first. Under **Media Management**, set **Recycle Bin Path** to a folder outside the library. Create the folder yourself and let Sportarr write to it. If it is missing or not writable, the old file can be deleted for good. **Recycle Bin Cleanup** empties the bin after 7 days unless you change it.
 - **Issuarr** has no recycle bin. With **Copy**, it writes over a library file that has the same name. **Move duplicates to a folder** does not help, because it only works with **Move**. Back up the library before an upgrade. Use separate copies or snapshots, not hard links, which Issuarr overwrites too.
-- **Comicarr** and **Playerr** have no recycle bin either and replace a file that has the same name. Back up their libraries in the same way. Each time Playerr starts, it imports every completed job that is still listed in Orvyn's **History** again, so archive a job once Playerr has imported it.
+- **Comicarr** and **Playerr** have no recycle bin either and replace a file that has the same name. Back up their libraries in the same way. Playerr can also [repeat earlier imports](#keep-other-apps-files-out-of-playerr) each time it starts.
 - **Mangarr** has two kinds of import. A normal import copies to a staging folder first, so a failed copy leaves the library file alone. **Manual Import** with **Copy** writes straight over a library file that has the same name, and does not ask first. If that copy fails, the old file is gone. If you set a volume, Mangarr names the file by your naming format, so it can replace a file even when the source name is different. The **Recycle Bin** in Mangarr keeps series you remove, not files that an import overwrites. Back up the series folder before every manual import.
 
 To back up a folder, copy it to a new place outside the library while no import is running:
@@ -277,13 +289,22 @@ Sportarr can read a working copy instead of the mount. It waits until the folder
 Issuarr, Comicarr and Playerr look for a finished download once. If the mount is down or the bucket does not answer at that moment, they can stop looking, and fixing the mount does not make them look again. The finished file stays in the bucket until you delete it.
 
 1. [Check that the mount is readable](#check-the-mount-before-you-start-an-app).
-2. Find the job in Orvyn's **History** and leave it there. Issuarr and Playerr can only find a job that is listed. If you archived it, switch **View** to **Archive** and choose **Restore**.
+2. Find the job in Orvyn's **History** and leave it there until the import has succeeded. Issuarr can only find a job that is listed. If you archived it, switch **View** to **Archive** and choose **Restore**.
 3. [Back up the library](#keep-old-library-files-recoverable) if the import can replace a file.
-4. Make the app look again:
-   - **Issuarr**: choose **Restart** in its menu. When it starts, it looks again for its own downloads that are still marked **Snatched** and still listed in Orvyn. **Completed download handling** must be on.
-   - **Playerr**: first choose **Archive** in Orvyn's **History** for every job that Playerr has already imported. Then restart Playerr. It imports every completed job that is still listed and replaces library files with the same name. Do not archive the missed job, or a job that another app has yet to import.
+4. Bring the job into the app:
+   - **Issuarr**: choose **Restart** in its menu. When it starts, it looks again for its own downloads that are still marked **Snatched** and still listed in Orvyn. **Completed download handling** must be on. The length of **History** does not matter, because Issuarr asks for each job by its ID.
+
+     Issuarr forgets a download that is more than 90 days old when it sends a new one. A restart then does not find it. Open **Tools**, then **Post-processing**, enter the job folder in **Folder** and choose **Process folder**. Enter only that job's folder, because Issuarr also processes every folder inside it.
+   - **Playerr**: do not restart it to recover a job. A restart repeats earlier imports, and it misses a job that is not among the newest 500 entries. Copy the job to a new folder in the library instead, then compare the two:
+
+     ```sh
+     mkdir '/library/job' && cp -a '/mnt/worker-downloads/games/job/.' '/library/job/'
+     diff -r '/mnt/worker-downloads/games/job' '/library/job'
+     ```
+
+     If `mkdir` reports that the folder exists, use another name in both commands. `diff` prints nothing when every file is whole. If the copy failed or `diff` prints anything, delete the folder you just made and copy again. Then choose **Scan Now** next to **Library (Scan Folder)** in Playerr's settings. The scan needs IGDB credentials and skips `.zip`, `.rar` and `.7z` files by default.
    - **Comicarr**: no restart is needed. Open **Activity**, then **Needs you**, and choose **Import** on the download. **Folder** must be the job folder as Comicarr sees it. Put the name of the finished file in **File or folder name**, then choose **Import**.
-5. Check that the app recorded the import and that the library file opens. Then archive the job.
+5. Check that the import succeeded, not only that the app tried. Playerr logs `Successfully processed download` even when the file was missing or the copy failed. Compare the library file with the finished file, or open it. Then archive the job. Do not archive a job that another app has yet to import.
 
 ### Turn off automatic removal
 
