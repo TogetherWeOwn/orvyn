@@ -26,7 +26,9 @@ rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cac
   --exclude '/_duplicates/**' --exclude '/_indexes/**'
 ```
 
-With a read-only mount, use copy import and disable client-side source deletion. See [Connect a Usenet app](#connect-a-usenet-app) for setup and path mapping.
+Keep this mount read-only. Through a writable mount, an app that moves files removes the finished file from the bucket. Apps that can copy import straight from the read-only mount. Apps that always move fail on it, and a failed upgrade can leave the library with neither the old file nor the new one. [Choose how the app reads finished files](#choose-how-the-app-reads-finished-files) lists both groups.
+
+The mount caches folder listings for five minutes, so a new job can take that long to appear.
 
 For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the `BENCHMARK_API_TOKEN` Worker secret, scoped to the deployment account with Analytics Read.
 
@@ -175,7 +177,7 @@ Choose the Usenet client that uses an API key and sends `addfile` or `addurl` re
 1. In Orvyn, create a separate category for each app. Leave sorting off for those categories and set the visible history limit to zero so entries stay available through import. **Connect a Usenet app** shows the host, API path, completed path and category folders. The authenticated `GET /api/media-client` returns the same mappings.
 2. Allow the app through Cloudflare Access. For clients without service-token headers, use a trusted gateway that adds the headers and preserves the method, query and body. Use the full Worker API key and an Operator identity for submission, polling and queue management. Without `ACCESS_ROLE_MAP`, every Access identity is Admin. [Map the app's identity](#cloudflare-access) to `operator`, and map each other identity that needs access. Keep keys and request URLs out of logs.
 3. In the app's download client settings, enable SSL, enter the host and port (normally 443), and match the category exactly. Leave **URL Base** blank for `/api`, or enter `/downloads` for `/downloads/api`. A client with a fixed `/api` path needs a root endpoint or a gateway mapping. Use **Test** where available. Check `version`, `get_cats`, `get_config` and `fullstatus` if setup fails.
-4. For imports, [mount the completed bucket](#bindings-and-storage) where the app can read it. Map the exact client host and remote `misc.complete_dir` to that mount, or use identical paths if the app has no mapping feature. For example, mapping `/media/incoming` to `/mnt/worker-downloads` makes the job folder `/media/incoming/tv/job` visible at `/mnt/worker-downloads/tv/job`. Preserve the category and job folders. Use a separate library root and writable scratch space if the app requires moves.
+4. For imports, [choose how the app reads finished files](#choose-how-the-app-reads-finished-files): the read-only mount or a working copy. Map the exact client host and remote `misc.complete_dir` to that folder, or use identical paths if the app has no mapping feature. For an app that reads the mount, mapping `/media/incoming` to `/mnt/worker-downloads` makes the job folder `/media/incoming/tv/job` visible at `/mnt/worker-downloads/tv/job`. Preserve the category and job folders. Keep the library outside both folders.
 
 In completed history, `path` is the job folder. For a single published file, `storage` points to that file, including any subfolders. For several files or older jobs without an object record, `storage` points to the job folder. Comicarr and Issuarr check for a file at `storage`, so use a release that produces one file and make its full path readable by the app. The dashboard and webhook still report the job folder.
 
@@ -183,9 +185,46 @@ Prefer an NZB upload when the indexer is private. Apps that submit by URL, inclu
 
 For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remove the failed entry. Never import a partial folder.
 
+### Choose how the app reads finished files
+
+| App | Map the completed path to |
+| --- | --- |
+| Sonarr, Radarr, Lidarr, Readarr, Whisparr, Bonarr, Bookshelf, BookshelfNG, Chaptarr, ChaptarrNG, Librarr, Gamearr, Gamarr | A working copy. Automatic imports from this client always move the file, and there is no copy setting. |
+| AoNarr | The read-only mount. Set **Import Strategy** to **Hardlink**, which copies when the library is on another filesystem. |
+| Comicarr | The read-only mount. With the app stopped, set `file_opts = copy` under `[PostProcess]` in `config.ini`. The settings page does not show this option. |
+| Issuarr | The read-only mount. Set **Into the library by** to **Copy**. |
+| Mangarr | The read-only mount. Set **Import Mode** to **Copy**. |
+| HolyArrs, Listenarr, Livrarr, Playerr, Questarr, QuestarrNG, Romarr, Shelfarr, Sportarr | The read-only mount, with the default import settings. |
+
+Prowlarr does not import files.
+
+Never map an app that always moves to the bucket mount. On a read-only mount the import fails. For an upgrade, most of these apps delete the old library file before they move the new one, so a failed move leaves neither. On a writable mount the import works, but the finished file is gone from the bucket. Turning off automatic removal prevents neither. Do not put an overlay filesystem over the mount either. Linux does not support changes beneath a mounted overlay, and every new job changes the bucket.
+
+To make a working copy, save this script as `copy-job.sh`. `completed-remote` is the rclone remote behind the read-only mount. `/srv/worker-imports` is a folder on local storage with room for the job.
+
+```sh
+#!/bin/sh
+set -eu
+job=$1
+work=/srv/worker-imports
+mkdir -p "$work/staging" "$(dirname "$work/ready/$job")"
+rclone copy "completed-remote:bucket/$job" "$work/staging/$job"
+rclone check --download "completed-remote:bucket/$job" "$work/staging/$job"
+mv -T "$work/staging/$job" "$work/ready/$job"
+```
+
+1. Map `misc.complete_dir` to `/srv/worker-imports/ready`. The job folder `/media/incoming/tv/job` is then `/srv/worker-imports/ready/tv/job`. Give the app write access to `ready`, but do not map or scan `staging`.
+2. When history reports `Completed`, run `sh copy-job.sh tv/job` with the category and job folder from `path`. Run it as the app's user so the app can move the files.
+3. Let the app import. Until the folder appears in `ready`, the app reports a missing path, leaves the library alone and tries again. ChaptarrNG stops instead, so choose **Retry import** there once the copy is ready.
+4. Check the library file, then delete what is left of the job in `ready`.
+
+The script compares every byte with the bucket and moves the job into `ready` only if all files match. If it fails, the app sees nothing. Fix the cause and run it again. Do not copy straight into `ready`: the app can import a partial file and delete the old library file for it. Keep `staging` and `ready` on the same filesystem so that the folder appears all at once. Copy from the remote, not from the mount, because a cached listing can hide files.
+
+The import takes the working copy, and the finished files stay in the bucket until you delete them. Set the app's **Recycling Bin** as well, where it has one, so you can get back a library file that an upgrade replaced.
+
 ### Turn off automatic removal
 
-With the recommended Operator identity, turn off the app's automatic removal of completed and failed downloads. In Sonarr, Radarr, Lidarr, Readarr and Whisparr, turn off **Remove Completed** and **Remove Failed** on the download client. Both are on by default. These apps always send `del_files=1`, which requires Admin, so an Operator gets HTTP 403. The import still succeeds, and the entry and its files stay. The app repeats a refused completed removal each time it processes downloads.
+With the recommended Operator identity, turn off the app's automatic removal of completed and failed downloads. In Sonarr, Radarr, Lidarr, Readarr and Whisparr, turn off **Remove Completed** and **Remove Failed** on the download client. Both are on by default. These apps always send `del_files=1`, which requires Admin, so an Operator gets HTTP 403. The refused request changes nothing, so the entry and its files stay. The app repeats a refused completed removal each time it processes downloads.
 
 Clear the entries yourself. In **History**, choose **Archive** for an imported job and **Delete history** for a failed one. An Operator can do both, and neither deletes finished files. The API equivalents are `GET /api?mode=history&name=delete&value=<id>&del_files=0` with `archive=1` for a completed job and `archive=0` for a failed one.
 
@@ -201,7 +240,7 @@ Published client versions send these requests for one job:
 
 Do not give an app an Admin identity to make removal work. Admin can also change settings and delete finished files. You can restore an archived entry from **History**. You cannot restore a permanently removed one.
 
-Keep the app's mount read-only. Before a Servarr app sends a completed removal, it deletes the download through its own mount, and the Worker cannot prevent that.
+These settings do not change how an app imports. A Servarr app moves the file either way, and before it sends a completed removal it deletes what is left of the download through its own path. The Worker cannot prevent either, so [give the app a working copy](#choose-how-the-app-reads-finished-files) and never a writable bucket mount.
 
 ## Verify a Radarr grab and import
 
@@ -216,11 +255,11 @@ Keep the app's mount read-only. Before a Servarr app sends a completed removal, 
    no URL base, the Worker API key, and the `movies` category. Use the client's
    **Test** action to verify the connection and category.
 3. Add a Remote Path Mapping for the gateway host. Use the Worker's
-   `get_config` value for `misc.complete_dir` as the remote path and a writable
-   scratch directory as the local path. Keep the category directory and job
-   folder under that directory exactly as returned in history. Mount the
-   completed bucket there or copy the one test job's objects there once it
-   completes.
+   `get_config` value for `misc.complete_dir` as the remote path and the
+   `ready` folder of a [working copy](#choose-how-the-app-reads-finished-files)
+   as the local path. Keep the category directory and job folder under that
+   directory exactly as returned in history. Do not mount the bucket there:
+   Radarr moves the file when it imports.
 4. Add **Big Buck Bunny** (TMDb 10378) to the test library with the **Any**
    quality profile and monitoring enabled. To obtain a small test NZB, search
    Easynews for the standalone `Big_Buck_Bunny.mp4` posted in
@@ -237,12 +276,14 @@ Keep the app's mount read-only. Before a Servarr app sends a completed removal, 
    created in step 2. Check that Radarr sends a multipart `addfile` request
    with `cat=movies` and that the successful response returns a job ID.
 6. Check the Worker's category-filtered `queue` and `history` for that job ID.
-   Once history reports `Completed`, check that the media file at the mapped
-   history path is readable. Run Radarr's `RefreshMonitoredDownloads` command
+   Once history reports `Completed`, run `copy-job.sh` with `movies/` and the
+   job folder. Radarr reports a missing path until the script succeeds, and can
+   import as soon as it does. Run Radarr's `RefreshMonitoredDownloads` command
    or wait for its scheduled import. Verify `downloadFolderImported` for the
    same download ID in Radarr's history and verify the size or SHA-256 of the
-   file it put in the library. Stop the temporary client and gateway, revoke
-   test credentials and remove the test data.
+   file it put in the library. Check that the finished file is still in the
+   bucket. Stop the temporary client and gateway, revoke test credentials and
+   remove the test data.
 
 ## Debugging
 
