@@ -92,7 +92,7 @@ pub(crate) async fn load_index_cached(
     id: &str,
     grab_index: Option<&str>,
     order: Option<&[usize]>,
-) -> Result<Option<Rc<NzbDocument>>> {
+) -> Result<Option<(Rc<NzbDocument>, String)>> {
     let key = grab_index.map_or_else(|| index_key(id), str::to_owned);
     let mut known = INDEXES.with_borrow(|cache| cache.etag(&key, order));
     loop {
@@ -102,16 +102,15 @@ pub(crate) async fn load_index_cached(
             INDEXES.with_borrow_mut(|cache| cache.forget(&key));
             return Ok(None);
         };
+        let etag = object.etag();
         let fetched = match object.body() {
-            None => Fetched::Unchanged {
-                etag: object.etag(),
-            },
+            None => Fetched::Unchanged { etag: etag.clone() },
             Some(body) => {
                 if object.size() > MAX_INDEX as u64 {
                     return Err(error("NZB exceeds size limit"));
                 }
                 Fetched::Fresh {
-                    etag: object.etag(),
+                    etag: etag.clone(),
                     xml: body.text().await?,
                 }
             }
@@ -119,7 +118,7 @@ pub(crate) async fn load_index_cached(
         match INDEXES.with_borrow_mut(|cache| cache.resolve(&key, order, fetched)) {
             Err(CacheError::MissingBody) if conditional => continue,
             result => {
-                return result.map(Some).map_err(|err| {
+                return result.map(|index| Some((index, etag))).map_err(|err| {
                     error(match err {
                         CacheError::MissingBody => "missing index body",
                         CacheError::InvalidIndex => "invalid NZB index",

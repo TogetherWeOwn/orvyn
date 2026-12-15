@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
+import { migrate } from "./migrations.mjs";
 import { catalogDelayMs } from "./archive-catalog-fixture.mjs";
 import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
@@ -397,15 +398,13 @@ parts.set("<nested-duplicate>", ["duplicate-wrapper.zip", storedZip([
 const largeBytes = Number(process.env.NZB_SMOKE_BYTES || 20 * 1024 * 1024 + 13);
 const segmentBytes = (largeBytes > 1024 ** 3 ? 1536 : 768) * 1024 + 137;
 const filler = Buffer.alloc(segmentBytes, 0x61);
-const segmentCount = Math.ceil(largeBytes / segmentBytes);
-const sfvPartBytes = 16 * 1024 * 1024;
-const sfvLarge = Buffer.alloc(sfvPartBytes + 53, 0x61);
-sfvLarge.fill(0x62, sfvPartBytes);
+const partBytes = 16 * 1024 * 1024;
+const sfvLarge = Buffer.alloc(partBytes + 53, 0x61);
+sfvLarge.fill(0x62, partBytes);
 const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
 const sfvReads = new Map();
 const sfvManifestReads = new Map();
 const extractedScopeReads = new Map();
-let firstSegmentCalls = 0;
 let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
@@ -434,9 +433,16 @@ let articleFailures = 0;
 let rejectedCooldownBatches = 0;
 const pauseManifests = new Map();
 
+function multipartSize(prefix) {
+  if (prefix === "double-rollback" || prefix === "dbl0") return 3 * partBytes + 13;
+  if (prefix === "relabeldone") return partBytes + 13;
+  return prefix === "relabel" ? 2 * partBytes + 13 : largeBytes;
+}
+
 function largeIndex(prefix = "large") {
-  const segments = Array.from({ length: segmentCount }, (_, i) => {
-    const length = Math.min(segmentBytes, largeBytes - i * segmentBytes);
+  const bytes = multipartSize(prefix);
+  const segments = Array.from({ length: Math.ceil(bytes / segmentBytes) }, (_, i) => {
+    const length = Math.min(segmentBytes, bytes - i * segmentBytes);
     return `<segment bytes="${length}" number="${i + 1}">${prefix}-${i}</segment>`;
   });
   return `<nzb><file poster="fixture" date="1" subject="Multipart fixture"><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`;
@@ -484,10 +490,11 @@ function segment(id) {
     const offset = index * segmentBytes;
     return [name, data.subarray(offset, offset + segmentBytes), offset, data.length];
   }
-  const largeSegment = /^<(?:large|abort-fixture)-(\d+)>$/.exec(id);
+  const largeSegment = /^<(large|abort-fixture|legacy|stripped|relabel|relabeldone|double-rollback|dbl0)-(\d+)>$/.exec(id);
   if (!largeSegment) return parts.get(id);
-  const offset = Number(largeSegment[1]) * segmentBytes;
-  return ["large.bin", filler.subarray(0, Math.min(segmentBytes, largeBytes - offset)), offset, largeBytes];
+  const bytes = multipartSize(largeSegment[1]);
+  const offset = Number(largeSegment[2]) * segmentBytes;
+  return ["large.bin", filler.subarray(0, Math.min(segmentBytes, bytes - offset)), offset, bytes];
 }
 
 async function articles(request) {
@@ -580,7 +587,6 @@ async function articles(request) {
   if (ids.includes("<recovery-cancel>") && !releaseRecovery) {
     await new Promise((resolve) => { releaseRecovery = resolve; });
   }
-  if (ids.includes("<large-0>")) firstSegmentCalls += 1;
   if (ids.includes("<spanned-0-30>") && spannedFailures < 2) {
     spannedFailures += 1;
     return new Response("temporary fixture failure", { status: 502 });
@@ -1465,9 +1471,59 @@ export class DownloadPipeline extends Pipeline {
     let nested;
     let singles;
     let failNestedRead = jobName === "NZB wrapper";
+    let interruptMultipart = ["Multipart", "legacy", "stripped"].includes(jobName);
+    const rollbackParts = jobName === "double-rollback" ? [3, 2]
+      : jobName === "dbl0" ? [2, 0]
+      : ["relabel", "relabeldone"].includes(jobName) ? [2] : [];
+    let loseCommit = false;
     const db = new Proxy(DB, {
       get(target, property) {
         if (property === "prepare") return (sql) => {
+          if (rollbackParts.length && sql.startsWith("INSERT INTO job_file_progress")) {
+            return { bind: (...args) => {
+              const { upload, first, receipt } = JSON.parse(args[8]);
+              if (rollbackParts[0] === 0 && receipt.etag) return { run: async () => {
+                const saved = await target.prepare(
+                  "SELECT download_checkpoint FROM job_file_progress WHERE job_id=? AND file_id=?",
+                ).bind(args[0], args[1]).first("download_checkpoint");
+                const prior = JSON.parse(saved);
+                if (prior.upload) {
+                  const key = "_staging/" + args[0] + "-d0/file";
+                  await STAGING.resumeMultipartUpload(key, prior.upload).uploadPart(3, "rollback probe");
+                }
+                rollbackParts.shift();
+                throw new Error("fixture interrupted before saving replacement part one");
+              } };
+              if (!receipt.next_etags?.length) return target.prepare(sql).bind(...args);
+              const legacy = target.prepare(
+                "UPDATE job_file_progress SET position=?, done_bytes=max(done_bytes, ?), download_checkpoint=? WHERE job_id=? AND file_id=?",
+              ).bind(args[2], args[6], JSON.stringify({ upload, first, receipt }), args[0], args[1]);
+              const part = first + receipt.next_etags.length;
+              if (part < rollbackParts[0]) return legacy;
+              rollbackParts.shift();
+              if (receipt.done || part === 3) {
+                loseCommit = true;
+                return legacy;
+              }
+              return { run: async () => {
+                await legacy.run();
+                throw new Error("fixture interrupted the rollback writer");
+              } };
+            } };
+          }
+          if (interruptMultipart && sql.startsWith("INSERT INTO job_file_progress")) {
+            interruptMultipart = false;
+            return { bind: (...args) => ({ run: async () => {
+              await target.prepare(sql).bind(...args).run();
+              if (jobName !== "Multipart") {
+                await target.prepare(
+                  "UPDATE job_file_progress SET download_checkpoint = json_remove(download_checkpoint, '$.checksum', '$.tail'), " +
+                  "checkpoint_version = ? WHERE job_id = ? AND file_id = ?",
+                ).bind(jobName === "legacy" ? 0 : 1, args[0], args[1]).run();
+              }
+              throw new Error("fixture lost the first multipart checkpoint response");
+            } }) };
+          }
           const journal = nested ?? singles;
           if (journal && sql.includes("SELECT object_key, upload_id FROM staging_uploads")) journal.opens += 1;
           if (checkpointStep && sql.startsWith("SELECT") && sql.includes("job_file_progress.download_checkpoint")) {
@@ -1575,6 +1631,10 @@ export class DownloadPipeline extends Pipeline {
       } finally {
         downloadSteps -= 1;
         checkpointStep = undefined;
+      }
+      if (loseCommit) {
+        loseCommit = false;
+        throw new Error("fixture lost the rollback commit response");
       }
       sample.files = (result?.committed?.length ?? 0) + (result?.open ? 1 : 0);
       await fetch("https://checkpoint-reads.example.net/", { method: "POST", body: JSON.stringify(sample) });
@@ -2015,36 +2075,6 @@ async function assertRequestReferences() {
   assert.equal(stripe.headers.get("x-request-id"), ray);
   assert.deepEqual(new Uint8Array(await stripe.arrayBuffer()), new Uint8Array(2));
   assert.equal(secretLogged, false, "structured logs contain synthetic credential or payload data");
-}
-
-async function migrate(db) {
-  const migration = await read(root, "migrations/0001_control.sql");
-  const lines = migration.toString().split(/^\s*(?=CREATE |INSERT INTO queue_control)/m);
-  for (const statement of lines.filter((line) => line.trim())) {
-    await db.exec(statement.replace(/\s+/g, " ").trim());
-  }
-  for (const migration of [
-    "0002_integrations.sql", "0003_download_controls.sql", "0004_benchmark_bytes.sql",
-    "0005_download_robustness.sql", "0006_scheduled_actions.sql", "0007_final_upload_journal.sql",
-    "0008_automation_intake.sql", "0009_service_notifications.sql",
-    "0010_queue_grabs.sql", "0011_diagnostic_events.sql",
-    "0012_access_administration.sql", "0013_queue_files.sql", "0015_transfer_quota.sql",
-    "0016_media_duplicates.sql",
-    "0017_failed_outputs.sql",
-    "0018_history_deletion.sql",
-    "0019_stage_receipts.sql",
-    "0020_download_checkpoint.sql",
-    "0021_first_file_lag.sql",
-    "0023_queue_coordinator.sql",
-    "0024_benchmark_uploads.sql",
-    "0025_quota_history.sql",
-    "0026_proof_fixtures.sql",
-  ]) {
-    const sql = (await read(root, `migrations/${migration}`)).toString();
-    await db.batch(sql.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
-  }
-  const nestedIndexes = (await read(root, "migrations/0014_nested_indexes.sql")).toString();
-  await db.batch(nestedIndexes.split(";").filter((line) => line.trim()).map((sql) => db.prepare(sql)));
 }
 
 async function configureAutomationFixtures(db, settings) {
@@ -4708,13 +4738,29 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const multipartId = multipart.nzo_ids[0];
   const finishedMultipart = await finished(multipartId);
   assert.equal(finishedMultipart.status, "Completed", finishedMultipart.fail_message);
-  assert.equal(firstSegmentCalls, 1, "an already committed part must survive the later part retry");
+  const firstPart = Array.from({ length: Math.ceil(partBytes / segmentBytes) }, (_, i) => `<large-${i}>`);
+  assert.deepEqual(calls.map(([id]) => id).filter((id) => firstPart.includes(id)).sort(), firstPart.sort(),
+    "a retry must skip every article in the first part, including the split article");
   assert.equal(simulatedFailures, 2, "the fixture must exhaust the in-step retries");
   const keyName = `default/Multipart-${multipartId}/large.bin`;
   assert.equal((await bucket.head(keyName)).size, largeBytes);
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
   assert.deepEqual((await staging.list()).objects, []);
+  for (const [name, status, reads] of [
+    ["legacy", "Completed", 2], ["stripped", "Failed", 1],
+    ["relabel", "Completed", 2], ["relabeldone", "Completed", 1],
+    ["double-rollback", "Completed", 3], ["dbl0", "Completed", 3],
+  ]) {
+    const { nzo_ids: [id] } = await api(`/api?mode=addfile&name=${name}.nzb&pp=0`, {
+      method: "POST", body: largeIndex(name),
+    });
+    const result = await finished(id);
+    assert.equal(result.status, status, result.fail_message);
+    assert.equal(calls.filter(([article]) => article === `<${name}-0>`).length, reads);
+    const object = await bucket.head(`default/${name}-${id}/large.bin`);
+    assert.equal(object?.size, status === "Completed" ? multipartSize(name) : undefined);
+  }
   await installStagingAbortFaults(db);
   const { nzo_ids: [abortJob] } = await api(`/api?mode=addfile&name=${encodeURIComponent(stagingAbortFixture)}.nzb&pp=0`, {
     method: "POST", body: largeIndex("abort-fixture"),
@@ -6998,7 +7044,7 @@ async function stepStatsSmoke(db) {
 
 try {
   const db = await mf.getD1Database("DB", "control");
-  await migrate(db);
+  await migrate(db, process.argv[2]);
   const bucket = await mf.getR2Bucket("COMPLETED", "control");
   const staging = await mf.getR2Bucket("STAGING", "control");
   const control = await mf.getWorker("control");

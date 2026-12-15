@@ -769,16 +769,19 @@ impl Db {
         checkpoint: &str,
     ) -> Result<()> {
         let progress = self.sql(
-            "INSERT INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete, download_checkpoint)
-             SELECT id, ?2, attempt, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM jobs WHERE id = ?1 AND running = 1
+            "INSERT INTO job_file_progress (job_id, file_id, attempt, position, name, posted_at, bytes, done_bytes, complete, download_checkpoint, checkpoint_version)
+             SELECT id, ?2, attempt, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1 FROM jobs WHERE id = ?1 AND running = 1
              ON CONFLICT (job_id, file_id) DO UPDATE SET
                attempt = excluded.attempt, position = excluded.position, name = excluded.name,
                posted_at = excluded.posted_at, bytes = excluded.bytes,
                done_bytes = CASE WHEN excluded.attempt = job_file_progress.attempt
-                  THEN max(excluded.done_bytes, job_file_progress.done_bytes) ELSE excluded.done_bytes END,
+                  AND excluded.done_bytes < job_file_progress.done_bytes
+                  AND json_extract(excluded.download_checkpoint, '$.upload') = json_extract(job_file_progress.download_checkpoint, '$.upload')
+                  THEN job_file_progress.done_bytes ELSE excluded.done_bytes END,
                complete = CASE WHEN excluded.attempt = job_file_progress.attempt
                   THEN coalesce(excluded.complete, job_file_progress.complete) ELSE excluded.complete END,
-               download_checkpoint = excluded.download_checkpoint",
+               download_checkpoint = excluded.download_checkpoint,
+               checkpoint_version = excluded.checkpoint_version, rollback_checkpoint = NULL",
             &[
                 id.into(), (file.file_id as u32).into(), (file.position as u32).into(),
                 file.name.as_str().into(), (file.posted_at as f64).into(),

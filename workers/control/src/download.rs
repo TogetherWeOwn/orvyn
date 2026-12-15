@@ -45,7 +45,7 @@ const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
 const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
-const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
@@ -2311,6 +2311,17 @@ pub struct Cursor {
     pub missing_articles: usize,
 }
 
+impl Cursor {
+    pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
+        self.segment == file.segments().len()
+            && self.consumed == 0
+            && self
+                .meta
+                .as_ref()
+                .is_none_or(|meta| self.offset == meta.size)
+    }
+}
+
 pub struct FileStream<'a> {
     source: ArticleSource<'a>,
     file: &'a nzb_index::NzbFile,
@@ -2348,6 +2359,51 @@ impl FileStream<'_> {
             .filter(|_| !self.cursor.partial && self.cursor.meta.is_some())
             .map(DownloadHash::checkpoint);
         (self.cursor.clone(), digest)
+    }
+
+    pub fn tail(&self) -> Option<&[u8]> {
+        if self.cursor.consumed == 0 {
+            return None;
+        }
+        self.buffered
+            .front()?
+            .as_ref()?
+            .body
+            .get(self.cursor.consumed..)
+    }
+
+    pub fn restore_tail(&mut self, tail: Option<Vec<u8>>) -> Result<()> {
+        let cursor = &mut self.cursor;
+        let segments = self.file.segments().len();
+        let invalid = || error("invalid download checkpoint");
+        if cursor.segment > segments || cursor.received > cursor.offset {
+            return Err(invalid());
+        }
+        let body = match (cursor.consumed, tail) {
+            (0, None) => return Ok(()),
+            (0, Some(_)) | (_, None) => return Err(invalid()),
+            (_, Some(body)) => body,
+        };
+        let meta = cursor.meta.as_ref().ok_or_else(invalid)?;
+        if cursor.segment == segments
+            || cursor.consumed as u64 > cursor.received
+            || body.is_empty()
+            || cursor.consumed.saturating_add(body.len()) > ARTICLE_BYTES
+            || body.len() as u64 > meta.size.saturating_sub(cursor.offset)
+        {
+            return Err(invalid());
+        }
+        self.buffered.push_back(Some(Article {
+            meta: ArticleMeta {
+                offset: cursor.offset,
+                bytes: body.len(),
+                crc32: None,
+                ..meta.clone()
+            },
+            body,
+        }));
+        cursor.consumed = 0;
+        Ok(())
     }
 
     async fn append(
@@ -2401,11 +2457,6 @@ impl FileStream<'_> {
             }
 
             let Some(article) = self.buffered.front().and_then(Option::as_ref) else {
-                if self.cursor.consumed != 0 {
-                    return Err(download_error(
-                        "cannot resume the article at a multipart boundary",
-                    ));
-                }
                 self.cursor.partial = true;
                 crc.skip();
                 self.cursor.missing_articles += 1;
@@ -2459,12 +2510,7 @@ impl FileStream<'_> {
                 self.advance();
             }
         }
-        Ok(self.cursor.segment == segments.len()
-            && self
-                .cursor
-                .meta
-                .as_ref()
-                .is_none_or(|meta| self.cursor.offset == meta.size))
+        Ok(self.cursor.at_end(self.file))
     }
 
     fn advance(&mut self) {

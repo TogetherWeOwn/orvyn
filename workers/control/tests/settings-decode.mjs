@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { migrate } from "./migrations.mjs";
 
 const [target] = process.argv.slice(2);
 const mode = process.env.SETTINGS_DECODE_MODE ?? "candidate";
@@ -50,13 +51,7 @@ try {
     }],
   }));
   const db = await mf.getD1Database("DB");
-  const migrations = new URL("migrations/", root);
-  for (const file of (await readdir(migrations)).filter((file) => file.endsWith(".sql")).sort()) {
-    const sql = await readFile(new URL(file, migrations), "utf8");
-    const statements = file === "0001_control.sql"
-      ? sql.split(/^\s*(?=CREATE |INSERT INTO queue_control)/m) : sql.split(";");
-    await db.batch(statements.filter((statement) => statement.trim()).map((statement) => db.prepare(statement)));
-  }
+  await migrate(db, target);
   const save = (value) =>
     db.prepare("INSERT OR REPLACE INTO configuration (id, sealed) VALUES (1, ?)").bind(seal(value)).run();
   const dispatch = (path, init) => mf.dispatchFetch("http://localhost" + path, init);

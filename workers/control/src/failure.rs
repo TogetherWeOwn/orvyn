@@ -49,6 +49,7 @@ pub fn safe_failure(message: &str) -> String {
         | "A nested NZB could not be queued because it duplicates another job"
         | "output contains an unwanted file extension"
         | "file exceeds the R2 multipart part limit"
+        | "R2 multipart upload no longer exists (10024)"
         | "too many nested archives"
         | "too many files from nested archives"
         | "no files remain after output filtering"
@@ -70,6 +71,10 @@ pub fn safe_failure(message: &str) -> String {
         | "Worker exceeded memory limit."
         | "Worker exceeded memory limits."
         | "Pipeline step failed" => message.into(),
+        "storage backend upload R2 part failed: Error: uploadPart: \
+         The specified multipart upload does not exist. (10024)" => {
+            "R2 multipart upload no longer exists (10024)".into()
+        }
         "archive I/O failed: Invalid checksum" | "Archive checksum mismatch" => {
             "Archive checksum mismatch".into()
         }

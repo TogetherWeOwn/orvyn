@@ -179,7 +179,7 @@ pub(crate) async fn list(env: &Env, db: &Db, params: &Params) -> Result<Response
             SnapshotRow::Job { .. } => Err(error("Unexpected job in file snapshot")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let Some(index) = staging::load_index_cached(
+    let Some((index, _)) = staging::load_index_cached(
         env,
         &env.bucket("STAGING")?,
         id,
@@ -253,7 +253,7 @@ pub(crate) async fn edit(env: &Env, db: &Db, params: &Params, delete: bool) -> R
     if job.started != 0 || job.running != 0 || !matches!(job.state.as_str(), "queued" | "paused") {
         return failure("File selection is available before a download starts", 409);
     }
-    let Some(index) = staging::load_index_cached(
+    let Some((index, _)) = staging::load_index_cached(
         env,
         &env.bucket("STAGING")?,
         id,

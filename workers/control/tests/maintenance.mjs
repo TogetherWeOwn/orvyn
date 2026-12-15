@@ -3,6 +3,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { migrate } from "./migrations.mjs";
 
 const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(process.argv[2]))("miniflare");
 const root = new URL("../", import.meta.url);
@@ -39,10 +40,9 @@ const runtime = new Miniflare(convertV4MiniflareOptions({
 
 try {
   const db = await runtime.getD1Database("DB", "maintenance");
-  for (const file of ["0009_service_notifications", "0011_diagnostic_events", "0024_benchmark_uploads"]) {
-    const sql = await readFile(new URL(`migrations/${file}.sql`, root), "utf8");
-    await db.batch(sql.split(";").filter(statement => statement.trim()).map(statement => db.prepare(statement)));
-  }
+  await migrate(db, process.argv[2], [
+    "0009_service_notifications.sql", "0011_diagnostic_events.sql", "0024_benchmark_uploads.sql",
+  ]);
   const control = await runtime.getWorker("maintenance");
   const staging = await runtime.getR2Bucket("STAGING", "maintenance");
   const hour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
