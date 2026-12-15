@@ -814,14 +814,18 @@ export function createSettingsPanel({
   }
 
   function renderMediaClient({ api_path, completed_path, categories }) {
+    const base = api_path.slice(0, -"/api".length);
     const mappings = cell("ul");
     for (const { name, dir } of categories) {
-      mappings.append(cell("li", `${name === "*" ? "Default" : name} → ${dir}`));
+      mappings.append(cell("li", `${name === "*" ? t("Default") : name} → ${dir}`));
     }
     byId("media-client").replaceChildren(
-      cell("p", `Host ${location.hostname} · Port ${location.port || "443"} · API ${api_path}`),
-      cell("p", `Completed path ${completed_path}`),
-      cell("p", "Categories and destination folders"), mappings,
+      cell("p", t("Host {host} · Port {port} · API {api}", {
+        host: location.hostname, port: location.port || "443", api: api_path,
+      })),
+      cell("p", base ? t("URL base {base}", { base }) : t("Leave the URL base empty.")),
+      cell("p", t("Completed path {path}", { path: completed_path })),
+      cell("p", t("Categories and destination folders")), mappings,
     );
   }
 

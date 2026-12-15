@@ -2346,8 +2346,23 @@ async function clientSmoke(bucket) {
     }
   };
   for (const [path, article] of clients) {
-    const post = (query, body) => api(`${path}?mode=${query}`, { method: "POST", body });
-    const { nzo_ids: ids } = await post(`addfile&name=${article}.nzb&cat=tv&priority=-2&pp=0`, index([article]));
+    const { config } = await api(`${path}?mode=get_config`);
+    const { status } = await api(`${path}?mode=fullstatus&skip_dashboard=1`);
+    assert.equal(status.complete_dir, config.misc.complete_dir);
+    assert.ok((await api(`${path}?mode=get_cats`)).categories.includes("tv"));
+    const directory = config.categories.find(({ name }) => name === "tv").dir;
+    const post = query => api(`${path}?mode=${query}`, { method: "POST" });
+    const form = new FormData();
+    for (const [field, value] of Object.entries({ mode: "addfile", apikey: key, output: "json", cat: "tv", priority: "-2", pp: "0" })) {
+      form.set(field, value);
+    }
+    form.set(path === "/api" ? "name" : "nzbfile", new File([index([article])], `${article}.nzb`, { type: "application/x-nzb" }));
+    const upload = new Request("https://fixture/", { method: "POST", body: form });
+    const options = { method: "POST", body: await upload.arrayBuffer(), headers: { "Content-Type": upload.headers.get("Content-Type") } };
+    assert.equal((await request(`${path}?apikey=invalid`, options)).status, 401);
+    const response = await request(path, options);
+    assert.equal(response.status, 200);
+    const { nzo_ids: ids } = await response.json();
     assert.ok(Array.isArray(ids));
     assert.equal(ids.length, 1);
     const [id] = ids;
@@ -2356,7 +2371,7 @@ async function clientSmoke(bucket) {
       const result = await post(`${mode}&name=${action}&value=${id}`);
       assert.deepEqual(result.nzo_ids, [id]);
     };
-    const queue = async () => (await api(`${path}?mode=queue&nzo_ids=${id}`)).queue.slots;
+    const queue = async () => (await api(`${path}?mode=queue&category=tv&start=0&limit=0`)).queue.slots;
     const checkPaused = async (action, name) => {
       const slots = await queue();
       assert.equal(slots.length, 1);
@@ -2373,10 +2388,14 @@ async function clientSmoke(bucket) {
     const job = await until(() => history(path, id));
     assert.equal(job.status, "Completed", job.fail_message);
     assert.deepEqual(await queue(), []);
-    const folder = `tv/${name}-${id}`;
-    assert.equal(job.storage, `/media/incoming/${folder}`);
+    assert.equal(job.category, "tv");
+    const folder = `${directory}/${name}-${id}`;
     const [file, expected] = parts.get(`<${article}>`);
-    const object = await bucket.get(`${folder}/${file}`);
+    assert.equal(job.path, `${config.misc.complete_dir}/${folder}`);
+    assert.equal(job.storage, `${job.path}/${file}`);
+    assert.equal(job.size, `${expected.length} B`);
+    assert.equal(job.script, "None");
+    const object = await bucket.get(job.storage.slice(config.misc.complete_dir.length + 1));
     assert.ok(object && Buffer.from(await object.arrayBuffer()).equals(expected),
       `${path} job ${id} has missing or incorrect output`);
     downloads.set(id, { path, storage: job.storage, key: object.key, etag: object.etag });
@@ -2388,7 +2407,75 @@ async function clientSmoke(bucket) {
     await change("history", "restore");
     await checkDownloads();
     console.log(path, "restore", id, job.storage, "unchanged ETag");
+
+    // Servarr apps always ask for file deletion after an import. An acknowledgment must keep the files.
+    for (const del_files of [0, 1]) {
+      const acknowledge = () => api(`${path}?mode=history&name=delete&value=${id}&archive=1&del_files=${del_files}`);
+      const replies = await Promise.all([1, 2, 3, 4].map(acknowledge));
+      assert.deepEqual(replies.flatMap(({ nzo_ids }) => nzo_ids), [id]);
+      await checkDownloads(id);
+      assert.deepEqual((await acknowledge()).nzo_ids, []);
+      await checkDownloads(id);
+      await change("history", "restore");
+      await checkDownloads();
+      console.log(path, `import acknowledgment del_files=${del_files}`, id, "archived once, restored with unchanged ETag");
+    }
+
+    // A raw NZB with curl's default content type still uses the file size limit.
+    const raw = await api(`${path}?mode=addfile&name=Pair-${article}.nzb&cat=tv&pp=0`, {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: index([article, "single-publish-0"], " ".repeat(16 * 1024)),
+    });
+    assert.equal(raw.nzo_ids.length, 1);
+    const pair = await until(() => history(path, raw.nzo_ids[0]));
+    assert.equal(pair.status, "Completed", pair.fail_message);
+    assert.equal(pair.storage, `${config.misc.complete_dir}/${directory}/Pair-${article}-${pair.nzo_id}`);
+    assert.equal(pair.path, pair.storage);
+    const prefix = pair.storage.slice(config.misc.complete_dir.length + 1) + "/";
+    assert.deepEqual((await bucket.list({ prefix })).objects.map(o => o.key.slice(prefix.length)).sort(),
+      [file, "single-0.txt"].sort());
+    console.log(path, "raw addfile", pair.nzo_id, "two files in", pair.storage);
   }
+
+  const [id, { path, key: outputKey }] = downloads.entries().next().value;
+  const deletions = async () => (await api("/api/admin/audit")).records
+    .filter(({ entry }) => entry.action === "delete_completed_output").length;
+  assert.equal(await deletions(), 0, "an import acknowledgment is not audited as a file deletion");
+  const removal = (archive) => `${path}?mode=history&name=delete&value=${id}&archive=${archive}&del_files=1`;
+  const roles = await mf.getWorker("role-boundary");
+  for (const sub of ["operator-fixture", "submit-fixture"]) {
+    for (const [method, archive] of [["GET", 1], ["POST", 0]]) {
+      const response = await roles.fetch(`https://protected.example${removal(archive)}`, {
+        method, headers: { "Cf-Access-Jwt-Assertion": token({ sub }), "X-API-Key": key },
+      });
+      assert.equal(response.status, 403);
+    }
+  }
+  await checkDownloads();
+  // The dashboard's explicit deletion removes this job's files only.
+  const remove = () => api(removal(0), { method: "POST" });
+  assert.deepEqual((await remove()).nzo_ids, [id]);
+  assert.deepEqual((await remove()).nzo_ids, []);
+  assert.equal(await deletions(), 2);
+  await until(async () => (await bucket.head(outputKey)) === null);
+  assert.equal(await history(path, id), undefined);
+  assert.equal(await history(path, id, true), undefined);
+  downloads.delete(id);
+  await checkDownloads();
+
+  const failed = await add("Missing article", ["missing"], 0);
+  const failure = await finished(failed);
+  assert.equal(failure.status, "Failed");
+  assert.ok(failure.fail_message);
+  assert.equal(failure.script, "None");
+  assert.equal(failure.size, `${failure.bytes} B`);
+  assert.equal(failure.storage, "");
+  for (const del_files of [0, 1]) {
+    assert.deepEqual((await arr("history", { name: "delete", value: failed, archive: 1, del_files })).nzo_ids, []);
+  }
+  assert.equal((await history(path, failed)).status, "Failed");
+  assert.deepEqual((await arr("history", { name: "delete", value: failed, archive: 0 })).nzo_ids, [failed]);
+  console.log(path, "explicit deletion restricted to the completed job, failed removal verified");
 }
 
 function sampleClient(bucket, manual, settings) {
@@ -2425,13 +2512,14 @@ function sampleClient(bucket, manual, settings) {
     const [slot] = (await arr("queue", { nzo_ids: id })).queue.slots;
     if (slot) return { section: "queue", status: slot.status, phase: slot.status, location: "" };
     const [row] = (await arr("history", { nzo_ids: id })).history.slots;
-    return row && { section: "history", status: row.status, phase: row.action_line, location: row.storage, failure: row.fail_message };
+    return row && { section: "history", status: row.status, phase: row.action_line, location: row.path, storage: row.storage, failure: row.fail_message };
   };
   const complete = (job) => job?.section === "history" && job.status === (manual ? "completed" : "Completed");
   const pickup = async (job) => {
     if (!complete(job)) return null;
     assert.ok(job.location.startsWith(completedRoot), job.location);
     const { objects } = await bucket.list({ prefix: `${job.location.slice(completedRoot.length)}/` });
+    if (!manual) assert.deepEqual(objects.map(({ key }) => completedRoot + key), [job.storage]);
     return Promise.all(objects.map(async ({ key }) => {
       const data = Buffer.from(await (await bucket.get(key)).arrayBuffer());
       return { location: `${completedRoot}${key}`, bytes: data.length, sha256: sha256(data) };
@@ -3292,7 +3380,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal((await request(`${mount}${stylePath}`)).status, 200);
   assert.equal((await request(`${mount}/app.js`)).status, 200);
   assert.equal((await request(`${mount}/app.css`)).status, 200);
-  assert.equal((await api(`${mount}${catalogPath}`)).Queue, "Cola");
+  const spanish = await api(`${mount}${catalogPath}`);
+  assert.equal(spanish.Queue, "Cola");
   assert.equal((await api(`${mount}/api/media-client`)).api_path, `${mount}/api`);
   assert.equal((await api(`${mount}/api?mode=version`)).version, "4.5.0");
   assert.equal((await api(`${mount}/translations/es.json`)).Queue, "Cola");
@@ -3303,7 +3392,12 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     headers: { "X-API-Key": key },
   })).status, 400);
   assert.match(html, /Fixture &lt;Worker&gt;/);
-  assert.match(html, /Sonarr and Radarr/);
+  const clientHelp = html.match(/<h2>Connect a Usenet app<\/h2>[\s\S]*?<div id="media-client"/)?.[0];
+  assert.ok(clientHelp);
+  assert.match(clientHelp, /Sonarr, Radarr, Lidarr, Readarr, Whisparr/);
+  for (const [, message] of clientHelp.matchAll(/>([^<>]+)</g)) {
+    if (message.trim()) assert.ok(spanish[message], `Missing Spanish setup text: ${message}`);
+  }
   assert.match(html, /Preview saved feed/);
   assert.match(html, /Test saved indexer/);
   assert.match(html, /Search enabled indexers/);
@@ -3399,6 +3493,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(await arr("get_cats"), { categories: ["*", "tv"] });
   const { config: arrConfig } = await arr("get_config");
   assert.equal(arrConfig.misc.complete_dir, "/media/incoming");
+  assert.equal(arrConfig.misc.history_retention_option, "all");
   assert.equal(arrConfig.categories.find((category) => category.name === "tv").dir, "tv");
   assert.deepEqual(arrConfig.sorters, []);
   assert.deepEqual(arrConfig.servers[1].policy, settings.servers[1].policy);
@@ -3410,11 +3505,18 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   });
   await api("/api/settings", { method: "PUT", body: JSON.stringify({
     ...settings,
-    output: { ...settings.output, sorters: [{ kind: "episode", categories: ["tv"], folder: "{release}" }] },
+    history_max_entries: 50,
+    output: { ...settings.output, sorters: [
+      { kind: "episode", categories: ["tv"], folder: "{release}" },
+      { enabled: false, categories: ["default"], folder: "{release}" },
+    ] },
   }) });
   const { config: sortedConfig } = await arr("get_config");
   assert.equal(sortedConfig.misc.enable_tv_sorting, false);
   assert.deepEqual(sortedConfig.sorters[0].categories, ["tv"]);
+  assert.deepEqual(sortedConfig.sorters.map(rule => [rule.is_active, rule.sort_cats]), [[true, ["tv"]], [false, ["Default"]]]);
+  assert.equal(sortedConfig.misc.history_retention_option, "number-archive");
+  assert.equal(sortedConfig.misc.history_retention_number, 50);
   await arr("set_config", { section: "misc", keyword: "log_level", value: "info" });
   await arr("set_config", { section: "misc", keyword: "api_logging", value: "1" });
   await arr("set_config", { section: "misc", keyword: "api_warnings", value: "true" });
@@ -3840,9 +3942,15 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   ]);
   assert.deepEqual(simultaneous.map(({ status }) => status).sort(), [200, 409]);
   const concurrentWinner = (await simultaneous.find(({ ok }) => ok).json()).nzo_ids[0];
-  const remoteDuplicate = (await arr("addurl", {
-    name: "https://index.example.net/plain.nzb", nzbname: "Fixture.Show.S01E02.Remote",
-  })).nzo_ids[0];
+  const remoteResponse = await request("/api?mode=addurl&output=json", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      apikey: key, name: "https://index.example.net/plain.nzb", nzbname: "Fixture.Show.S01E02.Remote",
+    }).toString(),
+  });
+  assert.equal(remoteResponse.status, 200);
+  const remoteDuplicate = (await remoteResponse.json()).nzo_ids[0];
   const remoteSlot = await until(async () =>
     (await arr("queue", { nzo_ids: remoteDuplicate })).queue.slots.find(({ status }) => status === "Paused"));
   assert.equal(remoteSlot.stage, "Possible media duplicate");
@@ -3978,18 +4086,24 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     await arr("queue", { name: "delete", value: bundle.nzo_ids.join(",") });
   }
   const multi = new FormData();
+  multi.set("mode", "addfile");
+  multi.set("apikey", key);
+  multi.set("cat", "2040");
   multi.append("name", new File([index(["multi-first"])], "First.nzb"));
   multi.append("name", new File([index(["multi-second"])], "Second.nzb"));
   const multiRequest = new Request("https://fixture/", { method: "POST", body: multi });
-  const uploaded = await arr("addfile", { cat: "2040" }, {
+  const multiResponse = await request("/api", {
     method: "POST", body: await multiRequest.arrayBuffer(),
     headers: { "Content-Type": multiRequest.headers.get("Content-Type") },
   });
+  assert.equal(multiResponse.status, 200);
+  const uploaded = await multiResponse.json();
   assert.equal(uploaded.nzo_ids.length, 2);
   assert.ok((await arr("queue", { nzo_ids: uploaded.nzo_ids.join(",") })).queue.slots.every(({ cat }) => cat === "tv"));
   await arr("queue", { name: "delete", value: uploaded.nzo_ids.join(",") });
   const gzip = await arr("addfile", { name: "Compressed.nzb.gz", cat: "tv", nzbname: "Renamed upload" }, {
-    method: "POST", body: gzipSync(index(["gzip"])),
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: gzipSync(index(["gzip"])),
   });
   const bzip = await arr("addfile", { name: "Bzip.nzb.bz2", cat: "tv", pp: 2 }, {
     method: "POST", body: Buffer.from(
@@ -4005,6 +4119,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     cat: "2040", priority: -2 })).nzo_ids[0];
   const failedGrab = await finished(grab);
   assert.equal(failedGrab.status, "Failed");
+  assert.equal(failedGrab.script, "None");
+  assert.equal(typeof failedGrab.size, "string");
   assert.match(failedGrab.fail_message, /Invalid NZB index/);
   const { grab_payload: sealedGrab } = await db.prepare("SELECT grab_payload FROM jobs WHERE id = ?").bind(grab).first();
   assert.ok(sealedGrab && !sealedGrab.includes("fixture-grab-query"));
@@ -4470,7 +4586,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(await (await bucket.get(`${repairRoot}/beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await api(`/api/jobs?history_nzo_ids=${repairOnly}`)).history[0].can_remove_output, 1);
   await bucket.put(`${repairRoot}/unmanaged.txt`, "neighbor");
-  await arr("history", { name: "archive", value: repairOnly });
+  const importAck = { name: "delete", value: repairOnly, archive: 1, del_files: 0 };
+  assert.deepEqual((await arr("history", importAck)).nzo_ids, [repairOnly]);
+  assert.deepEqual((await arr("history", importAck)).nzo_ids, []);
   assert.deepEqual((await arr("history", {
     name: "delete", value: "all", archive: 1, nzo_ids: repairOnly, status: "Completed", del_files: 1,
   })).nzo_ids, [repairOnly]);
@@ -5034,7 +5152,10 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     .find((job) => job.name === "sized"));
   assert.equal(sized.status, "Completed", sized.fail_message);
   assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
-  assert.equal(feed.storage, `/media/incoming/media/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.path, `/media/incoming/media/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.storage, `${feed.path}/feed.txt`);
+  assert.equal(feed.size, `${feed.bytes} B`);
+  assert.equal(feed.script, "None");
   for (const [job, priority, post_processing] of [[feed, 2, 1], [sized, 1, 0]]) {
     assert.deepEqual(await db.prepare("SELECT priority, post_processing FROM jobs WHERE id = ?").bind(job.nzo_id).first(),
       { priority, post_processing });
@@ -5049,7 +5170,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(feedEvent.name, "feed");
   assert.equal(feedEvent.category, "movies");
   assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}`);
-  assert.equal(feedEvent.output, feed.storage);
+  assert.equal(feedEvent.output, feed.path);
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
   assert.equal(feedEvent.failure, undefined);
