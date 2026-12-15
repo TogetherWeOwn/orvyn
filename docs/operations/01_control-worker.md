@@ -23,12 +23,14 @@ For a media client that imports from the destination bucket, mount the bucket on
 
 ```sh
 rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cache-mode off \
-  --exclude '/_duplicates/**' --exclude '/_indexes/**'
+  --dir-cache-time 0 --exclude '/_duplicates/**' --exclude '/_indexes/**'
 ```
 
 Keep this mount read-only. Through a writable mount, an app that moves files removes the finished file from the bucket. Apps that can copy import straight from the read-only mount. Apps that always move fail on it, and a failed upgrade can leave the library with neither the old file nor the new one. [Choose how the app reads finished files](#choose-how-the-app-reads-finished-files) lists both groups.
 
-The mount caches folder listings for five minutes, so a new job can take that long to appear.
+Keep `--dir-cache-time 0`. Without it, rclone reuses a folder listing for five minutes, so the next job in the same category stays hidden and some apps stop looking for it.
+
+With it, every lookup lists the folders again. Allow about four list requests each time an app checks a job, and one more for each further 1,000 jobs in the category. An app that checks one waiting job every minute sends about 175,000 a month. An idle mount sends none. R2 bills list requests as [Class A operations](https://developers.cloudflare.com/r2/pricing/).
 
 For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the `BENCHMARK_API_TOKEN` Worker secret, scoped to the deployment account with Analytics Read.
 
@@ -198,6 +200,8 @@ For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remo
 
 Prowlarr does not import files.
 
+Before you allow upgrades, [make sure you can get old library files back](#keep-old-library-files-recoverable).
+
 Never map an app that always moves to the bucket mount. On a read-only mount the import fails. For an upgrade, most of these apps delete the old library file before they move the new one, so a failed move leaves neither. On a writable mount the import works, but the finished file is gone from the bucket. Turning off automatic removal prevents neither. Do not put an overlay filesystem over the mount either. Linux does not support changes beneath a mounted overlay, and every new job changes the bucket.
 
 To make a working copy, save this script as `copy-job.sh`. `completed-remote` is the rclone remote behind the read-only mount. `/srv/worker-imports` is a folder on local storage with room for the job.
@@ -214,13 +218,27 @@ mv -T "$work/staging/$job" "$work/ready/$job"
 ```
 
 1. Map `misc.complete_dir` to `/srv/worker-imports/ready`. The job folder `/media/incoming/tv/job` is then `/srv/worker-imports/ready/tv/job`. Give the app write access to `ready`, but do not map or scan `staging`.
-2. When history reports `Completed`, run `sh copy-job.sh tv/job` with the category and job folder from `path`. Run it as the app's user so the app can move the files.
+2. When history reports `Completed`, run `sh copy-job.sh 'tv/job'` with the category and job folder from `path`. Keep the single quotes, because folder names can contain spaces. If the name contains an apostrophe, type it as `'\''`. Run it as the app's user so the app can move the files.
 3. Let the app import. Until the folder appears in `ready`, the app reports a missing path, leaves the library alone and tries again. ChaptarrNG stops instead, so choose **Retry import** there once the copy is ready.
 4. Check the library file, then delete what is left of the job in `ready`.
 
-The script compares every byte with the bucket and moves the job into `ready` only if all files match. If it fails, the app sees nothing. Fix the cause and run it again. Do not copy straight into `ready`: the app can import a partial file and delete the old library file for it. Keep `staging` and `ready` on the same filesystem so that the folder appears all at once. Copy from the remote, not from the mount, because a cached listing can hide files.
+The script compares every byte with the bucket and moves the job into `ready` only if all files match. If it fails, the app sees nothing. Fix the cause and run it again. Do not copy straight into `ready`: the app can import a partial file and delete the old library file for it. Keep `staging` and `ready` on the same filesystem so that the folder appears all at once. Copy from the remote, not from the mount, so that the check reads the bucket itself.
 
-The import takes the working copy, and the finished files stay in the bucket until you delete them. Set the app's **Recycling Bin** as well, where it has one, so you can get back a library file that an upgrade replaced.
+The import takes the working copy, and the finished files stay in the bucket until you delete them.
+
+### Keep old library files recoverable
+
+An upgrade replaces a file in the library. The bucket still has the new file if the import fails, but the old one can be gone. In apps that use a working copy, set **Recycling Bin** where there is one.
+
+With the settings above, four apps on the read-only mount remove or overwrite the old file before the new one is complete. rclone retries through a short outage. If the bucket stays unreachable, the import fails and can leave a partial file in the library.
+
+- **Sportarr** removes the old file first. Under **Media Management**, set **Recycle Bin Path** to a folder outside the library. Create the folder yourself and let Sportarr write to it. If it is missing or not writable, the old file can be deleted for good. **Recycle Bin Cleanup** empties the bin after 7 days unless you change it.
+- **Issuarr** has no recycle bin. With **Copy**, it writes over a library file that has the same name. **Move duplicates to a folder** does not help, because it only works with **Move**. Back up the library before an upgrade. Use separate copies or snapshots, not hard links, which Issuarr overwrites too.
+- **Comicarr** and **Playerr** have no recycle bin either and replace a file that has the same name. Back up their libraries in the same way.
+
+Sportarr does not put the old file back after a failed upgrade. Copy it from the bin and remove the date and time from the front of its name. The bin can also hold a partial file from the failed attempt, so check that the file plays.
+
+Sportarr can read a working copy instead of the mount. It waits until the folder appears, and an outage can no longer interrupt its import. Do not do this with Issuarr, which checks for the file once and then stops looking.
 
 ### Turn off automatic removal
 
@@ -276,12 +294,12 @@ These settings do not change how an app imports. A Servarr app moves the file ei
    created in step 2. Check that Radarr sends a multipart `addfile` request
    with `cat=movies` and that the successful response returns a job ID.
 6. Check the Worker's category-filtered `queue` and `history` for that job ID.
-   Once history reports `Completed`, run `copy-job.sh` with `movies/` and the
-   job folder. Radarr reports a missing path until the script succeeds, and can
-   import as soon as it does. Run Radarr's `RefreshMonitoredDownloads` command
-   or wait for its scheduled import. Verify `downloadFolderImported` for the
-   same download ID in Radarr's history and verify the size or SHA-256 of the
-   file it put in the library. Check that the finished file is still in the
+   Once history reports `Completed`, run `sh copy-job.sh 'movies/job'` with the
+   job folder from `path`. Radarr reports a missing path until the script
+   succeeds, and can import as soon as it does. Run Radarr's
+   `RefreshMonitoredDownloads` command or wait for its scheduled import. Verify
+   `downloadFolderImported` for the same download ID in Radarr's history and
+   verify the size or SHA-256 of the file it put in the library. Check that the finished file is still in the
    bucket. Stop the temporary client and gateway, revoke test credentials and
    remove the test data.
 

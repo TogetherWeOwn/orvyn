@@ -519,8 +519,9 @@
           <ol>
             <li>Add a Usenet download client in the app. Use HTTPS, the full API key and a separate category for each app.</li>
             <li>Allow the app or its gateway through Cloudflare Access. Leave /api out of the URL base and test the connection.</li>
-            <li>For apps that can copy, mount the completed bucket read-only on the app’s host. Set AoNarr to Hardlink, and Comicarr, Issuarr and Mangarr to Copy.</li>
+            <li>For apps that can copy, mount the completed bucket read-only on the app’s host and turn off the mount’s folder cache, so each new job shows at once. Set AoNarr to Hardlink, and Comicarr, Issuarr and Mangarr to Copy.</li>
             <li>Sonarr, Radarr, Lidarr, Readarr, Whisparr, Bonarr, Bookshelf, BookshelfNG, Chaptarr, ChaptarrNG, Librarr, Gamearr and Gamarr always move files. Do not point them at the bucket. Copy each completed job to separate writable storage, check the copy, and only then place it where the app looks. If they read the bucket directly, an upgrade can delete the old library file and then fail, or the import can remove the finished file.</li>
+            <li>Before you allow upgrades, make sure you can get old library files back. In Sportarr, set Recycle Bin Path to a folder that already exists. Comicarr, Issuarr and Playerr have no recycle bin, so back up their libraries.</li>
             <li>If the paths differ, map the completed path below to the folder the app reads. Comicarr and Issuarr need a download with one file.</li>
             <li>Give the app the Operator role and turn off its automatic removal of completed and failed downloads. Those requests ask to delete files, which needs the Admin role. Archive or delete entries in History instead. This does not stop an app from moving files during an import.</li>
           </ol>
