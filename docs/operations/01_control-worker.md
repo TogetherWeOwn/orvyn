@@ -173,7 +173,7 @@ Choose the Usenet client that uses an API key and sends `addfile` or `addurl` re
 | Direct grabs from manual searches | [Prowlarr](https://wiki.servarr.com/prowlarr/quick-start-guide) sends the download. Configure each library app's own client for automated grabs and imports. |
 
 1. In Orvyn, create a separate category for each app. Leave sorting off for those categories and set the visible history limit to zero so entries stay available through import. **Connect a Usenet app** shows the host, API path, completed path and category folders. The authenticated `GET /api/media-client` returns the same mappings.
-2. Allow the app through Cloudflare Access. For clients without service-token headers, use a trusted gateway that adds the headers and preserves the method, query and body. Use the full Worker API key and an Operator identity for submission, polling and queue management. Keep keys and request URLs out of logs.
+2. Allow the app through Cloudflare Access. For clients without service-token headers, use a trusted gateway that adds the headers and preserves the method, query and body. Use the full Worker API key and an Operator identity for submission, polling and queue management. Without `ACCESS_ROLE_MAP`, every Access identity is Admin. [Map the app's identity](#cloudflare-access) to `operator`, and map each other identity that needs access. Keep keys and request URLs out of logs.
 3. In the app's download client settings, enable SSL, enter the host and port (normally 443), and match the category exactly. Leave **URL Base** blank for `/api`, or enter `/downloads` for `/downloads/api`. A client with a fixed `/api` path needs a root endpoint or a gateway mapping. Use **Test** where available. Check `version`, `get_cats`, `get_config` and `fullstatus` if setup fails.
 4. For imports, [mount the completed bucket](#bindings-and-storage) where the app can read it. Map the exact client host and remote `misc.complete_dir` to that mount, or use identical paths if the app has no mapping feature. For example, mapping `/media/incoming` to `/mnt/worker-downloads` makes the job folder `/media/incoming/tv/job` visible at `/mnt/worker-downloads/tv/job`. Preserve the category and job folders. Use a separate library root and writable scratch space if the app requires moves.
 
@@ -181,7 +181,27 @@ In completed history, `path` is the job folder. For a single published file, `st
 
 Prefer an NZB upload when the indexer is private. Apps that submit by URL, including Mangarr, Playerr and Shelfarr, need a public HTTPS NZB URL reachable by the Worker. Track the returned `nzo_ids` by matching `nzo_id` and category in queue and history. Import only a `Completed` entry with readable files. Verify the app records the same ID and the library file matches the output. See the [Radarr walkthrough](#verify-a-radarr-grab-and-import).
 
-A single-job import acknowledgment (`GET /api?mode=history&name=delete&value=<id>&archive=1&del_files=0`) archives the completed entry once and keeps its files. Leave source deletion off. Requesting `del_files=1` requires Admin and can permanently remove the output and its record. For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remove the failed entry with `archive=0`. Never import a partial folder.
+For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remove the failed entry. Never import a partial folder.
+
+### Turn off automatic removal
+
+With the recommended Operator identity, turn off the app's automatic removal of completed and failed downloads. In Sonarr, Radarr, Lidarr, Readarr and Whisparr, turn off **Remove Completed** and **Remove Failed** on the download client. Both are on by default. These apps always send `del_files=1`, which requires Admin, so an Operator gets HTTP 403. The import still succeeds, and the entry and its files stay. The app repeats a refused completed removal each time it processes downloads.
+
+Clear the entries yourself. In **History**, choose **Archive** for an imported job and **Delete history** for a failed one. An Operator can do both, and neither deletes finished files. The API equivalents are `GET /api?mode=history&name=delete&value=<id>&del_files=0` with `archive=1` for a completed job and `archive=0` for a failed one.
+
+Published client versions send these requests for one job:
+
+| Automatic removal | Request | Operator | Admin |
+| --- | --- | --- | --- |
+| Completed, Servarr apps and their forks except Bonarr | `archive=1&del_files=1` | 403, no change | Archives the entry once and keeps the files |
+| Failed, the same apps | `archive=0&del_files=1` | 403, no change | Permanently removes the failed job |
+| Completed or failed, AoNarr, Bonarr, HolyArrs, Shelfarr and Sportarr, and Listenarr when set to delete files | `del_files=1` without `archive=1` | 403, no change | **Permanently deletes the job and its finished files** |
+| Completed, Comicarr and Issuarr | Neither option | Permanently removes the entry and keeps the files | Same |
+| Failed, Comicarr and Issuarr | `del_files=1` | 403, no change | Permanently removes the failed job |
+
+Do not give an app an Admin identity to make removal work. Admin can also change settings and delete finished files. You can restore an archived entry from **History**. You cannot restore a permanently removed one.
+
+Keep the app's mount read-only. Before a Servarr app sends a completed removal, it deletes the download through its own mount, and the Worker cannot prevent that.
 
 ## Verify a Radarr grab and import
 

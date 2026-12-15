@@ -1921,6 +1921,16 @@ pub(crate) fn delete_completed_files(params: &Params) -> bool {
     matches!(arg(params, "del_files"), "1" | "true")
 }
 
+/// A GET for one job with `archive=1` is how client apps acknowledge an import.
+/// It only archives: those apps also send `del_files=1`, meant for failed jobs.
+/// Dashboard POSTs and bulk requests use `archive` to select archived rows.
+pub(crate) fn import_acknowledgment(method: &Method, params: &Params) -> bool {
+    *method == Method::Get
+        && valid_id(arg(params, "value").trim())
+        && JobQuery::parse(params, 500)
+            .is_ok_and(|query| query.filters.archive && !query.filters.has_conditions())
+}
+
 async fn delete_history(
     env: &Env,
     db: &Db,
@@ -1939,23 +1949,13 @@ async fn delete_history(
     }
     let files = delete_completed_files(params);
     let value = arg(params, "value");
-    // On a single import acknowledgment, archive is the requested action.
-    // Dashboard POSTs and bulk operations use it to select archived rows.
-    if method == Method::Get
-        && query.filters.archive
-        && !query.filters.has_conditions()
-        && valid_id(value.trim())
-    {
-        if !files {
-            let archived = db.sql(
-                "UPDATE jobs SET hidden = 1, history_pinned = 0
-                 WHERE id = ? AND state = 'completed' AND finished IS NOT NULL AND hidden = 0 RETURNING id",
-                &[value.trim().into()],
-            )?.first::<String>(Some("id")).await?;
-            return Response::from_json(&json!({"status": true, "nzo_ids": archived.as_slice()}));
-        }
-        query.filters.archive = false;
-        query.filters.statuses.push("completed".into());
+    if import_acknowledgment(&method, params) {
+        let archived = db.sql(
+            "UPDATE jobs SET hidden = 1, history_pinned = 0
+             WHERE id = ? AND state = 'completed' AND finished IS NOT NULL AND hidden = 0 RETURNING id",
+            &[value.trim().into()],
+        )?.first::<String>(Some("id")).await?;
+        return Response::from_json(&json!({"status": true, "nzo_ids": archived.as_slice()}));
     }
     match value {
         "all" => {}

@@ -2,7 +2,7 @@ use worker::Method;
 
 use crate::{
     access::Role,
-    api::{arg, delete_completed_files, Params},
+    api::{arg, delete_completed_files, import_acknowledgment, Params},
     credentials::{Credential, Scope},
 };
 
@@ -113,7 +113,9 @@ pub fn audit_action(method: Method, path: &str, params: &Params) -> Option<&'sta
             }
             ("disconnect", _) => Some("provider_control"),
             ("reset_quota", _) => Some("reset_transfer_quota"),
-            ("history", "delete") if delete_completed_files(params) => {
+            ("history", "delete")
+                if delete_completed_files(params) && !import_acknowledgment(&method, params) =>
+            {
                 Some("delete_completed_output")
             }
             ("history", "delete") => Some("delete_history"),
