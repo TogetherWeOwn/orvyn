@@ -2500,6 +2500,15 @@ fn queue_slot(job: &Job, paused: bool, rate: u64) -> Value {
 
 fn history_slot(job: &Job) -> Value {
     let failure = job.failure_message().unwrap_or("");
+    let path = job.output.as_deref().unwrap_or("");
+    let file = job.single_output_key.as_deref().and_then(|key| {
+        key.strip_prefix(job.output_prefix.as_deref()?)?
+            .strip_prefix('/')
+    });
+    let storage = match file {
+        Some(name) if !path.is_empty() && job.state == "completed" => format!("{path}/{name}"),
+        _ => path.to_owned(),
+    };
     let stages = job
         .history_stages
         .as_deref()
@@ -2508,7 +2517,8 @@ fn history_slot(job: &Job) -> Value {
     json!({
         "nzo_id": job.id, "name": job.name, "nzb_name": format!("{}.nzb", job.name), "category": category(job),
         "status": if job.state == "completed" { "Completed" } else { "Failed" },
-        "bytes": job.bytes, "storage": job.output.as_deref().unwrap_or(""), "fail_message": failure,
+        "bytes": job.bytes, "size": client_size(job.bytes), "storage": storage, "path": path,
+        "script": "None", "fail_message": failure,
         "failure_ref": job.failure_ref(),
         "script_line": "", "action_line": job.phase,
         "stage_log": stages,
@@ -3177,6 +3187,10 @@ async fn submission_form(
         }
         MAX_INDEX + 64 * 1024
     } else if content.starts_with("application/x-www-form-urlencoded") {
+        // curl also uses this type for raw NZB bytes. Leave that stream for upload_indexes.
+        if arg(params, "mode") == "addfile" {
+            return Ok(None);
+        }
         16 * 1024
     } else {
         return Ok(None);

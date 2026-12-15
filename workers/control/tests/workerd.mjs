@@ -2390,9 +2390,12 @@ async function clientSmoke(bucket) {
     assert.deepEqual(await queue(), []);
     assert.equal(job.category, "tv");
     const folder = `${directory}/${name}-${id}`;
-    assert.equal(job.storage, `${config.misc.complete_dir}/${folder}`);
     const [file, expected] = parts.get(`<${article}>`);
-    const object = await bucket.get(`${folder}/${file}`);
+    assert.equal(job.path, `${config.misc.complete_dir}/${folder}`);
+    assert.equal(job.storage, `${job.path}/${file}`);
+    assert.equal(job.size, `${expected.length} B`);
+    assert.equal(job.script, "None");
+    const object = await bucket.get(job.storage.slice(config.misc.complete_dir.length + 1));
     assert.ok(object && Buffer.from(await object.arrayBuffer()).equals(expected),
       `${path} job ${id} has missing or incorrect output`);
     downloads.set(id, { path, storage: job.storage, key: object.key, etag: object.etag });
@@ -2413,6 +2416,21 @@ async function clientSmoke(bucket) {
     await change("history", "restore");
     await checkDownloads();
     console.log(path, "repeated import acknowledgment", id, "archived once, restored with unchanged ETag");
+
+    // A raw NZB with curl's default content type still uses the file size limit.
+    const raw = await api(`${path}?mode=addfile&name=Pair-${article}.nzb&cat=tv&pp=0`, {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: index([article, "single-publish-0"], " ".repeat(16 * 1024)),
+    });
+    assert.equal(raw.nzo_ids.length, 1);
+    const pair = await until(() => history(path, raw.nzo_ids[0]));
+    assert.equal(pair.status, "Completed", pair.fail_message);
+    assert.equal(pair.storage, `${config.misc.complete_dir}/${directory}/Pair-${article}-${pair.nzo_id}`);
+    assert.equal(pair.path, pair.storage);
+    const prefix = pair.storage.slice(config.misc.complete_dir.length + 1) + "/";
+    assert.deepEqual((await bucket.list({ prefix })).objects.map(o => o.key.slice(prefix.length)).sort(),
+      [file, "single-0.txt"].sort());
+    console.log(path, "raw addfile", pair.nzo_id, "two files in", pair.storage);
   }
 
   const [id, { path, key: outputKey }] = downloads.entries().next().value;
@@ -2437,6 +2455,9 @@ async function clientSmoke(bucket) {
   const failure = await finished(failed);
   assert.equal(failure.status, "Failed");
   assert.ok(failure.fail_message);
+  assert.equal(failure.script, "None");
+  assert.equal(failure.size, `${failure.bytes} B`);
+  assert.equal(failure.storage, "");
   for (const del_files of [0, 1]) {
     assert.deepEqual((await arr("history", { name: "delete", value: failed, archive: 1, del_files })).nzo_ids, []);
   }
@@ -2479,13 +2500,14 @@ function sampleClient(bucket, manual, settings) {
     const [slot] = (await arr("queue", { nzo_ids: id })).queue.slots;
     if (slot) return { section: "queue", status: slot.status, phase: slot.status, location: "" };
     const [row] = (await arr("history", { nzo_ids: id })).history.slots;
-    return row && { section: "history", status: row.status, phase: row.action_line, location: row.storage, failure: row.fail_message };
+    return row && { section: "history", status: row.status, phase: row.action_line, location: row.path, storage: row.storage, failure: row.fail_message };
   };
   const complete = (job) => job?.section === "history" && job.status === (manual ? "completed" : "Completed");
   const pickup = async (job) => {
     if (!complete(job)) return null;
     assert.ok(job.location.startsWith(completedRoot), job.location);
     const { objects } = await bucket.list({ prefix: `${job.location.slice(completedRoot.length)}/` });
+    if (!manual) assert.deepEqual(objects.map(({ key }) => completedRoot + key), [job.storage]);
     return Promise.all(objects.map(async ({ key }) => {
       const data = Buffer.from(await (await bucket.get(key)).arrayBuffer());
       return { location: `${completedRoot}${key}`, bytes: data.length, sha256: sha256(data) };
@@ -4068,7 +4090,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.ok((await arr("queue", { nzo_ids: uploaded.nzo_ids.join(",") })).queue.slots.every(({ cat }) => cat === "tv"));
   await arr("queue", { name: "delete", value: uploaded.nzo_ids.join(",") });
   const gzip = await arr("addfile", { name: "Compressed.nzb.gz", cat: "tv", nzbname: "Renamed upload" }, {
-    method: "POST", body: gzipSync(index(["gzip"])),
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: gzipSync(index(["gzip"])),
   });
   const bzip = await arr("addfile", { name: "Bzip.nzb.bz2", cat: "tv", pp: 2 }, {
     method: "POST", body: Buffer.from(
@@ -4084,6 +4107,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     cat: "2040", priority: -2 })).nzo_ids[0];
   const failedGrab = await finished(grab);
   assert.equal(failedGrab.status, "Failed");
+  assert.equal(failedGrab.script, "None");
+  assert.equal(typeof failedGrab.size, "string");
   assert.match(failedGrab.fail_message, /Invalid NZB index/);
   const { grab_payload: sealedGrab } = await db.prepare("SELECT grab_payload FROM jobs WHERE id = ?").bind(grab).first();
   assert.ok(sealedGrab && !sealedGrab.includes("fixture-grab-query"));
@@ -5115,7 +5140,10 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     .find((job) => job.name === "sized"));
   assert.equal(sized.status, "Completed", sized.fail_message);
   assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
-  assert.equal(feed.storage, `/media/incoming/media/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.path, `/media/incoming/media/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.storage, `${feed.path}/feed.txt`);
+  assert.equal(feed.size, `${feed.bytes} B`);
+  assert.equal(feed.script, "None");
   for (const [job, priority, post_processing] of [[feed, 2, 1], [sized, 1, 0]]) {
     assert.deepEqual(await db.prepare("SELECT priority, post_processing FROM jobs WHERE id = ?").bind(job.nzo_id).first(),
       { priority, post_processing });
@@ -5130,7 +5158,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(feedEvent.name, "feed");
   assert.equal(feedEvent.category, "movies");
   assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}`);
-  assert.equal(feedEvent.output, feed.storage);
+  assert.equal(feedEvent.output, feed.path);
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
   assert.equal(feedEvent.failure, undefined);

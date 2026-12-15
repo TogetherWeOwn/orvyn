@@ -45,6 +45,8 @@ pub struct Job {
     #[serde(default, skip_serializing)]
     pub history_stages: Option<String>,
     #[serde(default, skip_serializing)]
+    pub single_output_key: Option<String>,
+    #[serde(default, skip_serializing)]
     pub benchmark_download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_index: Option<usize>,
@@ -594,7 +596,12 @@ impl Db {
         gate: Option<&QueueReadGate>,
     ) -> Result<D1PreparedStatement> {
         let query = if history {
+            // Two keys suffice to distinguish a single file from a directory.
+            // Use the committed publication record, even after an import moves the file.
             format!("SELECT jobs.*, (publication_destination IS NOT NULL AND output IS NOT NULL) AS can_remove_output,
+                (SELECT min(object_key) FROM (
+                    SELECT object_key FROM completed_objects WHERE job_id = jobs.id LIMIT 2
+                ) HAVING count(*) = 1) AS single_output_key,
                 (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
                 FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
              FROM jobs WHERE finished IS NOT NULL AND state IN ('completed', 'failed') AND history_removed = 0
