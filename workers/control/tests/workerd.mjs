@@ -2408,14 +2408,18 @@ async function clientSmoke(bucket) {
     await checkDownloads();
     console.log(path, "restore", id, job.storage, "unchanged ETag");
 
-    const acknowledge = () => api(`${path}?mode=history&name=delete&value=${id}&archive=1&del_files=0`);
-    assert.deepEqual((await acknowledge()).nzo_ids, [id]);
-    await checkDownloads(id);
-    assert.deepEqual((await acknowledge()).nzo_ids, []);
-    await checkDownloads(id);
-    await change("history", "restore");
-    await checkDownloads();
-    console.log(path, "repeated import acknowledgment", id, "archived once, restored with unchanged ETag");
+    // Servarr apps always ask for file deletion after an import. An acknowledgment must keep the files.
+    for (const del_files of [0, 1]) {
+      const acknowledge = () => api(`${path}?mode=history&name=delete&value=${id}&archive=1&del_files=${del_files}`);
+      const replies = await Promise.all([1, 2, 3, 4].map(acknowledge));
+      assert.deepEqual(replies.flatMap(({ nzo_ids }) => nzo_ids), [id]);
+      await checkDownloads(id);
+      assert.deepEqual((await acknowledge()).nzo_ids, []);
+      await checkDownloads(id);
+      await change("history", "restore");
+      await checkDownloads();
+      console.log(path, `import acknowledgment del_files=${del_files}`, id, "archived once, restored with unchanged ETag");
+    }
 
     // A raw NZB with curl's default content type still uses the file size limit.
     const raw = await api(`${path}?mode=addfile&name=Pair-${article}.nzb&cat=tv&pp=0`, {
@@ -2434,17 +2438,25 @@ async function clientSmoke(bucket) {
   }
 
   const [id, { path, key: outputKey }] = downloads.entries().next().value;
-  const cleanup = `${path}?mode=history&name=delete&value=${id}&archive=1&del_files=1`;
+  const deletions = async () => (await api("/api/admin/audit")).records
+    .filter(({ entry }) => entry.action === "delete_completed_output").length;
+  assert.equal(await deletions(), 0, "an import acknowledgment is not audited as a file deletion");
+  const removal = (archive) => `${path}?mode=history&name=delete&value=${id}&archive=${archive}&del_files=1`;
   const roles = await mf.getWorker("role-boundary");
   for (const sub of ["operator-fixture", "submit-fixture"]) {
-    const response = await roles.fetch(`https://protected.example${cleanup}`, {
-      headers: { "Cf-Access-Jwt-Assertion": token({ sub }), "X-API-Key": key },
-    });
-    assert.equal(response.status, 403);
+    for (const [method, archive] of [["GET", 1], ["POST", 0]]) {
+      const response = await roles.fetch(`https://protected.example${removal(archive)}`, {
+        method, headers: { "Cf-Access-Jwt-Assertion": token({ sub }), "X-API-Key": key },
+      });
+      assert.equal(response.status, 403);
+    }
   }
   await checkDownloads();
-  assert.deepEqual((await api(cleanup)).nzo_ids, [id]);
-  assert.deepEqual((await api(cleanup)).nzo_ids, []);
+  // The dashboard's explicit deletion removes this job's files only.
+  const remove = () => api(removal(0), { method: "POST" });
+  assert.deepEqual((await remove()).nzo_ids, [id]);
+  assert.deepEqual((await remove()).nzo_ids, []);
+  assert.equal(await deletions(), 2);
   await until(async () => (await bucket.head(outputKey)) === null);
   assert.equal(await history(path, id), undefined);
   assert.equal(await history(path, id, true), undefined);
@@ -2463,7 +2475,7 @@ async function clientSmoke(bucket) {
   }
   assert.equal((await history(path, failed)).status, "Failed");
   assert.deepEqual((await arr("history", { name: "delete", value: failed, archive: 0 })).nzo_ids, [failed]);
-  console.log(path, "import cleanup restricted to the completed job, failed removal verified");
+  console.log(path, "explicit deletion restricted to the completed job, failed removal verified");
 }
 
 function sampleClient(bucket, manual, settings) {
