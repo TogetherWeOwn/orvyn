@@ -233,22 +233,34 @@ A separate category is not enough for Playerr. It ignores the category you set i
 
 For each job, Playerr tries the folder you map. If the job is outside that folder, it tries the path that Orvyn reports. Close off both before you start Playerr:
 
-1. In Orvyn, add a category that only Playerr uses, such as `games`. Pick a name that no earlier job has used. Do not use `default`, which takes every download sent without a category. Under **Category defaults**, leave **Output directory** blank so that the folder gets the category's name.
-2. Compare the folders listed under **Connect a Usenet app**, including **Default**. No other category may use the folder `games` or a folder inside it, such as `games/software`. Playerr's folder must not be inside another category's folder either. Check this again whenever you add a category or change a folder.
-3. Give Playerr its own mount of that folder only:
+1. Choose a folder name that no other category has ever used, such as `playerr`. No other category may ever have used a folder inside it either, such as `playerr/software`. Moving or renaming the other category does not free its old folder. Orvyn leaves finished jobs where it published them, so Playerr can still import them and replace a library file.
+2. Before you set anything up, list that folder in the bucket:
 
    ```sh
-   rclone mount completed-remote:bucket/games /mnt/playerr/games --read-only --vfs-cache-mode off --dir-cache-time 0
+   rclone lsf completed-remote:bucket/playerr
+   echo $?
+   ```
+
+   The only output must be `0`, which means that the listing worked and the folder is empty.
+   - If it lists anything, choose another unused name and run the check again. Never clear the folder to make it pass, because it can hold another app's finished jobs.
+   - If it prints an error or another number, stop. Fix the error and run the check again. A failed listing does not show that the folder is empty.
+   - If you are not sure that the name is unused, choose another one, even if the folder is empty. Its files may have been deleted, or a job may not have finished yet.
+3. In Orvyn, add a category with that name, `playerr`, that only Playerr uses. Do not use `default`, where downloads without a category can go. Under **Category defaults**, leave **Output directory** blank so that the folder gets the category's name. Leave **Indexer category aliases** blank too, so that tagged downloads from other apps stay out.
+4. Compare the folders listed under **Connect a Usenet app**, including **Default**. No other category may use the folder `playerr` or a folder inside it. Playerr's folder must not be inside another category's folder either. Check this again whenever you add a category or change a folder. If another category ever uses Playerr's folder, even for one job, stop Playerr and start again at step 1 with a new name.
+5. Give Playerr its own mount of that folder only:
+
+   ```sh
+   rclone mount completed-remote:bucket/playerr /mnt/playerr --read-only --vfs-cache-mode off --dir-cache-time 0
    ```
 
    This works before the first job finishes. A folder inside the mount of the whole bucket does not exist until then, so a container cannot map it.
-4. Keep the path that Orvyn reports away from Playerr:
-   - **In a container**, map only `/mnt/playerr/games` from the bucket. Never map the whole bucket, even if it shows only Playerr's folder today.
+6. Keep the path that Orvyn reports away from Playerr:
+   - **In a container**, map only `/mnt/playerr` from the bucket. Never map the whole bucket, even if it shows only Playerr's folder today.
    - **Without a container**, do not mount or link anything at the reported path. Mount the bucket for other apps somewhere else, such as `/mnt/worker-downloads`. If another app on the same machine needs the reported path, run Playerr in a container.
-5. In Playerr's download client, set **Category** to `games`, then set **Remote Path** to `/media/incoming/games` and **Local Path** to `/mnt/playerr/games`.
-6. Run `ls -d /media/incoming` as Playerr's user. If Playerr runs in a container, use a container with the same image and folder mapping. The command must report that the path does not exist. If the path exists, do not start Playerr, whatever the folder shows. Another category's folder appears there only when its first job finishes. Go back to step 4.
+7. In Playerr's download client, set **Category** to `playerr`, then set **Remote Path** to `/media/incoming/playerr` and **Local Path** to `/mnt/playerr`.
+8. Run `ls -d /media/incoming` as Playerr's user. If Playerr runs in a container, use a container with the same image and folder mapping. The command must report that the path does not exist. If the path exists, do not start Playerr, whatever the folder shows. Another category's folder appears there only when its first job finishes. Go back to step 6.
 
-Step 6 does not check the folders from step 2, so do both. If you have ever changed the completed path, older jobs still report the earlier one. Run step 6 for that path too.
+Step 8 does not check Playerr's own folder, so do steps 1 to 4 as well. If you have ever changed the completed path, older jobs still report the earlier one. Run step 8 for that path too.
 
 Playerr forgets what it has tried when it stops. At the next start it imports its listed jobs again and replaces library files with the same name. Choose **Archive** in **History** for each Playerr job once you have [checked its library file](#recover-a-download-an-app-missed).
 
@@ -314,11 +326,11 @@ Issuarr, Comicarr and Playerr look for a finished download once. If the mount is
    - **Playerr**: do not restart it to recover a job. A restart repeats earlier imports, and it misses a job that is not among the newest 500 entries. Copy the job to a new folder in the library instead, then compare the two:
 
      ```sh
-     mkdir '/library/job' && cp -a '/mnt/playerr/games/job/.' '/library/job/'
-     diff -r '/mnt/playerr/games/job' '/library/job'
+     mkdir '/library/job' && cp -a '/mnt/playerr/job/.' '/library/job/'
+     diff -r '/mnt/playerr/job' '/library/job'
      ```
 
-     If `mkdir` reports that the folder exists, use another name in both commands. `diff` prints nothing when every file is whole. If the copy failed or `diff` prints anything, delete the folder you just made and copy again. Then choose **Scan Now** next to **Library (Scan Folder)** in Playerr's settings. The scan needs IGDB credentials and skips `.zip`, `.rar` and `.7z` files by default.
+     If the job finished in a folder that Playerr used before, copy it from the mount of the whole bucket instead. If `mkdir` reports that the folder exists, use another name in both commands. `diff` prints nothing when every file is whole. If the copy failed or `diff` prints anything, delete the folder you just made and copy again. Then choose **Scan Now** next to **Library (Scan Folder)** in Playerr's settings. The scan needs IGDB credentials and skips `.zip`, `.rar` and `.7z` files by default.
    - **Comicarr**: no restart is needed. Open **Activity**, then **Needs you**, and choose **Import** on the download. **Folder** must be the job folder as Comicarr sees it. Put the name of the finished file in **File or folder name**, then choose **Import**.
 5. Check that the import succeeded, not only that the app tried. Playerr logs `Successfully processed download` even when the file was missing or the copy failed. Compare the library file with the finished file, or open it. Then archive the job. Do not archive a job that another app has yet to import.
 
