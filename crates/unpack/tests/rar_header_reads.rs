@@ -1,4 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
+#![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
 
 use std::cell::RefCell;
 

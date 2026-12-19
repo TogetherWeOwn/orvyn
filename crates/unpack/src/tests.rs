@@ -1715,6 +1715,7 @@ pub(crate) mod counting {
         }
     }
 
+    #[allow(unsafe_code, reason = "GlobalAlloc is an unsafe trait")]
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             record(layout.size());

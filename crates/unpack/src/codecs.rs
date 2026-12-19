@@ -398,9 +398,10 @@ fn seven_zip(
             let dictionary = match coder.encoder_method_id() {
                 EncoderMethod::ID_LZMA | EncoderMethod::ID_PPMD => {
                     let size = props
-                        .get(1..5)
+                        .get(1..)
+                        .and_then(<[u8]>::first_chunk)
                         .ok_or(Error::Invalid("incomplete 7z coder properties"))?;
-                    u64::from(u32::from_le_bytes(size.try_into().unwrap()))
+                    u64::from(u32::from_le_bytes(*size))
                 }
                 EncoderMethod::ID_LZMA2 => match props.first().copied() {
                     Some(value @ 0..=39) => u64::from(2 | (value & 1)) << (value / 2 + 11),
