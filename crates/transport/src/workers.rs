@@ -293,15 +293,13 @@ async fn open(
             .map_err(|_| Error::Socket)?;
         (socket, None)
     };
-    let socket = OwnedSocket {
+    let mut socket = OwnedSocket {
         socket: Some((socket, permit)),
         reader,
     };
     socket
-        .socket
-        .as_ref()
-        .unwrap()
-        .0
+        .io()
+        .map_err(|_| Error::Socket)?
         .opened()
         .await
         .map_err(|_| Error::Socket)?;
@@ -350,8 +348,9 @@ struct OwnedSocket {
 }
 
 impl OwnedSocket {
-    fn io(&mut self) -> Pin<&mut Socket> {
-        Pin::new(&mut self.socket.as_mut().unwrap().0)
+    fn io(&mut self) -> io::Result<Pin<&mut Socket>> {
+        let (socket, _) = self.socket.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        Ok(Pin::new(socket))
     }
 
     #[cfg(feature = "socks5")]
@@ -389,7 +388,7 @@ impl AsyncRead for OwnedSocket {
     ) -> Poll<io::Result<()>> {
         match &mut self.reader {
             Some(reader) => Pin::new(reader).poll_read(cx, buf),
-            None => self.io().poll_read(cx, buf),
+            None => self.io()?.poll_read(cx, buf),
         }
     }
 }
@@ -537,15 +536,15 @@ impl AsyncWrite for OwnedSocket {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.io().poll_write(cx, bytes)
+        self.io()?.poll_write(cx, bytes)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io().poll_flush(cx)
+        self.io()?.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io().poll_shutdown(cx)
+        self.io()?.poll_shutdown(cx)
     }
 }
 

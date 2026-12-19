@@ -455,6 +455,8 @@ fn is_connection_limit(text: &mut [u8]) -> bool {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
+
     use super::*;
     use std::time::Duration;
     use tokio::io::{duplex, AsyncReadExt, DuplexStream};
