@@ -136,6 +136,7 @@ parts.set("<opaque-rar-par2>", ["first.par2", par2Index([["first.rar", rarPart1]
 const aliasHead = Buffer.from(Array.from({ length: 16384 }, (_, i) => (i * 7 + 3) % 251));
 const aliasX = Buffer.concat([aliasHead, Buffer.alloc(3616, 0x11)]);
 const aliasY = Buffer.concat([aliasHead, Buffer.alloc(3616, 0x22)]);
+const queueAliasIds = ["alias-a2-par2", "alias-b2-par2", "alias-c2-par2", "alias-a2", "alias-obfuscated"];
 parts.set("<alias-a2>", ["a2.bin", aliasX]);
 parts.set("<alias-obfuscated>", ["obfuscated.bin", aliasY]);
 parts.set("<alias-a2-par2>", ["a2.par2", par2Index([["a2.bin", aliasX]])]);
@@ -1948,10 +1949,15 @@ async function finished(id) {
   try {
     return await until(async () => (await api("/api?mode=history")).history.slots.find((job) => job.nzo_id === id));
   } catch (error) {
-    const audit = await api(`/api/audit/${id}`);
-    const { PIPELINE } = await mf.getBindings("control");
-    const status = await (await PIPELINE.get(id)).status();
-    throw new Error(`${error.message} ${id} ${JSON.stringify({ status, audit })}`, { cause: error });
+    const diagnostics = {};
+    try {
+      diagnostics.audit = await api(`/api/audit/${id}`);
+      const { PIPELINE } = await mf.getBindings("control");
+      diagnostics.status = await (await PIPELINE.get(id)).status();
+    } catch (lookupError) {
+      diagnostics.lookupError = lookupError.message;
+    }
+    throw new Error(`${error.message} ${id} ${JSON.stringify(diagnostics)}`, { cause: error });
   }
 }
 
@@ -4617,8 +4623,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   for (const name of ["a.bin", "b.bin", "c6.bin"]) {
     assert.deepEqual(Buffer.from(await (await bucket.get(`${sharedRoot}/${name}`)).arrayBuffer()), sharedBytes);
   }
-  const aliasJob = await add("Aliased PAR2 candidates",
-    ["alias-a2-par2", "alias-b2-par2", "alias-c2-par2", "alias-a2", "alias-obfuscated"], 0, "", { pp: "1" });
+  const aliasJob = await add("Aliased PAR2 candidates", queueAliasIds, 0, "", { pp: "1" });
   const aliasResult = await finished(aliasJob);
   assert.equal(aliasResult.status, "Completed", aliasResult.fail_message);
   const aliasRoot = `tv/Aliased PAR2 candidates-${aliasJob}`;
@@ -5738,8 +5743,12 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
   const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
     [["film.bin", film], copy]);
-  const aliases = await published("PAR2 aliased names",
-    ["alias-a2-par2", "alias-b2-par2", "alias-c2-par2", "alias-a2", "alias-obfuscated"],
+  const archiveAliasIds = queueAliasIds.map((article) => {
+    const id = `parity-name-${article}`;
+    parts.set(`<${id}>`, parts.get(`<${article}>`));
+    return id;
+  });
+  const aliases = await published("PAR2 aliased names", archiveAliasIds,
     [["a2.bin", aliasX], ["b2.bin", aliasX], ["c2.bin", aliasY], ["obfuscated.bin", aliasY]]);
 
   settings.output = saved;
