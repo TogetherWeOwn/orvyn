@@ -508,6 +508,7 @@ fn backend(operation: &'static str) -> impl Fn(worker::Error) -> StorageError + 
 
 #[cfg(test)]
 #[wasm_bindgen_test::wasm_bindgen_test]
+#[allow(clippy::unwrap_used, reason = "a panic fails the test")]
 fn accepts_only_missing_upload_errors_from_the_r2_abort_binding() {
     for message in [
         "abortMultipartUpload: The specified multipart upload does not exist. (10024)",
