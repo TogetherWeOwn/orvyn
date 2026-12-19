@@ -1047,7 +1047,10 @@ impl Pipeline {
         journal.track(key, None).await.map_err(storage_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the job, part range, upload and checkpoint are independent"
+    )]
     async fn download_range(
         &self,
         context: &Phase<'_>,

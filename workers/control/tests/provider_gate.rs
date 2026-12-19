@@ -1,5 +1,7 @@
+#![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
+
 #[path = "../src/download/provider_gate.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "the test uses part of the module")]
 mod provider_gate;
 
 use std::{
