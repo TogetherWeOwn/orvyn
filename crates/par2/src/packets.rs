@@ -325,7 +325,7 @@ impl Index {
             if self.id.is_some_and(|id| id != set_id) {
                 continue;
             }
-            let packet_type: &[u8; 16] = header[48..64].try_into().unwrap();
+            let packet_type: &[u8; 16] = &array_at(&header, 48);
             if find_main && packet_type != MAIN {
                 continue;
             }
@@ -584,9 +584,9 @@ impl Index {
     }
 
     fn finish<'a>(mut self, volumes: &'a [&'a StagedArtifact]) -> Result<RecoverySet<'a>> {
-        let main = self
-            .main
-            .ok_or(Error::MissingIndex("missing main packet"))?;
+        let (Some(main), Some(id)) = (self.main, self.id) else {
+            return Err(Error::MissingIndex("missing main packet"));
+        };
         let mut files = Vec::with_capacity(main.files.len());
         let mut blocks = 0;
         for (index, id) in main.files.into_iter().enumerate() {
@@ -612,7 +612,7 @@ impl Index {
             return Err(Error::Limit("source blocks"));
         }
         Ok(RecoverySet {
-            id: self.id.unwrap(),
+            id,
             block_size: main.block_size,
             recoverable: main.recoverable,
             files,
@@ -665,7 +665,9 @@ fn trim_padding(bytes: &[u8]) -> &[u8] {
 }
 
 fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
-    bytes[offset..offset + N].try_into().unwrap()
+    let mut array = [0; N];
+    array.copy_from_slice(&bytes[offset..offset + N]);
+    array
 }
 
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {

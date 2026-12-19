@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods, reason = "tests drive stores directly")]
+#![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
 
 use std::cell::Cell;
 
@@ -1549,6 +1550,7 @@ thread_local! {
     static WATCHED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
+#[allow(unsafe_code, reason = "GlobalAlloc is an unsafe trait")]
 unsafe impl std::alloc::GlobalAlloc for SizeCounter {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let _ = WATCHED.try_with(|watched| {
