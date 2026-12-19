@@ -554,6 +554,19 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
+    async fn released_socket_reports_not_connected() {
+        let mut socket = OwnedSocket {
+            socket: None,
+            reader: None,
+        };
+        let written = std::future::poll_fn(|cx| Pin::new(&mut socket).poll_write(cx, b"x")).await;
+        assert_eq!(
+            written.map_err(|error| error.kind()),
+            Err(io::ErrorKind::NotConnected)
+        );
+    }
+
+    #[wasm_bindgen_test]
     fn endpoint_and_isolate_connection_limit() {
         assert!(Endpoint::new("origin.test", 0).is_err());
         assert!(Endpoint::new("origin.test:563", 563).is_err());
