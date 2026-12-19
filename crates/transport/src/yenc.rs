@@ -348,6 +348,7 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[allow(clippy::print_stdout, reason = "reports the capacity each part keeps")]
     fn owned_buffer_retains_at_least_forty_percent_less_capacity() {
         let expected = [214, 224, 227, 19].repeat(16 * 1024);
         let checksum = crc32fast::hash(&expected);

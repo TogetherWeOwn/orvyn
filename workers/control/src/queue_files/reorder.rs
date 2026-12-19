@@ -101,6 +101,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::print_stdout, reason = "reports the visits and moves")]
     fn alternating_file_movement_reduces_visits_and_moves() {
         const FILE_COUNT: usize = 512;
         let selected = (0..FILE_COUNT).step_by(2).collect::<BTreeSet<_>>();
