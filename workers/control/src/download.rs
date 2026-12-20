@@ -532,7 +532,7 @@ impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
-            connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap())
+            connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
             in_flight: Rc::new(Cell::new(0)),

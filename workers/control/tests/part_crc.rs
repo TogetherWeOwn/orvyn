@@ -56,6 +56,7 @@ fn articles(sizes: impl IntoIterator<Item = usize>, carried: bool) -> Vec<(Vec<u
         .collect()
 }
 
+#[allow(clippy::print_stdout, reason = "the log shows bytes hashed per part")]
 fn check(name: &str, articles: &[(Vec<u8>, Option<u32>)], max_hashed: usize) -> Vec<Part> {
     let parts = assemble(articles, true);
     for (number, part) in parts.iter().enumerate() {

@@ -113,7 +113,7 @@ fn basis(factor: u16) -> [u16; 16] {
 
 #[cfg_attr(
     not(all(target_arch = "wasm32", target_feature = "simd128")),
-    allow(dead_code)
+    allow(dead_code, reason = "only the SIMD path uses nibble tables")
 )]
 pub(crate) fn nibble_tables(factor: u16) -> [[u8; 16]; 8] {
     let basis = basis(factor);
@@ -134,7 +134,7 @@ pub(crate) fn nibble_tables(factor: u16) -> [[u8; 16]; 8] {
 
 #[cfg_attr(
     all(target_arch = "wasm32", target_feature = "simd128"),
-    allow(dead_code)
+    allow(dead_code, reason = "the SIMD path replaces the scalar multiply")
 )]
 pub(crate) fn scalar_mul_add(
     lo: &mut [u8],
@@ -171,6 +171,7 @@ mod simd {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[expect(unsafe_code, reason = "v128 loads and stores take raw pointers")]
 mod simd {
     use core::arch::wasm32::*;
 

@@ -261,6 +261,7 @@ fn decode_line(mut input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[expect(unsafe_code, reason = "v128 loads and stores take raw pointers")]
 fn decode_block(input: &[u8; 16], output: &mut [u8; 16]) -> usize {
     use core::arch::wasm32::{
         i8x16_bitmask, u8x16_eq, u8x16_splat, u8x16_sub, v128_load, v128_store,
@@ -347,6 +348,7 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[allow(clippy::print_stdout, reason = "reports the capacity each part keeps")]
     fn owned_buffer_retains_at_least_forty_percent_less_capacity() {
         let expected = [214, 224, 227, 19].repeat(16 * 1024);
         let checksum = crc32fast::hash(&expected);

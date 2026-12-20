@@ -21,6 +21,7 @@ fn parse_files(files: &str) -> Result<NzbDocument, NzbError> {
 const SEGMENT: &str = r#"<segment bytes="9" number="1">part@example</segment>"#;
 
 #[test]
+#[allow(clippy::print_stderr, reason = "reports the sizes it measures")]
 fn selects_retry_xml_from_one_parse() {
     let prefix = format!(
         "<?xml version='1.0'?>\r\n<!DOCTYPE n:nzb SYSTEM 'nzb.dtd'>\r\n\

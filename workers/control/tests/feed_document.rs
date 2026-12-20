@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
+
 #[path = "../src/feed_document.rs"]
 mod feed_document;
 

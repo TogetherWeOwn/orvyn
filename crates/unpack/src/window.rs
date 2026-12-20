@@ -12,7 +12,7 @@ use unrar_rs::{WindowAllocator, WindowMemory};
 use crate::bridge::{Bridge, Event};
 
 /// Transport used by one extraction. IDs are local to the extraction attempt.
-#[allow(async_fn_in_trait)]
+#[allow(async_fn_in_trait, reason = "Workers futures need no Send bound")]
 pub trait WindowPool {
     fn heap_limit(&self) -> usize {
         crate::MAX_DICTIONARY_BYTES as usize
@@ -42,7 +42,7 @@ pub trait WindowPool {
 }
 
 /// Provide a volume once its durable staging object has committed.
-#[allow(async_fn_in_trait)]
+#[allow(async_fn_in_trait, reason = "Workers futures need no Send bound")]
 pub trait VolumeSource {
     fn volume_count(&self) -> usize;
 

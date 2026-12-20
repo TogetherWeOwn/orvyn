@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods, reason = "tests drive stores directly")]
+#![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
 
 use std::{
     cell::{Cell, RefCell},
