@@ -5488,6 +5488,9 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const requeued = await add("Retried in the second it failed", ["expired-article"], 0, "", { pp: "0" });
   assert.equal((await finished(requeued)).status, "Failed");
   const failedSecond = Math.floor((await finishedReceipt(requeued)).finished_ms / 1_000);
+  const firstFinish = failedSecond * 1_000 + 345;
+  await db.prepare("UPDATE job_stage_receipts SET last_ms = ? WHERE job_id = ? AND stage = 'finish'").bind(firstFinish, requeued).run();
+  assert.equal((await finishedReceipt(requeued)).finished_ms, firstFinish);
   await api("/api?mode=pause");
   await api(`/api?mode=retry&value=${requeued}`);
   assert.equal((await api(`/api/receipts/${requeued}`)).finished_ms, null);
