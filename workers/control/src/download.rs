@@ -2661,6 +2661,7 @@ pub struct FileProbe {
 }
 
 /// Read the first article of each file. A file has no probe when that article is missing.
+/// Files share a request only while the same providers can still have their posts.
 pub async fn probe_files(
     env: &Env,
     context: &crate::pipeline::Phase<'_>,
@@ -2669,26 +2670,34 @@ pub async fn probe_files(
     progress: u64,
 ) -> nzb_storage::Result<Vec<Option<FileProbe>>> {
     let mut probes: Vec<_> = files.iter().map(|_| None).collect();
-    let posted_at = files.first().map_or(0, |file| file.date);
-    let mut source = ArticleSource::new(env, context, settings, posted_at, false)
-        .map_err(|_| download_error("could not open an article source"))?;
-    let firsts: Vec<_> = files
+    let now = worker::Date::now().as_millis();
+    let mut firsts: Vec<_> = files
         .iter()
         .enumerate()
-        .filter_map(|(position, file)| Some((position, file.segments().first()?.clone())))
+        .filter_map(|(position, file)| Some((position, file.date, file.segments().first()?)))
         .collect();
-    for wave in firsts.chunks(MAX_WAVE) {
-        let segments: Vec<_> = wave.iter().map(|(_, segment)| segment.clone()).collect();
-        let articles = source.fetch_bodies(&segments, progress).await?;
-        for ((position, _), article) in wave.iter().zip(articles) {
-            probes[*position] = article
-                .filter(|article| {
-                    article.meta.offset == 0 && (article.body.len() >= 64 || article.meta.size < 64)
-                })
-                .map(|article| FileProbe {
-                    parity_set: nzb_par2::probe_set_id(&article.body),
-                    meta: article.meta,
-                });
+    while let Some(&(_, posted_at, _)) = firsts.first() {
+        let age = config::age_days(posted_at, now);
+        let (posts, others): (Vec<_>, Vec<_>) = firsts
+            .into_iter()
+            .partition(|&(_, other, _)| config::age_days(other, now) == age);
+        firsts = others;
+        let mut source = ArticleSource::new(env, context, settings, posted_at, false)
+            .map_err(|_| download_error("could not open an article source"))?;
+        for wave in posts.chunks(MAX_WAVE) {
+            let segments: Vec<_> = wave.iter().map(|&(_, _, first)| first.clone()).collect();
+            let articles = source.fetch_bodies(&segments, progress).await?;
+            for (&(position, ..), article) in wave.iter().zip(articles) {
+                probes[position] = article
+                    .filter(|article| {
+                        article.meta.offset == 0
+                            && (article.body.len() >= 64 || article.meta.size < 64)
+                    })
+                    .map(|article| FileProbe {
+                        parity_set: nzb_par2::probe_set_id(&article.body),
+                        meta: article.meta,
+                    });
+            }
         }
     }
     Ok(probes)
