@@ -403,6 +403,22 @@ These settings do not change how an app imports. A Servarr app moves the file ei
 
 **NNTP connections.** Provider connection logs report rising `connection_peak` values by job and `server_slot`. The count measures shared socket permits, including connections that are dialing or closing. Compare it with `connection_limit` and use server counters to confirm successful article retrieval.
 
+**Provider errors.** A download step that ends with `provider errors prevented confirming whether some articles are missing` does not say what failed. Search for the step's `ref` and read `error_class`. Each failed batch logs one of these, without hosts, credentials or article IDs:
+
+| `error_class` | What failed |
+| --- | --- |
+| `proxy_connect_failed` | The socket to the SOCKS5 proxy did not open. The log does not separate a DNS failure from a refused connection. |
+| `proxy_handshake_failed` | The proxy answered but refused the login or the tunnel, or dropped the connection. |
+| `provider_connect_failed` | The direct connection to the provider did not open. |
+| `provider_tls_failed` | TLS with the provider failed inside the proxy tunnel. |
+| `provider_session_failed` | The provider refused the login or dropped the session before it accepted a request. |
+| `provider_connect_timeout` | The connection did not become ready within the provider's timeout, at any of these stages. |
+| `article_service_unavailable` | Control could not reach the Articles Worker, or it returned an error. No provider connection is implied. |
+| `provider_capacity` | Every allowed connection to the provider stayed busy. |
+| `article_batch_failed` | Control could not use the reply, for example because it was cut short. |
+
+An `article_batch_outcome` event with `provider_errors` and none of these classes means that the connection opened and reading failed, or that another download held the connection. An article counts as missing only when a provider says so. A failed connection says nothing about the article, so the step fails and the Workflow retries it.
+
 **CPU per job.** Workers cannot read their own CPU time, so stage receipts carry no CPU figures. Join them with Cloudflare analytics: control CPU per job comes from the Workflow instance, and service and Durable Object CPU from the job's time window, because only one job runs at a time. A step that the runtime stops at the CPU limit cannot record itself.
 
 **Job outcomes.** Analytics Engine samples, so weight every count from the `METRICS` dataset by `SUM(_sample_interval)`. A Workflow can finish normally while its job fails for a known input or recovery issue. Compare the job-outcome points with the Workflow instance statuses and inspect step attempts for CPU-limit errors, including those followed by a successful retry. Reconcile Control, Articles, PAR2 and Egress `scriptThrewException` and `exceededResources` counts against Workflow step attempts and Workers Logs, and report unmatched errors or job failures as `unattributed` gaps.
