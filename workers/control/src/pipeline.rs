@@ -1530,19 +1530,7 @@ impl Pipeline {
                 }
                 if let Some((staged, prefix, _)) = probe {
                     if let Some(key) = parity_key(&artifact.name, &prefix) {
-                        let position = parity
-                            .binary_search_by(|group| group.key.cmp(&key))
-                            .unwrap_or_else(|position| {
-                                parity.insert(
-                                    position,
-                                    ParityGroup {
-                                        key,
-                                        ..ParityGroup::default()
-                                    },
-                                );
-                                position
-                            });
-                        let group = &mut parity[position];
+                        let group = group_for(&mut parity, key);
                         group.volumes.push(staged);
                         if let Some(base) = parity_name(&artifact.name) {
                             group.names.insert(base);
@@ -1572,20 +1560,32 @@ impl Pipeline {
                     return Err(error("duplicate downloaded filename"));
                 }
             }
+            let mut lent = Vec::new();
+            if parity.len() > 1 {
+                // A damaged first packet files a volume under its name or a wrong set ID,
+                // so file each group under the set whose Main packet it holds. A group
+                // without one lends its volumes to every set and stays unverified.
+                for group in std::mem::take(&mut parity) {
+                    let volumes = group.volumes.iter().collect::<Vec<_>>();
+                    match RecoverySet::find_id(&context.store, &volumes, &context.cancel).await {
+                        Err(err) => return Err(error(err.to_string())),
+                        Ok(Some(id)) => {
+                            let set = group_for(&mut parity, hex_bytes(&id));
+                            set.volumes.extend(group.volumes);
+                            set.names.extend(group.names.iter().cloned());
+                        }
+                        Ok(None) => lent.extend(group.volumes),
+                    }
+                }
+            }
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();
             let mut job = context.fresh(&journal, &scope).await?;
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
-            let mut sets = BTreeSet::new();
             for parity_group in &parity {
-                let mut volumes = parity_group.volumes.iter().collect::<Vec<_>>();
-                for other in &parity {
-                    if other.key != parity_group.key && other.may_share_set(parity_group) {
-                        volumes.extend(&other.volumes);
-                    }
-                }
+                let volumes = parity_group.volumes.iter().chain(&lent).collect::<Vec<_>>();
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
                     Ok(set) => set,
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
@@ -1595,10 +1595,6 @@ impl Pipeline {
                     }
                     Err(err) => return Err(error(err.to_string())),
                 };
-                verified_groups.extend(parity_group.names.iter().cloned());
-                if !sets.insert(hex_bytes(&set.id())) {
-                    continue;
-                }
                 if !claimed.claim(set.files()) {
                     return failed::unrepairable(
                         "PAR2 names two different files the same",
@@ -1606,6 +1602,7 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
+                verified_groups.extend(parity_group.names.iter().cloned());
                 match_parity_names(
                     context,
                     &scopes,
@@ -3885,14 +3882,21 @@ struct ParityGroup {
     names: BTreeSet<String>,
 }
 
-impl ParityGroup {
-    /// A damaged first packet files a volume under its name or a wrong set ID,
-    /// so groups that share a name or have no set ID can hold one set.
-    fn may_share_set(&self, other: &Self) -> bool {
-        self.names.contains(&self.key)
-            || other.names.contains(&other.key)
-            || self.names.intersection(&other.names).next().is_some()
-    }
+/// The group filed under `key`, kept in key order.
+fn group_for(parity: &mut Vec<ParityGroup>, key: String) -> &mut ParityGroup {
+    let position = parity
+        .binary_search_by(|group| group.key.cmp(&key))
+        .unwrap_or_else(|position| {
+            parity.insert(
+                position,
+                ParityGroup {
+                    key,
+                    ..ParityGroup::default()
+                },
+            );
+            position
+        });
+    &mut parity[position]
 }
 
 fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {

@@ -204,6 +204,27 @@ impl<'a> RecoverySet<'a> {
         index.finish(volumes)
     }
 
+    /// The ID of the set `read` selects from these volumes; `None` when none
+    /// of them holds a valid Main packet.
+    pub async fn find_id(
+        store: &impl RangeStore,
+        volumes: &[&StagedArtifact],
+        cancel: &CancellationToken,
+    ) -> Result<Option<Digest>> {
+        let mut index = Index::default();
+        for volume in volumes {
+            let mut reader = Window::growing(store, volume);
+            match index.read_volume(&mut reader, 0, cancel, true).await {
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
+                result => result?,
+            }
+            if index.main.is_some() {
+                break;
+            }
+        }
+        Ok(index.id)
+    }
+
     pub fn id(&self) -> Digest {
         self.id
     }
