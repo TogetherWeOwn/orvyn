@@ -1,23 +1,22 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
-    future::Future,
     num::NonZeroU16,
     pin::pin,
     rc::{Rc, Weak},
-    sync::Arc,
-    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use futures_util::{
     future::{join_all, select, Either},
-    stream, StreamExt,
+    StreamExt,
 };
-use nzb_core::observability;
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
-use nzb_core::provider_shards as shards;
+use nzb_core::{
+    lane_slots::{Claim, Slots},
+    observability, provider_shards as shards,
+};
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -27,7 +26,6 @@ use nzb_transport::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "articles-worker")]
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "articles-worker")]
@@ -41,7 +39,7 @@ use crate::{
     db::{Db, ServerCounters},
     error,
     part_crc::PartCrc,
-    pipeline::{DigestCheckpoint, DownloadHash},
+    pipeline::{DigestCheckpoint, DownloadHash, Phase},
 };
 
 const MAX_BATCH: usize = 16;
@@ -54,7 +52,11 @@ const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
 const ACTIVE_SESSION_MS: u64 = 5_000;
 const CAPACITY_WAIT_MS: u64 = 10_000;
-const CAPACITY_POLL_MS: u64 = 20;
+const UNREAD_BATCH_SECONDS: u64 = 30;
+/// Lanes ask the provider's original object here. An Articles version that never frees an unread batch does not know this route,
+/// so it refuses a lane before it sets anything aside for it.
+const LANE_ARTICLES: &str = "lane-articles";
+pub(crate) const CAPACITY_POLL_MS: u64 = 20;
 const RECLAIM_POLL_MS: u64 = 500;
 const CLOSE_POLLS: usize = 25;
 /// How long a provider may take to notice the sockets of an object that was cut off.
@@ -76,7 +78,7 @@ struct PendingStats {
 thread_local! {
     static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
-    static GROUPED_ARTICLES: Arc<Semaphore> = Arc::new(Semaphore::new(GROUPED_ARTICLE_SLOTS));
+    static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
 }
 
 fn add_stats(server: &config::Server, counters: &ServerCounters) {
@@ -352,7 +354,7 @@ impl ArticleService {
 
 fn article_route(request: &Request) -> &'static str {
     match request.path().as_str() {
-        "/articles" => "/articles",
+        path if batch_route(path).is_some() => "/articles",
         "/lane" => "/lane",
         "/original" => "/original",
         "/provider" => "/provider",
@@ -360,6 +362,14 @@ fn article_route(request: &Request) -> &'static str {
         "/release" => "/release",
         "/satellite" => "/satellite",
         _ => "unknown",
+    }
+}
+
+fn batch_route(path: &str) -> Option<&'static str> {
+    match path {
+        "/articles" => Some("articles"),
+        "/lane-articles" => Some(LANE_ARTICLES),
+        _ => None,
     }
 }
 
@@ -381,9 +391,10 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         )
         .await;
     }
-    if request.method() != Method::Post || request.path() != "/articles" {
+    let Some(route) = batch_route(&request.path()).filter(|_| request.method() == Method::Post)
+    else {
         return Response::error("Unknown article route", 404);
-    }
+    };
     let bytes = bounded(request.stream()?, MAX_METADATA).await?;
     let batch = parse_batch(&bytes)?;
     let db = Db::new(env)?;
@@ -393,6 +404,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     provider_batch(
         env,
         server,
+        route,
         std::str::from_utf8(&bytes).map_err(|_| error("invalid article batch"))?,
         batch.shard,
     )
@@ -484,10 +496,12 @@ async fn provider_object(
 
 /// Sends a batch to the provider object `shard`. An articles version without leases does not
 /// know the first two routes, so it answers 404 before it opens a socket. Its original object
-/// then reads alone, once no other object has a socket it cannot know about.
+/// then reads alone on the caller's `route`, once no other object has a socket it cannot know
+/// about.
 async fn provider_batch(
     env: &Env,
     server: &config::Server,
+    route: &str,
     body: &str,
     shard: u8,
 ) -> Result<Response> {
@@ -500,15 +514,15 @@ async fn provider_batch(
         ("release", 3),
         ("release", 4),
     ];
-    for (route, to) in routes.into_iter().skip(usize::from(shard == 0)) {
-        let reply = provider_object(env, server, route, body, to).await?;
+    for (leased, to) in routes.into_iter().skip(usize::from(shard == 0)) {
+        let reply = provider_object(env, server, leased, body, to).await?;
         match reply.status_code() {
             404 => {}
-            200 if route == "release" => {}
+            200 if leased == "release" => {}
             _ => return Ok(reply),
         }
     }
-    provider_object(env, server, "articles", body, 0).await
+    provider_object(env, server, route, body, 0).await
 }
 
 fn proof_host(env: &Env, server: &config::Server) -> bool {
@@ -708,9 +722,8 @@ impl ProviderConnections {
             }
             return Response::empty();
         }
-        if request.method() != Method::Post
-            || !matches!(path.as_str(), "/articles" | "/original" | "/lane")
-        {
+        let known = batch_route(&path).is_some() || matches!(path.as_str(), "/original" | "/lane");
+        if request.method() != Method::Post || !known {
             return Response::error("Unknown provider route", 404);
         }
         let mut batch = parse_batch(&bounded(request.stream()?, MAX_METADATA).await?)?;
@@ -1019,7 +1032,7 @@ impl ProviderConnections {
         drop(promise);
         let mut outcome = combined.outcome();
         if batch.stat || !snapshot.download.direct_decode {
-            let mut response = encode_batch(&combined, output, reservation)?;
+            let mut response = self.send_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
                 observability::article_batch_outcome(&self.env, outcome);
@@ -1053,9 +1066,39 @@ impl ProviderConnections {
         } else {
             record_stats(&db, server, &counters).await;
         }
-        let response = encode_batch(&envelope, decoded, reservation)?;
+        let response = self.send_batch(&envelope, decoded, reservation)?;
         observability::article_batch_outcome(&self.env, outcome);
         Ok(response)
+    }
+
+    /// A lane that stalls, or was aborted while its articles were on their way, neither reads nor
+    /// cancels the body. The object writes the body itself, so it can free the articles and their
+    /// room when nobody takes them.
+    fn send_batch(
+        &self,
+        envelope: &impl Serialize,
+        output: Vec<Vec<u8>>,
+        reservation: InFlight,
+    ) -> Result<Response> {
+        let header = serde_json::to_vec(envelope).map_err(|_| error("invalid article metadata"))?;
+        if header.len() > MAX_METADATA {
+            return Err(error("article metadata exceeds size limit"));
+        }
+        let mut bytes = Vec::with_capacity(4 + header.len());
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend(header);
+        let length = bytes.len() + output.iter().map(Vec::len).sum::<usize>();
+        let pipe = worker::worker_sys::FixedLengthStream::new(length as u32)?;
+        let writer = pipe.writable().get_writer()?;
+        let patience =
+            crate::runtime::poll_interval(&self.env, Duration::from_secs(UNREAD_BATCH_SECONDS));
+        self.state.wait_until(nzb_transport::workers::write_frames(
+            writer,
+            std::iter::once(bytes).chain(output),
+            reservation,
+            patience,
+        ));
+        Response::from_body(worker::ResponseBody::Stream(pipe.readable()))
     }
 
     async fn expire_idle(&self) -> Result<Response> {
@@ -1801,29 +1844,6 @@ struct ReadBatch {
     idle: Option<Client>,
 }
 
-fn encode_batch(
-    envelope: &impl Serialize,
-    output: Vec<Vec<u8>>,
-    reservation: InFlight,
-) -> Result<Response> {
-    let header = serde_json::to_vec(envelope).map_err(|_| error("invalid article metadata"))?;
-    if header.len() > MAX_METADATA {
-        return Err(error("article metadata exceeds size limit"));
-    }
-    let mut bytes = Vec::with_capacity(4 + header.len());
-    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    bytes.extend(header);
-    let frames = std::iter::once(bytes).chain(output);
-    Response::from_stream(stream::unfold(
-        (frames, reservation),
-        |(mut frames, reservation)| async move {
-            frames
-                .next()
-                .map(|frame| (Ok::<_, worker::Error>(frame), (frames, reservation)))
-        },
-    ))
-}
-
 struct BatchBody {
     stream: BodyStream,
     pending: Vec<u8>,
@@ -2126,26 +2146,33 @@ async fn fetch_batch(
         shards,
     };
     let body = serde_json::to_string(&batch)?;
+    let route = if source.share > 1 {
+        LANE_ARTICLES
+    } else {
+        "articles"
+    };
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
     let mut result = loop {
         crate::meter::service_call();
         let result = if source.providers {
-            provider_batch(source.env, target, &body, batch.shard).await
+            provider_batch(source.env, target, route, &body, batch.shard).await
         } else {
             source
                 .service
                 .fetch(
-                    "https://articles.internal/articles",
+                    format!("https://articles.internal/{route}"),
                     Some(crate::runtime::post(&body)?),
                 )
                 .await
         }
         .map_err(|_| error("article service unavailable"))?;
-        if result.status_code() != 429 {
-            break result;
-        }
-        if worker::Date::now().as_millis() >= capacity_deadline {
-            return Err(error("provider connection capacity is busy"));
+        let waited = worker::Date::now().as_millis() >= capacity_deadline;
+        match result.status_code() {
+            429 if waited => return Err(error("provider connection capacity is busy")),
+            429 => {}
+            // Halfway through a deploy or a revert the provider object can be older than this lane.
+            404 if source.share > 1 && !waited => {}
+            _ => break result,
         }
         source
             .wait(1_000)
@@ -2778,11 +2805,12 @@ impl Cursor {
 
 pub struct FileStream<'a> {
     source: ArticleSource<'a>,
+    context: &'a Phase<'a>,
     file: &'a nzb_index::NzbFile,
     pub cursor: Cursor,
     buffered: VecDeque<Option<Article>>,
     grouped: bool,
-    article_slots: Option<OwnedSemaphorePermit>,
+    article_slots: Option<Rc<Claim>>,
     max_size: u64,
     fetched: usize,
     wave_limit: usize,
@@ -2891,19 +2919,9 @@ impl FileStream<'_> {
                     ));
                 }
                 if self.grouped {
-                    let slots = GROUPED_ARTICLES.with(Arc::clone);
-                    let count = (end - self.cursor.segment) as u32;
-                    let mut permit = pin!(slots.acquire_many_owned(count));
-                    // Another lane in this isolate frees the slots. Its wake-up would run this
-                    // code inside that lane's object, where this lane's requests never finish,
-                    // so ignore it and look again on this lane's own timer.
-                    let mut ignored = Context::from_waker(Waker::noop());
-                    self.article_slots = loop {
-                        if let Poll::Ready(permit) = permit.as_mut().poll(&mut ignored) {
-                            break Some(permit.expect("article slots stay open"));
-                        }
-                        self.source.wait(CAPACITY_POLL_MS).await?;
-                    };
+                    let count = end - self.cursor.segment;
+                    self.article_slots =
+                        Some(self.context.claim_slots(&GROUPED_ARTICLES, count).await?);
                 }
                 self.buffered = self
                     .source
@@ -2973,8 +2991,8 @@ impl FileStream<'_> {
 
     fn advance(&mut self) {
         self.buffered.pop_front();
-        if let Some(slots) = &mut self.article_slots {
-            drop(slots.split(1));
+        if let Some(slots) = &self.article_slots {
+            slots.release(1);
         }
         self.cursor.segment += 1;
         self.cursor.consumed = 0;
@@ -2994,7 +3012,7 @@ impl FileStream<'_> {
 impl<'a> FileStream<'a> {
     pub fn new(
         env: &'a Env,
-        context: &'a crate::pipeline::Phase<'_>,
+        context: &'a Phase<'_>,
         file: &'a nzb_index::NzbFile,
         settings: &'a config::Settings,
         (cursor, prior, digest): (Cursor, u64, Option<DigestCheckpoint>),
@@ -3026,6 +3044,7 @@ impl<'a> FileStream<'a> {
                 local,
                 ..source
             },
+            context,
             file,
             cursor,
             buffered: VecDeque::new(),

@@ -37,6 +37,10 @@ database_id = "9f8bcee6-65c1-462f-91d6-0ceed0bc4cc5"
 name = "PROVIDERS"
 class_name = "ProviderConnections"
 
+# A busy provider object would otherwise keep its old version for five minutes, while newer lanes wait for it.
+[durable_objects.code_update_strategy]
+mode = "immediate"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ProviderConnections"]
@@ -64,6 +68,9 @@ database_name = "nzb-control-staging"
 [[env.staging.durable_objects.bindings]]
 name = "PROVIDERS"
 class_name = "ProviderConnections"
+
+[env.staging.durable_objects.code_update_strategy]
+mode = "immediate"
 
 [[env.staging.analytics_engine_datasets]]
 binding = "METRICS"

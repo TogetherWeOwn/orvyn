@@ -530,6 +530,33 @@ impl Drop for ByobReader {
     }
 }
 
+/// Writes `frames` to a stream whose reader may stop, or may never come. A write lasts until the
+/// reader takes the frame. When that takes longer than `patience`, the stream fails and the
+/// remaining frames are dropped with `held`; otherwise `held` is dropped after the last frame.
+pub async fn write_frames(
+    writer: web_sys::WritableStreamDefaultWriter,
+    frames: impl IntoIterator<Item = Vec<u8>>,
+    held: impl Sized,
+    patience: Duration,
+) {
+    let taken = async |step: js_sys::Promise| {
+        matches!(
+            select(JsFuture::from(step), pin!(Delay::from(patience))).await,
+            Either::Left((Ok(_), _))
+        )
+    };
+    for frame in frames {
+        let chunk = Uint8Array::from(frame.as_slice());
+        drop(frame);
+        if !taken(writer.write_with_chunk(&chunk)).await {
+            drop(JsFuture::from(writer.abort()));
+            return;
+        }
+    }
+    drop(held);
+    taken(writer.close()).await;
+}
+
 impl AsyncWrite for OwnedSocket {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -687,6 +714,21 @@ mod tests {
         reader.read_exact(&mut part).await.unwrap();
         drop(reader);
         assert_eq!(cancelled(), 1.0);
+    }
+
+    #[wasm_bindgen_test]
+    async fn frames_nobody_takes_are_dropped_and_end_the_stream() {
+        let pipe = web_sys::TransformStream::new().unwrap();
+        let writer = pipe.writable().get_writer().unwrap();
+        let reader: web_sys::ReadableStreamDefaultReader =
+            pipe.readable().get_reader().unchecked_into();
+        let held = std::rc::Rc::new(());
+        let first = JsFuture::from(reader.read());
+        let frames = [vec![1; 4], vec![2; 4], vec![3; 4]];
+        write_frames(writer, frames, held.clone(), Duration::from_millis(20)).await;
+        assert_eq!(std::rc::Rc::strong_count(&held), 1);
+        assert!(first.await.is_ok());
+        assert!(JsFuture::from(reader.read()).await.is_err());
     }
 
     #[wasm_bindgen_test]

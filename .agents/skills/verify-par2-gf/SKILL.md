@@ -40,7 +40,7 @@ This factor occurs when the first of two blocks is missing and the only recovery
 
 ## Keep the check in sync
 
-Last confirmed at `80fc5d21a325e31ea4e2dba2d32de26b178c1ab6`.
+Last confirmed at `3491466203a364edb483bc62223e4d36061e26d4`.
 
 - [gf.rs](../../../crates/par2/src/gf.rs) supplies `Planes::{zeroed, load, mul_add, join}`, including the zero and unit shortcuts, scalar byte tables and SIMD shuffles.
 - [repair.rs](../../../crates/par2/src/repair.rs) defines the term layout and accumulation in `StripeJob::execute`. Inspect this caller separately. The check invokes the planes directly.
