@@ -348,7 +348,7 @@ async fn decode_batch(
 ) -> Result<(Envelope<ArticleMeta>, Vec<Vec<u8>>, ServerCounters)> {
     let raw = payload.header::<RawEnvelope>().await?;
     if raw.batch.articles.len() != count {
-        return Err(error("invalid raw article count"));
+        return Err(error("invalid article response"));
     }
     let mut outcome = raw.outcome();
     let mut envelope = raw.decoded();
@@ -371,7 +371,7 @@ async fn decode_batch(
     for (position, len) in raw.batch.articles.into_iter().enumerate() {
         if let Some(len) = len {
             if len > ARTICLE_BYTES {
-                return Err(error("article exceeds size limit"));
+                return Err(error("invalid article response"));
             }
             let article = match &mut payload.stream {
                 BodyStream::Byob(reader) => {
@@ -767,6 +767,9 @@ impl ProviderConnections {
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
         {
             return Response::error("Provider is busy", 429);
+        }
+        if let Some(class) = results.iter().find_map(|lane| lane.cause) {
+            observability::note(class);
         }
         let mut combined = RawEnvelope::empty(0);
         let mut output = Vec::new();
@@ -1253,6 +1256,7 @@ async fn read_articles(
     let mut output = Vec::new();
     let counters = &mut raw.counters;
     let mut failure = None;
+    let mut cause = None;
     let mut idle = None;
     let connected = match client {
         Some(client) => Ok(client),
@@ -1329,6 +1333,7 @@ async fn read_articles(
             }
         }
         Err(err) => {
+            cause = connect_failure(&err, server);
             failure = Some(match err {
                 ConnectError::Nntp(err) => err,
                 _ => NntpError::Closed,
@@ -1347,7 +1352,20 @@ async fn read_articles(
         envelope: raw,
         output,
         failure,
+        cause,
         idle,
+    })
+}
+
+fn connect_failure(err: &ConnectError, server: &config::Server) -> Option<&'static str> {
+    Some(match err {
+        ConnectError::Nntp(NntpError::LocalConnectionLimit) => return None,
+        ConnectError::Nntp(NntpError::Timeout) => "provider_connect_timeout",
+        ConnectError::Nntp(_) => "provider_session_failed",
+        ConnectError::Proxy(nzb_transport::Socks5Error::Tls) => "provider_tls_failed",
+        ConnectError::Proxy(_) => "proxy_handshake_failed",
+        _ if matches!(server.transport, config::Transport::Socks5 { .. }) => "proxy_connect_failed",
+        _ => "provider_connect_failed",
     })
 }
 
@@ -1355,6 +1373,7 @@ struct ReadBatch {
     envelope: RawEnvelope,
     output: Vec<Vec<u8>>,
     failure: Option<NntpError>,
+    cause: Option<&'static str>,
     idle: Option<Client>,
 }
 
@@ -1396,13 +1415,10 @@ async fn read_byob_part(
     reader: &mut nzb_transport::workers::ByobReader,
     part: &mut [u8],
 ) -> Result<()> {
-    match reader.read_exact(part).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            Err(error("truncated article batch"))
-        }
-        Err(_) => Err(error("article batch read failed")),
-    }
+    reader
+        .read_exact(part)
+        .await
+        .map_err(|_| error("invalid article response"))
 }
 
 impl BatchBody {
@@ -1439,7 +1455,7 @@ impl BatchBody {
                 self.pending = stream
                     .next()
                     .await
-                    .ok_or_else(|| error("truncated article batch"))??;
+                    .ok_or_else(|| error("invalid article response"))??;
                 self.offset = 0;
             }
             let needed = length - part.len();
@@ -1457,7 +1473,7 @@ impl BatchBody {
         let length =
             u32::from_le_bytes(self.part(4).await?.try_into().expect("frame length")) as usize;
         if length > MAX_METADATA {
-            return Err(error("invalid article metadata size"));
+            return Err(error("invalid article response"));
         }
         let header = self.part(length).await?;
         serde_json::from_slice(&header).map_err(|_| error("invalid article response"))
@@ -1465,28 +1481,27 @@ impl BatchBody {
 
     async fn article(&mut self, length: usize) -> Result<Vec<u8>> {
         if length > ARTICLE_BYTES {
-            return Err(error("article exceeds size limit"));
+            return Err(error("invalid article response"));
         }
         self.part(length).await
     }
 
     async fn finish(&mut self) -> Result<()> {
         if self.offset != self.pending.len() {
-            return Err(error("unexpected article data"));
+            return Err(error("invalid article response"));
         }
         let stream = match &mut self.stream {
             BodyStream::Byob(reader) => {
                 return match reader.at_end().await {
                     Ok(true) => Ok(()),
-                    Ok(false) => Err(error("unexpected article data")),
-                    Err(_) => Err(error("article batch read failed")),
+                    _ => Err(error("invalid article response")),
                 };
             }
             BodyStream::Chunks(stream) => stream,
         };
         while let Some(chunk) = stream.next().await {
             if !chunk?.is_empty() {
-                return Err(error("unexpected article data"));
+                return Err(error("invalid article response"));
             }
         }
         Ok(())
@@ -1676,7 +1691,7 @@ async fn fetch_batch(
         return_counters: !source.stat,
         lanes: source.share,
     };
-    let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
+    let body = serde_json::to_string(&batch)?;
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
     let mut result = loop {
         let mut init = RequestInit::new();
@@ -1689,13 +1704,14 @@ async fn fetch_batch(
                 .servers
                 .get(server)
                 .ok_or_else(|| error("no such provider"))?;
-            provider_object(source.env, target, "articles", body.clone()).await?
+            provider_object(source.env, target, "articles", body.clone()).await
         } else {
             source
                 .service
                 .fetch("https://articles.internal/articles", Some(init))
-                .await?
-        };
+                .await
+        }
+        .map_err(|_| error("article service unavailable"))?;
         if result.status_code() != 429 {
             break result;
         }
@@ -1732,7 +1748,7 @@ async fn fetch_batch(
     }
     let raw = result.headers().get(RAW_ARTICLES)?.is_some();
     if batch.stat && !raw {
-        return Err(error("article availability response is missing"));
+        return Err(error("invalid article response"));
     }
     let mut payload = BatchBody::new(&mut result, source.byob)?;
     let (envelope, mut bodies) = if raw {
@@ -1750,7 +1766,7 @@ async fn fetch_batch(
         (envelope, Vec::new().into_iter())
     };
     if envelope.articles.len() != ids.len() {
-        return Err(error("invalid article count"));
+        return Err(error("invalid article response"));
     }
     if let Some(ms) = envelope.wire_ms {
         crate::meter::wire(u64::from(envelope.wire_bytes), u64::from(ms));
@@ -1759,7 +1775,9 @@ async fn fetch_batch(
     for (position, meta) in envelope.articles.into_iter().enumerate() {
         let article = if let Some(meta) = meta {
             let body = if raw {
-                bodies.next().ok_or_else(|| error("missing article body"))?
+                bodies
+                    .next()
+                    .ok_or_else(|| error("invalid article response"))?
             } else {
                 payload.article(meta.bytes).await?
             };
@@ -1790,6 +1808,12 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
     let fetch = async |ids: &[&str]| {
         fetch_batch(source, server, ids)
             .await
+            .inspect_err(|err| {
+                if !source.cancel.is_cancelled() {
+                    let cause = crate::failure::cause(&err.to_string());
+                    observability::note(cause.unwrap_or("article_batch_failed"));
+                }
+            })
             .unwrap_or_else(|_| BatchResult {
                 replies: (0..ids.len()).map(|_| Reply::Error).collect(),
                 bytes: (ids.len() * ARTICLE_BYTES) as u64,
