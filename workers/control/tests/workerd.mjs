@@ -372,6 +372,7 @@ const subjects = new Map([
   ["missing-alpha", "alpha.bin"],
   ["early-pack-alias", "other.zip"],
 ]);
+const postedAt = new Map();
 
 function index(ids, password = "") {
   return `<nzb><head>${password}</head>${ids.map((file) => {
@@ -380,7 +381,7 @@ function index(ids, password = "") {
     const segments = articles.map((id, position) => (
       `<segment bytes="${parts.get(`<${id}>`)?.[1].length ?? 11}" number="${position + 1}">${id}</segment>`
     )).join("");
-    return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments}</segments></file>`;
+    return `<file poster="fixture" date="${postedAt.get(articles[0]) ?? 1}" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments}</segments></file>`;
   }).join("")}</nzb>`;
 }
 
@@ -5861,8 +5862,34 @@ async function parityNameSmoke(bucket, staging, settings) {
   for (const [start, end, article] of [[readsBefore, readsBetween, sharedVolume[1]], [readsBetween, calls.length, filmVolume[1]]]) {
     assert.ok(!calls.slice(start, end).some(([id]) => id === `<${article}>`), `${article} belongs to a volume no file needs`);
   }
+  const recentVolume = halves("parity-recent-volume", ["swap.vol2+2.par2", parts.get("<swap-recovery>")[1]]);
+  const day = 86_400;
+  const boundary = Math.floor(Date.now() / 1000) - 30 * day;
+  postedAt.set(recentVolume[0], boundary + 3_600).set(filmVolume[0], boundary - 3_600);
+  const { reject_duplicates } = settings;
+  const { policy } = settings.servers[1];
+  settings.reject_duplicates = false;
+  settings.servers[1].policy = { ...policy, retention_days: 30 };
+  await save();
+  for (const volumes of [[filmVolume, recentVolume], [recentVolume, filmVolume]]) {
+    const start = calls.length;
+    await published("PAR2 volumes on both sides of a retention limit", ["parity-film", "swap-par2", ...volumes, "parity-note"],
+      [["film.bin", film], note]);
+    const reads = calls.slice(start).filter(([id]) => volumes.flat().includes(id.slice(1, -1))).toSorted();
+    assert.deepEqual(reads, [[`<${filmVolume[0]}>`, 0], [`<${recentVolume[0]}>`, 1]],
+      "each volume is read once, from the first provider that still has posts of its age");
+  }
+  settings.reject_duplicates = reject_duplicates;
+  settings.servers[1].policy = policy;
+  postedAt.clear();
+  await save();
   subjects.set("parity-lost", "lost.par2").set("parity-lost-volume", "swap.vol2+2.par2");
+  parts.set("<parity-damaged-other>", ["a.bin", Buffer.from(sharedBytes).fill(0, 0, 16)]);
+  parts.set("<parity-silent-volume>", ["swap.vol2+2.par2", Buffer.alloc(parts.get("<shared-a-par2>")[1].length)]);
   for (const [name, articles] of [
+    ["PAR2 lost volume of another set with its name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"]],
+    ["PAR2 unreadable volume of another set with its name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
+    ["PAR2 lost volume beside another file", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"]],
     ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
     ["PAR2 never arrived", ["parity-damaged-film", "parity-lost"]],
     ["PAR2 of one set unreadable", ["parity-damaged-film", "parity-blank-index", "shared-a-par2", "shared-a"]],
@@ -5878,9 +5905,11 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-film-sfv>", ["film.sfv", Buffer.from(`film.bin ${crc32(film).toString(16).padStart(8, "0")}\n`)]);
   const zip = ["film.zip", storedZip([["film.bin", film]])];
   parts.set("<parity-film-zip>", zip);
-  const extra = await published("PAR2 lost volume beside another file",
-    ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"],
-    [["film.bin", film], note]);
+  parts.set("<parity-note-sfv>", ["note.sfv", Buffer.from(`note.txt ${crc32(note[1]).toString(16).padStart(8, "0")}\n`)]);
+  const lostVolume = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume"];
+  await published("PAR2 lost volume and no other file", lostVolume, [["film.bin", film]]);
+  const extra = await published("PAR2 lost volume beside a file with an SFV", [...lostVolume, "parity-note", "parity-note-sfv"],
+    [["film.bin", film], note, parts.get("<parity-note-sfv>")]);
   await published("SFV beside an unreadable PAR2", ["parity-film", "parity-film-sfv", "parity-blank-index"],
     [["film.bin", film], parts.get("<parity-film-sfv>")]);
   await published("SFV beside one unreadable PAR2 set",
