@@ -4,7 +4,6 @@ use std::{
     num::NonZeroU16,
     pin::pin,
     rc::{Rc, Weak},
-    sync::Arc,
     time::Duration,
 };
 
@@ -12,9 +11,12 @@ use futures_util::{
     future::{join_all, select, Either},
     stream, StreamExt,
 };
-use nzb_core::observability;
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
+use nzb_core::{
+    lane_slots::{Claim, Slots},
+    observability,
+};
 use nzb_index::NzbSegment;
 use nzb_storage::{CancellationToken, StorageError, PART_SIZE};
 use nzb_transport::{
@@ -24,7 +26,6 @@ use nzb_transport::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "articles-worker")]
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "articles-worker")]
@@ -38,7 +39,7 @@ use crate::{
     db::{Db, ServerCounters},
     error,
     part_crc::PartCrc,
-    pipeline::{DigestCheckpoint, DownloadHash},
+    pipeline::{DigestCheckpoint, DownloadHash, Phase},
 };
 
 const MAX_BATCH: usize = 16;
@@ -51,7 +52,7 @@ const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
 const ACTIVE_SESSION_MS: u64 = 5_000;
 const CAPACITY_WAIT_MS: u64 = 10_000;
-const CAPACITY_POLL_MS: u64 = 20;
+pub(crate) const CAPACITY_POLL_MS: u64 = 20;
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
@@ -65,7 +66,7 @@ struct PendingStats {
 thread_local! {
     static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
-    static GROUPED_ARTICLES: Arc<Semaphore> = Arc::new(Semaphore::new(GROUPED_ARTICLE_SLOTS));
+    static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
 }
 
 fn add_stats(server: &config::Server, counters: &ServerCounters) {
@@ -2348,11 +2349,12 @@ impl Cursor {
 
 pub struct FileStream<'a> {
     source: ArticleSource<'a>,
+    context: &'a Phase<'a>,
     file: &'a nzb_index::NzbFile,
     pub cursor: Cursor,
     buffered: VecDeque<Option<Article>>,
     grouped: bool,
-    article_slots: Option<OwnedSemaphorePermit>,
+    article_slots: Option<Rc<Claim>>,
     max_size: u64,
     fetched: usize,
     wave_limit: usize,
@@ -2461,15 +2463,9 @@ impl FileStream<'_> {
                     ));
                 }
                 if self.grouped {
-                    let slots = GROUPED_ARTICLES.with(Arc::clone);
-                    let permit = slots.acquire_many_owned((end - self.cursor.segment) as u32);
+                    let count = end - self.cursor.segment;
                     self.article_slots =
-                        match select(pin!(self.source.cancel.cancelled()), pin!(permit)).await {
-                            Either::Left(_) => return Err(StorageError::Cancelled),
-                            Either::Right((permit, _)) => {
-                                Some(permit.expect("article slots stay open"))
-                            }
-                        };
+                        Some(self.context.claim_slots(&GROUPED_ARTICLES, count).await?);
                 }
                 self.buffered = self
                     .source
@@ -2539,8 +2535,8 @@ impl FileStream<'_> {
 
     fn advance(&mut self) {
         self.buffered.pop_front();
-        if let Some(slots) = &mut self.article_slots {
-            drop(slots.split(1));
+        if let Some(slots) = &self.article_slots {
+            slots.release(1);
         }
         self.cursor.segment += 1;
         self.cursor.consumed = 0;
@@ -2560,7 +2556,7 @@ impl FileStream<'_> {
 impl<'a> FileStream<'a> {
     pub fn new(
         env: &'a Env,
-        context: &'a crate::pipeline::Phase<'_>,
+        context: &'a Phase<'_>,
         file: &'a nzb_index::NzbFile,
         settings: &'a config::Settings,
         (cursor, prior, digest): (Cursor, u64, Option<DigestCheckpoint>),
@@ -2591,6 +2587,7 @@ impl<'a> FileStream<'a> {
                 local,
                 ..source
             },
+            context,
             file,
             cursor,
             buffered: VecDeque::new(),

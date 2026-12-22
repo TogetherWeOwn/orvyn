@@ -1,3 +1,4 @@
+pub mod lane_slots;
 pub mod observability;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
