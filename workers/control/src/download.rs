@@ -30,7 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "articles-worker")]
 use worker::{durable_object, DurableObject};
-use worker::{Delay, Env, Fetcher, Method, Request, RequestInit, Response, Result, State};
+use worker::{Delay, Env, Fetcher, Method, Request, Response, Result, State};
 
 mod provider_gate;
 

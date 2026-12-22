@@ -10,7 +10,6 @@ use futures_util::{
     future::{join, select, Either},
     stream, StreamExt,
 };
-use nzb_core::observability;
 use nzb_storage::{workers::R2Store, CleanupJournal, MultipartStore, Part, PART_SIZE};
 use nzb_storage::{RangeStore, StorageError};
 use nzb_transport::workers::ByobReader;
