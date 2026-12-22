@@ -5804,6 +5804,10 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
   const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
     [["film.bin", film], copy]);
+  const headless = Buffer.from(parts.get("<swap-recovery>")[1]).fill(0, 0, 64);
+  parts.set("<parity-headless-recovery>", ["swap.vol0+2.par2", headless]);
+  const rejoined = await published("PAR2 volume without a set ID", ["corrupt-copy", "swap-par2", "parity-headless-recovery"],
+    [["film.bin", film]]);
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -5814,7 +5818,7 @@ async function parityNameSmoke(bucket, staging, settings) {
 
   settings.output = saved;
   await save();
-  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, aliases }));
+  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, aliases }));
 }
 
 async function publicationJournalSmoke(db, bucket, staging, settings) {
