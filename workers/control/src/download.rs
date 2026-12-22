@@ -1,10 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
+    future::Future,
     num::NonZeroU16,
     pin::pin,
     rc::{Rc, Weak},
     sync::Arc,
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -2869,14 +2871,18 @@ impl FileStream<'_> {
                 }
                 if self.grouped {
                     let slots = GROUPED_ARTICLES.with(Arc::clone);
-                    let permit = slots.acquire_many_owned((end - self.cursor.segment) as u32);
-                    self.article_slots =
-                        match select(pin!(self.source.cancel.cancelled()), pin!(permit)).await {
-                            Either::Left(_) => return Err(StorageError::Cancelled),
-                            Either::Right((permit, _)) => {
-                                Some(permit.expect("article slots stay open"))
-                            }
-                        };
+                    let count = (end - self.cursor.segment) as u32;
+                    let mut permit = pin!(slots.acquire_many_owned(count));
+                    // Another lane in this isolate frees the slots. Its wake-up would run this
+                    // code inside that lane's object, where this lane's requests never finish,
+                    // so ignore it and look again on this lane's own timer.
+                    let mut ignored = Context::from_waker(Waker::noop());
+                    self.article_slots = loop {
+                        if let Poll::Ready(permit) = permit.as_mut().poll(&mut ignored) {
+                            break Some(permit.expect("article slots stay open"));
+                        }
+                        self.source.wait(CAPACITY_POLL_MS).await?;
+                    };
                 }
                 self.buffered = self
                     .source

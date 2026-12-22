@@ -3756,9 +3756,14 @@ async fn proof_lane_permit() -> futures_util::lock::OwnedMutexGuard<()> {
         static PERMITS: [Arc<Mutex<()>>; 2] = std::array::from_fn(|_| Arc::new(Mutex::new(())));
     }
 
-    let [first, second] = PERMITS.with(Clone::clone);
-    match select(first.lock_owned(), second.lock_owned()).await {
-        Either::Left((permit, _)) | Either::Right((permit, _)) => permit,
+    // Poll instead of queueing: a wake-up from another lane in this isolate would run this
+    // code inside that lane's object, where this lane's requests never finish.
+    loop {
+        let free = PERMITS.with(|permits| permits.iter().find_map(Mutex::try_lock_owned));
+        if let Some(permit) = free {
+            return permit;
+        }
+        Delay::from(Duration::from_millis(20)).await;
     }
 }
 
