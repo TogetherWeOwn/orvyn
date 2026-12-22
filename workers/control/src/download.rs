@@ -59,8 +59,10 @@ const RECLAIM_POLL_MS: u64 = 500;
 const CLOSE_POLLS: usize = 25;
 /// How long a provider may take to notice the sockets of an object that was cut off.
 const SETTLE_MS: u64 = 1_000;
-/// Storage key of the original object's lease counts.
-const LEASES: &str = "leases";
+/// Storage key of what must outlive a restart: the original object's lease counts, and
+/// `SOCKETS_OPEN` while an object may have sockets.
+const LEDGER: &str = "leases";
+const SOCKETS_OPEN: u64 = 1 << 32;
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
@@ -189,7 +191,6 @@ struct LeaseRequest {
     cap: u8,
     /// Sockets the object has open or is about to open.
     holding: u16,
-    settling: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
 }
@@ -596,9 +597,7 @@ fn provider(settings: &config::ArticleSettings, index: usize) -> Result<&config:
 #[cfg_attr(feature = "articles-worker", durable_object(alarm))]
 pub struct ProviderConnections {
     state: State,
-    /// When a per-lane object started, until it gets a lease of its own. Before that, a lease
-    /// in the ledger is for sockets it lost in a restart.
-    started: Cell<u64>,
+    started: u64,
     env: Env,
     connections: ConnectionLimit,
     in_flight: Rc<Cell<usize>>,
@@ -608,10 +607,13 @@ pub struct ProviderConnections {
     idle_alarm: futures_util::lock::Mutex<Option<u64>>,
     /// Connections the running batches may open or have open.
     promised: Rc<Cell<usize>>,
-    /// The original object's ledger of connections leased to per-lane objects, and the counts
-    /// last read from or written to storage. The sockets outlive a restart of this object.
+    /// The original object's ledger of connections leased to per-lane objects.
     leases: RefCell<shards::Leases>,
-    saved_leases: Cell<Option<u64>>,
+    sockets_open: Cell<bool>,
+    /// Whether the last run of this object was cut off with sockets open.
+    cut_off: Cell<bool>,
+    /// The stored `LEDGER`, once read.
+    saved: Cell<Option<u64>>,
     /// A per-lane object's last lease from the original object, and the batches using it.
     held: Cell<Option<shards::Held>>,
     asking: futures_util::lock::Mutex<()>,
@@ -629,7 +631,7 @@ impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
-            started: Cell::new(worker::Date::now().as_millis()),
+            started: worker::Date::now().as_millis(),
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
@@ -640,7 +642,9 @@ impl DurableObject for ProviderConnections {
             idle_alarm: futures_util::lock::Mutex::new(None),
             promised: Rc::new(Cell::new(0)),
             leases: RefCell::default(),
-            saved_leases: Cell::new(None),
+            sockets_open: Cell::new(false),
+            cut_off: Cell::new(false),
+            saved: Cell::new(None),
             held: Cell::new(None),
             asking: futures_util::lock::Mutex::new(()),
             leasing: Rc::new(Cell::new(0)),
@@ -670,10 +674,10 @@ impl DurableObject for ProviderConnections {
 
 impl ProviderConnections {
     async fn serve(&self, request: &mut Request) -> Result<Response> {
-        if self.saved_leases.get().is_none() {
-            let counts = self.state.storage().get::<u64>(LEASES).await?.unwrap_or(0);
-            self.saved_leases.set(Some(counts));
-            self.leases.replace(shards::Leases::restore(counts));
+        self.load().await?;
+        let path = request.path();
+        if self.settling() && !matches!(path.as_str(), "/provider" | "/satellite" | "/lease") {
+            return Response::error("Provider is busy", 429);
         }
         if request.method() == Method::Post && request.path() == "/provider" {
             let bytes = bounded(request.stream()?, 1024).await?;
@@ -694,7 +698,7 @@ impl ProviderConnections {
             return self.lease(lease).await;
         }
         if request.method() == Method::Post && request.path() == "/release" {
-            if self.leasing.get() != 0 || self.settling() {
+            if self.leasing.get() != 0 {
                 return Response::error("Provider is busy", 429);
             }
             self.held.set(None);
@@ -704,7 +708,6 @@ impl ProviderConnections {
             }
             return Response::empty();
         }
-        let path = request.path();
         if request.method() != Method::Post
             || !matches!(path.as_str(), "/articles" | "/original" | "/lane")
         {
@@ -883,6 +886,8 @@ impl ProviderConnections {
             ACTIVE_SESSION_MS
         };
         let lanes = promise.1;
+        self.sockets_open.set(true);
+        self.save().await?;
         let charges = (0..lanes)
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
             .collect::<Vec<_>>();
@@ -1054,6 +1059,7 @@ impl ProviderConnections {
     }
 
     async fn expire_idle(&self) -> Result<Response> {
+        self.load().await?;
         let mut scheduled = self.idle_alarm.lock().await;
         let now = worker::Date::now().as_millis();
         if scheduled.is_some_and(|due| due <= now) {
@@ -1066,13 +1072,42 @@ impl ProviderConnections {
         };
         if let Some(next) = next {
             self.schedule_idle_alarm(&mut scheduled, next).await?;
+            return Response::empty();
+        }
+        drop(scheduled);
+        if !self.settling() && self.closed_to(0).await && self.holding() == 0 {
+            self.sockets_open.set(false);
+            self.save().await?;
         }
         Response::empty()
     }
 
-    /// Whether the provider may still count sockets this object lost in a restart.
+    async fn load(&self) -> Result<()> {
+        if self.saved.get().is_none() {
+            let saved = self.state.storage().get::<u64>(LEDGER).await?.unwrap_or(0);
+            self.saved.set(Some(saved));
+            self.leases.replace(shards::Leases::restore(saved));
+            self.sockets_open.set(saved & SOCKETS_OPEN != 0);
+            self.cut_off.set(self.sockets_open.get());
+        }
+        Ok(())
+    }
+
+    /// Whether the provider may still count sockets this object lost when it was cut off.
     fn settling(&self) -> bool {
-        worker::Date::now().as_millis() < self.started.get() + SETTLE_MS
+        self.cut_off.get() && worker::Date::now().as_millis() < self.started + SETTLE_MS
+    }
+
+    async fn save(&self) -> Result<()> {
+        let mut ledger = self.leases.borrow().counts();
+        if self.sockets_open.get() {
+            ledger |= SOCKETS_OPEN;
+        }
+        // Set first, so a change made during the write is written after it.
+        if self.saved.replace(Some(ledger)) != Some(ledger) {
+            self.state.storage().put(LEDGER, ledger).await?;
+        }
+        Ok(())
     }
 
     /// The most sockets this object has open, or may still open for its running batches.
@@ -1090,15 +1125,6 @@ impl ProviderConnections {
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         }
         false
-    }
-
-    async fn save_leases(&self) -> Result<()> {
-        let counts = self.leases.borrow().counts();
-        if self.saved_leases.get() != Some(counts) {
-            self.state.storage().put(LEASES, counts).await?;
-            self.saved_leases.set(Some(counts));
-        }
-        Ok(())
     }
 
     fn close_idle(&self, server: &config::Server) {
@@ -1202,7 +1228,6 @@ impl ProviderConnections {
             shards: batch.shards,
             cap,
             holding: self.holding() as u16,
-            settling: self.settling(),
             failure,
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
@@ -1214,7 +1239,6 @@ impl ProviderConnections {
             return Err(reply.status_code());
         }
         let granted = reply.json::<NonZeroU16>().await.map_err(|_| 429u16)?;
-        self.started.set(0);
         self.held.set(Some(shards::Held {
             granted: granted.get(),
             at: worker::Date::now().as_millis(),
@@ -1231,9 +1255,6 @@ impl ProviderConnections {
             || request.shard > request.shards
         {
             return Err(error("invalid provider lease"));
-        }
-        if request.settling && self.leases.borrow().holds(request.shard) {
-            return Response::error("Provider is busy", 429);
         }
         let db = Db::new(&self.env)?;
         let (snapshot, current) = config::ArticleSettings::for_batch(
@@ -1253,7 +1274,7 @@ impl ProviderConnections {
             .await?;
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
-        let wanted = if cooling {
+        let wanted = if cooling || self.settling() {
             0
         } else {
             shards::wanted(request.cap, request.shards, request.shard)
@@ -1270,7 +1291,7 @@ impl ProviderConnections {
             self.reclaim(server).await?;
             granted = grant();
         }
-        self.save_leases().await?;
+        self.save().await?;
         match granted {
             0 if cooling => Response::error("Provider is cooling down", 503),
             0 => Response::error("Provider is busy", 429),
@@ -1289,7 +1310,7 @@ impl ProviderConnections {
             }
         }))
         .await;
-        self.save_leases().await
+        self.save().await
     }
 
     fn disconnect(&self, server: &config::Server) {

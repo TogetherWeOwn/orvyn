@@ -58,10 +58,6 @@ impl Leases {
         self.held.iter().map(|(count, _)| count).sum()
     }
 
-    pub fn holds(&self, shard: u8) -> bool {
-        self.shards().iter().any(|(held, _)| *held == shard)
-    }
-
     /// The objects that hold a lease now, with the serial `release` needs.
     pub fn shards(&self) -> Vec<(u8, u32)> {
         (1..=MAX_SHARDS)
