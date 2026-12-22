@@ -254,7 +254,11 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
             ranges.short_at = Some(0);
             assert!(matches!(
                 RecoverySet::read(&ranges, &volumes, &cancel).await,
-                Err(Error::MissingIndex("missing main packet"))
+                Err(Error::Storage(StorageError::SizeMismatch { .. }))
+            ));
+            assert!(matches!(
+                RecoverySet::find_id(&ranges, &volumes, &cancel).await,
+                Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
 
             let during_read = CancellationToken::new();

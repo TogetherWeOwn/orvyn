@@ -163,6 +163,8 @@ struct Index {
 
 impl<'a> RecoverySet<'a> {
     /// Index ordered PAR2 volumes. The first valid Main packet selects the recovery set.
+    /// An unreadable volume is skipped, unless a packet is missing: it may hold that
+    /// packet, so the caller gets the storage error and can try again.
     pub async fn read(
         store: &impl RangeStore,
         volumes: &'a [&'a StagedArtifact],
@@ -173,10 +175,13 @@ impl<'a> RecoverySet<'a> {
         }
         let mut index = Index::default();
         let mut first_reader = None;
+        let mut unread = None;
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::growing(store, volume);
             match index.read_volume(&mut reader, number, cancel, true).await {
-                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
+                    unread = Some(error);
+                }
                 result => result?,
             }
             if index.main.is_some() {
@@ -187,7 +192,10 @@ impl<'a> RecoverySet<'a> {
             }
         }
         if index.main.is_none() {
-            return Err(Error::MissingIndex("missing main packet"));
+            return match unread {
+                Some(error) => Err(error.into()),
+                None => Err(Error::MissingIndex("missing main packet")),
+            };
         }
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = first_reader
@@ -197,15 +205,18 @@ impl<'a> RecoverySet<'a> {
             match result {
                 Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
                     index.recovery.retain(|_, slice| slice.volume != number);
+                    unread = Some(error);
                 }
                 result => result?,
             }
         }
-        index.finish(volumes)
+        match (index.finish(volumes), unread) {
+            (Err(Error::MissingIndex(_)), Some(error)) => Err(error.into()),
+            (result, _) => result,
+        }
     }
 
-    /// The ID of the set `read` selects from these volumes; `None` when none
-    /// of them holds a valid Main packet.
+    /// The ID in the first valid Main packet; `None` when no volume holds one.
     pub async fn find_id(
         store: &impl RangeStore,
         volumes: &[&StagedArtifact],
@@ -214,10 +225,7 @@ impl<'a> RecoverySet<'a> {
         let mut index = Index::default();
         for volume in volumes {
             let mut reader = Window::growing(store, volume);
-            match index.read_volume(&mut reader, 0, cancel, true).await {
-                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
-                result => result?,
-            }
+            index.read_volume(&mut reader, 0, cancel, true).await?;
             if index.main.is_some() {
                 break;
             }
