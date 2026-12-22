@@ -7158,13 +7158,31 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   assert.equal((await api("/api/benchmarks/run", { method: "POST" })).network_selftest.status, false);
   assert.deepEqual(selftestDnsQueries, ["A", "AAAA"]);
   assert.equal(selftestRequests, directSelftests, "private DNS results must never fall back to direct HTTPS");
+  const providerWorker = await mf.getWorker("provider-controls");
+  proxyConfig.outbound_proxy.host = "127.0.0.1";
+  proxyConfig.outbound_proxy.port = 1;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(proxyConfig) });
+  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(fileJob).run();
+  try {
+    const ref = "8a123456789abce0-SEA";
+    const response = await providerWorker.fetch("https://articles.internal/articles", {
+      method: "POST", headers: { "x-request-id": ref },
+      body: JSON.stringify({ job: fileJob, server: 1, ids: ["<proxy-refused@fixture>"] }),
+    });
+    const body = Buffer.from(await response.arrayBuffer());
+    const envelope = JSON.parse(body.subarray(4, 4 + body.readUInt32LE()));
+    assert.deepEqual((envelope.batch ?? envelope).errors, [0], "an unreachable proxy cannot confirm a missing article");
+    await until(() => observations.some((line) => line.includes(`ref: '${ref}'`)
+      && line.includes("error_class: 'proxy_connect_failed'")));
+  } finally {
+    await db.prepare("UPDATE jobs SET snapshot = NULL WHERE id = ?").bind(fileJob).run();
+  }
   await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...tlsSettings, outbound_proxy: null }) });
   await db.prepare("INSERT INTO server_transfer_daily VALUES (?, ?, unixepoch('now', 'start of day'), ?, ?, ?)")
     .bind(primaryProvider.host, primaryProvider.port, 250, 5, 2).run();
   const statusBefore = await arr("server_stats");
   assert.equal(statusBefore.servers[primaryProvider.host].quota_used, 900);
   assert.equal(statusBefore.day, 250);
-  const providerWorker = await mf.getWorker("provider-controls");
   await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(fileJob).run();
   try {
     assert.equal((await providerWorker.fetch("https://articles.internal/articles", {
