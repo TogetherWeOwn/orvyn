@@ -1787,7 +1787,7 @@ impl Pipeline {
                 });
             }
             let failed = incomplete || files.is_empty() || files.len() > MAX_FILES;
-            if group == 0 && !failed {
+            if !failed && (group == 0 || unproven(&covered)) {
                 covered.extend(checks::verify_sfv(context, &files).await?);
             }
             if failed || unproven(&covered) {

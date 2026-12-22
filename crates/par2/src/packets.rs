@@ -229,6 +229,7 @@ impl<'a> RecoverySet<'a> {
             let mut reader = Window::growing(store, volume);
             match index.read_volume(&mut reader, 0, cancel, true).await {
                 Ok(()) if index.main.is_some() => return Ok(index.id),
+                Err(error @ Error::Storage(StorageError::Cancelled)) => return Err(error),
                 Err(error) if !matches!(result, Err(Error::Storage(_))) => result = Err(error),
                 Ok(()) | Err(_) => {}
             }

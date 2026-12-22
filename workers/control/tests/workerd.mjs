@@ -5844,6 +5844,9 @@ async function parityNameSmoke(bucket, staging, settings) {
     [["film.bin", film], note]);
   await published("SFV beside an unreadable PAR2", ["parity-film", "parity-film-sfv", "parity-blank-index"],
     [["film.bin", film], parts.get("<parity-film-sfv>")]);
+  await published("SFV beside one unreadable PAR2 set",
+    ["parity-film", "parity-film-sfv", "parity-blank-index", "shared-a-par2", "shared-a"],
+    [["film.bin", film], parts.get("<parity-film-sfv>"), ["a.bin", sharedBytes]]);
   await published("ZIP beside an unreadable PAR2", ["parity-film-zip", "parity-blank-index"], [zip]);
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;

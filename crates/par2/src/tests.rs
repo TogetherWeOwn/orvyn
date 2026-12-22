@@ -268,6 +268,24 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 RecoverySet::read(&ranges, &volumes, &during_read).await,
                 Err(Error::Storage(StorageError::Cancelled))
             ));
+
+            let gone = job
+                .stage("gone", stream::iter([Ok(PARITY.to_vec())]))
+                .await?;
+            storage.delete(gone.key()).await?;
+            let blank = job
+                .stage("blank", stream::iter([Ok(vec![0; MAX_RANGE_BYTES + 1])]))
+                .await?;
+            let during_lookup = CancellationToken::new();
+            let ranges = FaultyRanges {
+                storage: &storage,
+                short_at: None,
+                cancel_on_read: Some(&during_lookup),
+            };
+            assert!(matches!(
+                RecoverySet::find_id(&ranges, &[gone, blank], &during_lookup).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
             Ok(())
         },
     ))
