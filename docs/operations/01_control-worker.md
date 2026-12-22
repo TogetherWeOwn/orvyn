@@ -67,7 +67,7 @@ tools/obs-watch.py --from 2026-12-04T20:20:00Z --to 2026-12-04T20:55:00Z \
 For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Then:
 
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
-- Deploy the corresponding control and articles versions together.
+- Deploy the corresponding control and articles versions together, except when you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix).
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.

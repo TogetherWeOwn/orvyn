@@ -37,6 +37,18 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - A failed deploy is never cancelled by a newer run. Fix the cause, then re-run the failed job or run `deploy-production.yml` again on `main`.
 - The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough.
 - Or merge a revert; it deploys like any other change.
-- Upload Articles last when you go back to a version without `write_frames`. Uploading Control aborts the download lanes that are reading, and an older Articles Worker keeps counting the batches they never read, so a download can stay at `Downloading`. Only its own next upload is sure to clear that. By hand, roll back Control first and then Articles. A merged revert uploads Articles first, so when it is done, roll Articles back once more to the version the deploy summary lists for it.
+- `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+- Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Between versions that have it, any order is safe.
 - `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
+
+### Going back past the lane fix
+
+Before the `/lane-articles` route in `workers/control/src/download.rs`, a job could stay at `Downloading` for good: three download lanes in one isolate block each other, and the provider object keeps counting a batch that an aborted lane never read.
+
+First set a speed limit above your line speed on the dashboard, such as `1000000` (KiB/s), and keep it for as long as the older version runs. With any limit a job downloads with one reader and no lanes, in every version. Then:
+
+- **By hand.** Run `wrangler rollback <version> -c workers/control/wrangler.toml` with the `Previous versions` ID from the `deploy-production.yml` run that shipped the change you are leaving. Leave Articles as it is, because the newer one serves an older Control. If Articles has to go back as well, the order does not matter.
+- **With a merged revert.** Nothing more to do. The run uploads Articles first, and it refuses the newer lanes until they are replaced or, after three minutes, hand their step back to the Workflow.
+- **When that run stops between Articles and Control.** Finish it with `gh run rerun <run-id> --failed`. To drop the revert instead, roll Articles back to the `Previous versions` ID of the run's first attempt, which is the version with the fix. A later attempt lists the reverted version there. Until one of the two is done, a job without a speed limit waits and then fails with a provider error; retry it afterwards.
+- **When a job already stands still on the older version.** Only a different version frees it, so go forward: roll Articles and then Control to the `Deployed` IDs of the run that shipped the fix, with `--durable-objects-code-update-mode immediate`. It takes both, because the old lanes hold on to their places as well. This brings the change you left back.
