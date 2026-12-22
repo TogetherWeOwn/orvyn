@@ -552,17 +552,26 @@ impl Phase<'_> {
     async fn watch(&self) {
         let interval =
             crate::runtime::poll_interval(self.env, Duration::from_secs(CANCEL_WATCH_SECONDS));
-        loop {
-            self.alive_until
-                .set(crate::meter::now() + 3 * interval.as_millis() as u64);
-            Delay::from(interval).await;
-            if let Ok(Some(state)) = self.db.job_state(self.id).await {
-                if state == "cancelling" {
-                    self.cancel.cancel();
-                    return;
+        // Apart, because a slow database read would let the slots of a running lane lapse.
+        let renew = async {
+            loop {
+                self.alive_until
+                    .set(crate::meter::now() + 3 * interval.as_millis() as u64);
+                Delay::from(interval).await;
+            }
+        };
+        let cancelled = async {
+            loop {
+                Delay::from(interval).await;
+                if let Ok(Some(state)) = self.db.job_state(self.id).await {
+                    if state == "cancelling" {
+                        self.cancel.cancel();
+                        return;
+                    }
                 }
             }
-        }
+        };
+        select(pin!(renew), pin!(cancelled)).await;
     }
 
     /// Looks again on this lane's own timer. A wake-up from another lane would run this code
