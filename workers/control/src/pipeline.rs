@@ -1533,9 +1533,6 @@ impl Pipeline {
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
             let mut unread = false;
-            let mut lost = BTreeSet::new();
-            let mut volume_names = BTreeSet::new();
-            let mut shared_names = BTreeSet::new();
             let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
@@ -1585,11 +1582,8 @@ impl Pipeline {
                     .and_then(|(_, prefix, _)| nzb_par2::probe_set_id(prefix));
                 let parity_volume = base.is_some() || id.is_some();
                 let base = base.unwrap_or_else(|| artifact.name.clone());
-                if parity_volume && !volume_names.insert(artifact.name.to_ascii_lowercase()) {
-                    shared_names.insert(base.clone());
-                }
                 if parity_volume && probe.is_none() {
-                    lost.insert(base);
+                    unread = true;
                     continue;
                 }
                 if let Some((staged, prefix, _)) = probe {
@@ -1804,14 +1798,9 @@ impl Pipeline {
                     deferred: None,
                 });
             }
-            // A volume without a readable packet may describe the files that no set covers,
-            // unless only a verified set in this job can have its name.
-            for group in strays {
-                lost.extend(group.names.iter().cloned());
-            }
-            unread |= lost
-                .iter()
-                .any(|name| shared_names.contains(name) || !verified_groups.contains(name));
+            // A lost volume, or one without a readable packet, may describe the files that no
+            // set covers. Its name proves nothing, because two sets can share a base name.
+            unread |= !strays.is_empty();
             let unproven = |covered: &BTreeSet<String>| {
                 unread
                     && files
