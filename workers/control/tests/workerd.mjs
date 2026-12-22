@@ -406,6 +406,7 @@ const sfvSmall = Buffer.alloc(20 * 1024 + 17, 0x63);
 const sfvReads = new Map();
 const sfvManifestReads = new Map();
 const extractedScopeReads = new Map();
+const stagedChangeReads = new Map();
 let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
@@ -849,6 +850,13 @@ async function outbound(request) {
     extractedScopeReads.set(id, attempts);
     return new Response(null, { status: 204 });
   }
+  if (url.hostname === "staged-change-proof.example.net") {
+    const id = url.pathname.slice(1);
+    const attempts = stagedChangeReads.get(id) ?? [];
+    attempts.push(await request.json());
+    stagedChangeReads.set(id, attempts);
+    return new Response(null, { status: 204 });
+  }
   if (url.hostname === "singles-proof.example.net") {
     const job = url.pathname.slice(1);
     const attempts = singlesPublishReads.get(job) ?? [];
@@ -1173,6 +1181,7 @@ import { publishClaimFixture } from "./tests/publish-claim-fixture.mjs";
 import { sampleResumeFixture, sampleResumeName } from "./tests/sample-resume-fixture.mjs";
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
+import { stagedChangeFixture } from "./tests/staged-change-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
@@ -1474,6 +1483,13 @@ export class DownloadPipeline extends Pipeline {
         }));
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
+    if (jobName.startsWith("Staged change ")) {
+      const fixture = stagedChangeFixture(this.env, event.payload, jobName.split(" ").slice(2), (proof) =>
+        fetch("https://staged-change-proof.example.net/" + event.payload, {
+          method: "POST", body: JSON.stringify(proof),
+        }));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+    }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
     let singles;
@@ -1750,6 +1766,8 @@ const controlModules = [
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/extracted-scopes-fixture.mjs", root)),
     contents: await read(root, "tests/extracted-scopes-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/staged-change-fixture.mjs", root)),
+    contents: await read(root, "tests/staged-change-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -5861,6 +5879,53 @@ async function parityNameSmoke(bucket, staging, settings) {
   if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, separate, shared, extra, aliases }));
 }
 
+async function stagedChangeSmoke(bucket, staging, settings) {
+  const { output, reject_duplicates } = settings;
+  settings.output = { ...output, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  settings.reject_duplicates = false;
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const others = ["first", "second"].map((label) => [`${label}.txt`, Buffer.from(`${label} other file`)]);
+  others.forEach((file, index) => parts.set(`<staged-other-${index}>`, file));
+  const verdicts = {};
+  for (const [object, when, extra] of [
+    ["download", "unchanged", 0], ["download", "changed", 0], ["download", "restored", 0], ["download", "interrupted", 0],
+    ["repaired", "unchanged", 0], ["repaired", "changed", 0], ["repaired", "interrupted", 0],
+    ["download", "unchanged", 2], ["download", "changed", 2], ["download", "interrupted", 2],
+    ["repaired", "unchanged", 2], ["repaired", "changed", 2],
+  ]) {
+    // Up to three files are published by the step that prepares them.
+    const name = `Staged change ${object} ${when} ${extra}`;
+    const id = await add(name, ["corrupt-copy", "swap-par2", "swap-recovery", "shared-a", "shared-a-par2",
+      ...others.slice(0, extra).map((_, index) => `staged-other-${index}`)], 0, "", { pp: "1" });
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}/`;
+    const { objects } = await bucket.list({ prefix });
+    const attempts = stagedChangeReads.get(id);
+    const step = extra ? "publish standalone files" : "prepare and publish standalone files";
+    assert.ok(attempts.every((attempt) => attempt.name === step), name);
+    if (when === "changed" || when === "interrupted") {
+      assert.equal(result.status, "Failed", name);
+      assert.deepEqual(objects, [], name);
+    } else {
+      assert.equal(result.status, "Completed", result.fail_message);
+      assert.equal(attempts.length, when === "restored" ? 2 : 1, name);
+      const published = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
+        key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
+      ])));
+      assert.deepEqual(published, Object.fromEntries([["film.bin", film], ["a.bin", sharedBytes], ...others.slice(0, extra)]
+        .map(([path, body]) => [path, body.toString("base64")])), name);
+    }
+    for (const { reads } of attempts) assert.deepEqual(reads, ["get"], `${name}: one request for a staged file`);
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
+    verdicts[name] = { status: result.status, attempts: attempts.length };
+    stagedChangeReads.delete(id);
+  }
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
+  if (shard === "parity-names") console.log(JSON.stringify(verdicts));
+}
+
 async function publicationJournalSmoke(db, bucket, staging, settings) {
   const saved = settings.output;
   settings.output = { ...saved, direct_unpack: false, flat: true, deobfuscate: false };
@@ -6004,6 +6069,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await signatureSmoke(bucket, settings);
   await sfvManifestSmoke(bucket, staging, settings);
   await parityNameSmoke(bucket, staging, settings);
+  await stagedChangeSmoke(bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
   await extractedScopeSmoke(bucket, staging, settings);
   await publishClaim(db, bucket, settings);
@@ -7358,7 +7424,10 @@ try {
   }
   if (shard === "catalogs") await archiveCatalogSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "sfv") await sfvManifestSmoke(bucket, staging, await fixtureSettings());
-  if (shard === "parity-names") await parityNameSmoke(bucket, staging, await fixtureSettings());
+  if (shard === "parity-names") {
+    await parityNameSmoke(bucket, staging, await fixtureSettings());
+    await stagedChangeSmoke(bucket, staging, await fixtureSettings());
+  }
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
