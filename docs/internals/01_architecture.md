@@ -10,6 +10,15 @@
 - Keep all downloading, yEnc decoding, parity verification and repair, and archive extraction inside Workers and Durable Objects. Never add Cloudflare Containers.
 - Fan article fetching and decoding out across parallel Workers. Shard PAR2 Reed-Solomon work across byte stripes. Dictionaries larger than one isolate's memory go to the `DictionaryShard` Durable Object RAM pool (`PagedWindow`) over internal RPC.
 
+## Aborted objects
+
+Cloudflare may run several Durable Objects of one class in the same isolate, where they share every `thread_local`.
+
+- An aborted object is never polled or dropped again while its isolate lives on, so a guard it held in shared state never comes back. Make shared claims lapse unless their owner keeps renewing them, as [`lane_slots.rs`](../../crates/core/src/lane_slots.rs) does for the download lanes.
+- A response that is ready only after its reader was aborted is neither read nor cancelled. A body that the runtime pulls out of Rust then keeps its bytes until garbage collection, minutes later. The provider object writes each batch itself and drops it when nobody takes it, as `send_batch` does in [`download.rs`](../../workers/control/src/download.rs).
+- Lanes, the Workflow and the provider object can each run another version during a deploy, for five minutes or longer, and nothing restarts an object on the version it already runs. When a caller needs new behavior from an object, give it a new route: older code refuses that before it sets anything aside. Lanes ask on `/lane-articles` for this reason.
+- A wake-up from one object runs the waiting code inside that object, where the other object's requests never finish. Wait for shared state on the object's own timer.
+
 ## Data
 
 - D1 is the only SQL database, one per environment, shared by control and articles.
