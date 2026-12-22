@@ -1417,8 +1417,12 @@ class CountingDownloadLane extends Lane {
   }
 }
 export class LaneProviders extends DurableObject {
-  fetch(request) {
-    return this.env.ARTICLES.fetch(request);
+  #unread = [];
+  async fetch(request) {
+    if (new URL(request.url).pathname !== "/fixture-unread") return this.env.ARTICLES.fetch(request);
+    const response = await this.env.UNREAD_ARTICLES.fetch("https://articles.internal/articles", request);
+    this.#unread.push(response);
+    return new Response(null, { status: response.status });
   }
 }
 export { DictionaryShard, CountingDownloadLane as DownloadLane };
@@ -1839,6 +1843,7 @@ const miniflareOptions = convertV4MiniflareOptions({
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
       serviceBindings: {
         ARTICLES: articles,
+        ...(shard === "lanes" ? { UNREAD_ARTICLES: "provider-controls" } : {}),
         EGRESS: egressBinding,
         HISTORY_READS: async (request) => {
           historyTicks.push(await request.json());
@@ -1871,7 +1876,7 @@ const miniflareOptions = convertV4MiniflareOptions({
     {
       name: "provider-controls", compatibilityDate: "2026-04-01",
       modules: await modules(root, "articles.mjs", "articles-build"),
-      bindings: { CONFIG_KEY: configKey }, d1Databases: { DB: "smoke-db" },
+      bindings: { CONFIG_KEY: configKey, POLL_DIVISOR: String(pollDivisor) }, d1Databases: { DB: "smoke-db" },
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
     },
     {
@@ -7301,8 +7306,8 @@ async function stepStatsSmoke(db) {
   process.stdout.write("Grouped step counters written once\n");
 }
 
-async function laneSmoke(bucket) {
-  await fixtureSettings();
+async function laneSmoke(db, bucket) {
+  const settings = await fixtureSettings();
   const lanes = [0, 1, 2];
   const segments = 16;
   const bytes = 1_000;
@@ -7342,6 +7347,18 @@ async function laneSmoke(bucket) {
   const reread = await completed("lanes-aborted", aborted) - lanes.length * segments;
   assert.ok(reread <= 12, `an aborted lane rereads at most what the lanes held: ${reread}`);
   assert.equal(await completed("lanes-later", await submit("lanes-later")), lanes.length * segments);
+
+  // The proxy is unreachable, so every batch comes back at once with only errors in its body.
+  settings.outbound_proxy = { host: "127.0.0.1", port: 1 };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(aborted).run();
+  const providers = await mf.getDurableObjectNamespace("PROVIDERS", "control");
+  const unread = providers.get(providers.idFromName("unread"));
+  const body = JSON.stringify({ job: aborted, server: 1, ids: Array.from({ length: 16 }, (_, i) => `<unread-${i}>`) });
+  for (const batch of [1, 2]) {
+    const { status } = await unread.fetch("https://provider.internal/fixture-unread", { method: "POST", body });
+    assert.equal(status, 200, `batch ${batch} is served although nobody reads the one before it`);
+  }
   process.stdout.write(`Aborted download lanes gave their article slots back, ${reread} articles read again\n`);
 }
 
@@ -7373,7 +7390,7 @@ try {
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
-  if (shard === "lanes") await laneSmoke(bucket);
+  if (shard === "lanes") await laneSmoke(db, bucket);
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
     `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);
