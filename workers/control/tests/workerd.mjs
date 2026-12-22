@@ -778,8 +778,9 @@ let egressProbeStatus = 200;
 async function outbound(request) {
   const url = new URL(request.url);
   if (url.hostname === "sample-failure.example.net") {
-    const { event, id, failure } = JSON.parse(await request.text());
-    sampleFailure.hooks.push({ event, id, failure: failure ?? null });
+    const { event, id, failure, timestamp, duration_ms } = JSON.parse(await request.text());
+    const attempt = Number(request.headers.get("idempotency-key").slice(id.length).split("-")[1]) || 0;
+    sampleFailure.hooks.push({ event, id, failure: failure ?? null, attempt, finished_ms: Date.parse(timestamp), wall_ms: duration_ms });
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "sample-resume.example.net") {
@@ -1966,6 +1967,16 @@ async function finished(id) {
   }
 }
 
+/** A finished job's receipt, which `list` must return for a `since_ms` up to its finish and no later. */
+async function finishedReceipt(id, base = "") {
+  const receipt = await api(`${base}/api/receipts/${id}`);
+  const listed = async (since) => (await api(`${base}/api/receipts?since_ms=${since}&limit=200`)).receipts
+    .find((entry) => entry.job_id === id);
+  assert.deepEqual(await listed(receipt.finished_ms), receipt);
+  assert.equal(await listed(receipt.finished_ms + 1), undefined);
+  return receipt;
+}
+
 async function assertRawBatch(bucket, batchSize) {
   const ids = rawParts.map((_, i) => `download-raw-${batchSize}-${i}`);
   const name = `Raw decode ${batchSize}`;
@@ -2951,6 +2962,7 @@ async function sampleFailureSmoke() {
       status: mask(status), job: mask(job), pickup: mask(picked),
       destination: await owned(live.bucket, id), staging: await owned(live.staging, id),
       hooks: sampleFailure.hooks.filter((hook) => hook.id === id).map(({ event, failure }) => ({ event, failure })),
+      receipt: status?.section === "history" ? await finishedReceipt(id, manual ? "/fixture/downloads" : "") : null,
     };
   };
   const account = (from, to) => {
@@ -3168,7 +3180,7 @@ async function sampleFailureSmoke() {
   if (restart.upstream.reads) restart.problems.push("the restart read upstream");
   if (restart.new_notices) restart.problems.push("the restart sent completion notices again");
 
-  const notices = { counts: [], problems: [] };
+  const notices = { counts: [], receipts: [], problems: [] };
   for (const entry of cases) {
     const outcomes = new Map([entry.result, ...entry.actions.map(({ result }) => result)]
       .flatMap(({ job }) => job ? [[job.attempt, job.state]] : []));
@@ -3178,6 +3190,16 @@ async function sampleFailureSmoke() {
     const [completed, failed] = [count("completed", "download.completed"), count("failed", "download.failed")];
     notices.counts.push({ label: entry.label, expected: { completed: completed[0], failed: failed[0] }, sent: { completed: completed[1], failed: failed[1] } });
     if (completed[0] !== completed[1] || failed[0] !== failed[1]) notices.problems.push(`${entry.label}: notices do not match finished attempts`);
+    for (const { receipt } of [entry.result, ...entry.actions.map(({ result }) => result)]) {
+      if (!receipt) continue;
+      const notice = sampleFailure.hooks.find(({ id, attempt }) => id === entry.id && attempt === receipt.attempt);
+      const timing = { attempt: receipt.attempt, finished_ms: receipt.finished_ms, wall_ms: receipt.wall_ms,
+        notice_finished_ms: notice?.finished_ms, notice_wall_ms: notice?.wall_ms };
+      notices.receipts.push({ label: entry.label, ...timing });
+      if (timing.finished_ms !== timing.notice_finished_ms || timing.wall_ms !== timing.notice_wall_ms) {
+        notices.problems.push(`${entry.label}: receipt and notice differ ${JSON.stringify(timing)}`);
+      }
+    }
   }
 
   const evidence = {
@@ -5421,15 +5443,26 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const failedEvent = assertSigned(failureDelivery, signingSecret);
   assert.equal(failedEvent.event, "download.failed");
   assert.equal(failedEvent.failure, failed.fail_message);
+  const assertFinish = async (attempt, { timestamp, duration_ms }) => {
+    const { attempt: finishedAttempt, finished_ms, started_ms, wall_ms, stages } = await finishedReceipt(retry);
+    assert.deepEqual([finishedAttempt, finished_ms, wall_ms], [attempt, Date.parse(timestamp), duration_ms]);
+    assert.equal(finished_ms - started_ms, wall_ms);
+    assert.deepEqual(Object.keys(stages).filter((stage) => !["ingest", "preflight", "fetch", "verify", "publish"].includes(stage)), []);
+  };
+  await assertFinish(0, failedEvent);
   await api(`/api?mode=retry&value=${retry}`);
   assert.equal((await finished(retry)).status, "Failed");
+  const secondFailure = await until(() => notifications.find(([delivery]) => delivery === `${retry}-1-failed`));
+  await assertFinish(1, assertSigned(secondFailure, signingSecret));
   retryArticleAvailable = true;
   await api(`/api?mode=restart&value=${retry}`);
   assert.equal((await finished(retry)).status, "Completed");
   const retryBytes = await db.prepare("SELECT benchmark_download_bytes FROM jobs WHERE id = ?").bind(retry).first();
   assert.equal(retryBytes.benchmark_download_bytes, empty.length);
   const retryDelivery = await until(() => notifications.find(([delivery]) => delivery === `${retry}-2-finished`));
-  assert.equal(assertSigned(retryDelivery, signingSecret).event, "download.completed");
+  const completedEvent = assertSigned(retryDelivery, signingSecret);
+  assert.equal(completedEvent.event, "download.completed");
+  await assertFinish(2, completedEvent);
   assert.ok(notifications.every(([delivery]) => delivery !== `${retry}-finished`));
   assert.equal(await staging.head(`_indexes/${retry}.nzb`), null);
   assert.equal(await bucket.head(`_indexes/${retry}.nzb`), null);
@@ -5451,6 +5484,26 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(removed.sealed_password, null);
   assert.equal(await staging.head(`_indexes/${expired}.nzb`), null);
   assert.equal(await bucket.head(`_indexes/${expired}.nzb`), null);
+
+  const requeued = await add("Retried in the second it failed", ["expired-article"], 0, "", { pp: "0" });
+  assert.equal((await finished(requeued)).status, "Failed");
+  const failedSecond = Math.floor((await finishedReceipt(requeued)).finished_ms / 1_000);
+  await api("/api?mode=pause");
+  await api(`/api?mode=retry&value=${requeued}`);
+  assert.equal((await api(`/api/receipts/${requeued}`)).finished_ms, null);
+  await arr("queue", { name: "delete", value: requeued });
+  await db.prepare("UPDATE jobs SET finished = ? WHERE id = ?").bind(failedSecond, requeued).run();
+  const cancelledReceipt = await finishedReceipt(requeued);
+  assert.deepEqual([cancelledReceipt.attempt, cancelledReceipt.state], [1, "deleted"]);
+  assert.equal(cancelledReceipt.finished_ms, failedSecond * 1_000, "the first attempt's milliseconds are not this one's");
+  await api("/api?mode=resume");
+  const secondsOnly = `job-${randomBytes(16).toString("base64url")}`;
+  await db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden, created, finished)
+    VALUES (?1, 'Finished in seconds', 'tv', 0, 1, 'failed', 'Failed', 1, ?2 - 5, ?2)`).bind(secondsOnly, failedSecond).run();
+  const { finished_ms: secondsFinish, wall_ms: secondsWall } = await finishedReceipt(secondsOnly);
+  assert.deepEqual([secondsFinish, secondsWall], [failedSecond * 1_000, 5_000]);
+  const listedFinishes = (await api("/api/receipts?limit=200")).receipts.map(({ finished_ms }) => finished_ms);
+  assert.deepEqual(listedFinishes, listedFinishes.toSorted((a, b) => b - a));
 
   console.log("Bandwidth schedules, feeds, inbox and notifications passed");
   return settings;

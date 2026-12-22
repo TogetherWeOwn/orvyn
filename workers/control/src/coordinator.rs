@@ -1529,6 +1529,10 @@ impl QueueCoordinator {
                 )?);
             }
         }
+        let finishing = !held && job.started == 1 && job.finished.is_none();
+        if finishing {
+            statements.push(crate::receipts::record_finish(db, id, finished)?);
+        }
         statements.push(db.sql(
             "UPDATE job_file_progress SET download_checkpoint = NULL
              WHERE job_id = ?1 AND download_checkpoint IS NOT NULL
@@ -1564,7 +1568,7 @@ impl QueueCoordinator {
         if first_finish {
             self.soon.set(true);
         }
-        if first_finish && !held && job.started == 1 && job.finished.is_none() {
+        if first_finish && finishing {
             crate::receipts::job_outcome(&self.env, &job);
             crate::receipts::finished(&self.env, db, &job, finished).await;
         }
