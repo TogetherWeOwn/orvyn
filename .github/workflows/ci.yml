@@ -93,6 +93,14 @@ jobs:
       - name: Check lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # `-D warnings` does not reach Cargo's own warning about a missing `[lints]` table. Cargo gives
+      # it for every member whichever package is built, and nzb-core has no vendored dependency
+      # whose warnings would fail this step too.
+      - name: Check that every crate inherits the workspace lints
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy -p nzb-core --locked
+
       - name: Check WebAssembly lints
         env:
           RUSTFLAGS: -C target-feature=+simd128

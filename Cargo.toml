@@ -71,8 +71,6 @@ opt-level = 3
 [profile.articles.package.crc32fast]
 opt-level = "s"
 
-# These lints apply only to crates that opt in with `[lints] workspace = true`. Every member does;
-# a new member needs the same line.
 [workspace.lints.rust]
 unsafe_code = "warn"
 
