@@ -53,6 +53,9 @@ const IDLE_SESSION_MS: u64 = 30_000;
 const ACTIVE_SESSION_MS: u64 = 5_000;
 const CAPACITY_WAIT_MS: u64 = 10_000;
 const UNREAD_BATCH_SECONDS: u64 = 30;
+/// Lanes ask here. An Articles version that never frees an unread batch does not know this route,
+/// so it refuses a lane before it sets anything aside for it.
+const LANE_ARTICLES: &str = "lane-articles";
 pub(crate) const CAPACITY_POLL_MS: u64 = 20;
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
@@ -301,9 +304,17 @@ impl ArticleService {
 
 fn article_route(request: &Request) -> &'static str {
     match request.path().as_str() {
-        "/articles" => "/articles",
+        path if batch_route(path).is_some() => "/articles",
         "/provider" => "/provider",
         _ => "unknown",
+    }
+}
+
+fn batch_route(path: &str) -> Option<&'static str> {
+    match path {
+        "/articles" => Some("articles"),
+        "/lane-articles" => Some(LANE_ARTICLES),
+        _ => None,
     }
 }
 
@@ -324,9 +335,10 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         )
         .await;
     }
-    if request.method() != Method::Post || request.path() != "/articles" {
+    let Some(route) = batch_route(&request.path()).filter(|_| request.method() == Method::Post)
+    else {
         return Response::error("Unknown article route", 404);
-    }
+    };
     let bytes = bounded(request.stream()?, MAX_METADATA).await?;
     let batch = parse_batch(&bytes)?;
     let db = Db::new(env)?;
@@ -336,7 +348,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     provider_object(
         env,
         server,
-        "articles",
+        route,
         String::from_utf8(bytes).map_err(|_| error("invalid article batch"))?,
     )
     .await
@@ -574,7 +586,7 @@ impl ProviderConnections {
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid provider control"))?;
             return self.manage(command).await;
         }
-        if request.method() != Method::Post || request.path() != "/articles" {
+        if request.method() != Method::Post || batch_route(&request.path()).is_none() {
             return Response::error("Unknown provider route", 404);
         }
         let batch = parse_batch(&bounded(request.stream()?, MAX_METADATA).await?)?;
@@ -1701,6 +1713,11 @@ async fn fetch_batch(
         lanes: source.share,
     };
     let body = serde_json::to_string(&batch)?;
+    let route = if source.share > 1 {
+        LANE_ARTICLES
+    } else {
+        "articles"
+    };
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
     let mut result = loop {
         let mut init = RequestInit::new();
@@ -1713,19 +1730,21 @@ async fn fetch_batch(
                 .servers
                 .get(server)
                 .ok_or_else(|| error("no such provider"))?;
-            provider_object(source.env, target, "articles", body.clone()).await
+            provider_object(source.env, target, route, body.clone()).await
         } else {
             source
                 .service
-                .fetch("https://articles.internal/articles", Some(init))
+                .fetch(format!("https://articles.internal/{route}"), Some(init))
                 .await
         }
         .map_err(|_| error("article service unavailable"))?;
-        if result.status_code() != 429 {
-            break result;
-        }
-        if worker::Date::now().as_millis() >= capacity_deadline {
-            return Err(error("provider connection capacity is busy"));
+        let waited = worker::Date::now().as_millis() >= capacity_deadline;
+        match result.status_code() {
+            429 if waited => return Err(error("provider connection capacity is busy")),
+            429 => {}
+            // Halfway through a deploy or a revert the provider object can be older than this lane.
+            404 if source.share > 1 && !waited => {}
+            _ => break result,
         }
         source
             .wait(1_000)
