@@ -303,10 +303,27 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 .unwrap();
             assert_eq!(set.recovery.keys().copied().collect::<Vec<_>>(), [1]);
             assert_eq!(set.files().len(), 2);
+            assert!(set.holds(&volume) && !set.holds(&unreadable));
             let id = set.id();
             let volumes = [unreadable, volume, index];
             let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
             assert_eq!(found.unwrap(), Some(id));
+
+            let mut forged = Vec::new();
+            append_packet(
+                &mut forged,
+                &<md5::Md5 as md5::Digest>::digest([0; 12]),
+                b"PAR 2.0\0Main\0\0\0\0",
+                &[0; 12],
+            );
+            let forged = job.stage("forged", stream::iter([Ok(forged)])).await?;
+            let [unreadable, ..] = volumes;
+            let mut volumes = [unreadable, forged];
+            for _ in 0..2 {
+                let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+                assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
+                volumes.reverse();
+            }
             Ok(())
         },
     ))

@@ -267,10 +267,11 @@ impl Pipeline {
     }
 }
 
+/// Checks every file the SFV manifests list, and returns the names of both.
 pub(super) async fn verify_sfv(
     context: &Phase<'_>,
     files: &BTreeMap<String, Artifact>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut expected = BTreeMap::new();
     let mut folded = BTreeMap::new();
     for name in files.keys() {
@@ -283,6 +284,7 @@ pub(super) async fn verify_sfv(
         output::stem_ext(name).1.eq_ignore_ascii_case("sfv")
             && (1..=MAX_SFV_BYTES).contains(&manifest.bytes)
     });
+    let mut checked: Vec<_> = candidates.clone().map(|(name, _)| name.clone()).collect();
     let mut manifests = stream::iter(candidates)
         .map(async |(_, manifest)| {
             let staged = context.open(manifest).await?;
@@ -337,8 +339,9 @@ pub(super) async fn verify_sfv(
         if sfv_crc(context, &files[name]).await? != checksum {
             return Err(error(format!("SFV checksum mismatch for {name}")));
         }
+        checked.push(name.clone());
     }
-    Ok(())
+    Ok(checked)
 }
 
 async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {

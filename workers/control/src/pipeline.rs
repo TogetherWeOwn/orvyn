@@ -1482,6 +1482,10 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
+            let mut unread = false;
+            let mut lost = BTreeSet::new();
+            let mut volume_names = BTreeSet::new();
+            let mut shared_names = BTreeSet::new();
             let mut checked = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
@@ -1525,16 +1529,25 @@ impl Pipeline {
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
-                if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
+                let base = parity_name(&artifact.name);
+                let id = probe
+                    .as_ref()
+                    .and_then(|(_, prefix, _)| nzb_par2::probe_set_id(prefix));
+                let parity_volume = base.is_some() || id.is_some();
+                let base = base.unwrap_or_else(|| artifact.name.clone());
+                if parity_volume && !volume_names.insert(artifact.name.to_ascii_lowercase()) {
+                    shared_names.insert(base.clone());
+                }
+                if parity_volume && probe.is_none() {
+                    lost.insert(base);
                     continue;
                 }
                 if let Some((staged, prefix, _)) = probe {
-                    if let Some(key) = parity_key(&artifact.name, &prefix) {
+                    if parity_volume {
+                        let key = id.map_or_else(|| artifact.scope.clone(), |id| hex_bytes(&id));
                         let group = group_for(&mut parity, key);
                         group.volumes.push(staged);
-                        if let Some(base) = parity_name(&artifact.name) {
-                            group.names.insert(base);
-                        }
+                        group.names.insert(base);
                         if let Some(base) = parity_hints.get(&artifact.scope) {
                             group.names.insert(base.clone());
                         }
@@ -1562,9 +1575,9 @@ impl Pipeline {
             }
             let mut lent = Vec::new();
             if parity.len() > 1 {
-                // A damaged first packet files a volume under its name or a wrong set ID,
-                // so file each group under the set whose Main packet it holds. A group
-                // without one lends its volumes to every set and stays unverified.
+                // A damaged first packet leaves a volume on its own or under a wrong set
+                // ID, so file each group under the set whose Main packet it holds. A
+                // group without one lends its volumes to every set.
                 for group in std::mem::take(&mut parity) {
                     match RecoverySet::find_id(&context.store, &group.volumes, &context.cancel)
                         .await
@@ -1575,7 +1588,7 @@ impl Pipeline {
                             set.volumes.extend(group.volumes);
                             set.names.extend(group.names.iter().cloned());
                         }
-                        Ok(None) => lent.extend(group.volumes),
+                        Ok(None) => lent.push(group),
                     }
                 }
             }
@@ -1585,11 +1598,18 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
+            let mut strays = lent.iter().collect::<Vec<_>>();
             for parity_group in &parity {
-                let volumes = parity_group.volumes.iter().chain(&lent).collect::<Vec<_>>();
+                let mut volumes = parity_group.volumes.iter().collect::<Vec<_>>();
+                for group in &lent {
+                    volumes.extend(&group.volumes);
+                }
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
                     Ok(set) => set,
-                    Err(nzb_par2::Error::MissingIndex(_)) => continue,
+                    Err(nzb_par2::Error::MissingIndex(_)) => {
+                        unread = true;
+                        continue;
+                    }
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
                         return failed::unrepairable(err, policy.retain_failed_output)
                             .map(|repair_failure| Verified::Unrepairable { repair_failure });
@@ -1604,6 +1624,7 @@ impl Pipeline {
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
                 verified_groups.extend(parity_group.names.iter().cloned());
+                strays.retain(|group| !group.volumes.iter().any(|volume| set.holds(volume)));
                 match_parity_names(
                     context,
                     &scopes,
@@ -1743,20 +1764,33 @@ impl Pipeline {
                     checked,
                 });
             }
-            if !deferred_groups.is_empty()
-                && (unknown != 0 || files.values().any(|part| !part.complete))
-            {
+            // A volume without a readable packet may describe the files that no set covers,
+            // unless only a verified set in this job can have its name.
+            for group in strays {
+                lost.extend(group.names.iter().cloned());
+            }
+            unread |= lost
+                .iter()
+                .any(|name| shared_names.contains(name) || !verified_groups.contains(name));
+            let unproven = |covered: &BTreeSet<String>| {
+                unread
+                    && files
+                        .keys()
+                        .any(|name| !covered.contains(name) && !checks_itself(&policy, name))
+            };
+            let incomplete = unknown != 0 || files.values().any(|part| !part.complete);
+            if !deferred_groups.is_empty() && (incomplete || unproven(&covered)) {
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: None,
                     checked,
                 });
             }
-            if unknown != 0
-                || files.is_empty()
-                || files.len() > MAX_FILES
-                || files.values().any(|part| !part.complete)
-            {
+            let failed = incomplete || files.is_empty() || files.len() > MAX_FILES;
+            if group == 0 && !failed {
+                covered.extend(checks::verify_sfv(context, &files).await?);
+            }
+            if failed || unproven(&covered) {
                 return failed::unrepairable(
                     "download has missing or damaged files without usable recovery data",
                     policy.retain_failed_output,
@@ -1764,7 +1798,6 @@ impl Pipeline {
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
             if group == 0 {
-                checks::verify_sfv(context, &files).await?;
                 Ok(Verified::Fallback {
                     unchecked_archives: files.into_values().chain(retained).collect(),
                     verified: Vec::new(),
@@ -3915,6 +3948,12 @@ fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
     } else {
         name
     }
+}
+
+/// Unpacking checks this file's contents against the archive's own checksums.
+fn checks_itself(policy: &crate::output::Policy, name: &str) -> bool {
+    archive_volume(&name.to_ascii_lowercase())
+        .is_some_and(|(_, format, _)| format != "tar" && format_enabled(policy, format))
 }
 
 fn archive_enabled(policy: &crate::output::Policy, archive: &Archive) -> bool {

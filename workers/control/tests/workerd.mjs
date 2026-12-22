@@ -5814,8 +5814,37 @@ async function parityNameSmoke(bucket, staging, settings) {
   const separate = await published("PAR2 damaged index beside another set",
     ["corrupt-copy", "parity-blank-index", "swap-recovery", "shared-a-par2", "shared-a"],
     [["film.bin", film], ["a.bin", sharedBytes]]);
+  parts.set("<parity-damaged-film>", ["film.bin", corruptCopy]);
+  parts.set("<parity-shared-name>", ["swap.par2", parts.get("<shared-a-par2>")[1]]);
+  const shared = await published("PAR2 damaged index with another set's name",
+    ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
+    [["film.bin", film], ["a.bin", sharedBytes]]);
+  subjects.set("parity-lost", "lost.par2").set("parity-lost-volume", "swap.vol2+2.par2");
+  for (const [name, articles] of [
+    ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
+    ["PAR2 never arrived", ["parity-damaged-film", "parity-lost"]],
+    ["PAR2 of one set unreadable", ["parity-damaged-film", "parity-blank-index", "shared-a-par2", "shared-a"]],
+  ]) {
+    const id = await add(name, articles, 0, "", { pp: "1" });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", name);
+    assert.match(result.fail_message, /without usable recovery data/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects, [], name);
+  }
   settings.output.download_all_parity = true;
   await save();
+  const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
+  parts.set("<parity-note>", note);
+  parts.set("<parity-film>", ["film.bin", film]);
+  parts.set("<parity-film-sfv>", ["film.sfv", Buffer.from(`film.bin ${crc32(film).toString(16).padStart(8, "0")}\n`)]);
+  const zip = ["film.zip", storedZip([["film.bin", film]])];
+  parts.set("<parity-film-zip>", zip);
+  const extra = await published("PAR2 lost volume beside another file",
+    ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"],
+    [["film.bin", film], note]);
+  await published("SFV beside an unreadable PAR2", ["parity-film", "parity-film-sfv", "parity-blank-index"],
+    [["film.bin", film], parts.get("<parity-film-sfv>")]);
+  await published("ZIP beside an unreadable PAR2", ["parity-film-zip", "parity-blank-index"], [zip]);
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -5826,7 +5855,7 @@ async function parityNameSmoke(bucket, staging, settings) {
 
   settings.output = saved;
   await save();
-  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, separate, aliases }));
+  if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, rejoined, separate, shared, extra, aliases }));
 }
 
 async function publicationJournalSmoke(db, bucket, staging, settings) {

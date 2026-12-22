@@ -147,6 +147,7 @@ pub struct RecoverySet<'a> {
     creator: Option<Vec<u8>>,
     pub(crate) recovery: BTreeMap<u16, RecoverySlice>,
     pub(crate) volumes: &'a [&'a StagedArtifact],
+    members: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -158,6 +159,7 @@ struct Index {
     slice_count: usize,
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
+    members: BTreeSet<usize>,
     eager_recovery: bool,
 }
 
@@ -214,7 +216,8 @@ impl<'a> RecoverySet<'a> {
     }
 
     /// The ID in the first valid Main packet; `None` when no volume holds one.
-    /// An unreadable volume is an error only when no other volume holds a Main packet.
+    /// An unreadable volume is an error only when no other volume holds a Main packet,
+    /// and then the storage error is the one returned.
     pub async fn find_id(
         store: &impl RangeStore,
         volumes: &[StagedArtifact],
@@ -226,8 +229,8 @@ impl<'a> RecoverySet<'a> {
             let mut reader = Window::growing(store, volume);
             match index.read_volume(&mut reader, 0, cancel, true).await {
                 Ok(()) if index.main.is_some() => return Ok(index.id),
-                Ok(()) => {}
-                Err(error) => result = Err(error),
+                Err(error) if !matches!(result, Err(Error::Storage(_))) => result = Err(error),
+                Ok(()) | Err(_) => {}
             }
         }
         result
@@ -235,6 +238,13 @@ impl<'a> RecoverySet<'a> {
 
     pub fn id(&self) -> Digest {
         self.id
+    }
+
+    /// Whether the volume held a packet of this set.
+    pub fn holds(&self, volume: &StagedArtifact) -> bool {
+        self.members
+            .iter()
+            .any(|&number| self.volumes[number].key() == volume.key())
     }
 
     pub fn block_size(&self) -> u64 {
@@ -417,6 +427,7 @@ impl Index {
                 return Err(Error::Limit("packet metadata"));
             }
             self.id = Some(set_id);
+            self.members.insert(volume);
             match packet_type {
                 MAIN => {
                     self.add_main(set_id, &body)?;
@@ -518,6 +529,7 @@ impl Index {
                         alternates: Vec::new(),
                     },
                 );
+                self.members.insert(volume);
                 accepted += 1;
                 position = start + length;
             }
@@ -648,6 +660,7 @@ impl Index {
             creator: self.creator,
             recovery: self.recovery,
             volumes,
+            members: self.members,
         })
     }
 }
