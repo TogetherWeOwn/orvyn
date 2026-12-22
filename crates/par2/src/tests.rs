@@ -257,7 +257,7 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
                 Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
             assert!(matches!(
-                RecoverySet::find_id(&ranges, &volumes, &cancel).await,
+                RecoverySet::find_id(&ranges, std::slice::from_ref(&volume), &cancel).await,
                 Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
 
@@ -303,6 +303,10 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 .unwrap();
             assert_eq!(set.recovery.keys().copied().collect::<Vec<_>>(), [1]);
             assert_eq!(set.files().len(), 2);
+            let id = set.id();
+            let volumes = [unreadable, volume, index];
+            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+            assert_eq!(found.unwrap(), Some(id));
             Ok(())
         },
     ))

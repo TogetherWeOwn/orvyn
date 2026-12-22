@@ -1566,8 +1566,9 @@ impl Pipeline {
                 // so file each group under the set whose Main packet it holds. A group
                 // without one lends its volumes to every set and stays unverified.
                 for group in std::mem::take(&mut parity) {
-                    let volumes = group.volumes.iter().collect::<Vec<_>>();
-                    match RecoverySet::find_id(&context.store, &volumes, &context.cancel).await {
+                    match RecoverySet::find_id(&context.store, &group.volumes, &context.cancel)
+                        .await
+                    {
                         Err(err) => return Err(error(err.to_string())),
                         Ok(Some(id)) => {
                             let set = group_for(&mut parity, hex_bytes(&id));

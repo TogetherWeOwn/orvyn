@@ -191,23 +191,20 @@ impl<'a> RecoverySet<'a> {
                 break;
             }
         }
-        if index.main.is_none() {
-            return match unread {
-                Some(error) => Err(error.into()),
-                None => Err(Error::MissingIndex("missing main packet")),
-            };
-        }
-        for (number, volume) in volumes.iter().enumerate() {
-            let mut reader = first_reader
-                .take()
-                .unwrap_or_else(|| Window::growing(store, volume));
-            let result = index.read_volume(&mut reader, number, cancel, false).await;
-            match result {
-                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
-                    index.recovery.retain(|_, slice| slice.volume != number);
-                    unread = Some(error);
+        if index.main.is_some() {
+            unread = None;
+            for (number, volume) in volumes.iter().enumerate() {
+                let mut reader = first_reader
+                    .take()
+                    .unwrap_or_else(|| Window::growing(store, volume));
+                let result = index.read_volume(&mut reader, number, cancel, false).await;
+                match result {
+                    Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
+                        index.recovery.retain(|_, slice| slice.volume != number);
+                        unread = Some(error);
+                    }
+                    result => result?,
                 }
-                result => result?,
             }
         }
         match (index.finish(volumes), unread) {
@@ -217,20 +214,23 @@ impl<'a> RecoverySet<'a> {
     }
 
     /// The ID in the first valid Main packet; `None` when no volume holds one.
+    /// An unreadable volume is an error only when no other volume holds a Main packet.
     pub async fn find_id(
         store: &impl RangeStore,
-        volumes: &[&StagedArtifact],
+        volumes: &[StagedArtifact],
         cancel: &CancellationToken,
     ) -> Result<Option<Digest>> {
         let mut index = Index::default();
+        let mut result = Ok(None);
         for volume in volumes {
             let mut reader = Window::growing(store, volume);
-            index.read_volume(&mut reader, 0, cancel, true).await?;
-            if index.main.is_some() {
-                break;
+            match index.read_volume(&mut reader, 0, cancel, true).await {
+                Ok(()) if index.main.is_some() => return Ok(index.id),
+                Ok(()) => {}
+                Err(error) => result = Err(error),
             }
         }
-        Ok(index.id)
+        result
     }
 
     pub fn id(&self) -> Digest {
