@@ -10,11 +10,12 @@
 - Keep all downloading, yEnc decoding, parity verification and repair, and archive extraction inside Workers and Durable Objects. Never add Cloudflare Containers.
 - Fan article fetching and decoding out across parallel Workers. Shard PAR2 Reed-Solomon work across byte stripes. Dictionaries larger than one isolate's memory go to the `DictionaryShard` Durable Object RAM pool (`PagedWindow`) over internal RPC.
 
-## Objects that share an isolate
+## Aborted objects
 
 Cloudflare may run several Durable Objects of one class in the same isolate, where they share every `thread_local`.
 
 - An aborted object is never polled or dropped again while its isolate lives on, so a guard it held in shared state never comes back. Make shared claims lapse unless their owner keeps renewing them, as [`lane_slots.rs`](../../crates/core/src/lane_slots.rs) does for the download lanes.
+- A response body on its way to an aborted object is neither read nor cancelled, so what its stream holds comes back only at garbage collection, minutes later. Make such holds lapse too, as `encode_batch` does in [`download.rs`](../../workers/control/src/download.rs).
 - A wake-up from one object runs the waiting code inside that object, where the other object's requests never finish. Wait for shared state on the object's own timer.
 
 ## Data
