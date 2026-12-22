@@ -2657,30 +2657,41 @@ impl<'a> ArticleSource<'a> {
 
 pub struct FileProbe {
     pub meta: ArticleMeta,
-    pub parity_header: bool,
+    pub parity_set: Option<[u8; 16]>,
 }
 
-pub async fn probe_file(
+/// Read the first article of each file. A file has no probe when that article is missing.
+pub async fn probe_files(
     env: &Env,
     context: &crate::pipeline::Phase<'_>,
-    file: &nzb_index::NzbFile,
+    files: &[&nzb_index::NzbFile],
     settings: &config::Settings,
     progress: u64,
-) -> Option<FileProbe> {
-    let first = file.segments().first()?;
-    let mut source = ArticleSource::new(env, context, settings, file.date, false).ok()?;
-    let article = source
-        .fetch_bodies(std::slice::from_ref(first), progress)
-        .await
-        .ok()?
-        .pop_front()??;
-    if article.meta.offset != 0 || (article.body.len() < 64 && article.meta.size >= 64) {
-        return None;
+) -> nzb_storage::Result<Vec<Option<FileProbe>>> {
+    let mut probes: Vec<_> = files.iter().map(|_| None).collect();
+    let posted_at = files.first().map_or(0, |file| file.date);
+    let mut source = ArticleSource::new(env, context, settings, posted_at, false)
+        .map_err(|_| download_error("could not open an article source"))?;
+    let firsts: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(position, file)| Some((position, file.segments().first()?.clone())))
+        .collect();
+    for wave in firsts.chunks(MAX_WAVE) {
+        let segments: Vec<_> = wave.iter().map(|(_, segment)| segment.clone()).collect();
+        let articles = source.fetch_bodies(&segments, progress).await?;
+        for ((position, _), article) in wave.iter().zip(articles) {
+            probes[*position] = article
+                .filter(|article| {
+                    article.meta.offset == 0 && (article.body.len() >= 64 || article.meta.size < 64)
+                })
+                .map(|article| FileProbe {
+                    parity_set: nzb_par2::probe_set_id(&article.body),
+                    meta: article.meta,
+                });
+        }
     }
-    Some(FileProbe {
-        meta: article.meta,
-        parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
-    })
+    Ok(probes)
 }
 
 pub async fn missing_articles(

@@ -537,10 +537,20 @@ enum Verified {
         group: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checked: Vec<CheckedFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred: Option<Vec<(usize, String)>>,
     },
     Unrepairable {
         repair_failure: String,
     },
+}
+
+/// The recovery volumes that are not downloaded yet, by file number and group. The group is
+/// the base name of the post, or the set ID once the volume's first article was `probed`.
+#[derive(Clone)]
+struct Deferred {
+    volumes: Vec<(usize, String)>,
+    probed: bool,
 }
 
 #[derive(Clone)]
@@ -1486,11 +1496,12 @@ impl Pipeline {
                 let settings = context.settings()?;
                 for &number in remaining {
                     let file = &index.files()[number];
-                    let Some(probe) = download::probe_file(&self.env, context, file, &settings, progress).await else {
+                    let probes = download::probe_files(&self.env, context, &[file], &settings, progress).await;
+                    let Some(probe) = probes.ok().and_then(|mut probes| probes.pop()?) else {
                         return Ok(None);
                     };
                     let name = output_name(&probe.meta.name, Some(&file.subject));
-                    if probe.parity_header || parity_name(name).is_some() || damaged.contains_key(name.as_bytes()) {
+                    if probe.parity_set.is_some() || parity_name(name).is_some() || damaged.contains_key(name.as_bytes()) {
                         return Ok(None);
                     }
                 }
@@ -1502,7 +1513,7 @@ impl Pipeline {
     async fn verify(
         &self,
         downloads: Vec<Artifact>,
-        deferred_groups: BTreeSet<String>,
+        mut deferred: Deferred,
         parity_hints: &BTreeMap<String, String>,
         keep_parity: bool,
         reuse: &[CheckedFile],
@@ -1510,7 +1521,12 @@ impl Pipeline {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
             let settings = context.settings()?;
-            let policy = settings.output;
+            let policy = &settings.output;
+            let deferred_groups: BTreeSet<_> = deferred
+                .volumes
+                .iter()
+                .map(|(_, group)| group.clone())
+                .collect();
             let mut files = BTreeMap::new();
             let mut parity = Vec::<ParityGroup>::new();
             let mut unknown = 0usize;
@@ -1658,6 +1674,8 @@ impl Pipeline {
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
                 verified_groups.extend(parity_group.names.iter().cloned());
+                let id = hex_bytes(&set.id());
+                verified_groups.insert(id.clone());
                 strays.retain(|group| !group.volumes.iter().any(|volume| set.holds(volume)));
                 match_parity_names(
                     context,
@@ -1738,12 +1756,11 @@ impl Pipeline {
                         {
                             return Ok(Verified::NeedRecovery {
                                 blocks: missing.saturating_sub(available).max(1),
-                                group: parity_group
-                                    .names
-                                    .intersection(&deferred_groups)
-                                    .next()
-                                    .cloned(),
+                                group: deferred_groups.into_iter().find(|group| {
+                                    *group == id || parity_group.names.contains(group)
+                                }),
                                 checked,
+                                deferred: None,
                             });
                         }
                         Err(err) => {
@@ -1784,6 +1801,7 @@ impl Pipeline {
                     blocks: 1,
                     group: Some(unverified.clone()),
                     checked,
+                    deferred: None,
                 });
             }
             // A volume without a readable packet may describe the files that no set covers,
@@ -1798,15 +1816,41 @@ impl Pipeline {
                 unread
                     && files
                         .keys()
-                        .any(|name| !covered.contains(name) && !checks_itself(&policy, name))
+                        .any(|name| !covered.contains(name) && !checks_itself(policy, name))
             };
             let incomplete = unknown != 0 || files.values().any(|part| !part.complete);
-            if !deferred_groups.is_empty() && (incomplete || unproven(&covered)) {
-                return Ok(Verified::NeedRecovery {
-                    blocks: 1,
-                    group: None,
-                    checked,
-                });
+            // Two sets can share a base name, so a file that no verified set describes may
+            // belong to the set of a volume that was not downloaded.
+            if !deferred.probed
+                && !deferred.volumes.is_empty()
+                && files.keys().any(|name| !covered.contains(name))
+            {
+                let (index, _) = context.index().await?;
+                let volumes: Vec<_> = deferred
+                    .volumes
+                    .iter()
+                    .map(|(number, _)| &index.files()[*number])
+                    .collect();
+                let probes = download::probe_files(&self.env, context, &volumes, &settings, 0)
+                    .await
+                    .map_err(storage_error)?;
+                context.db.clear_download_rate(context.id).await?;
+                for ((_, group), probe) in deferred.volumes.iter_mut().zip(probes) {
+                    let set = probe.and_then(|probe| probe.parity_set);
+                    *group = set.map_or_else(String::new, |id| hex_bytes(&id));
+                }
+                let unverified = deferred
+                    .volumes
+                    .iter()
+                    .find(|(_, group)| !verified_groups.contains(group));
+                if let Some((_, group)) = unverified {
+                    return Ok(Verified::NeedRecovery {
+                        blocks: 1,
+                        group: Some(group.clone()),
+                        checked,
+                        deferred: Some(deferred.volumes),
+                    });
+                }
             }
             let failed = incomplete || files.is_empty() || files.len() > MAX_FILES;
             if !failed && (group == 0 || unproven(&covered)) {
@@ -2289,9 +2333,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         Vec::new()
     };
-    let (mut primary, mut deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
+    let (mut primary, volumes): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
         pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
     });
+    let mut deferred = Deferred {
+        volumes: volumes
+            .into_iter()
+            .filter_map(|index| Some((index, parity_name(&sizes[index].hint)?)))
+            .collect(),
+        probed: false,
+    };
     let verified_parity = primary
         .iter()
         .copied()
@@ -2407,7 +2458,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut completion = Completion::new(articles, minimum);
-    let parity_hints = Rc::new(if deferred.is_empty() {
+    let parity_hints = Rc::new(if deferred.volumes.is_empty() {
         BTreeMap::new()
     } else {
         sizes
@@ -2418,29 +2469,23 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             })
             .collect()
     });
-    let groups = |indices: &[usize]| {
-        indices
-            .iter()
-            .filter_map(|&index| parity_name(&sizes[index].hint))
-            .collect::<BTreeSet<_>>()
-    };
     let verify_step = |name: String,
                        downloads: Vec<Artifact>,
-                       groups: BTreeSet<String>,
+                       deferred: Deferred,
                        checked: Rc<Vec<CheckedFile>>| {
         let (pipeline, parity_hints) = (pipeline.clone(), parity_hints.clone());
         async move {
             step_with_timeout(workflow, &name, "7 days", move || {
-                let (pipeline, downloads, groups, parity_hints, checked) = (
+                let (pipeline, downloads, deferred, parity_hints, checked) = (
                     pipeline.clone(),
                     downloads.clone(),
-                    groups.clone(),
+                    deferred.clone(),
                     parity_hints.clone(),
                     checked.clone(),
                 );
                 async move {
                     pipeline
-                        .verify(downloads, groups, &parity_hints, keep_parity, &checked)
+                        .verify(downloads, deferred, &parity_hints, keep_parity, &checked)
                         .await
                 }
             })
@@ -2462,7 +2507,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 concurrent: !plans_empty && policy.direct_unpack_concurrency > 1,
                 early_recovery: early_recovery
                     && policy.fast_fail
-                    && deferred.is_empty()
+                    && deferred.volumes.is_empty()
                     && (pp == 0 || !policy.retain_failed_output),
                 abort_download_only: early_recovery && pp == 0,
                 completion: &mut completion,
@@ -2478,7 +2523,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let verified = verify_step(
                 initial_check.into(),
                 state.artifacts.clone(),
-                groups(&deferred),
+                deferred.clone(),
                 Rc::new(Vec::new()),
             )
             .await;
@@ -2623,7 +2668,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     verify_step(
                         name.clone(),
                         state.artifacts.clone(),
-                        groups(&deferred),
+                        deferred.clone(),
                         checked.clone(),
                     )
                     .await
@@ -2660,8 +2705,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     blocks,
                     group,
                     checked: results,
+                    deferred: probed,
                 } => {
                     checked = Rc::new(results);
+                    if let Some(volumes) = probed {
+                        deferred = Deferred {
+                            volumes,
+                            probed: true,
+                        };
+                    }
                     (blocks, group)
                 }
                 Verified::Unrepairable { repair_failure } => {
@@ -2675,23 +2727,34 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         .await;
                 }
             };
+            let mut limit = deferred.volumes.len();
             if let Some(group) = group {
-                deferred.sort_by_cached_key(|&index| {
-                    parity_name(&sizes[index].hint).as_deref() != Some(&group)
-                });
+                let (mut volumes, others): (Vec<_>, Vec<_>) = deferred
+                    .volumes
+                    .into_iter()
+                    .partition(|(_, name)| *name == group);
+                if deferred.probed {
+                    limit = volumes.len();
+                }
+                volumes.extend(others);
+                deferred.volumes = volumes;
             }
             let mut advertised = 0usize;
             let minimum = 1usize << round.min(9);
-            let take = deferred
+            let take = deferred.volumes[..limit]
                 .iter()
                 .enumerate()
-                .find_map(|(position, &index)| {
+                .find_map(|(position, &(index, _))| {
                     advertised =
                         advertised.saturating_add(recovery_volume(&sizes[index].hint).unwrap_or(0));
                     (position + 1 >= minimum && advertised >= blocks).then_some(position + 1)
                 })
-                .unwrap_or(deferred.len());
-            let batch = deferred.drain(..take).collect::<Vec<_>>();
+                .unwrap_or(limit);
+            let batch = deferred
+                .volumes
+                .drain(..take)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
             if !download_batch(
                 &pipeline,
                 workflow,
