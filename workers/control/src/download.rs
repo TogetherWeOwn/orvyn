@@ -9,7 +9,7 @@ use std::{
 
 use futures_util::{
     future::{join_all, select, Either},
-    stream, StreamExt,
+    StreamExt,
 };
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
@@ -516,7 +516,7 @@ pub struct ProviderConnections {
     state: State,
     env: Env,
     connections: ConnectionLimit,
-    in_flight: Slots,
+    in_flight: Rc<Cell<usize>>,
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
     sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
     idle: RefCell<Vec<IdleSession>>,
@@ -537,7 +537,7 @@ impl DurableObject for ProviderConnections {
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
-            in_flight: Slots::new(MAX_WAVE),
+            in_flight: Rc::new(Cell::new(0)),
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
             idle: RefCell::default(),
@@ -632,21 +632,18 @@ impl ProviderConnections {
         };
         let patience = now + CAPACITY_WAIT_MS;
         let mut waited = false;
-        let (mut lanes, reservation) = loop {
+        let mut lanes = loop {
             let lanes = free(&limit);
-            let now = worker::Date::now().as_millis();
-            if lanes != 0 {
-                let claim = self.in_flight.claim(count, Rc::new(Cell::new(u64::MAX)));
-                if self.in_flight.granted(&claim, now) {
-                    break (lanes, claim);
-                }
+            if lanes != 0 && self.in_flight.get() + count <= MAX_WAVE {
+                break lanes;
             }
-            if now >= patience {
+            if worker::Date::now().as_millis() >= patience {
                 return Response::error("Provider is busy", 429);
             }
             waited = true;
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         };
+        let reservation = InFlight::new(self.in_flight.clone(), count);
         let fresh = if waited {
             Some(config::ArticleSettings::current(&self.env, &db).await?)
         } else {
@@ -819,10 +816,8 @@ impl ProviderConnections {
             }
         }
         let mut outcome = combined.outcome();
-        let unread =
-            crate::runtime::poll_interval(&self.env, Duration::from_secs(UNREAD_BATCH_SECONDS));
         if batch.stat || !snapshot.download.direct_decode {
-            let mut response = encode_batch(&combined, output, reservation, unread)?;
+            let mut response = self.send_batch(&combined, output, reservation)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
                 observability::article_batch_outcome(&self.env, outcome);
@@ -856,9 +851,39 @@ impl ProviderConnections {
         } else {
             record_stats(&db, server, &counters).await;
         }
-        let response = encode_batch(&envelope, decoded, reservation, unread)?;
+        let response = self.send_batch(&envelope, decoded, reservation)?;
         observability::article_batch_outcome(&self.env, outcome);
         Ok(response)
+    }
+
+    /// A lane that stalls, or was aborted while its articles were on their way, neither reads nor
+    /// cancels the body. The object writes the body itself, so it can free the articles and their
+    /// room when nobody takes them.
+    fn send_batch(
+        &self,
+        envelope: &impl Serialize,
+        output: Vec<Vec<u8>>,
+        reservation: InFlight,
+    ) -> Result<Response> {
+        let header = serde_json::to_vec(envelope).map_err(|_| error("invalid article metadata"))?;
+        if header.len() > MAX_METADATA {
+            return Err(error("article metadata exceeds size limit"));
+        }
+        let mut bytes = Vec::with_capacity(4 + header.len());
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend(header);
+        let length = bytes.len() + output.iter().map(Vec::len).sum::<usize>();
+        let pipe = worker::worker_sys::FixedLengthStream::new(length as u32)?;
+        let writer = pipe.writable().get_writer()?;
+        let patience =
+            crate::runtime::poll_interval(&self.env, Duration::from_secs(UNREAD_BATCH_SECONDS));
+        self.state.wait_until(nzb_transport::workers::write_frames(
+            writer,
+            std::iter::once(bytes).chain(output),
+            reservation,
+            patience,
+        ));
+        Response::from_body(worker::ResponseBody::Stream(pipe.readable()))
     }
 
     async fn expire_idle(&self) -> Result<Response> {
@@ -1229,6 +1254,21 @@ impl Cooldown {
     }
 }
 
+struct InFlight(Rc<Cell<usize>>, usize);
+
+impl InFlight {
+    fn new(counts: Rc<Cell<usize>>, count: usize) -> Self {
+        counts.set(counts.get() + count);
+        Self(counts, count)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - self.1);
+    }
+}
+
 async fn read_articles(
     server: &config::Server,
     ids: &[String],
@@ -1367,32 +1407,6 @@ struct ReadBatch {
     failure: Option<NntpError>,
     cause: Option<&'static str>,
     idle: Option<Client>,
-}
-
-/// The runtime neither reads nor cancels the body of a lane that was aborted, so the reservation
-/// lapses unless the lane keeps reading.
-fn encode_batch(
-    envelope: &impl Serialize,
-    output: Vec<Vec<u8>>,
-    reservation: Rc<Claim>,
-    unread: Duration,
-) -> Result<Response> {
-    let header = serde_json::to_vec(envelope).map_err(|_| error("invalid article metadata"))?;
-    if header.len() > MAX_METADATA {
-        return Err(error("article metadata exceeds size limit"));
-    }
-    let mut bytes = Vec::with_capacity(4 + header.len());
-    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    bytes.extend(header);
-    let keep = move || {
-        reservation.keep_until(worker::Date::now().as_millis() + unread.as_millis() as u64);
-    };
-    keep();
-    let frames = std::iter::once(bytes).chain(output);
-    Response::from_stream(stream::iter(frames.map(move |frame| {
-        keep();
-        Ok::<_, worker::Error>(frame)
-    })))
 }
 
 struct BatchBody {

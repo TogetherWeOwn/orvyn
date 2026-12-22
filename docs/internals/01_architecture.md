@@ -15,7 +15,7 @@
 Cloudflare may run several Durable Objects of one class in the same isolate, where they share every `thread_local`.
 
 - An aborted object is never polled or dropped again while its isolate lives on, so a guard it held in shared state never comes back. Make shared claims lapse unless their owner keeps renewing them, as [`lane_slots.rs`](../../crates/core/src/lane_slots.rs) does for the download lanes.
-- A response body on its way to an aborted object is neither read nor cancelled, so what its stream holds comes back only at garbage collection, minutes later. Make such holds lapse too, as `encode_batch` does in [`download.rs`](../../workers/control/src/download.rs).
+- A response that is ready only after its reader was aborted is neither read nor cancelled. A body that the runtime pulls out of Rust then keeps its bytes until garbage collection, minutes later. The provider object writes each batch itself and drops it when nobody takes it, as `send_batch` does in [`download.rs`](../../workers/control/src/download.rs).
 - A wake-up from one object runs the waiting code inside that object, where the other object's requests never finish. Wait for shared state on the object's own timer.
 
 ## Data

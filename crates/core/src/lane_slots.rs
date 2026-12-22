@@ -12,16 +12,12 @@ impl Claim {
     pub fn release(&self, count: usize) {
         self.count.set(self.count.get().saturating_sub(count));
     }
-
-    pub fn keep_until(&self, time: u64) {
-        self.alive_until.set(time);
-    }
 }
 
-/// Slots that work in one isolate shares, in the order they were asked for.
+/// Slots that the download lanes of one isolate share, in the order they were asked for.
 ///
-/// Work the runtime abandons, such as an aborted Durable Object, is never polled or dropped
-/// again, so its claims stay listed. They count only while it keeps moving `alive_until` ahead.
+/// An aborted Durable Object is never polled or dropped again, so its claims stay listed. They
+/// count only while the lane that made them keeps moving `alive_until` ahead.
 pub struct Slots {
     limit: usize,
     claims: RefCell<Vec<Rc<Claim>>>,
