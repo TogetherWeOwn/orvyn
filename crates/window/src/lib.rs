@@ -15,7 +15,6 @@ const BATCH_PAGES: usize = BATCH_BYTES / PAGE_BYTES + 1;
 
 /// A fresh store belongs to exactly one decoder window.
 pub trait PageStore: Send {
-    /// Replace all bytes in a previously written page.
     fn read(&mut self, page: usize, destination: &mut [u8]) -> io::Result<()>;
     fn write(&mut self, page: usize, bytes: &[u8]) -> io::Result<()>;
 

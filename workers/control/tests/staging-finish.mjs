@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { migrate } from "./migrations.mjs";
 
 export async function assertStagingFinish(target, mode = "candidate", controlDir) {
   assert.ok(["baseline", "candidate"].includes(mode));
@@ -34,13 +35,7 @@ export async function assertStagingFinish(target, mode = "candidate", controlDir
         }],
       }));
       const db = await mf.getD1Database("DB");
-      const migrations = new URL("migrations/", root);
-      for (const file of (await readdir(migrations)).filter(file => file.endsWith(".sql")).sort()) {
-        const sql = await readFile(new URL(file, migrations), "utf8");
-        const statements = file === "0001_control.sql"
-          ? sql.split(/^\s*(?=CREATE |INSERT INTO queue_control)/m) : sql.split(";");
-        await db.batch(statements.filter(statement => statement.trim()).map(statement => db.prepare(statement)));
-      }
+      await migrate(db, target);
     }
 
     for (const [name, count] of Object.entries({ empty: 0, single: 1, full: 128, several: 257, retry: 129, cancel: 129 })) {

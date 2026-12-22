@@ -235,9 +235,6 @@ impl Pipeline {
             {
                 return Ok(None);
             }
-            // Journal the scope before any destination write: it marks the job as publishing
-            // early, which keeps post-processing cancellation available, and its manifest key
-            // is removed with the rest of staging.
             context
                 .journal()
                 .track(&manifest_key(scope), None)
@@ -465,8 +462,8 @@ impl Pipeline {
                         )
                         .await
                         {
-                            Ok(left) if !left.is_empty() => {
-                                let left = left
+                            Ok(copy_indices) if !copy_indices.is_empty() => {
+                                let to_copy = copy_indices
                                     .into_iter()
                                     .map(|position| outputs[position].clone())
                                     .collect::<Vec<_>>();
@@ -474,7 +471,7 @@ impl Pipeline {
                                     bucket,
                                     &executor,
                                     layout,
-                                    &left,
+                                    &to_copy,
                                     &context.cancel,
                                     &final_journal,
                                     super::stored::Reads::Legacy,
@@ -562,8 +559,6 @@ impl Pipeline {
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
             let inline = inline && matches!(&settings.destination, config::Destination::R2);
-            // An inline claim may already have saved the prefix that publication will use,
-            // so names are checked against it rather than one derived from a renamed job.
             let root = match job.output_prefix.as_deref().filter(|_| inline) {
                 Some(prefix) => prefix.to_owned(),
                 None => root_path(policy, sort.as_ref(), directory, &job.name, context.id),
@@ -790,6 +785,12 @@ async fn publish_standalone_r2(
     let results = stream::iter(artifacts)
         .map(|file| async {
             let staged = context.open_from(&staging, file).await?;
+            if let Some(bound) = &file.crcs {
+                let object = context.store.0.head(staged.key()).await?;
+                if !object.is_some_and(|object| object.etag() == bound.etag) {
+                    return Err(error("staged file changed after its download checkpoint"));
+                }
+            }
             let key = format!("{root}/{}", file.name);
             destination
                 .publish_ranges(&context.store, &staged, &key, &context.cancel, &journal)

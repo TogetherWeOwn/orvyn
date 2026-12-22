@@ -1422,6 +1422,7 @@ fn stored_layouts_need_ordered_members_and_nonempty_volumes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore]
+#[allow(clippy::print_stderr, reason = "the probe reports decode progress")]
 fn rar5_probe() {
     use std::{
         cell::{Cell, RefCell},
@@ -1715,6 +1716,7 @@ pub(crate) mod counting {
         }
     }
 
+    #[allow(unsafe_code, reason = "GlobalAlloc is an unsafe trait")]
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             record(layout.size());

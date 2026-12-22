@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
+
 use std::{cell::RefCell, collections::BTreeMap};
 
 use futures_util::stream;

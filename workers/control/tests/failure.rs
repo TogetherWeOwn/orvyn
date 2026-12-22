@@ -56,7 +56,16 @@ fn storage_limit_failures_stay_detectable_after_sanitising() {
 }
 
 #[test]
-fn provider_failures_keep_their_fixed_message() {
+fn backend_failures_keep_their_fixed_message() {
+    let missing = "storage backend upload R2 part failed: Error: uploadPart: \
+                   The specified multipart upload does not exist. (10024)";
+    let safe = safe_failure(missing);
+    assert_eq!(safe, "R2 multipart upload no longer exists (10024)");
+    assert_eq!(safe_failure(&format!("Error: {safe}")), safe);
+    assert_eq!(
+        safe_failure(&format!("{missing} private details")),
+        "Pipeline step failed"
+    );
     assert_eq!(
         safe_failure(
             "storage backend download articles failed: a required provider is unavailable"

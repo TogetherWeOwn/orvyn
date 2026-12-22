@@ -120,8 +120,10 @@ def violations(configs):
                 found.append(f"{where}: observability.logs.invocation_logs must be false")
             if "POLL_DIVISOR" in env.get("vars", {}):
                 found.append(f"{where}: POLL_DIVISOR is for the workerd smoke only")
-            if worker in SERVICE_ONLY and (env.get("workers_dev") is not False or env.get("routes")):
-                found.append(f"{where}: answers service bindings only, so workers_dev = false and no routes")
+            if worker in SERVICE_ONLY and (
+                env.get("workers_dev") is not False or env.get("preview_urls") or env.get("route") or env.get("routes")
+            ):
+                found.append(f"{where}: service bindings only. Disable workers_dev and preview_urls and remove route and routes.")
     if configs["control"].get("assets", {}).get("run_worker_first") is not True:
         found.append("control: assets.run_worker_first must be true so Access checks every asset")
     for name in ("production", "staging"):

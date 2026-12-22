@@ -46,7 +46,7 @@ const MAX_BATCH: usize = 16;
 const MAX_WAVE: usize = 16;
 const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
-const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
@@ -399,7 +399,7 @@ async fn decode_batch(
 ) -> Result<(Envelope<ArticleMeta>, Vec<Vec<u8>>, ServerCounters)> {
     let raw = payload.header::<RawEnvelope>().await?;
     if raw.batch.articles.len() != count {
-        return Err(error("invalid raw article count"));
+        return Err(error("invalid article response"));
     }
     let mut outcome = raw.outcome();
     let mut envelope = raw.decoded();
@@ -422,7 +422,7 @@ async fn decode_batch(
     for (position, len) in raw.batch.articles.into_iter().enumerate() {
         if let Some(len) = len {
             if len > ARTICLE_BYTES {
-                return Err(error("article exceeds size limit"));
+                return Err(error("invalid article response"));
             }
             let article = match &mut payload.stream {
                 BodyStream::Byob(reader) => {
@@ -597,7 +597,7 @@ impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
-            connections: ConnectionLimit::new(NonZeroU16::new(4).unwrap())
+            connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
             in_flight: Rc::new(Cell::new(0)),
@@ -864,6 +864,9 @@ impl ProviderConnections {
             .all(|lane| matches!(lane.failure, Some(NntpError::LocalConnectionLimit)))
         {
             return Response::error("Provider is busy", 429);
+        }
+        if let Some(class) = results.iter().find_map(|lane| lane.cause) {
+            observability::note(class);
         }
         let mut combined = RawEnvelope::empty(0);
         let mut output = Vec::new();
@@ -1489,6 +1492,7 @@ async fn read_articles(
     let mut output = Vec::new();
     let counters = &mut raw.counters;
     let mut failure = None;
+    let mut cause = None;
     let mut idle = None;
     let connected = match client {
         Some(client) => Ok(client),
@@ -1565,6 +1569,7 @@ async fn read_articles(
             }
         }
         Err(err) => {
+            cause = connect_failure(&err, server);
             failure = Some(match err {
                 ConnectError::Nntp(err) => err,
                 _ => NntpError::Closed,
@@ -1583,7 +1588,20 @@ async fn read_articles(
         envelope: raw,
         output,
         failure,
+        cause,
         idle,
+    })
+}
+
+fn connect_failure(err: &ConnectError, server: &config::Server) -> Option<&'static str> {
+    Some(match err {
+        ConnectError::Nntp(NntpError::LocalConnectionLimit) => return None,
+        ConnectError::Nntp(NntpError::Timeout) => "provider_connect_timeout",
+        ConnectError::Nntp(_) => "provider_session_failed",
+        ConnectError::Proxy(nzb_transport::Socks5Error::Tls) => "provider_tls_failed",
+        ConnectError::Proxy(_) => "proxy_handshake_failed",
+        _ if matches!(server.transport, config::Transport::Socks5 { .. }) => "proxy_connect_failed",
+        _ => "provider_connect_failed",
     })
 }
 
@@ -1591,6 +1609,7 @@ struct ReadBatch {
     envelope: RawEnvelope,
     output: Vec<Vec<u8>>,
     failure: Option<NntpError>,
+    cause: Option<&'static str>,
     idle: Option<Client>,
 }
 
@@ -1632,13 +1651,10 @@ async fn read_byob_part(
     reader: &mut nzb_transport::workers::ByobReader,
     part: &mut [u8],
 ) -> Result<()> {
-    match reader.read_exact(part).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            Err(error("truncated article batch"))
-        }
-        Err(_) => Err(error("article batch read failed")),
-    }
+    reader
+        .read_exact(part)
+        .await
+        .map_err(|_| error("invalid article response"))
 }
 
 impl BatchBody {
@@ -1675,7 +1691,7 @@ impl BatchBody {
                 self.pending = stream
                     .next()
                     .await
-                    .ok_or_else(|| error("truncated article batch"))??;
+                    .ok_or_else(|| error("invalid article response"))??;
                 self.offset = 0;
             }
             let needed = length - part.len();
@@ -1693,7 +1709,7 @@ impl BatchBody {
         let length =
             u32::from_le_bytes(self.part(4).await?.try_into().expect("frame length")) as usize;
         if length > MAX_METADATA {
-            return Err(error("invalid article metadata size"));
+            return Err(error("invalid article response"));
         }
         let header = self.part(length).await?;
         serde_json::from_slice(&header).map_err(|_| error("invalid article response"))
@@ -1701,28 +1717,27 @@ impl BatchBody {
 
     async fn article(&mut self, length: usize) -> Result<Vec<u8>> {
         if length > ARTICLE_BYTES {
-            return Err(error("article exceeds size limit"));
+            return Err(error("invalid article response"));
         }
         self.part(length).await
     }
 
     async fn finish(&mut self) -> Result<()> {
         if self.offset != self.pending.len() {
-            return Err(error("unexpected article data"));
+            return Err(error("invalid article response"));
         }
         let stream = match &mut self.stream {
             BodyStream::Byob(reader) => {
                 return match reader.at_end().await {
                     Ok(true) => Ok(()),
-                    Ok(false) => Err(error("unexpected article data")),
-                    Err(_) => Err(error("article batch read failed")),
+                    _ => Err(error("invalid article response")),
                 };
             }
             BodyStream::Chunks(stream) => stream,
         };
         while let Some(chunk) = stream.next().await {
             if !chunk?.is_empty() {
-                return Err(error("unexpected article data"));
+                return Err(error("invalid article response"));
             }
         }
         Ok(())
@@ -1925,7 +1940,7 @@ async fn fetch_batch(
         shard: plan.map_or(0, |plan| plan.shard),
         shards: plan.map_or(0, |plan| plan.shards),
     };
-    let body = serde_json::to_string(&batch).map_err(|_| error("invalid article request"))?;
+    let body = serde_json::to_string(&batch)?;
     let capacity_deadline = worker::Date::now().as_millis() + 180_000;
     let mut result = loop {
         let mut init = RequestInit::new();
@@ -1938,13 +1953,14 @@ async fn fetch_batch(
                 .servers
                 .get(server)
                 .ok_or_else(|| error("no such provider"))?;
-            provider_object(source.env, target, "articles", body.clone(), batch.shard).await?
+            provider_object(source.env, target, "articles", body.clone(), batch.shard).await
         } else {
             source
                 .service
                 .fetch("https://articles.internal/articles", Some(init))
-                .await?
-        };
+                .await
+        }
+        .map_err(|_| error("article service unavailable"))?;
         if result.status_code() != 429 {
             break result;
         }
@@ -1981,7 +1997,7 @@ async fn fetch_batch(
     }
     let raw = result.headers().get(RAW_ARTICLES)?.is_some();
     if batch.stat && !raw {
-        return Err(error("article availability response is missing"));
+        return Err(error("invalid article response"));
     }
     let mut payload = BatchBody::new(&mut result, source.byob)?;
     let (envelope, mut bodies) = if raw {
@@ -1999,7 +2015,7 @@ async fn fetch_batch(
         (envelope, Vec::new().into_iter())
     };
     if envelope.articles.len() != ids.len() {
-        return Err(error("invalid article count"));
+        return Err(error("invalid article response"));
     }
     if let Some(ms) = envelope.wire_ms {
         crate::meter::wire(u64::from(envelope.wire_bytes), u64::from(ms));
@@ -2008,7 +2024,9 @@ async fn fetch_batch(
     for (position, meta) in envelope.articles.into_iter().enumerate() {
         let article = if let Some(meta) = meta {
             let body = if raw {
-                bodies.next().ok_or_else(|| error("missing article body"))?
+                bodies
+                    .next()
+                    .ok_or_else(|| error("invalid article response"))?
             } else {
                 payload.article(meta.bytes).await?
             };
@@ -2039,6 +2057,12 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
     let fetch = async |ids: &[&str]| {
         fetch_batch(source, server, ids)
             .await
+            .inspect_err(|err| {
+                if !source.cancel.is_cancelled() {
+                    let cause = crate::failure::cause(&err.to_string());
+                    observability::note(cause.unwrap_or("article_batch_failed"));
+                }
+            })
             .unwrap_or_else(|_| BatchResult {
                 replies: (0..ids.len()).map(|_| Reply::Error).collect(),
                 bytes: (ids.len() * ARTICLE_BYTES) as u64,
@@ -2561,6 +2585,17 @@ pub struct Cursor {
     pub missing_articles: usize,
 }
 
+impl Cursor {
+    pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
+        self.segment == file.segments().len()
+            && self.consumed == 0
+            && self
+                .meta
+                .as_ref()
+                .is_none_or(|meta| self.offset == meta.size)
+    }
+}
+
 pub struct FileStream<'a> {
     source: ArticleSource<'a>,
     file: &'a nzb_index::NzbFile,
@@ -2598,6 +2633,51 @@ impl FileStream<'_> {
             .filter(|_| !self.cursor.partial && self.cursor.meta.is_some())
             .map(DownloadHash::checkpoint);
         (self.cursor.clone(), digest)
+    }
+
+    pub fn tail(&self) -> Option<&[u8]> {
+        if self.cursor.consumed == 0 {
+            return None;
+        }
+        self.buffered
+            .front()?
+            .as_ref()?
+            .body
+            .get(self.cursor.consumed..)
+    }
+
+    pub fn restore_tail(&mut self, tail: Option<Vec<u8>>) -> Result<()> {
+        let cursor = &mut self.cursor;
+        let segments = self.file.segments().len();
+        let invalid = || error("invalid download checkpoint");
+        if cursor.segment > segments || cursor.received > cursor.offset {
+            return Err(invalid());
+        }
+        let body = match (cursor.consumed, tail) {
+            (0, None) => return Ok(()),
+            (0, Some(_)) | (_, None) => return Err(invalid()),
+            (_, Some(body)) => body,
+        };
+        let meta = cursor.meta.as_ref().ok_or_else(invalid)?;
+        if cursor.segment == segments
+            || cursor.consumed as u64 > cursor.received
+            || body.is_empty()
+            || cursor.consumed.saturating_add(body.len()) > ARTICLE_BYTES
+            || body.len() as u64 > meta.size.saturating_sub(cursor.offset)
+        {
+            return Err(invalid());
+        }
+        self.buffered.push_back(Some(Article {
+            meta: ArticleMeta {
+                offset: cursor.offset,
+                bytes: body.len(),
+                crc32: None,
+                ..meta.clone()
+            },
+            body,
+        }));
+        cursor.consumed = 0;
+        Ok(())
     }
 
     async fn append(
@@ -2651,11 +2731,6 @@ impl FileStream<'_> {
             }
 
             let Some(article) = self.buffered.front().and_then(Option::as_ref) else {
-                if self.cursor.consumed != 0 {
-                    return Err(download_error(
-                        "cannot resume the article at a multipart boundary",
-                    ));
-                }
                 self.cursor.partial = true;
                 crc.skip();
                 self.cursor.missing_articles += 1;
@@ -2709,12 +2784,7 @@ impl FileStream<'_> {
                 self.advance();
             }
         }
-        Ok(self.cursor.segment == segments.len()
-            && self
-                .cursor
-                .meta
-                .as_ref()
-                .is_none_or(|meta| self.cursor.offset == meta.size))
+        Ok(self.cursor.at_end(self.file))
     }
 
     fn advance(&mut self) {

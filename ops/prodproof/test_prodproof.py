@@ -76,7 +76,6 @@ class DeploymentTest(unittest.TestCase):
 
 
 class SigV4Test(unittest.TestCase):
-    # Published AWS Signature Version 4 examples for Amazon S3.
     KEY, SECRET = "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
     WHEN = datetime(2013, 5, 24, tzinfo=timezone.utc)
 

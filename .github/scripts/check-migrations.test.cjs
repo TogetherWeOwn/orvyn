@@ -16,6 +16,9 @@ test("adding tables, nullable columns, defaulted NOT NULL columns and indexes is
       CREATE TABLE audit (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
       ALTER TABLE jobs ADD COLUMN note TEXT;
       ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE jobs ADD destination TEXT CHECK(destination IS NULL OR destination = 'default' OR output IS NOT NULL);
+      ALTER TABLE jobs ADD tags TEXT NOT NULL CHECK(tags NOT LIKE '%;%') DEFAULT '';
+      ALTER TABLE jobs ADD marker TEXT NOT NULL DEFAULT 'NULL';
       CREATE INDEX jobs_note ON jobs (note);
       DROP INDEX jobs_old_index;
     `),
@@ -42,13 +45,22 @@ test("a scratch table made and dropped in the same file is safe", () => {
   assert.deepEqual(check("CREATE TABLE old_jobs (id INTEGER); INSERT INTO old_jobs VALUES (1); DROP TABLE old_jobs;"), []);
 });
 
-test("a NOT NULL column without a default fails", () => {
+test("a required column needs a non-null default for existing writers", () => {
   assert.equal(check("ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL;").length, 1);
   assert.equal(check("ALTER TABLE jobs ADD owner TEXT NOT NULL;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD tags TEXT NOT NULL CHECK(tags NOT LIKE '%;%') DEFAULT NULL;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD mode TEXT CHECK(mode IN ('default', 'manual')) NOT NULL;").length, 1);
+  assert.equal(check("ALTER TABLE jobs ADD owner TEXT DEFAULT (null) NOT NULL;").length, 1);
+  assert.equal(check('ALTER TABLE main . "jobs" ADD COLUMN "default" TEXT NOT NULL;').length, 1);
 });
 
-test("comments do not count", () => {
+test("comments and string values do not count as schema changes", () => {
   assert.deepEqual(check("-- DROP TABLE old_jobs;\n/* ALTER TABLE jobs DROP COLUMN legacy_note; */ SELECT 1;"), []);
+  assert.deepEqual(check("INSERT INTO audit VALUES ('don''t -- DROP TABLE jobs;');"), []);
+  assert.equal(check("INSERT INTO audit VALUES ('/* CREATE TABLE jobs */'); DROP TABLE jobs;").length, 1);
+  assert.equal(check('CREATE TABLE history(stmt TEXT DEFAULT "CREATE TABLE jobs"); DROP TABLE "jobs";').length, 1);
+  assert.deepEqual(check('CREATE TABLE history(stmt TEXT DEFAULT "note; DROP TABLE jobs;");'), []);
+  assert.equal(check("ALTER TABLE jobs ADD label TEXT NOT NULL CHECK(label <> '--default');").length, 1);
 });
 
 test("SQLite shorthand and schema-qualified forms are caught", () => {
@@ -58,7 +70,7 @@ test("SQLite shorthand and schema-qualified forms are caught", () => {
   assert.equal(check("DROP TABLE main.old_jobs;").length, 1);
 });
 
-test("a drop is judged against the base commit's code, not the pull request's", (t) => {
+test("migrations extend the base schema and keep the base code working", (t) => {
   const repo = mkdtempSync(join(tmpdir(), "check-migrations-"));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const env = {
@@ -81,16 +93,33 @@ test("a drop is judged against the base commit's code, not the pull request's", 
     return git("rev-parse", "HEAD");
   };
   git("init", "-q");
-  const base = commit({ "workers/jobs.rs": "row.legacy_note\n" });
-  commit({
-    "workers/jobs.rs": "row.note\n",
-    "workers/control/migrations/0001_drop.sql": "ALTER TABLE jobs DROP COLUMN legacy_note;\n",
-  });
-  const run = spawnSync(process.execPath, [join(__dirname, "check-migrations.cjs"), base], {
+  const initial = "workers/control/migrations/0001_jobs.sql";
+  const schema = "CREATE TABLE jobs (legacy_note TEXT DEFAULT '--pending');\n";
+  const base = commit({ "workers/jobs.rs": "row.legacy_note\n", [initial]: schema });
+  const checkHead = () => spawnSync(process.execPath, [join(__dirname, "check-migrations.cjs"), base], {
     cwd: repo,
     env,
     encoding: "utf8",
   });
+  commit({
+    [initial]: "-- Existing jobs\n" + schema,
+    "workers/control/migrations/0003_note.sql": "ALTER TABLE jobs ADD COLUMN note TEXT;\n",
+  });
+  const expand = checkHead();
+  assert.equal(expand.status, 0, expand.stdout + expand.stderr);
+
+  commit({
+    "workers/jobs.rs": "row.note\n",
+    [initial]: schema.replace("pending", "done"),
+    "workers/control/migrations/0001_other.sql": "SELECT 1;\n",
+    "workers/control/migrations/0003_other.sql": "SELECT 1;\n",
+    "workers/control/migrations/0004_drop.sql": "ALTER TABLE jobs DROP COLUMN legacy_note;\n",
+    "workers/control/migrations/change.sql": "SELECT 1;\n",
+  });
+  const run = checkHead();
   assert.equal(run.status, 1, run.stderr);
+  for (const file of ["0001_jobs.sql", "0001_other.sql", "0003_other.sql", "change.sql"]) {
+    assert.ok(run.stdout.includes(`file=workers/control/migrations/${file}::`), run.stdout);
+  }
   assert.match(run.stdout, /drops column "legacy_note"/);
 });

@@ -7,8 +7,8 @@ case "${1:-}" in
   --built) build=false; mode=${2:-shards} ;;
   *) mode=invalid ;;
 esac
-if [[ "$mode" != shards && "$mode" != all ]] || (( $# > 2 )); then
-  echo "Usage: $0 [--built [shards|all]]" >&2
+if [[ ! "$mode" =~ ^(shards|all|doctor|client|sample-manual|sample-app|sample-resume-manual|sample-resume-app|sample-failure-manual|sample-failure-app)$ ]] || (( $# > 2 )); then
+  echo "Usage: $0 [--built [shards|all|doctor|client|sample-manual|sample-app|sample-resume-manual|sample-resume-app|sample-failure-manual|sample-failure-app]]" >&2
   exit 2
 fi
 
@@ -39,6 +39,8 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
   test=workers/control/tests/workerd.mjs
   if [[ "$1" == all ]]; then
     exec node "$test" "$wrangler"
+  elif [[ "$1" != shards ]]; then
+    exec node "$test" "$wrangler" "$1"
   fi
   shards=(queue archives operations step-stats)
   pids=()

@@ -622,7 +622,7 @@ class Run:
                             self.receipt["origin"] = lease.stats()
                             self.restore(s3)
                             self.receipt["cleanup_errors"] += [redact(e) for e in lease.retire()]
-                except Exception as error:  # noqa: BLE001 - grant revocation failed
+                except Exception as error:  # noqa: BLE001
                     self.receipt["cleanup_errors"].append(redact(f"teardown: {type(error).__name__}: {error}"))
                 return self.finish(failure)
         finally:

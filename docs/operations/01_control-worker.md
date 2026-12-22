@@ -23,10 +23,14 @@ For a media client that imports from the destination bucket, mount the bucket on
 
 ```sh
 rclone mount completed-remote:bucket /mnt/worker-downloads --read-only --vfs-cache-mode off \
-  --exclude '/_duplicates/**' --exclude '/_indexes/**'
+  --dir-cache-time 0 --exclude '/_duplicates/**' --exclude '/_indexes/**'
 ```
 
-With a read-only mount, use copy import and disable client-side source deletion. [Verify a Radarr grab and import](#verify-a-radarr-grab-and-import) walks the whole path.
+Keep this mount read-only. Through a writable mount, an app that moves files removes the finished file from the bucket. Apps that can copy import straight from the read-only mount. Apps that always move fail on it, and a failed upgrade can leave the library with neither the old file nor the new one. [Choose how the app reads finished files](#choose-how-the-app-reads-finished-files) lists both groups.
+
+Keep `--dir-cache-time 0`. Without it, rclone reuses a folder listing for five minutes, so the next job in the same category stays hidden and some apps stop looking for it.
+
+With it, every lookup lists the folders again. Allow about four list requests each time an app checks a job, and one more for each further 1,000 jobs in the category. An app that checks one waiting job every minute sends about 175,000 a month. An idle mount sends none. R2 bills list requests as [Class A operations](https://developers.cloudflare.com/r2/pricing/).
 
 For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the `BENCHMARK_API_TOKEN` Worker secret, scoped to the deployment account with Analytics Read.
 
@@ -158,26 +162,216 @@ The SQL includes schema, data, and migration history. Check row counts for jobs,
 
 With Python 3.11+, Node.js 24 and npm, export `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for an account where the token can create, read, write and delete test D1 databases, R2 buckets and R2 objects, then run `python3 ops/d1_fixture_restore.py` from the repository root. It creates its own test-site resources, verifies the restore and deletes them; the hourly test-site sweep covers anything left behind. `--check-budget` checks the source fixture locally without Cloudflare credentials. For isolated parity-name replays, use `ops/prodproof/parity_fixture.py` after verifying the signed fixture.
 
-## Verify a Radarr grab and import
+## Connect a Usenet app
 
-The authenticated `GET /api/media-client` endpoint returns the completed path and category mappings that compatibility clients use; set them under **Completed downloads**.
+Choose the Usenet client that uses an API key and sends `addfile` or `addurl` requests to `/api`. In the Servarr apps, look for the profile with a category and a **URL Base** field. These apps share the same JSON API. The list is based on published client behavior and automated Worker checks. Actual imports depend on the app version and its filesystem access.
+
+| Use | Apps and setup references |
+| --- | --- |
+| TV, movies and sports | [Sonarr](https://wiki.servarr.com/sonarr/settings), [Radarr](https://wiki.servarr.com/radarr/settings), [Whisparr](https://github.com/Whisparr/Whisparr), [Bonarr](https://github.com/WallyZ/Bonarr), [Sportarr](https://wiki.sportarr.net/features/download-clients/) |
+| Music | [Lidarr](https://wiki.servarr.com/lidarr/settings) |
+| Books and audio | [Readarr](https://wiki.servarr.com/readarr/settings) (retired), [Bookshelf](https://github.com/pennydreadful/bookshelf), [BookshelfNG](https://github.com/snapetech-org/bookshelfng) (retired), [Chaptarr](https://github.com/Chaptarr/chaptarr), [ChaptarrNG](https://github.com/snapetech-org/chaptarrng), [Librarr](https://github.com/Rorqualx/Librarr), [Listenarr](https://github.com/Listenarrs/Listenarr), [Livrarr](https://github.com/kkodecs/livrarr), [Shelfarr](https://github.com/Pedro-Revez-Silva/shelfarr) |
+| Comics and manga | [Comicarr](https://github.com/frankieramirez/comicarr), [Issuarr](https://github.com/issuarr/issuarr), [Mangarr](https://github.com/Kha-kis/manga-arr) |
+| Games | [Gamearr](https://github.com/Eckobrew/gamearr), [Gamarr](https://github.com/gamarr-app/Gamarr), [Playerr](https://github.com/Maikboarder/Playerr), [Questarr](https://github.com/Doezer/Questarr), [QuestarrNG](https://github.com/snapetech-org/QuestarrNG), [Romarr](https://github.com/sharkhunterr/romarr) |
+| Mixed libraries | [AoNarr](https://github.com/aon082910/AoNarr), [HolyArrs](https://github.com/HolyArrs/HolyArrs) |
+| Direct grabs from manual searches | [Prowlarr](https://wiki.servarr.com/prowlarr/quick-start-guide) sends the download. Configure each library app's own client for automated grabs and imports. |
+
+1. In Orvyn, create a separate category for each app. Leave sorting off for those categories and set the visible history limit to zero so entries stay available through import. **Connect a Usenet app** shows the host, API path, completed path and category folders. The authenticated `GET /api/media-client` returns the same mappings.
+2. Allow the app through Cloudflare Access. For clients without service-token headers, use a trusted gateway that adds the headers and preserves the method, query and body. Use the full Worker API key and an Operator identity for submission, polling and queue management. Without `ACCESS_ROLE_MAP`, every Access identity is Admin. [Map the app's identity](#cloudflare-access) to `operator`, and map each other identity that needs access. Keep keys and request URLs out of logs.
+3. In the app's download client settings, enable SSL, enter the host and port (normally 443), and match the category exactly. Leave **URL Base** blank for `/api`, or enter `/downloads` for `/downloads/api`. A client with a fixed `/api` path needs a root endpoint or a gateway mapping. Use **Test** where available. Check `version`, `get_cats`, `get_config` and `fullstatus` if setup fails.
+4. For imports, [choose how the app reads finished files](#choose-how-the-app-reads-finished-files): the read-only mount or a working copy. Map the exact client host and remote `misc.complete_dir` to that folder, or use identical paths if the app has no mapping feature. For an app that reads the mount, mapping `/media/incoming` to `/mnt/worker-downloads` makes the job folder `/media/incoming/tv/job` visible at `/mnt/worker-downloads/tv/job`. Preserve the category and job folders. Keep the library outside both folders.
+
+In completed history, `path` is the job folder. For a single published file, `storage` points to that file, including any subfolders. For several files or older jobs without an object record, `storage` points to the job folder. Comicarr and Issuarr check for a file at `storage`, so use a release that produces one file and make its full path readable by the app. The dashboard and webhook still report the job folder.
+
+Prefer an NZB upload when the indexer is private. Apps that submit by URL, including Mangarr, Playerr and Shelfarr, need a public HTTPS NZB URL reachable by the Worker. Track the returned `nzo_ids` by matching `nzo_id` and category in queue and history. Import only a `Completed` entry with readable files. Verify the app records the same ID and the library file matches the output. See the [Radarr walkthrough](#verify-a-radarr-grab-and-import).
+
+For `Failed`, inspect `fail_message` and `failure_ref`, then retry by ID or remove the failed entry. Never import a partial folder.
+
+### Choose how the app reads finished files
+
+| App | Map the completed path to |
+| --- | --- |
+| Sonarr, Radarr, Lidarr, Readarr, Whisparr, Bonarr, Bookshelf, BookshelfNG, Chaptarr, ChaptarrNG, Librarr, Gamearr, Gamarr | A working copy. Automatic imports from this client always move the file, and there is no copy setting. |
+| AoNarr | The read-only mount. Set **Import Strategy** to **Hardlink**, which copies when the library is on another filesystem. |
+| Comicarr | The read-only mount. With the app stopped, set `file_opts = copy` under `[PostProcess]` in `config.ini`. The settings page does not show this option. |
+| Issuarr | The read-only mount. Set **Into the library by** to **Copy**. |
+| Mangarr | The read-only mount. Set **Import Mode** to **Copy**. |
+| HolyArrs, Listenarr, Livrarr, Questarr, QuestarrNG, Romarr, Shelfarr, Sportarr | The read-only mount, with the default import settings. |
+| Playerr | The read-only mount of [its own folder only](#keep-other-apps-files-out-of-playerr), with the default import settings. It ignores categories, so never give it the mount of the whole bucket. |
+
+Prowlarr does not import files.
+
+Before you start an app that reads the mount, [check that it can](#check-the-mount-before-you-start-an-app). Before you allow upgrades, [make sure you can get old library files back](#keep-old-library-files-recoverable).
+
+Never map an app that always moves to the bucket mount. On a read-only mount the import fails. For an upgrade, most of these apps delete the old library file before they move the new one, so a failed move leaves neither. On a writable mount the import works, but the finished file is gone from the bucket. Turning off automatic removal prevents neither. Do not put an overlay filesystem over the mount either. Linux does not support changes beneath a mounted overlay, and every new job changes the bucket.
+
+To make a working copy, save this script as `copy-job.sh`. `completed-remote` is the rclone remote behind the read-only mount. `/srv/worker-imports` is a folder on local storage with room for the job.
+
+```sh
+#!/bin/sh
+set -eu
+job=$1
+work=/srv/worker-imports
+mkdir -p "$work/staging" "$(dirname "$work/ready/$job")"
+rclone copy "completed-remote:bucket/$job" "$work/staging/$job"
+rclone check --download "completed-remote:bucket/$job" "$work/staging/$job"
+mv -T "$work/staging/$job" "$work/ready/$job"
+```
+
+1. Map `misc.complete_dir` to `/srv/worker-imports/ready`. The job folder `/media/incoming/tv/job` is then `/srv/worker-imports/ready/tv/job`. Give the app write access to `ready`, but do not map or scan `staging`.
+2. When history reports `Completed`, run `sh copy-job.sh 'tv/job'` with the category and job folder from `path`. Keep the single quotes, because folder names can contain spaces. If the name contains an apostrophe, type it as `'\''`. Run it as the app's user so the app can move the files.
+3. Let the app import. Until the folder appears in `ready`, the app reports a missing path, leaves the library alone and tries again. ChaptarrNG stops instead, so choose **Retry import** there once the copy is ready.
+4. Check the library file, then delete what is left of the job in `ready`.
+
+The script compares every byte with the bucket and moves the job into `ready` only if all files match. If it fails, the app sees nothing. Fix the cause and run it again. Do not copy straight into `ready`: the app can import a partial file and delete the old library file for it. Keep `staging` and `ready` on the same filesystem so that the folder appears all at once. Copy from the remote, not from the mount, so that the check reads the bucket itself.
+
+The import takes the working copy, and the finished files stay in the bucket until you delete them.
+
+### Keep other apps' files out of Playerr
+
+A separate category is not enough for Playerr. It ignores the category you set in it and reads one page of Orvyn's **History** with jobs from every app. It tries each completed job on that page and imports any it can read that has an `.nsp`, `.xci`, `.pkg`, `.iso`, `.exe`, `.zip`, `.rar` or `.7z` file.
+
+For each job, Playerr tries the folder you map. If the job is outside that folder, it tries the path that Orvyn reports. Close off both before you start Playerr:
+
+1. Choose a folder name that no other category has ever used, such as `playerr`. No other category may ever have used a folder inside it either, such as `playerr/software`. Moving or renaming the other category does not free its old folder. Orvyn leaves finished jobs where it published them, so Playerr can still import them and replace a library file.
+2. Before you set anything up, list that folder in the bucket:
+
+   ```sh
+   rclone lsf completed-remote:bucket/playerr
+   echo $?
+   ```
+
+   The only output must be `0`, which means that the listing worked and the folder is empty.
+   - If it lists anything, choose another unused name and run the check again. Never clear the folder to make it pass, because it can hold another app's finished jobs.
+   - If it prints an error or another number, stop. Fix the error and run the check again. A failed listing does not show that the folder is empty.
+   - If you are not sure that the name is unused, choose another one, even if the folder is empty. Its files may have been deleted, or a job may not have finished yet.
+3. In Orvyn, add a category with that name, `playerr`, that only Playerr uses. Do not use `default`, where downloads without a category can go. Under **Category defaults**, leave **Output directory** blank so that the folder gets the category's name. Leave **Indexer category aliases** blank too, so that tagged downloads from other apps stay out.
+4. Compare the folders listed under **Connect a Usenet app**, including **Default**. No other category may use the folder `playerr` or a folder inside it. Playerr's folder must not be inside another category's folder either. Check this again whenever you add a category or change a folder. If another category ever uses Playerr's folder, even for one job, stop Playerr and start again at step 1 with a new name.
+5. Give Playerr its own mount of that folder only:
+
+   ```sh
+   rclone mount completed-remote:bucket/playerr /mnt/playerr --read-only --vfs-cache-mode off --dir-cache-time 0
+   ```
+
+   This works before the first job finishes. A folder inside the mount of the whole bucket does not exist until then, so a container cannot map it.
+6. Keep the path that Orvyn reports away from Playerr:
+   - **In a container**, map only `/mnt/playerr` from the bucket. Never map the whole bucket, even if it shows only Playerr's folder today.
+   - **Without a container**, do not mount or link anything at the reported path. Mount the bucket for other apps somewhere else, such as `/mnt/worker-downloads`. If another app on the same machine needs the reported path, run Playerr in a container.
+7. In Playerr's download client, set **Category** to `playerr`, then set **Remote Path** to `/media/incoming/playerr` and **Local Path** to `/mnt/playerr`.
+8. Run `ls -d /media/incoming` as Playerr's user. If Playerr runs in a container, use a container with the same image and folder mapping. The command must report that the path does not exist. If the path exists, do not start Playerr, whatever the folder shows. Another category's folder appears there only when its first job finishes. Go back to step 6.
+
+Step 8 does not check Playerr's own folder, so do steps 1 to 4 as well. If you have ever changed the completed path, older jobs still report the earlier one. Run step 8 for that path too.
+
+Playerr forgets what it has tried when it stops. At the next start it imports its listed jobs again and replaces library files with the same name. Choose **Archive** in **History** for each Playerr job once you have [checked its library file](#recover-a-download-an-app-missed).
+
+The page holds at most the newest 500 entries, even if you keep unlimited history. Failed jobs and other apps' jobs count too. An older job can return to the page when you archive or delete newer entries.
+
+### Check the mount before you start an app
+
+Start the mount first, then the apps that read it. Before you start an app, read one byte of a finished file through the mount:
+
+```sh
+head -c 1 '/mnt/worker-downloads/tv/job/file.mkv' | wc -c
+```
+
+Use a job that **History** lists as `Completed`. Run the command as the app's user. If the app runs in a container, run it in a container with the same folder mapping, and use the path the app sees. If you have no finished job yet, add a small NZB in Orvyn first.
+
+The mount is readable if the command prints `1`. If it prints `0` or does not answer, leave the app stopped and fix the mount. Seeing the folder is not enough, because it is still there but empty when the mount is down. A container that started before the mount can keep seeing the empty folder, so restart it.
+
+The check covers only that moment. If the mount or the bucket fails later, [look for downloads an app missed](#recover-a-download-an-app-missed).
+
+### Keep old library files recoverable
+
+An upgrade replaces a file in the library. The bucket still has the new file if the import fails, but the old one can be gone. In apps that use a working copy, set **Recycling Bin** where there is one.
+
+On the read-only mount, four apps remove or overwrite the old file before the new one is complete when they import automatically. They are Sportarr, Issuarr, Comicarr and Playerr. Mangarr is a fifth case, but only in **Manual Import**. If the bucket stops answering during the copy, the import can fail and leave a partial file in the library. rclone retries some failures, but do not count on it to cover an outage.
+
+- **Sportarr** removes the old file first. Under **Media Management**, set **Recycle Bin Path** to a folder outside the library. Create the folder yourself and let Sportarr write to it. If it is missing or not writable, the old file can be deleted for good. **Recycle Bin Cleanup** empties the bin after 7 days unless you change it.
+- **Issuarr** has no recycle bin. With **Copy**, it writes over a library file that has the same name. **Move duplicates to a folder** does not help, because it only works with **Move**. Back up the library before an upgrade. Use separate copies or snapshots, not hard links, which Issuarr overwrites too.
+- **Comicarr** and **Playerr** have no recycle bin either and replace a file that has the same name. Back up their libraries in the same way. Playerr can also [repeat earlier imports](#keep-other-apps-files-out-of-playerr) each time it starts.
+- **Mangarr** has two kinds of import. A normal import copies to a staging folder first, so a failed copy leaves the library file alone. **Manual Import** with **Copy** writes straight over a library file that has the same name, and does not ask first. If that copy fails, the old file is gone. If you set a volume, Mangarr names the file by your naming format, so it can replace a file even when the source name is different. The **Recycle Bin** in Mangarr keeps series you remove, not files that an import overwrites. Back up the series folder before every manual import.
+
+To back up a folder, copy it to a new place outside the library while no import is running:
+
+```sh
+cp -a '/library/Series' '/backup/Series before import'
+```
+
+Use a new name for each backup, so that a damaged file never replaces a good copy. Keep the backup until you have opened the new file.
+
+To restore a file, stop the app, copy the old file back and compare the two:
+
+```sh
+cp -a '/backup/Series before import/file.cbz' '/library/Series/file.cbz'
+cmp '/backup/Series before import/file.cbz' '/library/Series/file.cbz'
+```
+
+`cmp` prints nothing when the files are the same. If the failed import used a new file name, delete that partial file. [Check the mount](#check-the-mount-before-you-start-an-app) before you start the app and import again.
+
+Sportarr does not put the old file back after a failed upgrade. Copy it from the bin and remove the date and time from the front of its name. The bin can also hold a partial file from the failed attempt, so check that the file plays.
+
+Sportarr can read a working copy instead of the mount. It waits until the folder appears, and an outage can no longer interrupt its import. Do not do this with Issuarr, which checks for the file once and then stops looking.
+
+### Recover a download an app missed
+
+Issuarr, Comicarr and Playerr look for a finished download once. If the mount is down or the bucket does not answer at that moment, they can stop looking, and fixing the mount does not make them look again. The finished file stays in the bucket until you delete it.
+
+1. [Check that the mount is readable](#check-the-mount-before-you-start-an-app).
+2. Find the job in Orvyn's **History** and leave it there until the import has succeeded. Issuarr can only find a job that is listed. If you archived it, switch **View** to **Archive** and choose **Restore**.
+3. [Back up the library](#keep-old-library-files-recoverable) if the import can replace a file.
+4. Bring the job into the app:
+   - **Issuarr**: choose **Restart** in its menu. When it starts, it looks again for its own downloads that are still marked **Snatched** and still listed in Orvyn. **Completed download handling** must be on. The length of **History** does not matter, because Issuarr asks for each job by its ID.
+
+     Issuarr forgets a download that is more than 90 days old when it sends a new one. A restart then does not find it. Open **Tools**, then **Post-processing**, enter the job folder in **Folder** and choose **Process folder**. Enter only that job's folder, because Issuarr also processes every folder inside it.
+   - **Playerr**: do not restart it to recover a job. A restart repeats earlier imports, and it misses a job that is not among the newest 500 entries. Copy the job to a new folder in the library instead, then compare the two:
+
+     ```sh
+     mkdir '/library/job' && cp -a '/mnt/playerr/job/.' '/library/job/'
+     diff -r '/mnt/playerr/job' '/library/job'
+     ```
+
+     If the job finished in a folder that Playerr used before, copy it from the mount of the whole bucket instead. If `mkdir` reports that the folder exists, use another name in both commands. `diff` prints nothing when every file is whole. If the copy failed or `diff` prints anything, delete the folder you just made and copy again. Then choose **Scan Now** next to **Library (Scan Folder)** in Playerr's settings. The scan needs IGDB credentials and skips `.zip`, `.rar` and `.7z` files by default.
+   - **Comicarr**: no restart is needed. Open **Activity**, then **Needs you**, and choose **Import** on the download. **Folder** must be the job folder as Comicarr sees it. Put the name of the finished file in **File or folder name**, then choose **Import**.
+5. Check that the import succeeded, not only that the app tried. Playerr logs `Successfully processed download` even when the file was missing or the copy failed. Compare the library file with the finished file, or open it. Then archive the job. Do not archive a job that another app has yet to import.
+
+### Turn off automatic removal
+
+With the recommended Operator identity, turn off the app's automatic removal of completed and failed downloads. In Sonarr, Radarr, Lidarr, Readarr and Whisparr, turn off **Remove Completed** and **Remove Failed** on the download client. Both are on by default. These apps always send `del_files=1`, which requires Admin, so an Operator gets HTTP 403. The refused request changes nothing, so the entry and its files stay. The app repeats a refused completed removal each time it processes downloads.
+
+Clear the entries yourself. In **History**, choose **Archive** for an imported job and **Delete history** for a failed one. An Operator can do both, and neither deletes finished files. The API equivalents are `GET /api?mode=history&name=delete&value=<id>&del_files=0` with `archive=1` for a completed job and `archive=0` for a failed one.
+
+Published client versions send these requests for one job:
+
+| Automatic removal | Request | Operator | Admin |
+| --- | --- | --- | --- |
+| Completed, Servarr apps and their forks except Bonarr | `archive=1&del_files=1` | 403, no change | Archives the entry once and keeps the files |
+| Failed, the same apps | `archive=0&del_files=1` | 403, no change | Permanently removes the failed job |
+| Completed or failed, AoNarr, Bonarr, HolyArrs, Shelfarr and Sportarr, and Listenarr when set to delete files | `del_files=1` without `archive=1` | 403, no change | **Permanently deletes the job and its finished files** |
+| Completed, Comicarr and Issuarr | Neither option | Permanently removes the entry and keeps the files | Same |
+| Failed, Comicarr and Issuarr | `del_files=1` | 403, no change | Permanently removes the failed job |
+
+Do not give an app an Admin identity to make removal work. Admin can also change settings and delete finished files. You can restore an archived entry from **History**. You cannot restore a permanently removed one.
+
+These settings do not change how an app imports. A Servarr app moves the file either way, and before it sends a completed removal it deletes what is left of the download through its own path. The Worker cannot prevent either, so [give the app a working copy](#choose-how-the-app-reads-finished-files) and never a writable bucket mount.
+
+## Verify a Radarr grab and import
 
 1. Run Radarr 7.0.3.10918 on loopback with a temporary data directory and a
    separate empty library. Use the official Linux release with
    `Radarr -nobrowser -data=<data-dir>`. Bind it to `127.0.0.1` and set its
    listening port before startup in `<data-dir>/config.xml`.
-2. Bind a gateway to another loopback port. Forward `/api` to
-   `https://dl.pyr8zdl.com`, preserving the query, HTTP method and multipart
+2. Bind a gateway to another loopback port. Forward `/api` to the
+   configured Worker over HTTPS, preserving the query, HTTP method and multipart
    body. Inject the Access service token headers at the gateway. Add the
    compatible Usenet download client in Radarr with the gateway host and port,
    no URL base, the Worker API key, and the `movies` category. Use the client's
    **Test** action to verify the connection and category.
 3. Add a Remote Path Mapping for the gateway host. Use the Worker's
-   `get_config` value for `misc.complete_dir` as the remote path and a writable
-   scratch directory as the local path. Keep the category directory and job
-   folder under that directory exactly as returned in history. Mount the
-   completed bucket there or copy the one test job's objects there once it
-   completes.
+   `get_config` value for `misc.complete_dir` as the remote path and the
+   `ready` folder of a [working copy](#choose-how-the-app-reads-finished-files)
+   as the local path. Keep the category directory and job folder under that
+   directory exactly as returned in history. Do not mount the bucket there:
+   Radarr moves the file when it imports.
 4. Add **Big Buck Bunny** (TMDb 10378) to the test library with the **Any**
    quality profile and monitoring enabled. To obtain a small test NZB, search
    Easynews for the standalone `Big_Buck_Bunny.mp4` posted in
@@ -194,18 +388,36 @@ The authenticated `GET /api/media-client` endpoint returns the completed path an
    created in step 2. Check that Radarr sends a multipart `addfile` request
    with `cat=movies` and that the successful response returns a job ID.
 6. Check the Worker's category-filtered `queue` and `history` for that job ID.
-   Once history reports `Completed`, check that the media file at the mapped
-   history path is readable. Run Radarr's `RefreshMonitoredDownloads` command
-   or wait for its scheduled import. Verify `downloadFolderImported` for the
-   same download ID in Radarr's history and verify the size or SHA-256 of the
-   file it put in the library. Stop the temporary client and gateway, revoke
-   test credentials and remove the test data.
+   Once history reports `Completed`, run `sh copy-job.sh 'movies/job'` with the
+   job folder from `path`. Radarr reports a missing path until the script
+   succeeds, and can import as soon as it does. Run Radarr's
+   `RefreshMonitoredDownloads` command or wait for its scheduled import. Verify
+   `downloadFolderImported` for the same download ID in Radarr's history and
+   verify the size or SHA-256 of the file it put in the library. Check that the finished file is still in the
+   bucket. Stop the temporary client and gateway, revoke test credentials and
+   remove the test data.
 
 ## Debugging
 
 **Error references.** The dashboard offers **Copy reference** on request and job errors. API errors return the same reference in `ref` and `X-Request-ID`, and failed history entries return `failure_ref`. Search for the reference as the `ref` field in Workers Logs; the same field follows a request or step through its service bindings. For a failed download, expand the search to the event's `job_ref` to see other steps and the correlated queue submission. For a saved-provider connection failure, search by the response's `X-Request-ID` and service `provider_connections`.
 
 **NNTP connections.** Provider connection logs report rising `connection_peak` values by job and `server_slot`. The count measures shared socket permits, including connections that are dialing or closing. Compare it with `connection_limit` and use server counters to confirm successful article retrieval.
+
+**Provider errors.** A download step that ends with `provider errors prevented confirming whether some articles are missing` does not say what failed. Search for the step's `ref` and read `error_class`. Each failed batch logs one of these, without hosts, credentials or article IDs:
+
+| `error_class` | What failed |
+| --- | --- |
+| `proxy_connect_failed` | The socket to the SOCKS5 proxy did not open. The log does not separate a DNS failure from a refused connection. |
+| `proxy_handshake_failed` | The proxy answered but refused the login or the tunnel, or dropped the connection. |
+| `provider_connect_failed` | The direct connection to the provider did not open. |
+| `provider_tls_failed` | TLS with the provider failed inside the proxy tunnel. |
+| `provider_session_failed` | The provider refused the login or dropped the session before it accepted a request. |
+| `provider_connect_timeout` | The connection did not become ready within the provider's timeout, at any of these stages. |
+| `article_service_unavailable` | Control could not reach the Articles Worker, or it returned an error. No provider connection is implied. |
+| `provider_capacity` | Every allowed connection to the provider stayed busy. |
+| `article_batch_failed` | Control could not use the reply, for example because it was cut short. |
+
+An `article_batch_outcome` event with `provider_errors` and none of these classes means that the connection opened and reading failed, or that another download held the connection. An article counts as missing only when a provider says so. A failed connection says nothing about the article, so the step fails and the Workflow retries it.
 
 **CPU per job.** Workers cannot read their own CPU time, so stage receipts carry no CPU figures. Join them with Cloudflare analytics: control CPU per job comes from the Workflow instance, and service and Durable Object CPU from the job's time window, because only one job runs at a time. A step that the runtime stops at the CPU limit cannot record itself.
 

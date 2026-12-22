@@ -65,6 +65,7 @@ fn overlap_routes(names: &[&str]) -> ((bool, usize), (bool, usize)) {
 }
 
 #[test]
+#[allow(clippy::print_stdout, reason = "reports the index visits it measures")]
 fn overlap_membership_visits_each_volume_once() {
     let mut names = Vec::new();
     for position in 0..512 {
@@ -185,6 +186,7 @@ fn prefixes_avoid_ambiguous_files() {
 }
 
 #[test]
+#[allow(clippy::print_stdout, reason = "reports the index work it measures")]
 fn direct_hints_keep_positions_without_index_strings() {
     let names = [
         "Zulu.part2.rar",

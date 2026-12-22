@@ -3,9 +3,7 @@ use serde_json::{json, Map, Value};
 
 pub const SCHEMA: &str = "job-receipt/v1";
 const MB: f64 = 1_000_000.0;
-// A receipt write must never hold a finished step open or push it past its timeout.
 const WRITE_LIMIT_MS: u64 = 2_000;
-// Time kept before the step deadline for the Workflow checkpoint.
 const CHECKPOINT_MARGIN_MS: u64 = 60_000;
 
 pub fn write_budget(deadline: Option<u64>, ended: u64) -> u64 {
@@ -29,15 +27,21 @@ pub fn stage(phase: &str) -> &'static str {
     }
 }
 
-pub fn joined_query(jobs: &str) -> String {
+/// The `job_stage_receipts` row that keeps when an attempt finished, in milliseconds. It never
+/// shows as a stage. `jobs.finished` has only whole seconds and serves attempts without this row.
+pub const FINISH: &str = "finish";
+
+pub fn joined_query(filter: &str) -> String {
     format!(
-        "SELECT j.id, j.attempt, j.state, j.bytes, j.created, j.finished, j.started_at_ms,
+        "SELECT j.id, j.attempt, j.state, j.bytes, j.created, j.finished_ms, j.started_at_ms,
            j.benchmark_download_bytes, s.stage, s.steps, s.failed_steps, s.bytes AS stage_bytes,
            s.wall_ms, s.d1_queries, s.service_calls, s.wire_bytes, s.wire_ms, s.first_ms, s.last_ms,
            s.first_output_ms, s.first_output_lag_ms
-         FROM ({jobs}) AS j
+         FROM (SELECT *, coalesce((SELECT last_ms FROM job_stage_receipts WHERE job_id = jobs.id
+             AND attempt = jobs.attempt AND stage = '{FINISH}'), finished * 1000) AS finished_ms
+           FROM jobs WHERE {filter}) AS j
          LEFT JOIN job_stage_receipts AS s ON s.job_id = j.id AND s.attempt = j.attempt
-         ORDER BY j.finished DESC, j.sequence DESC, s.stage"
+         ORDER BY j.finished_ms DESC, j.sequence DESC, s.stage"
     )
 }
 
@@ -48,7 +52,7 @@ pub struct JoinedRow {
     state: String,
     bytes: u64,
     created: u64,
-    finished: Option<u64>,
+    finished_ms: Option<u64>,
     started_at_ms: Option<u64>,
     benchmark_download_bytes: Option<u64>,
     stage: Option<String>,
@@ -77,7 +81,7 @@ pub fn group(rows: Vec<JoinedRow>) -> Vec<(JobRow, Vec<StageRow>)> {
                     state: row.state.clone(),
                     bytes: row.bytes,
                     created: row.created,
-                    finished: row.finished,
+                    finished_ms: row.finished_ms,
                     started_at_ms: row.started_at_ms,
                     benchmark_download_bytes: row.benchmark_download_bytes,
                 },
@@ -114,7 +118,7 @@ pub struct JobRow {
     pub state: String,
     pub bytes: u64,
     pub created: u64,
-    pub finished: Option<u64>,
+    pub finished_ms: Option<u64>,
     pub started_at_ms: Option<u64>,
     pub benchmark_download_bytes: Option<u64>,
 }
@@ -163,11 +167,12 @@ fn covered<'a>(rows: impl IntoIterator<Item = &'a StageRow>, start: u64, end: u6
     total
 }
 
-pub fn receipt(job: &JobRow, rows: &[StageRow], finished_ms: Option<u64>) -> Value {
+pub fn receipt(job: &JobRow, rows: &[StageRow]) -> Value {
     let rows: Vec<_> = rows
         .iter()
-        .filter(|row| row.job_id == job.id && row.attempt == job.attempt)
+        .filter(|row| row.job_id == job.id && row.attempt == job.attempt && row.stage != FINISH)
         .collect();
+    let finished_ms = job.finished_ms;
     let started_ms = job.started_at_ms.unwrap_or(job.created * 1000);
     let mut stages = Map::new();
     let mut totals = StageRow::default();
@@ -476,7 +481,7 @@ mod tests {
             state: "completed".into(),
             bytes: 2_000_000,
             created: 1,
-            finished: Some(20),
+            finished_ms: Some(20_345),
             started_at_ms: Some(10_000),
             benchmark_download_bytes: Some(2_000_000),
         };
@@ -501,21 +506,22 @@ mod tests {
                 ..row("publish", 1, 1_900_000, Some(15_000))
             },
             row("fetch", 0, 9, None),
+            StageRow {
+                last_ms: 20_345,
+                ..row(FINISH, 1, 0, None)
+            },
         ];
-        let value = receipt(&job, &rows, Some(20_000));
+        let value = receipt(&job, &rows);
         assert_eq!(value["schema"], SCHEMA);
-        assert_eq!(value["wall_ms"], 10_000);
+        assert_eq!(value["wall_ms"], 10_345);
+        assert!(value["stages"].get(FINISH).is_none());
         assert_eq!(value["time_to_first_file_ms"], 5_000);
         assert_eq!(value["first_file_lag_ms"], 1_200);
         assert_eq!(
             value["first_file"],
             json!({"last_volume_landed_ms": 13_800, "published_ms": 15_000, "latency_ms": 1_200})
         );
-        let unknown_landing = receipt(
-            &job,
-            &[row("publish", 1, 1_900_000, Some(15_000))],
-            Some(20_000),
-        );
+        let unknown_landing = receipt(&job, &[row("publish", 1, 1_900_000, Some(15_000))]);
         assert_eq!(
             unknown_landing["first_file"],
             json!({"last_volume_landed_ms": null, "published_ms": 15_000, "latency_ms": null})
@@ -523,13 +529,13 @@ mod tests {
         assert_eq!(value["stages"]["publish"]["first_output_lag_ms"], 1_200);
         assert_eq!(value["stages"]["fetch"]["bytes"], 2_000_000);
         assert_eq!(value["totals"]["steps"], 4);
-        assert_eq!(value["rates"]["pipeline_mb_s"], 0.2);
+        assert_eq!(value["rates"]["pipeline_mb_s"], 0.19);
         assert_eq!(value["rates"]["fetch_mb_s"], 2.0);
         assert_eq!(value["rates"]["origin_mb_s_per_connection"], 4.2);
         assert!(value["stages"]["publish"].get("wire_ms").is_none());
         assert_eq!(value["overhead"]["before_first_step_ms"], 0);
-        assert_eq!(value["overhead"]["after_last_step_ms"], 9_000);
-        assert_eq!(value["overhead"]["outside_steps_ms"], 9_000);
+        assert_eq!(value["overhead"]["after_last_step_ms"], 9_345);
+        assert_eq!(value["overhead"]["outside_steps_ms"], 9_345);
     }
 
     #[test]
@@ -540,7 +546,7 @@ mod tests {
             state: "completed".into(),
             bytes: 2_000_000,
             created: 1,
-            finished: Some(11),
+            finished_ms: Some(11_000),
             started_at_ms: None,
             benchmark_download_bytes: None,
         };
@@ -602,7 +608,7 @@ mod tests {
                 ..row("fetch", 4_000, 5_000)
             },
         ];
-        let value = receipt(&job, &rows, Some(11_000));
+        let value = receipt(&job, &rows);
         assert_eq!(value["started_ms"], 1_000);
         assert_eq!(value["decoded_bytes"], 2_000_000);
         assert_eq!(value["rates"]["fetch_mb_s"], 0.5);
@@ -627,15 +633,15 @@ mod tests {
     #[test]
     fn groups_joined_rows_by_job() {
         let rows: Vec<JoinedRow> = serde_json::from_value(json!([
-            {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished": 9,
+            {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished_ms": 9_000,
              "started_at_ms": null, "benchmark_download_bytes": null, "stage": "fetch", "steps": 3,
              "failed_steps": 1, "stage_bytes": 4, "wall_ms": 7, "d1_queries": 8, "service_calls": 2,
              "wire_bytes": 6, "wire_ms": 1, "first_ms": 10, "last_ms": 20, "first_output_ms": null},
-            {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished": 9,
+            {"id": "job-b", "attempt": 2, "state": "failed", "bytes": 5, "created": 1, "finished_ms": 9_000,
              "started_at_ms": null, "benchmark_download_bytes": null, "stage": "verify", "steps": 1,
              "failed_steps": 0, "stage_bytes": 4, "wall_ms": 3, "d1_queries": 2, "service_calls": 1,
              "wire_bytes": 0, "wire_ms": 0, "first_ms": 21, "last_ms": 24, "first_output_ms": null},
-            {"id": "job-a", "attempt": 0, "state": "completed", "bytes": 1, "created": 1, "finished": 8,
+            {"id": "job-a", "attempt": 0, "state": "completed", "bytes": 1, "created": 1, "finished_ms": 8_000,
              "started_at_ms": 1000, "benchmark_download_bytes": 1, "stage": null, "steps": null,
              "failed_steps": null, "stage_bytes": null, "wall_ms": null, "d1_queries": null,
              "service_calls": null, "wire_bytes": null, "wire_ms": null, "first_ms": null,
@@ -645,12 +651,12 @@ mod tests {
         let jobs = group(rows);
         assert_eq!(jobs.len(), 2);
         assert_eq!((jobs[0].0.id.as_str(), jobs[0].1.len()), ("job-b", 2));
-        let value = receipt(&jobs[0].0, &jobs[0].1, Some(9_000));
+        let value = receipt(&jobs[0].0, &jobs[0].1);
         assert_eq!(value["stages"]["fetch"]["failed_steps"], 1);
         assert_eq!(value["totals"]["d1_queries"], 10);
         assert!(value["time_to_first_file_ms"].is_null());
         assert_eq!((jobs[1].0.id.as_str(), jobs[1].1.len()), ("job-a", 0));
-        assert!(receipt(&jobs[1].0, &jobs[1].1, Some(8_000))["overhead"].is_null());
+        assert!(receipt(&jobs[1].0, &jobs[1].1)["overhead"].is_null());
     }
 
     #[test]
@@ -661,11 +667,11 @@ mod tests {
             state: "queued".into(),
             bytes: 1,
             created: 5,
-            finished: None,
+            finished_ms: None,
             started_at_ms: None,
             benchmark_download_bytes: None,
         };
-        let value = receipt(&job, &[], None);
+        let value = receipt(&job, &[]);
         assert_eq!(value["started_ms"], 5_000);
         assert_eq!(value["stages"], json!({}));
         assert!(value["wall_ms"].is_null());

@@ -391,6 +391,8 @@ fn catalog_limit() -> io::Error {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "test helpers panic to fail the test")]
+
     use futures_executor::block_on;
     use futures_util::StreamExt;
 

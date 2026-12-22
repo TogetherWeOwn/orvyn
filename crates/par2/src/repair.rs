@@ -614,8 +614,7 @@ impl<'a> RepairPlan<'a> {
             let block_bytes = group
                 .iter()
                 .map(|&(_, size, _)| size)
-                .max()
-                .unwrap()
+                .fold(0, u64::max)
                 .checked_next_multiple_of(2)
                 .ok_or(Error::Limit("repair scratch size"))?;
             block_bytes
@@ -688,7 +687,10 @@ impl<'a> RepairPlan<'a> {
                         (source.artifact.key(), source.offset, None),
                     )
                 } else {
-                    let (artifact, slot) = locations[block.missing.unwrap()].unwrap();
+                    let (artifact, slot) = block
+                        .missing
+                        .and_then(|index| locations[index])
+                        .expect("a block without a source was planned for repair");
                     let scratch = &scratch[artifact];
                     (
                         scratch.width,
@@ -1015,7 +1017,9 @@ impl Field {
             row[index] = 1;
         }
         for column in 0..n {
-            let pivot = (column..n).find(|&row| matrix[row][column] != 0).unwrap();
+            let pivot = (column..n)
+                .find(|&row| matrix[row][column] != 0)
+                .expect("recovery rows are chosen linearly independent");
             matrix.swap(column, pivot);
             inverse.swap(column, pivot);
             let scale = self.inverse(matrix[column][column]);

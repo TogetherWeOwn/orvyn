@@ -7,8 +7,10 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+from math import ceil, isfinite
 from pathlib import Path
 import re
+from statistics import median
 import sys
 from urllib.parse import quote
 
@@ -99,7 +101,8 @@ class Analytics:
             raise ValueError("invalid receipt dataset")
         lo, hi = (timestamp(t).strftime("%Y-%m-%d %H:%M:%S") for t in (start, end))
         sql = f"""SELECT index1 AS job, blob2 AS state, double1 AS started, double2 AS finished,
-            double4 AS decoded, double12 AS extracted, double19 AS attempt, _sample_interval AS weight
+            double4 AS decoded, double12 AS extracted, double19 AS attempt, _sample_interval AS weight,
+            double5 AS timeToFirstFileMs, double20 AS firstFileLagMs
             FROM {dataset} WHERE blob1 = 'job' AND blob3 = 'job-receipt/v1'
             AND timestamp >= toDateTime('{lo}') AND timestamp < toDateTime('{hi}')
             ORDER BY finished LIMIT {LIMIT} FORMAT JSON"""
@@ -206,6 +209,26 @@ def job_class(job):
     return "large-extract" if int(job["extracted"]) else "large-other"
 
 
+def small_job_latency(jobs):
+    samples = {"wallMs": [], "timeToFirstFileMs": [], "firstFileLagMs": []}
+    for job in jobs:
+        samples["wallMs"].append(int(job["finished"]) - int(job["started"]))
+        for field in ("timeToFirstFileMs", "firstFileLagMs"):
+            raw = job.get(field)
+            if raw is not None:
+                value = float(raw)
+                if isfinite(value) and value >= 0:
+                    samples[field].append(value)
+
+    latency = {}
+    for field, values in samples.items():
+        values.sort()
+        n = len(values)
+        latency[field] = {"samples": n, "p50": median(values) if n else None,
+                          "p95": values[ceil(n * 0.95) - 1] if n else None}
+    return latency
+
+
 def job_overlaps(jobs, minutes):
     active = defaultdict(list)
     for i, job in enumerate(jobs):
@@ -277,8 +300,12 @@ def report(rows, analytics, releases):
             cohorts.append((k, job_class(job), job["state"]))
     costs, accounted, accounting = allocate(jobs, analytics, releases, cohorts)
     release_costs = defaultdict(Counter)
+    completed_small_jobs = defaultdict(list)
     for job, key, usage in zip(jobs, cohorts, costs):
         if key is not None:
+            k, workload, state = key
+            if workload == "small" and state == "completed":
+                completed_small_jobs[k].append(job)
             release_costs[key].update({name: count for name, count in usage.items() if name not in ACCOUNTING_ONLY})
             release_costs[key].update({"jobs": 1, "sampledReceipts": int(float(job["weight"]) > 1),
                                        "stagedBytes": int(job["decoded"]),
@@ -308,7 +335,8 @@ def report(rows, analytics, releases):
         "unassignedJobs": cohorts.count(None),
         "jobsWithoutTimedWindow": len({(j["job"], j["attempt"]) for j in rows}) - len(jobs),
         "usageAccounting": accounting,
-        "releases": [{"sha": sha, "from": iso(lo), "until": iso(hi), "classes": by_interval[k]}
+        "releases": [{"sha": sha, "from": iso(lo), "until": iso(hi), "classes": by_interval[k],
+                      "smallJobLatency": small_job_latency(completed_small_jobs[k])}
                      for k, (lo, hi, sha) in enumerate(releases) if sha is not None],
     }
 

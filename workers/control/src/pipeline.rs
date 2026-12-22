@@ -22,6 +22,7 @@ use nzb_storage::{
     StagedScopes, StagingJob,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 #[cfg(feature = "archive-worker")]
 use wasm_bindgen::prelude::*;
 use worker::{Delay, Env, Result, WorkerVersionMetadata};
@@ -69,14 +70,11 @@ const MAX_DOWNLOAD_STEPS: usize = 22_000;
 const PARTS_PER_STEP: u16 = 3;
 const DOWNLOAD_LANES: usize = 3;
 const LANE_PARTS: u16 = 64;
-/// Deadline for a lane called without one, as by a step from an older version.
 const LANE_DEADLINE_MS: u64 = 15 * 60 * 1000;
 const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
-/// File probes in flight while verification sorts parity from data, below
-/// the runtime's six open connections per invocation.
 const PROBES_IN_FLIGHT: usize = 6;
 const MAX_EARLY_ARCHIVES: usize = 32;
 const MAX_CHECKED_VOLUMES: usize = 8;
@@ -94,7 +92,7 @@ fn download_key(scope: &str) -> String {
     format!("_staging/{scope}/file")
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct PartReceipt {
     cursor: download::Cursor,
     etag: Option<String>,
@@ -103,8 +101,6 @@ struct PartReceipt {
     done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<checks::DigestCheckpoint>,
-    /// CRC-32 of each non-empty part committed by this receipt, in part order. `None` in a
-    /// receipt journaled before part CRCs were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,28 +131,184 @@ struct DownloadCheckpoint<'a> {
     upload: std::borrow::Cow<'a, str>,
     first: u16,
     receipt: std::borrow::Cow<'a, PartReceipt>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    tail: Option<[u8; 32]>,
+    checksum: [u8; 32],
 }
 
 impl DownloadCheckpoint<'_> {
-    fn into_owned(self) -> DownloadCheckpoint<'static> {
-        DownloadCheckpoint {
-            upload: self.upload.into_owned().into(),
-            first: self.first,
-            receipt: std::borrow::Cow::Owned(self.receipt.into_owned()),
+    fn checksum(&self, source: (&str, u32, usize, &str)) -> Result<[u8; 32]> {
+        let bytes =
+            serde_json::to_vec(&(source, &self.upload, self.first, &self.receipt, self.tail))?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    fn verify(&self, source: (&str, u32, usize, &str), upload: &str) -> Result<()> {
+        if self.checksum != self.checksum(source)? || self.upload != upload {
+            return Err(error("download checkpoint or source changed"));
         }
+        Ok(())
     }
 }
 
-#[derive(Default)]
-struct StoredFile {
-    checkpoint: Option<DownloadCheckpoint<'static>>,
-    committed: Option<Adopted>,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyCheckpoint {
+    upload: String,
+    first: u16,
+    receipt: PartReceipt,
 }
 
-struct Adopted {
-    name: String,
-    complete: bool,
-    received: u64,
+impl LegacyCheckpoint {
+    fn validate(&self, file: &nzb_index::NzbFile, received: u64) -> Result<()> {
+        let receipt = &self.receipt;
+        let cursor = &receipt.cursor;
+        let invalid = || error("invalid legacy download checkpoint");
+        if !(1..=10_000).contains(&self.first)
+            || cursor.received != received
+            || cursor.received > cursor.offset
+            || (!receipt.done && self.upload.is_empty())
+        {
+            return Err(invalid());
+        }
+        if receipt.done && !cursor.partial {
+            if !cursor.at_end(file) || cursor.received != cursor.offset {
+                return Err(invalid());
+            }
+            if self.upload.is_empty() {
+                if self.first != 1 || receipt.single_put.is_none() {
+                    return Err(invalid());
+                }
+            } else if receipt.etag.is_none()
+                || receipt.next_etags.iter().any(Option::is_none)
+                || usize::from(self.first) + receipt.next_etags.len()
+                    != cursor.offset.div_ceil(nzb_storage::PART_SIZE as u64) as usize
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+enum StoredCheckpoint {
+    Current(DownloadCheckpoint<'static>),
+    Legacy(LegacyCheckpoint),
+}
+
+#[derive(Deserialize)]
+struct CheckpointRow {
+    file_id: usize,
+    download_checkpoint: String,
+    rollback_checkpoint: Option<String>,
+    checkpoint_version: u8,
+    done_bytes: u64,
+    bytes: u64,
+    posted_at: u64,
+}
+
+impl CheckpointRow {
+    async fn resume(
+        self,
+        context: &Phase<'_>,
+        open: Option<&OpenFile>,
+        file: &nzb_index::NzbFile,
+        scope: &str,
+        etag: &str,
+    ) -> Result<StoredCheckpoint> {
+        let source = (scope, context.attempt(), self.file_id, etag);
+        let json = &self.download_checkpoint;
+        if self.checkpoint_version > 1 {
+            return Err(error("unknown download checkpoint version"));
+        }
+        if self.checkpoint_version == 0 || self.rollback_checkpoint.is_some() {
+            if let Ok(old) = serde_json::from_str::<LegacyCheckpoint>(json) {
+                if serde_json::to_string(&old)? != *json
+                    || self.bytes != file.total_bytes()
+                    || self.posted_at != file.date
+                {
+                    return Err(error("legacy download checkpoint or source changed"));
+                }
+                old.validate(file, self.done_bytes)?;
+                if let Some(saved) = &self.rollback_checkpoint {
+                    let prior: DownloadCheckpoint<'_> = serde_json::from_str(saved)?;
+                    // After a reset, main chooses an upload on its first write.
+                    prior.verify(source, if prior.first == 0 { "" } else { &old.upload })?;
+                    if prior.receipt.done
+                        || old.receipt.cursor.offset < prior.receipt.cursor.offset
+                        || usize::from(old.first) + old.receipt.next_etags.len()
+                            <= usize::from(prior.first) + prior.receipt.next_etags.len()
+                    {
+                        return Err(error("rollback checkpoint did not advance"));
+                    }
+                    // Main replays the cached open file. Keep its upload and restore
+                    // the verified boundary before overwriting any later parts.
+                    if let Some(open) = open.filter(|_| !old.receipt.done) {
+                        if old.upload != open.upload || open.next != old.first {
+                            return Err(error("rollback checkpoint out of order"));
+                        }
+                        let next = usize::from(prior.first) + 1 + prior.receipt.next_etags.len();
+                        if next == usize::from(open.next) || prior.first == open.next {
+                            self.rewind(context, scope, &old.upload, &prior).await?;
+                            return Ok(StoredCheckpoint::Current(prior));
+                        }
+                    }
+                }
+                if old.receipt.done || open.is_some() {
+                    return Ok(StoredCheckpoint::Legacy(old));
+                }
+                // Part zero precedes part one for both readers. Retire the cursor
+                // durably before stage_object can abort the legacy upload.
+                let mut reset = DownloadCheckpoint {
+                    upload: "".into(),
+                    first: 0,
+                    receipt: std::borrow::Cow::Owned(PartReceipt::default()),
+                    tail: None,
+                    checksum: [0; 32],
+                };
+                reset.checksum = reset.checksum(source)?;
+                self.rewind(context, scope, &old.upload, &reset).await?;
+                return Ok(StoredCheckpoint::Current(reset));
+            }
+        }
+        Ok(StoredCheckpoint::Current(serde_json::from_str(json)?))
+    }
+
+    async fn rewind(
+        &self,
+        context: &Phase<'_>,
+        scope: &str,
+        upload: &str,
+        checkpoint: &DownloadCheckpoint<'_>,
+    ) -> Result<()> {
+        let update = context.db.sql(
+            "UPDATE job_file_progress SET done_bytes = ?1, download_checkpoint = ?2,
+               checkpoint_version = 1, rollback_checkpoint = NULL
+             WHERE job_id = ?3 AND file_id = ?4 AND attempt = ?5 AND download_checkpoint = ?6
+               AND attempt = (SELECT attempt FROM jobs WHERE id = ?3 AND running = 1)
+               AND EXISTS (SELECT 1 FROM staging_uploads
+                           WHERE job_id = ?3 AND object_key = ?7 AND upload_id = ?8)",
+            &[
+                (checkpoint.receipt.cursor.received as f64).into(),
+                serde_json::to_string(checkpoint)?.into(),
+                context.id.into(),
+                (self.file_id as u32).into(),
+                context.attempt().into(),
+                self.download_checkpoint.as_str().into(),
+                download_key(scope).into(),
+                upload.into(),
+            ],
+        )?;
+        let result = update.run().await?;
+        if result.meta()?.and_then(|meta| meta.changes) != Some(1) {
+            return Err(error("legacy download checkpoint changed"));
+        }
+        Ok(())
+    }
+}
+
+fn tail_key(scope: &str, part: u16) -> String {
+    format!("_staging/{scope}/tail-{}", part % 2)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -164,8 +316,6 @@ struct OpenFile {
     index: usize,
     upload: String,
     cursor: download::Cursor,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    digest: Option<checks::DigestCheckpoint>,
     parts: Vec<(u16, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<Vec<u32>>,
@@ -179,8 +329,6 @@ struct StepRequest {
     stop_after: BTreeSet<usize>,
     parts: u16,
     damage_check: Option<u64>,
-    /// Missing articles the job may still tolerate. Past it the step stops before committing
-    /// or signalling another file, so nothing is published from a job that has failed.
     missing_allowance: usize,
     #[serde(default)]
     share: u32,
@@ -222,6 +370,7 @@ fn join_lanes(receipts: Vec<StepReceipt>) -> StepReceipt {
         joined.committed.extend(receipt.committed);
         if unfinished {
             joined.open = receipt.open;
+            joined.restart = receipt.restart;
             break;
         }
     }
@@ -241,6 +390,8 @@ struct StepReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open: Option<OpenFile>,
     missing: usize,
+    #[serde(default)]
+    restart: bool,
     #[serde(default)]
     damaged: bool,
 }
@@ -293,7 +444,6 @@ struct FilePlan {
     early_recovery: bool,
     #[serde(default)]
     output_planning: bool,
-    /// Old ingest checkpoints keep the original publication step names.
     #[serde(default)]
     inline_r2_publication: bool,
     #[serde(default)]
@@ -310,10 +460,8 @@ struct FilePlan {
     overlap_rar5: bool,
     #[serde(default)]
     check_multi_archive_paths: bool,
-    /// Old file plans replay the standalone publication checkpoint even when it is empty.
     #[serde(default)]
     skip_empty_standalone: bool,
-    /// Old file plans replay the original per-window preflight checkpoints.
     #[serde(default)]
     pack_preflight: bool,
 }
@@ -488,7 +636,7 @@ impl Phase<'_> {
         Ok(volumes)
     }
 
-    async fn index(&self) -> Result<Rc<NzbDocument>> {
+    async fn index(&self) -> Result<(Rc<NzbDocument>, String)> {
         let mut waits = 0;
         loop {
             let index = staging::load_index_cached(
@@ -635,7 +783,7 @@ impl Pipeline {
 
     async fn ingest(&self) -> Result<Option<Vec<FilePlan>>> {
         self.phase("Reading NZB", async |context| {
-            let index = context.index().await?;
+            let (index, _) = context.index().await?;
             if index.files().len() > MAX_FILES {
                 return Err(error("NZB contains too many files"));
             }
@@ -682,7 +830,7 @@ impl Pipeline {
         allowed_missing: usize,
     ) -> Result<Option<usize>> {
         self.phase("Checking article availability", async |context| {
-            let index = context.index().await?;
+            let (index, _) = context.index().await?;
             let settings = context.settings()?;
             let mut missing = 0;
             for &(number, start) in windows {
@@ -714,7 +862,7 @@ impl Pipeline {
     ) -> Result<Option<StepReceipt>> {
         self.phase("Downloading", async |context| {
             let budget = u64::from(request.parts) * nzb_storage::PART_SIZE as u64;
-            let nzb = context.index().await?;
+            let (nzb, etag) = context.index().await?;
             let settings = context.settings()?;
             let mut used = 0u64;
             let mut damaged = 0u64;
@@ -730,45 +878,47 @@ impl Pipeline {
                     break;
                 }
                 let scope = format!("{}-d{index}", self.id);
-                let stored = checkpoints
-                    .iter()
-                    .position(|(number, _)| *number == index)
-                    .map(|at| checkpoints.swap_remove(at).1)
-                    .unwrap_or_default();
-                if open.as_ref().is_none_or(|file| file.index != index) {
-                    if let Some((artifact, received)) =
-                        self.adopt_committed(context, &scope, &stored).await?
-                    {
-                        ready.commit(index, &artifact);
-                        receipt.committed.push(Committed {
-                            index,
-                            received,
-                            artifact,
-                        });
-                        if request.stop_after.contains(&index) {
-                            break;
-                        }
-                        continue;
+                let file_id = context.file_id(index);
+                // At most MAX_FILES_PER_STEP rows. Reuse D1's vector as we consume them.
+                let stored = match checkpoints.iter().position(|row| row.file_id == file_id) {
+                    Some(position) => {
+                        let row = checkpoints.swap_remove(position);
+                        let file = nzb
+                            .files()
+                            .get(index)
+                            .ok_or_else(|| error("missing indexed file"))?;
+                        Some(
+                            row.resume(context, open.as_ref(), file, &scope, &etag)
+                                .await?,
+                        )
                     }
+                    None => None,
+                };
+                if open.is_some()
+                    && matches!(&stored, Some(StoredCheckpoint::Legacy(old)) if !old.receipt.done)
+                {
+                    receipt.restart = true;
+                    return Ok(receipt);
                 }
-                let stored = stored.checkpoint;
                 let mut file = match open.take() {
                     Some(file) if file.index == index => file,
                     Some(_) => return Err(error("download step resumed out of order")),
                     None => OpenFile {
                         index,
                         upload: match &stored {
-                            Some(stored) if stored.first == 1 => stored.upload.to_string(),
+                            Some(StoredCheckpoint::Current(c)) if c.first == 1 => {
+                                c.upload.to_string()
+                            }
+                            Some(StoredCheckpoint::Legacy(c)) if c.receipt.done => c.upload.clone(),
                             _ => String::new(),
                         },
                         cursor: download::Cursor::default(),
-                        digest: None,
                         parts: Vec::new(),
                         crcs: Some(Vec::new()),
                         next: 1,
                     },
                 };
-                let start = file.cursor.clone();
+                let start = &file.cursor;
                 let allowed = if used == 0 {
                     u64::from(request.parts)
                 } else {
@@ -778,11 +928,11 @@ impl Pipeline {
                 let part = self
                     .download_range(
                         context,
-                        (&nzb, &settings),
+                        (&nzb, &settings, &etag),
                         index,
                         file.next..end,
                         (&scope, &mut file.upload),
-                        (file.cursor.clone(), prior, file.digest.clone()),
+                        prior,
                         (
                             concurrent,
                             download_only,
@@ -809,7 +959,6 @@ impl Pipeline {
                     crcs
                 });
                 file.cursor = part.cursor;
-                file.digest = part.digest;
                 if receipt.missing > request.missing_allowance {
                     return Ok(receipt);
                 }
@@ -831,7 +980,7 @@ impl Pipeline {
                         &nzb,
                         index,
                         scope,
-                        (&file, part.single_put),
+                        (&file, part.single_put, part.digest),
                         prior + bytes,
                     )
                     .await?;
@@ -863,84 +1012,20 @@ impl Pipeline {
         &self,
         context: &Phase<'_>,
         numbers: impl Iterator<Item = usize>,
-    ) -> Result<Vec<(usize, StoredFile)>> {
-        #[derive(Deserialize)]
-        struct Row {
-            file_id: usize,
-            download_checkpoint: Option<String>,
-            name: Option<String>,
-            complete: Option<u8>,
-            done_bytes: Option<u64>,
-        }
-        let numbers: Vec<usize> = numbers.collect();
-        if numbers.is_empty() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Vec<CheckpointRow>> {
         let ids = numbers
-            .iter()
-            .map(|&number| context.file_id(number).to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let rows = context.db.sql(
+            .map(|number| context.file_id(number))
+            .collect::<Vec<_>>();
+        context.db.sql(
             "SELECT job_file_progress.file_id, job_file_progress.download_checkpoint,
-               job_file_progress.name, job_file_progress.complete, job_file_progress.done_bytes
+                    job_file_progress.rollback_checkpoint, job_file_progress.checkpoint_version,
+                    job_file_progress.done_bytes,
+                    job_file_progress.bytes, job_file_progress.posted_at
              FROM job_file_progress
              JOIN jobs ON jobs.id = job_file_progress.job_id AND jobs.attempt = job_file_progress.attempt
              WHERE job_id = ?1 AND file_id IN (SELECT value FROM json_each(?2))",
-            &[self.id.as_str().into(), format!("[{ids}]").as_str().into()],
-        )?.all().await?.results::<Row>()?;
-        let mut stored = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(&number) = numbers.iter().find(|&&n| context.file_id(n) == row.file_id) else {
-                continue;
-            };
-            stored.push((
-                number,
-                StoredFile {
-                    checkpoint: row
-                        .download_checkpoint
-                        .as_deref()
-                        .map(serde_json::from_str::<DownloadCheckpoint<'_>>)
-                        .transpose()?
-                        .map(DownloadCheckpoint::into_owned),
-                    committed: row.complete.map(|complete| Adopted {
-                        name: row.name.unwrap_or_default(),
-                        complete: complete == 1,
-                        received: row.done_bytes.unwrap_or_default(),
-                    }),
-                },
-            ));
-        }
-        Ok(stored)
-    }
-
-    /// A file committed by an earlier pipeline version, which cleared its checkpoint at commit.
-    /// Its staged object is adopted instead of opening a second upload for it.
-    async fn adopt_committed(
-        &self,
-        context: &Phase<'_>,
-        scope: &str,
-        stored: &StoredFile,
-    ) -> Result<Option<(Artifact, u64)>> {
-        let (None, Some(adopted)) = (&stored.checkpoint, &stored.committed) else {
-            return Ok(None);
-        };
-        let Some(object) = context.store.0.head(download_key(scope)).await? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            Artifact {
-                scope: scope.into(),
-                key: "file".into(),
-                name: adopted.name.clone(),
-                bytes: object.size(),
-                complete: adopted.complete,
-                digest: None,
-                crcs: None,
-                landed_ms: Some(object.uploaded().as_millis()),
-            },
-            adopted.received,
-        )))
+            &[self.id.as_str().into(), serde_json::to_string(&ids)?.into()],
+        )?.all().await?.results::<CheckpointRow>()
     }
 
     async fn open_upload(&self, context: &Phase<'_>, scope: &str) -> Result<String> {
@@ -955,8 +1040,6 @@ impl Pipeline {
         context.begin_tracked_upload(&key).await
     }
 
-    /// Journals a staged object written without a multipart upload. An upload an earlier
-    /// attempt opened for the key is aborted first, so the row records the object alone.
     async fn stage_object(&self, context: &Phase<'_>, key: &str) -> Result<()> {
         let journal = context.journal();
         let Some(upload) = journal.stage(key).await.map_err(storage_error)? else {
@@ -970,17 +1053,20 @@ impl Pipeline {
         journal.track(key, None).await.map_err(storage_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the job, part range, upload and checkpoint are independent"
+    )]
     async fn download_range(
         &self,
         context: &Phase<'_>,
-        (index, settings): (&NzbDocument, &config::Settings),
+        (index, settings, index_etag): (&NzbDocument, &config::Settings, &str),
         number: usize,
         parts: std::ops::Range<u16>,
         multipart: (&str, &mut String),
-        (cursor, prior, digest): (download::Cursor, u64, Option<checks::DigestCheckpoint>),
+        prior: u64,
         (concurrent, download_only, share, lane, local_provider): (bool, bool, u32, u32, bool),
-        stored: Option<DownloadCheckpoint<'static>>,
+        stored: Option<StoredCheckpoint>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
         let file = index
@@ -988,28 +1074,63 @@ impl Pipeline {
             .get(number)
             .ok_or_else(|| error("missing indexed file"))?;
         let file_id = context.file_id(number);
-        let stored =
-            stored.filter(|stored| stored.upload == upload.as_str() && stored.first == parts.start);
-        let (mut part, mut receipt) = if let Some(stored) = stored {
-            let part = parts.start + 1 + stored.receipt.next_etags.len() as u16;
-            if part >= parts.end || stored.receipt.done {
-                return Ok(stored.receipt.into_owned());
-            }
-            (part, stored.receipt.into_owned())
-        } else {
-            (
-                parts.start,
-                PartReceipt {
-                    cursor,
-                    etag: None,
-                    next_etags: Vec::new(),
-                    done: false,
-                    digest,
-                    crcs: Some(Vec::new()),
-                    single_put: None,
-                },
-            )
+        let source = (scope, context.attempt(), file_id, index_etag);
+        let mut part = parts.start;
+        let mut receipt = PartReceipt {
+            crcs: Some(Vec::new()),
+            ..PartReceipt::default()
         };
+        let mut tail = None;
+        if let Some(StoredCheckpoint::Legacy(old)) = stored {
+            if old.receipt.done {
+                if old.first != part || old.upload != *upload {
+                    return Err(error("legacy download checkpoint out of order"));
+                }
+                return Ok(PartReceipt {
+                    digest: None,
+                    crcs: None,
+                    single_put: None,
+                    ..old.receipt
+                });
+            }
+        } else if let Some(StoredCheckpoint::Current(stored)) = stored {
+            stored.verify(source, upload)?;
+            let next = stored.first + 1 + stored.receipt.next_etags.len() as u16;
+            if stored.first == parts.start {
+                part = next;
+                receipt = stored.receipt.into_owned();
+                if part >= parts.end || receipt.done {
+                    return Ok(receipt);
+                }
+            } else if next == parts.start && !stored.receipt.done {
+                let previous = stored.receipt.into_owned();
+                receipt.cursor = previous.cursor;
+                receipt.digest = previous.digest;
+            } else {
+                return Err(error("download checkpoint out of order"));
+            }
+            if let Some(expected) = stored.tail {
+                let object = context
+                    .store
+                    .0
+                    .get(tail_key(scope, part - 1))
+                    .execute()
+                    .await?
+                    .filter(|object| object.size() <= download::ARTICLE_BYTES as u64)
+                    .ok_or_else(|| error("missing article tail"))?;
+                let bytes = object
+                    .body()
+                    .ok_or_else(|| error("missing article tail"))?
+                    .bytes()
+                    .await?;
+                if Sha256::digest(&bytes).as_slice() != expected {
+                    return Err(error("invalid article tail"));
+                }
+                tail = Some(bytes);
+            }
+        } else if part != 1 {
+            return Err(error("missing download checkpoint"));
+        }
         let mut download = download::FileStream::new(
             &self.env,
             context,
@@ -1018,6 +1139,7 @@ impl Pipeline {
             (receipt.cursor.clone(), prior, receipt.digest.clone()),
             (concurrent, share, lane, local_provider),
         )?;
+        download.restore_tail(tail)?;
         let name: String = subject_filename(&file.subject)
             .unwrap_or(&file.subject)
             .chars()
@@ -1034,8 +1156,6 @@ impl Pipeline {
         if part >= parts.end {
             return Ok(receipt);
         }
-        // Legacy receipts never gain a partial list of CRCs on resume, so their parts hash
-        // nothing.
         let tracked = receipt.crcs.is_some();
         let first = download.part(more_parts(part), tracked);
         let mut fetched = Some(if upload.is_empty() && part == 1 {
@@ -1053,14 +1173,12 @@ impl Pipeline {
             let last =
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
             let crc = crc.receipt(!cursor.partial);
+            let tail = download.tail().filter(|_| !done).map(<[u8]>::to_vec);
             let commit = async {
                 let etag = if upload.is_empty() && part == 1 && done {
                     if context.cancel.is_cancelled() {
                         return Err(storage_error(nzb_storage::StorageError::Cancelled));
                     }
-                    // A file that ends in its first part is staged with one put, even when
-                    // empty, so the object always matches this attempt's checkpoint. It needs
-                    // no multipart upload, so none is opened before its articles arrive.
                     let body = if damaged { Vec::new() } else { body };
                     let bytes = body.len() as u64;
                     let object = context.store.put(&key, body).await.map_err(storage_error)?;
@@ -1103,11 +1221,26 @@ impl Pipeline {
                     done_bytes: receipt.cursor.received,
                     complete: damaged.then_some(0),
                 };
-                let journal = serde_json::to_string(&DownloadCheckpoint {
+                let tail = if let Some(bytes) = tail {
+                    let digest = Sha256::digest(&bytes).into();
+                    context
+                        .store
+                        .put(&tail_key(scope, part), bytes)
+                        .await
+                        .map_err(storage_error)?;
+                    Some(digest)
+                } else {
+                    None
+                };
+                let mut checkpoint = DownloadCheckpoint {
                     upload: upload.as_str().into(),
                     first: parts.start,
                     receipt: std::borrow::Cow::Borrowed(&receipt),
-                })?;
+                    tail,
+                    checksum: [0; 32],
+                };
+                checkpoint.checksum = checkpoint.checksum(source)?;
+                let journal = serde_json::to_string(&checkpoint)?;
                 context
                     .db
                     .file_progress(
@@ -1145,7 +1278,11 @@ impl Pipeline {
         index: &NzbDocument,
         number: usize,
         scope: String,
-        (file, single_put): (&OpenFile, Option<StagedGeneration>),
+        (file, single_put, digest): (
+            &OpenFile,
+            Option<StagedGeneration>,
+            Option<checks::DigestCheckpoint>,
+        ),
         progress: u64,
     ) -> Result<Artifact> {
         let cursor = &file.cursor;
@@ -1166,8 +1303,6 @@ impl Pipeline {
                         landed = Some(object.uploaded().as_millis());
                     }
                     Some(_) => return Err(error("staged file size does not match its checkpoint")),
-                    // A single put always leaves an object, even for an empty file, so a
-                    // missing object with checkpointed bytes cannot be committed as complete.
                     None if cursor.offset != 0 => return Err(error("staged file is missing")),
                     None => {
                         self.stage_object(context, &key).await?;
@@ -1198,9 +1333,6 @@ impl Pipeline {
                     etag: etag.clone(),
                 })
                 .collect::<Vec<_>>();
-            // Completing first replaces any object an earlier attempt's single put left at the
-            // key, even one of the same size. Only an upload this job already completed fails,
-            // and its object must then match the checkpoint.
             generation = context
                 .store
                 .complete_if_open(&key, &file.upload, &parts)
@@ -1245,9 +1377,7 @@ impl Pipeline {
             name,
             bytes: cursor.offset,
             complete,
-            digest: file
-                .digest
-                .clone()
+            digest: digest
                 .filter(|_| complete)
                 .map(checks::DigestCheckpoint::finish),
             crcs: generation
@@ -1324,7 +1454,7 @@ impl Pipeline {
             };
 
             if !remaining.is_empty() {
-                let index = context.index().await?;
+                let (index, _) = context.index().await?;
                 let settings = context.settings()?;
                 for &number in remaining {
                     let file = &index.files()[number];
@@ -1369,8 +1499,6 @@ impl Pipeline {
             )
             .await
             .map_err(storage_error)?;
-            // Each probe also keeps the MD5 of the first 16 KiB, which matches
-            // obfuscated files to PAR2 names without reading them again.
             let probes: Vec<_> = futures_util::stream::iter(&downloads)
                 .map(async |artifact| {
                     if artifact.bytes == 0 {
@@ -1397,8 +1525,6 @@ impl Pipeline {
                     Some(((artifact.scope.clone(), artifact.key.clone()), *digest))
                 })
                 .collect();
-            // Downloads are written once. Repair outputs reuse keys across
-            // passes, so only download results carry to the next pass.
             let downloaded: BTreeSet<String> = probes
                 .iter()
                 .flatten()
@@ -1598,7 +1724,6 @@ impl Pipeline {
             }
 
             if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
-                // An unverified index could hide an entire missing file or set.
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: Some(unverified.clone()),
@@ -1719,7 +1844,7 @@ impl Pipeline {
                 {
                     return Ok(false);
                 }
-                let index = context.index().await?;
+                let (index, _) = context.index().await?;
                 let settings = context.settings()?;
                 let password = context.db.archive_password(&self.env, &self.id).await?;
                 let mut seen = BTreeSet::new();
@@ -2410,9 +2535,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         return Ok(cancelled);
     }
 
-    // At pp=1, the staged objects a PAR2 set verified: an archive whose volumes are all
-    // verified skips the archive check. Objects, not names, as a retained index may share
-    // a name with a download.
     let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
@@ -2640,16 +2762,13 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         });
         singles.extend(disabled);
     }
-    // At pp=1 a group PAR2 verified throughout is published as files, as when PAR2 covers
-    // the whole job; a group with any other volume is checked. This follows opaque RAR
-    // grouping, which may join a verified volume to unverified ones.
     if !covered.is_empty() {
         archives.retain(|archive| {
-            let checked = !all_covered(&covered, &archive.volumes);
-            if !checked {
+            let needs_check = !all_covered(&covered, &archive.volumes);
+            if !needs_check {
                 singles.extend(archive.volumes.iter().cloned());
             }
-            checked
+            needs_check
         });
     }
     if pp == 2 || verify_only {
@@ -2769,8 +2888,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                         .any(|archive| same_archive(archive, &early.archive))
                 }))
     {
-        // Early publication stopped part way, or the verified download no longer matches what
-        // was published early: withdraw it all and publish through the regular path.
         if withdraw_early(&pipeline, workflow).await?.is_none() {
             return Ok(cancelled);
         }
@@ -2999,8 +3116,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
     }
-    // The archive step can claim the destination itself. Preparation still saves the empty
-    // manifest so an older deployment can resume this Workflow after a rollback.
     let skip_empty_standalone = output_planning
         && sizes.first().is_some_and(|file| file.skip_empty_standalone)
         && matches!(settings.destination, config::Destination::R2)
@@ -3155,8 +3270,6 @@ fn prepared_outcome(
     }))
 }
 
-/// An early publication stands only for the identical archive: same prefix, format and staged
-/// volumes in order. A repaired or regrouped archive differs.
 fn same_archive(left: &Archive, right: &Archive) -> bool {
     left == right
 }
@@ -3194,8 +3307,6 @@ async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<
     Err(error("early publication could not be withdrawn"))
 }
 
-/// Early publication needs a job whose files are all PAR2 files or volumes of planned
-/// archives, so the verified file set cannot add standalone files or regroup volumes.
 fn early_publication(
     sizes: &[FilePlan],
     plans: &[direct::PlannedArchive],
@@ -3300,6 +3411,7 @@ async fn download_batch(
     });
     let mut position = 0;
     let mut open: Option<OpenFile> = None;
+    let mut restarting = None;
     while position < order.len() {
         if state.steps >= MAX_DOWNLOAD_STEPS {
             return Err(error("NZB exceeds the workflow step budget"));
@@ -3340,9 +3452,12 @@ async fn download_batch(
         } else {
             1
         };
-        // Low limits and scheduled pauses can extend the wall time of a multipart step. The
-        // name is the same with lanes, so an instance started before them replays its steps.
-        let name = format!("download from file {first} part {part}");
+        let retry = if restarting == Some(first) {
+            " restarted"
+        } else {
+            ""
+        };
+        let name = format!("download from file {first}{retry} part {part}");
         let lane_requests = (lanes > 1).then(|| {
             let files = if proof_slots.is_some() {
                 request.files.len()
@@ -3400,6 +3515,15 @@ async fn download_batch(
             return Ok(false);
         };
         state.steps += 1;
+        if receipt.restart {
+            let previous = request.open.ok_or_else(|| error("missing open download"))?;
+            completion.missing = completion
+                .missing
+                .checked_sub(previous.cursor.missing_articles)
+                .ok_or_else(|| error("invalid open download progress"))?;
+            restarting = Some(first);
+            continue;
+        }
         completion
             .record(receipt.missing)
             .map_err(|err| crate::runtime::checkpoint_failure(&name, err))?;
@@ -3524,8 +3648,6 @@ impl Pipeline {
             let (namespace, results, advance) = (&namespace, &results, &advance);
             async move {
                 let result = async {
-                    // A retry reaches the same object and waits for any earlier attempt on
-                    // that file. Proof files use their fixed slot in the full download order.
                     let file = request.files.first().map_or(position, |file| file.0);
                     let name = match proof_slots {
                         Some((host, _)) => format!("provider/{host}/{slot}"),
@@ -3631,7 +3753,6 @@ enum LaneReply {
 #[worker::durable_object]
 pub struct DownloadLane {
     env: Env,
-    /// One download at a time per file, so a retry never writes beside a stale attempt.
     busy: futures_util::lock::Mutex<()>,
 }
 

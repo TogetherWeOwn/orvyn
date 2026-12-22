@@ -6,13 +6,14 @@ use futures_util::future::{select, Either};
 use nzb_core::observability::{Observation, Reference};
 use serde_json::Value;
 use worker::{
-    wasm_bindgen::JsValue, AnalyticsEngineDataPointBuilder, Delay, Env, Response, Result,
+    wasm_bindgen::JsValue, AnalyticsEngineDataPointBuilder, D1PreparedStatement, Delay, Env,
+    Response, Result,
 };
 
 use crate::{analytics::METRICS, db::Db, meter::Meter};
 pub use report::route_label;
 use report::{
-    group, joined_query, receipt, stage, write_budget, JobRow, JoinedRow, StageRow, SCHEMA,
+    group, joined_query, receipt, stage, write_budget, JobRow, JoinedRow, StageRow, FINISH, SCHEMA,
 };
 
 pub async fn record_step(
@@ -89,35 +90,47 @@ pub async fn record_step(
     }
 }
 
-async fn receipts(db: &Db, jobs: &str, args: &[JsValue]) -> Result<Vec<(JobRow, Vec<StageRow>)>> {
-    let rows: Vec<JoinedRow> = db.sql(&joined_query(jobs), args)?.all().await?.results()?;
+/// Runs in the same batch as, and before, the statement that sets `jobs.finished`.
+pub fn record_finish(db: &Db, id: &str, finished_ms: u64) -> Result<D1PreparedStatement> {
+    db.sql(
+        "INSERT OR REPLACE INTO job_stage_receipts (job_id, attempt, stage, first_ms, last_ms)
+         SELECT id, attempt, ?2, ?3, ?3 FROM jobs WHERE id = ?1 AND cleanup = 1 AND finished IS NULL",
+        &[id.into(), FINISH.into(), (finished_ms as f64).into()],
+    )
+}
+
+async fn receipts(db: &Db, filter: &str, args: &[JsValue]) -> Result<Vec<(JobRow, Vec<StageRow>)>> {
+    let rows: Vec<JoinedRow> = db
+        .sql(&joined_query(filter), args)?
+        .all()
+        .await?
+        .results()?;
     Ok(group(rows))
 }
 
 pub async fn show(db: &Db, id: &str) -> Result<Response> {
-    let found = receipts(
-        db,
-        "SELECT * FROM jobs WHERE id = ?1 AND history_removed = 0",
-        &[id.into()],
-    )
-    .await?;
+    let found = receipts(db, "id = ?1 AND history_removed = 0", &[id.into()]).await?;
     let Some((job, stages)) = found.first() else {
         return crate::api::failure("Unknown job", 404);
     };
-    Response::from_json(&receipt(job, stages, job.finished.map(|at| at * 1000)))
+    Response::from_json(&receipt(job, stages))
 }
 
 pub async fn list(db: &Db, since_ms: u64, limit: u32) -> Result<Response> {
     let found = receipts(
         db,
-        "SELECT * FROM jobs WHERE finished IS NOT NULL AND finished >= ?1 AND history_removed = 0
-         ORDER BY finished DESC, sequence DESC LIMIT ?2",
-        &[(since_ms.div_ceil(1000) as f64).into(), limit.into()],
+        "finished >= ?1 AND finished_ms >= ?2 AND history_removed = 0
+         ORDER BY finished DESC, finished_ms DESC, sequence DESC LIMIT ?3",
+        &[
+            ((since_ms / 1000) as f64).into(),
+            (since_ms as f64).into(),
+            limit.into(),
+        ],
     )
     .await?;
     let receipts: Vec<_> = found
         .iter()
-        .map(|(job, stages)| receipt(job, stages, job.finished.map(|at| at * 1000)))
+        .map(|(job, stages)| receipt(job, stages))
         .collect();
     Response::from_json(&serde_json::json!({ "receipts": receipts }))
 }
@@ -177,11 +190,11 @@ pub async fn finished(env: &Env, db: &Db, job: &crate::db::Job, finished_ms: u64
             state: job.state.clone(),
             bytes: job.bytes,
             created: job.created,
-            finished: Some(finished_ms / 1000),
+            finished_ms: Some(finished_ms),
             started_at_ms: job.started_at_ms,
             benchmark_download_bytes: job.benchmark_download_bytes,
         };
-        let receipt = receipt(&row, &stages, Some(finished_ms));
+        let receipt = receipt(&row, &stages);
         let number = |value: &Value| value.as_f64().unwrap_or(0.0);
         let stage = |name: &str, field: &str| number(&receipt["stages"][name][field]);
         AnalyticsEngineDataPointBuilder::new()
