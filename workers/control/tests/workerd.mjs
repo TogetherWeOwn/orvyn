@@ -374,10 +374,13 @@ const subjects = new Map([
 ]);
 
 function index(ids, password = "") {
-  return `<nzb><head>${password}</head>${ids.map((id) => {
-    const part = parts.get(`<${id}>`);
-    const name = subjects.get(id) ?? part?.[0] ?? "beta.bin";
-    return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments><segment bytes="${part?.[1].length ?? 11}" number="1">${id}</segment></segments></file>`;
+  return `<nzb><head>${password}</head>${ids.map((file) => {
+    const articles = [file].flat();
+    const name = subjects.get(articles[0]) ?? parts.get(`<${articles[0]}>`)?.[0] ?? "beta.bin";
+    const segments = articles.map((id, position) => (
+      `<segment bytes="${parts.get(`<${id}>`)?.[1].length ?? 11}" number="${position + 1}">${id}</segment>`
+    )).join("");
+    return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments}</segments></file>`;
   }).join("")}</nzb>`;
 }
 
@@ -5837,6 +5840,27 @@ async function parityNameSmoke(bucket, staging, settings) {
   const shared = await published("PAR2 damaged index with another set's name",
     ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
     [["film.bin", film], ["a.bin", sharedBytes]]);
+  const halves = (article, [name, body]) => [body.subarray(0, 256), body.subarray(256)].map((half, position) => {
+    parts.set(`<${article}-${position}>`, [name, half, position * 256, body.length]);
+    return `${article}-${position}`;
+  });
+  const filmVolume = halves("parity-film-volume", parts.get("<swap-recovery>"));
+  const sharedVolume = halves("parity-shared-volume", ["swap.vol2+2.par2", parts.get("<shared-a-par2>")[1]]);
+  const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
+  parts.set("<parity-note>", note);
+  parts.set("<parity-film>", ["film.bin", film]);
+  const readsBefore = calls.length;
+  for (const volume of [filmVolume, "parity-headless-recovery"]) {
+    await published("PAR2 shared name without an index",
+      ["parity-damaged-film", sharedVolume, volume, "parity-shared-name", "shared-a"],
+      [["film.bin", film], ["a.bin", sharedBytes]]);
+  }
+  const readsBetween = calls.length;
+  await published("PAR2 set beside another file", ["parity-film", "swap-par2", filmVolume, "parity-note"],
+    [["film.bin", film], note]);
+  for (const [start, end, article] of [[readsBefore, readsBetween, sharedVolume[1]], [readsBetween, calls.length, filmVolume[1]]]) {
+    assert.ok(!calls.slice(start, end).some(([id]) => id === `<${article}>`), `${article} belongs to a volume no file needs`);
+  }
   subjects.set("parity-lost", "lost.par2").set("parity-lost-volume", "swap.vol2+2.par2");
   for (const [name, articles] of [
     ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
@@ -5851,9 +5875,6 @@ async function parityNameSmoke(bucket, staging, settings) {
   }
   settings.output.download_all_parity = true;
   await save();
-  const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
-  parts.set("<parity-note>", note);
-  parts.set("<parity-film>", ["film.bin", film]);
   parts.set("<parity-film-sfv>", ["film.sfv", Buffer.from(`film.bin ${crc32(film).toString(16).padStart(8, "0")}\n`)]);
   const zip = ["film.zip", storedZip([["film.bin", film]])];
   parts.set("<parity-film-zip>", zip);
