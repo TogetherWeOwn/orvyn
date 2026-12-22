@@ -52,6 +52,7 @@ const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
 const ACTIVE_SESSION_MS: u64 = 5_000;
 const CAPACITY_WAIT_MS: u64 = 10_000;
+const UNREAD_BATCH_SECONDS: u64 = 30;
 pub(crate) const CAPACITY_POLL_MS: u64 = 20;
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
@@ -515,7 +516,7 @@ pub struct ProviderConnections {
     state: State,
     env: Env,
     connections: ConnectionLimit,
-    in_flight: Rc<Cell<usize>>,
+    in_flight: Slots,
     connection_peaks: RefCell<(String, [usize; config::MAX_SERVERS])>,
     sessions: RefCell<BTreeMap<(String, u16), Weak<CancellationToken>>>,
     idle: RefCell<Vec<IdleSession>>,
@@ -536,7 +537,7 @@ impl DurableObject for ProviderConnections {
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
-            in_flight: Rc::new(Cell::new(0)),
+            in_flight: Slots::new(MAX_WAVE),
             connection_peaks: RefCell::default(),
             sessions: RefCell::default(),
             idle: RefCell::default(),
@@ -631,18 +632,21 @@ impl ProviderConnections {
         };
         let patience = now + CAPACITY_WAIT_MS;
         let mut waited = false;
-        let mut lanes = loop {
+        let (mut lanes, reservation) = loop {
             let lanes = free(&limit);
-            if lanes != 0 && self.in_flight.get() + count <= MAX_WAVE {
-                break lanes;
+            let now = worker::Date::now().as_millis();
+            if lanes != 0 {
+                let claim = self.in_flight.claim(count, Rc::new(Cell::new(u64::MAX)));
+                if self.in_flight.granted(&claim, now) {
+                    break (lanes, claim);
+                }
             }
-            if worker::Date::now().as_millis() >= patience {
+            if now >= patience {
                 return Response::error("Provider is busy", 429);
             }
             waited = true;
             Delay::from(Duration::from_millis(CAPACITY_POLL_MS)).await;
         };
-        let reservation = InFlight::new(self.in_flight.clone(), count);
         let fresh = if waited {
             Some(config::ArticleSettings::current(&self.env, &db).await?)
         } else {
@@ -815,8 +819,10 @@ impl ProviderConnections {
             }
         }
         let mut outcome = combined.outcome();
+        let unread =
+            crate::runtime::poll_interval(&self.env, Duration::from_secs(UNREAD_BATCH_SECONDS));
         if batch.stat || !snapshot.download.direct_decode {
-            let mut response = encode_batch(&combined, output, reservation)?;
+            let mut response = encode_batch(&combined, output, reservation, unread)?;
             response.headers_mut().set(RAW_ARTICLES, "1")?;
             if batch.stat {
                 observability::article_batch_outcome(&self.env, outcome);
@@ -850,7 +856,7 @@ impl ProviderConnections {
         } else {
             record_stats(&db, server, &counters).await;
         }
-        let response = encode_batch(&envelope, decoded, reservation)?;
+        let response = encode_batch(&envelope, decoded, reservation, unread)?;
         observability::article_batch_outcome(&self.env, outcome);
         Ok(response)
     }
@@ -1223,21 +1229,6 @@ impl Cooldown {
     }
 }
 
-struct InFlight(Rc<Cell<usize>>, usize);
-
-impl InFlight {
-    fn new(counts: Rc<Cell<usize>>, count: usize) -> Self {
-        counts.set(counts.get() + count);
-        Self(counts, count)
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - self.1);
-    }
-}
-
 async fn read_articles(
     server: &config::Server,
     ids: &[String],
@@ -1378,10 +1369,13 @@ struct ReadBatch {
     idle: Option<Client>,
 }
 
+/// The runtime neither reads nor cancels the body of a lane that was aborted, so the reservation
+/// lapses unless the lane keeps reading.
 fn encode_batch(
     envelope: &impl Serialize,
     output: Vec<Vec<u8>>,
-    reservation: InFlight,
+    reservation: Rc<Claim>,
+    unread: Duration,
 ) -> Result<Response> {
     let header = serde_json::to_vec(envelope).map_err(|_| error("invalid article metadata"))?;
     if header.len() > MAX_METADATA {
@@ -1390,15 +1384,15 @@ fn encode_batch(
     let mut bytes = Vec::with_capacity(4 + header.len());
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend(header);
+    let keep = move || {
+        reservation.keep_until(worker::Date::now().as_millis() + unread.as_millis() as u64);
+    };
+    keep();
     let frames = std::iter::once(bytes).chain(output);
-    Response::from_stream(stream::unfold(
-        (frames, reservation),
-        |(mut frames, reservation)| async move {
-            frames
-                .next()
-                .map(|frame| (Ok::<_, worker::Error>(frame), (frames, reservation)))
-        },
-    ))
+    Response::from_stream(stream::iter(frames.map(move |frame| {
+        keep();
+        Ok::<_, worker::Error>(frame)
+    })))
 }
 
 struct BatchBody {
