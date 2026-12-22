@@ -37,9 +37,29 @@ pub struct Leases {
 }
 
 impl Leases {
+    /// The ledger as an earlier run of the original object saved its `counts`.
+    pub fn restore(counts: u64) -> Self {
+        let [first, second, third, fourth, ..] = counts.to_le_bytes();
+        Self {
+            held: [first, second, third, fourth].map(|count| (u16::from(count), 0)),
+        }
+    }
+
+    /// The leased connections, one byte for each object.
+    pub fn counts(&self) -> u64 {
+        self.held
+            .iter()
+            .rev()
+            .fold(0, |all, (count, _)| all << 8 | u64::from(*count))
+    }
+
     /// Everything leased out now.
     pub fn total(&self) -> u16 {
         self.held.iter().map(|(count, _)| count).sum()
+    }
+
+    pub fn holds(&self, shard: u8) -> bool {
+        self.shards().iter().any(|(held, _)| *held == shard)
     }
 
     /// The objects that hold a lease now, with the serial `release` needs.
@@ -52,9 +72,9 @@ impl Leases {
     }
 
     /// Grants `shard` up to `wanted` connections of what the provider's `cap` leaves after
-    /// the original object's own sockets and the other leases. The grant replaces the
-    /// shard's previous one.
-    pub fn grant(&mut self, shard: u8, wanted: u16, cap: u8, own: usize) -> u16 {
+    /// the original object's `own` and the other leases. The grant replaces the shard's
+    /// previous one, but the ledger keeps counting the sockets it is still `holding`.
+    pub fn grant(&mut self, shard: u8, wanted: u16, holding: u16, cap: u8, own: usize) -> u16 {
         let total = self.total();
         let Some((count, serial)) = usize::from(shard)
             .checked_sub(1)
@@ -65,9 +85,10 @@ impl Leases {
         let free = u16::from(cap)
             .saturating_sub(u16::try_from(own).unwrap_or(u16::MAX))
             .saturating_sub(total - *count);
-        *count = wanted.min(free);
+        let granted = wanted.min(free);
+        *count = granted.max(holding.min(POOL));
         *serial = serial.wrapping_add(1);
-        *count
+        granted
     }
 
     /// Ends the lease `shard` gave back, unless it was granted another one meanwhile.
@@ -137,36 +158,59 @@ mod tests {
     #[test]
     fn renewals_respect_other_leases_and_the_original_objects_sockets() {
         let mut leases = Leases::default();
-        assert_eq!(leases.grant(1, 2, 4, 1), 2);
-        assert_eq!(leases.grant(2, 2, 4, 1), 1);
-        assert_eq!(leases.grant(3, 1, 4, 1), 0);
-        assert_eq!(leases.grant(1, 2, 4, 1), 2);
+        assert_eq!(leases.grant(1, 2, 0, 4, 1), 2);
+        assert_eq!(leases.grant(2, 2, 0, 4, 1), 1);
+        assert_eq!(leases.grant(3, 1, 0, 4, 1), 0);
+        assert_eq!(leases.grant(1, 2, 0, 4, 1), 2);
         assert_eq!(leases.total(), 3);
     }
 
     #[test]
     fn lowering_the_cap_reclaims_connections_on_renewal() {
         let mut leases = Leases::default();
-        assert_eq!(leases.grant(1, 2, 4, 0), 2);
-        assert_eq!(leases.grant(2, 2, 4, 0), 2);
-        assert_eq!(leases.grant(1, 1, 2, 0), 0);
-        assert_eq!(leases.grant(2, 1, 2, 0), 1);
+        assert_eq!(leases.grant(1, 2, 0, 4, 0), 2);
+        assert_eq!(leases.grant(2, 2, 0, 4, 0), 2);
+        assert_eq!(leases.grant(1, 1, 0, 2, 0), 0);
+        assert_eq!(leases.grant(2, 1, 0, 2, 0), 1);
         assert_eq!(leases.shards(), [(2, 2)]);
+    }
+
+    #[test]
+    fn sockets_a_smaller_grant_leaves_open_stay_counted() {
+        let mut leases = Leases::default();
+        assert_eq!(leases.grant(1, 2, 0, 4, 0), 2);
+        assert_eq!(leases.grant(1, 0, 2, 4, 0), 0);
+        assert_eq!(leases.grant(2, 4, 0, 4, 0), 2);
+        assert_eq!(leases.grant(1, 0, 0, 4, 0), 0);
+        assert_eq!(leases.grant(2, 4, 2, 4, 0), 4);
+    }
+
+    #[test]
+    fn a_restarted_original_object_still_counts_the_leases() {
+        let mut leases = Leases::default();
+        leases.grant(1, 2, 0, 4, 0);
+        leases.grant(2, 1, 0, 4, 0);
+        let mut leases = Leases::restore(leases.counts());
+        assert_eq!(leases.grant(3, 4, 0, 4, 0), 1);
+        for (shard, serial) in leases.shards() {
+            leases.release(shard, serial);
+        }
+        assert_eq!(leases.total(), 0);
     }
 
     #[test]
     fn a_late_release_does_not_end_a_newer_lease() {
         let mut leases = Leases::default();
-        leases.grant(1, 2, 4, 0);
-        leases.grant(3, 2, 4, 0);
+        leases.grant(1, 2, 0, 4, 0);
+        leases.grant(3, 2, 0, 4, 0);
         let held = leases.shards();
         assert_eq!(held, [(1, 1), (3, 1)]);
-        leases.grant(1, 2, 4, 0);
+        leases.grant(1, 2, 0, 4, 0);
         for (shard, serial) in held {
             leases.release(shard, serial);
         }
         assert_eq!(leases.shards(), [(1, 2)]);
-        assert_eq!(leases.grant(2, 4, 4, 0), 2);
+        assert_eq!(leases.grant(2, 4, 0, 4, 0), 2);
     }
 
     #[test]
