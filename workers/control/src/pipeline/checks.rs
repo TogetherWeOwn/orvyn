@@ -243,19 +243,8 @@ impl Pipeline {
                     }
                 };
                 for ((index, key), artifact) in missing.into_iter().zip(repaired) {
-                    files.insert(
-                        names[index].clone(),
-                        Artifact {
-                            scope: target.into(),
-                            key,
-                            name: names[index].clone(),
-                            bytes: artifact.bytes(),
-                            complete: true,
-                            digest: None,
-                            crcs: None,
-                            landed_ms: None,
-                        },
-                    );
+                    let name = names[index].clone();
+                    files.insert(name.clone(), Artifact::staged(target, key, name, &artifact));
                 }
             }
             context
@@ -543,6 +532,7 @@ pub(super) async fn volumes_match_parity(
                     complete: false,
                     digest: None,
                     crcs: None,
+                    etag: None,
                     landed_ms: None,
                 })
                 .collect(),

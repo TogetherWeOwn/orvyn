@@ -60,14 +60,16 @@ pub trait MultipartStore {
         let etag = self.upload_part(key, upload_id, number, &bytes).await;
         (Some(bytes), etag)
     }
-    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()>;
+    /// Returns the ETag of the finished object.
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String>;
     async fn abort(&self, key: &str, upload_id: &str) -> Result<()>;
     async fn put_empty(&self, key: &str) -> Result<()>;
 }
 
 #[allow(async_fn_in_trait, reason = "Worker storage futures are isolate-local")]
 pub trait StagingStore: MultipartStore {
-    async fn read(&self, key: &str) -> Result<ByteStream<'_>>;
+    /// The object's ETag and body, from one request.
+    async fn read(&self, key: &str) -> Result<(String, ByteStream<'_>)>;
 
     /// Deleting an absent key must succeed.
     async fn delete(&self, key: &str) -> Result<()>;
@@ -89,7 +91,7 @@ pub(crate) async fn transfer(
     expected_bytes: Option<u64>,
     cancel: &CancellationToken,
     window: TransferWindow,
-) -> Result<u64> {
+) -> Result<(u64, Option<String>)> {
     let mut input = pin!(input);
     let mut uploads = FuturesUnordered::new();
     let mut available = Vec::new();
@@ -185,15 +187,16 @@ pub(crate) async fn transfer(
     }
     result?;
     check_cancel(cancel)?;
-    if parts.is_empty() {
+    let etag = if parts.is_empty() {
         store.abort(key, upload_id).await?;
         check_cancel(cancel)?;
         store.put_empty(key).await?;
+        None
     } else {
         parts.sort_unstable_by_key(|part| part.number);
-        store.complete(key, upload_id, &parts).await?;
-    }
-    Ok(total_bytes)
+        Some(store.complete(key, upload_id, &parts).await?)
+    };
+    Ok((total_bytes, etag))
 }
 
 fn recycle(available: &mut Vec<Vec<u8>>, bytes: Option<Vec<u8>>) {

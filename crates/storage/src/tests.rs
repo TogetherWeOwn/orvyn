@@ -46,6 +46,10 @@ struct StoreState {
     fail_complete_response: bool,
 }
 
+fn etag(object: &[u8]) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(object))
+}
+
 impl MultipartStore for MockStore {
     async fn begin(&self, key: &str) -> Result<String> {
         let mut state = self.state.borrow_mut();
@@ -88,7 +92,7 @@ impl MultipartStore for MockStore {
         (None, Ok(format!("etag-{number}")))
     }
 
-    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String> {
         let mut state = self.state.borrow_mut();
         let chunks = state.uploads.remove(upload_id).unwrap();
         assert_eq!(chunks.len(), parts.len());
@@ -96,12 +100,14 @@ impl MultipartStore for MockStore {
             assert_eq!(usize::from(part.number), index + 1);
             assert_eq!(part.etag, format!("etag-{}", index + 1));
         }
-        state.files.insert(key.into(), chunks.concat());
+        let object = chunks.concat();
+        let etag = etag(&object);
+        state.files.insert(key.into(), object);
         state.calls.push(Call::Complete);
         if state.fail_complete_response {
             return Err(failure("complete response lost"));
         }
-        Ok(())
+        Ok(etag)
     }
 
     async fn abort(&self, key: &str, upload_id: &str) -> Result<()> {
@@ -123,24 +129,26 @@ impl MultipartStore for MockStore {
 }
 
 impl StagingStore for MockStore {
-    async fn read(&self, key: &str) -> Result<ByteStream<'_>> {
+    async fn read(&self, key: &str) -> Result<(String, ByteStream<'_>)> {
         let key = key.to_owned();
-        if !self.state.borrow().files.contains_key(&key) {
-            return Err(StorageError::MissingObject);
-        }
-        Ok(Box::pin(stream::unfold(
-            (key, 0),
-            move |(key, offset)| async move {
-                let state = self.state.borrow();
-                let file = state.files.get(&key).unwrap();
-                if offset == file.len() {
-                    None
-                } else {
-                    let end = (offset + 127 * 1024).min(file.len());
-                    Some((Ok(file[offset..end].to_vec()), (key, end)))
-                }
-            },
-        )))
+        let etag = etag(
+            self.state
+                .borrow()
+                .files
+                .get(&key)
+                .ok_or(StorageError::MissingObject)?,
+        );
+        let body = stream::unfold((key, 0), move |(key, offset)| async move {
+            let state = self.state.borrow();
+            let file = state.files.get(&key).unwrap();
+            if offset == file.len() {
+                None
+            } else {
+                let end = (offset + 127 * 1024).min(file.len());
+                Some((Ok(file[offset..end].to_vec()), (key, end)))
+            }
+        });
+        Ok((etag, Box::pin(body)))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -836,6 +844,37 @@ fn publishes_empty_objects_and_rejects_reserved_final_keys() {
 }
 
 #[test]
+fn publishes_a_staged_object_only_while_it_is_unchanged() {
+    let store = MockStore::default();
+    let destination: Destination<'_, MockStore, MockStore> = Destination::R2(&store);
+    let journal = Journal::default();
+    let cancel = CancellationToken::new();
+    let mut job = block_on(StagingJob::resume(&store, &journal, "job", &cancel)).unwrap();
+    let staged = block_on(job.stage("file", stream::iter([Ok(vec![1, 2, 3])]))).unwrap();
+    let scopes = block_on(StagedScopes::load(&journal, [("job", "file")])).unwrap();
+    let resumed = scopes.artifact("job", "file", 3).unwrap().unwrap();
+    let resumed = resumed.with_etag(staged.etag().map(str::to_owned));
+    let set = |bytes: [u8; 3]| {
+        let mut state = store.state.borrow_mut();
+        state.files.insert(staged.key().to_owned(), bytes.into());
+    };
+
+    set([1, 2, 4]);
+    for artifact in [&staged, &resumed] {
+        assert!(matches!(
+            block_on(job.publish(artifact, "files/file", &destination)),
+            Err(StorageError::ChangedObject)
+        ));
+    }
+    assert!(!store.state.borrow().files.contains_key("files/file"));
+    assert!(store.state.borrow().uploads.is_empty());
+
+    set([1, 2, 3]);
+    block_on(job.publish(&resumed, "files/file", &destination)).unwrap();
+    assert_eq!(store.state.borrow().files["files/file"], [1, 2, 3]);
+}
+
+#[test]
 fn interrupted_publication_keeps_the_upload_id_for_cleanup() {
     let staging = MockStore::default();
     let final_store = MockStore::default();
@@ -1047,7 +1086,7 @@ impl MultipartStore for Lending<'_> {
         self.0.upload_part(key, upload_id, number, bytes).await
     }
 
-    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String> {
         self.0.complete(key, upload_id, parts).await
     }
 
@@ -1067,7 +1106,7 @@ fn borrowing_stores_get_reused_part_buffers_back() {
     let lending = Lending(&store);
     let cancel = CancellationToken::new();
     let chunks = (0..7u8).map(|number| Ok(vec![number; 40]));
-    let bytes = block_on(async {
+    let (bytes, _) = block_on(async {
         let upload_id = lending.begin("out").await?;
         crate::multipart::transfer(
             &lending,

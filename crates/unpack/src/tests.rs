@@ -1891,6 +1891,44 @@ mod output_capacity {
     }
 
     #[test]
+    fn refuses_a_tar_volume_that_changed_after_it_was_staged() {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let destination = Destination::<_, support::Memory>::R2(&storage);
+        let extracted = futures_executor::block_on(run_job(
+            &storage,
+            &storage,
+            "changed",
+            &cancel,
+            async |job| {
+                let mut archive = tar_archive();
+                let volume = job
+                    .stage("archive", stream::iter([Ok(archive.clone())]))
+                    .await?;
+                archive[BLOCK] ^= 1;
+                storage.put(volume.key(), archive);
+                let volumes = [&volume];
+                Ok(extract(
+                    &storage,
+                    job,
+                    &volumes,
+                    &destination,
+                    "out",
+                    |_| None,
+                    &cancel,
+                )
+                .await)
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            extracted,
+            Err(Error::Storage(StorageError::ChangedObject))
+        ));
+        assert!(storage.get("out/member-0").is_none());
+    }
+
+    #[test]
     fn zip_members_request_buffers_no_larger_than_their_size() {
         check_small_members(Format::Zip, &zip_archive());
     }

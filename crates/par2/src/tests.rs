@@ -177,7 +177,7 @@ impl nzb_storage::MultipartStore for CountingRanges<'_> {
         key: &str,
         upload_id: &str,
         parts: &[nzb_storage::Part],
-    ) -> nzb_storage::Result<()> {
+    ) -> nzb_storage::Result<String> {
         self.storage.complete(key, upload_id, parts).await
     }
 

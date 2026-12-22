@@ -116,11 +116,20 @@ impl<R: MultipartStore, S: MultipartStore> Destination<'_, R, S> {
     }
 }
 
+/// Fails when a response came from another object than the one that was staged.
+pub fn check_etag(staged: Option<&str>, found: &str) -> Result<()> {
+    match staged {
+        Some(staged) if staged != found => Err(StorageError::ChangedObject),
+        _ => Ok(()),
+    }
+}
+
 #[must_use]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StagedArtifact {
     key: String,
     bytes: u64,
+    etag: Option<String>,
 }
 
 impl StagedArtifact {
@@ -132,6 +141,16 @@ impl StagedArtifact {
         self.bytes
     }
 
+    /// The ETag of the write that staged this object, when it is known.
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    pub fn with_etag(mut self, etag: Option<String>) -> Self {
+        self.etag = etag;
+        self
+    }
+
     pub async fn publish_journaled(
         &self,
         store: &impl StagingStore,
@@ -141,7 +160,8 @@ impl StagedArtifact {
         journal: &impl PublicationJournal,
     ) -> Result<()> {
         check_cancel(cancel)?;
-        let body = store.read(self.key()).await?;
+        let (etag, body) = store.read(self.key()).await?;
+        check_etag(self.etag(), &etag)?;
         destination
             .upload_stream(final_key, body, self.bytes(), cancel, journal, true)
             .await
@@ -226,7 +246,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         if !matches!(self.entries.get(&key), Some(None)) {
             return Err(StorageError::ForeignArtifact);
         }
-        Ok(StagedArtifact { key, bytes })
+        Ok(StagedArtifact {
+            key,
+            bytes,
+            etag: None,
+        })
     }
 
     pub async fn stage(
@@ -250,7 +274,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             self.record(&key, Some(upload_id)).await
         })
         .await?;
-        let bytes = transfer(
+        let (bytes, etag) = transfer(
             self.store,
             &key,
             &upload_id,
@@ -261,7 +285,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         )
         .await?;
         self.record(&key, None).await?;
-        Ok(StagedArtifact { key, bytes })
+        Ok(StagedArtifact { key, bytes, etag })
     }
 
     /// Stage an object of known size whose parts are produced independently,
@@ -323,15 +347,16 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             .try_collect()
             .await?;
         check_cancel(self.cancel)?;
-        if parts.is_empty() {
+        let etag = if parts.is_empty() {
             self.store.abort(&key, &upload_id).await?;
             check_cancel(self.cancel)?;
             self.store.put_empty(&key).await?;
+            None
         } else {
-            self.store.complete(&key, &upload_id, &parts).await?;
-        }
+            Some(self.store.complete(&key, &upload_id, &parts).await?)
+        };
         self.record(&key, None).await?;
-        Ok(StagedArtifact { key, bytes })
+        Ok(StagedArtifact { key, bytes, etag })
     }
 
     /// Publish a staged object incrementally. The final key may not use the
@@ -399,7 +424,11 @@ impl StagedScopes {
             return None;
         }
         Some(if matches!(self.entries.get(&key), Some(None)) {
-            Ok(StagedArtifact { key, bytes })
+            Ok(StagedArtifact {
+                key,
+                bytes,
+                etag: None,
+            })
         } else {
             Err(StorageError::ForeignArtifact)
         })
@@ -524,7 +553,7 @@ where
         let (parts, results): (Vec<_>, Vec<_>) = uploaded.into_iter().unzip();
         accept(results)?;
         check_cancel(cancel)?;
-        store.complete(key, upload_id, &parts).await
+        store.complete(key, upload_id, &parts).await.map(|_| ())
     })
     .await
 }

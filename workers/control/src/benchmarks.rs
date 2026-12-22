@@ -264,7 +264,7 @@ async fn round_trip(
         .complete(key, upload, &[part])
         .await
         .map_err(worker_error)?;
-    let mut stream = store.read(key).await.map_err(worker_error)?;
+    let (_, mut stream) = store.read(key).await.map_err(worker_error)?;
     let mut digest = Sha256::new();
     while let Some(chunk) = stream.next().await {
         digest.update(chunk.map_err(worker_error)?);

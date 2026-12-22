@@ -82,6 +82,7 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
                             complete: false,
                             digest: None,
                             crcs: None,
+                            etag: None,
                             landed_ms: None,
                         },
                     )

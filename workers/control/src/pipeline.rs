@@ -402,8 +402,32 @@ struct Artifact {
     digest: Option<DownloadDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<compose::PartCrcs>,
+    /// The ETag of the staged object. Older saved results have it only in `crcs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
+}
+
+impl Artifact {
+    fn staged(scope: &str, key: String, name: String, staged: &StagedArtifact) -> Self {
+        Self {
+            scope: scope.into(),
+            key,
+            name,
+            bytes: staged.bytes(),
+            complete: true,
+            digest: None,
+            crcs: None,
+            etag: staged.etag().map(str::to_owned),
+            landed_ms: None,
+        }
+    }
+
+    fn etag(&self) -> Option<String> {
+        let recorded = || self.crcs.as_ref().map(|crcs| crcs.etag.clone());
+        self.etag.clone().or_else(recorded)
+    }
 }
 
 impl PartialEq for Artifact {
@@ -600,6 +624,7 @@ impl Phase<'_> {
             .await
             .map_err(storage_error)?;
         job.artifact(&artifact.key, artifact.bytes)
+            .map(|staged| staged.with_etag(artifact.etag()))
             .map_err(storage_error)
     }
 
@@ -609,7 +634,9 @@ impl Phase<'_> {
         artifact: &Artifact,
     ) -> Result<StagedArtifact> {
         match scopes.artifact(&artifact.scope, &artifact.key, artifact.bytes) {
-            Some(staged) => staged.map_err(storage_error),
+            Some(staged) => staged
+                .map(|staged| staged.with_etag(artifact.etag()))
+                .map_err(storage_error),
             None => self.open(artifact).await,
         }
     }
@@ -1284,6 +1311,7 @@ impl Pipeline {
         let journal = context.journal();
         let single = file.upload.is_empty();
         let mut landed = None;
+        let mut found = None;
         // Only a write response can bind CRCs to an object. A HEAD after an already
         // completed multipart upload can confirm its size but cannot supply that binding.
         let mut generation = single_put;
@@ -1295,6 +1323,7 @@ impl Pipeline {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
+                        found = Some(object.etag());
                     }
                     Some(_) => return Err(error("staged file size does not match its checkpoint")),
                     None if cursor.offset != 0 => return Err(error("staged file is missing")),
@@ -1337,6 +1366,7 @@ impl Pipeline {
                 match context.store.0.head(&key).await? {
                     Some(object) if object.size() == cursor.offset => {
                         landed = Some(object.uploaded().as_millis());
+                        found = Some(object.etag());
                     }
                     _ => return Err(error("staged file size does not match its checkpoint")),
                 }
@@ -1365,15 +1395,19 @@ impl Pipeline {
             .db
             .file_committed(&self.id, context.file_id(number), &name, complete, progress)
             .await?;
+        let written = generation.as_ref().map(|object| object.etag.clone());
         Ok(Artifact {
             scope,
             key: "file".into(),
             name,
             bytes: cursor.offset,
             complete,
+            // The digest describes the bytes that were sent. An object found by HEAD may hold
+            // others, so PAR2 has to read it.
             digest: digest
-                .filter(|_| complete)
+                .filter(|_| complete && (written.is_some() || found.is_none()))
                 .map(checks::DigestCheckpoint::finish),
+            etag: written.or(found),
             crcs: generation
                 .zip(file.crcs.clone())
                 .filter(|(_, parts)| {
@@ -1739,19 +1773,7 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
-                        files.insert(
-                            name.clone(),
-                            Artifact {
-                                scope: scope.clone(),
-                                key,
-                                name,
-                                bytes: result.bytes(),
-                                complete: true,
-                                digest: None,
-                                crcs: None,
-                                landed_ms: None,
-                            },
-                        );
+                        files.insert(name.clone(), Artifact::staged(&scope, key, name, &result));
                     }
                 }
                 group += 1;
@@ -1990,15 +2012,8 @@ impl Pipeline {
                 }
                 let mut artifacts: Vec<_> = entries
                     .into_iter()
-                    .map(|(name, artifact)| Artifact {
-                        scope: scope.into(),
-                        key: format!("unpacked/{name}"),
-                        name,
-                        bytes: artifact.bytes(),
-                        complete: true,
-                        digest: None,
-                        crcs: None,
-                        landed_ms: None,
+                    .map(|(name, artifact)| {
+                        Artifact::staged(scope, format!("unpacked/{name}"), name, &artifact)
                     })
                     .collect();
                 crate::meter::processed(artifacts.iter().map(|artifact| artifact.bytes).sum());
@@ -2109,10 +2124,7 @@ impl Pipeline {
             .map_err(storage_error)?;
             for artifact in artifacts {
                 crate::meter::inputs_landed(artifact.landed_ms.or(landed));
-                let staged = staging
-                    .artifact(&artifact.scope, &artifact.key, artifact.bytes)
-                    .ok_or_else(|| error("output artifact was not loaded"))?
-                    .map_err(storage_error)?;
+                let staged = context.open_from(&staging, &artifact).await?;
                 let key = format!("{root}/{}", artifact.name);
                 match &destination {
                     Destination::R2(bucket)

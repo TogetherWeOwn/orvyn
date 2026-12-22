@@ -9,7 +9,7 @@ pub mod workers;
 pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, PART_SIZE};
 pub use range::{part_range, RangeStore, MAX_RANGE_BYTES};
 pub use staging::{
-    begin_recorded, cleanup_job, publish_parts, run_job, CleanupJournal, Destination,
+    begin_recorded, check_etag, cleanup_job, publish_parts, run_job, CleanupJournal, Destination,
     PublicationJournal, StagedArtifact, StagedScopes, StagingJob,
 };
 pub use tokio_util::sync::CancellationToken;
@@ -36,6 +36,8 @@ pub enum StorageError {
     SizeMismatch { expected: u64, actual: u64 },
     #[error("staged object is missing")]
     MissingObject,
+    #[error("staged object changed after it was written")]
+    ChangedObject,
     #[error("storage backend {operation} failed: {message}")]
     Backend {
         operation: &'static str,

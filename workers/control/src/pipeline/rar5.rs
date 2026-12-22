@@ -690,6 +690,7 @@ async fn run_slice(
                 complete: true,
                 digest: None,
                 crcs: None,
+                etag: None,
                 landed_ms: None,
             };
             finish_member(context, scope, &object, output, &catalog, &state).await?;
@@ -1067,11 +1068,11 @@ async fn finish_member(
     context: &Phase<'_>,
     scope: &str,
     object: &str,
-    output: Artifact,
+    mut output: Artifact,
     catalog: &Catalog,
     state: &Checkpoint,
 ) -> Result<()> {
-    complete_member(
+    let etag = complete_member(
         &context.store,
         object,
         catalog.member.size,
@@ -1079,6 +1080,7 @@ async fn finish_member(
         state,
     )
     .await?;
+    output.etag = Some(etag);
     context
         .journal()
         .track(object, None)
@@ -1097,7 +1099,7 @@ async fn complete_member(
     size: u64,
     part_size: usize,
     state: &Checkpoint,
-) -> Result<()> {
+) -> Result<String> {
     if state.tail != 0 || state.etags.len() as u64 != size.div_ceil(part_size as u64) {
         return Err(error("invalid RAR5 multipart checkpoint"));
     }
@@ -1114,20 +1116,20 @@ async fn complete_member(
             etag: etag.clone(),
         })
         .collect::<Vec<_>>();
-    if store
+    let completed = store
         .complete_if_open(object, upload, &parts)
         .await
-        .map_err(storage_error)?
-        .is_none()
-        && store
-            .0
-            .head(object)
-            .await?
-            .is_none_or(|object| object.size() != size)
-    {
-        return Err(error("RAR5 committed output size differs from member size"));
-    }
-    Ok(())
+        .map_err(storage_error)?;
+    let object = match completed {
+        Some(object) => Some(object),
+        None => {
+            let found = store.0.head(object).await?;
+            found.filter(|object| object.size() == size)
+        }
+    };
+    object
+        .map(|object| object.etag())
+        .ok_or_else(|| error("RAR5 committed output size differs from member size"))
 }
 
 async fn begin_destination(context: &Phase<'_>, store: &R2Store, object: &str) -> Result<String> {
