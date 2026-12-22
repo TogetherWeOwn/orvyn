@@ -16,7 +16,7 @@ use nzb_storage::{RangeStore, StorageError};
 use nzb_transport::workers::ByobReader;
 use nzb_unpack::{Rar5Member, Rar5Progress};
 use serde::{Deserialize, Serialize};
-use worker::{Env, FixedLengthStream, Method, Request, RequestInit, Response, Result, State};
+use worker::{Env, FixedLengthStream, Request, Response, Result, State};
 
 use super::{
     direct, manifest_key, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase,
@@ -547,14 +547,10 @@ async fn request_slice(env: &Env, request: SliceRequest, route: &str) -> Result<
     let namespace = env.durable_object("DICTIONARIES")?;
     let stub = namespace.get_by_name(&runner(&request.scope))?;
     let body = serde_json::to_string(&request).map_err(|_| error("invalid RAR5 slice request"))?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(observability::headers()?)
-        .with_body(Some(body.into()));
     let response = stub
         .fetch_with_request(Request::new_with_init(
             &format!("https://dictionary.internal{route}"),
-            &init,
+            &crate::runtime::post(&body)?,
         )?)
         .await?;
     if response.status_code() != 200 {
