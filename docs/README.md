@@ -15,8 +15,7 @@ Start with the [development runbook](./operations/00_development.md) and the
 
 Internal docs preserve architectural decisions, trust boundaries, conventions, and cross-cutting
 traps that the source alone does not explain. Most code changes do not need an internal
-documentation update. Follow the [documentation rules](../AGENTS.md#documentation) before adding
-anything.
+documentation update.
 
 ### Internals (in reading order)
 
