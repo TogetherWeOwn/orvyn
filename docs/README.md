@@ -13,10 +13,6 @@
 Start with the [development runbook](./operations/00_development.md) and the
 [contribution policy](../CONTRIBUTING.md).
 
-Internal docs preserve architectural decisions, trust boundaries, conventions, and cross-cutting
-traps that the source alone does not explain. Most code changes do not need an internal
-documentation update.
-
 ### Internals (in reading order)
 
 - [00 · Glossary](./internals/00_glossary.md)
