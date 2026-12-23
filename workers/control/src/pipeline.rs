@@ -336,10 +336,6 @@ struct StepRequest {
     missing_allowance: usize,
     #[serde(default)]
     share: u32,
-    /// This lane's place among the lanes running at once; it picks the provider object the
-    /// lane reads through.
-    #[serde(default)]
-    lane: u32,
     #[serde(default)]
     local_provider: bool,
 }
@@ -358,7 +354,6 @@ impl StepRequest {
                 damage_check: self.damage_check,
                 missing_allowance: self.missing_allowance,
                 share: lanes as u32,
-                lane: 0,
                 local_provider: false,
             })
             .collect()
@@ -984,7 +979,6 @@ impl Pipeline {
                             concurrent,
                             download_only,
                             request.share,
-                            request.lane,
                             request.local_provider,
                         ),
                         stored,
@@ -1112,7 +1106,7 @@ impl Pipeline {
         parts: std::ops::Range<u16>,
         multipart: (&str, &mut String),
         prior: u64,
-        (concurrent, download_only, share, lane, local_provider): (bool, bool, u32, u32, bool),
+        (concurrent, download_only, share, local_provider): (bool, bool, u32, bool),
         stored: Option<StoredCheckpoint>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
@@ -1184,7 +1178,7 @@ impl Pipeline {
             file,
             settings,
             (receipt.cursor.clone(), prior, receipt.digest.clone()),
-            (concurrent, share, lane, local_provider),
+            (concurrent, share, local_provider),
         )?;
         download.restore_tail(tail)?;
         let name: String = subject_filename(&file.subject)
@@ -3474,7 +3468,6 @@ async fn download_batch(
                 .then(|| check_after.saturating_sub(damaged_bytes)),
             missing_allowance: completion.remaining(),
             share: 1,
-            lane: 0,
             local_provider: false,
         };
         let mut offset = state.offset;
@@ -3699,7 +3692,6 @@ impl Pipeline {
                         None => format!("{}-f{file}", self.id),
                     };
                     request.local_provider = proof_slots.is_some();
-                    request.lane = slot as u32;
                     let body = serde_json::to_string(&LaneRequest {
                         job: self.id.clone(),
                         request,

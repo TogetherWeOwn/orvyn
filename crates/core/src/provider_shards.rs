@@ -1,4 +1,7 @@
-//! Grouped lanes lease connections from the original provider object.
+//! Grouped lanes read through several provider objects, which lease their connections from the
+//! original one.
+
+use std::ops::Range;
 
 /// Objects per provider that grouped lanes may use besides the original one.
 pub const MAX_SHARDS: u8 = 4;
@@ -6,17 +9,34 @@ pub const MAX_SHARDS: u8 = 4;
 pub const POOL: u16 = 4;
 /// How long a lease is reused before the object asks again, which is also how long a
 /// cooldown set elsewhere takes to reach it.
-pub const LEASE_RENEW_MS: u64 = 5_000;
+pub const LEASE_MS: u64 = 1_000;
 
-/// Spreads `share` concurrent lanes over up to `MAX_SHARDS` objects, never more than the
-/// provider has connections. Returns the lane's 1-based object number and the number of
-/// objects, or zeros when the lane stays on the original object.
-pub fn plan(lane: u32, share: u32, cap: u8) -> (u8, u8) {
-    let shards = share.min(u32::from(MAX_SHARDS)).min(u32::from(cap));
+/// The objects that read for `share` concurrent lanes, or zero when the original object reads
+/// alone. Each has a connection, and one is left for the original object.
+pub fn count(share: u32, cap: u8) -> u8 {
+    let shards = share
+        .min(u32::from(MAX_SHARDS))
+        .min(u32::from(cap.saturating_sub(1)));
     if shards < 2 {
-        return (0, 0);
+        0
+    } else {
+        shards as u8
     }
-    ((lane % shards) as u8 + 1, shards as u8)
+}
+
+/// The part of a batch that each object reads, in proportion to its connections. Without other
+/// objects the original one, number zero, reads it all.
+pub fn split(articles: usize, cap: u8, shards: u8) -> impl Iterator<Item = (u8, Range<usize>)> {
+    let part = move |shard| usize::from(wanted(cap, shards, shard));
+    let objects = shards.min(1)..=shards;
+    let total = objects.clone().map(part).sum::<usize>().max(1);
+    let (mut start, mut connections) = (0, 0);
+    objects.filter_map(move |shard| {
+        connections += part(shard);
+        let from = start;
+        start = (articles * connections).div_ceil(total);
+        (from != start).then_some((shard, from..start))
+    })
 }
 
 /// The provider's connections an object may use: the cap split across the objects, as far as
@@ -99,40 +119,32 @@ impl Leases {
     }
 }
 
-/// An object's last lease from the original object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Held {
-    pub granted: u16,
-    pub at: u64,
-    pub wanted: u16,
-}
-
-impl Held {
-    /// Whether the lease can serve a batch without asking again. A lease smaller than
-    /// wanted is asked again every batch, so freed connections are picked up at once.
-    pub fn fresh(&self, wanted: u16, now: u64) -> bool {
-        self.wanted == wanted
-            && self.granted >= wanted
-            && now.saturating_sub(self.at) < LEASE_RENEW_MS
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn lanes_share_only_when_connections_or_objects_run_out() {
-        let routes = |lanes, cap| {
-            (0..lanes)
-                .map(|lane| plan(lane, lanes, cap))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(routes(1, 4), [(0, 0)]);
-        assert_eq!(routes(3, 1), [(0, 0); 3]);
-        assert_eq!(routes(3, 4), [(1, 3), (2, 3), (3, 3)]);
-        assert_eq!(routes(3, 2), [(1, 2), (2, 2), (1, 2)]);
-        assert_eq!(routes(5, 8), [(1, 4), (2, 4), (3, 4), (4, 4), (1, 4)]);
+    fn lanes_use_other_objects_only_when_a_connection_is_left_for_the_original() {
+        assert_eq!([1, 2, 3, 5].map(|lanes| count(lanes, 4)), [0, 2, 3, 3]);
+        assert_eq!([1, 2, 3, 40].map(|cap| count(5, cap)), [0, 0, 2, 4]);
+    }
+
+    #[test]
+    fn a_batch_is_split_by_connections() {
+        let parts = |articles, cap, shards| split(articles, cap, shards).collect::<Vec<_>>();
+        assert_eq!(parts(16, 4, 3), [(1, 0..8), (2, 8..12), (3, 12..16)]);
+        assert_eq!(parts(1, 4, 3), [(1, 0..1)]);
+        assert_eq!(parts(16, 1, 0), [(0, 0..16)]);
+        for cap in 1..=40 {
+            for articles in 1..=16 {
+                let mut next = 0;
+                for (_, part) in split(articles, cap, count(4, cap)) {
+                    assert_eq!(part.start, next);
+                    next = part.end;
+                }
+                assert_eq!(next, articles);
+            }
+        }
     }
 
     #[test]
@@ -207,18 +219,5 @@ mod tests {
         }
         assert_eq!(leases.shards(), [(1, 2)]);
         assert_eq!(leases.grant(2, 4, 0, 4, 0), 2);
-    }
-
-    #[test]
-    fn only_a_recent_full_grant_for_the_same_share_can_be_reused() {
-        let held = Held {
-            granted: 2,
-            at: 100,
-            wanted: 2,
-        };
-        assert!(held.fresh(2, 100 + LEASE_RENEW_MS - 1));
-        assert!(!held.fresh(2, 100 + LEASE_RENEW_MS));
-        assert!(!held.fresh(1, 100));
-        assert!(!Held { granted: 1, ..held }.fresh(2, 100));
     }
 }
