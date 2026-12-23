@@ -6045,21 +6045,29 @@ async function stagedChangeSmoke(bucket, staging, settings) {
 }
 
 async function earlierVersionSmoke(db, bucket, staging, settings) {
-  const { output, reject_duplicates } = settings;
+  const { output, reject_duplicates, passwords } = settings;
   settings.output = { ...output, download_all_parity: true, direct_unpack: false, quick_verify: true };
   settings.reject_duplicates = false;
   const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await save();
   const damaged = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
+  const encrypted = parts.get("<parity-encrypted>");
   const verdicts = {};
-  for (const [mode, articles, attempt, expected] of [
+  settings.passwords = [];
+  settings.output.password_action = "keep_archive";
+  await save();
+  for (const [mode, articles, attempt, expected, pp = "1"] of [
     ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["refused", damaged, 1, []],
     ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
+    ["planned", ["parity-film", "swap-par2"], 0, []],
+    ["kept", ["parity-encrypted"], 1, [encrypted], "3"],
+    ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "2"],
+    ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "3"],
   ]) {
-    const name = `Earlier version ${mode}`;
-    const id = await add(name, articles, 0, "", { pp: "1" });
+    const name = `Earlier version ${mode} ${pp} ${expected.length}`;
+    const id = await add(name, articles, 0, "", { pp });
     const result = await finished(id);
     const prefix = `tv/${name}-${id}/`;
     const actual = await Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => [
@@ -6069,9 +6077,36 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
     assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
-    verdicts[mode] = result.status;
+    verdicts[name] = result.status;
   }
-  Object.assign(settings, { output, reject_duplicates });
+  parts.set("<earlier-child-1>", ["one.txt", Buffer.from("first nested file")]);
+  parts.set("<earlier-child-2>", ["two.txt", Buffer.from("second nested file")]);
+  parts.set("<earlier-nested>", ["nested.zip", storedZip([
+    ["nested one.nzb", Buffer.from(index(["earlier-child-1"]))], ["nested two.nzb", Buffer.from(index(["earlier-child-2"]))],
+  ])]);
+  settings.output.resubmit_nzb_only = true;
+  const children = async (id) => (await db.prepare("SELECT id, name, hidden, state FROM jobs WHERE nested_parent = ? ORDER BY name, hidden").bind(id).all()).results;
+  const { reject_duplicate_names } = settings;
+  for (const rejects of [false, true]) {
+    settings.reject_duplicate_names = rejects;
+    await save();
+    const id = await add(`Earlier version nested ${rejects}`, ["earlier-nested"], 0, "", { pp: "3" });
+    const result = await finished(id);
+    assert.equal(result.status, "Completed", result.fail_message);
+    const queued = await children(id);
+    assert.deepEqual(queued.map(({ name, hidden }) => [name, hidden]), [["nested one", 0], ["nested one", 1], ["nested two", 0]]);
+    for (const child of queued.filter(({ hidden }) => !hidden)) assert.equal((await finished(child.id)).status, "Completed");
+    if (rejects) {
+      const repeated = await add("Earlier version nested again", ["earlier-nested"], 0, "", { pp: "3" });
+      assert.match((await finished(repeated)).fail_message, /nested NZB.*duplicates/);
+      assert.ok((await children(repeated)).every(({ hidden, state }) => hidden && state === "deleted"));
+      assert.deepEqual((await children(id)).map(({ state }) => state), ["completed", "deleted", "completed"]);
+    } else {
+      for (const { id: child } of queued) await db.prepare("UPDATE jobs SET name = name || ' ' || id WHERE id = ?").bind(child).run();
+    }
+    verdicts[`nested ${rejects}`] = result.status;
+  }
+  Object.assign(settings, { output, reject_duplicates, reject_duplicate_names, passwords });
   await save();
   if (shard === "parity-names") console.log(JSON.stringify(verdicts));
 }
