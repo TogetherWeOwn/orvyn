@@ -8,6 +8,8 @@ if [[ "$(worker-build --version)" != "0.9.0" ]]; then
 fi
 RUSTFLAGS=$(bash ./wasm-rustflags.sh)
 export RUSTFLAGS
+GITHUB_SHA=${GITHUB_SHA:-$(git rev-parse HEAD)}
+export GITHUB_SHA
 
 budget() {
   local size
