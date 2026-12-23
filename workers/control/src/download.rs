@@ -7,9 +7,10 @@ use std::{
     time::Duration,
 };
 
+use futures_channel::{mpsc, oneshot};
 use futures_util::{
     future::{join_all, select, Either},
-    StreamExt,
+    SinkExt, StreamExt,
 };
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
@@ -2858,6 +2859,123 @@ impl Cursor {
     }
 }
 
+const UPLOAD_STOPPED: &str = "the upload of a file part stopped";
+
+/// Whether a part failed only because its upload did. The upload has the cause.
+pub fn upload_stopped(err: &worker::Error) -> bool {
+    err.to_string().ends_with(UPLOAD_STOPPED)
+}
+
+/// Where the bytes of a part go while its articles arrive.
+pub enum PartSink {
+    /// A buffer that is uploaded once it is whole. Articles may take minutes to arrive when a download is paused or
+    /// limited, and R2 may give up an upload that nothing reaches for so long.
+    Buffer(Vec<u8>),
+    /// An upload that runs at the same time.
+    Upload(PartFeed),
+}
+
+pub struct PartFeed {
+    /// Takes the size of the whole file with the first bytes.
+    size: Option<oneshot::Sender<u64>>,
+    chunks: Option<mpsc::Sender<Vec<u8>>>,
+    len: usize,
+    whole_only: bool,
+    thrown_away: Rc<Cell<bool>>,
+}
+
+/// The other end of a [PartFeed], for the upload.
+pub struct ArrivingPart {
+    pub size: oneshot::Receiver<u64>,
+    pub chunks: nzb_storage::PartChunks,
+    pub thrown_away: Rc<Cell<bool>>,
+}
+
+impl PartSink {
+    /// A few articles can wait for the upload, so the next ones are read meanwhile. With `whole_only`, a file that turns
+    /// out to be damaged is thrown away.
+    pub fn upload(whole_only: bool) -> (Self, ArrivingPart) {
+        const WAITING_ARTICLES: usize = 3;
+        let (size, whole_size) = oneshot::channel();
+        let (chunks, waiting) = mpsc::channel(WAITING_ARTICLES);
+        let feed = PartFeed {
+            size: Some(size),
+            chunks: Some(chunks),
+            len: 0,
+            whole_only,
+            thrown_away: Rc::default(),
+        };
+        let arriving = ArrivingPart {
+            size: whole_size,
+            chunks: waiting,
+            thrown_away: feed.thrown_away.clone(),
+        };
+        (Self::Upload(feed), arriving)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Buffer(body) => body.len(),
+            Self::Upload(feed) => feed.len,
+        }
+    }
+
+    /// Takes `range` of an article, or all of it without a copy.
+    async fn article(
+        &mut self,
+        body: &mut Vec<u8>,
+        range: std::ops::Range<usize>,
+        cursor: &Cursor,
+    ) -> nzb_storage::Result<()> {
+        match self {
+            Self::Buffer(part) => part.extend_from_slice(&body[range]),
+            Self::Upload(feed) => {
+                let bytes = if range == (0..body.len()) {
+                    std::mem::take(body)
+                } else {
+                    body[range].to_vec()
+                };
+                feed.send(bytes, cursor).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn zeros(&mut self, count: usize, cursor: &Cursor) -> nzb_storage::Result<()> {
+        match self {
+            Self::Buffer(part) => part.resize(part.len() + count, 0),
+            Self::Upload(feed) => {
+                let end = feed.len + count;
+                while feed.len < end {
+                    let bytes = vec![0; (end - feed.len).min(ARTICLE_BYTES)];
+                    feed.send(bytes, cursor).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PartFeed {
+    async fn send(&mut self, bytes: Vec<u8>, cursor: &Cursor) -> nzb_storage::Result<()> {
+        self.len += bytes.len();
+        if self.whole_only && cursor.partial {
+            self.thrown_away.set(true);
+            self.chunks = None;
+        }
+        let Some(chunks) = &mut self.chunks else {
+            return Ok(());
+        };
+        if let (Some(size), Some(meta)) = (self.size.take(), &cursor.meta) {
+            let _ = size.send(meta.size);
+        }
+        chunks
+            .send(bytes)
+            .await
+            .map_err(|_| download_error(UPLOAD_STOPPED))
+    }
+}
+
 pub struct FileStream<'a> {
     source: ArticleSource<'a>,
     context: &'a Phase<'a>,
@@ -2875,17 +2993,22 @@ pub struct FileStream<'a> {
 }
 
 impl FileStream<'_> {
+    /// Reads the next part into `sink` and returns what the caller still has to upload.
     pub async fn part(
         &mut self,
         more_parts: usize,
         tracked: bool,
+        mut sink: PartSink,
     ) -> Result<(Vec<u8>, bool, PartCrc)> {
         self.fetched = 0;
-        let mut body = Vec::with_capacity(PART_SIZE);
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
-        let appended = self.append(&mut body, &mut crc, more_parts).await;
+        let appended = self.append(&mut sink, &mut crc, more_parts).await;
         flush_stats(self.source.db, appended.is_err()).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
+        let body = match sink {
+            PartSink::Buffer(body) => body,
+            PartSink::Upload(_) => Vec::new(),
+        };
         Ok((body, done, crc))
     }
 
@@ -2945,20 +3068,20 @@ impl FileStream<'_> {
 
     async fn append(
         &mut self,
-        body: &mut Vec<u8>,
+        sink: &mut PartSink,
         crc: &mut PartCrc,
         more_parts: usize,
     ) -> nzb_storage::Result<bool> {
         let segments = self.file.segments();
-        while body.len() < PART_SIZE {
+        while sink.len() < PART_SIZE {
             if self.source.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            let remaining = PART_SIZE - body.len();
+            let remaining = PART_SIZE - sink.len();
             if self.buffered.is_empty() {
                 if self.cursor.segment == segments.len() {
                     if let Some(meta) = &self.cursor.meta {
-                        self.fill_gap(meta.size, remaining, body, crc);
+                        self.fill_gap(meta.size, remaining, sink, crc).await?;
                     }
                     break;
                 }
@@ -2987,7 +3110,7 @@ impl FileStream<'_> {
                     .await?;
             }
 
-            let Some(article) = self.buffered.front().and_then(Option::as_ref) else {
+            let Some(article) = self.buffered.front_mut().and_then(Option::as_mut) else {
                 self.cursor.partial = true;
                 crc.skip();
                 self.cursor.missing_articles += 1;
@@ -3022,22 +3145,24 @@ impl FileStream<'_> {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
             }
             if accounted > self.cursor.offset {
-                self.fill_gap(accounted, remaining, body, crc);
+                self.fill_gap(accounted, remaining, sink, crc).await?;
                 continue;
             }
             let start = self.cursor.consumed;
-            let end = (start + remaining).min(article.body.len());
+            let len = article.body.len();
+            let end = (start + remaining).min(len);
             let decoded = &article.body[start..end];
             if let Some(hash) = self.hash.as_mut().filter(|_| !self.cursor.partial) {
                 hash.append(self.cursor.offset, decoded);
             }
             crc.article(&article.body, meta.crc32, start..end);
-            body.extend_from_slice(decoded);
+            sink.article(&mut article.body, start..end, &self.cursor)
+                .await?;
             let added = (end - start) as u64;
             self.cursor.offset += added;
             self.cursor.received += added;
             self.cursor.consumed = end;
-            if end == article.body.len() {
+            if end == len {
                 self.advance();
             }
         }
@@ -3053,14 +3178,20 @@ impl FileStream<'_> {
         self.cursor.consumed = 0;
     }
 
-    fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>, crc: &mut PartCrc) {
+    async fn fill_gap(
+        &mut self,
+        end: u64,
+        remaining: usize,
+        sink: &mut PartSink,
+        crc: &mut PartCrc,
+    ) -> nzb_storage::Result<()> {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
         self.cursor.partial |= count != 0;
         self.cursor.offset += count;
         if count != 0 {
             crc.skip();
         }
-        body.resize(body.len() + count as usize, 0);
+        sink.zeros(count as usize, &self.cursor).await
     }
 }
 

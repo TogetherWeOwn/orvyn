@@ -11,10 +11,11 @@ import { extractedScopeFiles } from "./extracted-scopes-fixture.mjs";
 import { checkServerStats } from "./server-stats.mjs";
 import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
+import { laneUploadsSmoke } from "./lane-uploads.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lanes", "lane-uploads", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -1194,6 +1195,7 @@ import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagedChangeFixture } from "./tests/staged-change-fixture.mjs";
 import { earlierVersionFixture } from "./tests/earlier-version-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
+import { LaneUploads } from "./tests/lane-uploads-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
   const staged = new WeakMap();
@@ -1422,16 +1424,25 @@ const countStagedHeads = (bucket, counting = () => true) => new Proxy(bucket, {
 });
 class CountingDownloadLane extends Lane {
   constructor(ctx, env) {
+    const uploads = new LaneUploads();
     super(ctx, new Proxy(env, {
       get: (target, property) => {
-        if (property === "STAGING") return countStagedHeads(target.STAGING);
+        if (property === "STAGING") return uploads.wrap(countStagedHeads(target.STAGING));
         if (property === "DB") return stageJournal(target.DB);
         return Reflect.get(target, property);
       },
     }));
+    this.uploads = uploads;
   }
-  fetch(request) {
-    if (new URL(request.url).pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+    const fault = /^\\/fixture-upload\\/(\\w+)$/.exec(pathname)?.[1];
+    if (fault) {
+      if (["reached", "release"].includes(fault)) await this.uploads[fault]();
+      else this.uploads.fault(fault);
+      return new Response(null, { status: 204 });
+    }
     return super.fetch(request);
   }
 }
@@ -1810,6 +1821,8 @@ const controlModules = [
     contents: await read(root, "tests/staged-change-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/earlier-version-fixture.mjs", root)),
     contents: await read(root, "tests/earlier-version-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/lane-uploads-fixture.mjs", root)),
+    contents: await read(root, "tests/lane-uploads-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -7700,6 +7713,18 @@ try {
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
   if (shard === "lanes") await laneSmoke(db, bucket);
+  if (shard === "lane-uploads") {
+    await fixtureSettings();
+    const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+    await laneUploadsSmoke({
+      events: (id) => {
+        const ref = `j-${createHash("sha256").update(id).update("\0job").digest("hex").slice(0, 20)}`;
+        return observations.filter((line) => line.includes(`job_ref: '${ref}'`));
+      },
+      addIndex, finished, until, arr, parts, articleGates, calls, db, bucket, staging,
+      lane: (id, number) => namespace.get(namespace.idFromName(`${id}-f${number}`)),
+    });
+  }
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
     `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);

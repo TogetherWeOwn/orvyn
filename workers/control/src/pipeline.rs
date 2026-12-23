@@ -111,6 +111,27 @@ struct PartReceipt {
     single_put: Option<StagedGeneration>,
 }
 
+/// A part whose articles have arrived and whose checkpoint isn't written yet.
+struct FetchedPart {
+    number: u16,
+    /// What still has to be uploaded.
+    body: Vec<u8>,
+    uploaded: Option<UploadedPart>,
+    done: bool,
+    damaged: bool,
+    last: bool,
+    crc: Option<u32>,
+    cursor: download::Cursor,
+    digest: Option<checks::DigestCheckpoint>,
+    tail: Option<Vec<u8>>,
+}
+
+enum UploadedPart {
+    /// The whole file, in one request.
+    Object(StagedGeneration),
+    Part(String),
+}
+
 impl StagedGeneration {
     fn completed(object: worker::Object) -> Self {
         Self {
@@ -1240,119 +1261,212 @@ impl Pipeline {
             return Ok(receipt);
         }
         let tracked = receipt.crcs.is_some();
-        let first = download.part(more_parts(part), tracked);
-        let mut fetched = Some(if upload.is_empty() && part == 1 {
-            let (tracked, first) =
-                futures_util::future::join(self.stage_object(context, &key), first).await;
-            tracked?;
-            first?
-        } else {
-            first.await?
-        });
-        while let Some((body, eof, crc)) = fetched.take() {
-            let damaged = download_only && download.cursor.partial;
+        let save = async |fetched: FetchedPart, receipt: &mut PartReceipt, upload: &mut String| {
+            let FetchedPart {
+                number: part,
+                body,
+                uploaded,
+                done,
+                damaged,
+                last,
+                crc,
+                cursor,
+                digest,
+                tail,
+            } = fetched;
+            let etag = if let Some(uploaded) = uploaded {
+                match uploaded {
+                    UploadedPart::Object(object) => {
+                        receipt.single_put = Some(object);
+                        None
+                    }
+                    UploadedPart::Part(etag) => Some(etag),
+                }
+            } else if upload.is_empty() && part == 1 && done {
+                if context.cancel.is_cancelled() {
+                    return Err(storage_error(nzb_storage::StorageError::Cancelled));
+                }
+                let body = if damaged { Vec::new() } else { body };
+                let bytes = body.len() as u64;
+                let object = context.store.put(&key, body).await.map_err(storage_error)?;
+                receipt.single_put = Some(StagedGeneration::put(object));
+                crate::meter::processed(bytes);
+                None
+            } else if body.is_empty() || damaged {
+                None
+            } else if context.cancel.is_cancelled() {
+                return Err(storage_error(nzb_storage::StorageError::Cancelled));
+            } else {
+                if upload.is_empty() {
+                    *upload = self.open_upload(context, scope).await?;
+                }
+                let bytes = body.len() as u64;
+                let etag = context
+                    .store
+                    .upload_part_body(&key, upload.as_str(), part, body)
+                    .await
+                    .map_err(storage_error)?;
+                crate::meter::processed(bytes);
+                Some(etag)
+            };
+            if part == parts.start {
+                receipt.etag = etag;
+            } else {
+                receipt.next_etags.push(etag);
+            }
+            (receipt.cursor, receipt.digest) = (cursor, digest);
+            if let (Some(crcs), Some(crc)) = (&mut receipt.crcs, crc) {
+                crcs.push(crc);
+            }
+            receipt.done = done;
+            let progress = crate::queue_files::FileProgress {
+                file_id,
+                position: number,
+                name: name.clone(),
+                posted_at: file.date,
+                bytes: file.total_bytes(),
+                done_bytes: receipt.cursor.received,
+                complete: damaged.then_some(0),
+            };
+            let tail = if let Some(bytes) = tail {
+                let digest = Sha256::digest(&bytes).into();
+                context
+                    .store
+                    .put(&tail_key(scope, part), bytes)
+                    .await
+                    .map_err(storage_error)?;
+                Some(digest)
+            } else {
+                None
+            };
+            let mut checkpoint = DownloadCheckpoint {
+                upload: upload.as_str().into(),
+                first: parts.start,
+                receipt: std::borrow::Cow::Borrowed(&*receipt),
+                tail,
+                checksum: [0; 32],
+            };
+            checkpoint.checksum = checkpoint.checksum(source)?;
+            let journal = serde_json::to_string(&checkpoint)?;
+            context
+                .db
+                .file_progress(
+                    &self.id,
+                    &progress,
+                    last.then_some(prior + receipt.cursor.received),
+                    &journal,
+                )
+                .await
+        };
+        let mut previous: Option<FetchedPart> = None;
+        loop {
+            // Lanes share one isolate, so none of them keeps a whole part.
+            let (sink, arriving) = if share > 1 {
+                let (sink, arriving) = download::PartSink::upload(download_only);
+                (sink, Some(arriving))
+            } else {
+                let body = Vec::with_capacity(nzb_storage::PART_SIZE);
+                (download::PartSink::Buffer(body), None)
+            };
+            let start = download.cursor.offset;
+            let store = async {
+                match previous.take() {
+                    Some(previous) => save(previous, &mut receipt, upload).await?,
+                    None if upload.is_empty() && part == 1 => {
+                        self.stage_object(context, &key).await?;
+                    }
+                    None => {}
+                }
+                match arriving {
+                    Some(arriving) => {
+                        self.upload_arriving(context, (scope, upload), part, start, arriving)
+                            .await
+                    }
+                    None => Ok(None),
+                }
+            };
+            let fetch = download.part(more_parts(part), tracked, sink);
+            let ((body, eof, crc), uploaded) = match select(pin!(fetch), pin!(store)).await {
+                Either::Left((fetched, store)) => {
+                    // An upload that is still open has to end first. It could replace the part that a retry sends.
+                    match (fetched, store.await) {
+                        (Ok(fetched), uploaded) => (fetched, uploaded?),
+                        (Err(err), Err(cause)) if download::upload_stopped(&err) => {
+                            return Err(cause)
+                        }
+                        (Err(err), _) => return Err(err),
+                    }
+                }
+                Either::Right((uploaded, fetch)) => {
+                    let uploaded = uploaded?;
+                    (fetch.await?, uploaded)
+                }
+            };
             let (cursor, digest) = download.checkpoint();
+            let damaged = download_only && cursor.partial;
             let done = eof || damaged;
             let last =
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
-            let crc = crc.receipt(!cursor.partial);
-            let tail = download.tail().filter(|_| !done).map(<[u8]>::to_vec);
-            let commit = async {
-                let etag = if upload.is_empty() && part == 1 && done {
-                    if context.cancel.is_cancelled() {
-                        return Err(storage_error(nzb_storage::StorageError::Cancelled));
-                    }
-                    let body = if damaged { Vec::new() } else { body };
-                    let bytes = body.len() as u64;
-                    let object = context.store.put(&key, body).await.map_err(storage_error)?;
-                    receipt.single_put = Some(StagedGeneration::put(object));
-                    crate::meter::processed(bytes);
-                    None
-                } else if body.is_empty() || damaged {
-                    None
-                } else if context.cancel.is_cancelled() {
-                    return Err(storage_error(nzb_storage::StorageError::Cancelled));
-                } else {
-                    if upload.is_empty() {
-                        *upload = self.open_upload(context, scope).await?;
-                    }
-                    let bytes = body.len() as u64;
-                    let etag = context
-                        .store
-                        .upload_part_body(&key, upload.as_str(), part, body)
-                        .await
-                        .map_err(storage_error)?;
-                    crate::meter::processed(bytes);
-                    Some(etag)
-                };
-                if part == parts.start {
-                    receipt.etag = etag;
-                } else {
-                    receipt.next_etags.push(etag);
-                }
-                (receipt.cursor, receipt.digest) = (cursor, digest);
-                if let (Some(crcs), Some(crc)) = (&mut receipt.crcs, crc) {
-                    crcs.push(crc);
-                }
-                receipt.done = done;
-                let progress = crate::queue_files::FileProgress {
-                    file_id,
-                    position: number,
-                    name: name.clone(),
-                    posted_at: file.date,
-                    bytes: file.total_bytes(),
-                    done_bytes: receipt.cursor.received,
-                    complete: damaged.then_some(0),
-                };
-                let tail = if let Some(bytes) = tail {
-                    let digest = Sha256::digest(&bytes).into();
-                    context
-                        .store
-                        .put(&tail_key(scope, part), bytes)
-                        .await
-                        .map_err(storage_error)?;
-                    Some(digest)
-                } else {
-                    None
-                };
-                let mut checkpoint = DownloadCheckpoint {
-                    upload: upload.as_str().into(),
-                    first: parts.start,
-                    receipt: std::borrow::Cow::Borrowed(&receipt),
-                    tail,
-                    checksum: [0; 32],
-                };
-                checkpoint.checksum = checkpoint.checksum(source)?;
-                let journal = serde_json::to_string(&checkpoint)?;
-                context
-                    .db
-                    .file_progress(
-                        &self.id,
-                        &progress,
-                        last.then_some(prior + receipt.cursor.received),
-                        &journal,
-                    )
-                    .await
+            let fetched = FetchedPart {
+                number: part,
+                body,
+                uploaded,
+                done,
+                damaged,
+                last,
+                crc: crc.receipt(!cursor.partial),
+                cursor,
+                digest,
+                tail: download.tail().filter(|_| !done).map(<[u8]>::to_vec),
             };
             if last {
-                commit.await?;
-                break;
+                save(fetched, &mut receipt, upload).await?;
+                return Ok(receipt);
             }
-            fetched = Some(if share > 1 && part == 1 {
-                commit.await?;
-                download.part(more_parts(part + 1), tracked).await?
-            } else {
-                let (committed, next) = futures_util::future::join(
-                    commit,
-                    download.part(more_parts(part + 1), tracked),
-                )
-                .await;
-                committed?;
-                next?
-            });
+            previous = Some(fetched);
             part += 1;
         }
-        Ok(receipt)
+    }
+
+    /// Uploads a part while its articles arrive. Returns nothing when the part has no bytes, or when the file turned out
+    /// to be damaged and is thrown away.
+    async fn upload_arriving(
+        &self,
+        context: &Phase<'_>,
+        (scope, upload): (&str, &mut String),
+        part: u16,
+        start: u64,
+        arriving: download::ArrivingPart,
+    ) -> Result<Option<UploadedPart>> {
+        const PART_SIZE: u64 = nzb_storage::PART_SIZE as u64;
+        let Ok(size) = arriving.size.await else {
+            return Ok(None);
+        };
+        if context.cancel.is_cancelled() {
+            return Err(storage_error(nzb_storage::StorageError::Cancelled));
+        }
+        let key = download_key(scope);
+        let single = upload.is_empty() && part == 1 && size <= PART_SIZE;
+        if !single && upload.is_empty() {
+            *upload = self.open_upload(context, scope).await?;
+        }
+        let length = size.saturating_sub(start).min(PART_SIZE);
+        let body = nzb_storage::workers::part_body(arriving.chunks, length as usize).await;
+        let uploaded = if single {
+            let object = context.store.put_body(&key, body).await;
+            object.map(|object| UploadedPart::Object(StagedGeneration::put(object)))
+        } else {
+            let etag = context.store.upload_part_body(&key, upload, part, body);
+            etag.await.map(UploadedPart::Part)
+        };
+        match uploaded {
+            Err(_) if arriving.thrown_away.get() => Ok(None),
+            Err(err) => Err(storage_error(err)),
+            Ok(uploaded) => {
+                crate::meter::processed(length);
+                Ok(Some(uploaded))
+            }
+        }
     }
 
     async fn commit_download(

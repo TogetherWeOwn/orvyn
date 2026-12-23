@@ -27,7 +27,8 @@ An isolate holds at most 128 MB, JavaScript and WebAssembly together. WebAssembl
 
 - [`heap.rs`](../../crates/unpack/src/heap.rs) keeps the large buffers of the archive module in one region of 68 MiB. Decoder windows fill it from the start and storage parts from the end. Use `passing_buffer` for a large buffer that is gone before a decoder runs.
 - A buffer in a request, a response or a storage call counts until that call ends. Read a large object in pieces, as `load_tail` does in [`rar5.rs`](../../workers/control/src/pipeline/rar5.rs), and ask `range_limit` in [`isolate.rs`](../../crates/storage/src/isolate.rs) how much to read at once.
-- Pass the size of an upload with `stage_sized` when it is known. Uploads then switch to smaller parts once memory is tight.
+- Pass the size of an upload with `stage_sized` when it is known. R2 then gets the bytes while they are produced, so no part waits in memory. S3 needs whole parts and gets smaller ones once memory is tight. An archive member is only unpacked once all its volumes are there, so such an upload never waits for a download.
+- Download lanes share an isolate with each other and with the unpacker, so they send R2 each article as it arrives. A single lane, and a download that starts paused or with a speed limit, still collects a part first, because R2 may give up an upload that nothing reaches for minutes. How long it waits is not documented. If R2 drops an upload, the step reads that part again.
 - The [memory test](../evidence/worker-memory/README.md) searches for the archives that need the most. Run it again after a change to any of these.
 - Three download lanes in the isolate that unpacks can still exceed the limit ([#334](https://github.com/TogetherWeOwn/orvyn/issues/334)).
 
