@@ -2137,42 +2137,7 @@ impl LaneProvider {
     }
 }
 
-/// Reads a batch for a lane. Grouped lanes read through several provider objects, so one isolate
-/// no longer carries every socket, its TLS and decoding. Each object reads a part of every batch,
-/// so no connection waits for one lane.
-async fn fetch_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) -> BatchResult {
-    let cap = source.servers[server].connection_cap(source.servers);
-    let shards = shards::count(source.share, cap);
-    let parts = shards::split(ids.len(), cap, shards).map(async |(shard, part)| {
-        let ids = &ids[part];
-        fetch_part(source, server, ids, shard, shards)
-            .await
-            .inspect_err(|err| {
-                if !source.cancel.is_cancelled() {
-                    let cause = crate::failure::cause(&err.to_string());
-                    observability::note(cause.unwrap_or("article_batch_failed"));
-                }
-            })
-            .unwrap_or_else(|_| BatchResult {
-                replies: (0..ids.len()).map(|_| Reply::Error).collect(),
-                bytes: (ids.len() * ARTICLE_BYTES) as u64,
-                unavailable: true,
-                ..BatchResult::default()
-            })
-    });
-    let mut batch = BatchResult::default();
-    for part in join_all(parts).await {
-        batch.replies.extend(part.replies);
-        batch.bytes += part.bytes;
-        batch.blocked |= part.blocked;
-        batch.unavailable |= part.unavailable;
-        batch.untested |= part.untested;
-        batch.quota |= part.quota;
-    }
-    batch
-}
-
-async fn fetch_part(
+async fn fetch_batch(
     source: &ArticleSource<'_>,
     server: usize,
     ids: &[&str],
@@ -2312,8 +2277,51 @@ async fn fetch_part(
     })
 }
 
+/// Reads a batch for a lane. Grouped lanes read through several provider objects, so one isolate
+/// no longer carries every socket, its TLS and decoding. Each object reads a part of every batch,
+/// so no connection waits for one lane.
 async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) -> BatchResult {
-    let mut batch = fetch_batch(source, server, ids).await;
+    let cap = source.servers[server].connection_cap(source.servers);
+    let shards = shards::count(source.share, cap);
+    let parts = shards::split(ids.len(), cap, shards)
+        .map(|(shard, part)| retry_part(source, server, &ids[part], shard, shards));
+    let mut batch = BatchResult::default();
+    for part in join_all(parts).await {
+        batch.replies.extend(part.replies);
+        batch.bytes += part.bytes;
+        batch.blocked |= part.blocked;
+        batch.unavailable |= part.unavailable;
+        batch.untested |= part.untested;
+        batch.quota |= part.quota;
+    }
+    batch
+}
+
+/// Each new try goes to the next object, because the one that failed may be gone.
+async fn retry_part(
+    source: &ArticleSource<'_>,
+    server: usize,
+    ids: &[&str],
+    mut shard: u8,
+    shards: u8,
+) -> BatchResult {
+    let fetch = async |ids: &[&str], shard| {
+        fetch_batch(source, server, ids, shard, shards)
+            .await
+            .inspect_err(|err| {
+                if !source.cancel.is_cancelled() {
+                    let cause = crate::failure::cause(&err.to_string());
+                    observability::note(cause.unwrap_or("article_batch_failed"));
+                }
+            })
+            .unwrap_or_else(|_| BatchResult {
+                replies: (0..ids.len()).map(|_| Reply::Error).collect(),
+                bytes: (ids.len() * ARTICLE_BYTES) as u64,
+                unavailable: true,
+                ..BatchResult::default()
+            })
+    };
+    let mut batch = fetch(ids, shard).await;
     for _ in 1..source.servers[server].policy.article_attempts {
         if batch.blocked || source.cancel.is_cancelled() {
             break;
@@ -2335,7 +2343,8 @@ async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) ->
         {
             break;
         }
-        let retry = fetch_batch(source, server, &pending).await;
+        shard = shards::next(shard, shards);
+        let retry = fetch(&pending, shard).await;
         batch.bytes += retry.bytes;
         batch.blocked = retry.blocked;
         batch.unavailable = retry.unavailable;

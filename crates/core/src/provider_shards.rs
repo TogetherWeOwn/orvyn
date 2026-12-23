@@ -39,6 +39,11 @@ pub fn split(articles: usize, cap: u8, shards: u8) -> impl Iterator<Item = (u8, 
     })
 }
 
+/// The object that tries a part again after `shard` failed.
+pub fn next(shard: u8, shards: u8) -> u8 {
+    shard % shards.max(1) + shards.min(1)
+}
+
 /// The provider's connections an object may use: the cap split across the objects, as far as
 /// one object's sockets reach.
 pub fn wanted(cap: u8, shards: u8, shard: u8) -> u16 {
@@ -127,6 +132,12 @@ mod tests {
     fn lanes_use_other_objects_only_when_a_connection_is_left_for_the_original() {
         assert_eq!([1, 2, 3, 5].map(|lanes| count(lanes, 4)), [0, 2, 3, 3]);
         assert_eq!([1, 2, 3, 40].map(|cap| count(5, cap)), [0, 0, 2, 4]);
+    }
+
+    #[test]
+    fn a_failed_part_goes_to_another_object() {
+        assert_eq!([1, 2, 3].map(|shard| next(shard, 3)), [2, 3, 1]);
+        assert_eq!(next(0, 0), 0);
     }
 
     #[test]
