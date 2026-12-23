@@ -21,18 +21,11 @@ impl Reads {
         if job_bytes < LARGE_JOB_BYTES || super::compose::switched_on(env) {
             return Ok(Self::Legacy);
         }
-        let Ok(namespace) = env.durable_object("LANES") else {
+        if env.durable_object("LANES").is_err() {
             return Ok(Self::Coalesced(Vec::new()));
-        };
-        let hint = crate::runtime::placement_hint(env);
+        }
         let lanes = (0..PUBLICATION_LANES)
-            .map(|index| {
-                let name = format!("publish/{id}/{index}");
-                match hint {
-                    Some(hint) => namespace.get_by_name_with_location_hint(&name, hint),
-                    None => namespace.get_by_name(&name),
-                }
-            })
+            .map(|index| crate::runtime::object(env, "LANES", &format!("publish/{id}/{index}")))
             .collect::<worker::Result<_>>()?;
         Ok(Self::Coalesced(lanes))
     }

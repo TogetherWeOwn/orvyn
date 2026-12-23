@@ -401,7 +401,7 @@ These settings do not change how an app imports. A Servarr app moves the file ei
 
 **Error references.** The dashboard offers **Copy reference** on request and job errors. API errors return the same reference in `ref` and `X-Request-ID`, and failed history entries return `failure_ref`. Search for the reference as the `ref` field in Workers Logs; the same field follows a request or step through its service bindings. For a failed download, expand the search to the event's `job_ref` to see other steps and the correlated queue submission. For a saved-provider connection failure, search by the response's `X-Request-ID` and service `provider_connections`.
 
-**NNTP connections.** Provider connection logs report rising `connection_peak` values by job and `server_slot`. The count measures shared socket permits, including connections that are dialing or closing. Compare it with `connection_limit` and use server counters to confirm successful article retrieval.
+**NNTP connections.** Provider connection logs report rising `connection_peak` values by job and `server_slot`. The count measures shared socket permits, including connections that are dialing or closing. A grouped download reads through several provider objects that share the limit, and each reports its own peak. Compare it with `connection_limit` and use server counters to confirm successful article retrieval.
 
 **Provider errors.** A download step that ends with `provider errors prevented confirming whether some articles are missing` does not say what failed. Search for the step's `ref` and read `error_class`. Each failed batch logs one of these, without hosts, credentials or article IDs:
 
