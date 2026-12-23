@@ -2279,10 +2279,14 @@ async fn fetch_batch(
 
 /// Reads a batch for a lane. Grouped lanes read through several provider objects, so one isolate
 /// no longer carries every socket, its TLS and decoding. Each object reads a part of every batch,
-/// so no connection waits for one lane.
+/// so no connection waits for one lane. A lane with a socket of its own reads the batch alone.
 async fn retry_batch(source: &ArticleSource<'_>, server: usize, ids: &[&str]) -> BatchResult {
     let cap = source.servers[server].connection_cap(source.servers);
-    let shards = shards::count(source.share, cap);
+    let shards = if source.local.is_some() {
+        0
+    } else {
+        shards::count(source.share, cap)
+    };
     let parts = shards::split(ids.len(), cap, shards)
         .map(|(shard, part)| retry_part(source, server, &ids[part], shard, shards));
     let mut batch = BatchResult::default();
