@@ -48,6 +48,8 @@ const MAX_WAVE: usize = 16;
 const GROUPED_ARTICLE_SLOTS: usize = 12;
 pub(crate) const PROOF_CONNECTIONS: usize = 4;
 pub(crate) const ARTICLE_BYTES: usize = 2 * 1024 * 1024;
+/// The JavaScript buffer of each response being read. Three lanes read nine at once, next to the unpacker.
+const RESPONSE_READ: u32 = 256 * 1024;
 const MAX_METADATA: usize = 16 * 1024;
 const RAW_ARTICLES: &str = "x-raw-articles";
 const IDLE_SESSION_MS: u64 = 30_000;
@@ -1900,7 +1902,7 @@ impl BatchBody {
     fn new(response: &mut Response, byob: bool) -> Result<Self> {
         let reader = match response.body() {
             worker::ResponseBody::Stream(stream) if byob => {
-                nzb_transport::workers::ByobReader::new(stream, ARTICLE_BYTES as u32).ok()
+                nzb_transport::workers::ByobReader::new(stream, RESPONSE_READ).ok()
             }
             _ => None,
         };
