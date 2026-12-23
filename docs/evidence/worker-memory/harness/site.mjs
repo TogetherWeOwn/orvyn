@@ -1,8 +1,9 @@
 // Runs one job through the built Workers in local workerd and measures the memory of the isolate that unpacks it.
 //
 // The Workers under test are the bytes build-workers.sh wrote. A prelude module knows the memory of every WebAssembly
-// instance and counts each JavaScript buffer that a storage call, a request or a response holds, so no peak falls
-// between two samples. V8's own trace gives the size of the live JavaScript heap after each full collection.
+// instance and counts each JavaScript buffer that a storage call, a request, a response or a stream holds, so no peak
+// falls between two samples. V8's own trace gives the size of the live JavaScript heap after each full collection.
+// The prelude also says which unpacks ran at the same time and counts the requests to R2 and to the dictionary shards.
 import childProcess from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
@@ -39,27 +40,82 @@ WebAssembly.Instance = new Proxy(Instance, {
 });
 const memories = () => instances.map((memory) => memory.deref()?.buffer.byteLength ?? 0);
 
-let peak = { need: 0 }, held = 0, calls = 0;
+let peak = { need: 0 }, calls = 0;
+/** What is on its way now, by owner. */
+const held = new Map();
+/** The chunk that each JavaScript stream passes on. A stream that was given up is collected. */
+const chunks = new Map();
 function note() {
   const wasm = memories().reduce((sum, bytes) => sum + bytes, 0);
-  if (wasm + held > peak.need) peak = { need: wasm + held, wasm, transfers: held };
+  let transfers = 0, streams = 0;
+  for (const bytes of held.values()) transfers += bytes;
+  for (const [stream, bytes] of chunks) stream.deref() ? streams += bytes : chunks.delete(stream);
+  transfers += streams;
+  if (wasm + transfers <= peak.need) return;
+  peak = { need: wasm + transfers, wasm, transfers, during: { ...Object.fromEntries(held), streams, unpacks: [...unpacks.open.keys()] } };
 }
-function hold(bytes) {
+/** Adds to a number in a map and forgets it at zero. */
+function add(map, key, by) {
+  const sum = (map.get(key) ?? 0) + by;
+  if (sum) map.set(key, sum); else map.delete(key);
+}
+function hold(bytes, owner) {
   if (bytes >= 1 << 20 || calls++ % 64 === 0) gc(); // V8 traces what is live now.
-  held += bytes;
+  add(held, owner, bytes);
   note();
 }
-function release(bytes) { note(); held -= bytes; }
+function release(bytes, owner) { note(); add(held, owner, -bytes); }
+
+const queued = new WeakMap();
+const controller = ReadableStreamDefaultController.prototype;
+for (const name of ["enqueue", "close", "error"]) {
+  const original = controller[name];
+  controller[name] = function (chunk) {
+    const stream = queued.get(this) ?? new WeakRef(this);
+    queued.set(this, stream);
+    note();
+    chunks.delete(stream);
+    if (name === "enqueue") { chunks.set(stream, sizeOf(chunk)); hold(0, "streams"); }
+    return original.call(this, chunk);
+  };
+}
+
+/** The last part of a staging scope says whose file it is: "d3" for the fourth download, "direct1" for the second unpack. */
+const ownerOf = (key) => key.startsWith("_staging/") ? key.split("/")[1].split("-").pop() : "published";
+const requests = new Map();
+/** The unpacks that write a file now, when each file was begun and done, and the parts that one unpack uploaded while
+ *  another wrote a file too. */
+const unpacks = { open: new Map(), spans: [], shared: 0 };
+function follows(owner, name, keyOf, then) {
+  const original = owner[name];
+  owner[name] = async function (...args) {
+    add(requests, name, 1);
+    const by = ownerOf(keyOf.call(this, args));
+    const unpack = by.startsWith("direct");
+    if (unpack && name === "uploadPart" && unpacks.open.size > 1) unpacks.shared += 1;
+    const value = await original.apply(this, args);
+    if (unpack && name === "createMultipartUpload") {
+      add(unpacks.open, by, 1);
+      unpacks.spans.push({ unpack: by, from: Date.now() });
+    }
+    if (unpack && (name === "complete" || name === "abort")) {
+      add(unpacks.open, by, -1);
+      Object.assign(unpacks.spans.find((span) => span.unpack === by && !span.to), { to: Date.now(), end: name });
+    }
+    then?.(value);
+    return value;
+  };
+}
 
 const sizeOf = (value) => value instanceof ArrayBuffer || ArrayBuffer.isView(value) ? value.byteLength : 0;
 /** Counts what the call takes until the call is over. */
-function sends(owner, name, bytesOf) {
+function sends(owner, name, bytesOf, whose = () => name) {
   const original = owner[name];
   owner[name] = function (...args) {
-    const bytes = bytesOf(args);
-    hold(bytes);
+    const bytes = bytesOf(args), by = whose.call(this, args);
+    hold(bytes, by);
     const sent = original.apply(this, args);
-    Promise.resolve(sent).then(() => release(bytes), () => release(bytes));
+    Promise.resolve(sent).then(() => release(bytes, by), () => release(bytes, by));
     return sent;
   };
 }
@@ -69,10 +125,10 @@ function receives(owner, name) {
   owner[name] = async function (...args) {
     const value = await original.apply(this, args);
     const bytes = sizeOf(value);
-    hold(bytes);
+    hold(bytes, "received");
     (async () => {
       for (let turn = 0; turn < 20; turn += 1) await null;
-      release(bytes);
+      release(bytes, "received");
     })();
     return value;
   };
@@ -88,6 +144,7 @@ globalThis.Request = new Proxy(Request, {
   },
 });
 receives(Response.prototype, "arrayBuffer");
+receives(Request.prototype, "arrayBuffer");
 sends(ReadableStreamBYOBReader.prototype, "read", ([view]) => view.buffer.byteLength);
 
 class Fetcher {
@@ -101,19 +158,30 @@ export const metered = (env) => Object.create(env, { EGRESS: { value: new Fetche
 let ready;
 async function prepare(env) {
   const bucket = Object.getPrototypeOf(env.STAGING);
-  sends(bucket, "put", ([, value]) => sizeOf(value));
-  sends(Object.getPrototypeOf(env.STAGING.resumeMultipartUpload("probe", "probe")), "uploadPart", ([, value]) => sizeOf(value));
+  const upload = Object.getPrototypeOf(env.STAGING.resumeMultipartUpload("probe", "probe"));
+  const shard = Object.getPrototypeOf(env.DICTIONARIES.get(env.DICTIONARIES.newUniqueId()));
   await env.STAGING.put("probe", "probe");
   receives(Object.getPrototypeOf(await env.STAGING.get("probe")), "arrayBuffer");
   await env.STAGING.delete("probe");
-  sends(Object.getPrototypeOf(env.DICTIONARIES.get(env.DICTIONARIES.newUniqueId())), "fetch", bodyOf);
+  sends(bucket, "put", ([, value]) => sizeOf(value), ([key]) => ownerOf(key));
+  sends(upload, "uploadPart", ([, value]) => sizeOf(value), function () { return ownerOf(this.key); });
+  sends(shard, "fetch", bodyOf, () => "shards");
+  const first = ([key]) => String(key);
+  follows(bucket, "get", first, (object) => { if (object?.body) add(requests, "readBytes", object.range?.length ?? object.size); });
+  for (const name of ["head", "put", "createMultipartUpload"]) follows(bucket, name, first);
+  follows(bucket, "list", () => "");
+  for (const name of ["uploadPart", "complete", "abort"]) follows(upload, name, function () { return this.key; });
+  follows(shard, "fetch", () => "");
 }
 export async function meter(env) {
   await (ready ??= prepare(env));
   note();
-  const { need, wasm, transfers } = peak;
+  const measured = { ...peak, memories: memories(), requests: Object.fromEntries(requests), spans: unpacks.spans, shared: unpacks.shared };
   peak = { need: 0 };
-  return Response.json({ need, wasm, transfers, memories: memories() });
+  requests.clear();
+  unpacks.spans = [];
+  unpacks.shared = 0;
+  return Response.json(measured);
 }
 `;
 const ENTRY = `
@@ -326,12 +394,15 @@ export class Site {
    * Runs one job. `need` is the most WebAssembly memory and transferred JavaScript buffers together, `heap` the most
    * live objects in the JavaScript heap at any time.
    */
-  async measure(name, files, seconds, long) {
+  async measure(name, files, limit, long) {
     const before = this.logs.length;
     await this.meter();
     heap.take();
+    const started = Date.now();
     const id = await this.submit(name, files, long);
-    const job = await this.finished(id, seconds);
+    const job = await this.finished(id, limit);
+    const seconds = (time) => Number(((time - started) / 1000).toFixed(1));
+    const took = seconds(Date.now());
     const measured = await this.meter();
     const live = heap.take();
     const outputs = {};
@@ -354,7 +425,8 @@ export class Site {
     this.objects.clear();
     return {
       name, status: job.status, message: job.fail_message ?? "", stages: (job.stage_log ?? []).map(({ name }) => name),
-      ...measured, heap: live, total: measured.need + live, outputs, logs: this.logs.slice(before),
+      ...measured, seconds: took, 
+      spans: measured.spans.map(({ unpack, from, to, end }) => `${unpack} ${seconds(from)}-${seconds(to)} ${end}`), heap: live, total: measured.need + live, outputs, logs: this.logs.slice(before),
     };
   }
 

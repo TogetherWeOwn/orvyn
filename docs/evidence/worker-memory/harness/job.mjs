@@ -6,6 +6,7 @@
 // SECONDS_LIMIT how long a job may take, 50 by default
 // LANES         the number of download lanes, 3 by default as deployed; workerd runs them all in this isolate
 // OUTPUT        output settings as JSON, by default with TAR unpacking switched on
+// A family with "together" sends the volumes of all its archives in turn in one job and lets two archives unpack at once.
 // V8_FLAGS      --wasm-max-mem-pages=<n> makes V8 refuse to grow a WebAssembly memory past n pages of 64 KiB
 import { scope } from "./bounds.mjs";
 import { createHash } from "node:crypto";
@@ -26,15 +27,20 @@ function archive({ route, ...plan }, index) {
 const paths = process.argv.slice(2);
 const planned = async ([path, name]) => {
   const { families, everything } = JSON.parse(await readFile(path));
-  const { best = everything, s3, long } = name ? families.find(({ family }) => family === name) : {};
-  return { s3, long, jobs: unpack(best.plan).filter(({ route }) => route !== "intake").map(archive) };
+  const { best = everything, s3, long, together } = name ? families.find(({ family }) => family === name) : {};
+  const jobs = unpack(best.plan).filter(({ route }) => route !== "intake").map(archive);
+  const volumes = Math.max(...jobs.map((files) => files.length));
+  const mixed = Array.from({ length: volumes }, (_, volume) => jobs.flatMap((files) => files[volume] ?? [])).flat();
+  return { s3, long, together, jobs: together ? [mixed] : jobs };
 };
-const { s3, long, jobs } = paths[0].endsWith(".json")
+const { s3, long, together, jobs } = paths[0].endsWith(".json")
   ? await planned(paths)
   : { jobs: [await Promise.all(paths.map(async (path) => ({ name: basename(path), data: await readFile(path) })))] };
 const site = await Site.open();
 try {
-  await site.configure({ s3, output: JSON.parse(process.env.OUTPUT ?? `{"unpack_tar":true}`) });
+  await site.configure({ s3, output: {
+    unpack_tar: true, ...together && { direct_unpack_concurrency: 2 }, ...JSON.parse(process.env.OUTPUT ?? "{}"),
+  } });
   for (const files of jobs) {
     const { logs, ...row } = await site.measure(files[0].name, files, Number(process.env.SECONDS_LIMIT ?? 50), long);
     row.over = row.total > LIMIT;
