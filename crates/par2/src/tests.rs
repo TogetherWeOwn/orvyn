@@ -322,6 +322,9 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
             assert_eq!(set.recovery.keys().copied().collect::<Vec<_>>(), [1]);
             assert_eq!(set.files().len(), 2);
             assert!(set.holds(&volume) && !set.holds(&unreadable));
+            let alone = RecoverySet::read_index(&storage, &index, &cancel).await;
+            let alone = alone.unwrap();
+            assert!(alone.holds(&index) && !alone.holds(&volume));
             let id = set.id();
             let volumes = [unreadable, volume, index];
             let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
@@ -335,7 +338,12 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 &[0; 12],
             );
             let forged = job.stage("forged", stream::iter([Ok(forged)])).await?;
-            let [unreadable, ..] = volumes;
+            let [unreadable, _, index] = volumes;
+            let volumes = [forged, index];
+            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+            assert_eq!(found.unwrap(), Some(id));
+
+            let [forged, _] = volumes;
             let mut volumes = [unreadable, forged];
             for _ in 0..2 {
                 let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;

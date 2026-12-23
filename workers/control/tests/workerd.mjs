@@ -411,6 +411,7 @@ const sfvReads = new Map();
 const sfvManifestReads = new Map();
 const extractedScopeReads = new Map();
 const stagedChangeReads = new Map();
+let slowRetention = false;
 let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
@@ -507,7 +508,11 @@ async function articles(request) {
   if (new URL(request.url).pathname === "/provider") {
     return (await mf.getWorker("provider-controls")).fetch(request);
   }
-  const { ids, server, stat } = await request.json();
+  const { ids, server, stat, posted_at } = await request.json();
+  if (slowRetention && server === 1) {
+    await setTimeout(4_500);
+    if (Date.now() / 1000 - posted_at > 30 * 86_400) return new Response(null, { status: 204 });
+  }
   if (ids.includes("<missing-preflight>")) preflightReferences.add(request.headers.get("x-request-id"));
   if (server === 1 && ids.includes("<policy-cooldown-0>")) {
     rejectedCooldownBatches += 1;
@@ -1187,6 +1192,7 @@ import { sampleResumeFixture, sampleResumeName } from "./tests/sample-resume-fix
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagedChangeFixture } from "./tests/staged-change-fixture.mjs";
+import { earlierVersionFixture } from "./tests/earlier-version-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
@@ -1520,6 +1526,10 @@ export class DownloadPipeline extends Pipeline {
         }));
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
+    if (jobName.startsWith("Earlier version ")) {
+      const run = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
+      return new PipelineRunner().run(event.payload, this.env, fast(step, run));
+    }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
     let singles;
@@ -1798,6 +1808,8 @@ const controlModules = [
     contents: await read(root, "tests/extracted-scopes-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staged-change-fixture.mjs", root)),
     contents: await read(root, "tests/staged-change-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/earlier-version-fixture.mjs", root)),
+    contents: await read(root, "tests/earlier-version-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
@@ -5810,8 +5822,8 @@ async function parityNameSmoke(bucket, staging, settings) {
   await save();
   const digest = (body) => createHash("sha256").update(body).digest("hex");
   let lastJob;
-  const published = async (name, articles, expected) => {
-    const id = await add(name, articles, 0, "", { pp: "1" });
+  const published = async (name, articles, expected, fields = {}) => {
+    const id = await add(name, articles, 0, "", { pp: "1", ...fields });
     lastJob = id;
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
@@ -5907,6 +5919,13 @@ async function parityNameSmoke(bucket, staging, settings) {
     assert.deepEqual(reads, [[`<${filmVolume[0]}>`, 0], [`<${recentVolume[0]}>`, 1]],
       "each volume is read once, from the first provider that still has posts of its age");
   }
+  postedAt.set(filmVolume[0], Math.floor(Date.now() / 1000) - 30 * day + 3);
+  const slowStart = calls.length;
+  slowRetention = true;
+  await published("PAR2 volume that passes a retention limit during a request", ["parity-film", "swap-par2", filmVolume, recentVolume, "parity-note"], [["film.bin", film], note]);
+  slowRetention = false;
+  assert.ok(calls.slice(slowStart).some(([id, provider]) => id === `<${recentVolume[0]}>` && provider === 1),
+    "a newer volume keeps its provider when an older one passes the limit");
   settings.reject_duplicates = reject_duplicates;
   settings.servers[1].policy = policy;
   postedAt.clear();
@@ -5944,6 +5963,27 @@ async function parityNameSmoke(bucket, staging, settings) {
     ["parity-film", "parity-film-sfv", "parity-blank-index", "shared-a-par2", "shared-a"],
     [["film.bin", film], parts.get("<parity-film-sfv>"), ["a.bin", sharedBytes]]);
   await published("ZIP beside an unreadable PAR2", ["parity-film-zip", "parity-blank-index"], [zip]);
+  const { passwords } = settings;
+  const encrypted = parts.get("<zip>");
+  parts.set("<parity-encrypted>", encrypted);
+  settings.passwords = [];
+  settings.reject_duplicates = false;
+  settings.output.password_action = "keep_archive";
+  await save();
+  await published("Encrypted ZIP without PAR2 or its password", ["parity-encrypted"], [encrypted]);
+  await published("Encrypted ZIP with its password beside an unreadable PAR2", ["parity-encrypted", "parity-blank-index"],
+    [encrypted], { password: "fixture-pass" });
+  for (const [level, action] of [["1", "keep_archive"], ["1", "fail"], ["2", "keep_archive"], ["3", "keep_archive"]]) {
+    settings.output.password_action = action;
+    await save();
+    const name = `Encrypted ZIP beside an unreadable PAR2 ${level} ${action}`;
+    const id = await add(name, ["parity-encrypted", "parity-blank-index"], 0, "", { pp: level });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", name);
+    assert.match(result.fail_message, /password/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects, [], name);
+  }
+  Object.assign(settings, { passwords, reject_duplicates });
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -5998,6 +6038,38 @@ async function stagedChangeSmoke(bucket, staging, settings) {
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
     verdicts[name] = { status: result.status, attempts: attempts.length };
     stagedChangeReads.delete(id);
+  }
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
+  if (shard === "parity-names") console.log(JSON.stringify(verdicts));
+}
+
+async function earlierVersionSmoke(db, bucket, staging, settings) {
+  const { output, reject_duplicates } = settings;
+  settings.output = { ...output, download_all_parity: true, direct_unpack: false, quick_verify: true };
+  settings.reject_duplicates = false;
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await save();
+  const damaged = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
+  const verdicts = {};
+  for (const [mode, articles, attempt, expected] of [
+    ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["refused", damaged, 1, []],
+    ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
+  ]) {
+    const name = `Earlier version ${mode}`;
+    const id = await add(name, articles, 0, "", { pp: "1" });
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}/`;
+    const actual = await Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => [
+      key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
+    ]));
+    assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
+    assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
+    assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
+    assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
+    verdicts[mode] = result.status;
   }
   Object.assign(settings, { output, reject_duplicates });
   await save();
@@ -6148,6 +6220,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await sfvManifestSmoke(bucket, staging, settings);
   await parityNameSmoke(bucket, staging, settings);
   await stagedChangeSmoke(bucket, staging, settings);
+  await earlierVersionSmoke(db, bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
   await extractedScopeSmoke(bucket, staging, settings);
   await publishClaim(db, bucket, settings);
@@ -7572,6 +7645,7 @@ try {
   if (shard === "parity-names") {
     await parityNameSmoke(bucket, staging, await fixtureSettings());
     await stagedChangeSmoke(bucket, staging, await fixtureSettings());
+    await earlierVersionSmoke(db, bucket, staging, await fixtureSettings());
   }
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
