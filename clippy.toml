@@ -4,6 +4,8 @@ allow-dbg-in-tests = true
 
 disallowed-methods = [
     { path = "nzb_storage::multipart::MultipartStore::begin", reason = "begin uploads with nzb_storage::begin_recorded, which aborts the upload when its ID cannot be recorded for cleanup" },
+    { path = "futures_util::lock::Mutex::lock_owned", reason = "an aborted Durable Object never frees this guard, so objects that share the lock wait for good; claim nzb_core::lane_slots::Slots through Phase::claim_slots, whose claims lapse" },
+    { path = "tokio::sync::Semaphore::acquire_many_owned", reason = "an aborted Durable Object never frees this guard, so objects that share the lock wait for good; claim nzb_core::lane_slots::Slots through Phase::claim_slots, whose claims lapse" },
     { path = "worker::Fetch::send", reason = "use outbound::Client for configured URLs so fetch spans cannot record credentials in their paths" },
     { path = "web_sys::WorkerGlobalScope::fetch_with_request", reason = "send private requests through the isolated Transport in workers/egress/entry.mjs to keep URL paths out of traces" },
 ]
