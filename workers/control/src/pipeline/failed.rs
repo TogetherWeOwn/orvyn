@@ -82,7 +82,7 @@ impl Pipeline {
             .map_err(storage_error)?;
             let final_journal = FinalJournal {
                 db: context.db,
-                job_id: context.id,
+                job: context.job,
             };
             let mut published = false;
             for (position, file) in retained {

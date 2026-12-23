@@ -19,7 +19,7 @@ use super::{
 use crate::{
     api::{self, Params},
     config,
-    coordinator::{self, Command, ID_PREFIX},
+    coordinator::{self, instance_id, Command, ID_PREFIX},
     db::{FinalJournal, Job},
     error,
     output::{self, Collision, Policy, Sort, UnwantedAction},
@@ -325,7 +325,7 @@ impl Pipeline {
                         None,
                         settings.category_directory(&job.category),
                         &job.name,
-                        context.id,
+                        &instance_id(job),
                     )
                 })
             };
@@ -386,7 +386,7 @@ impl Pipeline {
                 };
             let final_journal = FinalJournal {
                 db: context.db,
-                job_id: context.id,
+                job: context.job,
             };
             let volumes = context.open_archive(archive).await?;
             let volumes = volumes.iter().collect::<Vec<_>>();
@@ -561,7 +561,13 @@ impl Pipeline {
             let inline = inline && matches!(&settings.destination, config::Destination::R2);
             let root = match job.output_prefix.as_deref().filter(|_| inline) {
                 Some(prefix) => prefix.to_owned(),
-                None => root_path(policy, sort.as_ref(), directory, &job.name, context.id),
+                None => root_path(
+                    policy,
+                    sort.as_ref(),
+                    directory,
+                    &job.name,
+                    &instance_id(job),
+                ),
             };
             if let Some(prefix) = job.output_prefix.as_deref().filter(|_| inline) {
                 let saved = context
@@ -780,7 +786,7 @@ async fn publish_standalone_r2(
     let destination = R2Store(context.env.bucket("COMPLETED")?);
     let journal = FinalJournal {
         db: context.db,
-        job_id: context.id,
+        job: context.job,
     };
     let results = stream::iter(artifacts)
         .map(|file| async {

@@ -21,7 +21,9 @@ use super::{
     direct, manifest_key, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase,
     Pipeline, WorkflowStep, MAX_MANIFEST,
 };
-use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
+use crate::{
+    config, coordinator::instance_id, db::FinalJournal, error, output, window::CheckpointPool,
+};
 
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
@@ -434,14 +436,21 @@ impl Pipeline {
             if !state.finished {
                 return Err(error("RAR5 extraction is incomplete"));
             }
-            context
-                .db
-                .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[destination.root.as_str().into(), context.id.into()],
-                )?
-                .run()
-                .await?;
+            let prefix = context.db.sql(
+                "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
+                &[destination.root.as_str().into(), context.id.into()],
+            )?;
+            // The object that extracted the file for this attempt can run an older version, which
+            // does not record the attempt.
+            let attempt = context.db.sql(
+                "UPDATE final_objects SET attempt = ?1 WHERE job_id = ?2 AND object_key = ?3",
+                &[
+                    context.job.attempt.into(),
+                    context.id.into(),
+                    destination.key.as_str().into(),
+                ],
+            )?;
+            context.db.0.batch(vec![prefix, attempt]).await?;
             let store = R2Store(context.env.bucket("COMPLETED")?);
             complete_member(
                 &store,
@@ -500,7 +509,7 @@ async fn direct_output(
         None,
         settings.category_directory(&job.category),
         &job.name,
-        context.id,
+        &instance_id(&job),
     );
     let key = format!("{root}/{relative}");
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
@@ -1138,7 +1147,7 @@ async fn begin_destination(context: &Phase<'_>, store: &R2Store, object: &str) -
     .await?;
     let journal = FinalJournal {
         db: context.db,
-        job_id: context.id,
+        job: context.job,
     };
     store
         .begin_journaled_publication(object, &context.cancel, &journal)

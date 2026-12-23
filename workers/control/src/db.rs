@@ -7,6 +7,8 @@ use worker::{wasm_bindgen::JsValue, D1Database, D1PreparedStatement, D1Result, E
 
 use crate::credentials::QueueReadGate;
 
+pub const NEW_ATTEMPT_PHASE: &str = "Starting again";
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Job {
     pub id: String,
@@ -761,38 +763,69 @@ impl Db {
             .all().await?.results()
     }
 
-    /// Returns a running job to the queue as a new attempt, after a cleanup of its published files.
-    /// Nested NZBs that the ended attempt staged but never released are withdrawn with it, or they
-    /// would count as duplicates of the ones that the new attempt stages.
-    pub async fn start_over(&self, id: &str, attempt: u32) -> Result<()> {
+    /// Asks the queue to end this attempt and start a new one. An older version that takes over
+    /// drops the request, because it writes its own phase. Returns false once the attempt is over.
+    pub async fn request_new_attempt(&self, id: &str, attempt: u32) -> Result<bool> {
+        let result = self
+            .sql(
+                "UPDATE jobs SET phase = iif(running = 1, ?3, phase)
+                 WHERE id = ?1 AND attempt = ?2 AND state IN ('active', 'paused', 'queued')",
+                &[id.into(), attempt.into(), NEW_ATTEMPT_PHASE.into()],
+            )?
+            .run()
+            .await?;
+        Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+    }
+
+    /// Returns the job in the slot to the queue as a new attempt, after a cleanup of its published
+    /// files. The attempt that it had must have ended, or an older version could go on with it. Nested
+    /// NZBs that were staged but never released are withdrawn, or they would count as duplicates of
+    /// the ones that the new attempt stages. Without its NZB the job cannot run again, so it fails.
+    pub async fn start_over(&self, id: &str, attempt: u32, has_index: bool) -> Result<()> {
         let update = |changes: &str| {
             self.sql(
                 &format!(
                     "WITH ended AS (SELECT id FROM jobs WHERE id = ?1 AND attempt = ?2
-                         AND running = 1 AND state IN ('active', 'paused'))
-                     UPDATE jobs SET {changes}"
+                         AND running = 1 AND state IN ('active', 'paused', 'completed'))
+                     {changes}"
                 ),
                 &[id.into(), attempt.into()],
             )
         };
         let nested = update(
-            "state = 'deleted', hidden = 1, phase = 'Intake failed', cleanup = 1
+            "UPDATE jobs SET state = 'deleted', hidden = 1, phase = 'Intake failed', cleanup = 1
              WHERE state = 'ingesting' AND nested_parent IN ended",
         )?;
-        let parent = update(
-            "state = iif(state = 'active', 'queued', state), phase = 'Waiting',
-                running = 0, started = 0, attempt = attempt + 1, started_at_ms = NULL, done_bytes = 0,
-                download_rate = 0, rate_updated_ms = 0, output_prefix = NULL,
-                publication_destination = NULL, failed_output = 1, cleanup = 1
-             WHERE id IN ended",
+        let published = update(
+            "INSERT OR IGNORE INTO final_objects (job_id, object_key)
+             SELECT job_id, object_key FROM completed_objects WHERE job_id IN ended",
         )?;
-        self.0.batch(vec![nested, parent]).await?;
-        match self.job(id).await? {
-            Some(job) if job.attempt == attempt && job.state != "cancelling" => {
-                Err(crate::error("waiting for the job to regain the queue slot"))
-            }
-            _ => Ok(()),
-        }
+        let kept = update("DELETE FROM completed_objects WHERE job_id IN ended")?;
+        let parent = update(if has_index {
+            "UPDATE jobs SET state = iif(state = 'paused', state, 'queued'), phase = 'Waiting',
+                running = 0, started = 0, attempt = attempt + 1, started_at_ms = NULL, done_bytes = 0,
+                download_rate = 0, rate_updated_ms = 0, output = NULL, output_prefix = NULL,
+                publication_destination = NULL, failed_output = 1, cleanup = 1
+             WHERE id IN ended"
+        } else {
+            "UPDATE jobs SET state = 'failed', output = NULL, output_prefix = NULL, cleanup = 1,
+                failure = 'The files were not checked before an update. Add the NZB again'
+             WHERE id IN ended"
+        })?;
+        self.0.batch(vec![nested, published, kept, parent]).await?;
+        Ok(())
+    }
+
+    /// Who else published files of this job: `None` for nobody, 0 for its ended attempts and 1 for
+    /// an older version that worked on the current attempt.
+    pub async fn other_files(&self, id: &str) -> Result<Option<u8>> {
+        self.sql(
+            "SELECT max(attempt IS NULL) AS older FROM final_objects WHERE job_id = ?1
+             AND attempt IS NOT (SELECT attempt FROM jobs WHERE id = ?1) HAVING count(*) > 0",
+            &[id.into()],
+        )?
+        .first(Some("older"))
+        .await
     }
 
     pub async fn progress(&self, id: &str, phase: &str, bytes: u64) -> Result<()> {
@@ -1364,7 +1397,7 @@ impl CleanupJournal for Journal<'_> {
 
 pub struct FinalJournal<'a> {
     pub db: &'a Db,
-    pub job_id: &'a str,
+    pub job: &'a Job,
 }
 
 impl PublicationJournal for FinalJournal<'_> {
@@ -1373,19 +1406,21 @@ impl PublicationJournal for FinalJournal<'_> {
         struct Previous {
             upload_id: String,
         }
-        let args = [self.job_id.into(), key.into()];
+        let id = self.job.id.as_str();
         let reserve = self
             .db
             .sql(
-                "INSERT OR IGNORE INTO final_objects (job_id, object_key) VALUES (?, ?)",
-                &args,
+                "INSERT INTO final_objects (job_id, object_key, attempt) VALUES (?, ?, ?)
+                 ON CONFLICT (job_id, object_key) DO UPDATE SET attempt = excluded.attempt
+                 WHERE attempt IS NOT NULL",
+                &[id.into(), key.into(), self.job.attempt.into()],
             )
             .map_err(journal_error)?;
         let read = self
             .db
             .sql(
                 "SELECT upload_id FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                &args,
+                &[id.into(), key.into()],
             )
             .map_err(journal_error)?;
         let results = self
@@ -1408,7 +1443,7 @@ impl PublicationJournal for FinalJournal<'_> {
             .sql(
                 "INSERT INTO final_uploads (job_id, object_key, upload_id) VALUES (?, ?, ?)
                  ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = excluded.upload_id",
-                &[self.job_id.into(), key.into(), upload_id.into()],
+                &[self.job.id.as_str().into(), key.into(), upload_id.into()],
             )
             .map_err(journal_error)?
             .run()

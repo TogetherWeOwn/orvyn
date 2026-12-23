@@ -32,6 +32,7 @@ use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
+    coordinator::{clean_outputs, instance_id},
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
     runtime::{any_version_step, step, step_with_timeout, WorkflowStep},
@@ -84,6 +85,8 @@ const MAX_EARLY_ARCHIVES: usize = 32;
 const MAX_CHECKED_VOLUMES: usize = 8;
 const WITHDRAW_PAGES: usize = 12;
 const WITHDRAW_PHASE: &str = "Withdrawing early output";
+// Longer than a deploy leaves the queue on its old version, with the retries of the step.
+const NEW_ATTEMPT_REQUESTS: usize = 60;
 
 #[derive(Deserialize)]
 struct StagedKey {
@@ -513,6 +516,9 @@ pub struct Outcome {
     pub nested_jobs: u8,
     #[serde(default, rename = "repair_failure")]
     pub failure: Option<failed::OutcomeFailure>,
+    /// The version that checked the files. An older version does not say.
+    #[serde(default)]
+    pub version: u8,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1945,28 +1951,6 @@ impl Pipeline {
         .await
     }
 
-    /// Removes the RAR5 state that a new attempt would resume, and returns the current attempt.
-    async fn forget_rar5(&self, db: &Db) -> Result<u32> {
-        let states: Vec<StagedKey> = db
-            .sql(
-                "SELECT object_key FROM staging_uploads
-                 WHERE job_id = ? AND (object_key LIKE '%-rar5/manifest.json'
-                     OR object_key LIKE '%-catalog/manifest.json')",
-                &[self.id.as_str().into()],
-            )?
-            .all()
-            .await?
-            .results()?;
-        let staging = self.env.bucket("STAGING")?;
-        for state in states {
-            // A slice that still runs would write its state again, so wait for it first.
-            cleanup_rar5_dictionary(&self.env, &self.id, &state.object_key).await?;
-            staging.delete(state.object_key).await?;
-        }
-        let job = db.job(&self.id).await?;
-        Ok(job.ok_or_else(|| error("missing job"))?.attempt)
-    }
-
     async fn group_opaque_rar(&self, mut archives: Vec<Archive>) -> Result<Option<Vec<Archive>>> {
         self.phase("Verifying and repairing", async |context| {
             let mut candidates = Vec::new();
@@ -2161,7 +2145,7 @@ impl Pipeline {
                 if context.cancel.is_cancelled() {
                     return Err(error("withdrawal cancelled"));
                 }
-                if !crate::coordinator::clean_outputs(context.env, context.db, context.id).await? {
+                if !clean_outputs(context.env, context.db, context.id, false).await? {
                     continue;
                 }
                 let prefix = format!("_staging/{}-verified", self.id);
@@ -2214,7 +2198,8 @@ impl Pipeline {
             let directory = settings.category_directory(&job.category);
             let root = job
                 .output_prefix
-                .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, self.id));
+                .clone()
+                .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, instance_id(&job)));
             context.record_output(&settings.destination, &root).await?;
             let (r2, s3, current);
             let destination: WorkerDestination<'_, crate::outbound::Client<'_>> =
@@ -2240,7 +2225,7 @@ impl Pipeline {
             let journal = context.journal();
             let final_journal = FinalJournal {
                 db: context.db,
-                job_id: self.id.as_str(),
+                job: &job,
             };
             let staging = StagedScopes::load(
                 &journal,
@@ -2319,16 +2304,26 @@ impl PipelineRunner {
             id: id.clone(),
         };
         let outcome = observability::scope(Some(context.clone()), async {
-            let outcome = match run(pipeline.clone(), &workflow).await {
+            let outcome = async {
+                let outcome = run(pipeline.clone(), &workflow).await?;
+                if outcome.output.is_some() {
+                    remove_other_files(&pipeline, &workflow).await?;
+                }
+                Ok::<_, worker::Error>(outcome)
+            };
+            let outcome = match outcome.await {
                 Err(err) if err.to_string() == crate::runtime::FOREIGN_STEP => {
-                    start_over(&pipeline, &workflow)
+                    request_new_attempt(&pipeline, &workflow)
                         .await
                         .map(|()| Outcome::default())
                 }
                 outcome => outcome,
             };
             settle(&env, id.clone()).await;
-            outcome
+            outcome.map(|outcome| Outcome {
+                version: crate::runtime::VERSION,
+                ..outcome
+            })
         })
         .await
         .and_then(|outcome| Ok(serde_wasm_bindgen::to_value(&outcome)?));
@@ -2384,14 +2379,7 @@ async fn settle(env: &Env, id: String) {
 }
 
 async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
-    let cancelled = Outcome {
-        output: None,
-        download_bytes: None,
-        hold: None,
-        discard: false,
-        nested_jobs: 0,
-        failure: None,
-    };
+    let cancelled = Outcome::default();
     let db = Db::new(&pipeline.env)?;
     let pp = db
         .job(&pipeline.id)
@@ -3409,10 +3397,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     Ok(Outcome {
         output,
         download_bytes: Some(state.bytes),
-        hold: None,
-        discard: false,
-        nested_jobs: 0,
-        failure: None,
+        ..cancelled
     })
 }
 
@@ -3498,30 +3483,81 @@ fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bo
         .all(|volume| covered.contains(&(volume.scope.clone(), volume.key.clone())))
 }
 
-/// Runs the job again as a new attempt after another version worked on this one. That version may
-/// have saved more results, published files or queued nested NZBs. One update gives up the slot,
-/// so whichever version runs next removes them and starts clean.
-async fn start_over(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
-    // The first step saves which attempt the second one ends, so a repeated second step cannot
-    // end the new attempt.
-    let mut attempt = None;
-    for name in ["prepare a new attempt", "start a new attempt"] {
-        let pipeline = pipeline.clone();
-        attempt = any_version_step(workflow, name, "2 hours", move |_| {
-            let pipeline = pipeline.clone();
-            async move {
-                let db = Db::new(&pipeline.env)?;
-                let Some(attempt) = attempt else {
-                    return pipeline.forget_rar5(&db).await.map(Some);
-                };
-                nzb_core::observability::note("foreign_step_restarted");
-                db.start_over(&pipeline.id, attempt).await?;
-                Ok(Some(attempt))
-            }
-        })
-        .await?;
+/// Deletes the saved state of RAR5 extractions, so that a new attempt cannot resume it.
+pub(crate) async fn forget_rar5(env: &Env, db: &Db, id: &str) -> Result<()> {
+    let states: Vec<StagedKey> = db
+        .sql(
+            "SELECT object_key FROM staging_uploads
+             WHERE job_id = ? AND (object_key LIKE '%-rar5/manifest.json'
+                 OR object_key LIKE '%-catalog/manifest.json')",
+            &[id.into()],
+        )?
+        .all()
+        .await?
+        .results()?;
+    let staging = env.bucket("STAGING")?;
+    for state in states {
+        // A slice that still runs would write its state again, so wait for it first.
+        cleanup_rar5_dictionary(env, id, &state.object_key).await?;
+        staging.delete(state.object_key).await?;
     }
     Ok(())
+}
+
+/// Another version worked on this attempt. It may have saved more results, published files or
+/// queued nested NZBs, and it would go on with them if it took over again. So the queue ends this
+/// attempt before it starts a new one. During a deploy the queue can still run an older version
+/// that ignores the request, so this repeats it.
+async fn request_new_attempt(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
+    let pipeline = pipeline.clone();
+    any_version_step(workflow, "wait for a new attempt", "2 hours", move |_| {
+        let pipeline = pipeline.clone();
+        async move {
+            let db = Db::new(&pipeline.env)?;
+            let job = db.job(&pipeline.id).await?;
+            let attempt = job.ok_or_else(|| error("missing job"))?.attempt;
+            for _ in 0..NEW_ATTEMPT_REQUESTS {
+                if !db.request_new_attempt(&pipeline.id, attempt).await? {
+                    return Ok(());
+                }
+                Delay::from(crate::runtime::poll_interval(
+                    &pipeline.env,
+                    Duration::from_secs(5),
+                ))
+                .await;
+            }
+            Err(error("the queue did not start a new attempt"))
+        }
+    })
+    .await
+}
+
+/// Removes the files that ended attempts left. An older version that published files in this attempt
+/// wrote to the same folder, where its last write can replace a verified file, so the job needs a
+/// new attempt.
+async fn remove_other_files(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
+    let found = Db::new(&pipeline.env)?.other_files(&pipeline.id).await;
+    if matches!(found, Ok(None)) {
+        return Ok(());
+    }
+    let pipeline = pipeline.clone();
+    let removed = any_version_step(workflow, "remove other files", "2 hours", move |_| {
+        let pipeline = pipeline.clone();
+        async move {
+            let db = Db::new(&pipeline.env)?;
+            if db.other_files(&pipeline.id).await? == Some(1) {
+                return Ok(false);
+            }
+            while !clean_outputs(&pipeline.env, &db, &pipeline.id, true).await? {}
+            Ok(true)
+        }
+    })
+    .await?;
+    if removed {
+        Ok(())
+    } else {
+        Err(error(crate::runtime::FOREIGN_STEP))
+    }
 }
 
 async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {

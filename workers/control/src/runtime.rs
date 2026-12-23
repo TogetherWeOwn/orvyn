@@ -176,6 +176,15 @@ pub struct Status {
     pub error: Option<WorkflowError>,
 }
 
+impl Status {
+    /// Whether another version published the files, which can be files that this version refuses.
+    pub fn is_foreign(&self) -> bool {
+        self.output.as_ref().is_some_and(|outcome| {
+            outcome.version != VERSION && (outcome.output.is_some() || outcome.nested_jobs > 0)
+        })
+    }
+}
+
 #[derive(Deserialize)]
 pub struct WorkflowError {
     pub message: String,
@@ -315,7 +324,7 @@ fn duration_ms(text: &str) -> u64 {
 }
 
 /// Change this when a later version must not use the results that this version saves.
-const MARK: &str = "(saved by version 2)";
+pub const VERSION: u8 = 2;
 pub const FOREIGN_STEP: &str = "another version saved the result of this step";
 
 pub fn step<'a, T, F, Fut>(
@@ -443,7 +452,7 @@ async fn run_step(
     let settled = Promise::new(&mut |resolve, _| settle = Some(resolve));
     let mark: Closure<dyn Fn() -> Promise> = Closure::new(move || settled.clone());
     let marked = workflow.run_step(
-        &format!("{name} {MARK}"),
+        &format!("{name} (saved by version {VERSION})"),
         &options,
         mark.as_ref().unchecked_ref(),
     );

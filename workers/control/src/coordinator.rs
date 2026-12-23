@@ -1229,8 +1229,22 @@ impl QueueCoordinator {
                 WorkflowSyncFailure::Sync
             }
         })?;
+        let ended = matches!(
+            status.status.as_str(),
+            "complete" | "errored" | "terminated"
+        );
+        let restart = job.phase == crate::db::NEW_ATTEMPT_PHASE || status.is_foreign();
+        if restart && job.state != "cancelling" {
+            if ended {
+                self.start_over(db, &job, true).await?;
+            } else {
+                instance.terminate().await?;
+                self.soon.set(true);
+            }
+            return Ok(());
+        }
         match status.status.as_str() {
-            "complete" | "errored" | "terminated" => {
+            _ if ended => {
                 let download_bytes = status
                     .output
                     .as_ref()
@@ -1369,11 +1383,31 @@ impl QueueCoordinator {
         Ok(())
     }
 
+    async fn start_over(&self, db: &Db, job: &Job, has_index: bool) -> Result<()> {
+        crate::pipeline::forget_rar5(&self.env, db, &job.id).await?;
+        db.start_over(&job.id, job.attempt, has_index).await?;
+        observability::note("foreign_step_restarted");
+        self.soon.set(true);
+        Ok(())
+    }
+
     async fn cleanup(&self, db: &Db, id: &str) -> Result<()> {
         let job = db
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
+        if job.state == "completed" && job.running == 1 && job.output.is_some() {
+            let workflow = Workflow::new(&self.env)?;
+            let status = workflow
+                .instance(&instance_id(&job))
+                .await?
+                .status()
+                .await?;
+            if status.is_foreign() {
+                let has_index = staging::index_exists(&self.env, id).await?;
+                return self.start_over(db, &job, has_index).await;
+            }
+        }
         if job.failed_output != 0 && matches!(job.state.as_str(), "queued" | "paused" | "ingesting")
         {
             if self.clean_outputs(db, id).await? {
@@ -1580,11 +1614,13 @@ impl QueueCoordinator {
         Ok(())
     }
     async fn clean_outputs(&self, db: &Db, id: &str) -> Result<bool> {
-        clean_outputs(&self.env, db, id).await
+        clean_outputs(&self.env, db, id, false).await
     }
 }
 
-pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> {
+/// Removes one page of the job's published files, or with `others` only of those that its current
+/// attempt did not write. Returns true once none is left.
+pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str, others: bool) -> Result<bool> {
     {
         use crate::pipeline::FAILED_PREFIX;
         use nzb_storage::{s3::S3Store, workers::WorkerHttp};
@@ -1592,6 +1628,9 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
+        // A write that was already on its way can bring a file back after this. So a job that goes on
+        // keeps the row, marked with attempt -1, and removes the file again before it completes.
+        let again = !others && !matches!(job.state.as_str(), "completed" | "failed" | "deleted");
         if job.state == "completed" {
             let preserve = db.sql(
                 "INSERT OR IGNORE INTO completed_objects (job_id, object_key)
@@ -1614,8 +1653,15 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
                  WHERE final_objects.job_id = ?1 AND NOT (
                      ?2 AND substr(object_key, 1, length(?3)) = ?3
                      AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND hidden = 0 AND state = 'failed')
-                 ) LIMIT 24",
-                &[id.into(), job.failed_output.into(), FAILED_PREFIX.into()],
+                 ) AND NOT (?4 AND attempt IS ?5) AND NOT (?6 AND attempt IS -1) LIMIT 24",
+                &[
+                    id.into(),
+                    job.failed_output.into(),
+                    FAILED_PREFIX.into(),
+                    u8::from(others).into(),
+                    job.attempt.into(),
+                    u8::from(again).into(),
+                ],
             )?
             .all()
             .await?
@@ -1678,18 +1724,27 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
             .iter()
             .map(|entry| entry.object_key.as_str())
             .collect();
-        db.sql(
-            "DELETE FROM final_objects WHERE job_id = ?1
-             AND object_key IN (SELECT value FROM json_each(?2))",
+        let keys = serde_json::to_string(&keys).map_err(|e| error(e.to_string()))?;
+        let page = "job_id = ?1 AND object_key IN (SELECT value FROM json_each(?2))";
+        let forget = db.sql(
+            &format!(
+                "DELETE FROM final_objects WHERE {page}
+                 AND NOT (?3 AND substr(object_key, 1, length(?4)) <> ?4)"
+            ),
             &[
                 id.into(),
-                serde_json::to_string(&keys)
-                    .map_err(|e| error(e.to_string()))?
-                    .into(),
+                keys.as_str().into(),
+                u8::from(again).into(),
+                FAILED_PREFIX.into(),
             ],
-        )?
-        .run()
-        .await?;
+        )?;
+        let args = [id.into(), keys.as_str().into()];
+        let aborted = db.sql(&format!("DELETE FROM final_uploads WHERE {page}"), &args)?;
+        let removed = db.sql(
+            &format!("UPDATE final_objects SET attempt = -1 WHERE {page}"),
+            &args,
+        )?;
+        db.0.batch(vec![forget, aborted, removed]).await?;
         Ok(false)
     }
 }
