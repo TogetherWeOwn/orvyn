@@ -42,7 +42,7 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
   elif [[ "$1" != shards ]]; then
     exec node "$test" "$wrangler" "$1"
   fi
-  shards=(queue archives operations step-stats lanes)
+  shards=(all step-stats lanes)
   pids=()
   for shard in "${shards[@]}"; do
     node "$test" "$wrangler" "$shard" &
