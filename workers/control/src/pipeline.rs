@@ -411,6 +411,11 @@ struct Artifact {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
+    /// Set by the check, so a result that an earlier version saved has none. `false` means that
+    /// PAR2 data which could not be read may describe this archive volume, and only unpacking it
+    /// shows that it is whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proven: Option<bool>,
 }
 
 impl Artifact {
@@ -425,6 +430,7 @@ impl Artifact {
             crcs: None,
             etag: staged.etag().map(str::to_owned),
             landed_ms: None,
+            proven: None,
         }
     }
 
@@ -555,6 +561,24 @@ enum Verified {
 struct Deferred {
     volumes: Vec<(usize, String)>,
     probed: bool,
+}
+
+impl Verified {
+    /// An earlier version saved this result. It can accept files that this version refuses.
+    fn outdated(&self) -> bool {
+        let unproven = |files: &Vec<Artifact>| files.iter().any(|file| file.proven.is_none());
+        match self {
+            Self::Files(files) => unproven(files),
+            Self::Fallback {
+                unchecked_archives,
+                verified,
+                retained,
+            } => [unchecked_archives, verified, retained]
+                .into_iter()
+                .any(unproven),
+            Self::NeedRecovery { .. } | Self::Unrepairable { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1478,6 +1502,7 @@ impl Pipeline {
                     parts,
                 }),
             landed_ms: Some(landed),
+            proven: None,
         })
     }
 
@@ -1559,11 +1584,11 @@ impl Pipeline {
 
     async fn verify(
         &self,
-        downloads: Vec<Artifact>,
+        mut downloads: Vec<Artifact>,
         mut deferred: Deferred,
         parity_hints: &BTreeMap<String, String>,
         keep_parity: bool,
-        reuse: &[CheckedFile],
+        mut reuse: &[CheckedFile],
     ) -> Result<Option<Verified>> {
         self.phase("Verifying and repairing", async |context| {
             use nzb_storage::RangeStore;
@@ -1591,6 +1616,17 @@ impl Pipeline {
             )
             .await
             .map_err(storage_error)?;
+            // An earlier version saved no ETag for an object that it found with a HEAD request.
+            // Its digest and check results may describe other bytes, so read this object again.
+            for artifact in &mut downloads {
+                if artifact.bytes != 0 && artifact.etag().is_none() {
+                    let staged = context.open_from(&scopes, artifact).await?;
+                    let object = context.store.0.head(staged.key()).await?;
+                    artifact.etag = object.map(|object| object.etag());
+                    artifact.digest = None;
+                    reuse = &[];
+                }
+            }
             let probes: Vec<_> = futures_util::stream::iter(&downloads)
                 .map(async |artifact| {
                     if artifact.bytes == 0 {
@@ -1899,6 +1935,12 @@ impl Pipeline {
                 )
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
+            for file in files.values_mut() {
+                file.proven = Some(!unread || covered.contains(&file.name));
+            }
+            for volume in &mut retained {
+                volume.proven = Some(true);
+            }
             if group == 0 {
                 Ok(Verified::Fallback {
                     unchecked_archives: files.into_values().chain(retained).collect(),
@@ -1923,6 +1965,28 @@ impl Pipeline {
             }
         })
         .await
+    }
+
+    /// Removes the RAR5 state that a new attempt would resume, and returns the current attempt.
+    async fn forget_rar5(&self, db: &Db) -> Result<u32> {
+        let states: Vec<StagedKey> = db
+            .sql(
+                "SELECT object_key FROM staging_uploads
+                 WHERE job_id = ? AND (object_key LIKE '%-rar5/manifest.json'
+                     OR object_key LIKE '%-catalog/manifest.json')",
+                &[self.id.as_str().into()],
+            )?
+            .all()
+            .await?
+            .results()?;
+        let staging = self.env.bucket("STAGING")?;
+        for state in states {
+            // A slice that still runs would write its state again, so wait for it first.
+            cleanup_rar5_dictionary(&self.env, &self.id, &state.object_key).await?;
+            staging.delete(state.object_key).await?;
+        }
+        let job = db.job(&self.id).await?;
+        Ok(job.ok_or_else(|| error("missing job"))?.attempt)
     }
 
     async fn group_opaque_rar(&self, mut archives: Vec<Archive>) -> Result<Option<Vec<Archive>>> {
@@ -2069,16 +2133,23 @@ impl Pipeline {
                         Err(nzb_unpack::Error::RequiresCheckpoint) if direct => return Ok(false),
                         Err(err) if err.is_password_error() => {
                             if candidates.peek().is_none() {
-                                if matches!(archive, Unpack::Verify(_)) {
+                                use crate::output::PasswordAction;
+                                let unproven = match &archive {
+                                    Unpack::Ready(archive) | Unpack::Verify(archive) => archive
+                                        .volumes
+                                        .iter()
+                                        .any(|volume| volume.proven == Some(false)),
+                                    Unpack::Rar(..) => false,
+                                };
+                                if matches!(archive, Unpack::Verify(_)) && !unproven {
                                     return Ok(true);
                                 }
-                                if output_planning
-                                    && !direct
-                                    && !matches!(
-                                        settings.output.password_action,
-                                        crate::output::PasswordAction::Fail
-                                    )
-                                {
+                                let go_on = match settings.output.password_action {
+                                    PasswordAction::Pause => true,
+                                    PasswordAction::KeepArchive => !unproven,
+                                    PasswordAction::Fail => false,
+                                };
+                                if output_planning && !direct && go_on {
                                     return Ok(false);
                                 }
                                 return Err(error("No supplied archive password worked"));
@@ -2716,7 +2787,12 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             {
                 return Ok(cancelled);
             }
-            let Some(verified) = verified? else {
+            let mut verified = verified?;
+            if verified.as_ref().is_some_and(Verified::outdated) {
+                start_over(&pipeline, workflow).await?;
+                verified = None;
+            }
+            let Some(verified) = verified else {
                 return Ok(cancelled);
             };
             let (blocks, group) = match verified {
@@ -3169,9 +3245,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             scope_landed.push(landed);
             continue;
         }
+        // An earlier version's "extract archive" also succeeded without a working password.
+        let action = if verify_only { "check" } else { "extract" };
         let Some(unpacked) = step_with_timeout(
             workflow,
-            &format!("extract archive {position}"),
+            &format!("{action} archive {position}"),
             "7 days",
             {
                 let (pipeline, scope, archive) = (pipeline.clone(), scope.clone(), archive.clone());
@@ -3441,6 +3519,32 @@ fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bo
     volumes
         .iter()
         .all(|volume| covered.contains(&(volume.scope.clone(), volume.key.clone())))
+}
+
+/// Runs the job again as a new attempt. The steps after an outdated check may have saved results
+/// too, or published files, and an earlier version would replay them after a rollback. One update
+/// gives up the slot, so whichever version runs next removes those files and starts clean.
+async fn start_over(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
+    // The first step saves which attempt the second one ends, so a repeated second step cannot
+    // end the new attempt.
+    let mut attempt = None;
+    for name in ["prepare a new attempt", "start a new attempt"] {
+        let pipeline = pipeline.clone();
+        attempt = step(workflow, name, move || {
+            let pipeline = pipeline.clone();
+            async move {
+                let db = Db::new(&pipeline.env)?;
+                let Some(attempt) = attempt else {
+                    return pipeline.forget_rar5(&db).await.map(Some);
+                };
+                nzb_core::observability::note("outdated_check_restarted");
+                db.start_over(&pipeline.id, attempt).await?;
+                Ok(Some(attempt))
+            }
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {

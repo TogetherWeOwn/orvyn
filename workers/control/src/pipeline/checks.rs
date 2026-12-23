@@ -478,7 +478,10 @@ pub(super) async fn volumes_match_parity(
         .collect::<BTreeSet<_>>();
     if archive.volumes.is_empty()
         || volume_names.len() != archive.volumes.len()
-        || archive.volumes.iter().any(|volume| !volume.complete)
+        || archive
+            .volumes
+            .iter()
+            .any(|volume| !volume.complete || volume.etag().is_none())
     {
         return Ok(false);
     }
@@ -534,6 +537,7 @@ pub(super) async fn volumes_match_parity(
                     crcs: None,
                     etag: None,
                     landed_ms: None,
+                    proven: None,
                 })
                 .collect(),
         );

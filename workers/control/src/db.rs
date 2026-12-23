@@ -761,6 +761,26 @@ impl Db {
             .all().await?.results()
     }
 
+    /// Returns a running job to the queue as a new attempt, after a cleanup of its published files.
+    pub async fn start_over(&self, id: &str, attempt: u32) -> Result<()> {
+        self.sql(
+            "UPDATE jobs SET state = iif(state = 'active', 'queued', state), phase = 'Waiting',
+                running = 0, started = 0, attempt = attempt + 1, started_at_ms = NULL, done_bytes = 0,
+                download_rate = 0, rate_updated_ms = 0, output_prefix = NULL,
+                publication_destination = NULL, failed_output = 1, cleanup = 1
+             WHERE id = ?1 AND attempt = ?2 AND running = 1 AND state IN ('active', 'paused')",
+            &[id.into(), attempt.into()],
+        )?
+        .run()
+        .await?;
+        match self.job(id).await? {
+            Some(job) if job.attempt == attempt && job.state != "cancelling" => {
+                Err(crate::error("waiting for the job to regain the queue slot"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub async fn progress(&self, id: &str, phase: &str, bytes: u64) -> Result<()> {
         self.sql("UPDATE jobs SET phase = ?, done_bytes = max(done_bytes, min(bytes, ?)) WHERE id = ? AND running = 1",
             &[phase.into(), (bytes.min(9_007_199_254_740_991) as f64).into(), id.into()])?
