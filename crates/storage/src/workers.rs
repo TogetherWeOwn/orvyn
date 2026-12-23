@@ -35,18 +35,6 @@ impl R2Store {
             .ok_or(StorageError::MissingObject)
     }
 
-    /// Reads a non-empty range with the metadata from the same R2 response.
-    pub async fn read_range_with_metadata(
-        &self,
-        key: &str,
-        offset: u64,
-        length: usize,
-    ) -> Result<(Object, Vec<u8>)> {
-        let object = self.range_object(key, offset, length).await?;
-        let bytes = read_range_body(&object, length).await?;
-        Ok((object, bytes))
-    }
-
     /// Open a nonempty staged range for native streaming. The caller must
     /// check the length of the consumed body against the requested length.
     pub async fn open_range(
@@ -55,6 +43,17 @@ impl R2Store {
         offset: u64,
         length: usize,
     ) -> Result<worker::web_sys::ReadableStream> {
+        let (_, body) = self.open_range_with_metadata(key, offset, length).await?;
+        Ok(body)
+    }
+
+    /// As [Self::open_range], with the metadata from the same R2 response.
+    pub async fn open_range_with_metadata(
+        &self,
+        key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<(Object, worker::web_sys::ReadableStream)> {
         if length == 0 {
             return Err(StorageError::Configuration("empty staging stream range"));
         }
@@ -67,7 +66,7 @@ impl R2Store {
         else {
             return Err(StorageError::MissingObject);
         };
-        Ok(body)
+        Ok((object, body))
     }
 
     /// Starts a final upload that later invocations can continue or clean up.
@@ -329,7 +328,8 @@ impl RangeStore for R2Store {
             crate::range::validate_range(offset, length)?;
             return Ok(Vec::new());
         }
-        let (object, bytes) = self.read_range_with_metadata(key, offset, length).await?;
+        let object = self.range_object(key, offset, length).await?;
+        let bytes = read_range_body(&object, length).await?;
         check_etag(etag, &object.etag())?;
         Ok(bytes)
     }

@@ -120,11 +120,13 @@ WebAssembly memory never shrinks. A new window doesn't fit in the space of the o
 - Reads of compressed RAR and 7z archives are 4 MiB. Other reads and uploads shrink only when the isolate is nearly full.
 - Windows are allocated once, at their real size.
 - Paths are held once per use instead of once per layer.
+- The SFV check streams a file instead of holding 16 MiB of it. This came after the measurements above, and none of those jobs has an SFV file.
 
 ## What it costs
 
 - An isolate reserves about 71 MB as soon as it needs one large buffer. A plain download now uses 95 MB instead of 69 MB.
 - Compressed RAR and 7z archives take about three times as many R2 reads, 29 instead of 10 for 100 MB.
+- After a large archive, the isolate stays nearly full. Stored archives and joined parts are then read 4 MiB at a time as well, up to four times as many R2 reads as before.
 - RAR5 archives with blocks above 512 KiB decode about 2.8 times slower. Blocks up to 128 KiB, which RAR writes unless it is told otherwise, don't.
 - RAR5 that is unpacked while it still downloads uploads parts of 16 MiB instead of 32 MiB, so twice as many.
 - 7z archives that declare more than 16,384 files, streams or blocks are refused earlier. The Worker already refused archives with more than 4,096 files.
