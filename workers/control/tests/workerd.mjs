@@ -1527,8 +1527,8 @@ export class DownloadPipeline extends Pipeline {
       return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
     }
     if (jobName.startsWith("Earlier version ")) {
-      const run = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
-      return new PipelineRunner().run(event.payload, this.env, fast(step, run));
+      const { steps, outcome } = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
+      return outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps)));
     }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
@@ -6059,6 +6059,8 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   for (const [mode, articles, attempt, expected, pp = "1"] of [
     ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["recorded", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["extra", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["refused", damaged, 1, []],
     ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
     ["planned", ["parity-film", "swap-par2"], 0, []],
@@ -6069,15 +6071,24 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     const name = `Earlier version ${mode} ${pp} ${expected.length}`;
     const id = await add(name, articles, 0, "", { pp });
     const result = await finished(id);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}`;
     const actual = await Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => [
       key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
     ]));
-    assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
+    const folder = attempt ? `-${attempt}` : "";
+    assert.deepEqual(actual, expected.map(([path, body]) => [`${folder}/${path}`, body.toString("base64")]), name);
     assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
     assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
     verdicts[name] = result.status;
+    if (mode === "recorded") { // the same result, but its version had also deleted the NZB
+      await db.prepare("UPDATE jobs SET attempt = 0, running = 1, cleanup = 1, finished = NULL WHERE id = ?").bind(id).run();
+      await api("/api?mode=resume");
+      const { status, fail_message } = await finished(id);
+      assert.equal(status, "Failed", name);
+      assert.match(fail_message, /Add the NZB again/);
+      assert.deepEqual((await bucket.list({ prefix })).objects, [], name);
+    }
   }
   parts.set("<earlier-child-1>", ["one.txt", Buffer.from("first nested file")]);
   parts.set("<earlier-child-2>", ["two.txt", Buffer.from("second nested file")]);
@@ -6845,9 +6856,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await api(`/api?mode=queue&name=resume&value=${heldExtension}`);
   const resumedExtension = await finished(heldExtension);
   assert.equal(resumedExtension.status, "Completed", resumedExtension.fail_message);
-  const restored = await bucket.get(`tv/Extension hold-${heldExtension}/Extension hold.mkv`);
-  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), mkv);
-  assert.equal(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`), null);
+  // The resumed job is a second attempt, which has its own folder.
+  const heldRoot = `tv/Extension hold-${heldExtension}`;
+  const heldKeys = (await bucket.list({ prefix: heldRoot })).objects.map(({ key }) => key);
+  assert.deepEqual(heldKeys, [`${heldRoot}-1/Extension hold.mkv`]);
+  assert.deepEqual(Buffer.from(await (await bucket.get(heldKeys[0])).arrayBuffer()), mkv);
 
   settings.passwords = [];
   settings.output = { ...defaults, password_action: "pause" };

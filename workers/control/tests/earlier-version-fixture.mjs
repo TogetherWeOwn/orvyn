@@ -1,23 +1,37 @@
 /// Saves the results of a job's first attempt the way an earlier version did. That version accepted
-/// every file, and it did not say which object it checked. In the last two modes it took over after
-/// this version's check: it kept a damaged archive, or saved a publication plan.
+/// every file, and it did not say which object it checked. In "kept", "planned" and "extra" it took
+/// over after this version's check: it kept a damaged archive, saved a publication plan, or published
+/// one more file and lost that result. In "recorded" it ended the attempt.
 export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
-  const { DB, STAGING, COMPLETED } = env;
+  const { DB, STAGING, COMPLETED, PIPELINE } = env;
   const state = `_staging/${id}-overlap0-rar5/manifest.json`;
   const files = [];
   let checked;
-  let restarts = 0;
-  const publish = async (key, body) => {
+  let late = false;
+  let lost = false;
+  const write = async (key, body) => {
     const root = await DB.prepare("SELECT 'tv/' || name || '-' || id AS root FROM jobs WHERE id = ?").bind(id).first("root");
     await COMPLETED.put(`${root}/${key}`, body);
+    return root;
+  };
+  const publish = async (key, body) => {
+    const root = await write(key, body);
     await DB.batch([
       DB.prepare("INSERT OR IGNORE INTO final_objects (job_id, object_key) VALUES (?, ?)").bind(id, `${root}/${key}`),
-      DB.prepare("UPDATE jobs SET output_prefix = ? WHERE id = ?").bind(root, id),
+      DB.prepare("UPDATE jobs SET output_prefix = coalesce(output_prefix, ?) WHERE id = ?").bind(root, id),
     ]);
   };
-  return async (name, callback, context) => {
+  const steps = async (name, callback, context) => {
     if (instanceId !== id) {
       if (await STAGING.head(state)) throw new Error("the new attempt can resume old state");
+      if (["published", "extra"].includes(mode) && !late) {
+        late = true;
+        // An earlier version goes on with every attempt that has not ended, and its last writes can
+        // land after the cleanup.
+        const { status } = await (await PIPELINE.get(id)).status();
+        if (!["complete", "errored", "terminated"].includes(status)) throw new Error("the ended attempt can still publish");
+        for (const key of ["stale.bin", "film.bin"]) await write(key, "landed late");
+      }
       return callback(context);
     }
     if (name.startsWith("download from file ")) {
@@ -37,9 +51,10 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
       return result;
     }
     if (name === "PAR2 verification and repair") {
-      if (["digest", "kept", "planned"].includes(mode)) return checked = await callback(context);
+      if (["digest", "kept", "planned", "extra", "recorded"].includes(mode)) return checked = await callback(context);
       if (mode === "published") {
         await publish("stale.bin", "published by the earlier version");
+        await publish("film.bin", "published by the earlier version");
         await STAGING.put(state, "{}");
         await DB.prepare("INSERT INTO staging_uploads (job_id, object_key) VALUES (?, ?)").bind(id, state).run();
       }
@@ -61,12 +76,12 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
       await STAGING.put(`_staging/${file.scope}/${file.key}`, new Uint8Array(file.bytes));
       return callback(context);
     }
-    if (name !== "start a new attempt") return callback(context);
-    restarts += 1;
-    const slot = (running) => DB.prepare("UPDATE jobs SET running = ? WHERE id = ? AND attempt = 0").bind(running, id).run();
-    await slot(restarts === 1 ? 0 : 1);
-    const result = await callback(context);
-    if (restarts === 2) throw new Error("fixture lost the result of the restart");
-    return result;
+    if (name === "prepare and publish standalone files" && mode === "extra" && !lost) {
+      lost = true;
+      await publish("stale.bin", "published by the earlier version");
+      throw new Error("fixture lost the earlier version's result");
+    }
+    return callback(context);
   };
+  return { steps, outcome: ({ version, ...outcome }) => mode === "recorded" && instanceId === id ? outcome : { version, ...outcome } };
 }
