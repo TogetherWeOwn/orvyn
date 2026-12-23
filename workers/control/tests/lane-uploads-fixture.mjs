@@ -1,4 +1,4 @@
-/** Lets a test hold the next upload of a file's part, or refuse it once some of its body has arrived. */
+/** Lets a test hold the next upload of a file's part, hold only its answer, or refuse it once some of it has arrived. */
 export class LaneUploads {
   #next = null;
 
@@ -29,8 +29,9 @@ export class LaneUploads {
         }
         throw new Error("fixture refused part");
       }
+      const sent = mode === "confirm" && await send(body);
       await fault.released.promise;
-      return send(body);
+      return sent || send(body);
     };
     const wrap = (target, replaced) => new Proxy(target, {
       get(inner, property) {

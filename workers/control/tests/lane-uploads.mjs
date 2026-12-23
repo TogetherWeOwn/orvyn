@@ -86,6 +86,15 @@ export async function laneUploadsSmoke({ events, addIndex, finished, until, arr,
   assert.equal(reads("lane-held"), articles, "a slow upload rereads nothing");
   await cleared(held.id);
 
+  const unconfirmed = await faulty("lane-unconfirmed", 0, "confirm");
+  const secondPart = `<lane-unconfirmed-0-${Math.floor(2 * PART / ARTICLE)}>`;
+  await until(() => calls.some(([article]) => article === secondPart));
+  await unconfirmed.fault("release");
+  await ended(unconfirmed.id, "Completed");
+  assert.deepEqual(await outputs("lane-unconfirmed", unconfirmed.id, large), LANES.map(() => "identical"));
+  assert.equal(reads("lane-unconfirmed"), articles, "a late answer rereads nothing");
+  await cleared(unconfirmed.id);
+
   const refused = await faulty("lane-refused", 1, "refuse");
   await ended(refused.id, "Completed");
   assert.deepEqual(await outputs("lane-refused", refused.id, large), LANES.map(() => "identical"));
