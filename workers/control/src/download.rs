@@ -2700,12 +2700,15 @@ pub async fn probe_files(
         .enumerate()
         .filter_map(|(position, file)| Some((position, file.date, file.segments().first()?)))
         .collect();
-    while let Some(&(_, posted_at, _)) = firsts.first() {
-        let age = config::age_days(posted_at, now);
+    while let Some(&(_, date, _)) = firsts.first() {
+        let age = config::age_days(date, now);
         let (posts, others): (Vec<_>, Vec<_>) = firsts
             .into_iter()
             .partition(|&(_, other, _)| config::age_days(other, now) == age);
         firsts = others;
+        // Time passes before each request, so the newest post decides who can still have them.
+        let newest = posts.iter().map(|&(_, date, _)| date).max();
+        let posted_at = newest.unwrap_or(date);
         let mut source = ArticleSource::new(env, context, settings, posted_at, false)
             .map_err(|_| download_error("could not open an article source"))?;
         for wave in posts.chunks(MAX_WAVE) {
