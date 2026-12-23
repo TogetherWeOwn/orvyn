@@ -6053,14 +6053,18 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   const damaged = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
   const encrypted = parts.get("<parity-encrypted>");
   const verdicts = {};
+  for (const name of ["first", "second", "par2"]) parts.set(`<earlier-${name}>`, parts.get(`<early-${name}>`));
+  articleGates.set("<earlier-second>", () => until(async () =>
+    (await bucket.list({ prefix: "tv/Earlier version early" })).objects.some(({ key }) => key.endsWith("/first/first.txt"))));
   settings.passwords = [];
-  settings.output.password_action = "keep_archive";
-  await save();
   for (const [mode, articles, attempt, expected, pp = "1"] of [
     ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["recorded", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["extra", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["early", ["earlier-par2", "earlier-first", "earlier-second"], 1, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
     ["refused", damaged, 1, []],
     ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
     ["planned", ["parity-film", "swap-par2"], 0, []],
@@ -6068,6 +6072,9 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "2"],
     ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "3"],
   ]) {
+    const early = mode === "early";
+    Object.assign(settings.output, { direct_unpack: early, password_action: early ? "fail" : "keep_archive" });
+    await save();
     const name = `Earlier version ${mode} ${pp} ${expected.length}`;
     const id = await add(name, articles, 0, "", { pp });
     const result = await finished(id);

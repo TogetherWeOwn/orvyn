@@ -1,7 +1,8 @@
 /// Saves the results of a job's first attempt the way an earlier version did. That version accepted
 /// every file, and it did not say which object it checked. In "kept", "planned" and "extra" it took
 /// over after this version's check: it kept a damaged archive, saved a publication plan, or published
-/// one more file and lost that result. In "recorded" it ended the attempt.
+/// one more file and lost that result. In "early" it published an archive before its PAR2 check, and in
+/// "recorded" it ended the attempt.
 export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
   const { DB, STAGING, COMPLETED, PIPELINE } = env;
   const state = `_staging/${id}-overlap0-rar5/manifest.json`;
@@ -24,13 +25,13 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
   const steps = async (name, callback, context) => {
     if (instanceId !== id) {
       if (await STAGING.head(state)) throw new Error("the new attempt can resume old state");
-      if (["published", "extra"].includes(mode) && !late) {
+      if (["published", "extra", "early"].includes(mode) && !late) {
         late = true;
         // An earlier version goes on with every attempt that has not ended, and its last writes can
         // land after the cleanup.
         const { status } = await (await PIPELINE.get(id)).status();
         if (!["complete", "errored", "terminated"].includes(status)) throw new Error("the ended attempt can still publish");
-        for (const key of ["stale.bin", "film.bin"]) await write(key, "landed late");
+        for (const key of mode === "early" ? ["first/first.txt"] : ["stale.bin", "film.bin"]) await write(key, "landed late");
       }
       return callback(context);
     }
@@ -51,7 +52,7 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
       return result;
     }
     if (name === "PAR2 verification and repair") {
-      if (["digest", "kept", "planned", "extra", "recorded"].includes(mode)) return checked = await callback(context);
+      if (["digest", "kept", "planned", "extra", "early", "recorded"].includes(mode)) return checked = await callback(context);
       if (mode === "published") {
         await publish("stale.bin", "published by the earlier version");
         await publish("film.bin", "published by the earlier version");
@@ -64,6 +65,10 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
           .bind(`job-${id.slice(4).split("").reverse().join("")}`, id).run();
       }
       return files.filter((file) => !file.name.endsWith(".par2"));
+    }
+    if (name === "publish verified archive 0" && mode === "early") {
+      await publish("first/first.txt", "published by the earlier version");
+      return { Published: "" };
     }
     if (name === "extract archive 0" && mode === "kept") {
       await publish("stale.bin", "published by the earlier version");
