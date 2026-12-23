@@ -1377,13 +1377,17 @@ impl QueueCoordinator {
         Ok(())
     }
 
-    /// Retries a failed cleanup later. The Workflow has ended by the time a job is cleaned up, so
-    /// the job also gives its queue slot to the next download.
+    /// Charges a completed download to the quota in the statement that frees its queue slot, so the
+    /// next download cannot start uncounted. `finished` stays unset and keeps the job out of history.
     async fn defer_cleanup(&self, db: &Db, id: &str) -> Result<()> {
         Observation::job("queue", id, "clean up job").failure("job_cleanup_failed");
         let retry = crate::runtime::poll_interval(&self.env, CLEANUP_RETRY).as_secs();
         db.sql(
-            "UPDATE jobs SET running = 0, cleanup_after = unixepoch() + ?2
+            "UPDATE jobs SET running = 0, cleanup_after = unixepoch() + ?2,
+             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL AND quota_charged_at IS NULL
+               THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
+             quota_charged_at = CASE WHEN state = 'completed' AND finished IS NULL
+               THEN coalesce(quota_charged_at, unixepoch()) ELSE quota_charged_at END
              WHERE id = ?1 AND cleanup = 1",
             &[id.into(), (retry.max(1) as f64).into()],
         )?
@@ -1568,7 +1572,7 @@ impl QueueCoordinator {
                THEN publication_destination END,
              failed_output = iif(state = 'failed' AND hidden = 0, failed_output, 0),
              finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
-             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
+             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL AND quota_charged_at IS NULL
                THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
              sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
              phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
