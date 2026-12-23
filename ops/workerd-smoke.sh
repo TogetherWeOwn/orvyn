@@ -42,7 +42,6 @@ npx --yes --prefer-offline --package=wrangler@4.169.0 -- bash -c '
   elif [[ "$1" != shards ]]; then
     exec node "$test" "$wrangler" "$1"
   fi
-  # The all run chains queue, archives and operations in one database, where a reused article ID is refused.
   shards=(all step-stats lanes)
   pids=()
   for shard in "${shards[@]}"; do
