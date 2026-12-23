@@ -6829,6 +6829,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal((await finished(passwordPause)).status, "Completed");
   assert.equal((await db.prepare("SELECT sealed_password FROM jobs WHERE id = ?").bind(passwordPause).first()).sealed_password, null);
 
+  const unproven = await add("Password required beside an unreadable PAR2", ["password-pause", "parity-blank-index"], 0, "", { pp: "1" });
+  await waitHeld(unproven, "Waiting for archive password");
+  await api("/api/jobs/retry", { method: "POST", body: JSON.stringify({ id: unproven, password: "fixture-pass" }) });
+  assert.equal((await finished(unproven)).status, "Completed");
+
   const titled = await add("Secured title{{fixture-pass}}", ["password-title"], 0);
   const titledJob = await finished(titled);
   assert.equal(titledJob.status, "Completed", titledJob.fail_message);
