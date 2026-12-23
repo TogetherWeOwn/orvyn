@@ -800,16 +800,18 @@ impl Db {
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
     }
 
-    /// Returns the job in the slot to the queue as a new attempt, after a cleanup of its published
-    /// files. The attempt that it had must have ended, or an older version could go on with it. Nested
-    /// NZBs that were staged but never released are withdrawn, or they would count as duplicates of
-    /// the ones that the new attempt stages. Without its NZB the job cannot run again, so it fails.
+    /// Returns a job that is not in history yet to the queue as a new attempt, after a cleanup of its
+    /// published files. The attempt that it had must have ended, or an older version could go on with
+    /// it. Nested NZBs that were staged but never released are withdrawn, or they would count as
+    /// duplicates of the ones that the new attempt stages. Without its NZB the job cannot run again,
+    /// so it fails.
     pub async fn start_over(&self, id: &str, attempt: u32, has_index: bool) -> Result<()> {
         let update = |changes: &str| {
             self.sql(
                 &format!(
                     "WITH ended AS (SELECT id FROM jobs WHERE id = ?1 AND attempt = ?2
-                         AND running = 1 AND state IN ('active', 'paused', 'completed'))
+                         AND (running = 1 AND state IN ('active', 'paused')
+                             OR state = 'completed' AND finished IS NULL))
                      {changes}"
                 ),
                 &[id.into(), attempt.into()],
@@ -828,7 +830,7 @@ impl Db {
             "UPDATE jobs SET state = iif(state = 'paused', state, 'queued'), phase = 'Waiting',
                 running = 0, started = 0, attempt = attempt + 1, started_at_ms = NULL, done_bytes = 0,
                 download_rate = 0, rate_updated_ms = 0, output = NULL, output_prefix = NULL,
-                publication_destination = NULL, failed_output = 1, cleanup = 1
+                publication_destination = NULL, failed_output = 1, cleanup = 1, quota_charged_at = NULL
              WHERE id IN ended"
         } else {
             "UPDATE jobs SET state = 'failed', output = NULL, output_prefix = NULL, cleanup = 1,

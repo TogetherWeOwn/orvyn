@@ -1423,7 +1423,7 @@ impl QueueCoordinator {
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
-        if job.state == "completed" && job.running == 1 && job.output.is_some() {
+        if job.state == "completed" && job.finished.is_none() && job.output.is_some() {
             let workflow = Workflow::new(&self.env)?;
             let status = workflow
                 .instance(&instance_id(&job))
