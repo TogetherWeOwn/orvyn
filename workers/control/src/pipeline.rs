@@ -3561,6 +3561,11 @@ async fn remove_other_files(pipeline: &Pipeline, workflow: &WorkflowStep) -> Res
 }
 
 async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {
+    // The files would be published again under the same names, where a late write of an older version
+    // can replace them.
+    if Db::new(&pipeline.env)?.other_files(&pipeline.id).await? == Some(1) {
+        return Err(error(crate::runtime::FOREIGN_STEP));
+    }
     let rounds = publication::MAX_OUTPUTS.div_ceil(24 * WITHDRAW_PAGES) + 1;
     for round in 0..rounds {
         let Some(done) = step(workflow, &format!("withdraw early publication {round}"), {
