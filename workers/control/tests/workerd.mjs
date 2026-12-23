@@ -5463,8 +5463,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     return indexes.every((index) => index === null);
   });
 
+  // A finished job whose sealed settings cannot be read must not hold back the jobs behind it.
+  const unreadable = `job-${randomBytes(16).toString("base64url")}`;
+  await db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden, cleanup, snapshot) VALUES (?, 'Unreadable settings', 'movies', 0, 1, 'failed', 'Failed', 1, 1, 'unreadable')")
+    .bind(unreadable).run();
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
   const failed = await finished(retry);
+  assert.equal(await db.prepare("SELECT cleanup FROM jobs WHERE id = ?").bind(unreadable).first("cleanup"), 0);
   assert.equal(failed.status, "Failed");
   assert.match(failed.fail_message, /missing or damaged/);
   assert.deepEqual((await staging.list()).objects, []);
@@ -6790,14 +6795,20 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
       .bind(key, upload.uploadId, started).run();
     return { key, upload, part };
   }));
-  const benchmarkJournal = () => db.prepare("SELECT count(*) AS count FROM benchmark_uploads").first("count");
+  // R2 refuses a key this long, so this upload can never be aborted. It sorts first.
+  const stuckUpload = `_benchmarks/${"0".repeat(1024)}`;
+  await db.prepare("INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, 'stuck', ?)")
+    .bind(stuckUpload, started).run();
+  const benchmarkJournal = () => db.prepare("SELECT count(*) AS count FROM benchmark_uploads WHERE object_key <> ?")
+    .bind(stuckUpload).first("count");
   assert.equal((await runSweep(started)).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
   assert.equal(await benchmarkJournal(), interrupted.length, "recent benchmark uploads are left running");
   assert.equal((await runSweep(started + 86_400_000)).outcome, "ok");
   assert.equal(await benchmarkJournal(), interrupted.length, "uploads at the cutoff are left running");
   assert.equal((await runSweep(started + 86_400_000 + 1_000)).outcome, "ok");
-  assert.equal(await benchmarkJournal(), 0);
+  assert.equal(await benchmarkJournal(), 0, "an upload that cannot be aborted holds back no other");
+  assert.equal((await db.prepare("DELETE FROM benchmark_uploads WHERE object_key = ?").bind(stuckUpload).run()).meta.changes, 1);
   for (const { key, upload, part } of interrupted) {
     await assert.rejects(upload.complete([part]));
     assert.equal(await staging.head(key), null);
