@@ -1441,14 +1441,14 @@ export class LaneProviders extends DurableObject {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/fixture-older") {
-      const asked = olderArticles;
-      if (request.method === "PUT") olderArticles = [];
+      const asked = olderArticles?.asked ?? [];
+      if (request.method === "PUT") olderArticles = { route: await request.text(), asked: [] };
       if (request.method === "DELETE") olderArticles = null;
       return Response.json(asked);
     }
     if (olderArticles && pathname !== "/provider") {
-      olderArticles.push(pathname);
-      if (pathname !== "/articles") return new Response("Unknown provider route", { status: 404 });
+      olderArticles.asked.push(pathname);
+      if (pathname !== olderArticles.route) return new Response("Unknown provider route", { status: 404 });
     }
     if (pathname !== "/fixture-unread") return this.env.ARTICLES.fetch(request);
     const response = await this.env.UNREAD_ARTICLES.fetch("https://articles.internal/articles", request);
@@ -7594,16 +7594,25 @@ async function laneSmoke(db, bucket) {
   assert.equal(await completed("lanes-later", await submit("lanes-later")), lanes.length * segments);
 
   // A version of Articles that keeps unread batches only knows /articles. Lanes wait for the next one.
+  // The version after it reads for every lane itself, once no lane's own object holds a connection.
   const providers = await mf.getDurableObjectNamespace("PROVIDERS", "control");
   const fixture = providers.get(providers.idFromName("fixture"));
-  const older = async (method) => (await fixture.fetch("https://provider.internal/fixture-older", { method })).json();
-  await older("PUT");
+  const older = async (method, body) => (await fixture.fetch("https://provider.internal/fixture-older", { method, body })).json();
+  const times = (asked, route) => asked.filter((path) => path === route).length;
+  await older("PUT", "/articles");
   const waiting = await submit("lanes-older");
-  for (let tries = 0; tries < 60 && (await older("GET")).length <= lanes.length; tries += 1) await setTimeout(500);
-  const asked = await older("DELETE");
-  assert.ok(asked.length > lanes.length && asked.every((path) => path === "/lane-articles"),
-    `a lane leaves nothing with an Articles version that never frees it: ${asked}`);
+  for (let tries = 0; tries < 60 && times(await older("GET"), "/lane-articles") <= lanes.length; tries += 1) await setTimeout(500);
+  const refused = await older("DELETE");
+  assert.ok(times(refused, "/lane-articles") > lanes.length && !refused.includes("/articles"),
+    `a lane leaves nothing with an Articles version that never frees it: ${refused}`);
   assert.equal(await completed("lanes-older", waiting), lanes.length * segments);
+
+  await older("PUT", "/lane-articles");
+  assert.equal(await completed("lanes-alone", await submit("lanes-alone")), lanes.length * segments);
+  const alone = await older("DELETE");
+  assert.ok(times(alone, "/lane-articles") >= lanes.length && alone.every((_, at) =>
+    times(alone.slice(0, at + 1), "/release") >= 4 * times(alone.slice(0, at + 1), "/lane-articles")),
+    `every lane object lets go before a version without leases reads: ${alone}`);
 
   // The proxy is unreachable, so every batch comes back at once with only errors in its body.
   settings.outbound_proxy = { host: "127.0.0.1", port: 1 };

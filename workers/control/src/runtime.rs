@@ -25,6 +25,25 @@ const LOCATION_HINTS: [&str; 10] = [
     "wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr",
 ];
 
+/// The object called `name`. The hint places only an object created now; an existing one
+/// keeps its location and state.
+pub fn object(env: &Env, namespace: &str, name: &str) -> worker::Result<worker::Stub> {
+    let namespace = env.durable_object(namespace)?;
+    match placement_hint(env) {
+        Some(hint) => namespace.get_by_name_with_location_hint(name, hint),
+        None => namespace.get_by_name(name),
+    }
+}
+
+/// An internal POST that carries the trace headers.
+pub fn post(body: &str) -> worker::Result<worker::RequestInit> {
+    let mut init = worker::RequestInit::new();
+    init.with_method(worker::Method::Post)
+        .with_headers(observability::headers()?)
+        .with_body(Some(body.into()));
+    Ok(init)
+}
+
 pub fn placement_hint(env: &Env) -> Option<&'static str> {
     configured_placement_hint(env, true)
 }

@@ -3881,8 +3881,6 @@ impl Pipeline {
         proof_slots: Option<(&str, &[usize])>,
         lanes: usize,
     ) -> Result<Option<StepReceipt>> {
-        let namespace = self.env.durable_object("LANES")?;
-        let hint = crate::runtime::placement_hint(&self.env);
         let deadline = crate::meter::deadline();
         let allowance = requests
             .first()
@@ -3905,7 +3903,7 @@ impl Pipeline {
             signalled.set((next, order));
         };
         let call = |position: usize, slot: usize, mut request: StepRequest| {
-            let (namespace, results, advance) = (&namespace, &results, &advance);
+            let (results, advance) = (&results, &advance);
             async move {
                 let result = async {
                     let file = request.files.first().map_or(position, |file| file.0);
@@ -3920,18 +3918,10 @@ impl Pipeline {
                         download_only,
                         deadline,
                     })?;
-                    let stub = match hint {
-                        Some(hint) => namespace.get_by_name_with_location_hint(&name, hint)?,
-                        None => namespace.get_by_name(&name)?,
-                    };
-                    let mut init = worker::RequestInit::new();
-                    init.with_method(worker::Method::Post)
-                        .with_headers(nzb_core::observability::headers()?)
-                        .with_body(Some(body.into()));
-                    let mut response = stub
+                    let mut response = crate::runtime::object(&self.env, "LANES", &name)?
                         .fetch_with_request(worker::Request::new_with_init(
                             "https://lane.internal/download",
-                            &init,
+                            &crate::runtime::post(&body)?,
                         )?)
                         .await?;
                     if response.status_code() != 200 {
