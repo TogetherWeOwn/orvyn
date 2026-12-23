@@ -1528,7 +1528,7 @@ export class DownloadPipeline extends Pipeline {
     }
     if (jobName.startsWith("Earlier version ")) {
       const { steps, outcome } = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
-      return outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps)));
+      return await outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps)));
     }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
@@ -6061,6 +6061,7 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["recorded", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["returned", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["extra", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["early", ["earlier-par2", "earlier-first", "earlier-second"], 1, [
       ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
@@ -6079,22 +6080,35 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     const id = await add(name, articles, 0, "", { pp });
     const result = await finished(id);
     const prefix = `tv/${name}-${id}`;
-    const actual = await Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => [
-      key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
+    const left = async () => (await bucket.list({ prefix })).objects.map(({ key }) => key);
+    const folder = `${result.path.replace("/media/incoming/", "")}/`;
+    const published = (await left()).filter((key) => key.startsWith(folder));
+    const actual = await Promise.all(published.map(async (key) => [
+      key.slice(folder.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
     ]));
-    const folder = attempt ? `-${attempt}` : "";
-    assert.deepEqual(actual, expected.map(([path, body]) => [`${folder}/${path}`, body.toString("base64")]), name);
+    assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
     assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
+    if (expected.length === 1) assert.equal(result.storage, `${result.path}/${expected[0][0]}`, name);
+    const late = mode === "returned" ? ["film.bin", "stale.bin"].map((file) => `${prefix}/${file}`) : [];
+    assert.deepEqual((await left()).filter((key) => !published.includes(key)), late, name);
     assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
     verdicts[name] = result.status;
+    if (mode === "returned") { // deleting the job with its files also deletes the late ones, and no other file
+      const other = `${prefix} other/film.bin`;
+      await bucket.put(other, "another job");
+      await arr("history", { name: "delete", value: id, del_files: 1 });
+      await until(async () => (await left()).length === 1);
+      assert.deepEqual(await left(), [other], name);
+      await bucket.delete(other);
+    }
     if (mode === "recorded") { // the same result, but its version had also deleted the NZB
       await db.prepare("UPDATE jobs SET attempt = 0, running = 1, cleanup = 1, finished = NULL WHERE id = ?").bind(id).run();
       await api("/api?mode=resume");
       const { status, fail_message } = await finished(id);
       assert.equal(status, "Failed", name);
       assert.match(fail_message, /Add the NZB again/);
-      assert.deepEqual((await bucket.list({ prefix })).objects, [], name);
+      assert.deepEqual(await left(), [], name);
     }
   }
   parts.set("<earlier-child-1>", ["one.txt", Buffer.from("first nested file")]);
