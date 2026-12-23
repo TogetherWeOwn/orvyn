@@ -32,7 +32,7 @@ use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
-    coordinator::{clean_outputs, instance_id},
+    coordinator::{clean_outputs, REMOVED, REMOVED_LAST},
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
     runtime::{any_version_step, step, step_with_timeout, WorkflowStep},
@@ -2139,13 +2139,25 @@ impl Pipeline {
         .await
     }
 
-    async fn withdraw_published(&self) -> Result<Option<bool>> {
+    async fn withdraw_published(&self, round: usize) -> Result<Option<bool>> {
         self.phase(WITHDRAW_PHASE, async |context| {
+            if round == 0 {
+                // A late write of the withdrawn files must not reach the files that replace them.
+                context
+                    .db
+                    .sql(
+                        "UPDATE jobs SET folder = NULL, folder_number = folder_number + 1,
+                             output_prefix = NULL WHERE id = ? AND folder_number = ?",
+                        &[self.id.as_str().into(), context.job.folder_number.into()],
+                    )?
+                    .run()
+                    .await?;
+            }
             for _ in 0..WITHDRAW_PAGES {
                 if context.cancel.is_cancelled() {
                     return Err(error("withdrawal cancelled"));
                 }
-                if !clean_outputs(context.env, context.db, context.id, false).await? {
+                if !clean_outputs(context.env, context.db, context.id, Some(REMOVED)).await? {
                     continue;
                 }
                 let prefix = format!("_staging/{}-verified", self.id);
@@ -2167,14 +2179,6 @@ impl Pipeline {
                     context.store.0.delete(&key).await?;
                     journal.forget(&key).await.map_err(storage_error)?;
                 }
-                context
-                    .db
-                    .sql(
-                        "UPDATE jobs SET output_prefix = NULL WHERE id = ?",
-                        &[self.id.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
                 return Ok(true);
             }
             Ok(false)
@@ -2197,10 +2201,10 @@ impl Pipeline {
             let settings = context.settings()?;
             let directory = settings.category_directory(&job.category);
             let root = job
-                .output_prefix
+                .folder
                 .clone()
-                .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, instance_id(&job)));
-            context.record_output(&settings.destination, &root).await?;
+                .unwrap_or_else(|| format!("{directory}/{}-{}", job.name, job.folder_suffix()));
+            let root = context.record_output(&settings.destination, &root).await?;
             let (r2, s3, current);
             let destination: WorkerDestination<'_, crate::outbound::Client<'_>> =
                 match &settings.destination {
@@ -3532,47 +3536,32 @@ async fn request_new_attempt(pipeline: &Pipeline, workflow: &WorkflowStep) -> Re
     .await
 }
 
-/// Removes the files that ended attempts left. An older version that published files in this attempt
-/// wrote to the same folder, where its last write can replace a verified file, so the job needs a
-/// new attempt.
+/// Removes the files that ended attempts and older versions left in their own folders.
 async fn remove_other_files(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
-    let found = Db::new(&pipeline.env)?.other_files(&pipeline.id).await;
-    if matches!(found, Ok(None)) {
+    let found = Db::new(&pipeline.env)?.end_publication(&pipeline.id).await;
+    if matches!(found, Ok(false)) {
         return Ok(());
     }
     let pipeline = pipeline.clone();
-    let removed = any_version_step(workflow, "remove other files", "2 hours", move |_| {
+    any_version_step(workflow, "remove other files", "2 hours", move |_| {
         let pipeline = pipeline.clone();
         async move {
             let db = Db::new(&pipeline.env)?;
-            if db.other_files(&pipeline.id).await? == Some(1) {
-                return Ok(false);
-            }
-            while !clean_outputs(&pipeline.env, &db, &pipeline.id, true).await? {}
-            Ok(true)
+            while !clean_outputs(&pipeline.env, &db, &pipeline.id, Some(REMOVED_LAST)).await? {}
+            Ok(())
         }
     })
-    .await?;
-    if removed {
-        Ok(())
-    } else {
-        Err(error(crate::runtime::FOREIGN_STEP))
-    }
+    .await
 }
 
 async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {
-    // The files would be published again under the same names, where a late write of an older version
-    // can replace them.
-    if Db::new(&pipeline.env)?.other_files(&pipeline.id).await? == Some(1) {
-        return Err(error(crate::runtime::FOREIGN_STEP));
-    }
     let rounds = publication::MAX_OUTPUTS.div_ceil(24 * WITHDRAW_PAGES) + 1;
     for round in 0..rounds {
         let Some(done) = step(workflow, &format!("withdraw early publication {round}"), {
             let pipeline = pipeline.clone();
             move || {
                 let pipeline = pipeline.clone();
-                async move { pipeline.withdraw_published().await }
+                async move { pipeline.withdraw_published(round).await }
             }
         })
         .await?

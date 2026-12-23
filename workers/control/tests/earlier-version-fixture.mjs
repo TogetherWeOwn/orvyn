@@ -1,9 +1,9 @@
 /// Saves the results of a job's first attempt the way an earlier version did. That version accepted
 /// every file, and it did not say which object it checked. In "kept", "planned" and "extra" it took
 /// over after this version's check: it kept a damaged archive, saved a publication plan, or published
-/// one more file and lost that result. In "early" it published an archive before its PAR2 check, and in
-/// "recorded" it ended the attempt. In "returned" it also took over the next attempt and published it to
-/// the folder of the first one, and that folder's last writes land when the job is about to end.
+/// two files and lost that result. In "early" it published an archive before its PAR2 check, and in
+/// "recorded" it ended the attempt. In "returned" it also took over the next attempt. In "early",
+/// "extra" and "returned" its last writes land when the job is about to end.
 export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
   const { DB, STAGING, COMPLETED, PIPELINE } = env;
   const state = `_staging/${id}-overlap0-rar5/manifest.json`;
@@ -31,13 +31,13 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
         throw new Error("fixture lost the earlier version's result");
       }
       if (await STAGING.head(state)) throw new Error("the new attempt can resume old state");
-      if (["published", "extra", "early"].includes(mode) && !late) {
+      if (mode === "published" && !late) {
         late = true;
         // An earlier version goes on with every attempt that has not ended, and its last writes can
         // land after the cleanup.
         const { status } = await (await PIPELINE.get(id)).status();
         if (!["complete", "errored", "terminated"].includes(status)) throw new Error("the ended attempt can still publish");
-        for (const key of mode === "early" ? ["first/first.txt"] : ["stale.bin", "film.bin"]) await write(key, "landed late");
+        for (const key of ["stale.bin", "film.bin"]) await write(key, "landed late");
       }
       return callback(context);
     }
@@ -90,12 +90,15 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
     if (name === "prepare and publish standalone files" && mode === "extra" && !lost) {
       lost = true;
       await publish("stale.bin", "published by the earlier version");
+      await publish("film.bin", "published by the earlier version");
       throw new Error("fixture lost the earlier version's result");
     }
     return callback(context);
   };
   const outcome = async ({ version, ...result }) => {
-    if (mode === "returned" && instanceId !== id) for (const key of ["stale.bin", "film.bin"]) await write(key, "landed late");
+    if (["early", "extra"].includes(mode) || mode === "returned" && instanceId !== id) {
+      for (const key of mode === "early" ? ["first/first.txt"] : ["film.bin", "stale.bin"]) await write(key, "landed late");
+    }
     return mode === "recorded" && instanceId === id ? result : { version, ...result };
   };
   return { steps, outcome };

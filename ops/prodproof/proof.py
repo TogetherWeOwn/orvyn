@@ -162,7 +162,7 @@ class Run:
         if not output or not output.startswith(base):
             return None
         root = output[len(base):].rstrip("/") + "/"
-        return root if root.endswith(f"-{job}/") and root.count("/") >= 2 else None
+        return root if re.search(rf"-{job}(-\d+)?/$", root) and root.count("/") >= 2 else None
 
     def queue_control(self):
         rows = self.cloud.sql(self.database, "SELECT paused, pause_until FROM queue_control WHERE id = 1")
@@ -417,10 +417,11 @@ class Run:
         found = {}
         scopes = [(staging, f"_staging/{job}-"), (staging, f"_indexes/{job}.nzb"), (staging, f"_indexes/grab/{job}/"),
                   (completed, f"failed/{job}/"), (completed, f"/failed/{job}/")]
-        scopes += [(completed, f"{folder}{self.tag}-{label}-{job}/") for folder in s3.folders(completed)]
+        scopes += [(completed, f"{folder}{self.tag}-{label}-{job}") for folder in s3.folders(completed)]
         if prefix:
             scopes.append((completed, prefix))
-        recorded = self.cloud.sql(self.database, "SELECT output_prefix FROM jobs WHERE id = ?", job)
+        recorded = self.cloud.sql(
+            self.database, "SELECT coalesce(folder, output_prefix) AS output_prefix FROM jobs WHERE id = ?", job)
         if recorded and recorded[0]["output_prefix"]:
             scopes.append((completed, recorded[0]["output_prefix"].rstrip("/") + "/"))
         scopes += [(completed, key) for key in self.state.get("observed_keys", {}).get(job, [])]

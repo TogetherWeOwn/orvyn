@@ -31,7 +31,12 @@ pub struct Job {
     pub created: u64,
     pub finished: Option<u64>,
     pub started_at_ms: Option<u64>,
+    #[serde(skip_serializing)]
     pub output_prefix: Option<String>,
+    #[serde(default, rename(serialize = "output_prefix"))]
+    pub folder: Option<String>,
+    #[serde(skip_serializing)]
+    pub folder_number: u32,
     pub attempt: u32,
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
@@ -55,6 +60,22 @@ pub struct Job {
 }
 
 impl Job {
+    /// Ends the name of the folder that this attempt publishes to. An older version ends every folder
+    /// with the job's ID, so it never builds this name.
+    pub fn folder_suffix(&self) -> String {
+        format!("{}-{}", self.id, self.folder_number)
+    }
+
+    /// The folder of a finished job. A late write of an older version can still change
+    /// `output_prefix`, so that counts only when the older version finished the job.
+    pub fn output_folder(&self) -> Option<&str> {
+        let output = self.output.as_deref()?;
+        let folder = self.folder.as_deref();
+        folder
+            .filter(|folder| output.ends_with(folder))
+            .or(self.output_prefix.as_deref())
+    }
+
     pub fn failure_message(&self) -> Option<&str> {
         self.failure
             .as_deref()
@@ -602,7 +623,9 @@ impl Db {
             // Use the committed publication record, even after an import moves the file.
             format!("SELECT jobs.*, (publication_destination IS NOT NULL AND output IS NOT NULL) AS can_remove_output,
                 (SELECT min(object_key) FROM (
-                    SELECT object_key FROM completed_objects WHERE job_id = jobs.id LIMIT 2
+                    SELECT object_key FROM completed_objects WHERE job_id = jobs.id
+                    AND (jobs.folder IS NULL OR substr(object_key, 1, length(jobs.folder) + 1) = jobs.folder || '/')
+                    LIMIT 2
                 ) HAVING count(*) = 1) AS single_output_key,
                 (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
                 FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
@@ -816,16 +839,19 @@ impl Db {
         Ok(())
     }
 
-    /// Who else published files of this job: `None` for nobody, 0 for its ended attempts and 1 for
-    /// an older version that worked on the current attempt.
-    pub async fn other_files(&self, id: &str) -> Result<Option<u8>> {
-        self.sql(
-            "SELECT max(attempt IS NULL) AS older FROM final_objects WHERE job_id = ?1
-             AND attempt IS NOT (SELECT attempt FROM jobs WHERE id = ?1) HAVING count(*) > 0",
-            &[id.into()],
-        )?
-        .first(Some("older"))
-        .await
+    /// Ends the publication, and says whether the job left files outside its folder. An older version
+    /// now has every result that it needs, so it no longer has to be stopped.
+    pub async fn end_publication(&self, id: &str) -> Result<bool> {
+        let others: Option<u8> = self
+            .sql(
+                "UPDATE jobs SET output_prefix = NULL WHERE id = ?1 RETURNING EXISTS (
+                     SELECT 1 FROM final_objects WHERE job_id = ?1
+                     AND final_objects.folder_number IS NOT jobs.folder_number) AS others",
+                &[id.into()],
+            )?
+            .first(Some("others"))
+            .await?;
+        Ok(others != Some(0))
     }
 
     pub async fn progress(&self, id: &str, phase: &str, bytes: u64) -> Result<()> {
@@ -1110,6 +1136,15 @@ impl Db {
             ),
             args,
         )?;
+        // A write that an older version began before the job was done can be recorded after it.
+        let late = self.sql(
+            &format!(
+                "{selected} INSERT OR IGNORE INTO completed_objects (job_id, object_key)
+             SELECT job_id, object_key FROM final_objects
+             WHERE job_id IN (SELECT id FROM selected WHERE ?2 AND has_output AND {allowed})"
+            ),
+            args,
+        )?;
         let update = self.sql(&format!(
             "{selected} UPDATE jobs SET hidden = 1, history_removed = 1, history_pinned = 0,
                grab_payload = NULL, cleanup = max(cleanup, state = 'failed'),
@@ -1118,11 +1153,11 @@ impl Db {
              WHERE id IN (SELECT id FROM selected WHERE {allowed})
              RETURNING id"
         ), args)?;
-        let batch = self.0.batch(vec![summary, discard, update]);
+        let batch = self.0.batch(vec![summary, discard, late, update]);
         let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
         let missing = || crate::error("missing history deletion result");
-        let [summary, _, update] =
-            <[worker::D1Result; 3]>::try_from(results).map_err(|_| missing())?;
+        let [summary, _, _, update] =
+            <[worker::D1Result; 4]>::try_from(results).map_err(|_| missing())?;
         let summary = summary.results::<Selection>()?.pop().ok_or_else(missing)?;
         if summary.count > 2000 {
             return Ok(HistoryDeletion::TooMany);
@@ -1410,10 +1445,9 @@ impl PublicationJournal for FinalJournal<'_> {
         let reserve = self
             .db
             .sql(
-                "INSERT INTO final_objects (job_id, object_key, attempt) VALUES (?, ?, ?)
-                 ON CONFLICT (job_id, object_key) DO UPDATE SET attempt = excluded.attempt
-                 WHERE attempt IS NOT NULL",
-                &[id.into(), key.into(), self.job.attempt.into()],
+                "INSERT INTO final_objects (job_id, object_key, folder_number) VALUES (?, ?, ?)
+                 ON CONFLICT (job_id, object_key) DO UPDATE SET folder_number = excluded.folder_number",
+                &[id.into(), key.into(), self.job.folder_number.into()],
             )
             .map_err(journal_error)?;
         let read = self

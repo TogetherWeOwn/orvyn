@@ -22,7 +22,7 @@ use super::{
     Pipeline, WorkflowStep, MAX_MANIFEST,
 };
 use crate::{
-    config, coordinator::instance_id, db::FinalJournal, error, output, window::CheckpointPool,
+    config, coordinator::REMOVED, db::FinalJournal, error, output, window::CheckpointPool,
 };
 
 const MAX_SLICES: usize = 4096;
@@ -51,6 +51,14 @@ struct DirectOutput {
 }
 
 impl Catalog {
+    /// Whether the file goes to the folder of this attempt. A catalog that an older version saved
+    /// names that version's own folder.
+    fn is_current(&self, context: &Phase<'_>) -> bool {
+        self.destination
+            .as_ref()
+            .is_none_or(|destination| destination.root.ends_with(&context.job.folder_suffix()))
+    }
+
     fn part_size(&self) -> usize {
         if self
             .destination
@@ -164,6 +172,12 @@ impl Pipeline {
             .phase("Direct Unpack", async |context| {
                 let catalog_scope = format!("{scope}-catalog");
                 let mut catalog: Option<Catalog> = context.find_checkpoint(&catalog_scope).await?;
+                if catalog
+                    .as_ref()
+                    .is_some_and(|catalog| !catalog.is_current(context))
+                {
+                    return Ok(Overlap::Abandoned);
+                }
                 if crate::scheduler::post_processing_paused(context.db).await? {
                     return Ok(if catalog.is_some() {
                         Overlap::Abandoned
@@ -302,8 +316,8 @@ impl Pipeline {
                         .map_err(storage_error)?;
                 }
                 db.sql(
-                    "DELETE FROM final_objects WHERE job_id = ?1 AND object_key = ?2",
-                    &[context.id.into(), key.into()],
+                    "UPDATE final_objects SET folder_number = ?3 WHERE job_id = ?1 AND object_key = ?2",
+                    &[context.id.into(), key.into(), REMOVED.into()],
                 )?
                 .run()
                 .await?;
@@ -429,6 +443,9 @@ impl Pipeline {
             let Some(destination) = &catalog.destination else {
                 return Ok(None);
             };
+            if !catalog.is_current(context) {
+                return Err(error(crate::runtime::FOREIGN_STEP));
+            }
             if !context.db.begin_publication(context.id).await? {
                 return Err(error("waiting for the job to resume RAR5 publication"));
             }
@@ -436,21 +453,26 @@ impl Pipeline {
             if !state.finished {
                 return Err(error("RAR5 extraction is incomplete"));
             }
-            let prefix = context.db.sql(
-                "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                &[destination.root.as_str().into(), context.id.into()],
+            let number = context.job.folder_number;
+            let folder = context.db.sql(
+                "UPDATE jobs SET folder = ?1 WHERE id = ?2 AND folder_number = ?3",
+                &[
+                    destination.root.as_str().into(),
+                    context.id.into(),
+                    number.into(),
+                ],
             )?;
             // The object that extracted the file for this attempt can run an older version, which
-            // does not record the attempt.
-            let attempt = context.db.sql(
-                "UPDATE final_objects SET attempt = ?1 WHERE job_id = ?2 AND object_key = ?3",
+            // does not record the folder's number.
+            let file = context.db.sql(
+                "UPDATE final_objects SET folder_number = ?1 WHERE job_id = ?2 AND object_key = ?3",
                 &[
-                    context.job.attempt.into(),
+                    number.into(),
                     context.id.into(),
                     destination.key.as_str().into(),
                 ],
             )?;
-            context.db.0.batch(vec![prefix, attempt]).await?;
+            context.db.0.batch(vec![folder, file]).await?;
             let store = R2Store(context.env.bucket("COMPLETED")?);
             complete_member(
                 &store,
@@ -501,7 +523,7 @@ async fn direct_output(
         .job(context.id)
         .await?
         .ok_or_else(|| error("missing job"))?;
-    if job.output_prefix.is_some() {
+    if job.folder.is_some() || job.folder_number != context.job.folder_number {
         return Ok(None);
     }
     let root = super::publication::root_path(
@@ -509,7 +531,7 @@ async fn direct_output(
         None,
         settings.category_directory(&job.category),
         &job.name,
-        &instance_id(&job),
+        &job.folder_suffix(),
     );
     let key = format!("{root}/{relative}");
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
@@ -520,7 +542,7 @@ async fn direct_output(
         .sql(
             "INSERT INTO staging_uploads (job_id, object_key, upload_id)
              SELECT id, '_staging/' || id || ?1, NULL FROM jobs
-             WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
+             WHERE id = ?2 AND category = ?3 AND name = ?4 AND folder IS NULL AND folder_number = ?5
                  AND running = 1 AND state = 'active'
              ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
             &[
@@ -528,6 +550,7 @@ async fn direct_output(
                 context.id.into(),
                 job.category.as_str().into(),
                 job.name.as_str().into(),
+                job.folder_number.into(),
             ],
         )?
         .run()

@@ -19,7 +19,7 @@ use super::{
 use crate::{
     api::{self, Params},
     config,
-    coordinator::{self, instance_id, Command, ID_PREFIX},
+    coordinator::{self, Command, ID_PREFIX},
     db::{FinalJournal, Job},
     error,
     output::{self, Collision, Policy, Sort, UnwantedAction},
@@ -88,19 +88,33 @@ struct DestinationManifest {
     metadata_bytes: usize,
 }
 
+const FOLDER_TAKEN: &str = "a newer attempt publishes this job";
+
+/// The folder that an older version uses for the same job. It can take over as long as it publishes
+/// every file again.
+fn older_folder(root: &str) -> &str {
+    root.rsplit_once('-').map_or(root, |(folder, _)| folder)
+}
+
 impl Phase<'_> {
     pub(super) async fn record_output(
         &self,
         destination: &config::Destination,
         root: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         if root.starts_with(super::FAILED_PREFIX) {
             return Err(error("invalid publication path"));
         }
-        self.claim_output(destination, root, None).await?;
-        Ok(())
+        self.claim_output(destination, root, None)
+            .await?
+            .ok_or_else(|| error(FOLDER_TAKEN))
     }
 
+    /// Saves the folder of this attempt, unless it has one, and returns it. Returns `None` once the
+    /// job has moved on to its next folder, where this attempt must not write.
+    ///
+    /// The files of one job can take several steps to publish, and an older version that takes over
+    /// would put the rest in its own folder. The failed prefix in `output_prefix` makes it fail.
     async fn claim_output(
         &self,
         destination: &config::Destination,
@@ -109,28 +123,30 @@ impl Phase<'_> {
     ) -> Result<Option<String>> {
         use worker::wasm_bindgen::JsValue;
         let sealed = crate::history::seal_destination(self.env, self.id, destination)?;
-        let mut args: Vec<JsValue> = vec![sealed.into(), root.into(), self.id.into()];
+        let mut args: Vec<JsValue> = vec![
+            sealed.into(),
+            root.into(),
+            self.id.into(),
+            self.job.folder_number.into(),
+            super::FAILED_PREFIX.into(),
+        ];
         let mut guard = "";
         if let Some(job) = claimed {
-            guard = " AND category = ?4 AND name = ?5 AND output_prefix IS ?6";
+            guard = " AND category = ?6 AND name = ?7 AND folder IS ?8";
             args.push(job.category.as_str().into());
             args.push(job.name.as_str().into());
-            args.push(
-                job.output_prefix
-                    .as_deref()
-                    .map_or(JsValue::NULL, Into::into),
-            );
+            args.push(job.folder.as_deref().map_or(JsValue::NULL, Into::into));
         }
         self.db
             .sql(
                 &format!(
                     "UPDATE jobs SET publication_destination = coalesce(publication_destination, ?1),
-                         output_prefix = coalesce(output_prefix, ?2)
-                     WHERE id = ?3{guard} RETURNING output_prefix"
+                         folder = coalesce(folder, ?2), output_prefix = ?5 || id
+                     WHERE id = ?3 AND folder_number = ?4{guard} RETURNING folder"
                 ),
                 &args,
             )?
-            .first(Some("output_prefix"))
+            .first(Some("folder"))
             .await
     }
 
@@ -267,7 +283,7 @@ impl Pipeline {
                         .db
                         .job(context.id)
                         .await?
-                        .is_some_and(|job| job.output_prefix.is_some());
+                        .is_some_and(|job| job.folder.is_some());
                     if started {
                         return Err(error("archive paths could not be read"));
                     }
@@ -319,13 +335,13 @@ impl Pipeline {
         {
             let policy = &settings.output;
             let derive = |job: &Job| {
-                job.output_prefix.clone().unwrap_or_else(|| {
+                job.folder.clone().unwrap_or_else(|| {
                     root_path(
                         policy,
                         None,
                         settings.category_directory(&job.category),
                         &job.name,
-                        &instance_id(job),
+                        &job.folder_suffix(),
                     )
                 })
             };
@@ -352,7 +368,7 @@ impl Pipeline {
                     let stored = context
                         .claim_output(&settings.destination, &root, None)
                         .await?
-                        .ok_or_else(|| error("missing job"))?;
+                        .ok_or_else(|| error(FOLDER_TAKEN))?;
                     (stored, job.bytes)
                 }
             };
@@ -559,17 +575,17 @@ impl Pipeline {
             let directory = settings.category_directory(&job.category);
             let sort = policy.sort(&job.name, &job.category);
             let inline = inline && matches!(&settings.destination, config::Destination::R2);
-            let root = match job.output_prefix.as_deref().filter(|_| inline) {
+            let root = match job.folder.as_deref().filter(|_| inline) {
                 Some(prefix) => prefix.to_owned(),
                 None => root_path(
                     policy,
                     sort.as_ref(),
                     directory,
                     &job.name,
-                    &instance_id(job),
+                    &job.folder_suffix(),
                 ),
             };
-            if let Some(prefix) = job.output_prefix.as_deref().filter(|_| inline) {
+            if let Some(prefix) = job.folder.as_deref().filter(|_| inline) {
                 let saved = context
                     .find_checkpoint::<Vec<Artifact>>(&scope(context.id, 0))
                     .await?;
@@ -714,8 +730,14 @@ impl Pipeline {
             context
                 .db
                 .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[root.as_str().into(), context.id.into()],
+                    "UPDATE jobs SET folder = ?1, output_prefix = ?2
+                     WHERE id = ?3 AND folder_number = ?4 AND folder IS NULL",
+                    &[
+                        root.as_str().into(),
+                        older_folder(&root).into(),
+                        context.id.into(),
+                        job.folder_number.into(),
+                    ],
                 )?
                 .run()
                 .await?;
@@ -737,7 +759,7 @@ async fn publish_standalone_r2(
     }
     #[derive(Deserialize)]
     struct Claim {
-        output_prefix: Option<String>,
+        folder: Option<String>,
     }
     let destination =
         crate::history::seal_destination(context.env, context.id, &settings.destination)?;
@@ -745,15 +767,22 @@ async fn publish_standalone_r2(
         "WITH gate(open) AS (
              SELECT (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1
          )
-         UPDATE jobs SET (phase, output_prefix, publication_destination) = (
+         UPDATE jobs SET (phase, folder, output_prefix, publication_destination) = (
              SELECT CASE WHEN open THEN 'Publishing' ELSE phase END,
-                    CASE WHEN open THEN coalesce(output_prefix, ?2) ELSE output_prefix END,
+                    CASE WHEN open THEN coalesce(folder, ?2) ELSE folder END,
+                    CASE WHEN open AND folder IS NULL THEN ?4 ELSE output_prefix END,
                     CASE WHEN open THEN coalesce(publication_destination, ?3) ELSE publication_destination END
              FROM gate
          )
-         WHERE id = ?1 AND running = 1 AND state <> 'cancelling'
-         RETURNING CASE WHEN (SELECT open FROM gate) THEN output_prefix END AS output_prefix",
-        &[context.id.into(), root.into(), destination.into()],
+         WHERE id = ?1 AND running = 1 AND state <> 'cancelling' AND folder_number = ?5
+         RETURNING CASE WHEN (SELECT open FROM gate) THEN folder END AS folder",
+        &[
+            context.id.into(),
+            root.into(),
+            destination.into(),
+            older_folder(root).into(),
+            context.job.folder_number.into(),
+        ],
     )?;
     let staging_journal = context.journal();
     let staged = StagedScopes::load(
@@ -776,7 +805,7 @@ async fn publish_standalone_r2(
         return Ok(Some(Publication::Cancelled));
     };
     manifest?;
-    let Some(root) = claim.output_prefix else {
+    let Some(root) = claim.folder else {
         return Ok(None);
     };
     if root.starts_with(super::FAILED_PREFIX) {

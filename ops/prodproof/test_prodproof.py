@@ -724,7 +724,7 @@ class FakeWorld:
         return nullcontext(self.s3)
 
     def sql(self, database, query, *params):
-        if "SELECT output_prefix" in query:
+        if "AS output_prefix" in query:
             return [{"output_prefix": self.output_prefixes.get(params[0])}]
         if "FROM jobs WHERE id" in query:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
@@ -799,7 +799,7 @@ class FakeWorld:
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
         job = f"job-{len(self.jobs):022d}"
         case = name.rsplit("-", 1)[1].removesuffix(".nzb")
-        prefix = f"default/{name.removesuffix('.nzb')}-{job}/"
+        prefix = f"default/{name.removesuffix('.nzb')}-{job}-1/"
         stem = hashlib.sha256(f"prodproof v1 {case}".encode()).hexdigest()[:12]
         for path, data in fixtures._members(case, "prodproof v1").items():
             if self.corrupt:
@@ -1354,6 +1354,7 @@ class SafetyTest(unittest.TestCase):
         run.state = {"completed_path": "/complete"}
         job = "job-" + "a" * 22
         self.assertEqual(run.output_root(job, f"/complete/default/x-{job}"), f"default/x-{job}/")
+        self.assertEqual(run.output_root(job, f"/complete/default/x-{job}-2"), f"default/x-{job}-2/")
         self.assertIsNone(run.output_root(job, "/complete/default"))
         self.assertIsNone(run.output_root(job, f"/elsewhere/default/x-{job}"))
 
@@ -1521,9 +1522,9 @@ class RoundTwoTest(RunTest):
         world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "deleted", "finished": 1, "running": 0,
                            "cleanup": 0, "hidden": 1, "history_removed": 0, "output": None,
                            "remove_output_after": None, "snapshot_cleared": 1}
-        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}/x.bin")] = b"x"
+        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}-2/x.bin")] = b"x"
         found = run.leftovers(world.s3, "zip", job, None)
-        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}/"])
+        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}"])
 
 
 class RoundThreeTest(RunTest):
