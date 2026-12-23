@@ -6112,11 +6112,13 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
       assert.deepEqual(await left(), [other], name);
       await bucket.delete(other);
     }
-    if (mode === "recorded") { // the same result, but its version had also deleted the NZB
-      await db.prepare("UPDATE jobs SET attempt = 0, running = 1, cleanup = 1, finished = NULL WHERE id = ?").bind(id).run();
+    // The same result, but its version had also deleted the NZB. It had put off a failed cleanup, or not.
+    for (const running of mode === "recorded" ? [1, 0] : []) {
+      await db.prepare(`UPDATE jobs SET state = 'completed', output = ?, attempt = 0, running = ?, cleanup = 1,
+        finished = NULL WHERE id = ?`).bind(result.path, running, id).run();
       await api("/api?mode=resume");
       const { status, fail_message } = await finished(id);
-      assert.equal(status, "Failed", name);
+      assert.equal(status, "Failed", `${name} ${running}`);
       assert.match(fail_message, /Add the NZB again/);
       assert.deepEqual(await left(), [], name);
     }
