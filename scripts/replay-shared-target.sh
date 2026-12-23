@@ -35,4 +35,7 @@ if run second; then
 fi
 grep -q 'second tree was compiled' "$work/second.log" || fail "the second tree failed for another reason" second
 run first || fail "the first tree does not pass after the second" first
+# A build-dir in the user's own Cargo config also separates the trees and would hide a missing fix.
+[[ -d "$work/first/target/cache" && -d "$work/second/target/cache" ]] ||
+  fail "this machine's Cargo config kept the trees apart, not .cargo/config.toml" second
 echo "PASS $rev: the first tree passes and the broken second tree fails"
