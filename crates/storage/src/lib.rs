@@ -8,7 +8,7 @@ mod staging;
 pub mod workers;
 
 pub use isolate::{fits_in_isolate, range_limit};
-pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, PART_SIZE};
+pub use multipart::{ByteStream, MultipartStore, Part, PartChunks, StagingStore, PART_SIZE};
 pub use range::{part_range, RangeStore, MAX_RANGE_BYTES};
 pub use staging::{
     begin_recorded, check_etag, cleanup_job, publish_parts, run_job, CleanupJournal, Destination,

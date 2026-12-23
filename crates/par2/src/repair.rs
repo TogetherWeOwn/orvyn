@@ -617,7 +617,7 @@ impl<'a> RepairPlan<'a> {
                 .fold(0, u64::max)
                 .checked_next_multiple_of(2)
                 .ok_or(Error::Limit("repair scratch size"))?;
-            block_bytes
+            let scratch_bytes = block_bytes
                 .checked_mul(count as u64)
                 .ok_or(Error::Limit("repair scratch size"))?;
             let terms = self.repair_terms(group);
@@ -649,7 +649,7 @@ impl<'a> RepairPlan<'a> {
                     Ok(bytes)
                 });
             let name = format!("{scratch_prefix}/stripes/{}", scratch.len());
-            let artifact = stage_stream(job, &name, input).await?;
+            let artifact = stage_stream(job, &name, scratch_bytes, input).await?;
             for ((md5, mut crc), &(_, size, expected)) in checks.into_iter().zip(group) {
                 let mut md5 = md5;
                 let mut padding = block_size - size;
@@ -874,6 +874,7 @@ fn uploaded_crc(mut parts: Vec<(u16, Option<u32>, u64)>, length: u64) -> Option<
 async fn stage_stream(
     job: &mut StagingJob<'_, impl StagingStore, impl CleanupJournal>,
     name: &str,
+    bytes: u64,
     input: impl Stream<Item = Result<Vec<u8>>>,
 ) -> Result<StagedArtifact> {
     let mut error = None;
@@ -887,7 +888,7 @@ async fn stage_stream(
             }
         })
     });
-    match job.stage(name, stream).await {
+    match job.stage_sized(name, bytes, stream).await {
         Ok(artifact) => Ok(artifact),
         Err(storage) => Err(error.unwrap_or_else(|| storage.into())),
     }

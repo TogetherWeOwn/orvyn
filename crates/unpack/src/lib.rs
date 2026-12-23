@@ -727,7 +727,7 @@ async fn stage_entry(
     output: ByteStream<'_>,
 ) -> Result<(usize, StagedArtifact)> {
     let artifact = job
-        .stage_sized(&format!("unpacked/{key}"), Some(size), output)
+        .stage_sized(&format!("unpacked/{key}"), size, output)
         .await
         .map_err(|error| match error {
             StorageError::SizeMismatch { .. } => Error::Invalid("decoded entry size mismatch"),

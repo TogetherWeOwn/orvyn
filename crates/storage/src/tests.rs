@@ -11,7 +11,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures_executor::block_on;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, Stream, StreamExt};
 
 use super::*;
 use crate::multipart::TransferWindow;
@@ -45,6 +45,9 @@ struct StoreState {
     fail_abort: bool,
     fail_delete: bool,
     fail_complete_response: bool,
+    /// The streamed part that fails after its first chunk.
+    refuse_part: Option<u16>,
+    streamed: usize,
 }
 
 fn etag(object: &[u8]) -> String {
@@ -1070,9 +1073,11 @@ fn rehydrates_requested_artifacts_from_their_journal_records() {
     assert!(block_on(StagedScopes::load(&journal, [("bad/scope", "a")])).is_err());
 }
 
-struct Lending<'a>(&'a MockStore);
+struct Lending<'a, const STREAMS: bool>(&'a MockStore);
 
-impl MultipartStore for Lending<'_> {
+impl<const STREAMS: bool> MultipartStore for Lending<'_, STREAMS> {
+    const STREAMS_PARTS: bool = STREAMS;
+
     async fn begin(&self, key: &str) -> Result<String> {
         self.0.begin(key).await
     }
@@ -1085,6 +1090,28 @@ impl MultipartStore for Lending<'_> {
         bytes: &[u8],
     ) -> Result<String> {
         self.0.upload_part(key, upload_id, number, bytes).await
+    }
+
+    async fn upload_stream(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        length: usize,
+        mut chunks: PartChunks,
+    ) -> Result<String> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            self.0.state.borrow_mut().streamed += chunk.len();
+            bytes.extend_from_slice(&chunk);
+            if self.0.state.borrow().refuse_part == Some(number) {
+                return Err(failure("upload"));
+            }
+        }
+        if bytes.len() != length {
+            return Err(failure("body ended early"));
+        }
+        self.upload_part(key, upload_id, number, &bytes).await
     }
 
     async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String> {
@@ -1104,17 +1131,17 @@ impl MultipartStore for Lending<'_> {
 fn borrowing_stores_get_reused_part_buffers_back() {
     const SIZE: usize = 64;
     let store = MockStore::default();
-    let lending = Lending(&store);
+    let lending = Lending::<false>(&store);
     let cancel = CancellationToken::new();
     let chunks = (0..7u8).map(|number| Ok(vec![number; 40]));
-    let (bytes, _) = block_on(async {
+    block_on(async {
         let upload_id = lending.begin("out").await?;
         crate::multipart::transfer(
             &lending,
             "out",
             &upload_id,
             stream::iter(chunks),
-            Some(280),
+            280,
             &cancel,
             TransferWindow {
                 part_size: SIZE,
@@ -1124,7 +1151,6 @@ fn borrowing_stores_get_reused_part_buffers_back() {
         .await
     })
     .unwrap();
-    assert_eq!(bytes, 280);
     let state = store.state.borrow();
     assert_eq!(state.borrowed_parts, 5);
     let expected: Vec<u8> = (0..7u8).flat_map(|number| [number; 40]).collect();
@@ -1139,6 +1165,99 @@ fn borrowing_stores_get_reused_part_buffers_back() {
             Call::Part(5, 24),
         ]
     );
+}
+
+/// Uploads `input` to a store that takes parts while they are produced.
+fn stream_to(
+    store: &MockStore,
+    input: impl Stream<Item = Result<Vec<u8>>>,
+    bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<Option<String>> {
+    let store = Lending::<true>(store);
+    block_on(async {
+        let upload_id = store.begin("out").await?;
+        let window = TransferWindow::SERIAL;
+        crate::multipart::transfer(&store, "out", &upload_id, input, bytes, cancel, window).await
+    })
+}
+
+/// Chunks that don't line up with the parts, and the most of them that were waiting for the store at once.
+fn odd_chunks<'a>(
+    store: &'a MockStore,
+    total: usize,
+    waiting: &'a Cell<usize>,
+) -> impl Stream<Item = Result<Vec<u8>>> + 'a {
+    stream::unfold(0, move |start| async move {
+        let end = total.min(start + 1_000_003);
+        waiting.set(waiting.get().max(end - store.state.borrow().streamed));
+        (start < end).then(|| (Ok((start..end).map(|at| (at / 7) as u8).collect()), end))
+    })
+}
+
+#[test]
+fn a_store_that_streams_gets_each_part_while_it_is_produced() {
+    let store = MockStore::default();
+    let total = 2 * PART_SIZE + 5;
+    let waiting = Cell::new(0);
+    let input = odd_chunks(&store, total, &waiting);
+    stream_to(&store, input, total as u64, &CancellationToken::new()).unwrap();
+    let state = store.state.borrow();
+    let expected: Vec<u8> = (0..total).map(|at| (at / 7) as u8).collect();
+    assert!(state.files["out"] == expected);
+    assert_eq!(
+        state.calls[1..],
+        [
+            Call::Part(1, PART_SIZE),
+            Call::Part(2, PART_SIZE),
+            Call::Part(3, 5),
+            Call::Complete,
+        ]
+    );
+    assert!(waiting.get() <= 3 * 1_000_003, "{} bytes", waiting.get());
+}
+
+#[test]
+fn a_streamed_part_reports_what_stopped_it() {
+    let stopped = |refuse_part, input: Vec<Result<Vec<u8>>>| {
+        let store = MockStore::default();
+        store.state.borrow_mut().refuse_part = refuse_part;
+        let result = stream_to(&store, stream::iter(input), 20, &CancellationToken::new());
+        assert!(store.state.borrow().files.is_empty());
+        result.unwrap_err().to_string()
+    };
+    let decoder = stopped(None, vec![Ok(vec![1; 9]), Err(failure("decode"))]);
+    assert_eq!(decoder, failure("decode").to_string());
+    let chunks = vec![Ok(vec![1; 9]), Ok(vec![1; 9]), Ok(vec![1; 2])];
+    assert_eq!(stopped(Some(1), chunks), failure("upload").to_string());
+    for actual in [19, 21] {
+        let expected = StorageError::SizeMismatch {
+            expected: 20,
+            actual: actual as u64,
+        };
+        let found = stopped(None, vec![Ok(vec![1; actual])]);
+        assert_eq!(found, expected.to_string());
+    }
+}
+
+#[test]
+fn cancelling_a_streamed_part_ends_its_upload() {
+    let store = MockStore::default();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let input = stream::unfold(0, move |sent| {
+        let stop = stop.clone();
+        async move {
+            if sent == 3 {
+                stop.cancel();
+                std::future::pending::<()>().await;
+            }
+            Some((Ok(vec![0; 1 << 20]), sent + 1))
+        }
+    });
+    let result = stream_to(&store, input, 1 << 30, &cancel);
+    assert!(matches!(result, Err(StorageError::Cancelled)));
+    assert_eq!(store.state.borrow().calls.len(), 1);
 }
 
 #[test]

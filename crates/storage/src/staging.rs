@@ -8,7 +8,7 @@ use std::{
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 
 use crate::{
-    multipart::{check_cancel, transfer, TransferWindow, MAX_PARTS},
+    multipart::{check_cancel, transfer, transfer_unsized, TransferWindow, MAX_PARTS},
     with_cleanup, CancellationToken, MultipartStore, Part, Result, StagingStore, StorageError,
     PART_SIZE,
 };
@@ -259,21 +259,44 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         })
     }
 
+    /// Stages input whose length nobody knows yet, which takes memory for a whole part.
     pub async fn stage(
         &mut self,
         artifact_name: &str,
         input: impl Stream<Item = Result<Vec<u8>>>,
     ) -> Result<StagedArtifact> {
-        self.stage_sized(artifact_name, None, input).await
+        let (key, upload_id) = self.begin(artifact_name).await?;
+        let (bytes, etag) =
+            transfer_unsized(self.store, &key, &upload_id, input, self.cancel).await?;
+        self.record(&key, None).await?;
+        Ok(StagedArtifact { key, bytes, etag })
     }
 
-    /// Fails when the input isn't `bytes` long. A known size lets the upload use smaller parts once memory is tight.
+    /// Fails when the input isn't `bytes` long. R2 takes the input while it is produced and may give up when nothing
+    /// arrives for minutes, so wait for a download before this and not inside `input`.
     pub async fn stage_sized(
         &mut self,
         artifact_name: &str,
-        bytes: Option<u64>,
+        bytes: u64,
         input: impl Stream<Item = Result<Vec<u8>>>,
     ) -> Result<StagedArtifact> {
+        let (key, upload_id) = self.begin(artifact_name).await?;
+        let etag = transfer(
+            self.store,
+            &key,
+            &upload_id,
+            input,
+            bytes,
+            self.cancel,
+            TransferWindow::SERIAL,
+        )
+        .await?;
+        self.record(&key, None).await?;
+        Ok(StagedArtifact { key, bytes, etag })
+    }
+
+    /// Begins the upload of a new artifact and returns its key and upload ID.
+    async fn begin(&mut self, artifact_name: &str) -> Result<(Arc<str>, String)> {
         check_cancel(self.cancel)?;
         let key: Arc<str> = format!("{}{artifact_name}", self.prefix).into();
         if artifact_name.is_empty() || key.len() > 1024 {
@@ -290,18 +313,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             self.record(&key, Some(upload_id)).await
         })
         .await?;
-        let (bytes, etag) = transfer(
-            self.store,
-            &key,
-            &upload_id,
-            input,
-            bytes,
-            self.cancel,
-            TransferWindow::SERIAL,
-        )
-        .await?;
-        self.record(&key, None).await?;
-        Ok(StagedArtifact { key, bytes, etag })
+        Ok((key, upload_id))
     }
 
     /// Stage an object of known size whose parts are produced independently,
@@ -321,14 +333,6 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         E: From<StorageError>,
         F: Future<Output = std::result::Result<String, E>>,
     {
-        check_cancel(self.cancel)?;
-        let key: Arc<str> = format!("{}{artifact_name}", self.prefix).into();
-        if artifact_name.is_empty() || key.len() > 1024 {
-            return Err(StorageError::InvalidKey.into());
-        }
-        if self.entries.contains_key(&key) {
-            return Err(StorageError::DuplicateKey.into());
-        }
         if !(MIN_PART_SIZE..=PART_SIZE).contains(&part_size) {
             return Err(StorageError::Configuration("staging part size").into());
         }
@@ -337,13 +341,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             return Err(StorageError::PartLimit(MAX_PARTS).into());
         }
 
-        self.record(&key, None).await?;
-        check_cancel(self.cancel)?;
-        let store = self.store;
-        let upload_id = begin_recorded(store, &key, async |upload_id: &str| {
-            self.record(&key, Some(upload_id)).await
-        })
-        .await?;
+        let (key, upload_id) = self.begin(artifact_name).await?;
         let cancel = self.cancel;
         let parts: Vec<_> = stream::iter(0..count)
             .map(|index| {
@@ -513,7 +511,7 @@ async fn publish_to(
         return store.put_empty(key).await;
     }
     publish_multipart(store, key, journal, async |upload_id| {
-        transfer(store, key, upload_id, body, Some(bytes), cancel, window)
+        transfer(store, key, upload_id, body, bytes, cancel, window)
             .await
             .map(|_| ())
     })

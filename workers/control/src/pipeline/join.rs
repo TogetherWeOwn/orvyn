@@ -123,7 +123,7 @@ impl Pipeline {
                 let key = format!("part-group-{}", joined.len());
                 let bytes = inputs.iter().map(|input| input.bytes()).sum();
                 let artifact = stage
-                    .stage_sized(&key, Some(bytes), data)
+                    .stage_sized(&key, bytes, data)
                     .await
                     .map_err(storage_error)?;
                 crate::meter::processed(artifact.bytes());
