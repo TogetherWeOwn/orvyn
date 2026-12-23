@@ -62,7 +62,7 @@ const CLOSE_POLLS: usize = 25;
 /// How long connections stay set aside for a reader, so that a batch that was refused finds
 /// one when it is sent again.
 const RESERVE_MS: u64 = 1_500;
-/// How long a provider may take to notice the sockets of an object that was cut off.
+/// How long a provider may take to notice that an object lost its sockets.
 const SETTLE_MS: u64 = 1_000;
 /// Storage key of what must outlive a restart: the original object's lease counts, and
 /// `SOCKETS_OPEN` while an object may have sockets.
@@ -613,7 +613,6 @@ fn provider(settings: &config::ArticleSettings, index: usize) -> Result<&config:
 #[cfg_attr(feature = "articles-worker", durable_object(alarm))]
 pub struct ProviderConnections {
     state: State,
-    started: u64,
     env: Env,
     connections: ConnectionLimit,
     in_flight: Rc<Cell<usize>>,
@@ -626,8 +625,8 @@ pub struct ProviderConnections {
     /// The original object's ledger of connections leased to lane objects.
     leases: RefCell<shards::Leases>,
     sockets_open: Cell<bool>,
-    /// Whether the last run of this object was cut off with sockets open.
-    cut_off: Cell<bool>,
+    /// Until when the provider may still count sockets this object lost all at once.
+    settled: Cell<u64>,
     /// The stored `LEDGER`, once read.
     saved: Cell<Option<u64>>,
     /// The sockets a lane object may have open, and until when it need not ask again.
@@ -651,7 +650,6 @@ impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
         Self {
             state,
-            started: worker::Date::now().as_millis(),
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
                 .with_byob_reads(crate::runtime::byob_reads(&env)),
             env,
@@ -663,7 +661,7 @@ impl DurableObject for ProviderConnections {
             promised: Rc::new(Cell::new(0)),
             leases: RefCell::default(),
             sockets_open: Cell::new(false),
-            cut_off: Cell::new(false),
+            settled: Cell::new(0),
             saved: Cell::new(None),
             held: Cell::default(),
             reserved: Cell::default(),
@@ -800,7 +798,9 @@ impl ProviderConnections {
         // The connections this object may open: what the original object did not lease out, or
         // the lease of a lane object, which can shrink while a batch waits.
         let pick = |cap: u8| {
-            let usable = if batch.shard == 0 {
+            let usable = if self.settling() {
+                0
+            } else if batch.shard == 0 {
                 let now = worker::Date::now().as_millis();
                 self.reserved.set(now + RESERVE_MS);
                 let free = u16::from(cap).saturating_sub(self.leases.borrow().total());
@@ -1137,14 +1137,20 @@ impl ProviderConnections {
             self.saved.set(Some(saved));
             self.leases.replace(shards::Leases::restore(saved));
             self.sockets_open.set(saved & SOCKETS_OPEN != 0);
-            self.cut_off.set(self.sockets_open.get());
+            if self.sockets_open.get() {
+                self.settle();
+            }
         }
         Ok(())
     }
 
-    /// Whether the provider may still count sockets this object lost when it was cut off.
+    fn settle(&self) {
+        self.settled
+            .set(worker::Date::now().as_millis() + SETTLE_MS);
+    }
+
     fn settling(&self) -> bool {
-        self.cut_off.get() && worker::Date::now().as_millis() < self.started + SETTLE_MS
+        worker::Date::now().as_millis() < self.settled.get()
     }
 
     async fn save(&self) -> Result<()> {
@@ -1378,6 +1384,9 @@ impl ProviderConnections {
     }
 
     fn disconnect(&self, server: &config::Server) {
+        if self.holding() != 0 {
+            self.settle();
+        }
         self.close_idle(server);
         if let Some(session) = self
             .sessions
