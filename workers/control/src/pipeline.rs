@@ -11,7 +11,10 @@ use futures_util::{
     future::{select, Either},
     StreamExt, TryStreamExt,
 };
-use nzb_core::observability::{self, Par2RecoveryDispatch};
+use nzb_core::{
+    lane_slots::{Claim, Slots},
+    observability::{self, Par2RecoveryDispatch},
+};
 use nzb_index::NzbDocument;
 use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, FileNames, RecoverySet};
 use nzb_storage::{
@@ -71,6 +74,7 @@ const PARTS_PER_STEP: u16 = 3;
 const DOWNLOAD_LANES: usize = 3;
 const LANE_PARTS: u16 = 64;
 const LANE_DEADLINE_MS: u64 = 15 * 60 * 1000;
+const PROOF_LANE_SLOTS: usize = 2;
 const MAX_FILES_PER_STEP: usize = 64;
 /// D1 queries after which a download step ends at the next file boundary. Workers allow
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
@@ -570,9 +574,59 @@ pub struct Phase<'a> {
     env: &'a Env,
     snapshot: Option<String>,
     live: std::cell::RefCell<Option<LiveControls>>,
+    alive_until: Rc<Cell<u64>>,
+}
+
+thread_local! {
+    static PROOF_LANES: Slots = const { Slots::new(PROOF_LANE_SLOTS) };
 }
 
 impl Phase<'_> {
+    /// Keeps this phase's slots while it runs, and ends once the job is being cancelled.
+    async fn watch(&self) {
+        let interval =
+            crate::runtime::poll_interval(self.env, Duration::from_secs(CANCEL_WATCH_SECONDS));
+        // Apart, because a slow database read would let the slots of a running lane lapse.
+        let renew = async {
+            loop {
+                self.alive_until
+                    .set(crate::meter::now() + 3 * interval.as_millis() as u64);
+                Delay::from(interval).await;
+            }
+        };
+        let cancelled = async {
+            loop {
+                Delay::from(interval).await;
+                if let Ok(Some(state)) = self.db.job_state(self.id).await {
+                    if state == "cancelling" {
+                        self.cancel.cancel();
+                        return;
+                    }
+                }
+            }
+        };
+        select(pin!(renew), pin!(cancelled)).await;
+    }
+
+    /// Looks again on this lane's own timer. A wake-up from another lane would run this code
+    /// inside that lane's object, where this lane's requests never finish.
+    pub(crate) async fn claim_slots(
+        &self,
+        slots: &'static std::thread::LocalKey<Slots>,
+        count: usize,
+    ) -> nzb_storage::Result<Rc<Claim>> {
+        let claim = slots.with(|slots| slots.claim(count, self.alive_until.clone()));
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(nzb_storage::StorageError::Cancelled);
+            }
+            if slots.with(|slots| slots.granted(&claim, crate::meter::now())) {
+                return Ok(claim);
+            }
+            Delay::from(Duration::from_millis(download::CAPACITY_POLL_MS)).await;
+        }
+    }
+
     pub(crate) fn attempt(&self) -> u32 {
         self.job.attempt
     }
@@ -785,23 +839,10 @@ impl Pipeline {
             env: &self.env,
             snapshot,
             live: std::cell::RefCell::new(Some(live)),
+            alive_until: Rc::default(),
         };
-        let watch = async {
-            loop {
-                Delay::from(crate::runtime::poll_interval(
-                    &self.env,
-                    Duration::from_secs(CANCEL_WATCH_SECONDS),
-                ))
-                .await;
-                if let Ok(Some(state)) = db.job_state(&self.id).await {
-                    if state == "cancelling" {
-                        context.cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        };
-        let (result, cancelled) = match select(pin!(action(&context)), pin!(watch)).await {
+        let (result, cancelled) = match select(pin!(action(&context)), pin!(context.watch())).await
+        {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
@@ -893,6 +934,12 @@ impl Pipeline {
         (concurrent, download_only): (bool, bool),
     ) -> Result<Option<StepReceipt>> {
         self.phase("Downloading", async |context| {
+            let _permit = if request.local_provider {
+                let permit = context.claim_slots(&PROOF_LANES, 1).await;
+                Some(permit.map_err(storage_error)?)
+            } else {
+                None
+            };
             let budget = u64::from(request.parts) * nzb_storage::PART_SIZE as u64;
             let (nzb, etag) = context.index().await?;
             let settings = context.settings()?;
@@ -3864,22 +3911,6 @@ pub struct DownloadLane {
     busy: futures_util::lock::Mutex<()>,
 }
 
-#[cfg(not(feature = "articles-worker"))]
-async fn proof_lane_permit() -> futures_util::lock::OwnedMutexGuard<()> {
-    use std::sync::Arc;
-
-    use futures_util::lock::Mutex;
-
-    thread_local! {
-        static PERMITS: [Arc<Mutex<()>>; 2] = std::array::from_fn(|_| Arc::new(Mutex::new(())));
-    }
-
-    let [first, second] = PERMITS.with(Clone::clone);
-    match select(first.lock_owned(), second.lock_owned()).await {
-        Either::Left((permit, _)) | Either::Right((permit, _)) => permit,
-    }
-}
-
 #[cfg(feature = "archive-worker")]
 impl worker::DurableObject for DownloadLane {
     fn new(_state: worker::State, env: Env) -> Self {
@@ -3906,11 +3937,6 @@ impl worker::DurableObject for DownloadLane {
                 .await
                 .map_err(|_| error("invalid download lane request"))?;
             let _busy = self.busy.lock().await;
-            let _proof_permit = if lane.request.local_provider {
-                Some(proof_lane_permit().await)
-            } else {
-                None
-            };
             let files = lane.request.files.iter().map(|file| file.0 + 1).max();
             let ready = direct::Ready::new(files.unwrap_or_default());
             let pipeline = Pipeline {

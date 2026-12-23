@@ -9,4 +9,4 @@ description: Verify an Orvyn change end to end on the host, from unit tests to t
 2. `bash .github/scripts/build-workers.sh` (needs worker-build 0.9.0) to build the four Workers and check the Wasm budgets.
 3. `bash ops/workerd-smoke.sh --built` to run them against stubbed NNTP, S3, RSS and webhook endpoints.
 
-Never deploy to staging or production. Report which checks ran, their output, and anything you could not run.
+Never deploy to staging or production.

@@ -14,7 +14,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -1178,7 +1178,8 @@ const signatureDelayMs = 40;
 const signatureRelease = "Signature reads";
 const signatureRetry = "Signature read retry";
 const stageJournalFixture = "Stage journal fixture";
-const retryEntry = `import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane as Lane, DownloadPipeline as Pipeline } from "./entry.mjs";
+const retryEntry = `import { DurableObject } from "cloudflare:workers";
+import Control, { QueueCoordinator as Coordinator, DictionaryShard, DownloadLane as Lane, DownloadPipeline as Pipeline } from "./entry.mjs";
 import { archiveCatalogFixture } from "./tests/archive-catalog-fixture.mjs";
 import { publicationJournalFixture } from "./tests/publication-journal-fixture.mjs";
 import { publishClaimFixture } from "./tests/publish-claim-fixture.mjs";
@@ -1422,6 +1423,31 @@ class CountingDownloadLane extends Lane {
         return Reflect.get(target, property);
       },
     }));
+  }
+  fetch(request) {
+    if (new URL(request.url).pathname === "/fixture-abort") this.ctx.abort("fixture lane abort");
+    return super.fetch(request);
+  }
+}
+let olderArticles = null;
+export class LaneProviders extends DurableObject {
+  #unread = [];
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/fixture-older") {
+      const asked = olderArticles;
+      if (request.method === "PUT") olderArticles = [];
+      if (request.method === "DELETE") olderArticles = null;
+      return Response.json(asked);
+    }
+    if (olderArticles && pathname !== "/provider") {
+      olderArticles.push(pathname);
+      if (pathname !== "/articles") return new Response("Unknown provider route", { status: 404 });
+    }
+    if (pathname !== "/fixture-unread") return this.env.ARTICLES.fetch(request);
+    const response = await this.env.UNREAD_ARTICLES.fetch("https://articles.internal/articles", request);
+    this.#unread.push(response);
+    return new Response(null, { status: response.status });
   }
 }
 export { DictionaryShard, CountingDownloadLane as DownloadLane };
@@ -1846,10 +1872,12 @@ const miniflareOptions = convertV4MiniflareOptions({
         QUEUE: { className: "QueueCoordinator", useSQLite: true },
         DICTIONARIES: { className: "DictionaryShard", useSQLite: true },
         LANES: { className: "DownloadLane", useSQLite: true },
+        ...(shard === "lanes" ? { PROVIDERS: { className: "LaneProviders", useSQLite: true } } : {}),
       },
       workflows: { PIPELINE: { name: "download", className: "DownloadPipeline" } },
       serviceBindings: {
         ARTICLES: articles,
+        ...(shard === "lanes" ? { UNREAD_ARTICLES: "provider-controls" } : {}),
         EGRESS: egressBinding,
         HISTORY_READS: async (request) => {
           historyTicks.push(await request.json());
@@ -1882,7 +1910,7 @@ const miniflareOptions = convertV4MiniflareOptions({
     {
       name: "provider-controls", compatibilityDate: "2026-04-01",
       modules: await modules(root, "articles.mjs", "articles-build"),
-      bindings: { CONFIG_KEY: configKey }, d1Databases: { DB: "smoke-db" },
+      bindings: { CONFIG_KEY: configKey, POLL_DIVISOR: String(pollDivisor) }, d1Databases: { DB: "smoke-db" },
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
     },
     {
@@ -7450,6 +7478,73 @@ async function stepStatsSmoke(db) {
   process.stdout.write("Grouped step counters written once\n");
 }
 
+async function laneSmoke(db, bucket) {
+  const settings = await fixtureSettings();
+  const lanes = [0, 1, 2];
+  const segments = 16;
+  const bytes = 1_000;
+  const submit = (name) => addIndex(name, `<nzb>${lanes.map((lane) => {
+    const file = `${name}-${lane}.bin`;
+    return `<file poster="fixture" date="1" subject='"${file}" yEnc'><groups><group>alt.test</group></groups><segments>${
+      Array.from({ length: segments }, (_, i) => {
+        const id = `${name}-${lane}-${i}`;
+        parts.set(`<${id}>`, [file, Buffer.alloc(bytes, 0x61 + lane), i * bytes, segments * bytes]);
+        return `<segment bytes="${bytes}" number="${i + 1}">${id}</segment>`;
+      }).join("")}</segments></file>`;
+  }).join("")}</nzb>`, 0, { pp: "0" });
+  const completed = async (name, id) => {
+    const result = await finished(id);
+    assert.equal(result.status, "Completed", result.fail_message);
+    for (const lane of lanes) {
+      const object = await bucket.get(`tv/${name}-${id}/${name}-${lane}.bin`);
+      assert.deepEqual(Buffer.from(await object.arrayBuffer()), Buffer.alloc(segments * bytes, 0x61 + lane));
+    }
+    return calls.filter(([article]) => article.startsWith(`<${name}-`)).length;
+  };
+
+  const reached = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  articleGates.set("<lanes-aborted-0-0>", () => {
+    reached.resolve();
+    return release.promise;
+  });
+  const aborted = await submit("lanes-aborted");
+  await reached.promise;
+  const namespace = await mf.getDurableObjectNamespace("LANES", "control");
+  for (const lane of lanes) {
+    const stub = namespace.get(namespace.idFromName(`${aborted}-f${lane}`));
+    await assert.rejects(stub.fetch("https://lane.internal/fixture-abort"), /fixture lane abort/);
+  }
+  release.resolve();
+  const reread = await completed("lanes-aborted", aborted) - lanes.length * segments;
+  assert.ok(reread <= 12, `an aborted lane rereads at most what the lanes held: ${reread}`);
+  assert.equal(await completed("lanes-later", await submit("lanes-later")), lanes.length * segments);
+
+  // A version of Articles that keeps unread batches only knows /articles. Lanes wait for the next one.
+  const providers = await mf.getDurableObjectNamespace("PROVIDERS", "control");
+  const fixture = providers.get(providers.idFromName("fixture"));
+  const older = async (method) => (await fixture.fetch("https://provider.internal/fixture-older", { method })).json();
+  await older("PUT");
+  const waiting = await submit("lanes-older");
+  for (let tries = 0; tries < 60 && (await older("GET")).length <= lanes.length; tries += 1) await setTimeout(500);
+  const asked = await older("DELETE");
+  assert.ok(asked.length > lanes.length && asked.every((path) => path === "/lane-articles"),
+    `a lane leaves nothing with an Articles version that never frees it: ${asked}`);
+  assert.equal(await completed("lanes-older", waiting), lanes.length * segments);
+
+  // The proxy is unreachable, so every batch comes back at once with only errors in its body.
+  settings.outbound_proxy = { host: "127.0.0.1", port: 1 };
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(aborted).run();
+  const unread = providers.get(providers.idFromName("unread"));
+  const body = JSON.stringify({ job: aborted, server: 1, ids: Array.from({ length: 16 }, (_, i) => `<unread-${i}>`) });
+  for (const batch of [1, 2]) {
+    const { status } = await unread.fetch("https://provider.internal/fixture-unread", { method: "POST", body });
+    assert.equal(status, 200, `batch ${batch} is served although nobody reads the one before it`);
+  }
+  process.stdout.write(`Aborted download lanes gave their article slots back, ${reread} articles read again\n`);
+}
+
 try {
   const db = await mf.getD1Database("DB", "control");
   await migrate(db, process.argv[2]);
@@ -7481,6 +7576,7 @@ try {
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
+  if (shard === "lanes") await laneSmoke(db, bucket);
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
     `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);
