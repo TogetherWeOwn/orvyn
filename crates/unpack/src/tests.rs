@@ -2017,3 +2017,123 @@ mod output_capacity {
         }
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+async fn archives_leave_room_for_two_parts_in_javascript() {
+    use futures_util::StreamExt;
+    use nzb_storage::PART_SIZE;
+
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    for (id, archive) in [
+        ("window", &include_bytes!("../fixtures/window.7z")[..]),
+        ("arenas", include_bytes!("../fixtures/arenas.rar")),
+        ("windows", include_bytes!("../fixtures/windows.rar")),
+    ] {
+        run_job(&storage, &storage, id, &cancel, async |job| {
+            let volume = job
+                .stage("archive", stream::iter([Ok(archive.to_vec())]))
+                .await?;
+            decode_outputs(
+                &storage,
+                &[&volume],
+                id,
+                |_| None,
+                &cancel,
+                None::<&()>,
+                async |_, _, mut bytes| {
+                    let mut part = Vec::with_capacity(PART_SIZE);
+                    while let Some(chunk) = bytes.next().await {
+                        part.clear();
+                        part.extend(chunk?);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let held = core::arch::wasm32::memory_size::<0>() * 64 * 1024;
+        assert!(
+            held <= 128_000_000 - 2 * PART_SIZE,
+            "{id} leaves linear memory at {held} bytes"
+        );
+    }
+
+    let free = 128_000_000 - 2 * PART_SIZE - core::arch::wasm32::memory_size::<0>() * 64 * 1024;
+    assert_ne!(
+        core::arch::wasm32::memory_grow::<0>(free / (64 * 1024)),
+        usize::MAX
+    );
+    let mut events = bridge::start(|bridge| {
+        std::io::Read::read(
+            &mut input::Reader::new(bridge, &[PART_SIZE as u64])?,
+            &mut [0],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let Some(Event::Read(_, _, length, _)) = events.next().await else {
+        panic!("the decoder reads first");
+    };
+    assert_eq!(length, 4 * 1024 * 1024);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn literal_tables_count_toward_the_decoder_limit() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let destination = Destination::<_, support::Memory>::R2(&storage);
+    futures_executor::block_on(run_job(&storage, &storage, "coders", &cancel, async |job| {
+        let input = include_bytes!("../fixtures/coders.7z").to_vec();
+        let volume = job.stage("archive", stream::iter([Ok(input)])).await?;
+        let error = extract(
+            &storage,
+            job,
+            &[&volume],
+            &destination,
+            "coders",
+            |_| None,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::DictionaryTooLarge { required, .. } if required > MAX_DICTIONARY_BYTES),
+            "{error}"
+        );
+        Ok(())
+    }))
+    .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_compressed_seven_zip_header_shares_one_memory_limit() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "header",
+        &cancel,
+        async |job| {
+            let input = include_bytes!("../fixtures/header.7z").to_vec();
+            let volume = job.stage("archive", stream::iter([Ok(input)])).await?;
+            let error = verify_archive(&storage, &[&volume], |_| None, &cancel, None::<&()>)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Invalid("7z catalog exceeds metadata limit")),
+                "{error}"
+            );
+            Ok(())
+        },
+    ))
+    .unwrap();
+}
