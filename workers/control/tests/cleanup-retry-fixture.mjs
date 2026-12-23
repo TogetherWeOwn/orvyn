@@ -66,7 +66,7 @@ export class QueueCoordinator extends DurableObject {
   async fetch(request) {
     if (new URL(request.url).pathname === "/alarm") return Response.json(await this.ctx.storage.getAlarm());
     return this.coordinator.fetch(new Request("https://queue.internal/commands", {
-      method: "POST", body: JSON.stringify({ action: "wake" }),
+      method: "POST", body: await request.text(),
     }));
   }
 }
