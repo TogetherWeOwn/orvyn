@@ -1,0 +1,4 @@
+# Cargo gives a crate the same build hash in every checkout, so checkouts that share a target
+# directory would reuse each other's stale builds. The hash keeps their build directories apart.
+[build]
+build-dir = "target/cache/{workspace-path-hash}"

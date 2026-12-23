@@ -214,6 +214,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Check that checkouts sharing a target directory stay separate
+        run: bash scripts/replay-shared-target.sh
+
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
