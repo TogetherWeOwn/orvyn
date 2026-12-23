@@ -478,6 +478,22 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.assertIn("unverified iptables-legacy", error)
         self.assertTrue(lease.state["firewall"])
 
+    def test_a_rule_that_cannot_be_deleted_does_not_keep_the_others(self):
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1, 2]})
+        stuck = lease._rule(1)
+        self.insert("inserted", lease._rule(2))
+        self.insert("inserted", stuck)
+
+        def refuse_stuck(*args, **kwargs):
+            if "-D" in args and list(args[5:]) == stuck:
+                raise subprocess.CalledProcessError(1, args)
+            return self.tables(*args, **kwargs)
+        self.use(refuse_stuck)
+        [error] = lease.retire()
+        self.assertEqual(self.tables.chains["inserted"], [stuck])
+        self.assertIn("delete in iptables inserted", error)
+        self.assertTrue(lease.state["firewall"])
+
     def test_journal_backend_must_be_a_known_variant(self):
         lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1], "backend": "-F"})
         [error] = lease.retire()
