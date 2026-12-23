@@ -1917,7 +1917,7 @@ impl BatchBody {
     async fn part(&mut self, length: usize) -> Result<Vec<u8>> {
         let stream = match &mut self.stream {
             BodyStream::Byob(reader) => {
-                let mut part = vec![0; length];
+                let mut part = nzb_unpack::passing_buffer(length);
                 read_byob_part(reader, &mut part).await?;
                 return Ok(part);
             }

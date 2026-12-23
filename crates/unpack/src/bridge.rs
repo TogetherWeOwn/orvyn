@@ -116,7 +116,9 @@ mod platform {
     #[wasm_bindgen(jspi)]
     pub fn run_archive_decoder() {
         if let Some(task) = TASK.take() {
+            crate::heap::start();
             task();
+            crate::heap::pause();
         }
     }
 
@@ -132,7 +134,9 @@ mod platform {
             ));
             Ok(JsValue::UNDEFINED)
         });
+        let decoder = crate::heap::pause();
         wait_for_archive_io(&promise);
+        crate::heap::resume(decoder);
         output.take().ok_or_else(closed)?
     }
 

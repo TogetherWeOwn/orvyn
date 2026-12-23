@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     ops::AsyncFnOnce,
+    sync::Arc,
 };
 
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
@@ -127,7 +128,8 @@ pub fn check_etag(staged: Option<&str>, found: &str) -> Result<()> {
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct StagedArtifact {
-    key: String,
+    /// Shared with the job's entries. Thousands of long keys take megabytes.
+    key: Arc<str>,
     bytes: u64,
     etag: Option<String>,
 }
@@ -173,7 +175,7 @@ pub struct StagingJob<'a, B, J> {
     journal: &'a J,
     prefix: String,
     cancel: &'a CancellationToken,
-    entries: BTreeMap<String, Option<String>>,
+    entries: BTreeMap<Arc<str>, Option<String>>,
 }
 
 /// Run a job and clean up its temporary uploads and objects on success,
@@ -232,6 +234,10 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
     ) -> Result<Self> {
         let prefix = job_prefix(job_id)?;
         let entries = journal.pending(&prefix).await?;
+        let entries = entries
+            .into_iter()
+            .map(|(key, upload_id)| (key.into(), upload_id))
+            .collect();
         Ok(Self {
             store,
             journal,
@@ -243,11 +249,11 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
 
     pub fn artifact(&self, name: &str, bytes: u64) -> Result<StagedArtifact> {
         let key = format!("{}{name}", self.prefix);
-        if !matches!(self.entries.get(&key), Some(None)) {
+        let Some((key, None)) = self.entries.get_key_value(key.as_str()) else {
             return Err(StorageError::ForeignArtifact);
-        }
+        };
         Ok(StagedArtifact {
-            key,
+            key: key.clone(),
             bytes,
             etag: None,
         })
@@ -258,8 +264,18 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         artifact_name: &str,
         input: impl Stream<Item = Result<Vec<u8>>>,
     ) -> Result<StagedArtifact> {
+        self.stage_sized(artifact_name, None, input).await
+    }
+
+    /// Fails when the input isn't `bytes` long. A known size lets the upload use smaller parts once memory is tight.
+    pub async fn stage_sized(
+        &mut self,
+        artifact_name: &str,
+        bytes: Option<u64>,
+        input: impl Stream<Item = Result<Vec<u8>>>,
+    ) -> Result<StagedArtifact> {
         check_cancel(self.cancel)?;
-        let key = format!("{}{artifact_name}", self.prefix);
+        let key: Arc<str> = format!("{}{artifact_name}", self.prefix).into();
         if artifact_name.is_empty() || key.len() > 1024 {
             return Err(StorageError::InvalidKey);
         }
@@ -279,7 +295,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             &key,
             &upload_id,
             input,
-            None,
+            bytes,
             self.cancel,
             TransferWindow::SERIAL,
         )
@@ -306,7 +322,7 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
         F: Future<Output = std::result::Result<String, E>>,
     {
         check_cancel(self.cancel)?;
-        let key = format!("{}{artifact_name}", self.prefix);
+        let key: Arc<str> = format!("{}{artifact_name}", self.prefix).into();
         if artifact_name.is_empty() || key.len() > 1024 {
             return Err(StorageError::InvalidKey.into());
         }
@@ -389,9 +405,9 @@ impl<'a, B: StagingStore, J: CleanupJournal> StagingJob<'a, B, J> {
             .await
     }
 
-    async fn record(&mut self, key: &str, upload_id: Option<&str>) -> Result<()> {
+    async fn record(&mut self, key: &Arc<str>, upload_id: Option<&str>) -> Result<()> {
         self.entries
-            .insert(key.into(), upload_id.map(str::to_owned));
+            .insert(key.clone(), upload_id.map(str::to_owned));
         self.journal.track(key, upload_id).await
     }
 }
@@ -425,7 +441,7 @@ impl StagedScopes {
         }
         Some(if matches!(self.entries.get(&key), Some(None)) {
             Ok(StagedArtifact {
-                key,
+                key: key.into(),
                 bytes,
                 etag: None,
             })
@@ -450,21 +466,22 @@ fn job_prefix(job_id: &str) -> Result<String> {
 async fn cleanup_entries(
     store: &impl StagingStore,
     journal: &impl CleanupJournal,
-    entries: BTreeMap<String, Option<String>>,
+    entries: BTreeMap<impl AsRef<str>, Option<String>>,
 ) -> Vec<StorageError> {
     let mut failures = Vec::new();
     for (key, upload_id) in entries {
+        let key = key.as_ref();
         let before = failures.len();
         if let Some(id) = upload_id {
-            if let Err(error) = store.abort(&key, &id).await {
+            if let Err(error) = store.abort(key, &id).await {
                 failures.push(error);
             }
         }
-        if let Err(error) = store.delete(&key).await {
+        if let Err(error) = store.delete(key).await {
             failures.push(error);
         }
         if failures.len() == before {
-            if let Err(error) = journal.forget(&key).await {
+            if let Err(error) = journal.forget(key).await {
                 failures.push(error);
             }
         }

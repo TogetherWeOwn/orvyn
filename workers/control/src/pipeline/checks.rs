@@ -6,7 +6,7 @@ use std::{
 use futures_util::{lock::Mutex, stream, StreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
-use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES, PART_SIZE};
+use nzb_storage::{range_limit, RangeStore, StagedScopes, StorageError, PART_SIZE};
 use serde::{Deserialize, Serialize};
 use worker::Result;
 
@@ -383,11 +383,12 @@ async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
     }
     let mut crc = crc32fast::Hasher::new();
     let mut generation = None;
-    for offset in (0..file.bytes).step_by(MAX_RANGE_BYTES) {
+    let most = range_limit();
+    for offset in (0..file.bytes).step_by(most) {
         if context.cancel.is_cancelled() {
             return Err(error("SFV verification cancelled"));
         }
-        let length = (file.bytes - offset).min(MAX_RANGE_BYTES as u64) as usize;
+        let length = (file.bytes - offset).min(most as u64) as usize;
         let (object, bytes) = context
             .store
             .read_range_with_metadata(key, offset, length)

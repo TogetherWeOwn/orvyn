@@ -56,6 +56,10 @@ use worker::{Context, Env, Error, Request, Response, Result};
 #[cfg(feature = "articles-worker")]
 pub use download::ProviderConnections;
 
+#[cfg(feature = "archive-worker")]
+#[global_allocator]
+static HEAP: nzb_unpack::ArchiveHeap = nzb_unpack::ArchiveHeap;
+
 fn error(message: impl Into<String>) -> Error {
     Error::RustError(message.into())
 }

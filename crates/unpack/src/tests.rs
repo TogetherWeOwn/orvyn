@@ -8,6 +8,10 @@ use super::*;
 #[path = "../../storage/test_support.rs"]
 mod support;
 
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static HEAP: ArchiveHeap = ArchiveHeap;
+
 const TEXT: &[u8] = b"archive output archive output archive output\n";
 const ZIP: &[u8] = include_bytes!("../fixtures/encrypted.zip");
 const SEVEN_ZIP: &[u8] = include_bytes!("../fixtures/encrypted.7z");
@@ -2136,4 +2140,43 @@ fn a_compressed_seven_zip_header_shares_one_memory_limit() {
         },
     ))
     .unwrap();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn articles_share_the_region_with_the_parts_they_fill() {
+    use nzb_storage::PART_SIZE;
+
+    let held = || core::arch::wasm32::memory_size::<0>();
+    let part = Vec::<u8>::with_capacity(PART_SIZE);
+    let before = held();
+    let articles: Vec<_> = (0..16).map(|_| passing_buffer(768 * 1024)).collect();
+    let next = Vec::<u8>::with_capacity(PART_SIZE);
+    assert_eq!(held(), before);
+    drop((part, articles, next));
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn output_chunks_leave_no_gaps_between_the_pages_of_a_window() {
+    use nzb_storage::PART_SIZE;
+    use nzb_window::PAGE_BYTES;
+
+    let held = || core::arch::wasm32::memory_size::<0>();
+    drop(Vec::<u8>::with_capacity(PART_SIZE));
+    let before = held();
+    heap::start();
+    heap::gather_behind_pages(1024 * 1024);
+    let (pages, chunks): (Vec<_>, Vec<_>) = (0..16)
+        .map(|_| {
+            let page = Vec::<u8>::with_capacity(PAGE_BYTES);
+            (page, Vec::<u8>::with_capacity(1024 * 1024))
+        })
+        .unzip();
+    drop(chunks);
+    let parts = [(); 2].map(|()| Vec::<u8>::with_capacity(PART_SIZE));
+    assert_eq!(held(), before);
+    drop((pages, parts));
+    heap::start();
+    heap::pause();
 }

@@ -10,7 +10,7 @@ use unrar_rs::{
 use zip::{result::ZipError, ZipArchive};
 
 use crate::{
-    bridge::Bridge, input::Reader, Error, Format, Output, Result, StoredMember,
+    bridge::Bridge, heap, input::Reader, Error, Format, Output, Result, StoredMember,
     MAX_DICTIONARY_BYTES, MAX_ENTRIES,
 };
 
@@ -62,6 +62,7 @@ fn rar(
     let first = volumes
         .next()
         .ok_or(Error::Invalid("missing first RAR volume"))?;
+    let heap = pool.as_ref().map_or(local_heap, |(heap, _)| *heap as u64);
     let mut archive = rar_open(first, password, pool, cache, local_heap)?;
     let mut count = 1;
     for (index, volume) in volumes.enumerate() {
@@ -76,6 +77,7 @@ fn rar(
     }
     reader.set_catalog_budget(None)?;
     check_rar_entries(&archive)?;
+    leave_room_for_window(&archive, &reader, heap)?;
     for index in 0..archive.len() {
         if !archive.is_index_extractable(index) {
             return Err(Error::Invalid("missing RAR volumes"));
@@ -261,6 +263,7 @@ pub(crate) fn decode_streaming_rar(
             return Err(Error::Invalid("RAR volumes are out of order"));
         }
         check_rar_entries(&archive)?;
+        leave_room_for_window(&archive, &reader, heap as u64)?;
         if crate::rar5::may_slice(&archive) {
             return Err(Error::RequiresCheckpoint);
         }
@@ -280,6 +283,15 @@ pub(crate) fn decode_streaming_rar(
 fn check_rar_entries(archive: &RarArchive) -> Result<()> {
     if archive.len() > MAX_ENTRIES {
         return Err(Error::Invalid("too many RAR entries"));
+    }
+    Ok(())
+}
+
+/// A window doesn't fit beside two whole parts.
+fn leave_room_for_window(archive: &RarArchive, reader: &Reader, window: u64) -> Result<()> {
+    let stored = |index| archive.member_compression(index) == Some(CompressionMethod::Store);
+    if !(0..archive.len()).all(stored) {
+        reader.set_packed_reads(window)?;
     }
     Ok(())
 }
@@ -378,6 +390,8 @@ fn seven_zip(
     pool: Option<(usize, WindowFactory)>,
     local_heap: u64,
 ) -> Result<()> {
+    /// Room for the literal tables of coders whose windows already reach the limit.
+    const TABLE_BYTES: u64 = 1024 * 1024;
     let password = password.map_or_else(Password::empty, Password::from);
     let catalog = seven_zip_catalog(&mut reader, &password)?;
     let encrypted = catalog
@@ -391,8 +405,9 @@ fn seven_zip(
         return Err(Error::PasswordRequired);
     }
     let heap = pool.as_ref().map_or(local_heap, |(heap, _)| *heap as u64);
+    let mut decodes_from_history = false;
     for block in &catalog.blocks {
-        let mut window_bytes = 0;
+        let mut decoder_bytes = 0;
         for coder in &block.coders {
             let props = coder.properties();
             let dictionary = match coder.encoder_method_id() {
@@ -422,23 +437,36 @@ fn seven_zip(
                     limit,
                 });
             }
+            let window = if lz {
+                dictionary.min(block.get_unpack_size_for_coder(coder))
+            } else {
+                dictionary
+            };
             // The decoder rounds up to a 16-byte boundary and uses at least 4 KiB.
-            let dictionary = if lz && dictionary > heap {
+            decoder_bytes += if window > heap {
                 CACHE_BYTES as u64
             } else if dictionary != 0 {
-                dictionary.max(4096).next_multiple_of(16)
+                window.max(4096).next_multiple_of(16)
             } else {
                 0
             };
-            window_bytes += dictionary;
-            if window_bytes > heap {
+            if coder.encoder_method_id() == EncoderMethod::ID_LZMA {
+                decoder_bytes += literal_model_bytes(props[0]);
+            }
+            if decoder_bytes > heap + TABLE_BYTES {
                 return Err(Error::DictionaryTooLarge {
-                    required: window_bytes,
+                    required: decoder_bytes,
                     limit: heap,
                 });
             }
         }
+        decodes_from_history |= decoder_bytes != 0;
     }
+    if decodes_from_history {
+        reader.set_packed_reads(heap)?;
+    }
+    // A block frees all its buffers before the next one starts.
+    heap::gather(64 * 1024);
     let mut archive = ArchiveReader::from_archive(catalog, reader, password);
     archive.set_thread_count(1);
     if let Some((heap, pool)) = pool {
@@ -467,6 +495,12 @@ fn seven_zip(
         })
         .map_err(seven_zip_error)?;
     Ok(())
+}
+
+/// LZMA keeps 0x300 two-byte probabilities for each literal context its property byte asks for.
+fn literal_model_bytes(property: u8) -> u64 {
+    let (context_bits, position_bits) = (property % 9, property / 9 % 5);
+    (2 * 0x300) << (context_bits + position_bits)
 }
 
 fn seven_zip_catalog(reader: &mut Reader, password: &Password) -> Result<Archive> {

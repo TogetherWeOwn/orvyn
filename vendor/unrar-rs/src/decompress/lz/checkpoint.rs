@@ -31,9 +31,10 @@ impl Rar5Checkpoint {
     }
 }
 
-/// Leave a full decoder refill beyond the slice budget when more input is expected.
+/// Leave a read of the caller's 4 MiB, more than a decoder refill, beyond the slice budget when more input
+/// is expected.
 pub fn rar5_prefix_budget(available: u64) -> u64 {
-    available.saturating_sub(super::staged_input::LOGICAL_CAPACITY as u64)
+    available.saturating_sub(4 * 1024 * 1024)
 }
 
 pub struct Rar5Slice {

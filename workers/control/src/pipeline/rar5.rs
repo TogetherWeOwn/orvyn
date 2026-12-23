@@ -27,6 +27,8 @@ const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
 const OUTPUT_UPLOADS: usize = 2;
 const DIRECT_PART_SIZE: usize = 32 * 1024 * 1024;
+/// A tail is nearly as large as a part, so it never sits in JavaScript as a whole.
+const TAIL_READ: usize = 1024 * 1024;
 pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
 pub(crate) const RAR5_DESTINATION_SUFFIX: &str = "-rar5-destination";
 pub(super) const OVERLAP_SUFFIX: &str = "-overlap0";
@@ -200,7 +202,7 @@ impl Pipeline {
                                 }
                             } else {
                                 let Some(destination) =
-                                    direct_output(context, &plan.archive, &member).await?
+                                    direct_output(context, &plan.archive, &member, false).await?
                                 else {
                                     return Ok(false);
                                 };
@@ -327,7 +329,7 @@ impl Pipeline {
                 return Ok(false);
             };
             let destination = if direct {
-                direct_output(context, archive, &member).await?
+                direct_output(context, archive, &member, true).await?
             } else {
                 None
             };
@@ -468,6 +470,7 @@ async fn direct_output(
     context: &Phase<'_>,
     archive: &Archive,
     member: &Rar5Member,
+    downloaded: bool,
 ) -> Result<Option<DirectOutput>> {
     let settings = context.settings()?;
     let policy = &settings.output;
@@ -529,7 +532,8 @@ async fn direct_output(
     Ok(Some(DirectOutput {
         key,
         root,
-        large_parts: true,
+        // Volumes that are still on their way need the memory, and they set the pace as well.
+        large_parts: downloaded,
         landed: archive.last_volume_landed_ms(),
     }))
 }
@@ -1028,15 +1032,19 @@ async fn load_tail(
             .await?
             .filter(|object| object.size() == state.tail as u64)
             .ok_or_else(|| error("missing RAR5 output tail"))?;
-        let bytes = object
+        let worker::ResponseBody::Stream(stream) = object
             .body()
             .ok_or_else(|| error("missing RAR5 output tail body"))?
-            .bytes()
-            .await?;
-        if bytes.len() != state.tail {
-            return Err(error("invalid RAR5 output tail body size"));
+            .response_body()?
+        else {
+            return Err(error("missing RAR5 output tail body"));
+        };
+        let mut reader = ByobReader::new(&stream, TAIL_READ as u32)?;
+        while tail.len < state.tail {
+            let mut bytes = nzb_unpack::passing_buffer(TAIL_READ.min(state.tail - tail.len));
+            reader.read_exact(&mut bytes).await?;
+            tail.push(bytes);
         }
-        tail.push(bytes);
     }
     Ok(tail)
 }

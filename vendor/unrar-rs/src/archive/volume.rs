@@ -395,7 +395,7 @@ impl RarArchive {
         let mut file_header = pf.header;
         file_header.is_encrypted = pf.is_encrypted;
         MemberEntry {
-            file_header,
+            file_header: MemberEntry::compact(file_header),
             is_encrypted: pf.is_encrypted,
             file_encryption: pf.file_encryption.map(Self::file_encryption_info),
             rar4_salt: None,
@@ -422,7 +422,7 @@ impl RarArchive {
             false,
         );
         MemberEntry {
-            file_header,
+            file_header: MemberEntry::compact(file_header),
             is_encrypted: fh.is_encrypted,
             file_encryption: None,
             rar4_salt: fh.salt,

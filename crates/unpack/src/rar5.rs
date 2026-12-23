@@ -16,7 +16,7 @@ use unrar_rs::{
 
 use crate::{
     bridge::{self, Bridge, Event},
-    codecs,
+    codecs, heap,
     input::{Reader, CATALOG_RANGE_BYTES},
     validate_path, window, Error, Events, Located, Result, StreamingVolumes, VolumeSource, Volumes,
     WindowPool, MAX_VOLUMES,
@@ -620,7 +620,9 @@ fn decode(
         decoder: None,
     });
     let reader = Reader::new(bridge.clone(), sizes)?;
-    reader.set_packed_reads()?;
+    reader.set_packed_reads(nzb_window::PAGE_BYTES as u64)?;
+    // The caller collects the output chunks into parts of up to 32 MiB.
+    heap::gather_behind_pages(OUTPUT_CHUNK);
     let mut input = Packed {
         volumes: reader.volumes().collect(),
         segments: member.packed,

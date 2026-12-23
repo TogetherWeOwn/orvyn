@@ -1,3 +1,4 @@
+mod isolate;
 mod multipart;
 mod range;
 pub mod s3;
@@ -6,6 +7,7 @@ mod staging;
 #[cfg(target_arch = "wasm32")]
 pub mod workers;
 
+pub use isolate::{fits_in_isolate, range_limit};
 pub use multipart::{ByteStream, MultipartStore, Part, StagingStore, PART_SIZE};
 pub use range::{part_range, RangeStore, MAX_RANGE_BYTES};
 pub use staging::{

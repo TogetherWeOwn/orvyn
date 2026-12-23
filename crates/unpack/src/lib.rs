@@ -1,5 +1,6 @@
 mod bridge;
 mod codecs;
+mod heap;
 mod input;
 mod output_paths;
 mod rar5;
@@ -13,12 +14,15 @@ use futures_util::{
     stream, StreamExt,
 };
 use nzb_storage::{
-    part_range, ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore,
-    RangeStore, StagedArtifact, StagingJob, StagingStore, StorageError,
+    fits_in_isolate, part_range, ByteStream, CancellationToken, CleanupJournal, Destination,
+    MultipartStore, RangeStore, StagedArtifact, StagingJob, StagingStore, StorageError, PART_SIZE,
 };
 
 use bridge::Event;
 
+pub use heap::passing_buffer;
+#[cfg(target_arch = "wasm32")]
+pub use heap::ArchiveHeap;
 pub use output_paths::publication_paths;
 pub use rar5::{
     decode_rar5_range, large_rar5_member, stream_rar5_catalog, Rar5Member, Rar5Progress,
@@ -140,10 +144,12 @@ pub async fn stage_archive_with_pool<B: StagingStore + RangeStore, J: CleanupJou
         async |key: &str, size, output| stage_entry(job, key, size, output).await,
     )
     .await
+    .map(with_paths)
 }
 
 /// Send each entry to a caller-selected sink. The stream ends successfully
-/// only after the decoder has checked that entry's checksum.
+/// only after the decoder has checked that entry's checksum. The sink refuses
+/// repeated paths, because a list of them here would hold every path once more.
 pub async fn decode_outputs<T>(
     store: &impl RangeStore,
     volumes: &[&StagedArtifact],
@@ -152,7 +158,7 @@ pub async fn decode_outputs<T>(
     cancel: &CancellationToken,
     pool: Option<&impl WindowPool>,
     sink: impl for<'a> AsyncFnMut(&'a str, u64, ByteStream<'a>) -> Result<T>,
-) -> Result<Vec<(String, T)>> {
+) -> Result<Vec<T>> {
     if !prefix.is_empty() {
         validate_path(prefix)?;
     }
@@ -699,6 +705,19 @@ pub async fn stage_streaming_rar<B: StagingStore + RangeStore, J: CleanupJournal
         stage_entry(job, key, size, output).await
     })
     .await
+    .map(with_paths)
+}
+
+/// Reads each path back from the object key that ends with it. While the decoder runs, a second copy of every
+/// path would take its memory.
+fn with_paths(outputs: Vec<(usize, StagedArtifact)>) -> Vec<(String, StagedArtifact)> {
+    outputs
+        .into_iter()
+        .map(|(length, artifact)| {
+            let key = artifact.key();
+            (key[key.len() - length..].to_owned(), artifact)
+        })
+        .collect()
 }
 
 async fn stage_entry(
@@ -706,31 +725,36 @@ async fn stage_entry(
     key: &str,
     size: u64,
     output: ByteStream<'_>,
-) -> Result<StagedArtifact> {
-    let artifact = job.stage(&format!("unpacked/{key}"), output).await?;
-    if artifact.bytes() != size {
-        return Err(Error::Invalid("decoded entry size mismatch"));
-    }
-    Ok(artifact)
+) -> Result<(usize, StagedArtifact)> {
+    let artifact = job
+        .stage_sized(&format!("unpacked/{key}"), Some(size), output)
+        .await
+        .map_err(|error| match error {
+            StorageError::SizeMismatch { .. } => Error::Invalid("decoded entry size mismatch"),
+            error => error.into(),
+        })?;
+    Ok((key.len(), artifact))
 }
 
 async fn write_output<T>(
     mut events: Events<'_, impl RangeStore, impl WindowPool, impl Volumes>,
     prefix: &str,
     mut sink: impl for<'a> AsyncFnMut(&'a str, u64, ByteStream<'a>) -> Result<T>,
-) -> Result<Vec<(String, T)>> {
-    let mut paths = BTreeSet::new();
-    let mut staged = Vec::new();
+) -> Result<Vec<T>> {
+    let mut outputs = Vec::new();
 
     loop {
         match events.next().await? {
             Event::Begin(path, size, ack) => {
-                check_path(&mut paths, &path)?;
+                validate_path(&path)?;
                 let key = if prefix.is_empty() {
                     path
                 } else {
                     format!("{prefix}/{path}")
                 };
+                if outputs.len() == MAX_ENTRIES {
+                    return Err(Error::Invalid("too many archive entries"));
+                }
                 let _ = ack.send(Ok(()));
                 let mut end = None;
                 let mut decode_error = None;
@@ -765,8 +789,8 @@ async fn write_output<T>(
                     },
                 );
                 match sink(&key, size, Box::pin(output)).await {
-                    Ok(artifact) => {
-                        staged.push((key, artifact));
+                    Ok(output) => {
+                        outputs.push(output);
                         let ack = end.ok_or(Error::Invalid("entry ended without verification"))?;
                         let _ = ack.send(Ok(()));
                     }
@@ -775,7 +799,7 @@ async fn write_output<T>(
             }
             Event::Done(result) => {
                 result?;
-                return Ok(staged);
+                return Ok(outputs);
             }
             _ => return Err(Error::Invalid("unexpected decoder output")),
         }
@@ -893,13 +917,16 @@ impl<'a, S: RangeStore, P: WindowPool, V: Volumes> Events<'a, S, P, V> {
             _ => self.read_now(volume, offset, length).await?,
         };
         if sequential {
-            let range = if self.packed_volumes != 0 {
+            let (key, size, etag) = locate(&mut self.volumes, self.cancel, volume).await?;
+            let packed = input::packed_range(offset, size) == (offset, length);
+            let range = if packed {
                 input::packed_range
             } else {
                 part_range
             };
-            let (key, size, etag) = locate(&mut self.volumes, self.cancel, volume).await?;
-            if range(offset, size) != (offset, length) {
+            // Memory may still have to grow for a packed read. Whole parts have their place in the region.
+            let room = if packed { 2 * length } else { length };
+            if range(offset, size) != (offset, length) || !fits_in_isolate(PART_SIZE + room) {
                 return Ok(bytes);
             }
             let mut next = offset + length as u64;
