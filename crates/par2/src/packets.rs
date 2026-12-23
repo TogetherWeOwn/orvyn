@@ -147,7 +147,7 @@ pub struct RecoverySet<'a> {
     creator: Option<Vec<u8>>,
     pub(crate) recovery: BTreeMap<u16, RecoverySlice>,
     pub(crate) volumes: &'a [&'a StagedArtifact],
-    members: BTreeSet<usize>,
+    members: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -159,7 +159,8 @@ struct Index {
     slice_count: usize,
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
-    members: BTreeSet<usize>,
+    /// The keys of the volumes that held a packet of the set.
+    members: BTreeSet<String>,
     eager_recovery: bool,
 }
 
@@ -223,9 +224,9 @@ impl<'a> RecoverySet<'a> {
         volumes: &[StagedArtifact],
         cancel: &CancellationToken,
     ) -> Result<Option<Digest>> {
-        let mut index = Index::default();
         let mut result = Ok(None);
         for volume in volumes {
+            let mut index = Index::default();
             let mut reader = Window::growing(store, volume);
             match index.read_volume(&mut reader, 0, cancel, true).await {
                 Ok(()) if index.main.is_some() => return Ok(index.id),
@@ -243,9 +244,7 @@ impl<'a> RecoverySet<'a> {
 
     /// Whether the volume held a packet of this set.
     pub fn holds(&self, volume: &StagedArtifact) -> bool {
-        self.members
-            .iter()
-            .any(|&number| self.volumes[number].key() == volume.key())
+        self.members.contains(volume.key())
     }
 
     pub fn block_size(&self) -> u64 {
@@ -428,7 +427,7 @@ impl Index {
                 return Err(Error::Limit("packet metadata"));
             }
             self.id = Some(set_id);
-            self.members.insert(volume);
+            self.members.insert(reader.artifact.key().to_owned());
             match packet_type {
                 MAIN => {
                     self.add_main(set_id, &body)?;
@@ -530,7 +529,7 @@ impl Index {
                         alternates: Vec::new(),
                     },
                 );
-                self.members.insert(volume);
+                self.members.insert(key.to_owned());
                 accepted += 1;
                 position = start + length;
             }
