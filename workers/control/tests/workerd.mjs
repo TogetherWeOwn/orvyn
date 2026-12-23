@@ -32,6 +32,8 @@ if (shard === "all" || shard === "queue") {
   await import("./rss-skip.mjs");
   const { assertCleanupBatch } = await import("./cleanup-batch.mjs");
   await assertCleanupBatch(process.argv[2]);
+  const { assertCleanupRetry } = await import("./cleanup-retry.mjs");
+  await assertCleanupRetry(process.argv[2]);
   const { assertWebhookTail } = await import("./webhook-tail.mjs");
   await assertWebhookTail(process.argv[2]);
   const { assertStagingFinish } = await import("./staging-finish.mjs");
