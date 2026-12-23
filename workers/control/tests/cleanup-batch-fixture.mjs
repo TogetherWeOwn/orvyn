@@ -109,13 +109,13 @@ export class QueueCoordinator {
       let interrupted = null;
       for (let tick = 0; tick < 16 && !(await audit()).row.finished; tick++) {
         this.tickTrace = { r2: [], d1: [] };
-        try {
-          const response = await this.coordinator.alarm();
-          if (!response.ok || await response.text() !== "ok") throw new Error("queue tick failed");
-        } catch (error) {
-          if (!failDelete || interrupted) throw error;
+        const armed = this.failDelete;
+        const response = await this.coordinator.alarm();
+        if (!response.ok || await response.text() !== "ok") throw new Error("queue tick failed");
+        if (armed && !this.failDelete) {
           interrupted = await audit();
           this.tickTrace.failed = true;
+          await db.prepare("UPDATE jobs SET cleanup_after = 0 WHERE id = ?").bind(id).run();
         }
         ticks.push(this.tickTrace);
         this.tickTrace = null;

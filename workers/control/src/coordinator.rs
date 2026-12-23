@@ -191,6 +191,7 @@ const SETTLE_WINDOW_MS: u64 = 30_000;
 const SETTLE_FAST_MS: u64 = 2_000;
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
+const CLEANUP_RETRY: Duration = Duration::from_secs(30);
 
 enum WorkflowSyncFailure {
     Launch(LaunchFailure),
@@ -979,9 +980,14 @@ impl QueueCoordinator {
         struct Cleaning {
             id: String,
         }
-        let cleaning: Vec<Cleaning> = if probe.cleanup != 0 || touched {
+        let cleanup_wait = probe.cleanup_at.map(|at| at - probe.observed_at);
+        if let Some(wait) = cleanup_wait.filter(|wait| *wait > 0) {
+            self.wake(Duration::from_secs(wait.unsigned_abs())).await?;
+        }
+        let cleaning: Vec<Cleaning> = if cleanup_wait.is_some_and(|wait| wait <= 0) || touched {
             db.prepare(
-                "SELECT id FROM jobs WHERE cleanup = 1 ORDER BY running DESC, sequence LIMIT 8",
+                "SELECT id FROM jobs WHERE cleanup = 1 AND cleanup_after <= unixepoch()
+                 ORDER BY running DESC, cleanup_after, sequence LIMIT 8",
             )
             .all()
             .await?
@@ -990,7 +996,9 @@ impl QueueCoordinator {
             Vec::new()
         };
         for job in &cleaning {
-            self.cleanup(db, &job.id).await?;
+            if self.cleanup(db, &job.id).await.is_err() {
+                self.defer_cleanup(db, &job.id).await?;
+            }
         }
         touched |= !cleaning.is_empty();
         let removing_outputs = if probe.outputs_due != 0 || touched {
@@ -1369,6 +1377,21 @@ impl QueueCoordinator {
         Ok(())
     }
 
+    /// Retries a failed cleanup later. The Workflow has ended by the time a job is cleaned up, so
+    /// the job also gives its queue slot to the next download.
+    async fn defer_cleanup(&self, db: &Db, id: &str) -> Result<()> {
+        Observation::job("queue", id, "clean up job").failure("job_cleanup_failed");
+        let retry = crate::runtime::poll_interval(&self.env, CLEANUP_RETRY).as_secs();
+        db.sql(
+            "UPDATE jobs SET running = 0, cleanup_after = unixepoch() + ?2
+             WHERE id = ?1 AND cleanup = 1",
+            &[id.into(), (retry.max(1) as f64).into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
     async fn cleanup(&self, db: &Db, id: &str) -> Result<()> {
         let job = db
             .job(id)
@@ -1704,7 +1727,7 @@ struct Probe {
     stale_intake: u8,
     grabs: u8,
     ingesting: u8,
-    cleanup: u8,
+    cleanup_at: Option<i64>,
     outputs_due: u8,
     queued: u8,
     webhook_at: Option<u64>,
@@ -1725,7 +1748,7 @@ impl Probe {
             probe_stale_intake: u8,
             probe_grabs: u8,
             probe_ingesting: u8,
-            probe_cleanup: u8,
+            probe_cleanup_at: Option<i64>,
             probe_outputs_due: u8,
             probe_queued: u8,
             probe_webhook_at: Option<u64>,
@@ -1747,7 +1770,7 @@ impl Probe {
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting'
                     AND grab_payload IS NOT NULL) AS probe_grabs,
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting') AS probe_ingesting,
-                EXISTS (SELECT 1 FROM jobs WHERE cleanup = 1) AS probe_cleanup,
+                (SELECT min(cleanup_after) FROM jobs WHERE cleanup = 1) AS probe_cleanup_at,
                 EXISTS (SELECT 1 FROM jobs WHERE remove_output_after <= unixepoch()) AS probe_outputs_due,
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'queued' AND cleanup = 0) AS probe_queued,
                 ({}) AS probe_webhook_at,
@@ -1778,7 +1801,7 @@ impl Probe {
             stale_intake: row.probe_stale_intake,
             grabs: row.probe_grabs,
             ingesting: row.probe_ingesting,
-            cleanup: row.probe_cleanup,
+            cleanup_at: row.probe_cleanup_at,
             outputs_due: row.probe_outputs_due,
             queued: row.probe_queued,
             webhook_at: row.probe_webhook_at,

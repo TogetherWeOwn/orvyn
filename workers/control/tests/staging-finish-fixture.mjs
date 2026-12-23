@@ -101,16 +101,12 @@ export class QueueCoordinator {
       }
       let interrupted = null;
       if (failFinalDelete) {
-        let failed = false;
-        try {
-          await this.tick();
-        } catch {
-          failed = true;
-        }
+        await this.tick();
         interrupted = {
-          failed, row: await row(), keys: (await staging.list({ prefix })).objects.map(object => object.key),
+          row: await row(), keys: (await staging.list({ prefix })).objects.map(object => object.key),
           retainedHash: await hash(await completed.get(permanent)), stagedIndex: await staging.head(staged) !== null,
         };
+        await db.prepare("UPDATE jobs SET cleanup_after = 0 WHERE id = ?").bind(id).run();
       }
       await this.tick();
       return Response.json({
