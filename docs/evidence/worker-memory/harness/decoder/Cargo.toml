@@ -1,0 +1,35 @@
+[package]
+name = "worker-memory-decoder"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+archive-heap = []
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3.107"
+nzb-storage = { path = "../../../../../crates/storage" }
+nzb-unpack = { path = "../../../../../crates/unpack" }
+nzb-window = { path = "../../../../../crates/window" }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+
+# The archive module's profile: `control` in the root Cargo.toml.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+
+[patch.crates-io]
+unrar-rs = { path = "../../../../../vendor/unrar-rs" }
+sevenz-rust2 = { path = "../../../../../vendor/sevenz-rust2" }
+lzma-rust2 = { path = "../../../../../vendor/lzma-rust2" }
+
+[workspace]
