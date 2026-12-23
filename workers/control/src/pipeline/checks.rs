@@ -537,7 +537,7 @@ pub(super) async fn volumes_match_parity(
                     crcs: None,
                     etag: None,
                     landed_ms: None,
-                    proven: None,
+                    unproven: false,
                 })
                 .collect(),
         );

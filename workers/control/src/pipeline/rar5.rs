@@ -687,7 +687,7 @@ async fn run_slice(
                 crcs: None,
                 etag: None,
                 landed_ms: None,
-                proven: None,
+                unproven: false,
             };
             finish_member(context, scope, &object, output, &catalog, &state).await?;
         }

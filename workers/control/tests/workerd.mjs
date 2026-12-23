@@ -1671,7 +1671,7 @@ export class DownloadPipeline extends Pipeline {
           });
         }
       }
-      if (name.startsWith("publish verified archive ")) return trace(name, callback);
+      if (/^publish verified archive [0-9]+$/.test(name)) return trace(name, callback);
       if (name === "PAR2 verification and repair" && dataKeys.size) {
         measuring = true;
         reads = 0;

@@ -807,8 +807,8 @@ async fn publish_standalone_r2(
 }
 
 impl saved_names::Staged for Artifact {
-    fn identity(&self) -> (&str, &str, u64) {
-        (&self.scope, &self.key, self.bytes)
+    fn identity(&self) -> (&str, &str, u64, Option<String>) {
+        (&self.scope, &self.key, self.bytes, self.etag())
     }
 }
 

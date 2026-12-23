@@ -34,7 +34,7 @@ use crate::{
     config,
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
     download, error,
-    runtime::{step, step_with_timeout, step_with_timeout_and_attempt, WorkflowStep},
+    runtime::{any_version_step, step, step_with_timeout, WorkflowStep},
     staging,
 };
 
@@ -411,11 +411,10 @@ struct Artifact {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
-    /// Set by the check, so a result that an earlier version saved has none. `false` means that
-    /// PAR2 data which could not be read may describe this archive volume, and only unpacking it
+    /// PAR2 data which could not be read may describe this archive volume, so only unpacking it
     /// shows that it is whole.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    proven: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unproven: bool,
 }
 
 impl Artifact {
@@ -430,7 +429,7 @@ impl Artifact {
             crcs: None,
             etag: staged.etag().map(str::to_owned),
             landed_ms: None,
-            proven: None,
+            unproven: false,
         }
     }
 
@@ -561,24 +560,6 @@ enum Verified {
 struct Deferred {
     volumes: Vec<(usize, String)>,
     probed: bool,
-}
-
-impl Verified {
-    /// An earlier version saved this result. It can accept files that this version refuses.
-    fn outdated(&self) -> bool {
-        let unproven = |files: &Vec<Artifact>| files.iter().any(|file| file.proven.is_none());
-        match self {
-            Self::Files(files) => unproven(files),
-            Self::Fallback {
-                unchecked_archives,
-                verified,
-                retained,
-            } => [unchecked_archives, verified, retained]
-                .into_iter()
-                .any(unproven),
-            Self::NeedRecovery { .. } | Self::Unrepairable { .. } => false,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1502,7 +1483,7 @@ impl Pipeline {
                     parts,
                 }),
             landed_ms: Some(landed),
-            proven: None,
+            unproven: false,
         })
     }
 
@@ -1936,10 +1917,7 @@ impl Pipeline {
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
             for file in files.values_mut() {
-                file.proven = Some(!unread || covered.contains(&file.name));
-            }
-            for volume in &mut retained {
-                volume.proven = Some(true);
+                file.unproven = unread && !covered.contains(&file.name);
             }
             if group == 0 {
                 Ok(Verified::Fallback {
@@ -2135,10 +2113,9 @@ impl Pipeline {
                             if candidates.peek().is_none() {
                                 use crate::output::PasswordAction;
                                 let unproven = match &archive {
-                                    Unpack::Ready(archive) | Unpack::Verify(archive) => archive
-                                        .volumes
-                                        .iter()
-                                        .any(|volume| volume.proven == Some(false)),
+                                    Unpack::Ready(archive) | Unpack::Verify(archive) => {
+                                        archive.volumes.iter().any(|volume| volume.unproven)
+                                    }
                                     Unpack::Rar(..) => false,
                                 };
                                 if matches!(archive, Unpack::Verify(_)) && !unproven {
@@ -2342,7 +2319,14 @@ impl PipelineRunner {
             id: id.clone(),
         };
         let outcome = observability::scope(Some(context.clone()), async {
-            let outcome = run(pipeline, &workflow).await;
+            let outcome = match run(pipeline.clone(), &workflow).await {
+                Err(err) if err.to_string() == crate::runtime::FOREIGN_STEP => {
+                    start_over(&pipeline, &workflow)
+                        .await
+                        .map(|()| Outcome::default())
+                }
+                outcome => outcome,
+            };
             settle(&env, id.clone()).await;
             outcome
         })
@@ -2414,9 +2398,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         .await?
         .ok_or_else(|| error("job unavailable"))?
         .post_processing;
-    let Some(sizes) = step(workflow, "read NZB file plan", {
+    let Some(sizes) = any_version_step(workflow, "read NZB file plan", "2 hours", {
         let pipeline = pipeline.clone();
-        move || {
+        move |_| {
             let pipeline = pipeline.clone();
             async move { pipeline.ingest().await }
         }
@@ -2523,9 +2507,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 .collect();
             let name = "check articles for small job";
             let allowed_missing = completion.remaining();
-            let Some(missing) = step_with_timeout(workflow, name, "7 days", {
+            let Some(missing) = any_version_step(workflow, name, "7 days", {
                 let pipeline = pipeline.clone();
-                move || {
+                move |_| {
                     let (pipeline, windows) = (pipeline.clone(), windows.clone());
                     async move { pipeline.preflight(&windows, allowed_missing).await }
                 }
@@ -2544,9 +2528,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     let name = format!("check articles {index} from {start}");
                     let allowed_missing = completion.remaining();
                     let Some(missing) =
-                        step_with_timeout(workflow, &name, "7 days", {
+                        any_version_step(workflow, &name, "7 days", {
                             let pipeline = pipeline.clone();
-                            move || {
+                            move |_| {
                                 let pipeline = pipeline.clone();
                                 async move {
                                     pipeline.preflight(&[(index, start)], allowed_missing).await
@@ -2787,12 +2771,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             {
                 return Ok(cancelled);
             }
-            let mut verified = verified?;
-            if verified.as_ref().is_some_and(Verified::outdated) {
-                start_over(&pipeline, workflow).await?;
-                verified = None;
-            }
-            let Some(verified) = verified else {
+            let Some(verified) = verified? else {
                 return Ok(cancelled);
             };
             let (blocks, group) = match verified {
@@ -3245,11 +3224,9 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             scope_landed.push(landed);
             continue;
         }
-        // An earlier version's "extract archive" also succeeded without a working password.
-        let action = if verify_only { "check" } else { "extract" };
         let Some(unpacked) = step_with_timeout(
             workflow,
-            &format!("{action} archive {position}"),
+            &format!("extract archive {position}"),
             "7 days",
             {
                 let (pipeline, scope, archive) = (pipeline.clone(), scope.clone(), archive.clone());
@@ -3521,23 +3498,23 @@ fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bo
         .all(|volume| covered.contains(&(volume.scope.clone(), volume.key.clone())))
 }
 
-/// Runs the job again as a new attempt. The steps after an outdated check may have saved results
-/// too, or published files, and an earlier version would replay them after a rollback. One update
-/// gives up the slot, so whichever version runs next removes those files and starts clean.
+/// Runs the job again as a new attempt after another version worked on this one. That version may
+/// have saved more results, published files or queued nested NZBs. One update gives up the slot,
+/// so whichever version runs next removes them and starts clean.
 async fn start_over(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
     // The first step saves which attempt the second one ends, so a repeated second step cannot
     // end the new attempt.
     let mut attempt = None;
     for name in ["prepare a new attempt", "start a new attempt"] {
         let pipeline = pipeline.clone();
-        attempt = step(workflow, name, move || {
+        attempt = any_version_step(workflow, name, "2 hours", move |_| {
             let pipeline = pipeline.clone();
             async move {
                 let db = Db::new(&pipeline.env)?;
                 let Some(attempt) = attempt else {
                     return pipeline.forget_rar5(&db).await.map(Some);
                 };
-                nzb_core::observability::note("outdated_check_restarted");
+                nzb_core::observability::note("foreign_step_restarted");
                 db.start_over(&pipeline.id, attempt).await?;
                 Ok(Some(attempt))
             }
@@ -3727,7 +3704,7 @@ async fn download_batch(
             request.lanes(lanes, files)
         });
         let recovery = recovery.take();
-        let Some(receipt) = step_with_timeout_and_attempt(workflow, &name, "7 days", {
+        let Some(receipt) = any_version_step(workflow, &name, "7 days", {
             let (pipeline, request, ready) = (pipeline.clone(), request.clone(), ready.clone());
             let proof_slots = proof_slots.clone();
             move |first_attempt| {
@@ -3821,13 +3798,13 @@ async fn download_batch(
         if let Some(index) = check {
             let offset = state.offset;
             let name = format!("check recovery after file {index}");
-            let failure = step(workflow, &name, {
+            let failure = any_version_step(workflow, &name, "2 hours", {
                 let (pipeline, downloads, remaining) = (
                     pipeline.clone(),
                     state.artifacts.clone(),
                     order[position..].to_vec(),
                 );
-                move || {
+                move |_| {
                     let (pipeline, downloads, remaining) =
                         (pipeline.clone(), downloads.clone(), remaining.clone());
                     async move {
