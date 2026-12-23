@@ -13,7 +13,7 @@ function content(seed, size) {
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 
 /** Uploads that stall, fail or are cancelled, and files whose size or gaps change how a part ends. */
-export async function laneUploadsSmoke({ events, addIndex, finished, until, arr, parts, articleGates, calls, db, bucket, staging, lane }) {
+export async function laneUploadsSmoke({ events, addIndex, finished, until, arr, parts, articleGates, calls, db, bucket, staging, lane, limit }) {
   const segments = (size) => Math.ceil(size / ARTICLE);
   const submit = async (job, files, pp = "0") => addIndex(job, `<nzb>${files.map(({ size, missing = [], extra = 0 }, number) => {
     const name = `${job}-${number}.bin`;
@@ -128,5 +128,22 @@ export async function laneUploadsSmoke({ events, addIndex, finished, until, arr,
   const unrepaired = await submit("lane-unrepaired", gaps.ends);
   await ended(unrepaired, "Failed");
   await cleared(unrepaired);
+
+  // R2 may give up an upload that waits for articles, so a slow download only opens one once a part is whole.
+  await limit(1024 ** 2 - 1);
+  const slow = [{ size: PART + 1_000_003 }];
+  const middle = gate("lane-slow-0-22");
+  const slowJob = await submit("lane-slow", slow);
+  await middle.reached;
+  assert.equal(await db.prepare("SELECT count(*) AS count FROM staging_uploads WHERE job_id = ? AND upload_id IS NOT NULL")
+    .bind(slowJob).first("count"), 0, "a slow download holds no upload open");
+  middle.release();
+  await ended(slowJob, "Completed");
+  assert.deepEqual(await outputs("lane-slow", slowJob, slow), ["identical"]);
+  assert.equal(reads("lane-slow"), segments(slow[0].size), "a slow download rereads nothing");
+  await cleared(slowJob);
+  const slowDamaged = await submit("lane-slow-damaged", [{ size: 2_000_000, missing: [1] }]);
+  await ended(slowDamaged, "Failed");
+  await cleared(slowDamaged);
   process.stdout.write(`Lanes kept their bytes through held, refused and cancelled uploads, ${reread} articles read again\n`);
 }

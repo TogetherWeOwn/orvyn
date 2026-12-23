@@ -7714,7 +7714,7 @@ try {
   if (shard === "step-stats") await stepStatsSmoke(db);
   if (shard === "lanes") await laneSmoke(db, bucket);
   if (shard === "lane-uploads") {
-    await fixtureSettings();
+    const settings = await fixtureSettings();
     const namespace = await mf.getDurableObjectNamespace("LANES", "control");
     await laneUploadsSmoke({
       events: (id) => {
@@ -7723,6 +7723,7 @@ try {
       },
       addIndex, finished, until, arr, parts, articleGates, calls, db, bucket, staging,
       lane: (id, number) => namespace.get(namespace.idFromName(`${id}-f${number}`)),
+      limit: (rate) => api("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, global_bytes_per_second: rate }) }),
     });
   }
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());

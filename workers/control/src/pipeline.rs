@@ -114,8 +114,6 @@ struct PartReceipt {
 /// A part whose articles have arrived and whose checkpoint isn't written yet.
 struct FetchedPart {
     number: u16,
-    /// What still has to be uploaded.
-    body: Vec<u8>,
     uploaded: Option<UploadedPart>,
     done: bool,
     damaged: bool,
@@ -957,7 +955,7 @@ impl Pipeline {
         &self,
         request: &StepRequest,
         ready: &direct::Ready,
-        (concurrent, download_only): (bool, bool),
+        (concurrent, download_only, slow): (bool, bool, bool),
     ) -> Result<Option<StepReceipt>> {
         self.phase("Downloading", async |context| {
             let _permit = if request.local_provider {
@@ -1041,6 +1039,7 @@ impl Pipeline {
                         (
                             concurrent,
                             download_only,
+                            slow,
                             request.share,
                             request.local_provider,
                         ),
@@ -1169,7 +1168,7 @@ impl Pipeline {
         parts: std::ops::Range<u16>,
         multipart: (&str, &mut String),
         prior: u64,
-        (concurrent, download_only, share, local_provider): (bool, bool, u32, bool),
+        (concurrent, download_only, slow, share, local_provider): (bool, bool, bool, u32, bool),
         stored: Option<StoredCheckpoint>,
     ) -> Result<PartReceipt> {
         let (scope, upload) = multipart;
@@ -1264,7 +1263,6 @@ impl Pipeline {
         let save = async |fetched: FetchedPart, receipt: &mut PartReceipt, upload: &mut String| {
             let FetchedPart {
                 number: part,
-                body,
                 uploaded,
                 done,
                 damaged,
@@ -1274,40 +1272,21 @@ impl Pipeline {
                 digest,
                 tail,
             } = fetched;
-            let etag = if let Some(uploaded) = uploaded {
-                match uploaded {
-                    UploadedPart::Object(object) => {
-                        receipt.single_put = Some(object);
-                        None
+            let etag = match uploaded {
+                Some(UploadedPart::Object(object)) => {
+                    receipt.single_put = Some(object);
+                    None
+                }
+                Some(UploadedPart::Part(etag)) => Some(etag),
+                None if upload.is_empty() && part == 1 && done => {
+                    if context.cancel.is_cancelled() {
+                        return Err(storage_error(nzb_storage::StorageError::Cancelled));
                     }
-                    UploadedPart::Part(etag) => Some(etag),
+                    let empty = context.store.put(&key, Vec::new()).await;
+                    receipt.single_put = Some(StagedGeneration::put(empty.map_err(storage_error)?));
+                    None
                 }
-            } else if upload.is_empty() && part == 1 && done {
-                if context.cancel.is_cancelled() {
-                    return Err(storage_error(nzb_storage::StorageError::Cancelled));
-                }
-                let body = if damaged { Vec::new() } else { body };
-                let bytes = body.len() as u64;
-                let object = context.store.put(&key, body).await.map_err(storage_error)?;
-                receipt.single_put = Some(StagedGeneration::put(object));
-                crate::meter::processed(bytes);
-                None
-            } else if body.is_empty() || damaged {
-                None
-            } else if context.cancel.is_cancelled() {
-                return Err(storage_error(nzb_storage::StorageError::Cancelled));
-            } else {
-                if upload.is_empty() {
-                    *upload = self.open_upload(context, scope).await?;
-                }
-                let bytes = body.len() as u64;
-                let etag = context
-                    .store
-                    .upload_part_body(&key, upload.as_str(), part, body)
-                    .await
-                    .map_err(storage_error)?;
-                crate::meter::processed(bytes);
-                Some(etag)
+                None => None,
             };
             if part == parts.start {
                 receipt.etag = etag;
@@ -1360,14 +1339,7 @@ impl Pipeline {
         };
         let mut previous: Option<FetchedPart> = None;
         loop {
-            // Lanes share one isolate, so none of them keeps a whole part.
-            let (sink, arriving) = if share > 1 {
-                let (sink, arriving) = download::PartSink::upload(download_only);
-                (sink, Some(arriving))
-            } else {
-                let body = Vec::with_capacity(nzb_storage::PART_SIZE);
-                (download::PartSink::Buffer(body), None)
-            };
+            let (feed, arriving) = download::PartFeed::new(slow, download_only);
             let start = download.cursor.offset;
             let store = async {
                 match previous.take() {
@@ -1377,16 +1349,11 @@ impl Pipeline {
                     }
                     None => {}
                 }
-                match arriving {
-                    Some(arriving) => {
-                        self.upload_arriving(context, (scope, upload), part, start, arriving)
-                            .await
-                    }
-                    None => Ok(None),
-                }
+                self.upload_arriving(context, (scope, upload), part, start, arriving)
+                    .await
             };
-            let fetch = download.part(more_parts(part), tracked, sink);
-            let ((body, eof, crc), uploaded) = match select(pin!(fetch), pin!(store)).await {
+            let fetch = download.part(more_parts(part), tracked, feed);
+            let ((eof, crc), uploaded) = match select(pin!(fetch), pin!(store)).await {
                 Either::Left((fetched, store)) => {
                     // An upload that is still open has to end first. It could replace the part that a retry sends.
                     match (fetched, store.await) {
@@ -1409,7 +1376,6 @@ impl Pipeline {
                 done || part + 1 >= parts.end || crate::meter::d1_queries() >= STEP_D1_BUDGET;
             let fetched = FetchedPart {
                 number: part,
-                body,
                 uploaded,
                 done,
                 damaged,
@@ -3834,12 +3800,9 @@ async fn download_batch(
                             .map(|version| version.tag());
                         observability::par2_recovery_dispatch(dispatch, tag.as_deref());
                     }
-                    let paced = match &lane_requests {
-                        Some(_) => download::paced(&pipeline.env, &Db::new(&pipeline.env)?).await?,
-                        None => true,
-                    };
+                    let pace = download::pace(&pipeline.env, &Db::new(&pipeline.env)?).await?;
                     match lane_requests {
-                        Some(requests) if !paced => {
+                        Some(requests) if pace == download::Pace::Free => {
                             pipeline
                                 .download_lanes(
                                     requests,
@@ -3854,7 +3817,15 @@ async fn download_batch(
                         }
                         _ => {
                             pipeline
-                                .download_step(&request, &ready, (concurrent, abort_download_only))
+                                .download_step(
+                                    &request,
+                                    &ready,
+                                    (
+                                        concurrent,
+                                        abort_download_only,
+                                        pace == download::Pace::Slow,
+                                    ),
+                                )
                                 .await
                         }
                     }
@@ -4133,7 +4104,7 @@ impl worker::DurableObject for DownloadLane {
                 .unwrap_or_else(|| crate::meter::now() + LANE_DEADLINE_MS);
             let reply = match crate::meter::deadline_scope(
                 deadline,
-                pipeline.download_step(&lane.request, &ready, (true, lane.download_only)),
+                pipeline.download_step(&lane.request, &ready, (true, lane.download_only, false)),
             )
             .await
             {

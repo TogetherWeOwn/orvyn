@@ -2402,16 +2402,35 @@ struct ArticleSource<'a> {
     byob: bool,
 }
 
-pub async fn paced(env: &Env, db: &Db) -> Result<bool> {
+/// How fast the articles of a download may come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Free,
+    Limited,
+    /// The download is paused or so slow that R2 may give up an upload between two articles.
+    Slow,
+}
+
+pub async fn pace(env: &Env, db: &Db) -> Result<Pace> {
+    /// Below this limit, an article of the largest size takes more than two seconds.
+    const SLOW: u32 = 1024 * 1024;
     let live = db.live_controls().await?;
     let settings = config::decode_cached(env, "live", live.sealed)?;
     let bandwidth = settings.bandwidth(live.speed_limit, worker::Date::now().as_millis());
-    Ok(bandwidth.paused
-        || bandwidth.bytes_per_second != 0
-        || settings
-            .servers
-            .iter()
-            .any(|server| server.bytes_per_second != 0))
+    let servers = settings
+        .servers
+        .iter()
+        .map(|server| server.bytes_per_second);
+    let slowest = servers
+        .chain([bandwidth.bytes_per_second])
+        .filter(|&limit| limit != 0)
+        .min();
+    Ok(match slowest {
+        _ if bandwidth.paused => Pace::Slow,
+        Some(limit) if limit < SLOW => Pace::Slow,
+        Some(_) => Pace::Limited,
+        None => Pace::Free,
+    })
 }
 
 fn shared_limit(limit: u32, share: u32) -> u32 {
@@ -2868,20 +2887,13 @@ pub fn upload_stopped(err: &worker::Error) -> bool {
     err.to_string().ends_with(UPLOAD_STOPPED)
 }
 
-/// Where the bytes of a part go while its articles arrive.
-pub enum PartSink {
-    /// A buffer that is uploaded once it is whole. Articles may take minutes to arrive when a download is paused or
-    /// limited, and R2 may give up an upload that nothing reaches for so long.
-    Buffer(Vec<u8>),
-    /// An upload that runs at the same time.
-    Upload(PartFeed),
-}
-
+/// Takes the bytes of a part while its articles arrive and passes them to an [ArrivingPart].
 pub struct PartFeed {
-    /// Takes the size of the whole file with the first bytes.
-    size: Option<oneshot::Sender<u64>>,
+    /// Takes the size of the whole file, and the upload begins.
+    begin: Option<oneshot::Sender<u64>>,
     chunks: Option<mpsc::Sender<Vec<u8>>>,
     len: usize,
+    collect: bool,
     whole_only: bool,
     thrown_away: Rc<Cell<bool>>,
 }
@@ -2893,33 +2905,28 @@ pub struct ArrivingPart {
     pub thrown_away: Rc<Cell<bool>>,
 }
 
-impl PartSink {
-    /// A few articles can wait for the upload, so the next ones are read meanwhile. With `whole_only`, a file that turns
-    /// out to be damaged is thrown away.
-    pub fn upload(whole_only: bool) -> (Self, ArrivingPart) {
+impl PartFeed {
+    /// The upload begins with the first bytes, or once the part is whole when it has to `collect` it. With `whole_only`,
+    /// a file that turns out to be damaged is thrown away.
+    pub fn new(collect: bool, whole_only: bool) -> (Self, ArrivingPart) {
+        /// The next articles are read while these wait for the upload.
         const WAITING_ARTICLES: usize = 3;
-        let (size, whole_size) = oneshot::channel();
-        let (chunks, waiting) = mpsc::channel(WAITING_ARTICLES);
-        let feed = PartFeed {
-            size: Some(size),
-            chunks: Some(chunks),
+        let (begin, size) = oneshot::channel();
+        let (sender, chunks) = mpsc::channel(if collect { PART_SIZE } else { WAITING_ARTICLES });
+        let feed = Self {
+            begin: Some(begin),
+            chunks: Some(sender),
             len: 0,
+            collect,
             whole_only,
             thrown_away: Rc::default(),
         };
         let arriving = ArrivingPart {
-            size: whole_size,
-            chunks: waiting,
+            size,
+            chunks,
             thrown_away: feed.thrown_away.clone(),
         };
-        (Self::Upload(feed), arriving)
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Buffer(body) => body.len(),
-            Self::Upload(feed) => feed.len,
-        }
+        (feed, arriving)
     }
 
     /// Takes `range` of an article, or all of it without a copy.
@@ -2929,52 +2936,48 @@ impl PartSink {
         range: std::ops::Range<usize>,
         cursor: &Cursor,
     ) -> nzb_storage::Result<()> {
-        match self {
-            Self::Buffer(part) => part.extend_from_slice(&body[range]),
-            Self::Upload(feed) => {
-                let bytes = if range == (0..body.len()) {
-                    std::mem::take(body)
-                } else {
-                    body[range].to_vec()
-                };
-                feed.send(bytes, cursor).await?;
-            }
-        }
-        Ok(())
+        let bytes = if range == (0..body.len()) {
+            std::mem::take(body)
+        } else {
+            body[range].to_vec()
+        };
+        self.send(bytes, cursor).await
     }
 
     async fn zeros(&mut self, count: usize, cursor: &Cursor) -> nzb_storage::Result<()> {
-        match self {
-            Self::Buffer(part) => part.resize(part.len() + count, 0),
-            Self::Upload(feed) => {
-                let end = feed.len + count;
-                while feed.len < end {
-                    let bytes = vec![0; (end - feed.len).min(ARTICLE_BYTES)];
-                    feed.send(bytes, cursor).await?;
-                }
-            }
+        let end = self.len + count;
+        while self.len < end {
+            let bytes = vec![0; (end - self.len).min(ARTICLE_BYTES)];
+            self.send(bytes, cursor).await?;
         }
         Ok(())
     }
-}
 
-impl PartFeed {
     async fn send(&mut self, bytes: Vec<u8>, cursor: &Cursor) -> nzb_storage::Result<()> {
         self.len += bytes.len();
         if self.whole_only && cursor.partial {
             self.thrown_away.set(true);
             self.chunks = None;
         }
+        if !self.collect {
+            self.begin(cursor);
+        }
         let Some(chunks) = &mut self.chunks else {
             return Ok(());
         };
-        if let (Some(size), Some(meta)) = (self.size.take(), &cursor.meta) {
-            let _ = size.send(meta.size);
-        }
         chunks
             .send(bytes)
             .await
             .map_err(|_| download_error(UPLOAD_STOPPED))
+    }
+
+    fn begin(&mut self, cursor: &Cursor) {
+        if self.len == 0 || self.chunks.is_none() {
+            return;
+        }
+        if let (Some(begin), Some(meta)) = (self.begin.take(), &cursor.meta) {
+            let _ = begin.send(meta.size);
+        }
     }
 }
 
@@ -2995,23 +2998,20 @@ pub struct FileStream<'a> {
 }
 
 impl FileStream<'_> {
-    /// Reads the next part into `sink` and returns what the caller still has to upload.
+    /// Reads the next part into `feed`. Returns whether the file ends with it.
     pub async fn part(
         &mut self,
         more_parts: usize,
         tracked: bool,
-        mut sink: PartSink,
-    ) -> Result<(Vec<u8>, bool, PartCrc)> {
+        mut feed: PartFeed,
+    ) -> Result<(bool, PartCrc)> {
         self.fetched = 0;
         let mut crc = PartCrc::new(tracked && !self.cursor.partial);
-        let appended = self.append(&mut sink, &mut crc, more_parts).await;
+        let appended = self.append(&mut feed, &mut crc, more_parts).await;
         flush_stats(self.source.db, appended.is_err()).await;
         let done = appended.map_err(|err| error(err.to_string()))?;
-        let body = match sink {
-            PartSink::Buffer(body) => body,
-            PartSink::Upload(_) => Vec::new(),
-        };
-        Ok((body, done, crc))
+        feed.begin(&self.cursor);
+        Ok((done, crc))
     }
 
     pub fn checkpoint(&self) -> (Cursor, Option<DigestCheckpoint>) {
@@ -3070,20 +3070,20 @@ impl FileStream<'_> {
 
     async fn append(
         &mut self,
-        sink: &mut PartSink,
+        feed: &mut PartFeed,
         crc: &mut PartCrc,
         more_parts: usize,
     ) -> nzb_storage::Result<bool> {
         let segments = self.file.segments();
-        while sink.len() < PART_SIZE {
+        while feed.len < PART_SIZE {
             if self.source.cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            let remaining = PART_SIZE - sink.len();
+            let remaining = PART_SIZE - feed.len;
             if self.buffered.is_empty() {
                 if self.cursor.segment == segments.len() {
                     if let Some(meta) = &self.cursor.meta {
-                        self.fill_gap(meta.size, remaining, sink, crc).await?;
+                        self.fill_gap(meta.size, remaining, feed, crc).await?;
                     }
                     break;
                 }
@@ -3147,7 +3147,7 @@ impl FileStream<'_> {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
             }
             if accounted > self.cursor.offset {
-                self.fill_gap(accounted, remaining, sink, crc).await?;
+                self.fill_gap(accounted, remaining, feed, crc).await?;
                 continue;
             }
             let start = self.cursor.consumed;
@@ -3158,7 +3158,7 @@ impl FileStream<'_> {
                 hash.append(self.cursor.offset, decoded);
             }
             crc.article(&article.body, meta.crc32, start..end);
-            sink.article(&mut article.body, start..end, &self.cursor)
+            feed.article(&mut article.body, start..end, &self.cursor)
                 .await?;
             let added = (end - start) as u64;
             self.cursor.offset += added;
@@ -3184,7 +3184,7 @@ impl FileStream<'_> {
         &mut self,
         end: u64,
         remaining: usize,
-        sink: &mut PartSink,
+        feed: &mut PartFeed,
         crc: &mut PartCrc,
     ) -> nzb_storage::Result<()> {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
@@ -3193,7 +3193,7 @@ impl FileStream<'_> {
         if count != 0 {
             crc.skip();
         }
-        sink.zeros(count as usize, &self.cursor).await
+        feed.zeros(count as usize, &self.cursor).await
     }
 }
 
