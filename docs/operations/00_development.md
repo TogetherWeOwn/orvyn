@@ -15,6 +15,8 @@ make setup
 
 CI's `Check` runs every job in [`ci.yml`](../../.github/workflows/ci.yml); each step there is a command you can run locally. `make check` runs the host subset.
 
+Checkouts can share one `CARGO_TARGET_DIR`: `.cargo/config.toml` gives each checkout path its own build directory. The path is all that separates them, so unpack a source archive over an existing checkout with `tar -xm`. Without `-m` the files keep their archived times, and Cargo reuses the build of the old source.
+
 Run `bash ops/workerd-smoke.sh` alone for a local build without the size-optimization pass, or `--built` after `bash .github/scripts/build-workers.sh`. Set `NZB_SMOKE_BYTES=2147483661` for a 2 GiB multipart transfer or `NZB_SMOKE_ACTIVE=1` to exercise pause, resume and cancellation.
 
 ## Running the Workers locally
