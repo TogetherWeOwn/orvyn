@@ -66,7 +66,7 @@ export async function assertStagingFinish(target, mode = "candidate", controlDir
       if (name === "retry") {
         assert.deepEqual(failedKeys, seeded.slice(128));
         assert.deepEqual(interrupted, {
-          failed: true, row: { state: "failed", running: 0, cleanup: 1, finished: null },
+          row: { state: "failed", running: 0, cleanup: 1, finished: null },
           keys: failedKeys, retainedHash: nzbHash, stagedIndex: false,
         });
       } else {

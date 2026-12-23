@@ -175,11 +175,16 @@ pub(crate) fn quota_usage_statement(db: &Db, settings: &Settings) -> Result<D1Pr
     };
     db.sql(
         &format!(
-        "SELECT coalesce(sum(CAST(coalesce(benchmark_download_bytes, bytes) AS REAL)), 0) AS bytes,
-                {start} AS started
-         FROM jobs WHERE state = 'completed' AND finished >= {start}
-            AND quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1)"
-    ),
+            "SELECT coalesce(sum(CAST(bytes AS REAL)), 0) AS bytes, {start} AS started FROM (
+            SELECT coalesce(benchmark_download_bytes, bytes) AS bytes
+            FROM jobs WHERE state = 'completed' AND finished >= {start} AND quota_charged_at IS NULL
+                AND quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1)
+            UNION ALL
+            SELECT coalesce(benchmark_download_bytes, bytes)
+            FROM jobs WHERE quota_charged_at >= {start}
+                AND quota_epoch = (SELECT quota_epoch FROM queue_control WHERE id = 1)
+         )"
+        ),
         &bind,
     )
 }
