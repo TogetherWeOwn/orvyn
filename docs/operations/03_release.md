@@ -84,7 +84,10 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 ## Recovering
 
 - A failed deploy is never cancelled by a newer run. Fix the cause, then run `deploy-production.yml` again on `main`. A re-run deploys the commit of the original run, even when `main` has moved on, so re-run a failed job only in the latest run. Either way, first [check the commit](#checking-an-articles-target) that it deploys.
-- The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough. Always name the version, because Wrangler otherwise picks one itself. For Articles, [check it](#checking-an-articles-target) first: neither `Previous versions` nor `Deployed` shows that a version is above the rollback floor.
+- The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough. Always name the version, because Wrangler otherwise picks one itself.
+- Before you roll Articles back, [check](#checking-an-articles-target) the live side as well as the target. Neither `Previous versions` nor `Deployed` shows that a version is above the rollback floor. `wrangler deployments status -c workers/control/wrangler.articles.toml` lists every live version with its share.
+  - **Every live version passes.** Roll back to a target that passes.
+  - **A live version fails, whatever its share.** Do not roll back to the target yet, even if it passes. [Get back to a marked version](#getting-back-to-a-marked-version) first, which puts a bridge live. If only a variable or secret edit removed the message, follow [that case](#lease-reports) instead.
 - Or merge a revert; it deploys like any other change. Check the resulting commit first, and do not merge a revert that fails.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
 - Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Articles has a [rollback floor](#lease-reports): do not take it back to a version without `lease-reports=1`.
@@ -96,6 +99,8 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 A lane object reports a failed login to the provider's original object, which may run another version. It names a refused login or connection limit in `refused`, because original objects from before that field could charge them to an account that did not fail. Those ignore the field, so they start no cooldown.
 
 `deploy-workers.sh` starts the message of each Articles version with `lease-reports=1` when its original objects read `refused`. Before it changes anything, the script requires the live Articles Worker to run one such version at 100%, with a release tag. A first deploy passes.
+
+**Land the bridge on its own.** The first commit with `lease-reports=1` reads `refused`, but its lane objects do not send it. Merge that commit in its own PR, without the change that sends `refused`. Merge that change only after the first commit's Articles version is live at 100% and passes the [check](#checking-an-articles-target). If one merge or squash holds both, `main` has no bridge to deploy, and the script stops the deploy because the live version is unmarked.
 
 When the check stops a deploy:
 
@@ -136,7 +141,7 @@ The version passes only when this prints its commit and `lease_reports=1`. To ch
   commit=$(git rev-parse --verify --quiet "${tag:?}^{commit}") &&
     echo "commit $commit" &&
     git show "${commit:?}:.github/scripts/deploy-workers.sh" | grep -x 'lease_reports=1' &&
-    if git show "${commit:?}:workers/control/src/download.rs" | grep -q 'refused: None,'; then
+    if git grep -qF 'refused: None,' "${commit:?}" -- workers/control/src/download.rs; then
       echo bridge
     else
       echo 'not a bridge'
@@ -144,7 +149,7 @@ The version passes only when this prints its commit and `lease_reports=1`. To ch
 )
 ```
 
-It passes only when this prints `lease_reports=1`. The last line matters only for [getting back to a marked version](#getting-back-to-a-marked-version). Do not shorten these commands: without a commit, `git show` reads the files in your index and can pass.
+It passes only when this prints `lease_reports=1`. The last line matters only for [getting back to a marked version](#getting-back-to-a-marked-version). Run both checks from the repository root. Do not shorten them: without a commit, `git show` reads the files in your index and can pass.
 
 The lane fix is no substitute. Versions from between the `/lane-articles` route and `lease-reports=1` have the fix and are below the floor.
 
