@@ -9,7 +9,7 @@ use std::{
 
 use futures_util::{
     future::{join_all, select, Either},
-    lock::Mutex,
+    lock::{Mutex, MutexGuard},
     StreamExt,
 };
 #[cfg(feature = "articles-worker")]
@@ -37,7 +37,7 @@ mod provider_gate;
 
 use crate::{
     bounded, config,
-    db::{Db, PendingCounters, ServerCounters},
+    db::{Db, PendingCounters, ServerCounters, ServerTotals},
     error,
     part_crc::PartCrc,
     pipeline::{DigestCheckpoint, DownloadHash, Phase},
@@ -74,14 +74,13 @@ const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
 
 thread_local! {
-    static UNSAVED_COUNTERS: RefCell<PendingCounters> = const { RefCell::new(BTreeMap::new()) };
+    static UNSAVED_COUNTERS: RefCell<PendingCounters> = const { RefCell::new(PendingCounters::new()) };
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
 }
 
 /// Server counters one step has not written yet. Lanes share an isolate, so each step keeps its
 /// own: no other lane can take them, and a checkpoint covers everything its step has read.
-#[derive(Default)]
 pub(crate) struct StepCounters {
     servers: RefCell<PendingCounters>,
     since: Cell<u64>,
@@ -92,12 +91,11 @@ pub(crate) struct StepCounters {
 impl StepCounters {
     /// Starts with what the last write of an earlier step could not save.
     pub(crate) fn begin() -> Self {
-        let counters = Self::default();
-        let unsaved = UNSAVED_COUNTERS.take();
-        if !unsaved.is_empty() {
-            counters.restore(unsaved);
+        Self {
+            servers: RefCell::new(UNSAVED_COUNTERS.take()),
+            since: Cell::new(worker::Date::now().as_millis()),
+            writing: Mutex::new(()),
         }
-        counters
     }
 
     fn add(&self, server: &config::Server, generation: u32, counters: &ServerCounters) {
@@ -105,32 +103,22 @@ impl StepCounters {
         if servers.is_empty() {
             self.since.set(worker::Date::now().as_millis());
         }
-        servers
-            .entry((server.host_key(), server.port, Some(generation)))
-            .or_default()
-            .add(counters);
+        let mut totals = ServerTotals::default();
+        totals.add(counters);
+        servers.add((server.host_key(), server.port, Some(generation)), &totals);
     }
 
-    fn restore(&self, unsaved: PendingCounters) {
+    /// Puts back counters that could not be written.
+    pub(crate) fn restore(&self, unsaved: PendingCounters) {
         self.since.set(worker::Date::now().as_millis());
-        merge_counters(&mut self.servers.borrow_mut(), unsaved);
-    }
-
-    async fn write(&self, save: impl AsyncFnOnce(&PendingCounters) -> Result<()>) -> Result<()> {
-        let servers = self.servers.take();
-        let saved = save(&servers).await;
-        if saved.is_err() && !servers.is_empty() {
-            self.restore(servers);
-        }
-        saved
+        self.servers.borrow_mut().append(unsaved);
     }
 
     async fn flush(&self, db: &Db) {
-        let saved = self
-            .write(async |servers| db.add_server_stats(servers).await)
-            .await;
-        if saved.is_err() {
+        let servers = self.servers.take();
+        if db.add_server_stats(&servers).await.is_err() {
             observability::note("server_counters_write_failed");
+            self.restore(servers);
         }
     }
 
@@ -148,24 +136,15 @@ impl StepCounters {
 
     pub(crate) async fn finish(self, db: &Db) {
         self.flush(db).await;
-        UNSAVED_COUNTERS
-            .with_borrow_mut(|unsaved| merge_counters(unsaved, self.servers.into_inner()));
+        UNSAVED_COUNTERS.with_borrow_mut(|unsaved| unsaved.append(self.servers.into_inner()));
     }
 
-    /// Writes the counters together with a part checkpoint. A resumed step does not read a
-    /// checkpointed part again, so its counters must not live only in this isolate.
-    pub(crate) async fn checkpoint(
-        &self,
-        save: impl AsyncFnOnce(&PendingCounters) -> Result<()>,
-    ) -> Result<()> {
-        let _writing = self.writing.lock().await;
-        self.write(save).await
-    }
-}
-
-fn merge_counters(into: &mut PendingCounters, from: PendingCounters) {
-    for (key, totals) in from {
-        into.entry(key).or_default().merge(&totals);
+    /// Takes the counters to write together with a part checkpoint, once no other write has them.
+    /// A resumed step does not read a checkpointed part again, so its counters must not live only
+    /// in this isolate. Keep the guard until they are written or restored.
+    pub(crate) async fn checkpoint(&self) -> (MutexGuard<'_, ()>, PendingCounters) {
+        let writing = self.writing.lock().await;
+        (writing, self.servers.take())
     }
 }
 
@@ -2098,9 +2077,8 @@ impl LaneProvider {
             }
             _ => {
                 let live = source.db.live_controls().await?;
-                let mut generations = source.generations.lock().await;
-                generations.observe(source.servers, &live)?;
-                drop(generations);
+                let mut generations = source.generations.borrow_mut();
+                generations.observe(source.servers, &live);
                 config::decode_cached(source.env, "live", live.sealed)?
             }
         };
@@ -2443,30 +2421,28 @@ struct CounterGenerations {
 }
 
 impl CounterGenerations {
-    fn observe(
-        &mut self,
-        servers: &[config::Server],
-        live: &crate::db::LiveControls,
-    ) -> Result<()> {
+    fn observe(&mut self, servers: &[config::Server], live: &crate::db::LiveControls) {
         if live.read_at < self.read_at {
-            return Ok(());
+            return;
         }
-        let resets: Vec<(String, u16, u32)> = serde_json::from_str(&live.counter_resets)?;
         for (generation, server) in self.servers.iter_mut().zip(servers) {
-            let host = server.host_key();
-            *generation = resets
-                .iter()
-                .find(|(name, port, _)| *name == host && *port == server.port)
-                .map_or(0, |reset| reset.2);
+            let name = format!("{}:{}", server.host_key(), server.port);
+            *generation = live
+                .counter_resets
+                .lines()
+                .filter_map(|line| line.rsplit_once('='))
+                .find(|(reset, _)| *reset == name)
+                .and_then(|(_, generation)| generation.parse().ok())
+                .unwrap_or(0);
         }
         self.read_at = live.read_at;
-        Ok(())
     }
 }
 
 struct ArticleSource<'a> {
     counters: &'a StepCounters,
-    generations: Mutex<CounterGenerations>,
+    generations: RefCell<CounterGenerations>,
+    reading_generations: Mutex<()>,
     service: Fetcher,
     env: &'a Env,
     db: &'a Db,
@@ -2512,20 +2488,17 @@ impl ArticleSource<'_> {
     /// control refresh old: a batch sent that soon after a reset is not counted. Batches that wait
     /// together share one read.
     async fn counter_generation(&self, server: usize) -> u32 {
-        let mut generations = self.generations.lock().await;
+        let _reading = self.reading_generations.lock().await;
         let age = worker::Date::now()
             .as_millis()
-            .saturating_sub(generations.read_at);
+            .saturating_sub(self.generations.borrow().read_at);
         if age >= self.control_refresh_ms() {
-            let live = self.db.live_controls().await;
-            if live
-                .and_then(|live| generations.observe(self.servers, &live))
-                .is_err()
-            {
-                observability::note("counter_generation_read_failed");
+            match self.db.live_controls().await {
+                Ok(live) => self.generations.borrow_mut().observe(self.servers, &live),
+                Err(_) => observability::note("counter_generation_read_failed"),
             }
         }
-        generations.servers[server]
+        self.generations.borrow().servers[server]
     }
 
     fn control_refresh_ms(&self) -> u64 {
@@ -2543,10 +2516,7 @@ impl ArticleSource<'_> {
                 .await
                 .map_err(|_| download_error("could not read the bandwidth limit"))?,
         };
-        self.generations
-            .get_mut()
-            .observe(self.servers, &live)
-            .map_err(|_| download_error("could not read the counter resets"))?;
+        self.generations.get_mut().observe(self.servers, &live);
         let settings = config::decode_cached(self.env, "live", live.sealed)
             .map_err(|_| download_error("could not read the bandwidth limit"))?;
         let bandwidth = settings.bandwidth(live.speed_limit, now);
@@ -3260,7 +3230,8 @@ impl<'a> ArticleSource<'a> {
             cancel: &context.cancel,
             controls: None,
             counters: &context.counters,
-            generations: Mutex::default(),
+            generations: RefCell::default(),
+            reading_generations: Mutex::new(()),
             next_peer: 0,
             snapshot: context.snapshot_digest(),
             local: None,

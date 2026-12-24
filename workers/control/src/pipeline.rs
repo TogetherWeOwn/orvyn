@@ -1284,15 +1284,15 @@ impl Pipeline {
                 checkpoint.checksum = checkpoint.checksum(source)?;
                 let journal = serde_json::to_string(&checkpoint)?;
                 let total = last.then_some(prior + receipt.cursor.received);
-                context
-                    .counters
-                    .checkpoint(async |counters| {
-                        context
-                            .db
-                            .file_progress(&self.id, &progress, total, &journal, counters)
-                            .await
-                    })
-                    .await
+                let (_writing, counters) = context.counters.checkpoint().await;
+                let saved = context
+                    .db
+                    .file_progress(&self.id, &progress, total, &journal, &counters)
+                    .await;
+                if saved.is_err() {
+                    context.counters.restore(counters);
+                }
+                saved
             };
             if last {
                 commit.await?;

@@ -159,7 +159,34 @@ impl ServerTotals {
 
 /// Counters by host, port and the reset generation their batches started in. Without a
 /// generation they always count.
-pub type PendingCounters = BTreeMap<(String, u16, Option<u32>), ServerTotals>;
+pub type CounterKey = (String, u16, Option<u32>);
+
+/// A handful of servers at most, so a list keeps the Worker smaller than a map would.
+#[derive(Default)]
+pub struct PendingCounters(Vec<(CounterKey, ServerTotals)>);
+
+impl PendingCounters {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn add(&mut self, key: CounterKey, totals: &ServerTotals) {
+        match self.0.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, sum)) => sum.merge(totals),
+            None => self.0.push((key, *totals)),
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        for (key, totals) in other.0 {
+            self.add(key, &totals);
+        }
+    }
+}
 
 pub struct Db(pub D1Database);
 
@@ -240,14 +267,14 @@ pub struct Dashboard {
 pub struct LiveControls {
     pub sealed: Option<String>,
     pub speed_limit: Option<i64>,
-    /// JSON rows of host, port and counter reset generation.
+    /// A `host:port=generation` line for each server whose counters were reset.
     pub counter_resets: String,
     pub read_at: u64,
 }
 
 const LIVE_CONTROLS: &str = "(SELECT sealed FROM configuration WHERE id = 1) AS sealed,
     (SELECT speed_limit FROM queue_control WHERE id = 1) AS speed_limit,
-    (SELECT json_group_array(json_array(host, port, generation)) FROM server_counters_reset) AS counter_resets";
+    (SELECT coalesce(group_concat(host || ':' || port || '=' || generation, char(10)), '') FROM server_counters_reset) AS counter_resets";
 
 #[derive(Deserialize)]
 struct LiveControlsRow {
@@ -408,7 +435,7 @@ impl Db {
                  WHERE id = ?1
                  RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
                     (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit,
-                    (SELECT json_group_array(json_array(host, port, generation)) FROM server_counters_reset) AS live_counter_resets,
+                    (SELECT coalesce(group_concat(host || ':' || port || '=' || generation, char(10)), '') FROM server_counters_reset) AS live_counter_resets,
                     (SELECT post_processing_paused FROM queue_control WHERE id = 1) AS post_processing_paused",
                 &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into()],
             )?
@@ -507,11 +534,9 @@ impl Db {
     ) -> Result<()> {
         let mut totals = ServerTotals::default();
         totals.add(counters);
-        self.add_server_stats(&BTreeMap::from([(
-            (server.host_key(), server.port, None),
-            totals,
-        )]))
-        .await
+        let mut servers = PendingCounters::new();
+        servers.add((server.host_key(), server.port, None), &totals);
+        self.add_server_stats(&servers).await
     }
 
     pub async fn add_server_stats(&self, servers: &PendingCounters) -> Result<()> {
@@ -524,6 +549,7 @@ impl Db {
     /// Leaves out counters whose batch started before the server's last counter reset.
     fn server_stats_statement(&self, servers: &PendingCounters) -> Result<D1PreparedStatement> {
         let rows: Vec<_> = servers
+            .0
             .iter()
             .map(|((host, port, generation), totals)| {
                 serde_json::json!([
