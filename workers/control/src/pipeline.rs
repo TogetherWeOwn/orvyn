@@ -1661,20 +1661,20 @@ impl Pipeline {
                 }
                 let mut unproven = Vec::new();
                 for (volume, (staged, artifact, _)) in members.iter().enumerate() {
-                    let gaps = artifact.loss().gaps;
-                    match set.unproven(volume, &gaps) {
-                        Some([]) => {
-                            accounted.insert(staged.key().to_owned());
-                        }
-                        Some(_) if !accounted.contains(staged.key()) => {
-                            unproven.push(Damaged {
-                                volume,
-                                gaps,
-                                exponent: recovery_volume(&artifact.name)
-                                    .map_or(0, |slices| slices.start),
-                            });
-                        }
-                        _ => {}
+                    let download::Loss { gaps, file_crc32 } = artifact.loss();
+                    if !set.may_hold(volume, &gaps) || accounted.contains(staged.key()) {
+                        continue;
+                    }
+                    if gaps.is_empty() {
+                        accounted.insert(staged.key().to_owned());
+                    } else {
+                        unproven.push(Damaged {
+                            volume,
+                            gaps,
+                            exponent: recovery_volume(&artifact.name)
+                                .map_or(0, |slices| slices.start),
+                            crc32: file_crc32,
+                        });
                     }
                 }
                 let present: Vec<_> = set

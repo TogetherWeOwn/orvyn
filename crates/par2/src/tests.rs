@@ -1681,7 +1681,7 @@ fn a_damaged_large_slice_is_not_used() {
                 .unwrap();
             assert_eq!(set.recovery_slices(), LARGE_ROWS - rows.len());
             // The damage arrived, so the volume is another file.
-            assert_eq!(set.unproven(0, &[]).is_some(), rows.is_empty());
+            assert_eq!(set.may_hold(0, &[]), rows.is_empty());
             let verified = set
                 .verify(&storage, |_| Some(&source), &cancel)
                 .await
@@ -1811,12 +1811,24 @@ fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
 /// Whether a volume of a two-file set is accounted for, given what arrived of it. The second file
 /// is lost, so what a damaged slice held is computed from an intact slice of another volume.
 fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
-    let storage = support::Memory::default();
-    let cancel = CancellationToken::new();
     let (first, second) = two_files();
     let intact = two_file_parity(400, &first, &second);
     let mut volume = intact.clone();
     change(&mut volume);
+    accounts_for_volume(intact, volume, gaps, None)
+}
+
+/// The same for any volume that belongs to the set of an intact one, with the checksum that its
+/// poster gave.
+fn accounts_for_volume(
+    intact: Vec<u8>,
+    mut volume: Vec<u8>,
+    gaps: &[(u64, u64)],
+    crc32: Option<u32>,
+) -> bool {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let (first, _) = two_files();
     for &(start, end) in gaps {
         volume[start as usize..end as usize].fill(0);
     }
@@ -1834,7 +1846,7 @@ fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
             let set = RecoverySet::read(&storage, &volumes, &cancel)
                 .await
                 .unwrap();
-            assert_eq!(set.unproven(0, &[]), Some(&[][..]));
+            assert!(set.may_hold(0, &[]));
             let verified = set
                 .verify(
                     &storage,
@@ -1849,6 +1861,7 @@ fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
                 volume,
                 gaps: gaps.to_vec(),
                 exponent: 0,
+                crc32: crc32.filter(|_| volume == 1),
             };
             let proven = plan
                 .accounts_for(
@@ -1956,4 +1969,130 @@ fn a_damaged_packet_without_a_slice_is_compared_with_an_intact_copy() {
     assert!(!accounted(other, &[(checksums + 70, checksums + 90)]));
     // Without its checksum, nothing says which packet it was.
     assert!(!accounted(same, &[(checksums + 16, checksums + 32)]));
+}
+
+/// An intact index with one slice, and a volume with four more. As in the volumes of par2cmdline,
+/// the other packets are repeated between the slices.
+fn woven() -> (Vec<u8>, Vec<u8>) {
+    let (first, second) = two_files();
+    let all = parity(400, &[(b"one!", &first), (b"two!", &second)], 5);
+    let mut packets = Vec::new();
+    let mut rest = &all[..];
+    while !rest.is_empty() {
+        let length = u64::from_le_bytes(rest[8..16].try_into().unwrap()) as usize;
+        let (packet, after) = rest.split_at(length);
+        packets.push(packet);
+        rest = after;
+    }
+    let (others, slices) = packets.split_at(5);
+    let index = [others.concat(), slices[0].to_vec()].concat();
+    let mut volume = Vec::new();
+    let mut repeated = others.iter().cycle();
+    for (slice, count) in slices[1..].iter().zip([1, 2, 5, 7]) {
+        volume.extend(*slice);
+        for packet in repeated.by_ref().take(count) {
+            volume.extend(*packet);
+        }
+    }
+    (index, volume)
+}
+
+fn cut(size: usize, article: usize) -> Vec<(u64, u64)> {
+    (0..size)
+        .step_by(article)
+        .map(|start| (start as u64, (start + article).min(size) as u64))
+        .collect()
+}
+
+#[test]
+fn a_lost_article_can_hold_whole_packets_between_damaged_ones() {
+    let (index, volume) = woven();
+    for article in [150, 240, 710, 1_100] {
+        for gap in cut(volume.len(), article) {
+            let checksum = crc32fast::hash(&volume);
+            let given = |body: &[u8], crc32| {
+                accounts_for_volume(index.clone(), body.to_vec(), &[gap], crc32)
+            };
+            assert!(given(&volume, None), "{gap:?}");
+            assert!(given(&volume, Some(checksum)), "{gap:?}");
+            assert!(!given(&volume, Some(checksum ^ 1)), "{gap:?}");
+            // Only what was lost is different, and only the checksum shows it.
+            let mut other = volume.clone();
+            other[gap.0 as usize + 3] ^= 0x55;
+            assert!(!given(&other, Some(crc32fast::hash(&other))), "{gap:?}");
+            // A byte that arrived beside the gap is different.
+            for at in [gap.0.wrapping_sub(1), gap.1] {
+                if at < volume.len() as u64 {
+                    let mut other = volume.clone();
+                    other[at as usize] ^= 0x55;
+                    assert!(!given(&other, None), "{gap:?} {at}");
+                }
+            }
+            // The gap has another length than the packets that belong there.
+            for more in [4, 92] {
+                let mut longer = volume.clone();
+                longer.splice(gap.1 as usize..gap.1 as usize, vec![0; more]);
+                let gap = (gap.0, gap.1 + more as u64);
+                assert!(
+                    !accounts_for_volume(index.clone(), longer, &[gap], None),
+                    "{gap:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gap_of_whole_packets_needs_the_checksum_of_the_poster() {
+    let (index, volume) = woven();
+    let size = volume.len();
+    let checksum = crc32fast::hash(&volume);
+    // The last packet has 100 bytes. The second gap leaves too little of it.
+    for gap in [size - 100, size - 90] {
+        let gaps = [(gap as u64, size as u64)];
+        let given = |crc32| accounts_for_volume(index.clone(), volume.clone(), &gaps, crc32);
+        assert!(!given(None), "{gaps:?}");
+        assert!(given(Some(checksum)), "{gaps:?}");
+        assert!(!given(Some(checksum ^ 1)), "{gaps:?}");
+    }
+}
+
+#[test]
+fn two_lost_articles_leave_a_part_of_a_slice_between_them() {
+    let (index, volume) = woven();
+    let articles = cut(volume.len(), 300);
+    for pair in articles.windows(3) {
+        let gaps = [pair[0], pair[2]];
+        assert!(
+            accounts_for_volume(index.clone(), volume.clone(), &gaps, None),
+            "{gaps:?}"
+        );
+        let checksum = Some(crc32fast::hash(&volume));
+        assert!(
+            accounts_for_volume(index.clone(), volume.clone(), &gaps, checksum),
+            "{gaps:?}"
+        );
+        let mut other = volume.clone();
+        other[pair[1].0 as usize + 150] ^= 0x55;
+        assert!(
+            !accounts_for_volume(index.clone(), other, &gaps, None),
+            "{gaps:?}"
+        );
+    }
+}
+
+#[test]
+fn zeros_that_a_checksum_proves_still_need_the_checksum_of_the_poster() {
+    // The lost bytes are zeros, so the packet with the zeros in the gap matches its checksum.
+    let (index, volume) = woven();
+    let main = volume
+        .windows(16)
+        .position(|kind| kind == b"PAR 2.0\0Main\0\0\0\0")
+        .unwrap() as u64;
+    let gap = [(main + 12, main + 16)];
+    let given = |crc32| accounts_for_volume(index.clone(), volume.clone(), &gap, crc32);
+    let checksum = crc32fast::hash(&volume);
+    assert!(given(None));
+    assert!(given(Some(checksum)));
+    assert!(!given(Some(checksum ^ 1)));
 }

@@ -123,52 +123,99 @@ pub struct RecoverySet<'a> {
     pub(crate) volumes: &'a [&'a StagedArtifact],
     /// The volume and range of an intact copy of each packet but the recovery slices, by checksum.
     pub(crate) copies: BTreeMap<Digest, (usize, Range<u64>)>,
-    layouts: Vec<Layout>,
+    layouts: Vec<Vec<Part>>,
 }
 
-/// What the headers in a volume say about a range that no packet checksum proves.
+/// What the packet header at the start of a range says that the range is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Claim {
-    /// No header covers it.
+    /// It has no header.
     Nothing,
-    Slice,
-    /// Another packet with this checksum.
+    /// The recovery slice with this exponent.
+    Slice(u32),
+    /// Another packet, with this checksum.
     Packet(Digest),
 }
 
-/// A range of a volume that is not inside a packet with a matching checksum.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Unproven {
+/// A range of a volume. The parts of a volume are in order and cover all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Part {
     pub(crate) range: Range<u64>,
     pub(crate) claim: Claim,
-    /// Recovery slices whose header is before the range.
-    pub(crate) slices: u32,
+    /// Whether it is a packet that matches its checksum.
+    pub(crate) intact: bool,
 }
 
-/// How the packets of a set cover one volume.
-#[derive(Debug, Default)]
-struct Layout {
-    unproven: Vec<Unproven>,
-    /// Recovery slices so far.
-    slices: u32,
-    /// End of the last well-formed packet.
-    end: u64,
-}
+/// The most parts that are listed for one volume. A set has at most 65,535 slices.
+const MAX_PARTS: usize = 1 << 18;
 
-impl Layout {
-    fn unproven(&mut self, range: Range<u64>, claim: Claim) {
-        self.unproven.push(Unproven {
-            range,
-            claim,
-            slices: self.slices,
+/// Stands for the start and for the end of a volume in the order of its packets.
+pub(crate) const EDGE: Digest = [0; 16];
+
+/// Adds the unclaimed range before `end`.
+fn gap(parts: &mut Vec<Part>, covered: u64, end: u64) {
+    if covered < end {
+        parts.push(Part {
+            range: covered..end,
+            claim: Claim::Nothing,
+            intact: false,
         });
     }
+}
 
-    fn gap(&mut self, end: u64) {
-        if end > self.end {
-            self.unproven(self.end..end, Claim::Nothing);
+/// Which packet comes after which in the intact parts of the volumes, without the slices.
+///
+/// Programs repeat these packets in the same order, so the first one also comes after the last one.
+/// The last one of a volume can be a packet that is not repeated, so the first one also comes after
+/// the one before that.
+fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
+    let mut pairs = Vec::new();
+    for parts in layouts.iter().filter(|parts| !parts.is_empty()) {
+        let mut last = Some(EDGE);
+        for part in parts {
+            match part.claim {
+                Claim::Slice(_) => {}
+                Claim::Packet(packet) if part.intact => {
+                    pairs.extend(last.map(|last| (last, packet)));
+                    last = Some(packet);
+                }
+                _ => last = None,
+            }
         }
+        pairs.extend(last.map(|last| (last, EDGE)));
     }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut ends: Vec<_> = before(&pairs, EDGE);
+    ends.extend(
+        ends.clone()
+            .into_iter()
+            .flat_map(|packet| before(&pairs, packet)),
+    );
+    let starts: Vec<_> = after(&pairs, EDGE).map(|pair| pair.1).collect();
+    for end in ends.into_iter().filter(|end| *end != EDGE) {
+        pairs.extend(starts.iter().map(|&start| (end, start)));
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+fn before(pairs: &[(Digest, Digest)], packet: Digest) -> Vec<Digest> {
+    pairs
+        .iter()
+        .filter(|pair| pair.1 == packet)
+        .map(|pair| pair.0)
+        .collect()
+}
+
+fn after(
+    pairs: &[(Digest, Digest)],
+    packet: Digest,
+) -> impl Iterator<Item = &(Digest, Digest)> + '_ {
+    pairs[pairs.partition_point(|pair| pair.0 < packet)..]
+        .iter()
+        .take_while(move |pair| pair.0 == packet)
 }
 
 #[derive(Default)]
@@ -181,7 +228,7 @@ struct Index {
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
     copies: BTreeMap<Digest, (usize, Range<u64>)>,
-    layouts: Vec<Layout>,
+    layouts: Vec<Vec<Part>>,
 }
 
 impl<'a> RecoverySet<'a> {
@@ -219,7 +266,7 @@ impl<'a> RecoverySet<'a> {
             let result = index.read_volume(&mut reader, number, cancel, false).await;
             match result {
                 Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
-                    index.layouts.push(Layout::default());
+                    index.layouts.push(Vec::new());
                     index.recovery.retain(|_, slice| slice.volume != number);
                     index.copies.retain(|_, copy| copy.0 != number);
                 }
@@ -249,20 +296,30 @@ impl<'a> RecoverySet<'a> {
         self.creator.as_deref()
     }
 
-    /// The ranges of a volume that no packet checksum proves, in order. `gaps` are the ranges that
-    /// did not arrive, in order. None if bytes that arrived whole are not of this set, so that the
-    /// volume is another file.
+    /// Whether a volume can hold packets of this set and nothing else. `gaps` are the ranges that did
+    /// not arrive. False if bytes that arrived whole are not of this set, so that the volume is
+    /// another file.
     ///
     /// A packet header proves nothing about the bytes after it, and neither does the length of a
-    /// range. Only `RepairPlan::accounts_for` can prove that these ranges hold packets.
-    pub fn unproven(&self, volume: usize, gaps: &[(u64, u64)]) -> Option<&[Unproven]> {
-        let layout = &self.layouts[volume];
-        let damaged = |part: &Unproven| {
-            gaps.iter()
-                .any(|&(start, end)| start < part.range.end && part.range.start < end)
-        };
-        (layout.end + layout.unproven.len() as u64 != 0 && layout.unproven.iter().all(damaged))
-            .then_some(&layout.unproven)
+    /// range. Only `RepairPlan::accounts_for` can prove that a volume with gaps is one of the set.
+    pub fn may_hold(&self, volume: usize, gaps: &[(u64, u64)]) -> bool {
+        let parts = &self.layouts[volume];
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                part.intact
+                    || gaps
+                        .iter()
+                        .any(|&(start, end)| start < part.range.end && part.range.start < end)
+            })
+    }
+
+    pub(crate) fn parts(&self, volume: usize) -> &[Part] {
+        &self.layouts[volume]
+    }
+
+    /// Which packet comes after which, without the slices, in order.
+    pub(crate) fn order(&self) -> Vec<(Digest, Digest)> {
+        order(&self.layouts)
     }
 
     /// Recovery slices whose packets match their checksums.
@@ -280,7 +337,8 @@ impl Index {
         find_main: bool,
     ) -> Result<()> {
         let size = reader.artifact.bytes();
-        let mut layout = Layout::default();
+        let mut parts: Vec<Part> = Vec::new();
+        let mut covered = 0;
         self.layouts.truncate(volume);
         let mut position = 0;
         let mut hash_budget = size.saturating_mul(2);
@@ -346,17 +404,20 @@ impl Index {
             if !intact && !packet_type.starts_with(b"PAR 2.0\0") {
                 continue;
             }
-            layout.gap(candidate);
-            layout.end = layout.end.max(end);
-            if !intact {
-                let claim = if packet_type == RECOVERY {
-                    Claim::Slice
+            if parts.len() >= MAX_PARTS {
+                return Err(Error::Limit("packets in one volume"));
+            }
+            gap(&mut parts, covered, candidate);
+            covered = covered.max(end);
+            parts.push(Part {
+                range: candidate..end,
+                claim: if packet_type == RECOVERY {
+                    Claim::Slice(u32_at(&body, 0))
                 } else {
                     Claim::Packet(expected)
-                };
-                layout.unproven(candidate..end, claim);
-            }
-            layout.slices += u32::from(packet_type == RECOVERY);
+                },
+                intact,
+            });
             if !intact {
                 continue;
             }
@@ -397,8 +458,8 @@ impl Index {
                 _ => unreachable!(),
             }
         }
-        layout.gap(size);
-        self.layouts.push(layout);
+        gap(&mut parts, covered, size);
+        self.layouts.push(parts);
         Ok(())
     }
 

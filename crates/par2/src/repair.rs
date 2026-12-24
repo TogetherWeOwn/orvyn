@@ -1,7 +1,7 @@
-use std::{cell::RefCell, ops::Range};
+use std::cell::RefCell;
 
 use futures_util::{
-    future::{select, try_join_all, Either},
+    future::{select, Either},
     stream, Stream, StreamExt,
 };
 use md5::{Digest, Md5};
@@ -12,30 +12,25 @@ use nzb_storage::{
 use serde::{Deserialize, Serialize};
 
 use crate::gf::{Planes, POLYNOMIAL};
-use crate::packets::{Claim, MAGIC, RECOVERY};
 use crate::{
     verify_stripes::{hash_chain, verify_hash, HashChain},
-    BlockStatus, Error, Result, Verification, VerificationExecutor, VerificationJob,
+    BlockStatus, Error, RecoverySet, Result, Verification, VerificationExecutor, VerificationJob,
     VerificationReply,
 };
 
-const FIELD_ORDER: u32 = 65_535;
+pub(crate) const FIELD_ORDER: u32 = 65_535;
 const MAX_MISSING: usize = 1024;
 const TERMS_PER_JOB: usize = 128;
 /// Requests one invocation keeps open, below the runtime's six connections.
 /// Concurrent repair requests can share one 128 MB isolate, so each request
 /// stays near 20 MiB: at most 4 MiB of stripe output or an 8 MiB part, plus
 /// its reads in flight.
-const IN_FLIGHT: usize = 4;
-const OUTPUTS_PER_JOB: usize = 32;
+pub(crate) const IN_FLIGHT: usize = 4;
+pub(crate) const OUTPUTS_PER_JOB: usize = 32;
 const MIN_STRIPE_BYTES: usize = 64 * 1024;
-const MAX_STRIPE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STRIPE_BYTES: usize = 1024 * 1024;
 const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
-/// The packet header of a recovery slice, and its exponent.
-const SLICE_HEADER: u64 = 64 + 4;
-/// The fewest bytes other than zero that identify a recovery slice.
-const MIN_PROOF: usize = 16;
 const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 const MAX_PART_REQUEST: usize = 512 * 1024;
@@ -51,10 +46,10 @@ struct Term {
 }
 
 #[derive(Clone, Copy)]
-struct ReadRange<'a> {
-    key: &'a str,
-    offset: u64,
-    length: usize,
+pub(crate) struct ReadRange<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) offset: u64,
+    pub(crate) length: usize,
 }
 
 impl ReadRange<'_> {
@@ -69,7 +64,11 @@ impl ReadRange<'_> {
         true
     }
 
-    async fn read(self, store: &impl RangeStore, cancel: &CancellationToken) -> Result<Vec<u8>> {
+    pub(crate) async fn read(
+        self,
+        store: &impl RangeStore,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
         if cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
         }
@@ -349,7 +348,7 @@ impl<S: RangeStore + MultipartStore> StripeExecutor for InlineExecutor<'_, S> {
 }
 
 #[derive(Clone, Copy)]
-struct Source<'a> {
+pub(crate) struct Source<'a> {
     artifact: &'a StagedArtifact,
     offset: u64,
     bytes: u64,
@@ -359,71 +358,6 @@ struct Block<'a> {
     source: Option<Source<'a>>,
     base_log: u16,
     missing: Option<usize>,
-}
-
-/// A volume of which parts did not arrive.
-pub struct Damaged {
-    /// Its number in the set.
-    pub volume: usize,
-    /// The ranges that did not arrive.
-    pub gaps: Vec<(u64, u64)>,
-    /// The exponent of its first slice, for slices that lost theirs.
-    pub exponent: u32,
-}
-
-impl Damaged {
-    /// How many bytes of a range did not arrive.
-    fn lost(&self, range: &Range<u64>) -> u64 {
-        self.gaps
-            .iter()
-            .map(|&(start, end)| end.min(range.end).saturating_sub(start.max(range.start)))
-            .sum()
-    }
-
-    /// Compares what arrived of a range with the bytes that belong there. If all are equal, gives
-    /// how many of them are not zero.
-    async fn arrived_as(
-        &self,
-        artifact: &StagedArtifact,
-        store: &impl RangeStore,
-        start: u64,
-        expected: &[u8],
-        cancel: &CancellationToken,
-    ) -> Result<Option<usize>> {
-        let mut arrived = ReadRange {
-            key: artifact.key(),
-            offset: start,
-            length: expected.len(),
-        }
-        .read(store, cancel)
-        .await?;
-        let mut expected = expected.to_vec();
-        let end = start + expected.len() as u64;
-        for &(gap, resume) in &self.gaps {
-            let (gap, resume) = (gap.max(start), resume.min(end));
-            if gap < resume {
-                let lost = (gap - start) as usize..(resume - start) as usize;
-                arrived[lost.clone()].fill(0);
-                expected[lost].fill(0);
-            }
-        }
-        Ok((arrived == expected).then(|| arrived.iter().filter(|&&byte| byte != 0).count()))
-    }
-}
-
-/// A recovery slice that does not match its checksum, or has no header.
-struct DamagedSlice {
-    /// Its position in the list of damaged volumes.
-    volume: usize,
-    start: u64,
-    exponent: u32,
-}
-
-impl DamagedSlice {
-    /// Where its header has the checksum.
-    fn checksum(&self) -> Range<u64> {
-        self.start + 16..self.start + 32
-    }
 }
 
 pub struct RepairPlan<'a> {
@@ -560,7 +494,7 @@ impl Scratch {
     }
 }
 
-type Factors<'a> = (Source<'a>, Vec<u16>);
+pub(crate) type Factors<'a> = (Source<'a>, Vec<u16>);
 
 impl<'a> RepairPlan<'a> {
     /// The sums of chosen slices with these weights, without what other blocks add to the slices.
@@ -593,7 +527,7 @@ impl<'a> RepairPlan<'a> {
     }
 
     /// The sums that give these recovery slices.
-    fn slice_terms(&self, exponents: &[u16]) -> Vec<Factors<'a>> {
+    pub(crate) fn slice_terms(&self, exponents: &[u16]) -> Vec<Factors<'a>> {
         // A missing block is the sum that rebuilds it from the chosen slices and the other blocks.
         let weights: Vec<_> = exponents
             .iter()
@@ -634,190 +568,8 @@ impl<'a> RepairPlan<'a> {
         stripe(executor, &terms, 1, offset, length, IN_FLIGHT, cancel).await
     }
 
-    /// Whether each of these volumes holds packets of this set and nothing else, although parts of
-    /// it did not arrive.
-    ///
-    /// Every byte that arrived must be in a packet that matches its checksum, or equal to the byte
-    /// that belongs there: in a recovery slice, the one computed from verified blocks and intact
-    /// slices, and in another packet, the one in an intact copy. A header, the length of a range
-    /// and a gap prove nothing about other bytes. A packet of which too little arrived is not
-    /// accounted for, because anything can be lost there.
-    pub async fn accounts_for(
-        &self,
-        executor: &impl StripeExecutor,
-        store: &impl RangeStore,
-        damaged: &[Damaged],
-        cancel: &CancellationToken,
-    ) -> Result<Vec<bool>> {
-        let set = self.verification.set;
-        let block_size = set.block_size();
-        let mut proven = Vec::with_capacity(damaged.len());
-        let mut slices = Vec::new();
-        for (number, volume) in damaged.iter().enumerate() {
-            let known = slices.len();
-            let accounted = self
-                .find_slices(store, volume, number, &mut slices, cancel)
-                .await?;
-            if !accounted {
-                slices.truncate(known);
-            }
-            proven.push(accounted);
-        }
-        for group in slices.chunks(OUTPUTS_PER_JOB) {
-            let done = |proven: &[bool]| group.iter().all(|slice| !proven[slice.volume]);
-            if done(&proven) {
-                continue;
-            }
-            let exponents: Vec<_> = group
-                .iter()
-                .map(|slice| (slice.exponent % FIELD_ORDER) as u16)
-                .collect();
-            let terms = self.slice_terms(&exponents);
-            let mut checks: Vec<_> = group
-                .iter()
-                .map(|slice| {
-                    let mut checksum = Md5::new();
-                    checksum.update(set.id());
-                    checksum.update(RECOVERY);
-                    checksum.update(slice.exponent.to_le_bytes());
-                    (checksum, 0)
-                })
-                .collect();
-            for (offset, length) in stripe_ranges(block_size, stripe_width(block_size, group.len()))
-            {
-                let bytes = stripe(
-                    executor,
-                    &terms,
-                    group.len(),
-                    offset,
-                    length,
-                    IN_FLIGHT,
-                    cancel,
-                )
-                .await?;
-                let compared = try_join_all(group.iter().zip(bytes.chunks_exact(length)).map(
-                    |(slice, part)| {
-                        let volume = &damaged[slice.volume];
-                        let start = slice.start + SLICE_HEADER + offset;
-                        volume.arrived_as(set.volumes[volume.volume], store, start, part, cancel)
-                    },
-                ))
-                .await?;
-                for (((slice, part), check), equal) in group
-                    .iter()
-                    .zip(bytes.chunks_exact(length))
-                    .zip(&mut checks)
-                    .zip(compared)
-                {
-                    check.0.update(part);
-                    check.1 += equal.unwrap_or(0);
-                    proven[slice.volume] &= equal.is_some();
-                }
-                if done(&proven) {
-                    break;
-                }
-            }
-            for (slice, (checksum, proof)) in group.iter().zip(checks) {
-                let volume = &damaged[slice.volume];
-                let mut header = MAGIC.to_vec();
-                header.extend((SLICE_HEADER + block_size).to_le_bytes());
-                header.extend(checksum.finalize());
-                header.extend(set.id());
-                header.extend(RECOVERY);
-                header.extend(slice.exponent.to_le_bytes());
-                let equal = volume
-                    .arrived_as(
-                        set.volumes[volume.volume],
-                        store,
-                        slice.start,
-                        &header,
-                        cancel,
-                    )
-                    .await?;
-                // The checksum in the header is proof of the whole slice.
-                proven[slice.volume] &=
-                    equal.is_some() && (proof >= MIN_PROOF || volume.lost(&slice.checksum()) == 0);
-            }
-        }
-        Ok(proven)
-    }
-
-    /// Lists the damaged recovery slices of a volume. False if something else in it cannot be a
-    /// packet of the set, or cannot be proven to be one.
-    async fn find_slices(
-        &self,
-        store: &impl RangeStore,
-        volume: &Damaged,
-        number: usize,
-        slices: &mut Vec<DamagedSlice>,
-        cancel: &CancellationToken,
-    ) -> Result<bool> {
-        let set = self.verification.set;
-        let artifact = set.volumes[volume.volume];
-        let Some(ranges) = set.unproven(volume.volume, &volume.gaps) else {
-            return Ok(false);
-        };
-        // Slices without a header, which the set did not count.
-        let mut unnamed = 0;
-        for part in ranges {
-            if let Claim::Packet(checksum) = part.claim {
-                let length = part.range.end - part.range.start;
-                let Some((copy, range)) = set
-                    .copies
-                    .get(&checksum)
-                    .filter(|(_, range)| range.end - range.start == length)
-                else {
-                    return Ok(false);
-                };
-                for (offset, length) in stripe_ranges(length, MAX_STRIPE_BYTES) {
-                    let expected = ReadRange {
-                        key: set.volumes[*copy].key(),
-                        offset: range.start + offset,
-                        length,
-                    }
-                    .read(store, cancel)
-                    .await?;
-                    let start = part.range.start + offset;
-                    if volume
-                        .arrived_as(artifact, store, start, &expected, cancel)
-                        .await?
-                        .is_none()
-                    {
-                        return Ok(false);
-                    }
-                }
-                continue;
-            }
-            let mut start = part.range.start;
-            while start < part.range.end {
-                let end = start + SLICE_HEADER + set.block_size();
-                let mut slice = DamagedSlice {
-                    volume: number,
-                    start,
-                    exponent: volume.exponent.wrapping_add(part.slices + unnamed),
-                };
-                let body = start + SLICE_HEADER..end;
-                if end > part.range.end
-                    || (volume.lost(&slice.checksum()) != 0
-                        && set.block_size() - volume.lost(&body) < MIN_PROOF as u64)
-                {
-                    return Ok(false);
-                }
-                let field = body.start - 4..body.start;
-                if volume.lost(&field) == 0 {
-                    let bytes = store.read_range(artifact.key(), field.start, 4).await?;
-                    slice.exponent = u32::from_le_bytes(
-                        bytes
-                            .try_into()
-                            .map_err(|_| Error::Invalid("short repair input range"))?,
-                    );
-                }
-                slices.push(slice);
-                unnamed += u32::from(part.claim == Claim::Nothing);
-                start = end;
-            }
-        }
-        Ok(true)
+    pub(crate) fn set(&self) -> &'a RecoverySet<'a> {
+        self.verification.set
     }
 
     /// Reconstruct the requested files together. Recovery stripes for a
@@ -1148,7 +900,7 @@ async fn stage_stream(
     }
 }
 
-fn stripe_width(block_bytes: u64, outputs: usize) -> usize {
+pub(crate) fn stripe_width(block_bytes: u64, outputs: usize) -> usize {
     let limit =
         (STRIPE_OUTPUT_BYTES / outputs).min(MAX_STRIPE_BYTES) / MIN_STRIPE_BYTES * MIN_STRIPE_BYTES;
     if block_bytes <= limit as u64 {
@@ -1160,7 +912,7 @@ fn stripe_width(block_bytes: u64, outputs: usize) -> usize {
         .min(limit as u64) as usize
 }
 
-fn stripe_ranges(size: u64, limit: usize) -> impl Iterator<Item = (u64, usize)> {
+pub(crate) fn stripe_ranges(size: u64, limit: usize) -> impl Iterator<Item = (u64, usize)> {
     (0..size.div_ceil(limit as u64)).map(move |index| {
         let offset = index * limit as u64;
         let length = (size - offset).min(limit as u64) as usize;
@@ -1168,7 +920,7 @@ fn stripe_ranges(size: u64, limit: usize) -> impl Iterator<Item = (u64, usize)> 
     })
 }
 
-async fn stripe(
+pub(crate) async fn stripe(
     executor: &impl StripeExecutor,
     terms: &[Factors<'_>],
     outputs: usize,
