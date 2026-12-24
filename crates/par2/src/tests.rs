@@ -1794,3 +1794,107 @@ fn too_few_intact_large_block_slices_are_unrepairable() {
     }))
     .unwrap();
 }
+
+/// Blocks 0 and 1 tell the files apart, block 2 is the same, and block 3 of the first is zeros.
+fn versions() -> [Vec<u8>; 2] {
+    let version = |start: [u8; 2], end: u8| {
+        let blocks = [[start[0]; 16], [start[1]; 16], [9; 16], [end; 16]];
+        blocks.concat()
+    };
+    [version([1, 2], 0), version([3, 4], 5)]
+}
+
+fn identified(change: impl Fn(&mut Vec<u8>), mut budget: u64) -> Option<usize> {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let [first, second] = versions();
+    let volume = parity(16, &[(b"one!", &first), (b"two!", &second)], 0);
+    let mut download = first;
+    change(&mut download);
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "identify",
+        &cancel,
+        async |job| {
+            let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
+            let download = job.stage("download", stream::iter([Ok(download)])).await?;
+            let volumes = [&volume];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            Ok(set
+                .identify(&storage, &download, &[0, 1], &mut budget, &cancel)
+                .await
+                .unwrap())
+        },
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_download_is_identified_by_a_block_that_only_one_file_has() {
+    assert_eq!(identified(|data| data[..16].fill(0), 64), Some(0));
+    assert_eq!(identified(|data| data[..32].fill(0), 64), None, "shared");
+    assert_eq!(
+        identified(|data| data[48..].fill(5), 64),
+        Some(1),
+        "block 3"
+    );
+    assert_eq!(
+        identified(|data| data.truncate(63), 64),
+        None,
+        "other length"
+    );
+    // The block that tells the files apart is the third one read.
+    assert_eq!(identified(|data| data[..16].fill(0), 47), None, "budget");
+}
+
+#[test]
+fn agreeing_bytes_skip_lost_ranges_and_stop_at_a_difference() {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let finished: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+    let mut lost = finished.clone();
+    lost[..90_000].fill(0);
+    let received = |range: std::ops::Range<usize>| {
+        Some(lost[range].iter().filter(|&&byte| byte != 0).count() as u64)
+    };
+    let (ends, all) = (received(100_000..200_000), received(0..199_999));
+    let mut differs = lost.clone();
+    differs[199_999] ^= 1;
+    futures_executor::block_on(run_job(&storage, &storage, "agree", &cancel, async |job| {
+        let finished = job.stage("finished", stream::iter([Ok(finished)])).await?;
+        let lost = job.stage("lost", stream::iter([Ok(lost)])).await?;
+        let differs = job.stage("differs", stream::iter([Ok(differs)])).await?;
+        for (download, ranges, expected) in [
+            (&lost, vec![0..90_000, 100_000..200_000], ends),
+            (&lost, vec![0..40_000, 40_000..90_000], Some(0)),
+            (&differs, vec![0..90_000, 90_000..199_999], all),
+            (&differs, vec![0..50_000, 150_000..200_000], None),
+        ] {
+            let agreed = agreeing_bytes(&storage, download, &finished, &ranges, &cancel).await;
+            assert_eq!(agreed.unwrap(), expected, "{ranges:?}");
+        }
+        Ok(())
+    }))
+    .unwrap();
+}
+
+#[test]
+fn a_volume_without_its_start_is_known_by_its_last_packet() {
+    let id = probe_set_id(PARITY);
+    let mut lost = PARITY.to_vec();
+    lost[..600].fill(0);
+    assert_eq!(probe_set_id(&lost), None);
+    assert_eq!(last_packet(&lost).and_then(probe_set_id), id);
+    assert_eq!(last_packet(&lost[1_000..]).and_then(probe_set_id), id);
+
+    let mut stored = lost.clone();
+    stored.extend(b"end of archive");
+    assert_eq!(last_packet(&stored), None);
+    let end = lost.len() - 1;
+    lost[end] ^= 1;
+    assert_eq!(last_packet(&lost), None);
+    assert_eq!(last_packet(&[]), None);
+}

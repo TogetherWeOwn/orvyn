@@ -49,6 +49,7 @@ mod publication;
 mod rar5;
 mod saved_names;
 mod staged_generation;
+mod stand_in;
 mod stored;
 mod volumes;
 
@@ -80,6 +81,7 @@ const MAX_FILES_PER_STEP: usize = 64;
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
 const PROBES_IN_FLIGHT: usize = 6;
+const PARITY_TAIL_BYTES: u64 = 64 * 1024;
 const MAX_EARLY_ARCHIVES: usize = 32;
 const MAX_CHECKED_VOLUMES: usize = 8;
 const WITHDRAW_PAGES: usize = 12;
@@ -655,6 +657,27 @@ impl Phase<'_> {
             .map_err(storage_error)?;
         job.artifact(&artifact.key, artifact.bytes)
             .map_err(storage_error)
+    }
+
+    /// The first bytes of a download, or the header of the packet that ends it when it is a PAR2
+    /// volume that lost its start and has no name that tells.
+    async fn parity_header(
+        &self,
+        staged: &StagedArtifact,
+        artifact: &Artifact,
+        start: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        use nzb_storage::RangeStore;
+        if artifact.complete || parity_key(&artifact.name, &start).is_some() {
+            return Ok(start);
+        }
+        let length = artifact.bytes.min(PARITY_TAIL_BYTES);
+        let tail = self
+            .store
+            .read_range(staged.key(), artifact.bytes - length, length as usize)
+            .await
+            .map_err(storage_error)?;
+        Ok(nzb_par2::last_packet(&tail).map_or(start, |packet| packet[..64].to_vec()))
     }
 
     async fn open_from(
@@ -1456,8 +1479,9 @@ impl Pipeline {
                 let prefix = if artifact.bytes == 0 {
                     Vec::new()
                 } else {
-                    context.store.read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
-                        .await.map_err(storage_error)?
+                    let start = context.store.read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
+                        .await.map_err(storage_error)?;
+                    context.parity_header(&staged, artifact, start).await?
                 };
                 if let Some(key) = parity_key(&artifact.name, &prefix) {
                     if group.as_ref().is_some_and(|previous| *previous != key) {
@@ -1552,7 +1576,8 @@ impl Pipeline {
                         .await
                         .map_err(storage_error)?;
                     let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&head).into();
-                    let prefix = head[..head.len().min(64)].to_vec();
+                    let start = head[..head.len().min(64)].to_vec();
+                    let prefix = context.parity_header(&staged, artifact, start).await?;
                     Ok::<_, worker::Error>(Some((staged, prefix, first_16k)))
                 })
                 .buffered(PROBES_IN_FLIGHT)
@@ -1613,6 +1638,8 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
+            let mut absent = Vec::new();
+            let mut identify_budget = stand_in::IDENTIFY_BYTES;
             for parity_group in parity.values() {
                 let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
                 let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
@@ -1648,6 +1675,15 @@ impl Pipeline {
                         .filter_map(|file| std::str::from_utf8(&file.name).ok())
                         .map(str::to_owned),
                 );
+                let mut unmatched = stand_in::lend(
+                    context,
+                    &scopes,
+                    &set,
+                    &covered,
+                    &mut identify_budget,
+                    &mut files,
+                )
+                .await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -1761,6 +1797,10 @@ impl Pipeline {
                         );
                     }
                 }
+                for file in &mut unmatched {
+                    file.checked(set.block_size(), verified.files());
+                }
+                absent.append(&mut unmatched);
                 group += 1;
             }
 
@@ -1771,6 +1811,7 @@ impl Pipeline {
                     checked,
                 });
             }
+            stand_in::retire(context, &scopes, absent, &covered, &mut files, &mut unknown).await?;
             if !deferred_groups.is_empty()
                 && (unknown != 0 || files.values().any(|part| !part.complete))
             {

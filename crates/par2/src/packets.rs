@@ -33,6 +33,19 @@ pub fn probe_set_id(bytes: &[u8]) -> Option<[u8; 16]> {
     Some(array_at(bytes, 32))
 }
 
+/// The packet that ends a PAR2 volume, from the last bytes of a file. It identifies a volume
+/// whose start was lost. A file that only contains PAR2 volumes does not end with a packet.
+pub fn last_packet(tail: &[u8]) -> Option<&[u8]> {
+    (0..tail.len())
+        .rev()
+        .map(|start| &tail[start..])
+        .find(|packet| {
+            probe_set_id(packet).is_some()
+                && u64_at(packet, 8) == packet.len() as u64
+                && Md5::digest(&packet[32..])[..] == packet[16..32]
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct SliceChecksum {
     pub md5: Digest,
@@ -115,27 +128,40 @@ impl RecoverySlice {
         checksum.update(unchecked.set_id);
         checksum.update(RECOVERY);
         checksum.update(unchecked.exponent.to_le_bytes());
-        let mut position = 0;
-        while position < block_size {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled.into());
-            }
-            let length = (block_size - position).min(MAX_RANGE_BYTES as u64) as usize;
-            let bytes = store
-                .read_range(volume.key(), self.offset + position, length)
-                .await?;
-            if bytes.len() != length {
-                return Err(StorageError::SizeMismatch {
-                    expected: length as u64,
-                    actual: bytes.len() as u64,
-                }
-                .into());
-            }
-            checksum.update(&bytes);
-            position += length as u64;
-        }
+        let end = self.offset + block_size;
+        hash_range(store, volume, self.offset..end, &mut checksum, cancel).await?;
         Ok(checksum.finalize()[..] == unchecked.md5)
     }
+}
+
+/// Hashes a range of a staged file. True when all its bytes are zero.
+pub(crate) async fn hash_range(
+    store: &impl RangeStore,
+    artifact: &StagedArtifact,
+    range: std::ops::Range<u64>,
+    checksum: &mut Md5,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let mut position = range.start;
+    let mut blank = true;
+    while position < range.end {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        let length = (range.end - position).min(MAX_RANGE_BYTES as u64) as usize;
+        let bytes = store.read_range(artifact.key(), position, length).await?;
+        if bytes.len() != length {
+            return Err(StorageError::SizeMismatch {
+                expected: length as u64,
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        blank &= bytes.iter().all(|&byte| byte == 0);
+        checksum.update(&bytes);
+        position += length as u64;
+    }
+    Ok(blank)
 }
 
 #[derive(Debug)]
