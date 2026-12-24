@@ -6395,6 +6395,12 @@ async function damagedStartSmoke(bucket, published) {
       [...versions, ["unknown-job-d0", changed(versions[0][1], 18_000)]]],
     ["incomplete look-alike with the name of another file", [post(versions[0][1], { ...lostTail, name: versions[1][0] }), post(versions[1][1]),
       post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }), post(par2Index([versions[1]]), { name: "last.par2" })], null],
+    // It lends its blocks to the film, whose set has the lower ID. Then the other set repairs the note in its place.
+    ["look-alike that a later set repairs", [post(other, { name: "note.bin" }), post(par2Index(repaired, 8_192, true), { name: "film.par2" }),
+      post(par2Index([note], 8_192, true), { name: "note.par2" })], [...repaired, note, ["unknown-job-d0", other]]],
+    // This one differs from both files in the first block only, so it can be a damaged copy of the file with its name.
+    ["damaged file with blocks of another file", [post(changed(versions[1][1], 100), { name: versions[1][0] }),
+      ...versions.map((file, position) => post(par2Index([file], 4_096, true), { name: `${position}.par2` }))], versions],
     ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0, whole: lone })], null],
     // Every byte that arrived is a byte of the film. Only the lost article was different.
     ["look-alike with a different lost start", [post(otherStart, { ...lostStart, whole: otherStart }), ...parity()], null],
