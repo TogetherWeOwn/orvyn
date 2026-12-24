@@ -38,19 +38,24 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Then build and, with Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy):
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Then run this in a clean checkout of the reviewed commit, with that commit's full SHA for `<commit>` and Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy). It stops at the first failure, which can leave some Workers deployed, so also check its exit status:
 
 ```sh
-bash .github/scripts/build-workers.sh
-export WRANGLER_BUILD_PREBUILT=1
-wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml
-wrangler deploy -c workers/egress/wrangler.toml
-# Without this line in the checkout, the message would be false: stop here.
-grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
-  wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
-    --tag "$(git rev-parse HEAD)" --message "lease-reports=1 by hand"
-wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml
-wrangler deploy --keep-vars -c workers/control/wrangler.toml
+(
+  commit='<commit>' &&
+    test "$(git rev-parse HEAD)" = "${commit:?}" &&
+    changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+    grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
+    bash .github/scripts/build-workers.sh &&
+    changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+    export WRANGLER_BUILD_PREBUILT=1 &&
+    wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml &&
+    wrangler deploy -c workers/egress/wrangler.toml &&
+    wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
+      --tag "$commit" --message "lease-reports=1 by hand" &&
+    wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml &&
+    wrangler deploy --keep-vars -c workers/control/wrangler.toml
+)
 ```
 
 From an Access client, verify the dashboard and authenticated API respond, and run the synthetic benchmark for a write/read/cleanup smoke test. With composed publication on, publish a single-volume stored ZIP holding a 32 MiB member to R2 (archives whose volumes are all 5 MiB or smaller are never composed); once it completes, confirm the completed bucket shows `UploadPartCopy` operations in its R2 metrics for that minute and that control logged no `copying` warning. After a release passes its health check, post `{"kind":"service_ready","release":"<full SHA>"}` to `/api/notifications/event` with Access and the full API key to announce it once per notification destination.

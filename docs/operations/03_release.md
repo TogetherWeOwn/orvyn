@@ -133,15 +133,21 @@ The lane fix is no substitute. Versions from between the `/lane-articles` route 
 Use this when the live Articles version fails the [check](#checking-an-articles-target), or when the deployment is split and neither version passes. The target must be another version than the live one, or no object restarts.
 
 1. **An uploaded version passes.** Take the newest one that ran with the live Control or the Control before it, and run `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml`.
-2. **There is none.** Go forward with a commit that passes: `origin/main`, or, when that fails, a reviewed PR that brings `lease_reports=1` and its code back to `main`. From a clean checkout of it, build and deploy only Articles, with Wrangler 4.169.0. Migrations go first, as in every deploy:
+2. **There is none.** Go forward with a commit that passes: `origin/main`, or, when that fails, a reviewed PR that brings `lease_reports=1` and its code back to `main`. In a clean checkout of it, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Migrations go first, as in every deploy. The commands stop at the first failure:
 
    ```sh
-   grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
-     bash .github/scripts/build-workers.sh &&
-     export WRANGLER_BUILD_PREBUILT=1 &&
-     wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml &&
-     wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
-       --tag "$(git rev-parse HEAD)" --message "lease-reports=1 by hand"
+   (
+     commit='<commit>' &&
+       test "$(git rev-parse HEAD)" = "${commit:?}" &&
+       changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+       grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
+       bash .github/scripts/build-workers.sh &&
+       changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
+       export WRANGLER_BUILD_PREBUILT=1 &&
+       wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml &&
+       wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
+         --tag "$commit" --message "lease-reports=1 by hand"
+   )
    ```
 
    If no commit passes, leave Articles as it is until one does. No older version is a safe substitute.
