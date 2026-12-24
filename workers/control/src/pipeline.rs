@@ -1282,15 +1282,14 @@ impl Pipeline {
                 };
                 checkpoint.checksum = checkpoint.checksum(source)?;
                 let journal = serde_json::to_string(&checkpoint)?;
-                context
-                    .db
-                    .file_progress(
-                        &self.id,
-                        &progress,
-                        last.then_some(prior + receipt.cursor.received),
-                        &journal,
-                    )
-                    .await
+                let total = last.then_some(prior + receipt.cursor.received);
+                download::checkpoint_stats(async |counters| {
+                    context
+                        .db
+                        .file_progress(&self.id, &progress, total, &journal, counters)
+                        .await
+                })
+                .await
             };
             if last {
                 commit.await?;

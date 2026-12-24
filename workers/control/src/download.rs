@@ -36,7 +36,7 @@ mod provider_gate;
 
 use crate::{
     bounded, config,
-    db::{Db, ServerCounters},
+    db::{Db, PendingCounters, ServerCounters},
     error,
     part_crc::PartCrc,
     pipeline::{DigestCheckpoint, DownloadHash, Phase},
@@ -74,7 +74,7 @@ const STATS_FLUSH_MS: u64 = 15_000;
 
 #[derive(Default)]
 struct PendingStats {
-    servers: BTreeMap<(String, u16), crate::db::ServerTotals>,
+    servers: PendingCounters,
     since: u64,
 }
 
@@ -84,41 +84,57 @@ thread_local! {
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
 }
 
-fn add_stats(server: &config::Server, counters: &ServerCounters) {
+fn add_stats(server: &config::Server, generation: u32, counters: &ServerCounters) {
     PENDING_STATS.with_borrow_mut(|pending| {
         if pending.servers.is_empty() {
             pending.since = worker::Date::now().as_millis();
         }
         pending
             .servers
-            .entry((server.host_key(), server.port))
+            .entry((server.host_key(), server.port, Some(generation)))
             .or_default()
             .add(counters);
     });
 }
 
+fn take_stats() -> PendingCounters {
+    PENDING_STATS.with_borrow_mut(|pending| std::mem::take(&mut pending.servers))
+}
+
+fn restore_stats(servers: PendingCounters) {
+    observability::note("server_counters_write_failed");
+    PENDING_STATS.with_borrow_mut(|pending| {
+        pending.since = worker::Date::now().as_millis();
+        for (key, totals) in servers {
+            pending.servers.entry(key).or_default().merge(&totals);
+        }
+    });
+}
+
 pub(crate) async fn flush_stats(db: &Db, force: bool) {
     let now = worker::Date::now().as_millis();
-    let servers = PENDING_STATS.with_borrow_mut(|pending| {
-        if pending.servers.is_empty()
-            || (!force && now.saturating_sub(pending.since) < STATS_FLUSH_MS)
-        {
-            return BTreeMap::new();
-        }
-        std::mem::take(&mut pending.servers)
-    });
-    if servers.is_empty() {
+    let due = PENDING_STATS
+        .with_borrow(|pending| force || now.saturating_sub(pending.since) >= STATS_FLUSH_MS);
+    if !due {
         return;
     }
+    let servers = take_stats();
     if db.add_server_stats(&servers).await.is_err() {
-        observability::note("server_counters_write_failed");
-        PENDING_STATS.with_borrow_mut(|pending| {
-            pending.since = now;
-            for (key, totals) in servers {
-                pending.servers.entry(key).or_default().merge(&totals);
-            }
-        });
+        restore_stats(servers);
     }
+}
+
+/// Writes the unwritten server counters together with a part checkpoint. A resumed step does not
+/// read a checkpointed part again, so its counters must not live only in this isolate.
+pub(crate) async fn checkpoint_stats(
+    write: impl AsyncFnOnce(&PendingCounters) -> Result<()>,
+) -> Result<()> {
+    let servers = take_stats();
+    let written = write(&servers).await;
+    if written.is_err() && !servers.is_empty() {
+        restore_stats(servers);
+    }
+    written
 }
 
 fn rate_sample_due(id: &str, now: u64) -> bool {
@@ -2130,7 +2146,7 @@ impl LaneProvider {
                 Reply::Missing
             })
             .collect();
-        add_stats(server, &counters);
+        add_stats(server, source.counter_generation(index), &counters);
         let bytes = u64::from(envelope.batch.wire_bytes);
         if let Some(ms) = envelope.batch.wire_ms {
             crate::meter::wire(bytes, u64::from(ms));
@@ -2237,13 +2253,13 @@ async fn fetch_batch(
         let (envelope, bodies, counters) =
             decode_batch(source.env, &mut payload, ids.len(), batch.stat).await?;
         if !batch.stat {
-            add_stats(&source.servers[server], &counters);
+            add_stats(target, source.counter_generation(server), &counters);
         }
         (envelope, bodies.into_iter())
     } else {
         let mut envelope = payload.header::<Envelope<ArticleMeta>>().await?;
         if let Some(counters) = envelope.counters.take() {
-            add_stats(&source.servers[server], &counters);
+            add_stats(target, source.counter_generation(server), &counters);
         }
         (envelope, Vec::new().into_iter())
     };
@@ -2374,6 +2390,7 @@ struct DownloadControls {
     checked_at: u64,
     bandwidth: config::Bandwidth,
     available: [bool; config::MAX_SERVERS],
+    counter_generations: [u32; config::MAX_SERVERS],
     quota_reached: bool,
     settings: Rc<config::Settings>,
 }
@@ -2420,6 +2437,14 @@ fn shared_limit(limit: u32, share: u32) -> u32 {
 }
 
 impl ArticleSource<'_> {
+    /// The controls do not change while a batch runs, so this is the generation it started in.
+    /// They are up to one refresh old: a batch sent that soon after a reset is not counted.
+    fn counter_generation(&self, server: usize) -> u32 {
+        self.controls
+            .as_ref()
+            .map_or(0, |controls| controls.counter_generations[server])
+    }
+
     fn control_refresh_ms(&self) -> u64 {
         let interval = Duration::from_millis(CONTROL_REFRESH_MS);
         crate::runtime::poll_interval(self.env, interval).as_millis() as u64
@@ -2442,6 +2467,16 @@ impl ArticleSource<'_> {
         for (enabled, server) in available.iter_mut().zip(self.servers) {
             *enabled = settings.server_enabled(server);
         }
+        let resets: Vec<(String, u16, u32)> = serde_json::from_str(&live.counter_resets)
+            .map_err(|_| download_error("could not read the counter resets"))?;
+        let mut counter_generations = [0; config::MAX_SERVERS];
+        for (generation, server) in counter_generations.iter_mut().zip(self.servers) {
+            let host = server.host_key();
+            *generation = resets
+                .iter()
+                .find(|(name, port, _)| *name == host && *port == server.port)
+                .map_or(0, |reset| reset.2);
+        }
         let eligible = self
             .servers
             .iter()
@@ -2457,6 +2492,7 @@ impl ArticleSource<'_> {
             checked_at: live.read_at,
             bandwidth,
             available,
+            counter_generations,
             quota_reached,
             settings,
         };

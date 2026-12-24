@@ -7323,12 +7323,73 @@ async function stepStatsSmoke(db) {
   const id = await add("Step stats", files, 0, "", { pp: "0" });
   const result = await finished(id);
   assert.equal(result.status, "Completed", result.fail_message);
-  assert.deepEqual((await db.prepare("SELECT host FROM fixture_stats_writes").all()).results,
-    [{ host: "news.example.net" }]);
+  const writes = (await db.prepare("SELECT host FROM fixture_stats_writes").all()).results;
+  assert.ok(writes.length <= files.length, `counters are written at most once per file checkpoint: ${writes.length}`);
   assert.deepEqual(await db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").all()
     .then(({ results }) => results), [{ bytes: 16_120, articles_ok: 16, articles_missing: 0, errors: 0 }]);
   await db.batch(["fixture_stats_insert", "fixture_stats_update"].map((name) => db.prepare(`DROP TRIGGER ${name}`)));
-  process.stdout.write("Grouped step counters written once\n");
+  process.stdout.write("Grouped step counters written with their checkpoints\n");
+  await stepStatsResetSmoke(db);
+  await stepStatsEvictionSmoke(db);
+}
+
+const stepStatsTotals = (sizes) => ({
+  bytes: sizes.reduce((sum, size) => sum + size, 0), articles_ok: sizes.length, articles_missing: 0, errors: 0,
+});
+const readStepStats = (db) => db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").first();
+function gateStepStats(name, held) {
+  const sizes = Array.from({ length: 16 }, (_, position) => 2_000 + position);
+  const files = sizes.map((size, position) => {
+    const article = `step-stats-${name}-${position}`;
+    parts.set(`<${article}>`, [`${name}-${String(position).padStart(2, "0")}.bin`, Buffer.alloc(size, 0x61 + position)]);
+    return article;
+  });
+  const gates = held.map((position) => {
+    const gate = { position, reached: Promise.withResolvers(), release: Promise.withResolvers() };
+    articleGates.set(`<${files[position]}>`, () => {
+      gate.reached.resolve();
+      return gate.release.promise;
+    });
+    return gate;
+  });
+  return { sizes, files, gates };
+}
+
+async function stepStatsResetSmoke(db) {
+  const { sizes, files, gates } = gateStepStats("reset", [4, 10]);
+  const { host, port } = await db.prepare("SELECT host, port FROM server_stats").first();
+  const id = await add("Step stats reset", files, 0, "", { pp: "0" });
+  const zero = stepStatsTotals([]);
+  let since = 0;
+  for (const { position, reached, release } of gates) {
+    await reached.promise;
+    await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    assert.deepEqual(await readStepStats(db), zero);
+    release.resolve();
+    since = position + 1;
+  }
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.deepEqual(await readStepStats(db), stepStatsTotals(sizes.slice(since)),
+    "batches sent before a reset stay out of the counters and later ones count");
+  process.stdout.write("Batches in flight during a counter reset stay out of the counters\n");
+}
+
+// Restarts workerd in the middle of a step, which drops everything the isolates held in memory.
+async function stepStatsEvictionSmoke(db) {
+  const { sizes, files, gates: [gate] } = gateStepStats("evicted", [6]);
+  await db.prepare("DELETE FROM server_stats").run();
+  const id = await add("Step stats evicted", files, 0, "", { pp: "0" });
+  await gate.reached.promise;
+  await mf.setOptions(miniflareOptions);
+  gate.release.resolve();
+  const restarted = await mf.getD1Database("DB", "control");
+  const { results } = await restarted.prepare(`SELECT download_checkpoint FROM job_file_progress
+    WHERE job_id = ? AND download_checkpoint IS NOT NULL`).bind(id).all();
+  assert.equal(results.length, gate.position, "every file before the held one has its checkpoint");
+  assert.deepEqual(await readStepStats(restarted), stepStatsTotals(sizes.slice(0, gate.position)),
+    "the counters of checkpointed files survive the loss of the isolate");
+  process.stdout.write("Checkpointed counters survive an isolate eviction\n");
 }
 
 async function laneSmoke(db, bucket) {
