@@ -5859,7 +5859,11 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
   const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
     [["film.bin", film], copy, parts.get("<corrupt-copy>")]);
-  await damagedStartSmoke(bucket, published);
+  for (const download_all_parity of [false, true]) {
+    settings.output.download_all_parity = download_all_parity;
+    await save();
+    await damagedStartSmoke(bucket, published, download_all_parity ? "all" : "needed");
+  }
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -5874,8 +5878,8 @@ async function parityNameSmoke(bucket, staging, settings) {
 }
 
 // Files with scrambled names whose first 16 KiB are damaged or lost.
-async function damagedStartSmoke(bucket, published) {
-  let posted = 0;
+let posted = 0;
+async function damagedStartSmoke(bucket, published, fetched) {
   // Posts a file in articles of the given sizes. A lost article is in the NZB, but not on the server.
   // `whole` is the file whose checksum the poster wrote on the last article, as Nyuu does.
   const post = (body, { sizes = [body.length], lost = -1, name, whole, raw } = {}) => {
@@ -5910,6 +5914,7 @@ async function damagedStartSmoke(bucket, published) {
 
   // One block holds the whole file, so no block of the download is intact.
   const note = ["note.bin", Buffer.from(Array.from({ length: 6_000 }, (_, i) => (i * i + 5) % 253))];
+  const noteSet = par2Index([note], 8_192, true);
   // Two sets describe two versions with the same later blocks. Only the version in the set that is
   // checked last was posted. The other set may borrow its blocks, but must not take it away.
   const versions = [1, 2].map((version) => {
@@ -5936,6 +5941,19 @@ async function damagedStartSmoke(bucket, published) {
   const bundle = Buffer.concat([packed[1], par2Index([packed], 4_096, true)]);
   const mainAt = bundle.indexOf("PAR 2.0\0Main") - 48;
   const lostMain = { name: "bundle.7z", sizes: [mainAt, 92, bundle.length - mainAt - 92], lost: 1 };
+  // An ordinary file, and one that only begins with packets of the film's set.
+  const plain = (body, name, lost = {}) => [post(film), ...parity(), post(body, { ...lost, name })];
+  const mixed = Buffer.concat([index[1], lone]);
+  const lostMixed = { sizes: [4_096, 1_000, mixed.length - 5_096], lost: 1 };
+  const slicesLost = (lost) => post(volume[1], { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost });
+  // Sets of another file that are checked before and after the set of the film.
+  const neighbours = [-1, 1].map((order) => {
+    for (let seed = 1; ; seed += 1) {
+      const file = ["film-notes.bin", Buffer.from(Array.from({ length: 6_000 }, (_, i) => (i * i + seed) % 253))];
+      const set = par2Index([file], 8_192, true);
+      if (Math.sign(Buffer.compare(set.subarray(32, 48), index[1].subarray(32, 48))) === order) return { file, set };
+    }
+  });
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
@@ -5954,7 +5972,7 @@ async function damagedStartSmoke(bucket, published) {
     // It also keeps a name that is changed in other files.
     ["scrambled video", [post(changed(video[1], 18_000), { name: scrambled }), post(par2Index([video], 4_096, true), { name: "show.par2" })],
       [video, [scrambled, changed(video[1], 18_000)]]],
-    ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], repaired],
+    ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], [...repaired, ["d0", changed(film, 18_000)]]],
     ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
     // The name of the note and a path cannot be used, so the position in the NZB is the name.
     ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
@@ -6002,19 +6020,57 @@ async function damagedStartSmoke(bucket, published) {
     // These two posts differ at byte 18,000 only. That byte is lost, so the same bytes arrive.
     ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
     ["look-alike with a different lost article", [post(changed(film, 18_000), lostTail), ...parity()], null],
+    // PAR2 files are known by their packets, not by their names.
+    ["ordinary file named like PAR2", plain(lone, "x.par2"), [...repaired, ["x.par2", lone]]],
+    ["ordinary file named like a volume", plain(lone, "x.vol0+1.par2"), [...repaired, ["x.vol0+1.par2", lone]]],
+    ["incomplete file named like PAR2", plain(lone, "x.par2", { sizes: [4_096, 4_904], lost: 0 }), null],
+    ["incomplete file named like PAR2 with a checksum",
+      plain(lone, "x.par2", { sizes: [4_096, 4_904], lost: 1, whole: lone }), null],
+    ["lost file named like PAR2", plain(lone, "x.par2", { lost: 0 }), null],
+    ["file that begins with PAR2 packets", plain(mixed, "mixed.bin"), [...repaired, ["mixed.bin", mixed]]],
+    ["PAR2 name and packets before other data", plain(mixed, "mixed.par2"), [...repaired, ["mixed.par2", mixed]]],
+    ["incomplete file that begins with PAR2 packets", plain(mixed, "mixed.bin", { ...lostMixed, whole: mixed }), null],
+    ["incomplete PAR2 name and packets before other data", plain(mixed, "mixed.par2", lostMixed), null],
+    ["incomplete PAR2 name and packets after other data", plain(backup, "backup.par2", lostBackup), null],
+    // Another file with the name of the film.
+    ["different film", [post(tail, { name: "film.bin" }), ...parity()], [...repaired, ["d0", tail]]],
+    ["different film in another case", [post(tail, { name: "FILM.BIN" }), ...parity()], [...repaired, ["d0", tail]]],
+    ...["film.bin", "FILM.BIN"].flatMap((name) => [
+      [`incomplete different ${name}`, [post(tail, { ...lostStart, name }), ...parity()], null],
+      [`incomplete ${name} with different zeros`, [post(otherZeros, { ...lostTail, name }), ...parity()], null],
+      [`${name} with a different lost article`, [post(changed(film, 18_000), { ...lostTail, name, whole: changed(film, 18_000) }), ...parity()], null],
+      [`damaged ${name}`, [post(film, { ...lostTail, name }), ...parity()], repaired],
+    ]),
+    ["wholly lost file", [post(note[1], { name: note[0], lost: 0 }), post(noteSet, { name: "note.par2" })], [note]],
+    ["damaged film with a checksum", [post(film, { ...lostStart, name: "film.bin", whole: film }), ...parity()], repaired],
+    ...neighbours.flatMap(({ file, set }, order) => {
+      const files = (lost) => [post(tail, { name: file[0], ...lost }), ...parity(), post(set, { name: "notes.par2" })];
+      // Once the other set has replaced the look-alike, nothing is left to repair the film with.
+      return [[`look-alike with a name of set ${order}`, files(), order ? [...repaired, file, ["d0", tail]] : null],
+        [`film and a look-alike with a name of set ${order}`, [...files(), post(film)], [...repaired, file, ["d0", tail]]],
+        [`incomplete look-alike with a name of set ${order}`, files(lostTail), null]];
+    }),
+    // Damaged volumes stay usable. The film needs one of the two slices.
+    ...[0, 1, 2].map((lost) => [`volume without article ${lost}`,
+      [post(film, { ...lostTail, name: "film.bin" }), parity()[0], slicesLost(lost)], repaired]),
+    // The only volume of another set lost its first packet. It must not hide the set of the film.
+    ["damaged volume of another set", [post(noteSet, { name: "note.par2", sizes: [200, noteSet.length - 200], lost: 0 }), post(note[1], { name: note[0] }),
+      post(film, { ...lostTail, name: "film.bin" }), ...parity()], [...repaired, note]],
+    ["whole film and a damaged volume", [post(film), parity()[0], slicesLost(0)], repaired],
+    ["lost PAR2 index", [post(film), post(index[1], { name: index[0], lost: 0 }), parity()[1]], repaired],
     ["lost checksum", [post(note[1], { sizes: [2_000, 4_000], lost: 1, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
   ]) {
     const nzb = `<nzb><head></head>${files.join("")}</nzb>`;
     if (expected) {
-      await published(`PAR2 ${name}`, nzb, expected, pp);
+      await published(`PAR2 ${name} ${fetched}`, nzb, expected, pp);
       continue;
     }
-    const id = await addIndex(`PAR2 ${name}`, nzb, 0, { pp: "1" });
+    const id = await addIndex(`PAR2 ${name} ${fetched}`, nzb, 0, { pp: "1" });
     const result = await finished(id);
     assert.equal(result.status, "Failed", `${name}: a job that could hide a file must fail`);
-    assert.match(result.fail_message, /missing or damaged files without usable recovery data/, name);
-    assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name}-${id}/` })).objects, []);
+    assert.match(result.fail_message, /without usable recovery data|needs more recovery data/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name} ${fetched}-${id}/` })).objects, []);
   }
 }
 
@@ -6400,7 +6456,9 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(await (await bucket.get(`tv/Early publication-${early}/second/second.txt`)).text(),
     "published after verification");
   assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
-    [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
+    [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`,
+      // No packet of it is whole, so nothing shows that it is PAR2 data.
+      `tv/Early publication-${early}/truncated.par2`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
   const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
   const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
@@ -6481,7 +6539,12 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(firstFile.latency_ms, earlyReceipt.first_file_lag_ms);
   assert.ok(firstFile.latency_ms >= 0, JSON.stringify(earlyReceipt));
   assert.equal(earlyReceipt.stages.fetch.steps, 4, "each archive and index uses one fetch step");
-  assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 5, JSON.stringify(earlyReceipt));
+  // The extra file, truncated.par2, is published after the archives.
+  assert.ok(earlyReceipt.totals.steps - earlyReceipt.stages.fetch.steps <= 11, JSON.stringify(earlyReceipt));
+  const whole = await add("Early publication without damage", ["early-par2", "early-first", "early-second"], 0, "", { pp: "3" });
+  assert.equal((await finished(whole)).status, "Completed");
+  const wholeReceipt = await api(`/api/receipts/${whole}`);
+  assert.ok(wholeReceipt.totals.steps - wholeReceipt.stages.fetch.steps <= 5, JSON.stringify(wholeReceipt));
   const queue = await mf.getDurableObjectNamespace("QUEUE", "control");
   const coordinator = queue.get(queue.idFromName("queue"));
   const settled = await coordinator.fetch(`https://queue.internal/fixture-settled?id=${early}`);

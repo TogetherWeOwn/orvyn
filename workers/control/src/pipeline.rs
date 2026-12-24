@@ -406,12 +406,26 @@ struct Artifact {
     /// Published under this name, whatever the naming settings say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     verbatim: bool,
+    /// What did not arrive, as [download::Loss] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crcs: Option<compose::PartCrcs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
+}
+
+impl Artifact {
+    fn loss(&self) -> download::Loss {
+        download::Loss::read(self.loss.as_deref().unwrap_or_default())
+    }
+
+    /// Whether both are the same staged object.
+    fn is(&self, other: &Self) -> bool {
+        (&self.scope, &self.key) == (&other.scope, &other.key)
+    }
 }
 
 impl PartialEq for Artifact {
@@ -1423,6 +1437,7 @@ impl Pipeline {
             bytes: cursor.offset,
             complete,
             verbatim: false,
+            loss: cursor.loss.clone(),
             digest: digest
                 .filter(|_| complete)
                 .map(checks::DigestCheckpoint::finish),
@@ -1530,7 +1545,9 @@ impl Pipeline {
             let settings = context.settings()?;
             let policy = settings.output;
             let mut files = BTreeMap::new();
-            let mut parity = BTreeMap::<String, ParityGroup>::new();
+            let mut volumes = Vec::new();
+            let mut groups = BTreeSet::new();
+            let mut empty_parity = Vec::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
@@ -1578,22 +1595,15 @@ impl Pipeline {
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
-                if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
+                let base = parity_name(&artifact.name);
+                if artifact.bytes == 0 && base.is_some() {
+                    empty_parity.push(artifact);
                     continue;
                 }
                 if let Some((staged, prefix, _)) = probe {
-                    if let Some(key) = parity_key(&artifact.name, &prefix) {
-                        let group = parity.entry(key).or_default();
-                        group.volumes.push(staged);
-                        if let Some(base) = parity_name(&artifact.name) {
-                            group.names.insert(base);
-                        }
-                        if let Some(base) = parity_hints.get(&artifact.scope) {
-                            group.names.insert(base.clone());
-                        }
-                        if keep_parity && artifact.complete && safe_name(&artifact.name) {
-                            retained.push(artifact);
-                        }
+                    if let Some(group) = parity_key(&artifact.name, &prefix) {
+                        groups.insert(group.clone());
+                        volumes.push((staged, artifact, group));
                         continue;
                     }
                     if !recognized_filename(&artifact.name) {
@@ -1625,9 +1635,26 @@ impl Pipeline {
             let mut replaced = Vec::new();
             let mut finished = Vec::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
-            for parity_group in parity.values() {
-                let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
-                let set = match RecoverySet::read(&context.store, &volumes, &context.cancel).await {
+            let names = |artifact: &Artifact| {
+                let hint = parity_hints.get(&artifact.scope).cloned();
+                [parity_name(&artifact.name), hint].into_iter().flatten()
+            };
+            let mut accounted = BTreeSet::new();
+            for key in &groups {
+                // A volume without its first packet can hold packets of any set, or its own set. It
+                // comes last, because the first Main packet selects the set.
+                let mut members: Vec<_> = volumes.iter().filter(|part| part.2 == *key).collect();
+                if !key.starts_with(HEADLESS) {
+                    members.extend(volumes.iter().filter(|part| part.2.starts_with(HEADLESS)));
+                }
+                if members
+                    .iter()
+                    .all(|(staged, ..)| accounted.contains(staged.key()))
+                {
+                    continue;
+                }
+                let staged: Vec<_> = members.iter().map(|(staged, ..)| staged).collect();
+                let set = match RecoverySet::read(&context.store, &staged, &context.cancel).await {
                     Ok(set) => set,
                     Err(nzb_par2::Error::MissingIndex(_)) => continue,
                     Err(err @ nzb_par2::Error::Invalid("conflicting file descriptions")) => {
@@ -1643,7 +1670,19 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
-                verified_groups.extend(parity_group.names.iter().cloned());
+                let mut group_names = BTreeSet::new();
+                for (volume, (staged, artifact, _)) in members.iter().enumerate() {
+                    let named = parity_name(&artifact.name).is_some();
+                    let gaps = artifact.loss().gaps;
+                    // A job from an earlier version did not record the gaps.
+                    if (artifact.complete || !gaps.is_empty())
+                        && set.accounts_for(volume, &gaps, named)
+                    {
+                        accounted.insert(staged.key().to_owned());
+                        group_names.extend(names(artifact));
+                    }
+                }
+                verified_groups.extend(group_names.iter().cloned());
                 let present: Vec<_> = set
                     .files()
                     .iter()
@@ -1739,11 +1778,9 @@ impl Pipeline {
                         {
                             return Ok(Verified::NeedRecovery {
                                 blocks: missing.saturating_sub(available).max(1),
-                                group: parity_group
-                                    .names
-                                    .intersection(&deferred_groups)
-                                    .next()
-                                    .cloned(),
+                                group: deferred_groups
+                                    .into_iter()
+                                    .find(|name| group_names.contains(name)),
                                 checked,
                             });
                         }
@@ -1774,29 +1811,44 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
-                        files.insert(
+                        let old = files.insert(
                             name.clone(),
                             Artifact {
                                 scope: scope.clone(),
                                 key,
-                                name,
+                                name: name.clone(),
                                 bytes: result.bytes(),
                                 complete: true,
                                 verbatim: false,
+                                loss: None,
                                 digest: None,
                                 crcs: None,
                                 landed_ms: None,
                             },
                         );
+                        let Some(old) = old.filter(|old| !files.values().any(|file| file.is(old)))
+                        else {
+                            continue;
+                        };
+                        // Its name does not prove that a download is the file that takes its
+                        // place, so a complete one is kept. An incomplete one goes if all that
+                        // arrived is in that file. With another name, it needs a checksum.
+                        let posted = taken.get(&name).unwrap_or(&old);
+                        if !posted.name.eq_ignore_ascii_case(&name)
+                            || !stand_in::received(
+                                context,
+                                (&set, position),
+                                &verified.files()[position].blocks,
+                                &context.open_from(&scopes, &old).await?,
+                                &old,
+                                &result,
+                            )
+                            .await?
+                        {
+                            replaced.push(posted.clone());
+                        }
                     }
                 }
-                // A name that differs in case only is the name of the file, not a scrambled one.
-                replaced.extend(taken.into_iter().filter_map(|(target, old)| {
-                    let now = files.get(&target)?;
-                    ((&now.scope, &now.key) != (&old.scope, &old.key)
-                        && !old.name.eq_ignore_ascii_case(&target))
-                    .then_some(old)
-                }));
                 if files
                     .values()
                     .chain(&replaced)
@@ -1824,16 +1876,26 @@ impl Pipeline {
                 }));
                 group += 1;
             }
-            // The first 16 KiB do not prove that a download is the file that took its place, so it
-            // comes back, unless a set has a file with its name. It waits for the last set, because
-            // a set that finds two candidates for one file takes none.
-            for old in replaced {
-                if !files.contains_key(&old.name) {
-                    unknown +=
-                        usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
-                    lenders.push((old.name.clone(), false));
-                    files.insert(old.name.clone(), old);
+            // What no set explains as a volume is another file. An empty one has only its name.
+            for (staged, artifact, _) in volumes {
+                if !accounted.contains(staged.key()) {
+                    replaced.push(artifact);
+                } else if keep_parity && artifact.complete && safe_name(&artifact.name) {
+                    retained.push(artifact);
                 }
+            }
+            for artifact in empty_parity {
+                if !names(&artifact).any(|name| verified_groups.contains(&name)) {
+                    replaced.push(artifact);
+                }
+            }
+            // What was replaced comes back. It waits for the last set, because a set that finds two
+            // candidates for one file takes none.
+            for old in replaced {
+                unknown +=
+                    usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
+                let name = stand_in::keep(&mut files, &mut original_names, old);
+                lenders.push((name, false));
             }
 
             if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
@@ -1843,7 +1905,7 @@ impl Pipeline {
                     checked,
                 });
             }
-            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
+            stand_in::retire(&finished, &mut files, &mut unknown);
             if !deferred_groups.is_empty()
                 && (unknown != 0 || files.values().any(|part| !part.complete))
             {
@@ -2069,6 +2131,7 @@ impl Pipeline {
                         bytes: artifact.bytes(),
                         complete: true,
                         verbatim: false,
+                        loss: None,
                         digest: None,
                         crcs: None,
                         landed_ms: None,
@@ -2468,17 +2531,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut completion = Completion::new(articles, minimum);
-    let parity_hints = Rc::new(if deferred.is_empty() {
-        BTreeMap::new()
-    } else {
+    let parity_hints = Rc::new(
         sizes
             .iter()
             .enumerate()
             .filter_map(|(index, file)| {
                 parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
             })
-            .collect()
-    });
+            .collect::<BTreeMap<_, _>>(),
+    );
     let groups = |indices: &[usize]| {
         indices
             .iter()
@@ -3950,16 +4011,14 @@ pub(crate) fn parity_name(name: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
-#[derive(Default)]
-struct ParityGroup {
-    volumes: Vec<StagedArtifact>,
-    names: BTreeSet<String>,
-}
+/// Starts the key of volumes that share only a name: other files, or volumes that lost their first
+/// packet. It sorts after set IDs.
+const HEADLESS: char = '~';
 
 fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
     nzb_par2::probe_set_id(prefix)
         .map(|id| hex_bytes(&id))
-        .or_else(|| parity_name(name))
+        .or_else(|| parity_name(name).map(|base| format!("{HEADLESS}{base}")))
 }
 
 fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
@@ -4080,7 +4139,7 @@ async fn match_parity_names(
     earlier: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<Vec<(String, Artifact)>> {
+) -> Result<BTreeMap<String, Artifact>> {
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
@@ -4130,7 +4189,7 @@ async fn match_parity_names(
             matches.entry(*target).or_default().push(name.clone());
         }
     }
-    let mut taken = Vec::new();
+    let mut taken = BTreeMap::new();
     for (target, mut names) in matches {
         let objects = names
             .iter()
@@ -4151,7 +4210,7 @@ async fn match_parity_names(
             if old == &format!("unknown-{}", artifact.scope) {
                 *unknown -= 1;
             }
-            taken.push((target.to_owned(), artifact.clone()));
+            taken.insert(target.to_owned(), artifact.clone());
             artifact.name = target.into();
             files.insert(artifact.name.clone(), artifact);
         }

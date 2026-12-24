@@ -2849,6 +2849,38 @@ pub struct Cursor {
     pub partial: bool,
     #[serde(default)]
     pub missing_articles: usize,
+    /// What did not arrive, as [Loss] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<String>,
+}
+
+/// What is known of a file that lost articles. A checkpoint holds it as text, because the code for
+/// one more serialized type does not fit in the size limit of the archive Worker.
+#[derive(Default)]
+pub struct Loss {
+    /// The ranges that did not arrive, in order.
+    pub gaps: Vec<(u64, u64)>,
+    /// The checksum of the whole file, which some posters write on its last article.
+    pub file_crc32: Option<u32>,
+}
+
+const MAX_LOSS_TEXT: usize = 64 * 1024;
+
+impl Loss {
+    /// Reads pairs of a start and an end, and then the checksum, if there is one.
+    pub fn read(text: &str) -> Self {
+        let mut loss = Self::default();
+        let mut start = None;
+        for number in text.split_ascii_whitespace().flat_map(str::parse::<u64>) {
+            match (start.take(), loss.gaps.last_mut()) {
+                (None, _) => start = Some(number),
+                (Some(start), Some(last)) if last.1 == start => last.1 = number,
+                (Some(start), _) => loss.gaps.push((start, number)),
+            }
+        }
+        loss.file_crc32 = start.map(|crc32| crc32 as u32);
+        loss
+    }
 }
 
 impl Cursor {
@@ -3042,6 +3074,13 @@ impl FileStream<'_> {
             self.cursor.offset += added;
             self.cursor.received += added;
             self.cursor.consumed = end;
+            if start == 0 && meta.offset + article.body.len() as u64 == meta.size {
+                // Some posters repeat the checksum of the article here.
+                let whole = meta.file_crc32.filter(|_| meta.file_crc32 != meta.crc32);
+                if let (Some(loss), Some(crc32)) = (&mut self.cursor.loss, whole) {
+                    loss.push_str(&crc32.to_string());
+                }
+            }
             if end == article.body.len() {
                 self.advance();
             }
@@ -3060,9 +3099,14 @@ impl FileStream<'_> {
 
     fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>, crc: &mut PartCrc) {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
-        self.cursor.partial |= count != 0;
+        let start = self.cursor.offset;
         self.cursor.offset += count;
         if count != 0 {
+            self.cursor.partial = true;
+            let loss = self.cursor.loss.get_or_insert_default();
+            if loss.len() < MAX_LOSS_TEXT {
+                loss.push_str(&format!("{start} {} ", start + count));
+            }
             crc.skip();
         }
         body.resize(body.len() + count as usize, 0);
@@ -3194,30 +3238,6 @@ pub async fn probe_file(
         meta: article.meta,
         parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
     })
-}
-
-/// The checksum of the whole file, which some posters write on its last article.
-pub async fn file_crc32(
-    env: &Env,
-    context: &crate::pipeline::Phase<'_>,
-    file: &nzb_index::NzbFile,
-    settings: &config::Settings,
-    size: u64,
-) -> Result<Option<u32>> {
-    let Some(last) = file.segments().last() else {
-        return Ok(None);
-    };
-    let article = ArticleSource::new(env, context, settings, file.date, false)?
-        .fetch_bodies(std::slice::from_ref(last), 0)
-        .await
-        .map_err(|err| error(err.to_string()))?
-        .pop_front()
-        .flatten();
-    Ok(article
-        .filter(|Article { meta, body }| {
-            meta.size == size && meta.offset + body.len() as u64 == size
-        })
-        .and_then(|article| article.meta.file_crc32))
 }
 
 pub async fn missing_articles(

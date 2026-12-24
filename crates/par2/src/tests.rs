@@ -1890,3 +1890,75 @@ fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
         assert!(unchecked.checksum(block_size as u64).is_none());
     }
 }
+
+/// Whether the packets of a two-file set explain a volume, given what arrived of it.
+fn explained(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)], named: bool) -> bool {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let index = two_file_parity(400, &[1; 500], &[2; 300]);
+    let mut volume = index.clone();
+    change(&mut volume);
+    for &(start, end) in gaps {
+        volume[start as usize..end as usize].fill(0);
+    }
+    let mut result = false;
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "layout",
+        &cancel,
+        async |job| {
+            let index = job.stage("index", stream::iter([Ok(index)])).await?;
+            let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
+            let volumes = [&index, &volume];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            assert!(set.accounts_for(0, &[], false));
+            result = set.accounts_for(1, gaps, named);
+            Ok(())
+        },
+    ))
+    .unwrap();
+    result
+}
+
+#[test]
+fn a_volume_is_known_by_what_its_packets_cover() {
+    let same = |_: &mut Vec<u8>| {};
+    let slice = {
+        let parity = two_file_parity(400, &[1; 500], &[2; 300]);
+        let kind = parity
+            .windows(16)
+            .position(|kind| kind == b"PAR 2.0\0RecvSlic");
+        kind.unwrap() as u64 - 48
+    };
+    for named in [false, true] {
+        assert!(explained(same, &[], named));
+        assert!(!explained(|volume| volume.push(0), &[], named));
+        assert!(!explained(|volume| volume.fill(7), &[], named));
+        assert!(!explained(
+            |volume| volume[slice as usize + 100] ^= 1,
+            &[],
+            named
+        ));
+        // A header that arrived covers the lost part of its packet.
+        assert!(explained(same, &[(slice + 100, slice + 200)], named));
+        assert!(explained(same, &[(slice + 20, slice + 468)], named));
+        // Other data that arrived beside a gap is not covered.
+        assert!(!explained(
+            |volume| volume.splice(0..0, [7; 200]).for_each(drop),
+            &[(100, 150)],
+            named,
+        ));
+    }
+    // Without its header, the rest of a packet is explained only in a file named like a volume.
+    assert!(explained(same, &[(slice, slice + 100)], true));
+    assert!(!explained(same, &[(slice, slice + 100)], false));
+    // No single packet can hold this much.
+    assert!(!explained(
+        |volume| volume.splice(0..0, [7; 2_000]).for_each(drop),
+        &[(0, 100)],
+        true,
+    ));
+}
