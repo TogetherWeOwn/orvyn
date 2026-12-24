@@ -6071,12 +6071,14 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
   assert.ok(composedCalls.includes("head"), "staged volumes are matched before copying");
-  // Only the member's first slice is partial in the resumed volume; the receipt covers the other two.
+  // The receipt covers the resumed volume's slices after the first. Past the partial first slice,
+  // only the part spanning both volumes is read, to upload it.
   const memberOffset = 30 + "spanned.bin".length;
-  const checksumReads = earlyReads.slice(composedReadStart).flatMap(({ reads }) => reads)
-    .filter(({ key, length }) => key === `_staging/${composed}-d0/file` && length > 1024 * 1024)
+  const memberReads = earlyReads.slice(composedReadStart).flatMap(({ reads }) => reads)
+    .filter(({ key, offset, length }) => key === `_staging/${composed}-d0/file` && offset + length >= partBytes)
     .map(({ offset, length }) => [offset, length]);
-  assert.deepEqual(checksumReads, [[memberOffset, partBytes - memberOffset]],
+  const spanning = 2 * partBytes + memberOffset;
+  assert.deepEqual(memberReads, [[memberOffset, partBytes - memberOffset], [spanning, spannedVolumes[0][1].length - spanning]],
     "slices checksummed in the resumed receipt are not read again");
   assert.equal(composedCalls.filter((call) => call === "copy").length, 2, "parts inside one volume are copied by R2");
   assert.equal(composedCalls.filter((call) => call === "upload").length, 2);
