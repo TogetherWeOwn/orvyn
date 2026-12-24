@@ -2875,7 +2875,7 @@ impl Loss {
             text.split_ascii_whitespace().flat_map(str::parse).collect()
         };
         let mut loss = Self::default();
-        for gap in numbers(gaps).chunks_exact(2) {
+        for gap in numbers(gaps).as_chunks::<2>().0 {
             match loss.gaps.last_mut() {
                 Some(last) if last.1 == gap[0] => last.1 = gap[1],
                 _ => loss.gaps.push((gap[0], gap[1])),

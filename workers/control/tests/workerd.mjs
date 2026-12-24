@@ -1457,18 +1457,18 @@ export class LaneProviders extends DurableObject {
 export { DictionaryShard, CountingDownloadLane as DownloadLane };
 export { ArchiveIntake } from "./entry.mjs";
 const units = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5 };
-const scaled = (delay) => {
+const scaled = (delay, divisor) => {
   const [, count, unit] = /^(\\d+) (millisecond|second|minute|hour|day)s?$/.exec(delay) ?? [];
   if (!unit) throw new Error(\`Invalid Workflow retry delay \${delay}\`);
-  return \`\${Math.ceil(count * units[unit] / ${pollDivisor})} milliseconds\`;
+  return \`\${Math.ceil(count * units[unit] / divisor)} milliseconds\`;
 };
-const fast = (step, run) => new Proxy(step, {
+const fast = (step, run, divisor = ${pollDivisor}) => new Proxy(step, {
   get(target, property) {
     const value = Reflect.get(target, property);
     if (property !== "do") return typeof value === "function" ? value.bind(target) : value;
     return (name, options, callback) => typeof options === "function"
       ? target.do(name, options)
-      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay) } },
+      : target.do(name, { ...options, retries: options.retries && { ...options.retries, delay: scaled(options.retries.delay, divisor) } },
           (context) => run(name, callback, context));
   },
 });
@@ -1775,7 +1775,8 @@ export class DownloadPipeline extends Pipeline {
         return Reflect.get(target, property);
       },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step, run));
+    // Many of the PAR2 cases fail on purpose. They make every retry, but do not wait long for it.
+    return new PipelineRunner().run(event.payload, env, fast(step, run, jobName.startsWith("PAR2 ") ? 100 : undefined));
   }
 }
 `;
