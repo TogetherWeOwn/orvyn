@@ -541,6 +541,7 @@ pub struct Phase<'a> {
     snapshot: Option<String>,
     live: std::cell::RefCell<Option<LiveControls>>,
     alive_until: Rc<Cell<u64>>,
+    pub(crate) counters: download::StepCounters,
 }
 
 thread_local! {
@@ -746,7 +747,6 @@ impl Pipeline {
                 | "Retaining failed repair files"
         );
         let records_phase = name != "Publishing";
-        crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
                 .claim_phase(&self.id, records_phase.then_some(name), post_processing)
@@ -803,13 +803,14 @@ impl Pipeline {
             snapshot,
             live: std::cell::RefCell::new(Some(live)),
             alive_until: Rc::default(),
+            counters: download::StepCounters::begin(),
         };
         let (result, cancelled) = match select(pin!(action(&context)), pin!(context.watch())).await
         {
             Either::Left((result, _)) => (result, context.cancel.is_cancelled()),
             Either::Right(((), action)) => (action.await, true),
         };
-        crate::download::flush_stats(&db, true).await;
+        context.counters.finish(&db).await;
         if cancelled {
             Ok(None)
         } else {
@@ -1283,13 +1284,15 @@ impl Pipeline {
                 checkpoint.checksum = checkpoint.checksum(source)?;
                 let journal = serde_json::to_string(&checkpoint)?;
                 let total = last.then_some(prior + receipt.cursor.received);
-                download::checkpoint_stats(async |counters| {
-                    context
-                        .db
-                        .file_progress(&self.id, &progress, total, &journal, counters)
-                        .await
-                })
-                .await
+                context
+                    .counters
+                    .checkpoint(async |counters| {
+                        context
+                            .db
+                            .file_progress(&self.id, &progress, total, &journal, counters)
+                            .await
+                    })
+                    .await
             };
             if last {
                 commit.await?;
