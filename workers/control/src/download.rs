@@ -933,7 +933,12 @@ impl ProviderConnections {
         // Last, because every read above can take long enough for the job to change.
         let settings =
             config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
-        if settings.await?.is_none() {
+        let settings = settings.await;
+        if !matches!(settings, Ok(Some(_))) {
+            // This batch opens no socket after all.
+            drop(promise);
+            self.forget_sockets().await?;
+            settings?;
             return job_stopped();
         }
         let charges = (0..lanes)
@@ -1180,11 +1185,19 @@ impl ProviderConnections {
             return Response::empty();
         }
         drop(scheduled);
-        if !self.settling() && self.closed_to(0).await && self.holding() == 0 {
+        self.closed_to(0).await;
+        self.forget_sockets().await?;
+        Response::empty()
+    }
+
+    /// Clears `SOCKETS_OPEN`, unless this object has sockets, a running batch may open some, or
+    /// the provider may still count lost ones.
+    async fn forget_sockets(&self) -> Result<()> {
+        if !self.settling() && self.holding() == 0 {
             self.sockets_open.set(false);
             self.save().await?;
         }
-        Response::empty()
+        Ok(())
     }
 
     async fn load(&self) -> Result<()> {
