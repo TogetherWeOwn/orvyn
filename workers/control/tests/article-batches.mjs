@@ -561,6 +561,66 @@ export async function assertArticleBatches(wrangler) {
       }
     }
 
+    // The connection beside the dead one has read articles when the settings query fails. The
+    // batch still fails as a whole, returns none of them, and counts what it transferred. With
+    // `reading`, that connection has an article under way and one more to ask for.
+    const partial = async (route, reading) => {
+      const name = `partial-${route}-${reading ? "reading" : "done"}`;
+      const host = `closing-${name}.example.net`;
+      const sealed = seal({ servers: [{ ...server(host, "partial"),
+        policy: { reuse_connections: true, pipeline_depth: 1, quota_bytes: 1e9 } }] });
+      const usage = async () => db.prepare("SELECT bytes, tried, failed FROM server_transfer_daily WHERE host = ?").bind(host).first();
+      await run("a", sealed);
+      await restart(sealed);
+      await check(`${name}, batch that leaves a connection`, send(route, "a", sealed, { host, lanes: 1 }),
+        { status: 200, read: 1, asked: [`partial@${host}`] });
+      const one = await usage();
+      await check(`${name}, usage of one article`, [one.bytes > 0, one.tried, one.failed], [true, 1, 0]);
+
+      const object = providers.idFromName(route === "lane" ? `${host}#1` : host).toString();
+      const [read, failed] = [0, 0].map(() => Promise.withResolvers());
+      const each = reading ? 3 : 1;
+      const ids = Array.from({ length: 2 * each }, (_, i) => `<${name}-${i}>`);
+      const from = asked.length;
+      let dead = false;
+      on.body = async (id) => {
+        const place = ids.indexOf(id);
+        if (place === 0) {
+          await read.promise;
+          return dead = true;
+        }
+        // Asking for the next article shows that the batch has the one before it.
+        if (reading && place === each + 1) {
+          read.resolve();
+          await failed.promise;
+        } else if (!reading) globalThis.setTimeout(read.resolve, 100);
+        return false;
+      };
+      on.settings = async (id) => id === object && dead ? "fail" : undefined;
+      on.failed = () => failed.resolve();
+      await watch("settings");
+      const response = await routes[route](JSON.stringify({
+        job: "a", server: 0, ids, snapshot: digest(sealed), lanes: route === "lane" ? 1 : 2,
+        ...(route === "lane" && { shard: 1, shards: 2 }),
+      }), host);
+      const text = Buffer.from(await response.arrayBuffer()).toString("latin1");
+      await watch("");
+      for (const event of Object.keys(on)) delete on[event];
+      await check(`${name}, status and leaked articles`, [response.status, /articles|=ybegin|abc/.test(text)], [500, false]);
+      const wanted = [ids[0], ...ids.slice(each, reading ? each + 2 : each + 1)];
+      await check(`${name}, articles asked for`, asked.slice(from).map((line) => line.split(" ")[1]).sort(), wanted.sort());
+      const total = await usage();
+      const good = reading ? 2 : 1;
+      await check(`${name}, usage`, [total.bytes - one.bytes, total.tried - 1, total.failed], [good * one.bytes, good + 1, 1]);
+      const start = logins.length;
+      let next;
+      await until(async () => (next = await send(route, "a", sealed, { host })).status !== 429, `${name}: the next batch is answered`);
+      await check(`${name}, next batch`, [next.status, next.read, logins.length - start], [200, 1, 1]);
+    };
+    for (const route of ["original", "lane"]) {
+      for (const reading of [true, false]) await partial(route, reading);
+    }
+
     // A lease without a failure is refused for a stopped job, and records nothing.
     const leaseHost = "lease-stopped.example.net";
     const leased = seal({ servers: [server(leaseHost, "leased")] });
