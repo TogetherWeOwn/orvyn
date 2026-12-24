@@ -103,3 +103,41 @@ pub(super) async fn retire(
     }
     Ok(())
 }
+
+/// Takes the downloads that lent their blocks out of `files`, except those that PAR2 names.
+/// Returns those that are not the finished file, each with the name it was posted with. Another
+/// name is used only when that one is taken or cannot be published.
+pub(super) fn copies(
+    lenders: &[(String, bool)],
+    covered: &BTreeSet<String>,
+    original_names: &[(String, String)],
+    files: &mut BTreeMap<String, Artifact>,
+) -> Vec<Artifact> {
+    let mut copies: Vec<Artifact> = Vec::new();
+    for (name, identical) in lenders {
+        if covered.contains(name) {
+            continue;
+        }
+        let Some(mut copy) = files.remove(name).filter(|_| !identical) else {
+            continue;
+        };
+        let original = original_names.iter().find(|(renamed, _)| renamed == name);
+        let position = copy.scope.rsplit('-').next().unwrap_or("file");
+        let free = original
+            .map(|(_, original)| original.as_str())
+            .into_iter()
+            .chain([name.as_str(), position])
+            .find(|wanted| {
+                crate::output::safe_path(wanted)
+                    && files
+                        .keys()
+                        .chain(copies.iter().map(|copy| &copy.name))
+                        .all(|used| !used.eq_ignore_ascii_case(wanted))
+            })
+            .map(str::to_owned);
+        copy.name = free.unwrap_or(copy.name);
+        copy.verbatim = true;
+        copies.push(copy);
+    }
+    copies
+}

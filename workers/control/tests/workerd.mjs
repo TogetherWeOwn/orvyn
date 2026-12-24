@@ -5823,7 +5823,7 @@ async function parityNameSmoke(bucket, staging, settings) {
     const prefix = `tv/${name}-${id}/`;
     const { objects } = await bucket.list({ prefix });
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
-      key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
+      key.slice(prefix.length).replace(id, "job"), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
     ])));
     assert.deepEqual(actual, Object.fromEntries(expected.map(([path, body]) => [path, digest(body)])));
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
@@ -5946,6 +5946,13 @@ async function damagedStartSmoke(bucket, published) {
     // It also keeps a name that is changed in other files.
     ["scrambled video", [post(changed(video[1], 18_000), { name: scrambled }), post(par2Index([video], 4_096, true), { name: "show.par2" })],
       [video, [scrambled, changed(video[1], 18_000)]]],
+    ["name in another case", [post(changed(film, 18_000), { name: "Film.BIN" }), ...parity()], repaired],
+    ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
+    // The name of the note and a path cannot be used, so the position in the NZB is the name.
+    ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
+      post(par2Index([note]), { name: "note.par2" }), post(changed(video[1], 18_000), { name: "C:\\show.mkv" }),
+      post(par2Index([video], 4_096, true), { name: "show.par2" })],
+      [...repaired, note, video, ["d0", tail], ["d5", changed(video[1], 18_000)]]],
     // Both have the first 16 KiB of the film. PAR2 proves that one of them is the film.
     ["film and a look-alike with the same start", [post(film, { name: "upload-1.bin" }), post(changed(film, 18_000), { name: "upload-2.bin" }),
       ...parity()], [...repaired, ["upload-2.bin", changed(film, 18_000)]]],
@@ -5959,8 +5966,8 @@ async function damagedStartSmoke(bucket, published) {
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
     // The first recovery slice is lost too.
-    ["scrambled volume", [post(changed(film, 18_000)), parity()[0],
-      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], repaired],
+    ["scrambled volume", [post(changed(film, 18_000), { name: copy }), parity()[0],
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], [...repaired, [copy, changed(film, 18_000)]]],
     ["two versions", [post(versions[1][1]), post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }),
       post(par2Index([versions[1]]), { name: "last.par2" })], versions],
     ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0, whole: lone })], null],

@@ -129,6 +129,7 @@ impl Pipeline {
                     name,
                     bytes: artifact.bytes(),
                     complete: true,
+                    verbatim: false,
                     digest: None,
                     crcs: None,
                     landed_ms: None,
