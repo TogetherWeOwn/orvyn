@@ -80,6 +80,7 @@ pub(super) fn plan(files: &[FilePlan]) -> Vec<PlannedArchive> {
                             name: name.into(),
                             bytes: 0,
                             complete: false,
+                            verbatim: false,
                             digest: None,
                             crcs: None,
                             landed_ms: None,

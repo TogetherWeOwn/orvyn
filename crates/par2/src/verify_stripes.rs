@@ -388,15 +388,30 @@ impl RecoverySet<'_> {
         checked: &[CheckedFile],
         cancel: &CancellationToken,
     ) -> Result<Verification<'a>> {
+        let inputs = self
+            .files()
+            .iter()
+            .map(|file| input_for(&file.name))
+            .collect();
+        self.verify_inputs(executor, inputs, checked, cancel).await
+    }
+
+    async fn verify_inputs<'a>(
+        &'a self,
+        executor: &impl VerificationExecutor,
+        inputs: Vec<Option<(&'a StagedArtifact, Option<&'a DownloadDigest>)>>,
+        checked: &[CheckedFile],
+        cancel: &CancellationToken,
+    ) -> Result<Verification<'a>> {
         let checked: BTreeMap<_, _> = checked
             .iter()
             .map(|file| ((file.key.as_str(), file.bytes, file.description), file))
             .collect();
         let mut statuses = Vec::with_capacity(self.files().len());
-        for (index, file) in self.files().iter().enumerate() {
+        for (index, (file, input)) in self.files().iter().zip(inputs).enumerate() {
             check_cancel(cancel)?;
             let checksums = self.checksums(index);
-            let Some((source, digest)) = input_for(&file.name) else {
+            let Some((source, digest)) = input else {
                 statuses.push(FileStatus {
                     artifact: None,
                     complete: false,
