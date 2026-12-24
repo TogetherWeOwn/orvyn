@@ -1438,7 +1438,7 @@ impl Pipeline {
             bytes: cursor.offset,
             complete,
             verbatim: false,
-            loss: cursor.loss.clone(),
+            loss: cursor.loss(),
             digest: digest
                 .filter(|_| complete)
                 .map(checks::DigestCheckpoint::finish),
@@ -1661,19 +1661,19 @@ impl Pipeline {
                 }
                 let mut unproven = Vec::new();
                 for (volume, (staged, artifact, _)) in members.iter().enumerate() {
-                    let download::Loss { gaps, file_crc32 } = artifact.loss();
+                    let download::Loss { gaps, checksums } = artifact.loss();
                     if !set.may_hold(volume, &gaps) || accounted.contains(staged.key()) {
                         continue;
                     }
                     if gaps.is_empty() {
                         accounted.insert(staged.key().to_owned());
-                    } else {
+                    } else if let [crc32] = checksums[..] {
                         unproven.push(Damaged {
                             volume,
                             gaps,
                             exponent: recovery_volume(&artifact.name)
                                 .map_or(0, |slices| slices.start),
-                            crc32: file_crc32,
+                            crc32,
                         });
                     }
                 }

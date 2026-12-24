@@ -16,8 +16,6 @@ use crate::{Digest, RecoverySet, RepairPlan, Result, StripeExecutor};
 
 /// The packet header of a recovery slice, and its exponent.
 const SLICE_HEADER: u64 = 64 + 4;
-/// The fewest bytes other than zero that identify a packet.
-const MIN_PROOF: usize = 16;
 /// The most ways to fill a range without a header that are compared, the most steps to find them,
 /// and the most packets that are read for it. A volume that needs more is not accounted for.
 const MAX_FILLINGS: usize = 4096;
@@ -33,7 +31,7 @@ pub struct Damaged {
     /// The exponent of its first slice, if no slice shows it.
     pub exponent: u32,
     /// The checksum that the poster gave for the whole file.
-    pub crc32: Option<u32>,
+    pub crc32: u32,
 }
 
 /// A packet that belongs at a place of a volume.
@@ -53,18 +51,10 @@ struct Filling {
     last: Digest,
 }
 
-/// What a comparison shows if all that arrived of a packet is equal.
-#[derive(Clone, Copy, Default)]
-struct Match {
-    /// How many bytes identify the packet.
-    proof: usize,
-    /// What its lost bytes change in the checksum of a volume that has zeros there.
-    crc32: u32,
-}
-
-/// The comparisons of all volumes, by the number of the volume, the start and the packet. None if
+/// The comparisons of all volumes, by the number of the volume, the start and the packet: what the
+/// lost bytes of the packet change in the checksum of a volume that has zeros there. None if
 /// something else arrived.
-type Matches = BTreeMap<(usize, u64, Packet), Option<Match>>;
+type Matches = BTreeMap<(usize, u64, Packet), Option<u32>>;
 
 /// What is known around a range without a header.
 struct Around {
@@ -86,18 +76,17 @@ impl Damaged {
             .sum()
     }
 
-    /// Whether nothing can be compared: no byte arrived, and there is no checksum.
-    fn unknown(&self, range: &Range<u64>) -> bool {
-        self.crc32.is_none() && self.lost(range) == range.end - range.start
-    }
-
     /// What the header of a part says, if enough of it arrived.
     fn claim(&self, part: &Part) -> Claim {
-        let kind = part.range.start + 48..part.range.start + 64;
-        if part.intact || self.lost(&kind) == 0 {
-            part.claim
-        } else {
-            Claim::Nothing
+        let start = part.range.start;
+        let kind = self.lost(&(start + 48..start + 64)) == 0;
+        let checksum = self.lost(&(start + 16..start + 32)) == 0;
+        match part.claim {
+            _ if part.intact => part.claim,
+            Claim::Slice(_) if kind => part.claim,
+            // Its checksum tells which packet it is.
+            Claim::Packet(_) if kind && checksum => part.claim,
+            _ => Claim::Nothing,
         }
     }
 
@@ -114,7 +103,7 @@ impl Damaged {
         start: u64,
         expected: &[u8],
         cancel: &CancellationToken,
-    ) -> Result<Option<Match>> {
+    ) -> Result<Option<u32>> {
         let arrived = ReadRange {
             key: artifact.key(),
             offset: start,
@@ -123,7 +112,7 @@ impl Damaged {
         .read(store, cancel)
         .await?;
         let end = start + expected.len() as u64;
-        let mut found = Match::default();
+        let mut change = 0;
         let mut at = start;
         for &(gap, resume) in self.gaps.iter().chain([&(end, end)]) {
             let (gap, resume) = (gap.clamp(at, end), resume.clamp(at, end));
@@ -131,14 +120,13 @@ impl Damaged {
             if arrived[part.clone()] != expected[part.clone()] {
                 return Ok(None);
             }
-            found.proof += arrived[part].iter().filter(|&&byte| byte != 0).count();
-            if gap < resume && self.crc32.is_some() {
+            if gap < resume {
                 let lost = &expected[(gap - start) as usize..(resume - start) as usize];
-                found.crc32 ^= crc32_change(lost, artifact.bytes() - resume);
+                change ^= crc32_change(lost, artifact.bytes() - resume);
             }
             at = resume;
         }
-        Ok(Some(found))
+        Ok(Some(change))
     }
 
     /// The first packet after a range that is not a slice, and the exponent of the first slice.
@@ -184,10 +172,8 @@ impl RepairPlan<'_> {
     /// slices, and in another packet, the one in an intact copy. A header, the length of a range
     /// and a gap prove nothing about other bytes.
     ///
-    /// The lost bytes put back must also give the checksum of the whole file, if the poster gave
-    /// one. Without it, nothing that arrived shows what a wholly lost packet was. It is then
-    /// accounted for only if its gap also took a part of a packet that is proven, and if the gap
-    /// has the length of the packets that the set has there.
+    /// Nothing that arrived shows what the lost bytes were. So these bytes, put back, must also give
+    /// the checksum that the poster gave for the whole file.
     pub async fn accounts_for(
         &self,
         executor: &impl StripeExecutor,
@@ -235,12 +221,7 @@ impl RepairPlan<'_> {
             for filling in ranges.iter().flatten().flatten() {
                 for &(start, packet) in &filling.packets {
                     if let Packet::Slice(exponent) = packet {
-                        let range = start..start + SLICE_HEADER + block_size;
-                        if damaged[number].unknown(&range) {
-                            matches.insert((number, start, packet), Some(Match::default()));
-                        } else {
-                            places.insert((exponent, number, start));
-                        }
+                        places.insert((exponent, number, start));
                     }
                 }
             }
@@ -268,7 +249,7 @@ impl RepairPlan<'_> {
                 .enumerate()
                 .flat_map(|(slice, places)| places.iter().map(move |place| (slice, place)))
                 .collect();
-            let mut found = vec![Some(Match::default()); members.len()];
+            let mut found = vec![Some(0); members.len()];
             for (offset, length) in stripe_ranges(block_size, stripe_width(block_size, group.len()))
             {
                 let bytes = stripe(
@@ -298,10 +279,7 @@ impl RepairPlan<'_> {
                         }))
                         .await?;
                     for (found, part) in found.iter_mut().zip(compared) {
-                        *found = found.zip(part).map(|(found, part)| Match {
-                            proof: found.proof + part.proof,
-                            crc32: found.crc32 ^ part.crc32,
-                        });
+                        *found = found.zip(part).map(|(found, part)| found ^ part);
                     }
                 }
                 if found.iter().all(Option::is_none) {
@@ -320,12 +298,7 @@ impl RepairPlan<'_> {
                 let compared = volume
                     .compare(set.volumes[volume.volume], store, start, &header, cancel)
                     .await?;
-                // Of the header, only the checksum tells one slice from another.
-                let checksum = volume.lost(&(start + 16..start + 32)) == 0;
-                let found = found.zip(compared).map(|(body, header)| Match {
-                    proof: body.proof + if checksum { MIN_PROOF } else { 0 },
-                    crc32: body.crc32 ^ header.crc32,
-                });
+                let found = found.zip(compared).map(|(body, header)| body ^ header);
                 matches.insert((number, start, Packet::Slice(exponent)), found);
             }
         }
@@ -342,39 +315,16 @@ async fn proves(
     matches: &Matches,
     cancel: &CancellationToken,
 ) -> Result<bool> {
-    let mut anchored: Vec<_> = volume
-        .gaps
-        .iter()
-        .map(|&(start, end)| {
-            set.parts(volume.volume)
-                .iter()
-                .any(|part| part.intact && start < part.range.end && part.range.start < end)
-        })
-        .collect();
     let mut changes = BTreeSet::from([0]);
     for fillings in ranges {
-        let mut found = Vec::new();
-        for filling in fillings {
-            let packets: Option<Vec<_>> = filling
-                .packets
-                .iter()
-                .map(|&(start, packet)| {
-                    let found = matches.get(&(number, start, packet)).copied().flatten()?;
-                    Some((start..start + length_of(set, packet), found))
+        let found: Vec<_> = fillings
+            .iter()
+            .filter_map(|filling| {
+                filling.packets.iter().try_fold(0, |sum, &(start, packet)| {
+                    Some(sum ^ matches.get(&(number, start, packet)).copied().flatten()?)
                 })
-                .collect();
-            let Some(packets) = packets else {
-                continue;
-            };
-            if found.is_empty() {
-                for (anchored, &(start, end)) in anchored.iter_mut().zip(&volume.gaps) {
-                    *anchored |= packets.iter().any(|(range, found)| {
-                        found.proof >= MIN_PROOF && start < range.end && range.start < end
-                    });
-                }
-            }
-            found.push(packets.iter().fold(0, |sum, (_, found)| sum ^ found.crc32));
-        }
+            })
+            .collect();
         if found.is_empty() {
             return Ok(false);
         }
@@ -384,9 +334,6 @@ async fn proves(
             .take(MAX_FILLINGS)
             .collect();
     }
-    let Some(crc32) = volume.crc32 else {
-        return Ok(!anchored.contains(&false));
-    };
     let artifact = set.volumes[volume.volume];
     let mut checksum = crc32fast::Hasher::new();
     for (offset, length) in stripe_ranges(artifact.bytes(), MAX_STRIPE_BYTES) {
@@ -397,7 +344,7 @@ async fn proves(
         };
         checksum.update(&part.read(store, cancel).await?);
     }
-    Ok(changes.contains(&(checksum.finalize() ^ crc32)))
+    Ok(changes.contains(&(checksum.finalize() ^ volume.crc32)))
 }
 
 fn length_of(set: &RecoverySet<'_>, packet: Packet) -> u64 {
@@ -428,25 +375,20 @@ async fn is_copy(
         return Ok(false);
     };
     let length = range.end - range.start;
-    let mut found = Some(Match::default());
-    if !volume.unknown(&(start..start + length)) {
-        for (offset, length) in stripe_ranges(length, MAX_STRIPE_BYTES) {
-            let expected = ReadRange {
-                key: set.volumes[*copy].key(),
-                offset: range.start + offset,
-                length,
-            }
-            .read(store, cancel)
-            .await?;
-            let artifact = set.volumes[volume.volume];
-            let part = volume
-                .compare(artifact, store, start + offset, &expected, cancel)
-                .await?;
-            found = found.zip(part).map(|(found, part)| Match {
-                proof: found.proof + part.proof,
-                crc32: found.crc32 ^ part.crc32,
-            });
+    let mut found = Some(0);
+    for (offset, length) in stripe_ranges(length, MAX_STRIPE_BYTES) {
+        let expected = ReadRange {
+            key: set.volumes[*copy].key(),
+            offset: range.start + offset,
+            length,
         }
+        .read(store, cancel)
+        .await?;
+        let artifact = set.volumes[volume.volume];
+        let part = volume
+            .compare(artifact, store, start + offset, &expected, cancel)
+            .await?;
+        found = found.zip(part).map(|(found, part)| found ^ part);
     }
     matches.insert(place, found);
     Ok(found.is_some())
@@ -686,7 +628,7 @@ async fn fill_range(
         .iter()
         .flat_map(|filling| &filling.packets)
         .collect();
-    if volume.crc32.is_some() && lost.len() > MAX_COPIES {
+    if lost.len() > MAX_COPIES {
         return Ok(Vec::new());
     }
     for &&(start, packet) in &lost {

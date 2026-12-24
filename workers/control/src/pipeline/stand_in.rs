@@ -81,12 +81,11 @@ pub(super) async fn received(
     if posted.bytes == 0 {
         return Ok(!posted.complete);
     }
-    let download::Loss { gaps, file_crc32 } = posted.loss();
+    let download::Loss { gaps, checksums } = posted.loss();
     if gaps.is_empty()
         || posted.bytes != file.length
-        || file_crc32.is_some_and(|crc32| {
-            !file
-                .checksum(block_size)
+        || !checksums.iter().all(|&crc32| {
+            file.checksum(block_size)
                 .is_some_and(|checksum| checksum.matches(file.length, crc32))
         })
     {
@@ -159,12 +158,11 @@ pub(super) fn retire(
     unknown: &mut usize,
 ) {
     files.retain(|name, download| {
+        let checksums = download.loss().checksums;
         let known = !download.complete
-            && download.loss().file_crc32.is_some_and(|crc32| {
-                finished
-                    .iter()
-                    .any(|file| file.matches(download.bytes, crc32))
-            });
+            && matches!(checksums[..], [crc32] if finished
+                .iter()
+                .any(|file| file.matches(download.bytes, crc32)));
         *unknown -= usize::from(known && *name == format!("unknown-{}", download.scope));
         !known
     });

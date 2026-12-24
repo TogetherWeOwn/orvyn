@@ -2849,9 +2849,9 @@ pub struct Cursor {
     pub partial: bool,
     #[serde(default)]
     pub missing_articles: usize,
-    /// What did not arrive, as [Loss] reads it.
+    /// The ranges that did not arrive, in order, each with its start and its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loss: Option<String>,
+    loss: Option<String>,
 }
 
 /// What is known of a file that lost articles. A checkpoint holds it as text, because the code for
@@ -2860,30 +2860,67 @@ pub struct Cursor {
 pub struct Loss {
     /// The ranges that did not arrive, in order.
     pub gaps: Vec<(u64, u64)>,
-    /// The checksum of the whole file, which some posters write on its last article.
-    pub file_crc32: Option<u32>,
+    /// The checksums that the poster gave for the whole file. Two of them contradict each other, and
+    /// the file has at most one of them.
+    pub checksums: Vec<u32>,
 }
 
 const MAX_LOSS_TEXT: usize = 64 * 1024;
 
 impl Loss {
-    /// Reads pairs of a start and an end, and then the checksum, if there is one.
+    /// Reads what [Cursor::loss] writes.
     pub fn read(text: &str) -> Self {
+        let (gaps, checksums) = text.split_once('=').unwrap_or((text, ""));
+        let numbers = |text: &str| -> Vec<u64> {
+            text.split_ascii_whitespace().flat_map(str::parse).collect()
+        };
         let mut loss = Self::default();
-        let mut start = None;
-        for number in text.split_ascii_whitespace().flat_map(str::parse::<u64>) {
-            match (start.take(), loss.gaps.last_mut()) {
-                (None, _) => start = Some(number),
-                (Some(start), Some(last)) if last.1 == start => last.1 = number,
-                (Some(start), _) => loss.gaps.push((start, number)),
+        for gap in numbers(gaps).chunks_exact(2) {
+            match loss.gaps.last_mut() {
+                Some(last) if last.1 == gap[0] => last.1 = gap[1],
+                _ => loss.gaps.push((gap[0], gap[1])),
             }
         }
-        loss.file_crc32 = start.map(|crc32| crc32 as u32);
+        loss.checksums = numbers(checksums)
+            .into_iter()
+            .map(|crc32| crc32 as u32)
+            .collect();
         loss
     }
 }
 
 impl Cursor {
+    /// What did not arrive, as [Loss] reads it.
+    pub fn loss(&self) -> Option<String> {
+        let mut text = self.loss.clone()? + "=";
+        let checksums = self
+            .meta
+            .iter()
+            .flat_map(|meta| [meta.file_crc32, meta.crc32]);
+        for crc32 in checksums.flatten() {
+            text.push_str(&format!(" {crc32}"));
+        }
+        Some(text)
+    }
+
+    /// Keeps the checksum of the whole file that this article gives. Any article can have it, and
+    /// articles can be lost before or after it.
+    fn record(&mut self, article: &ArticleMeta) {
+        // Some posters repeat the checksum of the article here.
+        let Some(crc32) = article
+            .file_crc32
+            .filter(|_| article.file_crc32 != article.crc32)
+        else {
+            return;
+        };
+        if let Some(meta) = &mut self.meta {
+            if *meta.file_crc32.get_or_insert(crc32) != crc32 {
+                // The meta of a file has no checksum of an article, so the field has room for this.
+                meta.crc32 = Some(crc32);
+            }
+        }
+    }
+
     pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
         self.segment == file.segments().len()
             && self.consumed == 0
@@ -3054,6 +3091,7 @@ impl FileStream<'_> {
                     self.hash = None;
                 }
             }
+            self.cursor.record(meta);
             let accounted = meta.offset + self.cursor.consumed as u64;
             if accounted < self.cursor.offset || self.cursor.consumed > article.body.len() {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
@@ -3074,13 +3112,6 @@ impl FileStream<'_> {
             self.cursor.offset += added;
             self.cursor.received += added;
             self.cursor.consumed = end;
-            if start == 0 && meta.offset + article.body.len() as u64 == meta.size {
-                // Some posters repeat the checksum of the article here.
-                let whole = meta.file_crc32.filter(|_| meta.file_crc32 != meta.crc32);
-                if let (Some(loss), Some(crc32)) = (&mut self.cursor.loss, whole) {
-                    loss.push_str(&crc32.to_string());
-                }
-            }
             if end == article.body.len() {
                 self.advance();
             }
