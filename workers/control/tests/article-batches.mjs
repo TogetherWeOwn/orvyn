@@ -145,7 +145,7 @@ export async function assertArticleBatches(wrangler) {
     const warm = await used();
     await check("the next batch's decrypts", warm.decrypts, 0);
     // The first batch looks at its job again once the ledger is written.
-    await check("settings queries of the first and the next batch", [cold.queries, warm.queries], [2, 1]);
+    await check("settings queries of the first and the next batch", [cold.queries, warm.queries], [2, 2]);
 
     for (const route of Object.keys(routes)) {
       for (const [label, change] of Object.entries(stopped)) {
@@ -367,7 +367,7 @@ export async function assertArticleBatches(wrangler) {
       await check(`${name}, order`, events, ["under way", "changed", "answered"]);
       await check(`${name}, status, articles and logins`, [status, read(late), logins.slice(from)],
         kept ? [200, [`before@${host}`], []] : [409, [], []]);
-      if (kept && tagged && !renewed) await check(`${name}, settings and quota queries`, [queries, quotas], [1, 1]);
+      if (kept && tagged && !renewed) await check(`${name}, settings and quota queries`, [queries, quotas], [2, 1]);
     };
     for (const path of ["original-quota", "original-cooldown", "lane-quota"]) {
       for (const change of ["cleared", "login", "host", "same", "running"]) {
@@ -395,7 +395,7 @@ export async function assertArticleBatches(wrangler) {
       await check("lane, warm batch", lane(), warmed);
       const { queries, decrypts } = await used();
       // A renewed lease adds the original object's query and the check after the wait.
-      await check(`lane, settings queries and decrypts with ${leases} new leases`, [queries, decrypts], [1 + 2 * leases, 0]);
+      await check(`lane, settings queries and decrypts with ${leases} new leases`, [queries, decrypts], [2 + 2 * leases, 0]);
       return !leases;
     }, "a warm batch uses the lease of the one before it");
     delete on.leased;

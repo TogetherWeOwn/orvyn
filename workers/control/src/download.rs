@@ -923,12 +923,12 @@ impl ProviderConnections {
         };
         let lanes = promise.1;
         self.sockets_open.set(true);
-        if self.save().await? {
-            let settings =
-                config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
-            if settings.await?.is_none() {
-                return job_stopped();
-            }
+        self.save().await?;
+        // Last, because every read above can take long enough for the job to change.
+        let settings =
+            config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
+        if settings.await?.is_none() {
+            return job_stopped();
         }
         let charges = (0..lanes)
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
