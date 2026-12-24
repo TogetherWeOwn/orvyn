@@ -111,257 +111,533 @@ resolve_zizmor() {
   printf '%s\n' "$bin"
 }
 
+yaml_runtime=""
+yaml_helper_file=""
+ensure_yaml_runtime() {
+  if [[ -n "$yaml_runtime" ]]; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+    yaml_runtime="python3"
+    yaml_helper_file="$tmp_root/yaml_helper.py"
+    cat <<'PY' > "$yaml_helper_file"
+import os, re, subprocess, sys, yaml
+
+CHECKOUT_RE = re.compile(r"^actions/checkout(?:@|$)", re.IGNORECASE)
+
+def load_yaml_text(text):
+    return yaml.safe_load(text)
+
+def load_yaml_file(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return yaml.safe_load(fh.read())
+
+def norm_rel(raw):
+    s = raw.strip()
+    if s.startswith("$/"):
+        s = s[2:]
+    while s.startswith("./"):
+        s = s[2:]
+    return s.rstrip("/")
+
+def is_action_doc(doc):
+    if not isinstance(doc, dict):
+        return False
+    runs = doc.get("runs")
+    if not isinstance(runs, dict):
+        return False
+    using = runs.get("using")
+    return isinstance(using, str) and using.strip() != ""
+
+def is_reusable_doc(doc):
+    if not isinstance(doc, dict):
+        return False
+    on_val = doc["on"] if "on" in doc else doc.get(True)
+    if on_val == "workflow_call":
+        return True
+    if isinstance(on_val, list):
+        return "workflow_call" in on_val
+    if isinstance(on_val, dict):
+        return "workflow_call" in on_val
+    return False
+
+def parse_checkout(step):
+    uses = step.get("uses")
+    if not isinstance(uses, str) or not CHECKOUT_RE.match(uses.strip()):
+        return None
+    w = step.get("with")
+    if not isinstance(w, dict):
+        w = {}
+    repo_val = w.get("repository")
+    ref_val = w.get("ref")
+    path_val = w.get("path")
+    same_repo = repo_val is None or str(repo_val).strip() in ("", "${{ github.repository }}")
+    same_ref = ref_val is None or str(ref_val).strip() in ("", "${{ github.sha }}", "${{ github.ref }}")
+    norm_path = ""
+    if isinstance(path_val, str):
+        p = path_val.strip()
+        if "${{" in p:
+            return None
+        while p.startswith("./"):
+            p = p[2:]
+        norm_path = p.rstrip("/")
+    if norm_path:
+        return (norm_path, same_repo and same_ref)
+    if not same_repo:
+        return ("", False)
+    return None
+
+def collect_step_refs(steps):
+    refs = []
+    checkouts = []
+    if not isinstance(steps, list):
+        return refs
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        co = parse_checkout(step)
+        if co is not None:
+            checkouts.append(co)
+            continue
+        uses = step.get("uses")
+        if not isinstance(uses, str):
+            continue
+        u = uses.strip()
+        if (u.startswith("./") or u.startswith("$/")) and "${{" not in u:
+            refs.append((u, list(checkouts)))
+    return refs
+
+def resolve_ref(raw_ref, checkouts):
+    is_self = raw_ref.startswith("$/")
+    rel = norm_rel(raw_ref)
+    if not is_self:
+        for co_path, same_head in reversed(checkouts):
+            if co_path == "" and not same_head:
+                return None
+            if co_path != "" and (rel == co_path or rel.startswith(co_path + "/")):
+                if not same_head:
+                    return None
+                rel = rel[len(co_path):].lstrip("/")
+                break
+    return rel
+
+def iter_file_refs(rel_file, doc):
+    refs = []
+    if not isinstance(doc, dict):
+        return refs
+    if rel_file.startswith(".github/workflows/"):
+        jobs = doc.get("jobs")
+        if isinstance(jobs, dict):
+            for job in jobs.values():
+                if not isinstance(job, dict):
+                    continue
+                j_uses = job.get("uses")
+                if isinstance(j_uses, str):
+                    u = j_uses.strip()
+                    if (u.startswith("./") or u.startswith("$/")) and "${{" not in u:
+                        refs.append((u, []))
+                refs.extend(collect_step_refs(job.get("steps")))
+    else:
+        runs = doc.get("runs")
+        if isinstance(runs, dict) and runs.get("using") == "composite":
+            refs.extend(collect_step_refs(runs.get("steps")))
+    return refs
+
+def git_cat_exists(ref_tree, obj_path):
+    p = subprocess.run(
+        ["git", "cat-file", "-e", f"{ref_tree}:{obj_path}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return p.returncode == 0
+
+cmd = sys.argv[1]
+if cmd == "is-reusable":
+    text = sys.stdin.read()
+    try:
+        doc = load_yaml_text(text)
+    except Exception:
+        sys.exit(1)
+    sys.exit(0 if is_reusable_doc(doc) else 1)
+
+if cmd == "is-action-manifest":
+    text = sys.stdin.read()
+    try:
+        doc = load_yaml_text(text)
+    except Exception:
+        sys.exit(1)
+    sys.exit(0 if is_action_doc(doc) else 1)
+
+if cmd == "ext-actions":
+    workdir = sys.argv[2]
+    sep = sys.argv.index("--", 3)
+    scan_files = sys.argv[3:sep]
+    candidates = sys.argv[sep + 1:]
+    referenced_dirs = set()
+    for rf in scan_files:
+        full = os.path.join(workdir, rf)
+        if not os.path.isfile(full):
+            continue
+        try:
+            doc = load_yaml_file(full)
+        except Exception:
+            continue
+        for raw_ref, checkouts in iter_file_refs(rf, doc):
+            rel = resolve_ref(raw_ref, checkouts)
+            if rel is not None:
+                referenced_dirs.add(rel)
+    selected = []
+    seen = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        full = os.path.join(workdir, cand)
+        if not os.path.isfile(full):
+            continue
+        cand_dir = os.path.dirname(cand)
+        if cand_dir in referenced_dirs:
+            selected.append(cand)
+            continue
+        try:
+            doc = load_yaml_file(full)
+        except Exception:
+            continue
+        if is_action_doc(doc):
+            selected.append(cand)
+    out = sys.stdout.buffer
+    for item in selected:
+        out.write(item.encode("utf-8") + b"\0")
+    sys.exit(0)
+
+if cmd == "check-refs":
+    workdir = sys.argv[2]
+    ref_tree = sys.argv[3]
+    files = sys.argv[4:]
+    rc = 0
+    for rf in files:
+        full = os.path.join(workdir, rf)
+        if not os.path.isfile(full):
+            continue
+        try:
+            doc = load_yaml_file(full)
+        except Exception as exc:
+            sys.stderr.write(f"{rf}: YAML parse error: {exc}\n")
+            rc = 1
+            continue
+        for raw_ref, checkouts in iter_file_refs(rf, doc):
+            rel = resolve_ref(raw_ref, checkouts)
+            if rel is None:
+                continue
+            if rel.startswith(".github/workflows/") and (rel.endswith(".yml") or rel.endswith(".yaml")):
+                if not os.path.isfile(os.path.join(workdir, rel)):
+                    sys.stderr.write(f'{rf}: missing local workflow "{raw_ref}"\n')
+                    rc = 1
+            else:
+                prefix = f"{rel}/" if rel else ""
+                ok = any(
+                    os.path.isfile(os.path.join(workdir, f"{prefix}{name}"))
+                    for name in ("action.yml", "action.yaml", "Dockerfile")
+                )
+                if not ok and ref_tree and not rel.startswith(".github/"):
+                    ok = any(
+                        git_cat_exists(ref_tree, f"{prefix}{name}")
+                        for name in ("action.yml", "action.yaml", "Dockerfile")
+                    )
+                if not ok:
+                    sys.stderr.write(
+                        f'{rf}: missing local action "{raw_ref}" '
+                        f"(expected {prefix}action.yml, action.yaml, or Dockerfile)\n"
+                    )
+                    rc = 1
+    sys.exit(rc)
+
+sys.stderr.write(f"unknown yaml helper command: {cmd}\n")
+sys.exit(2)
+PY
+    return 0
+  fi
+  if command -v ruby >/dev/null 2>&1 && ruby -ryaml -e '' >/dev/null 2>&1; then
+    yaml_runtime="ruby"
+    yaml_helper_file="$tmp_root/yaml_helper.rb"
+    cat <<'RB' > "$yaml_helper_file"
+CHECKOUT_RE = %r{\Aactions/checkout(?:@|\z)}i
+
+def load_yaml_text(text)
+  YAML.safe_load(text, permitted_classes: [Date, Time], aliases: true)
+end
+
+def load_yaml_file(path)
+  load_yaml_text(File.read(path, encoding: "UTF-8"))
+end
+
+def norm_rel(raw)
+  s = raw.strip
+  s = s[2..] if s.start_with?("$/")
+  s = s[2..] while s.start_with?("./")
+  s.sub(%r{/+\z}, "")
+end
+
+def action_doc?(doc)
+  return false unless doc.is_a?(Hash)
+  runs = doc["runs"]
+  return false unless runs.is_a?(Hash)
+  using = runs["using"]
+  using.is_a?(String) && !using.strip.empty?
+end
+
+def reusable_doc?(doc)
+  return false unless doc.is_a?(Hash)
+  on_val = doc.key?("on") ? doc["on"] : doc[true]
+  return true if on_val == "workflow_call"
+  return on_val.include?("workflow_call") if on_val.is_a?(Array)
+  return on_val.key?("workflow_call") if on_val.is_a?(Hash)
+  false
+end
+
+def parse_checkout(step)
+  uses = step["uses"]
+  return nil unless uses.is_a?(String) && CHECKOUT_RE.match?(uses.strip)
+  w = step["with"].is_a?(Hash) ? step["with"] : {}
+  repo_val = w["repository"]
+  ref_val = w["ref"]
+  path_val = w["path"]
+  same_repo = repo_val.nil? || ["", "${{ github.repository }}"].include?(repo_val.to_s.strip)
+  same_ref = ref_val.nil? || ["", "${{ github.sha }}", "${{ github.ref }}"].include?(ref_val.to_s.strip)
+  norm_path = ""
+  if path_val.is_a?(String)
+    p = path_val.strip
+    return nil if p.include?("${{")
+    p = p[2..] while p.start_with?("./")
+    norm_path = p.sub(%r{/+\z}, "")
+  end
+  return [norm_path, same_repo && same_ref] unless norm_path.empty?
+  return ["", false] unless same_repo
+  nil
+end
+
+def collect_step_refs(steps)
+  refs = []
+  checkouts = []
+  return refs unless steps.is_a?(Array)
+  steps.each do |step|
+    next unless step.is_a?(Hash)
+    co = parse_checkout(step)
+    if co
+      checkouts << co
+      next
+    end
+    uses = step["uses"]
+    next unless uses.is_a?(String)
+    u = uses.strip
+    if (u.start_with?("./") || u.start_with?("$/")) && !u.include?("${{")
+      refs << [u, checkouts.dup]
+    end
+  end
+  refs
+end
+
+def resolve_ref(raw_ref, checkouts)
+  is_self = raw_ref.start_with?("$/")
+  rel = norm_rel(raw_ref)
+  unless is_self
+    checkouts.reverse_each do |co_path, same_head|
+      return nil if co_path.empty? && !same_head
+      if !co_path.empty? && (rel == co_path || rel.start_with?("#{co_path}/"))
+        return nil unless same_head
+        rel = rel[co_path.length..].sub(%r{\A/+}, "")
+        break
+      end
+    end
+  end
+  rel
+end
+
+def iter_file_refs(rel_file, doc)
+  refs = []
+  return refs unless doc.is_a?(Hash)
+  if rel_file.start_with?(".github/workflows/")
+    jobs = doc["jobs"]
+    if jobs.is_a?(Hash)
+      jobs.each_value do |job|
+        next unless job.is_a?(Hash)
+        j_uses = job["uses"]
+        if j_uses.is_a?(String)
+          u = j_uses.strip
+          refs << [u, []] if (u.start_with?("./") || u.start_with?("$/")) && !u.include?("${{")
+        end
+        refs.concat(collect_step_refs(job["steps"]))
+      end
+    end
+  else
+    runs = doc["runs"]
+    if runs.is_a?(Hash) && runs["using"] == "composite"
+      refs.concat(collect_step_refs(runs["steps"]))
+    end
+  end
+  refs
+end
+
+def git_cat_exists?(ref_tree, obj_path)
+  system("git", "cat-file", "-e", "#{ref_tree}:#{obj_path}", out: File::NULL, err: File::NULL)
+end
+
+cmd = ARGV[0]
+case cmd
+when "is-reusable"
+  text = $stdin.read
+  begin
+    doc = load_yaml_text(text)
+  rescue StandardError
+    exit 1
+  end
+  exit(reusable_doc?(doc) ? 0 : 1)
+
+when "is-action-manifest"
+  text = $stdin.read
+  begin
+    doc = load_yaml_text(text)
+  rescue StandardError
+    exit 1
+  end
+  exit(action_doc?(doc) ? 0 : 1)
+
+when "ext-actions"
+  workdir = ARGV[1]
+  sep = ARGV.index("--")
+  scan_files = ARGV[2...sep]
+  candidates = ARGV[(sep + 1)..] || []
+  referenced_dirs = {}
+  scan_files.each do |rf|
+    full = File.join(workdir, rf)
+    next unless File.file?(full)
+    begin
+      doc = load_yaml_file(full)
+    rescue StandardError
+      next
+    end
+    iter_file_refs(rf, doc).each do |raw_ref, checkouts|
+      rel = resolve_ref(raw_ref, checkouts)
+      referenced_dirs[rel] = true unless rel.nil?
+    end
+  end
+  $stdout.binmode
+  seen = {}
+  candidates.each do |cand|
+    next if seen[cand]
+    seen[cand] = true
+    full = File.join(workdir, cand)
+    next unless File.file?(full)
+    dir = File.dirname(cand)
+    dir = "" if dir == "."
+    if referenced_dirs[dir]
+      $stdout.write("#{cand}\0")
+      next
+    end
+    begin
+      doc = load_yaml_file(full)
+    rescue StandardError
+      next
+    end
+    $stdout.write("#{cand}\0") if action_doc?(doc)
+  end
+  exit 0
+
+when "check-refs"
+  workdir = ARGV[1]
+  ref_tree = ARGV[2]
+  files = ARGV[3..] || []
+  rc = 0
+  files.each do |rf|
+    full = File.join(workdir, rf)
+    next unless File.file?(full)
+    begin
+      doc = load_yaml_file(full)
+    rescue StandardError => e
+      $stderr.puts("#{rf}: YAML parse error: #{e.message}")
+      rc = 1
+      next
+    end
+    iter_file_refs(rf, doc).each do |raw_ref, checkouts|
+      rel = resolve_ref(raw_ref, checkouts)
+      next if rel.nil?
+      if rel.start_with?(".github/workflows/") && (rel.end_with?(".yml") || rel.end_with?(".yaml"))
+        unless File.file?(File.join(workdir, rel))
+          $stderr.puts("#{rf}: missing local workflow \"#{raw_ref}\"")
+          rc = 1
+        end
+      else
+        prefix = rel.empty? ? "" : "#{rel}/"
+        ok = %w[action.yml action.yaml Dockerfile].any? { |n| File.file?(File.join(workdir, "#{prefix}#{n}")) }
+        if !ok && !ref_tree.empty? && !rel.start_with?(".github/")
+          ok = %w[action.yml action.yaml Dockerfile].any? { |n| git_cat_exists?(ref_tree, "#{prefix}#{n}") }
+        end
+        unless ok
+          $stderr.puts("#{rf}: missing local action \"#{raw_ref}\" (expected #{prefix}action.yml, action.yaml, or Dockerfile)")
+          rc = 1
+        end
+      end
+    end
+  end
+  exit rc
+else
+  $stderr.puts("unknown yaml helper command: #{cmd}")
+  exit 2
+end
+RB
+    return 0
+  fi
+  echo "workflow-lint requires python3 with PyYAML or ruby with yaml" >&2
+  exit 1
+}
+
+run_yaml_helper() {
+  ensure_yaml_runtime
+  if [[ "$yaml_runtime" == "python3" ]]; then
+    python3 "$yaml_helper_file" "$@"
+  else
+    ruby -ryaml -rdate "$yaml_helper_file" "$@"
+  fi
+}
+
 is_reusable_workflow() {
   local ref="$1" file="$2"
   git cat-file -e "$ref:$file" 2>/dev/null || return 1
-  git cat-file -p "$ref:$file" | awk '
-    BEGIN { found = 0; in_block = 0; block_indent = -1 }
-    {
-      if (found) next
-      sub(/\r$/, "")
-      if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
-      match($0, /^[ \t]*/)
-      indent = RLENGTH
-      if (in_block) {
-        if (indent > block_indent) next
-        in_block = 0
-        block_indent = -1
-      }
-      line = $0
-      sub(/[ \t]+#.*$/, "", line)
-      if (line ~ /:[ \t]*[|>][0-9+-]*[ \t]*$/) {
-        in_block = 1
-        if (line ~ /^[ \t]*-[ \t]+/) {
-          match(line, /^[ \t]*-[ \t]+/)
-          block_indent = RLENGTH
-        } else {
-          block_indent = indent
-        }
-        next
-      }
-      if (line ~ /(^|[^A-Za-z0-9_-])workflow_call([^A-Za-z0-9_-]|$)/) {
-        found = 1
-        next
-      }
-    }
-    END { exit(found ? 0 : 1) }
-  '
+  git cat-file -p "$ref:$file" | run_yaml_helper is-reusable
 }
 
-check_local_action_refs() {
-  local workdir="$1" ref_tree="$2"
-  shift 2
-  local rc=0 f
-  [[ $# -gt 0 ]] || return 0
-  while IFS=$'\t' read -r file lineno raw_ref; do
-    [[ -n "$file" ]] || continue
-    local rel="${raw_ref#\$/}"
-    while [[ "$rel" == ./* ]]; do rel="${rel#./}"; done
-    rel="${rel%/}"
-    case "$rel" in
-      .github/workflows/*.yml|.github/workflows/*.yaml)
-        if [[ ! -f "$workdir/$rel" ]]; then
-          printf '%s:%s: missing local workflow "%s"\n' "$file" "$lineno" "$raw_ref" >&2
-          rc=1
-        fi
-        ;;
-      *)
-        local ok=0 prefix=""
-        if [[ -n "$rel" ]]; then
-          prefix="$rel/"
-        fi
-        if [[ -f "$workdir/${prefix}action.yml" || -f "$workdir/${prefix}action.yaml" || -f "$workdir/${prefix}Dockerfile" ]]; then
-          ok=1
-        elif [[ -n "$ref_tree" && "$rel" != .github/* ]]; then
-          if git cat-file -e "$ref_tree:${prefix}action.yml" 2>/dev/null \
-            || git cat-file -e "$ref_tree:${prefix}action.yaml" 2>/dev/null \
-            || git cat-file -e "$ref_tree:${prefix}Dockerfile" 2>/dev/null; then
-            ok=1
-          fi
-        fi
-        if [[ $ok -eq 0 ]]; then
-          printf '%s:%s: missing local action "%s" (expected %saction.yml, action.yaml, or Dockerfile)\n' \
-            "$file" "$lineno" "$raw_ref" "$prefix" >&2
-          rc=1
-        fi
-        ;;
-    esac
-  done < <(
-    for f in "$@"; do
-      [[ -f "$workdir/$f" ]] || continue
-      awk -v fname="$f" '
-        function strip_comment(s, i, n, ch, prev, in_dq, in_sq) {
-          n = length(s); in_dq = 0; in_sq = 0
-          for (i = 1; i <= n; i++) {
-            ch = substr(s, i, 1)
-            if (in_dq) {
-              if (ch == "\\" && i < n) { i++; continue }
-              if (ch == "\"") in_dq = 0
-              continue
-            }
-            if (in_sq) {
-              if (ch == "\047") {
-                if (i < n && substr(s, i + 1, 1) == "\047") { i++; continue }
-                in_sq = 0
-              }
-              continue
-            }
-            if (ch == "\"") { in_dq = 1; continue }
-            if (ch == "\047") { in_sq = 1; continue }
-            if (ch == "#" && i > 1) {
-              prev = substr(s, i - 1, 1)
-              if (prev == " " || prev == "\t") return substr(s, 1, i - 1)
-            }
-          }
-          return s
-        }
-        function strip_quotes(s, c1, c2) {
-          sub(/^[ \t]+/, "", s)
-          sub(/[ \t]+$/, "", s)
-          if (length(s) >= 2) {
-            c1 = substr(s, 1, 1)
-            c2 = substr(s, length(s), 1)
-            if ((c1 == "\"" && c2 == "\"") || (c1 == "\047" && c2 == "\047")) {
-              return substr(s, 2, length(s) - 2)
-            }
-          }
-          return s
-        }
-        function emit_if_local(v) {
-          v = strip_quotes(v)
-          if (v ~ /^([.]\/|[$]\/)/ && index(v, "${{") == 0) {
-            printf "%s\t%d\t%s\n", fname, FNR, v
-          }
-        }
-        function find_key_colon(e, i, n, ch, in_dq, in_sq) {
-          n = length(e); in_dq = 0; in_sq = 0
-          for (i = 1; i <= n; i++) {
-            ch = substr(e, i, 1)
-            if (in_dq) {
-              if (ch == "\\" && i < n) { i++; continue }
-              if (ch == "\"") in_dq = 0
-              continue
-            }
-            if (in_sq) {
-              if (ch == "\047") {
-                if (i < n && substr(e, i + 1, 1) == "\047") { i++; continue }
-                in_sq = 0
-              }
-              continue
-            }
-            if (ch == "\"") { in_dq = 1; continue }
-            if (ch == "\047") { in_sq = 1; continue }
-            if (ch == ":") return i
-          }
-          return 0
-        }
-        function scan_flow_map(s, i, n, ch, in_dq, in_sq, depth, start, entry, ci, key, val) {
-          sub(/^[ \t]*(-[ \t]+)?[{]/, "", s)
-          sub(/[}][ \t]*$/, "", s)
-          n = length(s)
-          in_dq = 0; in_sq = 0; depth = 0; start = 1
-          for (i = 1; i <= n + 1; i++) {
-            ch = (i <= n) ? substr(s, i, 1) : ","
-            if (in_dq) {
-              if (ch == "\\" && i < n) { i++; continue }
-              if (ch == "\"") in_dq = 0
-              continue
-            }
-            if (in_sq) {
-              if (ch == "\047") {
-                if (i < n && substr(s, i + 1, 1) == "\047") { i++; continue }
-                in_sq = 0
-              }
-              continue
-            }
-            if (ch == "\"") { in_dq = 1; continue }
-            if (ch == "\047") { in_sq = 1; continue }
-            if (ch == "{" || ch == "[") { depth++; continue }
-            if (ch == "}" || ch == "]") { if (depth > 0) depth--; continue }
-            if (ch == "," && depth == 0) {
-              entry = substr(s, start, i - start)
-              start = i + 1
-              ci = find_key_colon(entry)
-              if (ci > 0) {
-                key = substr(entry, 1, ci - 1)
-                sub(/^[ \t]+/, "", key)
-                sub(/[ \t]+$/, "", key)
-                val = substr(entry, ci + 1)
-                sub(/^[ \t]+/, "", val)
-                sub(/[ \t]+$/, "", val)
-                if (key == "uses" || key == "\"uses\"" || key == "\047uses\047") {
-                  emit_if_local(val)
-                } else if (val ~ /^[{].*[}]$/) {
-                  scan_flow_map(val)
-                }
-              }
-            }
-          }
-        }
-        BEGIN { in_block = 0; block_indent = -1 }
-        {
-          sub(/\r$/, "")
-          if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
-          match($0, /^[ \t]*/)
-          indent = RLENGTH
-          if (in_block) {
-            if (indent > block_indent) next
-            in_block = 0
-            block_indent = -1
-          }
-          line = strip_comment($0)
-          if (line ~ /:[ \t]*[|>][0-9+-]*[ \t]*$/) {
-            in_block = 1
-            if (line ~ /^[ \t]*-[ \t]+/) {
-              match(line, /^[ \t]*-[ \t]+/)
-              block_indent = RLENGTH
-            } else {
-              block_indent = indent
-            }
-            next
-          }
-          if (line ~ /^[ \t]*(-[ \t]+)?(uses|"uses"|\047uses\047)[ \t]*:[ \t]*/) {
-            val = line
-            sub(/^[ \t]*(-[ \t]+)?(uses|"uses"|\047uses\047)[ \t]*:[ \t]*/, "", val)
-            emit_if_local(val)
-          } else if (line ~ /^[ \t]*(-[ \t]+)?[{]/) {
-            scan_flow_map(line)
-          }
-        }
-      ' "$workdir/$f"
-    done
-  )
-  return "$rc"
+is_action_manifest_in_ref() {
+  local ref="$1" file="$2"
+  git cat-file -e "$ref:$file" 2>/dev/null || return 1
+  git cat-file -p "$ref:$file" | run_yaml_helper is-action-manifest
 }
 
-collect_all_ref_files() {
-  local workdir="$1" ref_tree="$2" f
+collect_github_ref_files() {
+  local workdir="$1" f
   shopt -s nullglob
   for f in "$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml; do
     printf '%s\0' "${f#"$workdir"/}"
   done
   shopt -u nullglob
-  if [[ -n "$ref_tree" ]]; then
+  if [[ -d "$workdir/.github/actions" ]]; then
     while IFS= read -r -d '' f; do
       printf '%s\0' "${f#"$workdir"/}"
-    done < <(find "$workdir" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
-  else
-    if [[ -d "$workdir/.github/actions" ]]; then
-      while IFS= read -r -d '' f; do
-        printf '%s\0' "${f#"$workdir"/}"
-      done < <(find "$workdir/.github/actions" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
-    fi
-    while IFS= read -r -d '' f; do
-      case "$f" in
-        .github/actions/*) ;;
-        *) printf '%s\0' "$f" ;;
-      esac
-    done < <(git ls-files -z -- ':(glob)**/action.yml' ':(glob)**/action.yaml' 'action.yml' 'action.yaml')
+    done < <(find "$workdir/.github/actions" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
   fi
 }
 
+resolve_ext_actions() {
+  local workdir="$1" out_file="$2"
+  shift 2
+  local scan_files=() f
+  while IFS= read -r -d '' f; do
+    scan_files+=("$f")
+  done < <(collect_github_ref_files "$workdir")
+  run_yaml_helper ext-actions "$workdir" ${scan_files[@]+"${scan_files[@]}"} -- "$@" > "$out_file"
+}
+
 run_linters() {
-  local workdir="$1" mode="$2" ref_tree="$3"
+  local workdir="$1" mode="$2" ref_tree="$3" tmp_dir="$4"
   local al_bin zm_bin rc=0 f
   al_bin=$(resolve_actionlint)
   zm_bin=$(resolve_zizmor)
@@ -373,7 +649,7 @@ run_linters() {
   fi
 
   if [[ "$mode" == "all" ]]; then
-    local wf_all=() rel_wf=() all_refs=()
+    local wf_all=() rel_wf=() all_refs=() cand_ext=() ext_acts=() zm_targets=()
     shopt -s nullglob
     wf_all=("$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml)
     shopt -u nullglob
@@ -383,12 +659,37 @@ run_linters() {
     if [[ ${#rel_wf[@]} -gt 0 ]]; then
       (cd "$workdir" && "$al_bin" "${al_args[@]}" "${rel_wf[@]}") || rc=1
     fi
-    (cd "$workdir" && "$zm_bin" "${zm_args[@]}" .github) || rc=1
+    local ls_out="$tmp_dir/ls_ext"
+    git ls-files -z --cached --others --exclude-standard -- ':(glob)**/action.yml' ':(glob)**/action.yaml' 'action.yml' 'action.yaml' > "$ls_out"
+    while IFS= read -r -d '' f; do
+      case "$f" in
+        .github/actions/*|.github/*) ;;
+        *) cand_ext+=("$f") ;;
+      esac
+    done < "$ls_out"
+    if [[ ${#cand_ext[@]} -gt 0 ]]; then
+      resolve_ext_actions "$workdir" "$tmp_dir/ext_actions" "${cand_ext[@]}"
+      while IFS= read -r -d '' f; do
+        ext_acts+=("$f")
+      done < "$tmp_dir/ext_actions"
+    fi
+    if [[ -d "$workdir/.github" ]]; then
+      zm_targets+=(".github")
+    fi
+    if [[ ${#ext_acts[@]} -gt 0 ]]; then
+      for f in "${ext_acts[@]}"; do zm_targets+=("$f"); done
+    fi
+    if [[ ${#zm_targets[@]} -gt 0 ]]; then
+      (cd "$workdir" && "$zm_bin" "${zm_args[@]}" "${zm_targets[@]}") || rc=1
+    fi
     while IFS= read -r -d '' f; do
       all_refs+=("$f")
-    done < <(collect_all_ref_files "$workdir" "$ref_tree")
+    done < <(collect_github_ref_files "$workdir")
+    if [[ ${#ext_acts[@]} -gt 0 ]]; then
+      for f in "${ext_acts[@]}"; do all_refs+=("$f"); done
+    fi
     if [[ ${#all_refs[@]} -gt 0 ]]; then
-      check_local_action_refs "$workdir" "$ref_tree" "${all_refs[@]}" || rc=1
+      run_yaml_helper check-refs "$workdir" "$ref_tree" "${all_refs[@]}" || rc=1
     fi
     return "$rc"
   fi
@@ -407,7 +708,16 @@ run_linters() {
     (cd "$workdir" && "$al_bin" "${al_args[@]}" "${wf_files[@]}") || rc=1
   fi
   if [[ $zm_all -eq 1 ]]; then
-    (cd "$workdir" && "$zm_bin" "${zm_args[@]}" .github) || rc=1
+    local zm_targets=()
+    if [[ -d "$workdir/.github" ]]; then
+      zm_targets+=(".github")
+    fi
+    if [[ ${#staged_ext_acts[@]} -gt 0 ]]; then
+      for f in "${staged_ext_acts[@]}"; do zm_targets+=("$f"); done
+    fi
+    if [[ ${#zm_targets[@]} -gt 0 ]]; then
+      (cd "$workdir" && "$zm_bin" "${zm_args[@]}" "${zm_targets[@]}") || rc=1
+    fi
   elif [[ ${#zm_files[@]} -gt 0 ]]; then
     (cd "$workdir" && "$zm_bin" "${zm_args[@]}" "${zm_files[@]}") || rc=1
   fi
@@ -415,16 +725,22 @@ run_linters() {
     ref_files=()
     while IFS= read -r -d '' f; do
       ref_files+=("$f")
-    done < <(collect_all_ref_files "$workdir" "$ref_tree")
+    done < <(collect_github_ref_files "$workdir")
+    if [[ ${#staged_ext_acts[@]} -gt 0 ]]; then
+      for f in "${staged_ext_acts[@]}"; do ref_files+=("$f"); done
+    fi
   fi
   if [[ ${#ref_files[@]} -gt 0 ]]; then
-    check_local_action_refs "$workdir" "$ref_tree" "${ref_files[@]}" || rc=1
+    run_yaml_helper check-refs "$workdir" "$ref_tree" "${ref_files[@]}" || rc=1
   fi
   return "$rc"
 }
 
+tmp_root=$(mktemp -d)
+trap 'rm -rf "$tmp_root"' EXIT
+
 if [[ $staged -eq 0 ]]; then
-  run_linters "$root" all ""
+  run_linters "$root" all "" "$tmp_root"
   exit $?
 fi
 
@@ -449,19 +765,70 @@ pathspecs=(
   'action.yml' 'action.yaml' 'Dockerfile'
 )
 
+changed_out="$tmp_root/changed"
+deleted_out="$tmp_root/deleted"
+git diff-tree -r --no-renames --name-only --diff-filter=ACMR -z "$base" "$tree" -- "${pathspecs[@]}" > "$changed_out"
+git diff-tree -r --no-renames --name-only --diff-filter=D -z "$base" "$tree" -- "${pathspecs[@]}" > "$deleted_out"
+
 changed=()
 while IFS= read -r -d '' f; do
   changed+=("$f")
-done < <(git diff-tree -r --no-renames --name-only --diff-filter=ACMR -z "$base" "$tree" -- "${pathspecs[@]}")
+done < "$changed_out"
 
 deleted=()
 while IFS= read -r -d '' f; do
   deleted+=("$f")
-done < <(git diff-tree -r --no-renames --name-only --diff-filter=D -z "$base" "$tree" -- "${pathspecs[@]}")
+done < "$deleted_out"
 
 if [[ ${#changed[@]} -eq 0 && ${#deleted[@]} -eq 0 ]]; then
   exit 0
 fi
+
+ensure_yaml_runtime
+
+# Materialize .github/* and tracked outside-.github action.{yml,yaml} from $tree
+# via a temporary index (immune to .gitattributes export-ignore).
+tree_files_out="$tmp_root/tree_files"
+git ls-tree -r --name-only -z "$tree" > "$tree_files_out"
+
+stage_paths=()
+staged_ext_candidates=()
+while IFS= read -r -d '' f; do
+  case "$f" in
+    .github/*)
+      stage_paths+=("$f") ;;
+    action.yml|action.yaml|*/action.yml|*/action.yaml)
+      stage_paths+=("$f")
+      staged_ext_candidates+=("$f") ;;
+  esac
+done < "$tree_files_out"
+
+stage_dir="$tmp_root/stage"
+mkdir -p "$stage_dir/.git"
+if [[ ${#stage_paths[@]} -gt 0 ]]; then
+  stage_index="$tmp_root/index"
+  GIT_INDEX_FILE="$stage_index" git read-tree "$tree"
+  printf '%s\0' "${stage_paths[@]}" > "$tmp_root/stage_paths"
+  GIT_INDEX_FILE="$stage_index" git checkout-index --stdin -z --prefix="$stage_dir/" < "$tmp_root/stage_paths"
+fi
+
+staged_ext_acts=()
+if [[ ${#staged_ext_candidates[@]} -gt 0 ]]; then
+  resolve_ext_actions "$stage_dir" "$tmp_root/ext_actions" "${staged_ext_candidates[@]}"
+  while IFS= read -r -d '' f; do
+    staged_ext_acts+=("$f")
+  done < "$tmp_root/ext_actions"
+fi
+
+is_staged_ext_act() {
+  local needle="$1" x
+  if [[ ${#staged_ext_acts[@]} -gt 0 ]]; then
+    for x in "${staged_ext_acts[@]}"; do
+      [[ "$x" == "$needle" ]] && return 0
+    done
+  fi
+  return 1
+}
 
 wf_files=()
 zm_files=()
@@ -475,9 +842,9 @@ if [[ ${#deleted[@]} -gt 0 ]]; then
     case "$f" in
       .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
       .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
-      action.yml|action.yaml|*/action.yml|*/action.yaml)
+      .github/actions/*/action.yml|.github/actions/*/action.yaml|.github/actions/*/Dockerfile)
         al_all=1; ref_all=1 ;;
-      .github/actions/*/Dockerfile)
+      action.yml|action.yaml|*/action.yml|*/action.yaml)
         al_all=1; ref_all=1 ;;
       Dockerfile|*/Dockerfile)
         ref_all=1 ;;
@@ -500,13 +867,16 @@ if [[ ${#changed[@]} -gt 0 ]]; then
         fi
         zm_files+=("$f")
         ref_files+=("$f") ;;
-      action.yml|action.yaml|*/action.yml|*/action.yaml)
-        al_all=1
-        ref_all=1
-        zm_files+=("$f") ;;
+      .github/actions/*/action.yml|.github/actions/*/action.yaml)
+        al_all=1; ref_all=1; zm_files+=("$f") ;;
       .github/actions/*/Dockerfile)
-        al_all=1
-        ref_all=1 ;;
+        al_all=1; ref_all=1 ;;
+      action.yml|action.yaml|*/action.yml|*/action.yaml)
+        if is_staged_ext_act "$f"; then
+          al_all=1; ref_all=1; zm_files+=("$f")
+        elif is_action_manifest_in_ref "$base" "$f"; then
+          al_all=1; ref_all=1
+        fi ;;
       .github/dependabot.yml|.github/dependabot.yaml) zm_files+=("$f") ;;
     esac
   done
@@ -516,27 +886,4 @@ if [[ $al_all -eq 0 && $zm_all -eq 0 && $ref_all -eq 0 && ${#wf_files[@]} -eq 0 
   exit 0
 fi
 
-archive_paths=()
-if git cat-file -e "$tree:.github" 2>/dev/null; then
-  archive_paths+=(".github")
-fi
-if [[ $ref_all -eq 1 ]]; then
-  while IFS= read -r -d '' f; do
-    case "$f" in
-      .github/*) ;;
-      action.yml|action.yaml|*/action.yml|*/action.yaml)
-        archive_paths+=("$f") ;;
-    esac
-  done < <(git ls-tree -r --name-only -z "$tree")
-fi
-
-if [[ ${#archive_paths[@]} -eq 0 ]]; then
-  exit 0
-fi
-
-stage_dir=$(mktemp -d)
-trap 'rm -rf "$stage_dir"' EXIT
-mkdir -p "$stage_dir/.git"
-git archive "$tree" "${archive_paths[@]}" | tar -xf - -C "$stage_dir"
-
-run_linters "$stage_dir" subset "$tree"
+run_linters "$stage_dir" subset "$tree" "$tmp_root"
