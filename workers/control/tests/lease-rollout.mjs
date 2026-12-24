@@ -54,12 +54,16 @@ export async function reportFailures(wrangler, { lane = current, original = curr
   return results.flat();
 }
 
-/// Checks that a failed login holds back only its own account when the lane object that met it and
-/// the provider's original object run different versions. `older` is the directory of the articles
-/// build of a version from before cooldowns were reported. Without one, a lane object of this
-/// version stands in for the older lane objects. To check against a real one, build the older
-/// version's articles Worker as `.github/scripts/build-workers.sh` does, keep a copy of its
-/// `articles-build`, and run this from the root of a checkout whose own `articles-build` is built:
+/// Checks what a failed login holds back when the lane object that met it and the provider's
+/// original object run different versions. In the pairs below it is never an account that did not
+/// fail, but some reports start no cooldown. Not checked is an older original object that gets a
+/// refused login in `failure`, which can hold back another account.
+///
+/// `older` is the directory of the articles build of a version from before cooldowns were
+/// reported. Without one, a lane object of this version stands in for the older lane objects. To
+/// check against a real one, build the older version's articles Worker as
+/// `.github/scripts/build-workers.sh` does, keep a copy of its `articles-build`, and run this from
+/// the root of a checkout whose own `articles-build` is built:
 ///
 ///   node workers/control/tests/lease-rollout.mjs "$wrangler" "$older"
 export async function assertLeaseRollout(wrangler, older) {
@@ -74,12 +78,12 @@ export async function assertLeaseRollout(wrangler, older) {
     }),
   };
   const wrong = [];
-  let count = 0;
+  const verdicts = { right: 0, lost: 0 };
   for (const [order, builds] of Object.entries(orders)) {
     const modern = !builds.lane && !builds.legacy;
     for (const result of await reportFailures(wrangler, builds)) {
-      count += 1;
       const { kind, change, when, restarts, faults, stale, verdict, status, failed, stopped, report } = result;
+      verdicts[verdict] += 1;
       const check = (label, actual, expected) => {
         try {
           assert.deepEqual(actual, expected);
@@ -96,7 +100,7 @@ export async function assertLeaseRollout(wrangler, older) {
       // The report always arrives after the restart.
       const receiver = (restarts && builds.restarted) || builds.original;
       if (modern && older && receiver === older) {
-        if (kind === "outage") check("cooldown is not another's", verdict === "wrong", false);
+        if (kind === "outage") check("cooldown is right or lost", ["right", "lost"].includes(verdict), true);
         else check("cooldown", verdict, "lost");
         continue;
       }
@@ -111,7 +115,8 @@ export async function assertLeaseRollout(wrangler, older) {
     }
   }
   assert.deepEqual(wrong, [], `lease rollout\n${wrong.join("\n")}`);
-  process.stdout.write(`Failed logins hold back only their own account in ${count} reports between versions\n`);
+  const { right, lost } = verdicts;
+  process.stdout.write(`Lease reports in the checked version pairs: ${right + lost} as expected, ${right} started the right cooldown, ${lost} started none\n`);
 }
 
 async function run(wrangler, kind, { lane, original, restarted, legacy }, chosen) {

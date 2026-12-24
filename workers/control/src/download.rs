@@ -1428,8 +1428,8 @@ impl ProviderConnections {
             &request.job,
             &mut request.snapshot,
         );
-        // Without its settings the job may have stopped or been given another account. The lane
-        // object gets no connections then, but its failure still starts its own cooldown.
+        // Without its settings the job may have stopped or changed accounts, so nothing is granted.
+        // The failure then needs its own `cooldown` or settings that are still cached to start one.
         let ((snapshot, current, active), refusal) = match settings.await {
             Ok(settings) => (settings, job_stopped()),
             Err(err) => (
