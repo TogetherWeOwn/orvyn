@@ -174,18 +174,17 @@ def parse_checkout(step):
     same_repo = repo_val is None or str(repo_val).strip() in ("", "${{ github.repository }}")
     same_ref = ref_val is None or str(ref_val).strip() in ("", "${{ github.sha }}", "${{ github.ref }}")
     norm_path = ""
-    if isinstance(path_val, str):
-        p = path_val.strip()
+    if path_val is not None:
+        p = str(path_val).strip()
         if "${{" in p:
             return None
         while p.startswith("./"):
             p = p[2:]
-        norm_path = p.rstrip("/")
-    if norm_path:
-        return (norm_path, same_repo and same_ref)
-    if not same_repo:
-        return ("", False)
-    return None
+        p = p.rstrip("/")
+        if p == ".":
+            p = ""
+        norm_path = p
+    return (norm_path, same_repo and same_ref)
 
 def collect_step_refs(steps):
     refs = []
@@ -212,9 +211,11 @@ def resolve_ref(raw_ref, checkouts):
     rel = norm_rel(raw_ref)
     if not is_self:
         for co_path, same_head in reversed(checkouts):
-            if co_path == "" and not same_head:
-                return None
-            if co_path != "" and (rel == co_path or rel.startswith(co_path + "/")):
+            if co_path == "":
+                if not same_head:
+                    return None
+                break
+            if rel == co_path or rel.startswith(co_path + "/"):
                 if not same_head:
                     return None
                 rel = rel[len(co_path):].lstrip("/")
@@ -252,6 +253,73 @@ def git_cat_exists(ref_tree, obj_path):
     return p.returncode == 0
 
 cmd = sys.argv[1]
+if cmd == "materialize":
+    tree_ref = sys.argv[2]
+    stage_dir = sys.argv[3]
+    oid_list_path = sys.argv[4]
+    raw_wanted = sys.stdin.buffer.read().split(b"\0")
+    wanted = {p.decode("utf-8", "surrogateescape") for p in raw_wanted if p}
+    if not wanted:
+        sys.exit(0)
+    ls = subprocess.run(["git", "ls-tree", "-r", "-z", tree_ref], capture_output=True)
+    if ls.returncode != 0:
+        sys.stderr.buffer.write(ls.stderr)
+        sys.exit(ls.returncode or 1)
+    entries = []
+    for rec in ls.stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, path_b = rec.split(b"\t", 1)
+        path = path_b.decode("utf-8", "surrogateescape")
+        if path not in wanted:
+            continue
+        mode_b, objtype_b, oid_b = meta.split(b" ", 2)
+        if objtype_b != b"blob":
+            continue
+        entries.append((oid_b.decode("ascii"), mode_b.decode("ascii"), path))
+    if not entries:
+        sys.exit(0)
+    with open(oid_list_path, "wb") as fh:
+        for oid, _, _ in entries:
+            fh.write((oid + "\n").encode("ascii"))
+    with open(oid_list_path, "rb") as in_fh:
+        cat = subprocess.Popen(
+            ["git", "cat-file", "--batch"],
+            stdin=in_fh,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for oid, mode, path in entries:
+            hdr = cat.stdout.readline()
+            if not hdr:
+                sys.stderr.write(f"git cat-file --batch truncated on {path}\n")
+                sys.exit(1)
+            parts = hdr.rstrip(b"\r\n").split(b" ")
+            if len(parts) < 3 or parts[1] == b"missing":
+                sys.stderr.write(f"missing git blob {oid} for {path}\n")
+                sys.exit(1)
+            size = int(parts[2])
+            data = cat.stdout.read(size)
+            if len(data) != size:
+                sys.stderr.write(f"short read for {path}\n")
+                sys.exit(1)
+            cat.stdout.read(1)
+            dest = os.path.join(stage_dir, path)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if mode == "120000":
+                os.symlink(data.decode("utf-8", "surrogateescape"), dest)
+            else:
+                with open(dest, "wb") as out_fh:
+                    out_fh.write(data)
+                if mode == "100755":
+                    os.chmod(dest, 0o755)
+        err = cat.stderr.read()
+        rc = cat.wait()
+        if rc != 0:
+            sys.stderr.buffer.write(err)
+            sys.exit(rc)
+    sys.exit(0)
+
 if cmd == "is-reusable":
     text = sys.stdin.read()
     try:
@@ -363,8 +431,21 @@ PY
     cat <<'RB' > "$yaml_helper_file"
 CHECKOUT_RE = %r{\Aactions/checkout(?:@|\z)}i
 
+def stringify_symbols(obj)
+  case obj
+  when Hash
+    obj.each_with_object({}) { |(k, v), h| h[stringify_symbols(k)] = stringify_symbols(v) }
+  when Array
+    obj.map { |v| stringify_symbols(v) }
+  when Symbol
+    ":#{obj}"
+  else
+    obj
+  end
+end
+
 def load_yaml_text(text)
-  YAML.safe_load(text, permitted_classes: [Date, Time], aliases: true)
+  stringify_symbols(YAML.safe_load(text, permitted_classes: [Date, Time, Symbol], aliases: true))
 end
 
 def load_yaml_file(path)
@@ -405,15 +486,15 @@ def parse_checkout(step)
   same_repo = repo_val.nil? || ["", "${{ github.repository }}"].include?(repo_val.to_s.strip)
   same_ref = ref_val.nil? || ["", "${{ github.sha }}", "${{ github.ref }}"].include?(ref_val.to_s.strip)
   norm_path = ""
-  if path_val.is_a?(String)
-    p = path_val.strip
+  unless path_val.nil?
+    p = path_val.to_s.strip
     return nil if p.include?("${{")
-    p = p[2..] while p.start_with?("./")
-    norm_path = p.sub(%r{/+\z}, "")
+    p = p[2..-1] while p.start_with?("./")
+    p = p.sub(%r{/+\z}, "")
+    p = "" if p == "."
+    norm_path = p
   end
-  return [norm_path, same_repo && same_ref] unless norm_path.empty?
-  return ["", false] unless same_repo
-  nil
+  [norm_path, same_repo && same_ref]
 end
 
 def collect_step_refs(steps)
@@ -442,10 +523,13 @@ def resolve_ref(raw_ref, checkouts)
   rel = norm_rel(raw_ref)
   unless is_self
     checkouts.reverse_each do |co_path, same_head|
-      return nil if co_path.empty? && !same_head
-      if !co_path.empty? && (rel == co_path || rel.start_with?("#{co_path}/"))
+      if co_path.empty?
         return nil unless same_head
-        rel = rel[co_path.length..].sub(%r{\A/+}, "")
+        break
+      end
+      if rel == co_path || rel.start_with?("#{co_path}/")
+        return nil unless same_head
+        rel = rel[co_path.length..-1].sub(%r{\A/+}, "")
         break
       end
     end
@@ -484,6 +568,64 @@ end
 
 cmd = ARGV[0]
 case cmd
+when "materialize"
+  require "fileutils"
+  tree_ref = ARGV[1]
+  stage_dir = ARGV[2]
+  oid_list_path = ARGV[3]
+  $stdin.binmode
+  wanted = {}
+  $stdin.read.split("\0").each { |p| wanted[p] = true unless p.empty? }
+  exit 0 if wanted.empty?
+  ls_out = IO.popen(["git", "ls-tree", "-r", "-z", tree_ref], "rb", &:read)
+  exit($?.exitstatus || 1) unless $?.success?
+  entries = []
+  ls_out.split("\0").each do |rec|
+    next if rec.empty?
+    meta, path = rec.split("\t", 2)
+    next unless wanted[path]
+    mode, objtype, oid = meta.split(" ", 3)
+    next unless objtype == "blob"
+    entries << [oid, mode, path]
+  end
+  exit 0 if entries.empty?
+  File.open(oid_list_path, "wb") do |fh|
+    entries.each { |oid, _, _| fh.write("#{oid}\n") }
+  end
+  File.open(oid_list_path, "rb") do |in_fh|
+    IO.popen(["git", "cat-file", "--batch"], "rb", in: in_fh) do |cat|
+      entries.each do |oid, mode, path|
+        hdr = cat.gets
+        if hdr.nil?
+          $stderr.puts("git cat-file --batch truncated on #{path}")
+          exit 1
+        end
+        parts = hdr.chomp.split(" ")
+        if parts.length < 3 || parts[1] == "missing"
+          $stderr.puts("missing git blob #{oid} for #{path}")
+          exit 1
+        end
+        size = parts[2].to_i
+        data = cat.read(size)
+        if data.nil? || data.bytesize != size
+          $stderr.puts("short read for #{path}")
+          exit 1
+        end
+        cat.read(1)
+        dest = File.join(stage_dir, path)
+        FileUtils.mkdir_p(File.dirname(dest))
+        if mode == "120000"
+          File.symlink(data, dest)
+        else
+          File.binwrite(dest, data)
+          File.chmod(0o755, dest) if mode == "100755"
+        end
+      end
+    end
+    exit($?.exitstatus || 1) unless $?.success?
+  end
+  exit 0
+
 when "is-reusable"
   text = $stdin.read
   begin
@@ -663,7 +805,7 @@ run_linters() {
     git ls-files -z --cached --others --exclude-standard -- ':(glob)**/action.yml' ':(glob)**/action.yaml' 'action.yml' 'action.yaml' > "$ls_out"
     while IFS= read -r -d '' f; do
       case "$f" in
-        .github/actions/*|.github/*) ;;
+        .github/actions/*|.github/workflows/*) ;;
         *) cand_ext+=("$f") ;;
       esac
     done < "$ls_out"
@@ -677,7 +819,12 @@ run_linters() {
       zm_targets+=(".github")
     fi
     if [[ ${#ext_acts[@]} -gt 0 ]]; then
-      for f in "${ext_acts[@]}"; do zm_targets+=("$f"); done
+      for f in "${ext_acts[@]}"; do
+        case "$f" in
+          .github/*) ;;
+          *) zm_targets+=("$f") ;;
+        esac
+      done
     fi
     if [[ ${#zm_targets[@]} -gt 0 ]]; then
       (cd "$workdir" && "$zm_bin" "${zm_args[@]}" "${zm_targets[@]}") || rc=1
@@ -713,7 +860,12 @@ run_linters() {
       zm_targets+=(".github")
     fi
     if [[ ${#staged_ext_acts[@]} -gt 0 ]]; then
-      for f in "${staged_ext_acts[@]}"; do zm_targets+=("$f"); done
+      for f in "${staged_ext_acts[@]}"; do
+        case "$f" in
+          .github/*) ;;
+          *) zm_targets+=("$f") ;;
+        esac
+      done
     fi
     if [[ ${#zm_targets[@]} -gt 0 ]]; then
       (cd "$workdir" && "$zm_bin" "${zm_args[@]}" "${zm_targets[@]}") || rc=1
@@ -786,8 +938,8 @@ fi
 
 ensure_yaml_runtime
 
-# Materialize .github/* and tracked outside-.github action.{yml,yaml} from $tree
-# via a temporary index (immune to .gitattributes export-ignore).
+# Materialize raw blobs for .github/* and tracked action.{yml,yaml} from $tree
+# directly via git cat-file --batch (immune to .gitattributes export-ignore and ident).
 tree_files_out="$tmp_root/tree_files"
 git ls-tree -r --name-only -z "$tree" > "$tree_files_out"
 
@@ -795,6 +947,11 @@ stage_paths=()
 staged_ext_candidates=()
 while IFS= read -r -d '' f; do
   case "$f" in
+    .github/actions/*|.github/workflows/*)
+      stage_paths+=("$f") ;;
+    .github/action.yml|.github/action.yaml|.github/*/action.yml|.github/*/action.yaml)
+      stage_paths+=("$f")
+      staged_ext_candidates+=("$f") ;;
     .github/*)
       stage_paths+=("$f") ;;
     action.yml|action.yaml|*/action.yml|*/action.yaml)
@@ -806,10 +963,8 @@ done < "$tree_files_out"
 stage_dir="$tmp_root/stage"
 mkdir -p "$stage_dir/.git"
 if [[ ${#stage_paths[@]} -gt 0 ]]; then
-  stage_index="$tmp_root/index"
-  GIT_INDEX_FILE="$stage_index" git read-tree "$tree"
   printf '%s\0' "${stage_paths[@]}" > "$tmp_root/stage_paths"
-  GIT_INDEX_FILE="$stage_index" git checkout-index --stdin -z --prefix="$stage_dir/" < "$tmp_root/stage_paths"
+  run_yaml_helper materialize "$tree" "$stage_dir" "$tmp_root/stage_oids" < "$tmp_root/stage_paths"
 fi
 
 staged_ext_acts=()

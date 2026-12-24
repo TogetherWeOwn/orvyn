@@ -31,6 +31,7 @@ function initGitRepo(dir) {
   git(dir, ["init", "-q", "-b", "main"]);
   git(dir, ["config", "user.email", "test@example.com"]);
   git(dir, ["config", "user.name", "Test"]);
+  git(dir, ["config", "commit.gpgsign", "false"]);
 }
 
 function makeSyntheticRepo(files, { commit = true } = {}) {
@@ -743,10 +744,127 @@ jobs:
     git(dir, ["rm", "-q", ".github/actions/valid/action.yml"]);
     const delRelocated = runLint(dir, ["--staged"]);
     assert.notEqual(delRelocated.status, 0, "expected deleted relocated same-repo action to fail");
-    assert.match(`${delRelocated.stdout}${delRelocated.stderr}`, /missing local action/);
+    assert.match(
+      `${delRelocated.stdout}${delRelocated.stderr}`,
+      /missing local action "\.\/src\/\.github\/actions\/valid"/,
+    );
+
+    // Root checkout with another ref allows ./legacy-action; self checkout after foreign root catches ./missing.
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    const rootRefWf = `name: Root ref checkout
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  legacy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: v1
+      - uses: ./legacy-action
+`;
+    writeFileSync(join(dir, ".github/workflows/root-ref.yml"), rootRefWf, "utf8");
+    git(dir, ["add", ".github/workflows/root-ref.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.equal(
+        res.status,
+        0,
+        `expected root ref checkout to pass for ${JSON.stringify(args)}:\n${res.stdout}${res.stderr}`,
+      );
+    }
+
+    const resetRootWf = `name: Self checkout clears foreign root
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: owner/other
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./missing-after-self
+`;
+    writeFileSync(join(dir, ".github/workflows/reset-root.yml"), resetRootWf, "utf8");
+    git(dir, ["add", ".github/workflows/reset-root.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.notEqual(
+        res.status,
+        0,
+        `expected missing action after self checkout to fail for ${JSON.stringify(args)}`,
+      );
+      assert.match(`${res.stdout}${res.stderr}`, /missing local action "\.\/missing-after-self"/);
+    }
+
+    // Action manifest in another .github subdirectory (.github/tools/action.yml) is linted in staged and full modes.
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    rmSync(join(dir, ".github/workflows/root-ref.yml"), { force: true });
+    rmSync(join(dir, ".github/workflows/reset-root.yml"), { force: true });
+    const badGhToolAction = `name: Tool action inside .github
+description: Composite action outside .github/actions
+runs:
+  using: composite
+  steps:
+    - uses: ./missing-gh-tool-helper
+`;
+    mkdirSync(join(dir, ".github/tools"), { recursive: true });
+    writeFileSync(join(dir, ".github/tools/action.yml"), badGhToolAction, "utf8");
+    git(dir, ["add", ".github/tools/action.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.notEqual(
+        res.status,
+        0,
+        `expected .github/tools/action.yml missing helper to fail for ${JSON.stringify(args)}`,
+      );
+      assert.match(
+        `${res.stdout}${res.stderr}`,
+        /missing local action "\.\/missing-gh-tool-helper"/,
+      );
+    }
+
+    // Unstaged .gitattributes ident conversion must not corrupt raw staged workflow blobs.
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    rmSync(join(dir, ".github/tools"), { recursive: true, force: true });
+    const identWf = `name: $Id$
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+`;
+    writeFileSync(join(dir, ".github/workflows/ident.yml"), identWf, "utf8");
+    git(dir, ["add", ".github/workflows/ident.yml"]);
+    writeFileSync(
+      join(dir, ".gitattributes"),
+      ".github/workflows/complex.yml export-ignore\n.github/workflows/ident.yml ident\n",
+      "utf8",
+    );
+    const identRes = runLint(dir, ["--staged"]);
+    assert.equal(
+      identRes.status,
+      0,
+      `expected raw staged blob materialization to ignore unstaged ident attribute:\n${identRes.stdout}${identRes.stderr}`,
+    );
 
     // Apostrophe in one-line flow step { name: Don't, uses: ./x } still catches missing ./x.
     git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    rmSync(join(dir, ".github/workflows/ident.yml"), { force: true });
     const dontWf = `name: Apostrophe flow step
 on:
   pull_request:
