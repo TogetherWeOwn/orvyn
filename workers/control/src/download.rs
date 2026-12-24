@@ -940,22 +940,27 @@ impl ProviderConnections {
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
             .collect::<Vec<_>>();
         let reused_peak = Cell::new(0);
-        let stopped = Cell::new(false);
+        // The batch's answer once the check after a dead kept connection failed or found the job
+        // stopped. The other lanes then ask the provider for nothing more, but a login already
+        // under way ends, because its refusal still has to start a cooldown.
+        let ended = RefCell::new(None::<Result<Response>>);
+        let halted = || ended.borrow().is_some();
         let fetch = async {
             futures_util::future::try_join_all(charges.iter().enumerate().map(|(lane, charged)| {
                 let ids = &batch.ids[count * lane / lanes..count * (lane + 1) / lanes];
                 let limit = &limit;
                 let reused_peak = &reused_peak;
-                let (db, batch, stopped) = (&db, &batch, &stopped);
+                let (db, batch, ended, halted) = (&db, &batch, &ended, &halted);
                 async move {
                     let client = self.take_idle(server, keep, limit.maximum());
                     let reused = client.is_some();
                     if reused {
                         reused_peak.set(reused_peak.get().max(limit.occupancy()));
                     }
-                    let first =
-                        read_articles(server, ids, batch.stat, limit, charged, client, keep)
-                            .await?;
+                    let first = read_articles(
+                        server, ids, batch.stat, limit, charged, client, keep, halted,
+                    )
+                    .await?;
                     if reused
                         && first.envelope.batch.errors.len() == ids.len()
                         && matches!(
@@ -963,23 +968,33 @@ impl ProviderConnections {
                             Some(NntpError::Closed | NntpError::Io(_) | NntpError::Timeout)
                         )
                     {
-                        // The dead connection may have taken its whole timeout to fail.
-                        let mut expected = batch.snapshot.clone();
-                        let settings = config::ArticleSettings::for_batch(
-                            &self.env,
-                            db,
-                            &batch.job,
-                            &mut expected,
-                        );
-                        if settings.await?.is_none() {
-                            stopped.set(true);
-                            // A dead kept connection is no failure of the provider.
-                            return Ok(ReadBatch {
-                                failure: None,
-                                ..first
-                            });
+                        if !halted() {
+                            // The dead connection may have taken its whole timeout to fail.
+                            let mut expected = batch.snapshot.clone();
+                            let settings = config::ArticleSettings::for_batch(
+                                &self.env,
+                                db,
+                                &batch.job,
+                                &mut expected,
+                            )
+                            .await;
+                            let answer = match settings {
+                                Ok(Some(_)) if !halted() => {
+                                    return read_articles(
+                                        server, ids, batch.stat, limit, charged, None, keep, halted,
+                                    )
+                                    .await;
+                                }
+                                Ok(_) => job_stopped(),
+                                Err(err) => Err(err),
+                            };
+                            ended.borrow_mut().get_or_insert(answer);
                         }
-                        read_articles(server, ids, batch.stat, limit, charged, None, keep).await
+                        // A dead kept connection is no failure of the provider.
+                        Ok(ReadBatch {
+                            failure: None,
+                            ..first
+                        })
                     } else {
                         Ok(first)
                     }
@@ -1053,7 +1068,7 @@ impl ProviderConnections {
         }
         if batch.shard == 0 {
             let failure = failure.as_ref().map(FailureKind::from);
-            keys.record(&storage, &live.policy, failure, stopped.get())
+            keys.record(&storage, &live.policy, failure, halted())
                 .await?;
         } else if let Some(failure) = &failure {
             // The original object owns the cooldowns. It records the failure and the next
@@ -1070,8 +1085,8 @@ impl ProviderConnections {
                 observability::note("provider_failure_report_lost");
             }
         }
-        if stopped.get() {
-            return job_stopped();
+        if let Some(answer) = ended.into_inner() {
+            return answer;
         }
         if !idle.is_empty() {
             let mut scheduled = self.idle_alarm.lock().await;
@@ -1805,6 +1820,11 @@ impl Drop for InFlight {
     }
 }
 
+/// Reads `ids`, and asks for no more of them once the batch is `halted`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the connection, its limits and the batch's state are independent"
+)]
 async fn read_articles(
     server: &config::Server,
     ids: &[String],
@@ -1813,6 +1833,7 @@ async fn read_articles(
     charged: &Cell<crate::provider_usage::Transfer>,
     client: Option<Client>,
     keep: bool,
+    halted: &dyn Fn() -> bool,
 ) -> Result<ReadBatch> {
     let origin = server.origin().map_err(|e| error(e.to_string()))?;
     let route = server.route().map_err(|e| error(e.to_string()))?;
@@ -1846,6 +1867,9 @@ async fn read_articles(
             let mut requests = Vec::with_capacity(capacity);
             let mut replies = Vec::with_capacity(capacity);
             for (chunk, ids) in ids.chunks(depth).enumerate() {
+                if halted() {
+                    break;
+                }
                 let start = chunk * depth;
                 requests.clear();
                 requests.extend(ids.iter().map(|id| {
@@ -2168,7 +2192,8 @@ impl LaneProvider {
                 &self.connections,
                 &charged,
                 client,
-                true
+                true,
+                &|| false,
             )),
         )
         .await
