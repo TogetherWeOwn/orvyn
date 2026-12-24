@@ -5928,6 +5928,14 @@ async function damagedStartSmoke(bucket, published) {
   const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
   const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
   const scrambled = "0f3c5a7e9b1d2f4068a7c9e1b3d5f702";
+  // Files that end with PAR2 packets, but are not PAR2 volumes. The archive carries its own set.
+  // In `lostMain` only the packet that lists the files of that set is lost.
+  const backup = Buffer.concat([lone, index[1]]);
+  const lostBackup = { name: "backup.bin", sizes: [4_096, backup.length - 4_096], lost: 0 };
+  const packed = ["packed.7z", parts.get("<dictionary-7z>")[1]];
+  const bundle = Buffer.concat([packed[1], par2Index([packed], 4_096, true)]);
+  const mainAt = bundle.indexOf("PAR 2.0\0Main") - 48;
+  const lostMain = { name: "bundle.7z", sizes: [mainAt, 92, bundle.length - mainAt - 92], lost: 1 };
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
@@ -5965,9 +5973,18 @@ async function damagedStartSmoke(bucket, published) {
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
-    // The first recovery slice is lost too.
-    ["scrambled volume", [post(changed(film, 18_000), { name: copy }), parity()[0],
-      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], [...repaired, [copy, changed(film, 18_000)]]],
+    // Its first packet names the set, so the slices that arrived count.
+    ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
+    // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
+    ["scrambled volume with a lost start", [post(film), parity()[0],
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
+    ["whole files that end with PAR2 data", [post(film), ...parity(), post(backup, { name: "backup.bin" }), post(bundle, { name: "bundle.7z" })],
+      [...repaired, ["backup.bin", backup], ["bundle.7z", bundle]]],
+    ["incomplete file that ends with PAR2 data", [post(film), ...parity(), post(backup, lostBackup)], null],
+    ["incomplete file that ends with PAR2 data and has a checksum",
+      [post(film), ...parity(), post(backup, { ...lostBackup, whole: backup })], null],
+    ["incomplete archive that ends with PAR2 data", [post(film), ...parity(), post(bundle, { ...lostMain, whole: bundle })], null],
     ["two versions", [post(versions[1][1]), post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }),
       post(par2Index([versions[1]]), { name: "last.par2" })], versions],
     ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0, whole: lone })], null],
@@ -5982,7 +5999,9 @@ async function damagedStartSmoke(bucket, published) {
     ["incomplete look-alike with the same start", [post(tail, { ...lostTail, whole: tail }), ...parity()], null],
     // Without the poster's checksum, the film and the look-alikes cannot be told apart.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
+    // These two posts differ at byte 18,000 only. That byte is lost, so the same bytes arrive.
     ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
+    ["look-alike with a different lost article", [post(changed(film, 18_000), lostTail), ...parity()], null],
     ["lost checksum", [post(note[1], { sizes: [2_000, 4_000], lost: 1, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
   ]) {
