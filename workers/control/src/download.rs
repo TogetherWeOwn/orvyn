@@ -400,8 +400,11 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
     let bytes = bounded(request.stream()?, MAX_METADATA).await?;
     let batch = parse_batch(&bytes)?;
     let db = Db::new(env)?;
-    let settings =
-        config::ArticleSettings::snapshot(env, &db, &batch.job, batch.snapshot.as_deref()).await?;
+    let Some(settings) =
+        config::ArticleSettings::for_route(env, &db, &batch.job, batch.snapshot.as_deref()).await?
+    else {
+        return job_stopped();
+    };
     let server = provider(&settings, batch.server)?;
     provider_batch(
         env,
@@ -411,6 +414,11 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         batch.shard,
     )
     .await
+}
+
+/// A lane takes this as an error it may try again, not as an article its provider lacks.
+fn job_stopped() -> Result<Response> {
+    Response::error("Job stopped or has new settings", 409)
 }
 
 async fn decode_batch(
@@ -737,13 +745,15 @@ impl ProviderConnections {
             (batch.shard, batch.shards) = (0, 0);
         }
         let db = Db::new(&self.env)?;
-        let (snapshot, current) = config::ArticleSettings::for_batch(
+        let settings = config::ArticleSettings::for_batch(
             &self.env,
             &db,
             &batch.job,
             batch.snapshot.as_deref(),
-        )
-        .await?;
+        );
+        let Some((snapshot, current)) = settings.await? else {
+            return job_stopped();
+        };
         let server = provider(&snapshot, batch.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let saved = current.saved_server(server);
@@ -853,7 +863,16 @@ impl ProviderConnections {
         };
         let reservation = InFlight::new(self.in_flight.clone(), count);
         let fresh = if waited {
-            Some(config::ArticleSettings::current(&self.env, &db).await?)
+            let settings = config::ArticleSettings::for_batch(
+                &self.env,
+                &db,
+                &batch.job,
+                batch.snapshot.as_deref(),
+            );
+            let Some((_, fresh)) = settings.await? else {
+                return job_stopped();
+            };
+            Some(fresh)
         } else {
             None
         };
@@ -1318,13 +1337,15 @@ impl ProviderConnections {
             return Err(error("invalid provider lease"));
         }
         let db = Db::new(&self.env)?;
-        let (snapshot, current) = config::ArticleSettings::for_batch(
+        let settings = config::ArticleSettings::for_batch(
             &self.env,
             &db,
             &request.job,
             request.snapshot.as_deref(),
-        )
-        .await?;
+        );
+        let Some((snapshot, current)) = settings.await? else {
+            return job_stopped();
+        };
         let server =
             provider(&snapshot, request.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();

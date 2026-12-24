@@ -1386,56 +1386,55 @@ impl ArticleSettings {
         cached(&DECODED_ARTICLES, env, "live", sealed_current(db).await?)
     }
 
+    /// The settings `id` downloads with and the live ones, or `None` when a batch must not be
+    /// read: its job stopped, or got other settings than the `expected` ones.
     pub async fn for_batch(
         env: &Env,
         db: &Db,
         id: &str,
         expected: Option<&str>,
-    ) -> Result<(std::rc::Rc<Self>, std::rc::Rc<Self>)> {
-        let scope = format!("job:{id}");
-        if let Some(snapshot) =
-            expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
-        {
-            return Ok((snapshot, Self::current(env, db).await?));
-        }
-
+    ) -> Result<Option<(std::rc::Rc<Self>, std::rc::Rc<Self>)>> {
         #[derive(Deserialize)]
         struct BatchSettings {
-            snapshot: Option<String>,
+            snapshot: String,
             live: Option<String>,
         }
-        let row: BatchSettings = db
+        let row: Option<BatchSettings> = db
             .sql(
                 "SELECT snapshot, (SELECT sealed FROM configuration WHERE id = 1) AS live
-                 FROM jobs WHERE id = ?",
+                 FROM jobs WHERE id = ? AND running = 1 AND cleanup = 0
+                   AND state <> 'cancelling' AND snapshot IS NOT NULL",
                 &[id.into()],
             )?
             .first(None)
-            .await?
-            .ok_or_else(|| error("job has no active configuration"))?;
-        let snapshot = cached(&DECODED_ARTICLES, env, &scope, row.snapshot)?;
+            .await?;
+        let Some(row) =
+            row.filter(|row| expected.is_none_or(|expected| expected == digest(&row.snapshot)))
+        else {
+            return Ok(None);
+        };
+        let scope = format!("job:{id}");
+        let snapshot = cached(&DECODED_ARTICLES, env, &scope, Some(row.snapshot))?;
         let current = cached(&DECODED_ARTICLES, env, "live", row.live)?;
-        Ok((snapshot, current))
+        Ok(Some((snapshot, current)))
     }
 
-    pub async fn snapshot(
+    /// The settings that name a batch's provider object. A cached copy is enough, because the
+    /// object checks the job again with `for_batch` before it reads anything.
+    pub async fn for_route(
         env: &Env,
         db: &Db,
         id: &str,
         expected: Option<&str>,
-    ) -> Result<std::rc::Rc<Self>> {
+    ) -> Result<Option<std::rc::Rc<Self>>> {
         let scope = format!("job:{id}");
         if let Some(settings) =
             expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
         {
-            return Ok(settings);
+            return Ok(Some(settings));
         }
-        cached(
-            &DECODED_ARTICLES,
-            env,
-            &scope,
-            sealed_snapshot(db, id).await?,
-        )
+        let settings = Self::for_batch(env, db, id, expected).await?;
+        Ok(settings.map(|(snapshot, _)| snapshot))
     }
 
     pub fn saved_server(&self, server: &Server) -> Option<&Server> {
