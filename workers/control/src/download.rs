@@ -831,14 +831,19 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
+        // Set by every delay in which the job can stop or get other settings.
         let mut waited = false;
         let (mut limit, mut promise) = loop {
             if batch.shard != 0 {
-                if let Err(status) = self.renew_lease(&batch, server, cap_connections).await {
-                    self.close_idle(server);
-                    return Response::error("Provider is busy", status);
+                match self.renew_lease(&batch, server, cap_connections).await {
+                    Ok(asked) => waited |= asked,
+                    Err(status) => {
+                        self.close_idle(server);
+                        return Response::error("Provider is busy", status);
+                    }
                 }
             } else if self.leases.borrow().total() != 0 {
+                waited = true;
                 self.reclaim(server).await?;
             }
             let picked = pick(cap_connections);
@@ -922,11 +927,13 @@ impl ProviderConnections {
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
             .collect::<Vec<_>>();
         let reused_peak = Cell::new(0);
+        let stopped = Cell::new(false);
         let fetch = async {
             futures_util::future::try_join_all(charges.iter().enumerate().map(|(lane, charged)| {
                 let ids = &batch.ids[count * lane / lanes..count * (lane + 1) / lanes];
                 let limit = &limit;
                 let reused_peak = &reused_peak;
+                let (db, batch, stopped) = (&db, &batch, &stopped);
                 async move {
                     let client = self.take_idle(server, keep, limit.maximum());
                     let reused = client.is_some();
@@ -943,6 +950,18 @@ impl ProviderConnections {
                             Some(NntpError::Closed | NntpError::Io(_) | NntpError::Timeout)
                         )
                     {
+                        // The dead connection may have taken its whole timeout to fail.
+                        let mut expected = batch.snapshot.clone();
+                        let settings = config::ArticleSettings::for_batch(
+                            &self.env,
+                            db,
+                            &batch.job,
+                            &mut expected,
+                        );
+                        if settings.await?.is_none() {
+                            stopped.set(true);
+                            return Ok(first);
+                        }
                         read_articles(server, ids, batch.stat, limit, charged, None, keep).await
                     } else {
                         Ok(first)
@@ -983,6 +1002,9 @@ impl ProviderConnections {
             return Response::error("Provider sessions were disconnected", 409);
         };
         let results = result?;
+        if stopped.get() {
+            return job_stopped();
+        }
         self.record_connection_peak(&batch, cap, limit.peak().max(reused_peak.get()));
         if results
             .iter()
@@ -1258,19 +1280,21 @@ impl ProviderConnections {
         })
     }
 
-    /// Asks the original object for this object's connections, unless it did so just now. The
-    /// error is the status to answer the batch with, which is 404 when the original object runs
-    /// a version without leases.
+    /// Asks the original object for this object's connections, unless it did so just now, and
+    /// returns whether it asked. The error is the status to answer the batch with, which is 404
+    /// when the original object runs a version without leases.
     async fn renew_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
         cap: u8,
-    ) -> std::result::Result<(), u16> {
+    ) -> std::result::Result<bool, u16> {
+        let mut asked = false;
         while self.held.get().1 <= worker::Date::now().as_millis() {
             self.ask_lease(batch, server, cap, None).await?;
+            asked = true;
         }
-        Ok(())
+        Ok(asked)
     }
 
     async fn ask_lease(

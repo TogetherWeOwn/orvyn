@@ -1422,8 +1422,8 @@ impl ArticleSettings {
         Ok(Some((snapshot, current)))
     }
 
-    /// The settings that name a batch's provider object. A cached copy is enough, because the
-    /// object checks the job again with `for_batch` before it reads anything.
+    /// The settings that name a batch's provider object. A cached copy is returned without a
+    /// look at the job, which that object checks with `for_batch` before it reads anything.
     pub async fn for_route(
         env: &Env,
         db: &Db,
