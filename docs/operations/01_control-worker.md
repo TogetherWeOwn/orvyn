@@ -135,6 +135,8 @@ python3 ops/prodproof/prodproof.py compare before/receipt.json after/receipt.jso
 
 The grouped fetch proof can set `PROVIDER_LANE_SOCKET=1`, `PROVIDER_SHARD_ZONE=<label>.<zone>` and `DOWNLOAD_LANES=4` on Control. Run it only within the acceptance harness's exclusive proof window, with the temporary proof host as the only enabled provider, and keep the fixture provider and the lane count fixed while it runs.
 
+`queue_control.dispatch_tag` makes a dispatch window exclusive. It is `NULL` by default, and the harness does not set it yet. While it holds a tag, only jobs named `<tag>-…` start, and every other job waits, including Force jobs. The tag does not expire, resuming the queue does not clear it, and jobs that are already running continue. Pause the queue and set the tag before you change providers. Restore the settings, clear the tag, then resume the queue, because the resume is what wakes the coordinator.
+
 With `--transport socks5`, the relay port is open to any source and the per-run relay password travels before TLS, so an on-path observer can reuse it during the run; that reaches only the fixture origin, which needs its own NNTP login. Sustained scanning can fill the relay's session slots, and the receipt counts the rejected connections.
 
 ## Failure alerts
