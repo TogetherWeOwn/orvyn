@@ -119,7 +119,7 @@ run_linters() {
   zm_bin=$(resolve_zizmor)
 
   local al_args=(-shellcheck= -pyflakes= -ignore 'unexpected key "queue" for "concurrency" section')
-  local zm_args=(--offline --no-progress)
+  local zm_args=(--offline --no-progress --strict-collection)
   if [[ -f "$workdir/.github/zizmor.yml" ]]; then
     zm_args+=(--config .github/zizmor.yml)
   fi
@@ -130,7 +130,9 @@ run_linters() {
     wf_all=("$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml)
     shopt -u nullglob
     local rel_wf=()
-    for f in "${wf_all[@]}"; do rel_wf+=("${f#"$workdir"/}"); done
+    if [[ ${#wf_all[@]} -gt 0 ]]; then
+      for f in "${wf_all[@]}"; do rel_wf+=("${f#"$workdir"/}"); done
+    fi
     if [[ ${#rel_wf[@]} -gt 0 ]]; then
       (cd "$workdir" && "$al_bin" "${al_args[@]}" "${rel_wf[@]}") || rc=1
     fi
@@ -159,7 +161,9 @@ run_linters() {
     wf_all=("$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml)
     shopt -u nullglob
     wf_files=()
-    for f in "${wf_all[@]}"; do wf_files+=("${f#"$workdir"/}"); done
+    if [[ ${#wf_all[@]} -gt 0 ]]; then
+      for f in "${wf_all[@]}"; do wf_files+=("${f#"$workdir"/}"); done
+    fi
   fi
   if [[ ${#wf_files[@]} -gt 0 ]]; then
     (cd "$workdir" && "$al_bin" "${al_args[@]}" "${wf_files[@]}") || rc=1
@@ -177,13 +181,23 @@ if [[ $staged -eq 0 ]]; then
   exit $?
 fi
 
-mapfile -d '' -t changed < <(git diff --cached --name-only --diff-filter=ACMR -z -- \
+changed=()
+while IFS= read -r -d '' f; do
+  changed+=("$f")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- \
   '.github/workflows' '.github/actions' \
   '.github/dependabot.yml' '.github/dependabot.yaml' \
   '.github/actionlint.yaml' '.github/actionlint.yml' \
   '.github/zizmor.yml' '.github/zizmor.yaml')
 
-if [[ ${#changed[@]} -eq 0 ]]; then
+deleted_configs=()
+while IFS= read -r -d '' f; do
+  deleted_configs+=("$f")
+done < <(git diff --cached --name-only --diff-filter=D -z -- \
+  '.github/actionlint.yaml' '.github/actionlint.yml' \
+  '.github/zizmor.yml' '.github/zizmor.yaml')
+
+if [[ ${#changed[@]} -eq 0 && ${#deleted_configs[@]} -eq 0 ]]; then
   exit 0
 fi
 
@@ -191,23 +205,35 @@ wf_files=()
 zm_files=()
 al_all=0
 zm_all=0
-for f in "${changed[@]}"; do
-  case "$f" in
-    .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
-    .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
-    .github/workflows/*.yml|.github/workflows/*.yaml) wf_files+=("$f"); zm_files+=("$f") ;;
-    .github/actions/*/action.yml|.github/actions/*/action.yaml|.github/dependabot.yml|.github/dependabot.yaml) zm_files+=("$f") ;;
-  esac
-done
+if [[ ${#deleted_configs[@]} -gt 0 ]]; then
+  for f in "${deleted_configs[@]}"; do
+    case "$f" in
+      .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
+      .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
+    esac
+  done
+fi
+if [[ ${#changed[@]} -gt 0 ]]; then
+  for f in "${changed[@]}"; do
+    case "$f" in
+      .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
+      .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
+      .github/workflows/*.yml|.github/workflows/*.yaml) wf_files+=("$f"); zm_files+=("$f") ;;
+      .github/actions/*/action.yml|.github/actions/*/action.yaml) al_all=1; zm_files+=("$f") ;;
+      .github/dependabot.yml|.github/dependabot.yaml) zm_files+=("$f") ;;
+    esac
+  done
+fi
 
 if [[ $al_all -eq 0 && $zm_all -eq 0 && ${#wf_files[@]} -eq 0 && ${#zm_files[@]} -eq 0 ]]; then
   exit 0
 fi
 
 [[ -n "$tree" ]] || tree=$(git write-tree)
+git cat-file -e "$tree:.github" 2>/dev/null || exit 0
 stage_dir=$(mktemp -d)
 trap 'rm -rf "$stage_dir"' EXIT
 mkdir -p "$stage_dir/.git"
 git archive "$tree" .github | tar -xf - -C "$stage_dir"
 
-run_linters "$stage_dir" subset "$al_all" "$zm_all" "${wf_files[@]}" -- "${zm_files[@]}"
+run_linters "$stage_dir" subset "$al_all" "$zm_all" ${wf_files[@]+"${wf_files[@]}"} -- ${zm_files[@]+"${zm_files[@]}"}
