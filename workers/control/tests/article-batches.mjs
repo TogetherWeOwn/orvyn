@@ -59,7 +59,8 @@ export async function assertArticleBatches(wrangler) {
   const asked = [];
   const held = Promise.withResolvers();
   const holds = new Map([["<held>", held]]);
-  let onForward;
+  const logins = [];
+  const on = {};
   const mf = new Miniflare(convertV4MiniflareOptions({
     handleStructuredLogs() {},
     workers: [{
@@ -68,13 +69,16 @@ export async function assertArticleBatches(wrangler) {
       d1Databases: { DB: "article-batches" },
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
       async outboundService(request) {
-        if (new URL(request.url).hostname === "forwarded.example.net") {
-          await onForward();
+        const event = new URL(request.url).hostname.split(".")[0];
+        const { hostname, user, id } = await request.json();
+        if (event === "login") logins.push(`${user}@${hostname}`);
+        if (event !== "news") {
+          await on[event]?.(hostname);
           return new Response(null, { status: 204 });
         }
-        const { hostname, user, id } = await request.json();
         asked.push(`${user}@${hostname} ${id}`);
         await holds.get(id)?.promise;
+        if (await on.body?.(id)) return new Response(null, { status: 204 });
         const body = Buffer.from("abc");
         const crc = crc32(body).toString(16).padStart(8, "0");
         const data = Buffer.from(body.map((byte) => byte + 42)).toString("latin1");
@@ -246,13 +250,85 @@ export async function assertArticleBatches(wrangler) {
       const before = seal({ servers: [server(host, "before", 1)] });
       const after = seal({ servers: [server(host, "after", 1)] });
       await run("a", before);
-      onForward = () => {};
+      on.forwarded = undefined;
       await check(`${route}, forwarded batch`, send(route, "a", undefined, { ids: [`<forwarded-first-${route}>`], host }),
         { status: 200, read: 1, asked: [`before@${host}`] });
-      onForward = () => restart(after);
+      on.forwarded = () => restart(after);
       await check(`${route}, forwarded batch whose settings were replaced`,
         send(route, "a", undefined, { ids: [id], host }), refused);
     }
+
+    on.forwarded = undefined;
+
+    // A batch that finds connections free only after a request to another provider object:
+    // - reclaim: the original object takes back a lane object's lease, which closes its sockets;
+    // - lease: a lane object's lease waits until the original object closed its own sockets;
+    // - granted: the job changes after the lease was granted, before the lane object has it;
+    // - reused: the kept connection it reads on is dead, so it logs in again.
+    // The job changes while that is under way.
+    const delay = async (path, change, tagged) => {
+      const name = `${path}-${change}${tagged ? "-tagged" : ""}`;
+      const host = `closing-${name}.example.net`;
+      const kept = change === "same" || change === "running";
+      const provider = (hostname, user) =>
+        seal({ servers: [{ ...server(hostname, user), policy: { reuse_connections: true } }] });
+      const before = provider(host, "before");
+      const laterHost = change === "host" ? `later-${host}` : host;
+      const after = kept ? before : provider(laterHost, "after");
+      await run("a", before);
+      await restart(before);
+      const primes = { reclaim: "lane", lease: "original", reused: "original" };
+      if (primes[path]) {
+        const ids = Array.from({ length: path === "reused" ? 1 : 4 }, (_, i) => `<prime-${name}-${i}>`);
+        const { status, read: count } = await send(primes[path], "a", before, { ids, host, lanes: 1 });
+        await check(`${name}, batch that leaves connections`, [status, count], [200, ids.length]);
+      }
+      const late = `<late-${name}>`;
+      const events = [];
+      let changed;
+      const swap = () => changed ??= (async () => {
+        events.push("under way");
+        if (change === "cleared") await stop("a", stopped["finished and cleaned up"]);
+        else if (change !== "running") await restart(after);
+        events.push("changed");
+      })();
+      if (path === "granted") on.leased = swap;
+      else if (path === "reused") on.body = async (id) => id === late && !changed && (await swap(), true);
+      else on.closing = (hostname) => hostname === host && swap();
+      const from = logins.length;
+      const route = path === "lease" || path === "granted" ? "lane" : "original";
+      const { status } = await send(route, "a", tagged && before, { ids: [late], host });
+      events.push("answered");
+      delete on.leased;
+      delete on.body;
+      delete on.closing;
+      await check(`${name}, order`, events, ["under way", "changed", "answered"]);
+      const login = `before@${host}`;
+      const already = path === "reused" ? [login] : [];
+      await check(`${name}, status, articles and logins`, [status, read(late), logins.slice(from)],
+        kept ? [200, [...already, login], [login]] : [409, already, []]);
+      if (change !== "login" || !tagged) return;
+      let next;
+      await until(async () => (next = await send(route, "a", after, { host })).status !== 429,
+        `${name}: the new settings are read`);
+      await check(`${name}, new settings`, next, { status: 200, read: 1, asked: [`after@${host}`] });
+    };
+    for (const path of ["reclaim", "lease", "granted", "reused"]) {
+      for (const change of ["cleared", "login", "host", "same", "running"]) {
+        for (const tagged of [true, false]) await delay(path, change, tagged);
+      }
+    }
+
+    // A lane object that still holds its lease asks only for the job. Leases last a second, so
+    // some of these batches renew theirs.
+    await run("a", first);
+    const queries = [];
+    for (let i = 0; i < 5; i += 1) {
+      await used();
+      await check("lane, warm batch", send("lane", "a", first), served("first"));
+      queries.push((await used()).queries);
+    }
+    await check("lane, settings queries of a batch with a held lease", Math.min(...queries), 1);
 
     assert.deepEqual(wrong, [], `article batches\n${wrong.join("\n")}`);
     process.stdout.write(`Article batches follow their job: ${sent} batches, ${asked.length} articles read\n`);

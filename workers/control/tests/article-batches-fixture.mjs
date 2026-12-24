@@ -35,6 +35,9 @@ function observed(env) {
   });
 }
 
+const tell = (event, detail) =>
+  fetch(`https://${event}.example.net/`, { method: "POST", body: JSON.stringify(detail) });
+
 /// Stands in for "cloudflare:sockets". The test answers each BODY command.
 export function connect({ hostname }) {
   const { readable, writable } = new IdentityTransformStream();
@@ -48,6 +51,7 @@ export function connect({ hostname }) {
   const answer = async (line) => {
     if (line.startsWith("AUTHINFO USER ")) {
       user = line.slice(14);
+      await tell("login", { hostname, user });
       return say("381 more");
     }
     if (line.startsWith("AUTHINFO PASS ")) return say("281 ok");
@@ -55,12 +59,14 @@ export function connect({ hostname }) {
       const reply = await fetch("https://news.example.net/", {
         method: "POST", body: JSON.stringify({ hostname, user, id: line.slice(5) }),
       });
+      if (reply.status === 204) return wire.close();
       return wire.write(new Uint8Array(await reply.arrayBuffer()));
     }
     return say(line === "QUIT" ? "205 bye" : "200 ok");
   };
   let answers = say("200 ready").catch(() => {});
   const close = async () => {
+    if (hostname.startsWith("closing-")) await tell("closing", { hostname });
     await wire.close().catch(() => {});
     closed.resolve();
   };
@@ -90,10 +96,13 @@ export class ProviderConnections extends DurableObject {
 
   async fetch(request) {
     // Lets the test change the job between the batch's route and its provider object.
-    if (new URL(request.url).pathname === "/original" && (await request.clone().text()).includes("<forwarded")) {
-      await fetch("https://forwarded.example.net/", { method: "POST" });
+    const { pathname } = new URL(request.url);
+    if (pathname === "/original" && (await request.clone().text()).includes("<forwarded")) {
+      await tell("forwarded", {});
     }
-    return this.provider.fetch(request);
+    const response = await this.provider.fetch(request);
+    if (pathname === "/lease") await tell("leased", {});
+    return response;
   }
 
   alarm() {
