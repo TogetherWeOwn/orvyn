@@ -20,7 +20,7 @@ import origin
 JOB = re.compile(r"job-[A-Za-z0-9_-]{22}")
 TAG = re.compile(r"proof-[0-9a-f]{8}")
 TERMINAL = {"completed", "failed", "deleted"}
-JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_objects")
+JOURNALS = ("staging_uploads", "folder_objects", "final_uploads", "final_objects", "completed_objects")
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2

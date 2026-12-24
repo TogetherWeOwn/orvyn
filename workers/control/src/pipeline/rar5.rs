@@ -21,9 +21,7 @@ use super::{
     direct, manifest_key, normalize_archive_outputs, step, storage_error, Archive, Artifact, Phase,
     Pipeline, WorkflowStep, MAX_MANIFEST,
 };
-use crate::{
-    config, coordinator::REMOVED, db::FinalJournal, error, output, window::CheckpointPool,
-};
+use crate::{config, db::FinalJournal, error, output, window::CheckpointPool};
 
 const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
@@ -293,34 +291,14 @@ impl Pipeline {
     pub(super) async fn abandon_rar5_overlap(&self, scope: &str) -> Result<()> {
         self.phase("Direct Unpack", async |context| {
             let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
-            if let Some(catalog) = catalog {
-                // A failed RPC can leave a slice running. Drain it before reading the
-                // upload journal so it cannot reserve a new upload during abandonment.
+            if catalog.is_some() {
+                // A failed RPC can leave a slice running. Drain it first, so it cannot reserve a new
+                // upload during abandonment.
                 cleanup_rar5_dictionary(
                     &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
                 ).await?;
-                let destination = catalog.destination.ok_or_else(|| error("missing RAR5 overlap destination"))?;
-                let key = destination.key;
-                let db = context.db;
-                let upload: Option<String> = db
-                    .sql(
-                        "SELECT upload_id FROM final_uploads WHERE job_id = ?1 AND object_key = ?2",
-                        &[context.id.into(), key.as_str().into()],
-                    )?
-                    .first(Some("upload_id"))
-                    .await?;
-                if let Some(upload) = upload {
-                    R2Store(self.env.bucket("COMPLETED")?)
-                        .abort(&key, &upload)
-                        .await
-                        .map_err(storage_error)?;
-                }
-                db.sql(
-                    "UPDATE final_objects SET folder_number = ?3 WHERE job_id = ?1 AND object_key = ?2",
-                    &[context.id.into(), key.into(), REMOVED.into()],
-                )?
-                .run()
-                .await?;
+                // The unfinished file goes with the folder.
+                context.db.leave_folder(context.id, context.job.folder_number).await?;
             }
             context.db.sql(
                 "DELETE FROM staging_uploads WHERE job_id = ?1 AND object_key = '_staging/' || ?1 || ?2",
@@ -453,26 +431,26 @@ impl Pipeline {
             if !state.finished {
                 return Err(error("RAR5 extraction is incomplete"));
             }
-            let number = context.job.folder_number;
-            let folder = context.db.sql(
-                "UPDATE jobs SET folder = ?1 WHERE id = ?2 AND folder_number = ?3",
-                &[
-                    destination.root.as_str().into(),
-                    context.id.into(),
-                    number.into(),
-                ],
-            )?;
-            // The object that extracted the file for this attempt can run an older version, which
-            // does not record the folder's number.
-            let file = context.db.sql(
-                "UPDATE final_objects SET folder_number = ?1 WHERE job_id = ?2 AND object_key = ?3",
-                &[
-                    number.into(),
-                    context.id.into(),
-                    destination.key.as_str().into(),
-                ],
-            )?;
-            context.db.0.batch(vec![folder, file]).await?;
+            let folder: Option<String> = context
+                .db
+                .sql(
+                    "UPDATE jobs SET folder = ?1 WHERE id = ?2 AND folder_number = ?3 AND EXISTS (
+                     SELECT 1 FROM folder_objects WHERE job_id = ?2 AND object_key = ?4)
+                 RETURNING folder",
+                    &[
+                        destination.root.as_str().into(),
+                        context.id.into(),
+                        context.job.folder_number.into(),
+                        destination.key.as_str().into(),
+                    ],
+                )?
+                .first(Some("folder"))
+                .await?;
+            // The object that extracted the file can run an older version. That one records the file
+            // where an older cleanup can still find it.
+            if folder.is_none() {
+                return Err(error(crate::runtime::FOREIGN_STEP));
+            }
             let store = R2Store(context.env.bucket("COMPLETED")?);
             complete_member(
                 &store,

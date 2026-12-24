@@ -6501,7 +6501,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       return 500;
     }
     if (!uploadId || !objectKey.endsWith("/pending.txt")) return null;
-    pendingJournaled.push(await db.prepare("SELECT upload_id FROM final_uploads WHERE object_key = ?")
+    pendingJournaled.push(await db.prepare("SELECT upload_id FROM folder_objects WHERE object_key = ?")
       .bind(objectKey).first("upload_id"));
     return 500;
   };
@@ -7044,7 +7044,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const interruptedPublish = await add("Interrupt publish", ["filter-plain"], 0);
   try {
     await until(() => releaseInterruptedPublish);
-    assert.equal(await db.prepare("SELECT upload_id FROM final_uploads WHERE job_id = ?")
+    assert.equal(await db.prepare("SELECT upload_id FROM folder_objects WHERE job_id = ?")
       .bind(interruptedPublish).first("upload_id"), "fixture");
     assert.ok([...uploads.keys()].some((path) => path.includes(interruptedPublish)));
     const { PIPELINE } = await mf.getBindings("control");
@@ -7052,7 +7052,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     assert.equal((await finished(interruptedPublish)).status, "Failed");
     assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(interruptedPublish)));
     assert.equal((await staging.list({ prefix: `_staging/${interruptedPublish}-` })).objects.length, 0);
-    for (const table of ["staging_uploads", "final_objects", "final_uploads"]) {
+    for (const table of ["staging_uploads", "folder_objects", "final_objects", "final_uploads"]) {
       assert.equal(await db.prepare(`SELECT count(*) AS count FROM ${table} WHERE job_id = ?`)
         .bind(interruptedPublish).first("count"), 0);
     }

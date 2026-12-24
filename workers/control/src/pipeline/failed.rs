@@ -107,14 +107,7 @@ impl Pipeline {
                     .await
                     .map_err(storage_error)?;
                 crate::meter::output(file.bytes);
-                context
-                    .db
-                    .sql(
-                        "DELETE FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                        &[context.id.into(), key.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
+                context.db.set_upload(context.id, &key, None).await?;
                 published = true;
             }
             Ok(published)

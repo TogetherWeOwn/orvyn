@@ -841,14 +841,42 @@ impl Db {
         Ok(())
     }
 
+    /// Moves the job to its next folder, because a write that is still on its way to this one must not
+    /// reach the files that replace it. The files in this one are then removed.
+    pub async fn leave_folder(&self, id: &str, number: u32) -> Result<()> {
+        self.sql(
+            "UPDATE jobs SET folder = NULL, folder_number = folder_number + 1, output_prefix = NULL
+             WHERE id = ? AND folder_number = ?",
+            &[id.into(), number.into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    /// Returns false once the job has left the folder that has the file.
+    pub async fn set_upload(&self, id: &str, key: &str, upload_id: Option<&str>) -> Result<bool> {
+        let result = self
+            .sql(
+                "UPDATE folder_objects SET upload_id = ?3 WHERE job_id = ?1 AND object_key = ?2",
+                &[
+                    id.into(),
+                    key.into(),
+                    upload_id.map_or(JsValue::NULL, Into::into),
+                ],
+            )?
+            .run()
+            .await?;
+        Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+    }
+
     /// Ends the publication, and says whether the job left files outside its folder. An older version
     /// now has every result that it needs, so it no longer has to be stopped.
     pub async fn end_publication(&self, id: &str) -> Result<bool> {
         let others: Option<u8> = self
             .sql(
-                "UPDATE jobs SET output_prefix = NULL WHERE id = ?1 RETURNING EXISTS (
-                     SELECT 1 FROM final_objects WHERE job_id = ?1
-                     AND final_objects.folder_number IS NOT jobs.folder_number) AS others",
+                "UPDATE jobs SET output_prefix = NULL WHERE id = ?1
+                 RETURNING EXISTS (SELECT 1 FROM final_objects WHERE job_id = ?1) AS others",
                 &[id.into()],
             )?
             .first(Some("others"))
@@ -1432,6 +1460,8 @@ impl CleanupJournal for Journal<'_> {
     }
 }
 
+const FOLDER_CLOSED: &str = "the job no longer publishes to this folder";
+
 pub struct FinalJournal<'a> {
     pub db: &'a Db,
     pub job: &'a Job,
@@ -1441,50 +1471,43 @@ impl PublicationJournal for FinalJournal<'_> {
     async fn reserve(&self, key: &str) -> nzb_storage::Result<Option<String>> {
         #[derive(Deserialize)]
         struct Previous {
-            upload_id: String,
+            upload_id: Option<String>,
         }
-        let id = self.job.id.as_str();
-        let reserve = self
+        // No row means that the job has left the folder or that its run is over. The files have moved
+        // on by then, so nothing would find one that is added now.
+        let previous: Option<Previous> = self
             .db
             .sql(
-                "INSERT INTO final_objects (job_id, object_key, folder_number) VALUES (?, ?, ?)
-                 ON CONFLICT (job_id, object_key) DO UPDATE SET folder_number = excluded.folder_number",
-                &[id.into(), key.into(), self.job.folder_number.into()],
+                "INSERT INTO folder_objects (job_id, object_key)
+                 SELECT id, ?2 FROM jobs
+                 WHERE id = ?1 AND folder_number = ?3 AND running = 1 AND cleanup = 0
+                 ON CONFLICT (job_id, object_key) DO UPDATE SET upload_id = upload_id
+                 RETURNING upload_id",
+                &[
+                    self.job.id.as_str().into(),
+                    key.into(),
+                    self.job.folder_number.into(),
+                ],
             )
-            .map_err(journal_error)?;
-        let read = self
-            .db
-            .sql(
-                "SELECT upload_id FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                &[id.into(), key.into()],
-            )
-            .map_err(journal_error)?;
-        let results = self
-            .db
-            .0
-            .batch(vec![reserve, read])
+            .map_err(journal_error)?
+            .first(None)
             .await
             .map_err(journal_error)?;
-        let [_, previous] = <[_; 2]>::try_from(results)
-            .map_err(|_| journal_error(crate::error("missing publication journal result")))?;
-        Ok(previous
-            .results::<Previous>()
-            .map_err(journal_error)?
-            .pop()
-            .map(|row| row.upload_id))
+        previous
+            .map(|row| row.upload_id)
+            .ok_or_else(|| journal_error(crate::error(FOLDER_CLOSED)))
     }
 
     async fn record_upload(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {
-        self.db
-            .sql(
-                "INSERT INTO final_uploads (job_id, object_key, upload_id) VALUES (?, ?, ?)
-                 ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = excluded.upload_id",
-                &[self.job.id.as_str().into(), key.into(), upload_id.into()],
-            )
-            .map_err(journal_error)?
-            .run()
+        let recorded = self
+            .db
+            .set_upload(&self.job.id, key, Some(upload_id))
             .await
             .map_err(journal_error)?;
-        Ok(())
+        if recorded {
+            Ok(())
+        } else {
+            Err(journal_error(crate::error(FOLDER_CLOSED)))
+        }
     }
 }

@@ -2142,22 +2142,16 @@ impl Pipeline {
     async fn withdraw_published(&self, round: usize) -> Result<Option<bool>> {
         self.phase(WITHDRAW_PHASE, async |context| {
             if round == 0 {
-                // A late write of the withdrawn files must not reach the files that replace them.
                 context
                     .db
-                    .sql(
-                        "UPDATE jobs SET folder = NULL, folder_number = folder_number + 1,
-                             output_prefix = NULL WHERE id = ? AND folder_number = ?",
-                        &[self.id.as_str().into(), context.job.folder_number.into()],
-                    )?
-                    .run()
+                    .leave_folder(context.id, context.job.folder_number)
                     .await?;
             }
             for _ in 0..WITHDRAW_PAGES {
                 if context.cancel.is_cancelled() {
                     return Err(error("withdrawal cancelled"));
                 }
-                if !clean_outputs(context.env, context.db, context.id, Some(REMOVED)).await? {
+                if !clean_outputs(context.env, context.db, context.id, REMOVED).await? {
                     continue;
                 }
                 let prefix = format!("_staging/{}-verified", self.id);
@@ -3547,7 +3541,7 @@ async fn remove_other_files(pipeline: &Pipeline, workflow: &WorkflowStep) -> Res
         let pipeline = pipeline.clone();
         async move {
             let db = Db::new(&pipeline.env)?;
-            while !clean_outputs(&pipeline.env, &db, &pipeline.id, Some(REMOVED_LAST)).await? {}
+            while !clean_outputs(&pipeline.env, &db, &pipeline.id, REMOVED_LAST).await? {}
             Ok(())
         }
     })

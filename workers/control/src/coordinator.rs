@@ -1641,23 +1641,18 @@ impl QueueCoordinator {
         Ok(())
     }
     async fn clean_outputs(&self, db: &Db, id: &str) -> Result<bool> {
-        clean_outputs(&self.env, db, id, None).await
+        clean_outputs(&self.env, db, id, REMOVED).await
     }
 }
 
-/// Takes the place of a removed file's folder number.
-pub(crate) const REMOVED: i32 = -1;
+/// Marks a removed file in `final_objects`.
+pub(crate) const REMOVED: i32 = 1;
 /// The same for a file that was removed again just before the job is done.
-pub(crate) const REMOVED_LAST: i32 = -2;
+pub(crate) const REMOVED_LAST: i32 = 2;
 
-/// Removes one page of the job's published files, or with `others` only of those outside its current
-/// folder, which it then marks with that number. Returns true once none is left.
-pub(crate) async fn clean_outputs(
-    env: &Env,
-    db: &Db,
-    id: &str,
-    others: Option<i32>,
-) -> Result<bool> {
+/// Removes one page of the files that the job left behind, and marks them. Those in the current
+/// folder are in `folder_objects`, so they stay. Returns true once none is left.
+pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str, mark: i32) -> Result<bool> {
     {
         use crate::pipeline::FAILED_PREFIX;
         use nzb_storage::{s3::S3Store, workers::WorkerHttp};
@@ -1668,7 +1663,6 @@ pub(crate) async fn clean_outputs(
         // A write that was already on its way can bring a file back after this. So a job that goes on
         // keeps the row. It removes the file again before it is done, and history deletes it once more.
         let keep = !matches!(job.state.as_str(), "completed" | "failed" | "deleted");
-        let mark = others.unwrap_or(REMOVED);
         if job.state == "completed" {
             let preserve = db.sql(
                 "INSERT OR IGNORE INTO completed_objects (job_id, object_key)
@@ -1691,13 +1685,11 @@ pub(crate) async fn clean_outputs(
                  WHERE final_objects.job_id = ?1 AND NOT (
                      ?2 AND substr(object_key, 1, length(?3)) = ?3
                      AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND hidden = 0 AND state = 'failed')
-                 ) AND NOT (?4 AND folder_number IS (SELECT folder_number FROM jobs WHERE id = ?1))
-                 AND NOT (?5 AND folder_number IS ?6) LIMIT 24",
+                 ) AND NOT (?4 AND removed = ?5) LIMIT 24",
                 &[
                     id.into(),
                     job.failed_output.into(),
                     FAILED_PREFIX.into(),
-                    u8::from(others.is_some()).into(),
                     u8::from(keep).into(),
                     mark.into(),
                 ],
@@ -1780,7 +1772,7 @@ pub(crate) async fn clean_outputs(
         let args = [id.into(), keys.as_str().into()];
         let aborted = db.sql(&format!("DELETE FROM final_uploads WHERE {page}"), &args)?;
         let removed = db.sql(
-            &format!("UPDATE final_objects SET folder_number = ?3 WHERE {page}"),
+            &format!("UPDATE final_objects SET removed = ?3 WHERE {page}"),
             &[id.into(), keys.as_str().into(), mark.into()],
         )?;
         db.0.batch(vec![forget, aborted, removed]).await?;
