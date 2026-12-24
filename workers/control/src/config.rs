@@ -1387,12 +1387,13 @@ impl ArticleSettings {
     }
 
     /// The settings `id` downloads with and the live ones, or `None` when a batch must not be
-    /// read: its job stopped, or got other settings than the `expected` ones.
+    /// read: its job stopped, or got other settings than the `expected` ones. A batch that
+    /// names none is bound to the ones found here, so that a later check refuses others.
     pub async fn for_batch(
         env: &Env,
         db: &Db,
         id: &str,
-        expected: Option<&str>,
+        expected: &mut Option<String>,
     ) -> Result<Option<(std::rc::Rc<Self>, std::rc::Rc<Self>)>> {
         #[derive(Deserialize)]
         struct BatchSettings {
@@ -1408,11 +1409,13 @@ impl ArticleSettings {
             )?
             .first(None)
             .await?;
-        let Some(row) =
-            row.filter(|row| expected.is_none_or(|expected| expected == digest(&row.snapshot)))
-        else {
+        let Some(row) = row else {
             return Ok(None);
         };
+        let found = digest(&row.snapshot);
+        if *expected.get_or_insert_with(|| found.clone()) != found {
+            return Ok(None);
+        }
         let scope = format!("job:{id}");
         let snapshot = cached(&DECODED_ARTICLES, env, &scope, Some(row.snapshot))?;
         let current = cached(&DECODED_ARTICLES, env, "live", row.live)?;
@@ -1425,11 +1428,12 @@ impl ArticleSettings {
         env: &Env,
         db: &Db,
         id: &str,
-        expected: Option<&str>,
+        expected: &mut Option<String>,
     ) -> Result<Option<std::rc::Rc<Self>>> {
         let scope = format!("job:{id}");
-        if let Some(settings) =
-            expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
+        if let Some(settings) = expected
+            .as_deref()
+            .and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
         {
             return Ok(Some(settings));
         }

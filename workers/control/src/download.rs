@@ -398,10 +398,10 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         return Response::error("Unknown article route", 404);
     };
     let bytes = bounded(request.stream()?, MAX_METADATA).await?;
-    let batch = parse_batch(&bytes)?;
+    let mut batch = parse_batch(&bytes)?;
     let db = Db::new(env)?;
     let Some(settings) =
-        config::ArticleSettings::for_route(env, &db, &batch.job, batch.snapshot.as_deref()).await?
+        config::ArticleSettings::for_route(env, &db, &batch.job, &mut batch.snapshot).await?
     else {
         return job_stopped();
     };
@@ -410,7 +410,7 @@ async fn route_batch(request: &mut Request, env: &Env) -> Result<Response> {
         env,
         server,
         route,
-        std::str::from_utf8(&bytes).map_err(|_| error("invalid article batch"))?,
+        &serde_json::to_string(&batch)?,
         batch.shard,
     )
     .await
@@ -745,12 +745,8 @@ impl ProviderConnections {
             (batch.shard, batch.shards) = (0, 0);
         }
         let db = Db::new(&self.env)?;
-        let settings = config::ArticleSettings::for_batch(
-            &self.env,
-            &db,
-            &batch.job,
-            batch.snapshot.as_deref(),
-        );
+        let settings =
+            config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
         let Some((snapshot, current)) = settings.await? else {
             return job_stopped();
         };
@@ -863,12 +859,8 @@ impl ProviderConnections {
         };
         let reservation = InFlight::new(self.in_flight.clone(), count);
         let fresh = if waited {
-            let settings = config::ArticleSettings::for_batch(
-                &self.env,
-                &db,
-                &batch.job,
-                batch.snapshot.as_deref(),
-            );
+            let settings =
+                config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
             let Some((_, fresh)) = settings.await? else {
                 return job_stopped();
             };
@@ -1329,7 +1321,7 @@ impl ProviderConnections {
 
     /// The original object's side of a lease: record the reported failure, then grant the
     /// connections the cap leaves unless the provider is cooling down.
-    async fn lease(&self, request: LeaseRequest) -> Result<Response> {
+    async fn lease(&self, mut request: LeaseRequest) -> Result<Response> {
         if !(1..=shards::MAX_SHARDS).contains(&request.shard)
             || request.shards > shards::MAX_SHARDS
             || request.shard > request.shards
@@ -1337,12 +1329,8 @@ impl ProviderConnections {
             return Err(error("invalid provider lease"));
         }
         let db = Db::new(&self.env)?;
-        let settings = config::ArticleSettings::for_batch(
-            &self.env,
-            &db,
-            &request.job,
-            request.snapshot.as_deref(),
-        );
+        let settings =
+            config::ArticleSettings::for_batch(&self.env, &db, &request.job, &mut request.snapshot);
         let Some((snapshot, current)) = settings.await? else {
             return job_stopped();
         };
