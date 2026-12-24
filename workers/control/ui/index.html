@@ -53,6 +53,7 @@
       const untouched = () => navigator.userActivation?.hasBeenActive === false;
       if (await reloadForNewBuild(target.getAttribute("href"), untouched)) return;
       await parsed;
+      if (document.getElementById("notice").hasAttribute("data-error")) return;
       showNotice("Could not load the dashboard styles. Reload the page to try again.", true);
     }, true);
 
