@@ -426,6 +426,7 @@ impl Db {
             live_counter_resets: String,
             post_processing_paused: Option<u8>,
         }
+        let read_at = worker::Date::now().as_millis();
         let result = self
             .sql(
                 "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
@@ -455,7 +456,7 @@ impl Db {
                 sealed: extra.live_sealed,
                 speed_limit: extra.live_speed_limit,
                 counter_resets: extra.live_counter_resets,
-                read_at: worker::Date::now().as_millis(),
+                read_at,
             },
         }))
     }
