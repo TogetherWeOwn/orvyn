@@ -890,8 +890,8 @@ async function outbound(request) {
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "counter-writes.example.net") {
-    const failed = await counterWrites?.(await request.json());
-    return new Response(null, { status: failed ? 500 : 204 });
+    const reply = await counterWrites?.(await request.json());
+    return new Response(null, { status: reply === "ask again" ? 202 : reply ? 500 : 204 });
   }
   if (url.hostname === "nntp-articles.example.net") {
     const id = await request.text();
@@ -7631,6 +7631,7 @@ async function laneStatsSmoke(db) {
   await laneOwnershipSmoke(db, "interrupted");
   await delayedClaimSmoke(db);
   await counterFlushSmoke(db);
+  db = await checkpointResultSmoke(db);
 
   settings.servers = [{ ...inputConfig.servers[1], host: "abcdef01.proof.example.net", connections: 4 }];
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
@@ -7720,6 +7721,86 @@ async function delayedClaimSmoke(db) {
   assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]),
     "a batch sent after a delayed claim counts in the new generation");
   process.stdout.write("Batches sent after a delayed phase claim are counted\n");
+}
+
+// What a checkpoint write did, by what happens before its step hears about it. The provider's own
+// call log says how often the article was sent.
+async function checkpointResultSmoke(db) {
+  const seen = {};
+  for (const outcome of ["committed", "refused", "lost"]) {
+    for (const then of ["retry", "restart", "reset"]) {
+      const article = `step-stats-checkpoint-${outcome}-${then}`;
+      parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(4_000, 0x61)]);
+      let counts;
+      [db, counts] = await checkpointResult(db, outcome, then, index([article]), article);
+      seen[`${outcome}, ${then}`] = counts;
+    }
+  }
+  const data = Buffer.alloc(20 * 1024 * 1024 + 13, 0x61);
+  const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+    const body = data.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<step-stats-checkpoint-parts-${i}>`, ["parts.bin", body, i * segmentBytes, data.length]);
+    return `<segment bytes="${body.length}" number="${i + 1}">step-stats-checkpoint-parts-${i}</segment>`;
+  });
+  const [, { sent, counted }] = await checkpointResult(db, "lost", "retry",
+    `<nzb><file poster="fixture" date="1" subject='"parts.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`,
+    "step-stats-checkpoint-parts");
+  seen["lost, retry, first of three parts"] = { extra: counted - sent };
+  process.stdout.write(`Checkpoint results: ${JSON.stringify(seen)}\n`);
+  const once = { sent: 1, counted: 1, writes: 1 };
+  assert.deepEqual(seen, {
+    "committed, retry": once,
+    "committed, restart": once,
+    "committed, reset": { ...once, counted: 0 },
+    // The refused step reads the article again. A restart forgets the first read, a reset leaves it out.
+    "refused, retry": { sent: 2, counted: 2, writes: 3 },
+    "refused, restart": { sent: 2, counted: 1, writes: 2 },
+    "refused, reset": { sent: 2, counted: 1, writes: 3 },
+    "lost, retry": once,
+    "lost, restart": once,
+    "lost, reset": { ...once, counted: 0 },
+    "lost, retry, first of three parts": { extra: 0 },
+  });
+  process.stdout.write("A checkpoint that commits without its result being heard is counted once\n");
+  return db;
+}
+
+async function checkpointResult(db, outcome, then, nzb, article) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const held = deferredWrite();
+  let writes = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "write" || !event.counters) return false;
+    if (!event.committed) {
+      writes += 1;
+      if (writes > 1) return false;
+      if (outcome !== "refused") return "ask again";
+    }
+    held.reached.resolve();
+    await held.release.promise;
+    return outcome !== "committed";
+  };
+  const id = await addIndex(article, nzb, 0, { pp: "0" });
+  await reached(held.reached, "the checkpoint write");
+  assert.equal(await fileCheckpoint(db, id, 0) !== null, outcome !== "refused", `${article} is in the database unless refused`);
+  if (then === "restart") {
+    await mf.setOptions(miniflareOptions);
+    db = await mf.getD1Database("DB", "control");
+    // A local restart leaves the workflow where it was. Starting it over resumes from the checkpoints.
+    await (await (await mf.getBindings("control")).PIPELINE.get(id)).restart();
+  }
+  if (then === "reset") {
+    const { servers } = await api("/api/settings");
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+  }
+  held.release.resolve();
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  counterWrites = undefined;
+  const sent = calls.filter(([name]) => name.startsWith(`<${article}`)).length;
+  return [db, { sent, counted: (await readStepStats(db))?.articles_ok ?? 0, writes }];
 }
 
 // The 15 second write takes the counters of a part whose checkpoint is still being uploaded.

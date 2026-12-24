@@ -857,6 +857,18 @@ impl Db {
         Ok(())
     }
 
+    /// Whether a checkpoint is stored. Its write can commit and still return an error.
+    pub async fn has_checkpoint(&self, id: &str, file_id: usize, checkpoint: &str) -> Result<bool> {
+        let found = self
+            .sql(
+                "SELECT 1 AS found FROM job_file_progress WHERE job_id = ?1 AND file_id = ?2 AND download_checkpoint = ?3",
+                &[id.into(), (file_id as u32).into(), checkpoint.into()],
+            )?
+            .first::<u8>(Some("found"))
+            .await?;
+        Ok(found.is_some())
+    }
+
     pub async fn file_committed(
         &self,
         id: &str,

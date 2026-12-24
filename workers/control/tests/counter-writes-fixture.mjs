@@ -1,7 +1,15 @@
 // Asks the test before every staging put and counter write, so it can hold one or make it fail.
+// A 202 asks to be called again once the write has committed, so its result can be held or lost.
 const ask = async (event) => {
   const reply = await fetch("https://counter-writes.example.net/", { method: "POST", body: JSON.stringify(event) });
   if (!reply.ok) throw new Error("fixture counter write failure");
+  return reply.status === 202;
+};
+const answered = async (write, commit) => {
+  const askAgain = await ask(write);
+  const result = await commit();
+  if (askAgain) await ask({ ...write, committed: true });
+  return result;
 };
 const proxied = (target, methods) => new Proxy(target, {
   get(object, property) {
@@ -43,18 +51,15 @@ export const heldCounterWrites = (env) => {
         const ready = bind(...args);
         const run = ready.run.bind(ready);
         bound.set(ready, { table, args });
-        ready.run = async () => {
-          await ask(event([ready]));
-          return run();
-        };
+        ready.run = () => answered(event([ready]), run);
         return ready;
       };
       return statement;
     },
     batch: async (statements) => {
       const write = event(statements);
-      if (write.file !== undefined || write.counters) await ask(write);
-      return env.DB.batch(statements);
+      const commit = () => env.DB.batch(statements);
+      return write.file !== undefined || write.counters ? answered(write, commit) : commit();
     },
   });
   const event = (statements) => {
