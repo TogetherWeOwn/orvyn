@@ -4,10 +4,11 @@ use std::{
     task::Poll,
 };
 
+use futures_channel::mpsc;
 use futures_util::{
-    future::{select, Either},
+    future::{join, select, Either},
     stream::{FuturesUnordered, Stream},
-    StreamExt,
+    SinkExt, StreamExt,
 };
 
 use crate::{fits_in_isolate, CancellationToken, Result, StorageError};
@@ -45,6 +46,13 @@ impl TransferWindow {
     }
 }
 
+/// Smaller chunks are gathered into one of at least this size, because each one costs a trip through JavaScript. R2 hands
+/// out a stored object in far smaller ones.
+pub(crate) const SMALLEST_CHUNK: usize = 256 * 1024;
+
+/// The bytes of one part while they are being produced.
+pub type PartChunks = mpsc::Receiver<Vec<u8>>;
+
 pub type ByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Vec<u8>>> + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +84,21 @@ pub trait MultipartStore {
         let etag = self.upload_part(key, upload_id, number, &bytes).await;
         (Some(bytes), etag)
     }
+    /// Whether [Self::upload_stream] sends a part on while the rest of it is still being produced. Such a store never
+    /// needs a whole part in memory.
+    const STREAMS_PARTS: bool = false;
+    /// Uploads a part of `length` bytes. It fails when `chunks` ends early, and drops `chunks` once it has failed.
+    async fn upload_stream(
+        &self,
+        key: &str,
+        upload_id: &str,
+        number: u16,
+        length: usize,
+        chunks: PartChunks,
+    ) -> Result<String> {
+        let _ = (key, upload_id, number, length, chunks);
+        Err(StorageError::Configuration("this store takes whole parts"))
+    }
     /// Returns the ETag of the finished object.
     async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String>;
     async fn abort(&self, key: &str, upload_id: &str) -> Result<()>;
@@ -99,7 +122,143 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
-pub(crate) async fn transfer(
+/// Uploads `input`, which has to be `bytes` long.
+pub(crate) async fn transfer<S: MultipartStore>(
+    store: &S,
+    key: &str,
+    upload_id: &str,
+    input: impl Stream<Item = Result<Vec<u8>>>,
+    bytes: u64,
+    cancel: &CancellationToken,
+    window: TransferWindow,
+) -> Result<Option<String>> {
+    let parts = if S::STREAMS_PARTS {
+        stream_parts(store, key, upload_id, pin!(input), bytes, cancel).await?
+    } else {
+        let window = window.fitted(Some(bytes), fits_in_isolate);
+        let (_, parts) =
+            buffer_parts(store, key, upload_id, input, Some(bytes), cancel, window).await?;
+        parts
+    };
+    complete(store, key, upload_id, &parts, cancel).await
+}
+
+/// Uploads `input` of any length and returns that length. The store gets each part once all of it is in memory.
+pub(crate) async fn transfer_unsized(
+    store: &impl MultipartStore,
+    key: &str,
+    upload_id: &str,
+    input: impl Stream<Item = Result<Vec<u8>>>,
+    cancel: &CancellationToken,
+) -> Result<(u64, Option<String>)> {
+    let window = TransferWindow::SERIAL.fitted(None, fits_in_isolate);
+    let (bytes, parts) = buffer_parts(store, key, upload_id, input, None, cancel, window).await?;
+    let etag = complete(store, key, upload_id, &parts, cancel).await?;
+    Ok((bytes, etag))
+}
+
+async fn complete(
+    store: &impl MultipartStore,
+    key: &str,
+    upload_id: &str,
+    parts: &[Part],
+    cancel: &CancellationToken,
+) -> Result<Option<String>> {
+    check_cancel(cancel)?;
+    if parts.is_empty() {
+        store.abort(key, upload_id).await?;
+        check_cancel(cancel)?;
+        store.put_empty(key).await?;
+        return Ok(None);
+    }
+    store.complete(key, upload_id, parts).await.map(Some)
+}
+
+/// Sends every chunk on as soon as the store takes it, so decoding goes on during the upload.
+async fn stream_parts(
+    store: &impl MultipartStore,
+    key: &str,
+    upload_id: &str,
+    mut input: Pin<&mut dyn Stream<Item = Result<Vec<u8>>>>,
+    expected: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<Part>> {
+    let mut next = async || match select(pin!(cancel.cancelled()), input.next()).await {
+        Either::Left(_) => Err(StorageError::Cancelled),
+        Either::Right((chunk, _)) => chunk.transpose(),
+    };
+    let mut chunk = Vec::new();
+    let mut parts = Vec::new();
+    let mut next_number = 1;
+    let mut sent = 0;
+    while sent < expected {
+        check_cancel(cancel)?;
+        let number = part_number(&mut next_number)?;
+        let length = (expected - sent).min(PART_SIZE as u64) as usize;
+        let (sender, chunks) = mpsc::channel(0);
+        let fill = async {
+            let mut sender = sender;
+            let end = sent + length as u64;
+            let mut gathered = Vec::new();
+            while sent < end {
+                if chunk.is_empty() {
+                    chunk = next().await?.ok_or(StorageError::SizeMismatch {
+                        expected,
+                        actual: sent,
+                    })?;
+                    continue;
+                }
+                let rest = chunk.split_off(chunk.len().min((end - sent) as usize));
+                sent += chunk.len() as u64;
+                let piece = std::mem::replace(&mut chunk, rest);
+                let small = piece.len() < SMALLEST_CHUNK;
+                if small {
+                    if gathered.is_empty() {
+                        gathered.reserve_exact(2 * SMALLEST_CHUNK);
+                    }
+                    gathered.extend_from_slice(&piece);
+                    if gathered.len() < SMALLEST_CHUNK && sent < end {
+                        continue;
+                    }
+                }
+                let large = if small { Vec::new() } else { piece };
+                for bytes in [std::mem::take(&mut gathered), large] {
+                    if !bytes.is_empty() && sender.send(bytes).await.is_err() {
+                        // The upload says why it stopped.
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        };
+        // Both have to end, because a late part could replace the one that a retry sends.
+        let (filled, etag) = join(
+            fill,
+            store.upload_stream(key, upload_id, number, length, chunks),
+        )
+        .await;
+        filled?;
+        parts.push(Part {
+            number,
+            etag: etag?,
+        });
+    }
+    // The input reports a failed checksum after its last byte.
+    loop {
+        if !chunk.is_empty() {
+            return Err(StorageError::SizeMismatch {
+                expected,
+                actual: expected + chunk.len() as u64,
+            });
+        }
+        match next().await? {
+            Some(more) => chunk = more,
+            None => return Ok(parts),
+        }
+    }
+}
+
+async fn buffer_parts(
     store: &impl MultipartStore,
     key: &str,
     upload_id: &str,
@@ -107,8 +266,7 @@ pub(crate) async fn transfer(
     expected_bytes: Option<u64>,
     cancel: &CancellationToken,
     window: TransferWindow,
-) -> Result<(u64, Option<String>)> {
-    let window = window.fitted(expected_bytes, fits_in_isolate);
+) -> Result<(u64, Vec<Part>)> {
     let mut input = pin!(input);
     let mut uploads = FuturesUnordered::new();
     let mut available = Vec::new();
@@ -203,17 +361,8 @@ pub(crate) async fn transfer(
         }
     }
     result?;
-    check_cancel(cancel)?;
-    let etag = if parts.is_empty() {
-        store.abort(key, upload_id).await?;
-        check_cancel(cancel)?;
-        store.put_empty(key).await?;
-        None
-    } else {
-        parts.sort_unstable_by_key(|part| part.number);
-        Some(store.complete(key, upload_id, &parts).await?)
-    };
-    Ok((total_bytes, etag))
+    parts.sort_unstable_by_key(|part| part.number);
+    Ok((total_bytes, parts))
 }
 
 fn recycle(available: &mut Vec<Vec<u8>>, bytes: Option<Vec<u8>>) {

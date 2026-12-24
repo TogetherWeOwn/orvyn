@@ -2142,17 +2142,26 @@ fn a_compressed_seven_zip_header_shares_one_memory_limit() {
     .unwrap();
 }
 
+/// How much the module has grown since a decoder last had a window and the Worker a whole part.
+#[cfg(target_arch = "wasm32")]
+fn growth() -> impl Fn() -> usize {
+    let held = || core::arch::wasm32::memory_size::<0>() * 64 * 1024;
+    drop(passing_buffer(1024 * 1024));
+    drop(Vec::<u8>::with_capacity(nzb_storage::PART_SIZE));
+    let before = held();
+    move || held() - before
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen_test::wasm_bindgen_test]
-fn articles_share_the_region_with_the_parts_they_fill() {
+fn articles_share_the_regions_with_the_parts_they_fill() {
     use nzb_storage::PART_SIZE;
 
-    let held = || core::arch::wasm32::memory_size::<0>();
+    let grown = growth();
     let part = Vec::<u8>::with_capacity(PART_SIZE);
-    let before = held();
     let articles: Vec<_> = (0..16).map(|_| passing_buffer(768 * 1024)).collect();
     let next = Vec::<u8>::with_capacity(PART_SIZE);
-    assert_eq!(held(), before);
+    assert_eq!(grown(), 0);
     drop((part, articles, next));
 }
 
@@ -2162,9 +2171,7 @@ fn output_chunks_leave_no_gaps_between_the_pages_of_a_window() {
     use nzb_storage::PART_SIZE;
     use nzb_window::PAGE_BYTES;
 
-    let held = || core::arch::wasm32::memory_size::<0>();
-    drop(Vec::<u8>::with_capacity(PART_SIZE));
-    let before = held();
+    let grown = growth();
     heap::start();
     heap::gather_behind_pages(1024 * 1024);
     let (pages, chunks): (Vec<_>, Vec<_>) = (0..16)
@@ -2175,8 +2182,21 @@ fn output_chunks_leave_no_gaps_between_the_pages_of_a_window() {
         .unzip();
     drop(chunks);
     let parts = [(); 2].map(|()| Vec::<u8>::with_capacity(PART_SIZE));
-    assert_eq!(held(), before);
+    assert_eq!(grown(), 0);
     drop((pages, parts));
     heap::start();
     heap::pause();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn the_largest_window_leaves_a_part_its_space() {
+    let grown = growth();
+    heap::start();
+    let window = Vec::<u8>::with_capacity(MAX_DICTIONARY_BYTES as usize);
+    heap::pause();
+    let part = Vec::<u8>::with_capacity(nzb_storage::PART_SIZE);
+    let read = Vec::<u8>::with_capacity(4 * 1024 * 1024);
+    assert_eq!(grown(), 0);
+    drop((window, part, read));
 }

@@ -185,8 +185,9 @@ const UPLOAD = 2 * MIB; // MAX_INDEX, the largest bundle the API accepts.
 /** A plan the formats allow and this search can afford. */
 function usable(plan) {
   return plan.length <= 12 && plan.every((archive) => {
-    // These routes refuse a second member, and each one would take 300 MB to build.
-    if (SLICED.has(archive.route) && archive.members.length !== 1) return false;
+    // These routes refuse a second member, and each one would take 300 MB to build. A mutation can also give them an
+    // archive of another format, which has no list of members.
+    if (SLICED.has(archive.route) && archive.members?.length !== 1) return false;
     for (const block of archive.blocks ?? []) {
       if (!block.coders.length || block.coders.length > 64) return false;
       if (block.coders.length > 4 && block.size > 2 * MIB) return false;

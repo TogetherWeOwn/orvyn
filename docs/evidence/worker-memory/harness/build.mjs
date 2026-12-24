@@ -1,6 +1,7 @@
 // Builds archives from plain-object plans. Every plan is small JSON, so a finding can be stored and rebuilt.
 // Digests are left out where the decoders treat them as optional and memory does not depend on them.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as path } from "node:path";
@@ -149,7 +150,17 @@ function number(value) {
   throw new RangeError("number");
 }
 
-const content = ({ size, content }) => content === "noise" ? noise(size) : Buffer.alloc(size);
+/**
+ * What file `index` of an archive holds, zeros by default. "mixed" differs between files and archives, and repeats only
+ * after a prime number of bytes, so a part in the wrong place shows. Its bytes stay below 254, which the RAR streams
+ * here need.
+ */
+function content({ size, content }, archive = 0, index = 0) {
+  if (content === "noise") return noise(size);
+  if (content !== "mixed") return Buffer.alloc(size);
+  const block = createHash("shake256", { outputLength: 65_521 }).update(`${archive}-${index}`).digest();
+  return Buffer.alloc(size, block.map((byte) => byte % 254));
+}
 
 /** `data` through a chain of coders. */
 function chain(data, coders) {
@@ -171,8 +182,8 @@ function named(index, length, fill) {
 }
 
 /** `headerCoders` compresses the catalog too. */
-function sevenZip({ blocks, empty = 0, padding = 0, nameLength = 4, headerCoders }) {
-  const chains = blocks.map((block) => chain(content(block), block.coders));
+function sevenZip({ blocks, empty = 0, padding = 0, nameLength = 4, headerCoders, archive }) {
+  const chains = blocks.map((block, index) => chain(content(block, archive, index), block.coders));
   const packs = chains.map(({ packed }) => packed), folders = chains.map(({ folder }) => folder), sizes = chains.map(({ sizes }) => sizes);
   const files = blocks.length + empty;
   const names = nameLength ? Buffer.concat(Array.from({ length: files }, (_, index) =>
@@ -211,8 +222,22 @@ class Bits {
   }
 }
 
-/** RAR5 blocks that decode to `size` zero bytes. Literals 0 to 254 take 8 bits; 255 and the filter symbol take 9. */
-function rar5Stream(size, filter, symbols, block = 1 << 20) {
+/** Appends `data`, whose codes are the bytes themselves, right after the bits. */
+function append(bits, data) {
+  const shift = bits.count % 8;
+  if (!shift) return Buffer.concat([Buffer.from(bits.bytes), data]);
+  const out = Buffer.alloc(bits.bytes.length + data.length);
+  out.set(bits.bytes);
+  for (let at = 0, to = bits.bytes.length - 1; at < data.length; at += 1, to += 1) {
+    out[to] |= data[at] >> shift;
+    out[to + 1] = data[at] << 8 - shift;
+  }
+  return out;
+}
+
+/** RAR5 blocks that decode to `data`. Literals 0 to 254 take 8 bits; 255 and the filter symbol take 9. */
+function rar5Stream(data, filter, symbols, block = 1 << 20) {
+  const size = data.length;
   const parts = [];
   for (let done = 0; done < size || !done;) {
     const count = Math.min(block, size - done);
@@ -242,7 +267,7 @@ function rar5Stream(size, filter, symbols, block = 1 << 20) {
     const last = done + count >= size;
     const flags = (done ? 0 : 0x80) | (last ? 0x40 : 0) | 2 << 3 | (width - 1) % 8;
     const sizes = [length & 0xff, length >> 8 & 0xff, length >> 16];
-    parts.push(Buffer.from([flags, 0x5a ^ flags ^ sizes[0] ^ sizes[1] ^ sizes[2], ...sizes]), Buffer.from(bits.bytes), Buffer.alloc(length - bits.bytes.length));
+    parts.push(Buffer.from([flags, 0x5a ^ flags ^ sizes[0] ^ sizes[1] ^ sizes[2], ...sizes]), append(bits, data.subarray(done, done + count)));
     done += count;
   }
   return Buffer.concat(parts);
@@ -265,8 +290,9 @@ const steps = ({ dictionary = DICTIONARY }) => Math.floor(Math.log2(dictionary /
 const fraction = (member) => Math.floor(((member.dictionary ?? DICTIONARY) / DICTIONARY / 2 ** steps(member) - 1) * 32);
 
 /** The Worker decodes an archive in slices only with a `checksum`. */
-function rar5({ members, volumes = 1, names = 4, checksum }) {
-  const packed = members.map((member) => member.stored ? content(member) : rar5Stream(member.size, member.filter, fraction(member) ? 446 : 430, member.block));
+function rar5({ members, volumes = 1, names = 4, checksum, archive }) {
+  const plain = (index) => content(members[index], archive, index);
+  const packed = members.map((member, index) => member.stored ? plain(index) : rar5Stream(plain(index), member.filter, fraction(member) ? 446 : 430, member.block));
   const total = packed.reduce((sum, data) => sum + data.length, 0);
   const room = Math.ceil(total / volumes);
   const sets = [];
@@ -283,7 +309,7 @@ function rar5({ members, volumes = 1, names = 4, checksum }) {
         | steps(members[member]) << 10 | fraction(members[member]) << 15;
       const name = Buffer.from(named(member, names, "m"));
       // A piece that continues in the next volume has the checksum of its packed bytes.
-      const crc = checksum ? u32(crc32(after ? data : stored ? packed[member] : Buffer.alloc(size))) : [];
+      const crc = checksum ? u32(crc32(after ? data : stored ? packed[member] : plain(member))) : [];
       out.push(rar5Block(vint(2), vint(2 | (before ? 8 : 0) | (after ? 16 : 0)), vint(data.length), vint(checksum ? 4 : 0), vint(size), vint(0x20), crc,
         vint(compression), vint(0), vint(name.length), name), data);
       left -= data.length;
@@ -312,8 +338,8 @@ function emptyPpmd(arena, order) {
   return join(0x80 | 0x20 | order - 1, arena - 1, code, Buffer.alloc(2));
 }
 
-/** A RAR4 LZ block that decodes to `size` zero bytes. Its literals take 8 bits, so the archive is as large as its output. */
-function rar4Lz(size) {
+/** A RAR4 LZ block that decodes to `data`. Its literals take 8 bits, so the archive is as large as its output. */
+function rar4Lz(data) {
   const bits = new Bits();
   bits.put(0, 2);
   const lengths = { 1: [0, 2], 8: [1, 2], 19: [2, 2], 0: [6, 3], 9: [7, 3] };
@@ -323,15 +349,16 @@ function rar4Lz(size) {
   length(8, 254); length(9, 3); zeros(41); length(9);
   // Two codes each in the distance, low distance and length tables.
   for (const symbols of [60, 17, 28]) { length(1, 2); zeros(symbols - 2); }
-  return join(bits.bytes, Buffer.alloc(size + 1));
+  return Buffer.concat([append(bits, data), Buffer.alloc(1)]);
 }
 
 /** Each member starts a PPMd model of every size in `arenas`, in MiB, and keeps the last one while it decodes an LZ block. */
-function rar4({ members, names = 2 }) {
+function rar4({ members, names = 2, archive }) {
   const out = [Buffer.from("526172211a0700", "hex"), rar4Block(0x73, 0, Buffer.alloc(6))];
-  members.forEach(({ size, arenas = [], order = 16, stored }, index) => {
-    const plain = Buffer.alloc(size);
-    const data = stored ? plain : join(arenas.map((arena) => emptyPpmd(arena, order)), rar4Lz(size));
+  members.forEach((member, index) => {
+    const { size, arenas = [], order = 16, stored } = member;
+    const plain = content(member, archive, index);
+    const data = stored ? plain : join(arenas.map((arena) => emptyPpmd(arena, order)), rar4Lz(plain));
     const name = Buffer.from(named(index, names, "m"));
     out.push(rar4Block(0x74, 0x8000 | 6 << 5, u32(data.length), u32(size), 2, u32(crc32(plain)), u32(0), 29, stored ? 0x30 : 0x33,
       u16(name.length), u32(0x20), name), data);
@@ -421,5 +448,24 @@ export function unpack(value) {
   return value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, Array.isArray(item) && typeof item[0] !== "object" ? item : unpack(item)])) : value;
 }
 
-/** The volumes of one archive. */
+/** The name of file `index`, as each format writes it. */
+const NAMES = {
+  sevenZip: ({ nameLength = 4 }, index) => named(index, nameLength, "a"),
+  rar5: ({ names = 4 }, index) => named(index, names, "m"),
+  rar4: ({ names = 2 }, index) => named(index, names, "m"),
+  zip: ({ nameLength = 8 }, index) => named(index, nameLength, "z"),
+  tar: ({ names }, index) => names ? named(index, names, "m") : `m${index}`,
+};
+/** The path and the SHA-256 of every file in an archive. */
+export function contents({ members, blocks, entries, archive, format, ...plan }) {
+  const files = members?.length ? members : blocks ?? Array(entries ?? members).fill(plan);
+  const known = new Map();
+  return files.map((file, index) => {
+    const key = file.content === "mixed" ? index : `${file.size} ${file.content}`;
+    if (!known.has(key)) known.set(key, createHash("sha256").update(content(file, archive, index)).digest("hex"));
+    return [NAMES[format](plan, index), known.get(key)];
+  });
+}
+
+/** The volumes of one archive. `archive` is its number in the job. */
 export function build({ format, ...plan }) { return [FORMATS[format](plan)].flat(); }
