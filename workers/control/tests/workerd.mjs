@@ -1530,7 +1530,7 @@ export class DownloadPipeline extends Pipeline {
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
     if (${shard === "lane-stats"}) {
       return new PipelineRunner().run(event.payload, heldCounterWrites(this.env),
-        fast(step, (name, callback, context) => callback(context)));
+        fast(step, (name, callback, context) => callback(context)), event.instanceId);
     }
     const journalMode = /^Publication journal (paired|journal|write|inline|cancel)(?: |$)/.exec(jobName)?.[1];
     if (journalMode) {
