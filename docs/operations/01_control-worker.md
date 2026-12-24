@@ -38,7 +38,7 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Then run this in a clean checkout of the reviewed commit, with that commit's full SHA for `<commit>` and Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy). It stops at the first failure, which can leave some Workers deployed, so also check its exit status:
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Then run this in a clean checkout of the reviewed commit, with that commit's full SHA for `<commit>` and Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy). It stops before any change unless one marked Articles version is live at 100%; for an account that has no Articles Worker yet, leave out the two commands for the live version. It stops at the first failure, which can leave some Workers deployed, so also check its exit status:
 
 ```sh
 (
@@ -46,6 +46,11 @@ To deploy by hand in an emergency, first check the live Articles version and the
     test "$(git rev-parse HEAD)" = "${commit:?}" &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
+    live=$(wrangler deployments status -c workers/control/wrangler.articles.toml --json |
+      jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id') &&
+    wrangler versions view "${live:?}" -c workers/control/wrangler.articles.toml --json |
+      jq -e '.annotations | (.["workers/message"] // "" | split(" ")[0]) == "lease-reports=1"
+        and (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))' &&
     bash .github/scripts/build-workers.sh &&
     changes=$(git status --porcelain --untracked-files) && test -z "$changes" &&
     export WRANGLER_BUILD_PREBUILT=1 &&
