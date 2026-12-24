@@ -430,9 +430,8 @@ let simulatedFailures = 0;
 let releasePaused;
 let releaseCancelled;
 let releaseRarVolume;
-const earlyArchive = Promise.withResolvers();
-const nextArchive = Promise.withResolvers();
-const earlyReads = [];
+// Articles that the provider holds back until a test lets them go.
+const held = new Map();
 const stagedHeads = [];
 const checkpointReads = [];
 let releaseRecovery;
@@ -597,9 +596,9 @@ async function articles(request) {
     pauseManifests.set(pauseBoundary, (await bucket.list()).objects.map(({ key }) => key));
   }
   if (ids.some((id) => id.startsWith("<throttle"))) throttleTimes.push(Date.now());
-  if (ids.includes("<early-second>")) {
-    earlyArchive.resolve();
-    await nextArchive.promise;
+  for (const id of ids) {
+    held.get(id)?.reached.resolve();
+    await held.get(id)?.released.promise;
   }
   if (ids.includes("<rar-last>") && server === 1) {
     await new Promise((resolve) => { releaseRarVolume = resolve; });
@@ -847,10 +846,6 @@ async function outbound(request) {
   }
   if (url.hostname === "checkpoint-reads.example.net") {
     checkpointReads.push(await request.json());
-    return new Response(null, { status: 204 });
-  }
-  if (url.hostname === "early-par2-reads.example.net") {
-    earlyReads.push(await request.json());
     return new Response(null, { status: 204 });
   }
   if (url.hostname === "sfv-proof.example.net") {
@@ -1590,22 +1585,9 @@ export class DownloadPipeline extends Pipeline {
         return typeof value === "function" && property !== "constructor" ? value.bind(target) : value;
       },
     });
-    let activeReads;
     let signatureProof;
     let checkpointStep;
     let failSignatureRead = jobName === ${JSON.stringify(signatureRetry)};
-    const trace = async (stepName, callback) => {
-      const reads = [];
-      activeReads = reads;
-      try {
-        return await callback();
-      } finally {
-        activeReads = undefined;
-        await fetch("https://early-par2-reads.example.net/", {
-          method: "POST", body: JSON.stringify({ stepName, reads }),
-        });
-      }
-    };
     const dataKeys = new Set();
     let measuring = false;
     let reads = 0;
@@ -1663,7 +1645,6 @@ export class DownloadPipeline extends Pipeline {
           });
         }
       }
-      if (name.startsWith("publish verified archive ")) return trace(name, callback);
       if (name === "PAR2 verification and repair" && dataKeys.size) {
         measuring = true;
         reads = 0;
@@ -1756,7 +1737,6 @@ export class DownloadPipeline extends Pipeline {
               return Promise.reject(new Error("temporary nested NZB range failure"));
             }
           }
-          if (options?.range) activeReads?.push(key);
           if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
           return bucket.get(key, options);
         };
@@ -5957,6 +5937,29 @@ async function damagedStartSmoke(bucket, published, fetched) {
   // One slice fills most articles of this volume.
   const [largeIndex, large] = [false, true].map((recovery) => par2Index(repaired, 16_384, recovery));
   const largeVolume = { name: "large.vol0+1.par2", sizes: [...Array(8).fill(2_000), large.length - 16_000] };
+  // One slice of 1 MiB fills all articles but the last.
+  const [hugeIndex, huge] = [false, true].map((recovery) => par2Index(repaired, 1_048_576, recovery));
+  const hugeSizes = [...Array(8).fill(131_072), huge.length - 1_048_576];
+  const smallSizes = [...Array(9).fill(1_000), volume[1].length - 9_000];
+  const zipVolume = par2Index([zip], 4_096, true);
+  const zipSizes = [...Array(4).fill(1_000), zipVolume.length - 4_000];
+  // A lost article in the packet of the block checksums. The index holds the same packet.
+  const checksumsAt = large.indexOf("PAR 2.0\0IFSC") - 48;
+  const checksumSizes = [checksumsAt + 70, 20, large.length - checksumsAt - 90];
+  // Other bytes in some articles. The packet headers, the size and the article checksums stay valid.
+  const foreign = (body, sizes, ...articles) => {
+    const copy = Buffer.from(body);
+    let offset = 0;
+    for (const [number, size] of sizes.entries()) {
+      if (articles.includes(number)) for (let at = offset; at < offset + size; at += 1) copy[at] = (at * 7 + 1) % 241;
+      offset += size;
+    }
+    return copy;
+  };
+  const interior = [1, 2, 3, 4, 5, 6, 7];
+  // The damaged film has a second, genuine volume that repairs it.
+  const beside = (set, spare, damaged, ...suspect) => [post(film, damaged ? { ...lostTail, name: "film.bin" } : {}),
+    post(set, { name: "set.par2" }), ...damaged ? [post(spare, { name: "spare.vol0+1.par2" })] : [], post(...suspect)];
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
@@ -6089,6 +6092,30 @@ async function damagedStartSmoke(bucket, published, fetched) {
       { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost: 2 })], null],
     ["other data in a slice without a header", [post(film), parity()[0], post(Buffer.concat([volume[1].subarray(0, 5_500), changed(volume[1], 6_001).subarray(5_500)]),
       { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost: 1 })], null],
+    // Packet boundaries and the set ID say nothing about the bytes inside a packet.
+    ...[false, true].flatMap((damaged) => [
+      ["a 1 MiB slice", hugeIndex, huge, hugeSizes, "holiday.bin", interior],
+      ["most of a slice", largeIndex, large, largeVolume.sizes, "holiday.bin", interior],
+      ["a part of a slice", largeIndex, large, largeVolume.sizes, "suspect.vol0+1.par2", [3]],
+      ["the first of two slices", index[1], volume[1], smallSizes, "suspect.vol0+2.par2", [3]],
+    ].flatMap(([place, set, genuine, sizes, name, articles]) => {
+      const [body, state] = [foreign(genuine, sizes, ...articles), damaged ? "damaged" : "whole"];
+      return [
+        [`other data in ${place} beside a ${state} film`, beside(set, genuine, damaged, body, { name, sizes }), [...repaired, [name, body]]],
+        // What arrived contradicts the packet. The gap does not excuse it.
+        ...damaged ? [] : [[`other data in ${place} and a lost article`, beside(set, genuine, damaged, body, { name, sizes, lost: 6 }), null]],
+        [`lost article in ${place} beside a ${state} film`, beside(set, genuine, damaged, genuine, { name, sizes, lost: 3 }), repaired],
+      ];
+    })),
+    ["other data in a slice and a lost article beside a damaged film", beside(largeIndex, large, true, foreign(large, largeVolume.sizes, 3),
+      { name: "suspect.vol0+1.par2", sizes: largeVolume.sizes, lost: 6 }), null],
+    ["lost part of the block checksums", beside(largeIndex, large, false, large, { name: "suspect.vol0+1.par2", sizes: checksumSizes, lost: 1 }), repaired],
+    ["lost part of other block checksums", beside(largeIndex, large, false, changed(large, large.length - 1),
+      { name: "suspect.vol0+1.par2", sizes: checksumSizes, lost: 1 }), null],
+    ...[-1, 1].map((lost) => [`other data in a slice beside an archive${lost < 0 ? "" : " and a lost article"}`,
+      [post(zip[1], { name: zip[0] }), post(par2Index([zip], 4_096), { name: "zip.par2" }),
+        post(foreign(zipVolume, zipSizes, 2), { name: "zip.vol0+1.par2", sizes: zipSizes, lost })],
+      lost < 0 ? [["inside/inside.txt", inside[1]], ["zip.vol0+1.par2", foreign(zipVolume, zipSizes, 2)]] : null, "3"]),
     // The set of this volume is the only one that describes the note.
     ["volume of another set", [post(film), ...parity(), post(noteSet, { name: "swap.vol2+1.par2" })], [...repaired, note]],
     ["large volume without its first article", [post(film), post(largeIndex, { name: "large.par2" }), post(large, { ...largeVolume, lost: 0 })], repaired],
@@ -6112,22 +6139,23 @@ async function damagedStartSmoke(bucket, published, fetched) {
     assert.match(result.fail_message, /without usable recovery data|needs more recovery data/, name);
     assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name} ${fetched}-${id}/` })).objects, []);
   }
-  // On demand, only the articles with packet headers are downloaded. The slices are in the others.
-  const small = { name: volume[0], sizes: [...Array(9).fill(1_000), volume[1].length - 9_000] };
-  for (const [title, set, body, layout, lost, needed] of [
-    ["one slice", largeIndex, large, largeVolume, -1, [0, 8]],
-    ["one slice and a lost article", largeIndex, large, largeVolume, 3, [0, 8]],
-    ["two slices", index[1], volume[1], small, -1, [0, 4, 8, 9]],
-    ["two slices and a lost article", index[1], volume[1], small, 6, [0, 4, 8, 9]],
+  // Only its bytes show that a file is a volume, so all of it is downloaded. On demand, that is after the film.
+  for (const [title, set, body, sizes] of [
+    ["one slice", largeIndex, large, largeVolume.sizes],
+    ["two slices", index[1], volume[1], smallSizes],
   ]) {
     const start = calls.length;
     const id = `<damaged-start-${posted}-`;
-    const skipped = post(body, { ...layout, lost });
+    const recovery = post(body, { name: "set.vol0+2.par2", sizes });
+    const source = `<damaged-start-${posted}-0>`;
     await published(`PAR2 ${title} ${fetched}`,
-      `<nzb><head></head>${post(film)}${post(set, { name: "set.par2" })}${skipped}</nzb>`, repaired);
-    const articles = new Set(calls.slice(start).map(([article]) => article).filter((article) => article.startsWith(id)));
-    assert.deepEqual([...articles].map((article) => Number(article.slice(id.length, -1))).sort((a, b) => a - b),
-      fetched === "all" ? layout.sizes.map((_, number) => number) : needed, title);
+      `<nzb><head></head>${recovery}${post(film)}${post(set, { name: "set.par2" })}</nzb>`, repaired);
+    const fetches = calls.slice(start).map(([article]) => article);
+    const articles = fetches.filter((article) => article.startsWith(id)).map((article) => Number(article.slice(id.length, -1)));
+    assert.deepEqual([...new Set(articles)].sort((a, b) => a - b), sizes.map((_, number) => number), title);
+    if (fetched === "needed") {
+      assert.ok(fetches.findIndex((article) => article.startsWith(id)) > fetches.indexOf(source), title);
+    }
   }
 }
 
@@ -6495,20 +6523,41 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.match(damagedResult.fail_message, /checksum/i);
   assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damagedDestination}-` })).objects.length, 0);
-  const earlyStart = earlyReads.length;
-  const early = await add("Early publication", ["early-truncated-par2", "early-par2", "early-first", "early-second"],
-    0, "", { pp: "3" });
-  try {
-    await Promise.race([
-      earlyArchive.promise,
-      setTimeout(20_000, undefined, { ref: false }).then(() => { throw new Error("Second archive was not requested"); }),
-    ]);
-    const first = await until(() => bucket.get(`tv/Early publication-${early}/first/first.txt`));
-    assert.equal(await first.text(), "published early");
-  } finally {
-    nextArchive.resolve();
-  }
-  const earlyResult = await finished(early);
+  // Runs a job whose second archive waits, and records every output that anyone could see until the job ends.
+  const watched = async (title, nzb) => {
+    const gate = { reached: Promise.withResolvers(), released: Promise.withResolvers() };
+    held.set("<early-second>", gate);
+    const job = await addIndex(title, nzb, 0, { pp: "3" });
+    const seen = new Set();
+    let done = false;
+    const look = async () => {
+      for (const { key } of (await bucket.list({ prefix: `tv/${title}-${job}/` })).objects) seen.add(key.split("/").pop());
+      return seen.size;
+    };
+    if (nzb.includes("early-second")) {
+      try {
+        await Promise.race([
+          gate.reached.promise,
+          setTimeout(20_000, undefined, { ref: false }).then(() => { throw new Error("Second archive was not requested"); }),
+        ]);
+        await until(async () => await look() || await staging.head(`_staging/${job}-direct0/manifest.json`));
+        assert.deepEqual([...seen], [], `${title}: the first archive is unpacked, but not visible`);
+      } finally {
+        gate.released.resolve();
+        held.delete("<early-second>");
+      }
+    }
+    const watcher = (async () => { while (!done) { await look(); await setTimeout(20); } })();
+    const result = await finished(job).finally(() => { done = true; });
+    await watcher;
+    if (result.status === "Failed") {
+      assert.deepEqual([...seen], [], `${title}: output was visible before the job failed`);
+      assert.ok(!result.stage_log.some(({ name }) => name === "Publishing"), JSON.stringify(result.stage_log));
+    }
+    return [job, result];
+  };
+  const [early, earlyResult] = await watched("Early publication",
+    index(["early-truncated-par2", "early-par2", "early-first", "early-second"]));
   assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);
   assert.equal(await (await bucket.get(`tv/Early publication-${early}/second/second.txt`)).text(),
     "published after verification");
@@ -6517,13 +6566,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       // No packet of it is whole, so nothing shows that it is PAR2 data.
       `tv/Early publication-${early}/truncated.par2`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
-  const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
-  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
-  assert.deepEqual(indexReads, [indexKeys, []], "both indexes are read once across both early-publication steps");
-  const baselineIndexGets = 6;
-  const indexGets = indexReads.flat().length;
-  assert.ok(indexGets * 2 <= baselineIndexGets);
-  console.log(`Early publication PAR2 index GETs: ${baselineIndexGets} baseline, ${indexGets} with reuse`);
   const earlyDelivery = await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`));
   const earlyEvent = assertSigned(earlyDelivery, signingSecret);
   assert.equal(earlyEvent.event, "download.completed");
@@ -6543,8 +6585,6 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyDamagedResult = await finished(damaged);
   assert.equal(earlyDamagedResult.status, "Failed");
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
-  assert.ok(!earlyReads.some(({ reads }) => reads.includes(`_staging/${damaged}-d2/file`)),
-    "the damaged archive is never published early");
   assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
@@ -6552,37 +6592,41 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyAmbiguousResult = await finished(earlyAmbiguous);
   assert.equal(earlyAmbiguousResult.status, "Failed");
   assert.match(earlyAmbiguousResult.fail_message, /two files claim the same archive volume/);
-  assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Publishing"), "pack.zip was published early");
-  assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Withdrawing early output"),
-    JSON.stringify(earlyAmbiguousResult.stage_log));
+  assert.ok(!earlyAmbiguousResult.stage_log.some(({ name }) => name === "Publishing"), JSON.stringify(earlyAmbiguousResult.stage_log));
   assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${earlyAmbiguous}-` })).objects.length, 0);
-  // The archives are published before the last file arrives. It is not PAR2 data, whatever its name.
+  // The archives are whole. The last file is not PAR2 data, whatever its name.
   const unrelated = Buffer.from(Array.from({ length: 9_000 }, (_, i) => (i * 7 + 1) % 241));
   const earlyIndex = parts.get("<early-par2>")[1];
   const earlyMixed = Buffer.concat([earlyIndex, unrelated.subarray(0, 1_100)]);
+  const archives = ["early-par2", "early-first", "early-second"];
   for (const download_all_parity of [false, true]) {
     settings.output = { ...settings.output, download_all_parity };
     await saveSettings();
-    parts.set(`<early-mixed-${download_all_parity}-0>`, ["mixed.par2", earlyIndex, 0, earlyMixed.length]);
-    parts.set(`<early-mixed-${download_all_parity}-2>`, ["mixed.par2", earlyMixed.subarray(-100), earlyMixed.length - 100, earlyMixed.length]);
-    parts.set(`<early-ordinary-${download_all_parity}-0>`, ["early.vol1+1.par2", unrelated]);
-    for (const [title, name, ids, sizes] of [["mixed", "mixed.par2", [0, 1, 2], [earlyIndex.length, 1_000, 100]],
-      ["ordinary", "early.vol1+1.par2", [0], [unrelated.length]]]) {
-      const file = `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${
-        ids.map((id) => `<segment bytes="${sizes[id]}" number="${id + 1}">early-${title}-${download_all_parity}-${id}</segment>`).join("")}</segments></file>`;
+    for (const [title, name, body, sizes, lost, ids] of [
+      ["mixed", "mixed.par2", earlyMixed, [earlyIndex.length, 1_000, 100], 1, archives],
+      ["incomplete", "x.par2", unrelated, [4_096, 4_904], 1, archives],
+      ["incomplete single", "x.par2", unrelated, [4_096, 4_904], 1, ["early-pack-par2", "early-pack"]],
+      ["ordinary", "early.vol1+1.par2", unrelated, [unrelated.length], -1, archives],
+    ]) {
+      const id = `early-${title.replace(" ", "-")}-${download_all_parity}`;
+      let offset = 0;
+      const segments = sizes.map((size, number) => {
+        if (number !== lost) parts.set(`<${id}-${number}>`, [name, body.subarray(offset, offset + size), offset, body.length]);
+        offset += size;
+        return `<segment bytes="${size}" number="${number + 1}">${id}-${number}</segment>`;
+      });
+      const file = `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file>`;
       const label = `Early ${title} data ${download_all_parity}`;
-      const job = await addIndex(label, index(["early-par2", "early-first", "early-second"]).replace("</nzb>", `${file}</nzb>`), 0, { pp: "3" });
-      const result = await finished(job);
+      const [job, result] = await watched(label, index(ids).replace("</nzb>", `${file}</nzb>`));
       const outputs = (await bucket.list({ prefix: `tv/${label}-${job}/` })).objects.map(({ key }) => key.split("/").pop()).sort();
-      assert.ok(result.stage_log.some(({ name }) => name === "Publishing"), `${label}: an archive was published early`);
-      if (title === "mixed") {
-        assert.equal(result.status, "Failed", label);
-        assert.deepEqual(outputs, [], label);
-      } else {
+      if (title === "ordinary") {
         assert.equal(result.status, "Completed", result.fail_message);
         assert.deepEqual(outputs, [name, "first.txt", "second.txt"], label);
         assert.ok(Buffer.from(await (await bucket.get(`tv/${label}-${job}/${name}`)).arrayBuffer()).equals(unrelated));
+      } else {
+        assert.equal(result.status, "Failed", label);
+        assert.deepEqual(outputs, [], label);
       }
     }
   }
