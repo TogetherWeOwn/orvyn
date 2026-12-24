@@ -38,16 +38,17 @@ For live benchmark costs, set the `BENCHMARK_ACCOUNT_ID` Worker variable and the
 
 The default Wrangler targets are the production services, and every merge to `main` deploys them ([03 · Release](./03_release.md)). The `[env.staging]` blocks are the template for PR preview sites and for hand-run staging proofs. For remote smoke tests that need a custom domain, give a hand-run staging control a separate Access-protected domain with `--domains "$STAGING_HOST"`, its own Access settings, a fresh API key and a fresh shared control/articles encryption key, and set its `R2_S3_ACCOUNT_ID`, `R2_S3_ACCESS_KEY_ID` and `R2_S3_SECRET_ACCESS_KEY` secrets from a separate R2 token scoped to exactly the staging buckets. Use synthetic fixtures and keep external integrations disabled.
 
-To deploy by hand in an emergency, build first and then, with Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy):
+To deploy by hand in an emergency, first check the live Articles version and the commit you are about to deploy as [03 · Release](./03_release.md#checking-an-articles-target) says. If either fails, stop and [get back to a marked version](./03_release.md#getting-back-to-a-marked-version), which has its own commands. Then build and, with Wrangler 4.169.0 (add `--env staging` and the staging names to target a staging copy):
 
 ```sh
 bash .github/scripts/build-workers.sh
 export WRANGLER_BUILD_PREBUILT=1
 wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml
 wrangler deploy -c workers/egress/wrangler.toml
-# `lease_reports` in deploy-workers.sh has the number for the version you deploy.
-wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
-  --tag "$(git rev-parse HEAD)" --message "lease-reports=1 by hand"
+# Without this line in the checkout, the message would be false: stop here.
+grep -x 'lease_reports=1' .github/scripts/deploy-workers.sh &&
+  wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
+    --tag "$(git rev-parse HEAD)" --message "lease-reports=1 by hand"
 wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml
 wrangler deploy --keep-vars -c workers/control/wrangler.toml
 ```
@@ -66,11 +67,11 @@ tools/obs-watch.py --from 2026-12-04T20:20:00Z --to 2026-12-04T20:55:00Z \
 
 ### Rolling back
 
-For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Then:
+For a failed or partial deployment, use the run summary and Cloudflare's Deployments tab to identify the services that changed. If the previous Worker versions support the current schema, use Cloudflare version rollback on the affected services and verify authenticated health. Name each version yourself. Then:
 
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
-- Deploy the corresponding control and articles versions together, except when you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix).
-- Do not take Articles below its [rollback floor](./03_release.md#lease-reports), even when the previous version supports the current schema.
+- Do not take Articles below its [rollback floor](./03_release.md#lease-reports), even when the previous version supports the current schema. [Check](./03_release.md#checking-an-articles-target) each Articles version before you make it live. This holds for every rollback below as well.
+- Deploy the corresponding control and articles versions together, except when that Articles version fails the check or you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix). Then only control goes back. No check in CI covers that pair, so download a test job afterwards.
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
