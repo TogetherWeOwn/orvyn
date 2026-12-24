@@ -140,6 +140,9 @@ class Run:
         pending.write_text(json.dumps(self.state, indent=2) + "\n")
         pending.replace(path)
 
+    def settings_unproven(self):
+        return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
+
     def step(self, name, **detail):
         self.receipt["steps"].append({"step": name, "at": int(time.time()), **detail})
 
@@ -461,14 +464,9 @@ class Run:
                 errors.append(redact(f"{label}: {type(error).__name__}: {error}"))
                 return False
 
-        if self.state.get("settings_intent") and not self.state.get("settings_applied"):
-            def confirm():
-                current, _ = self.target.settings()
-                landed = any(f"{s['host']}:{s['port']}" == self.state["fixture_provider"] for s in current["servers"])
-                self.journal(settings_applied=landed, settings_intent=False)
-            attempt("settings write outcome", confirm)
-        if self.state.get("settings_applied"):
+        if self.settings_unproven():
             def settings():
+                # Always write: the new revision rejects a configure request that is still in flight.
                 baseline, fixture = self.state["baseline"], self.state["fixture_provider"]
                 self.target.save_settings(lambda config: restore_owned(config, baseline, fixture))
                 restored, _ = self.target.settings()
@@ -476,7 +474,7 @@ class Run:
                     raise RuntimeError("owned settings differ from the recorded baseline")
                 if hasattr(self, "baseline"):
                     self.receipt["settings_identical"] = restored == self.baseline
-                self.journal(settings_applied=False)
+                self.journal(settings_applied=False, settings_intent=False)
             attempt("settings", settings)
 
         def reconcile():
@@ -524,7 +522,7 @@ class Run:
                     raise RuntimeError(f"jobs started while the fixture provider was configured: {foreign}")
             attempt("proof window", window)
         if self.state.get("paused_by_run"):
-            if self.state.get("settings_applied"):
+            if self.settings_unproven():
                 errors.append("queue left paused because settings were not restored; run recover")
             else:
                 def resume():
