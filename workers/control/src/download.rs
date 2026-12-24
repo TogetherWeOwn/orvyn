@@ -197,10 +197,16 @@ struct LeaseRequest {
     cap: u8,
     /// Sockets the object has open or is about to open.
     holding: u16,
+    /// The failure to record. An original object from before `cooldown` may take the account from
+    /// the job's present settings, and holds back every account after a connection limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
-    /// The storage key and length of the cooldown to start if the job has stopped, when the
-    /// original object can no longer read the settings the failure belongs to.
+    /// A refused login or connection limit that an original object from before `cooldown` must
+    /// not see. No lane object sends it yet, so that one that does finds it understood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<FailureKind>,
+    /// The storage key and length of the failed account's or endpoint's own cooldown. It starts
+    /// instead of the failure's when the job is not known to run with the settings that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cooldown: Option<(String, u64)>,
 }
@@ -1374,6 +1380,7 @@ impl ProviderConnections {
             cap,
             holding,
             failure: failure.map(|(failure, _)| failure),
+            refused: None,
             cooldown,
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
@@ -1410,24 +1417,41 @@ impl ProviderConnections {
             return Err(error("invalid provider lease"));
         }
         let db = Db::new(&self.env)?;
-        let settings =
-            config::ArticleSettings::for_batch(&self.env, &db, &request.job, &mut request.snapshot);
+        let settings = config::ArticleSettings::for_report(
+            &self.env,
+            &db,
+            &request.job,
+            &mut request.snapshot,
+        );
+        // Without its settings the job may have stopped or been given another account. The lane
+        // object gets no connections then, but its failure still starts its own cooldown.
+        let ((snapshot, current, active), refusal) = match settings.await {
+            Ok(settings) => (settings, job_stopped()),
+            Err(err) => (
+                config::ArticleSettings::remembered(request.snapshot.as_deref()),
+                Err(err),
+            ),
+        };
         let storage = self.state.storage();
-        let Some((snapshot, current)) = settings.await? else {
+        let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
             if let Some((key, length)) = &request.cooldown {
                 storage
                     .put(key, worker::Date::now().as_millis() + length)
                     .await?;
             }
-            return job_stopped();
+            return refusal;
         };
         let server =
             provider(&snapshot, request.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let live = current.saved_server(server).unwrap_or(server);
         let keys = Cooldown::new(server);
-        keys.record(&storage, &live.policy, request.failure, false)
+        let failure = request.failure.or(request.refused);
+        keys.record(&storage, &live.policy, failure, !active)
             .await?;
+        if !active {
+            return refusal;
+        }
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
         let own = self.promised.get() != 0 || now < self.reserved.get();
