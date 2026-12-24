@@ -1845,3 +1845,99 @@ fn too_few_intact_large_block_slices_are_unrepairable() {
     }))
     .unwrap();
 }
+
+/// Blocks 0 and 1 tell the files apart, block 2 is the same, and block 3 of the first is zeros.
+fn versions() -> [Vec<u8>; 2] {
+    let version = |start: [u8; 2], end: u8| {
+        let blocks = [[start[0]; 16], [start[1]; 16], [9; 16], [end; 16]];
+        blocks.concat()
+    };
+    [version([1, 2], 0), version([3, 4], 5)]
+}
+
+fn identified(change: impl Fn(&mut Vec<u8>), mut budget: u64) -> Option<usize> {
+    let storage = support::Memory::default();
+    let cancel = CancellationToken::new();
+    let [first, second] = versions();
+    let volume = parity(16, &[(b"one!", &first), (b"two!", &second)], 0);
+    let mut download = first;
+    change(&mut download);
+    futures_executor::block_on(run_job(
+        &storage,
+        &storage,
+        "identify",
+        &cancel,
+        async |job| {
+            let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
+            let download = job.stage("download", stream::iter([Ok(download)])).await?;
+            let volumes = [&volume];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            Ok(set
+                .identify(&storage, &download, &[0, 1], &mut budget, &cancel)
+                .await
+                .unwrap())
+        },
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_download_is_identified_by_a_block_that_only_one_file_has() {
+    assert_eq!(identified(|data| data[..16].fill(0), 64), Some(0));
+    assert_eq!(identified(|data| data[..32].fill(0), 64), None, "shared");
+    assert_eq!(
+        identified(|data| data[48..].fill(5), 64),
+        Some(1),
+        "block 3"
+    );
+    assert_eq!(
+        identified(|data| data.truncate(63), 64),
+        None,
+        "other length"
+    );
+    // The block that tells the files apart is the third one read.
+    assert_eq!(identified(|data| data[..16].fill(0), 47), None, "budget");
+}
+
+#[test]
+fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
+    let block_size = 10_000;
+    for length in [1, 9_999, 10_000, 10_001, 30_500] {
+        let data: Vec<u8> = (0..length)
+            .map(|index| (index * 7 % 251 + 1) as u8)
+            .collect();
+        let file = File {
+            id: [0; 16],
+            name: b"file.bin".to_vec(),
+            length,
+            md5: [0; 16],
+            first_16k_md5: [0; 16],
+            slices: data
+                .chunks(block_size)
+                .map(|chunk| {
+                    let mut block = chunk.to_vec();
+                    block.resize(block_size, 0);
+                    SliceChecksum {
+                        md5: [0; 16],
+                        crc32: crc32fast::hash(&block),
+                    }
+                })
+                .collect(),
+        };
+        let checksum = file.checksum(block_size as u64).unwrap();
+        let crc32 = crc32fast::hash(&data);
+        assert_eq!(checksum.length(), length);
+        assert!(checksum.matches(length, crc32), "{length}");
+        assert!(!checksum.matches(length, crc32 ^ 1), "{length}");
+        // The same bytes with one of the padding zeros are another file.
+        let longer = crc32fast::hash(&[&data[..], &[0]].concat());
+        assert!(!checksum.matches(length + 1, longer), "{length}");
+        let unchecked = File {
+            slices: Vec::new(),
+            ..file
+        };
+        assert!(unchecked.checksum(block_size as u64).is_none());
+    }
+}

@@ -115,27 +115,40 @@ impl RecoverySlice {
         checksum.update(unchecked.set_id);
         checksum.update(RECOVERY);
         checksum.update(unchecked.exponent.to_le_bytes());
-        let mut position = 0;
-        while position < block_size {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled.into());
-            }
-            let length = (block_size - position).min(MAX_RANGE_BYTES as u64) as usize;
-            let bytes = store
-                .read_range(volume.key(), self.offset + position, length)
-                .await?;
-            if bytes.len() != length {
-                return Err(StorageError::SizeMismatch {
-                    expected: length as u64,
-                    actual: bytes.len() as u64,
-                }
-                .into());
-            }
-            checksum.update(&bytes);
-            position += length as u64;
-        }
+        let end = self.offset + block_size;
+        hash_range(store, volume, self.offset..end, &mut checksum, cancel).await?;
         Ok(checksum.finalize()[..] == unchecked.md5)
     }
+}
+
+/// Hashes a range of a staged file. True when all its bytes are zero.
+pub(crate) async fn hash_range(
+    store: &impl RangeStore,
+    artifact: &StagedArtifact,
+    range: std::ops::Range<u64>,
+    checksum: &mut Md5,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let mut position = range.start;
+    let mut blank = true;
+    while position < range.end {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        let length = (range.end - position).min(MAX_RANGE_BYTES as u64) as usize;
+        let bytes = store.read_range(artifact.key(), position, length).await?;
+        if bytes.len() != length {
+            return Err(StorageError::SizeMismatch {
+                expected: length as u64,
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        blank &= bytes.iter().all(|&byte| byte == 0);
+        checksum.update(&bytes);
+        position += length as u64;
+    }
+    Ok(blank)
 }
 
 #[derive(Debug)]

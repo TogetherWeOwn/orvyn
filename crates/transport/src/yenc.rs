@@ -21,6 +21,8 @@ pub struct Decoded {
     pub part: Option<u64>,
     /// CRC32 of the decoded bytes, computed whether or not the trailer carries one.
     pub crc32: u32,
+    /// CRC32 of the whole file, when a multipart trailer has it.
+    pub file_crc32: Option<u32>,
 }
 
 struct Header {
@@ -174,11 +176,7 @@ fn decode_body<'a>(
     crc.update(&output[checksummed..bytes_written]);
     let actual = crc.finalize();
     if let Some(checksum) = checksum {
-        let expected = std::str::from_utf8(checksum)
-            .ok()
-            .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-            .ok_or(Error::Framing("invalid CRC32"))?;
+        let expected = crc32(checksum).ok_or(Error::Framing("invalid CRC32"))?;
         if expected != actual {
             return Err(Error::Checksum { expected, actual });
         }
@@ -189,7 +187,15 @@ fn decode_body<'a>(
         offset,
         part,
         crc32: actual,
+        file_crc32: part.and(field(trailer, b"crc32=")).and_then(crc32),
     })
+}
+
+fn crc32(checksum: &[u8]) -> Option<u32> {
+    std::str::from_utf8(checksum)
+        .ok()
+        .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
 }
 
 struct Lines<'a> {
@@ -325,6 +331,7 @@ mod tests {
                         offset,
                         part,
                         crc32: 0xcbf4_3926,
+                        file_crc32: None,
                     }
                 );
             }
@@ -443,6 +450,7 @@ mod tests {
                 offset: 0,
                 part: None,
                 crc32: 0x2905_8c73,
+                file_crc32: None,
             }
         );
         assert_eq!(output[..256], expected);
@@ -466,7 +474,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn multipart_checks_the_part_size_and_crc() {
-        let input = b"=ybegin part=2 total=3 line=128 size=900 name=test\n=ypart begin=10 end=18\n[\\]^_`abc\n=yend size=9 part=2 pcrc32=cbf43926 crc32=00000000";
+        let input = b"=ybegin part=2 total=3 line=128 size=900 name=test\n=ypart begin=10 end=18\n[\\]^_`abc\n=yend size=9 part=2 pcrc32=cbf43926 crc32=0badcafe";
         let mut output = [0; 9];
         assert_eq!(
             decode(input, &mut output).unwrap(),
@@ -476,9 +484,16 @@ mod tests {
                 offset: 9,
                 part: Some(2),
                 crc32: 0xcbf4_3926,
+                file_crc32: Some(0x0bad_cafe),
             }
         );
         assert_eq!(&output, b"123456789");
+        // Only the checksum of the part decides whether the article is damaged.
+        let odd = String::from_utf8(input.to_vec())
+            .unwrap()
+            .replace("0badcafe", "none");
+        let (_, info) = decode_owned(odd.as_bytes()).unwrap();
+        assert_eq!((info.crc32, info.file_crc32), (0xcbf4_3926, None));
         assert_eq!(decode(input, &mut output[..8]), Err(Error::Output));
         let bad_crc = b"=ybegin size=1 name=x\nA\n=yend size=1 crc32=00000000";
         assert!(matches!(

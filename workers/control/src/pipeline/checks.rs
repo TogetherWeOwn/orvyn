@@ -533,6 +533,7 @@ pub(super) async fn volumes_match_parity(
                     name: name.to_string(),
                     bytes: 0,
                     complete: false,
+                    verbatim: false,
                     digest: None,
                     crcs: None,
                     etag: None,
