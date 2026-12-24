@@ -831,7 +831,8 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
-        // Set by every delay in which the job can stop or get other settings.
+        // Set when the batch waited for connections, in which time its job, the live settings,
+        // the quota and the cooldown can change.
         let mut waited = false;
         let (mut limit, mut promise) = loop {
             if batch.shard != 0 {
@@ -922,7 +923,13 @@ impl ProviderConnections {
         };
         let lanes = promise.1;
         self.sockets_open.set(true);
-        self.save().await?;
+        if self.save().await? {
+            let settings =
+                config::ArticleSettings::for_batch(&self.env, &db, &batch.job, &mut batch.snapshot);
+            if settings.await?.is_none() {
+                return job_stopped();
+            }
+        }
         let charges = (0..lanes)
             .map(|_| Cell::new(crate::provider_usage::Transfer::default()))
             .collect::<Vec<_>>();
@@ -1186,16 +1193,18 @@ impl ProviderConnections {
         worker::Date::now().as_millis() < self.settled.get()
     }
 
-    async fn save(&self) -> Result<()> {
+    /// Stores the ledger if it changed, and returns whether it did.
+    async fn save(&self) -> Result<bool> {
         let mut ledger = self.leases.borrow().counts();
         if self.sockets_open.get() {
             ledger |= SOCKETS_OPEN;
         }
         // Set first, so a change made during the write is written after it.
-        if self.saved.replace(Some(ledger)) != Some(ledger) {
+        let changed = self.saved.replace(Some(ledger)) != Some(ledger);
+        if changed {
             self.state.storage().put(LEDGER, ledger).await?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// The most sockets this object has open, or may still open for its running batches.
@@ -1413,7 +1422,8 @@ impl ProviderConnections {
                 self.leases.borrow_mut().release(shard, serial);
             }
         }
-        self.save().await
+        self.save().await?;
+        Ok(())
     }
 
     fn disconnect(&self, server: &config::Server) {

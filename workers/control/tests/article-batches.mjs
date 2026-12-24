@@ -144,7 +144,8 @@ export async function assertArticleBatches(wrangler) {
     await check("the next batch", send("original", "a", first), served("first"));
     const warm = await used();
     await check("the next batch's decrypts", warm.decrypts, 0);
-    await check("the next batch's settings queries", warm.queries, cold.queries);
+    // The first batch looks at its job again once the ledger is written.
+    await check("settings queries of the first and the next batch", [cold.queries, warm.queries], [2, 1]);
 
     for (const route of Object.keys(routes)) {
       for (const [label, change] of Object.entries(stopped)) {
