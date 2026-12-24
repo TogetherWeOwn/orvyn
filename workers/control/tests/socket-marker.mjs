@@ -10,6 +10,25 @@ const root = new URL("../", import.meta.url);
 const configKey = randomBytes(32);
 // How long an object that may have lost its sockets refuses batches after a restart.
 const SETTLE_MS = 1_000;
+const WAIT_MS = 30_000;
+
+async function within(promise, label) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} took over ${WAIT_MS} ms`)), WAIT_MS);
+  });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/// Waits until a batch reaches a point where the test holds it, and fails as soon as it ends first.
+const reach = (reached, answer, label) => Promise.race([
+  reached,
+  answer.then((status) => assert.fail(`${label} ended early: ${JSON.stringify(status)}`)),
+]);
 
 function seal(settings) {
   const nonce = randomBytes(12);
@@ -42,6 +61,14 @@ export async function assertSocketMarker(wrangler) {
   assert.notEqual(modules[1].contents, contents, "the fixture replaces the provider's sockets");
 
   const on = {};
+  const checks = new Map();
+  const gates = new Set();
+  /// A promise that the test resolves, or that ends with the test.
+  const gate = () => {
+    const made = Promise.withResolvers();
+    gates.add(made);
+    return made;
+  };
   const mf = new Miniflare(convertV4MiniflareOptions({
     handleStructuredLogs() {},
     workers: [{
@@ -52,6 +79,7 @@ export async function assertSocketMarker(wrangler) {
       async outboundService(request) {
         const event = new URL(request.url).hostname.split(".")[0];
         const detail = await request.json();
+        if (event === "check") checks.set(detail.object, (checks.get(detail.object) ?? 0) + 1);
         const reply = await on[event]?.(detail);
         return new Response(event === "body" ? article(detail.id) : reply);
       },
@@ -67,7 +95,9 @@ export async function assertSocketMarker(wrangler) {
       db.prepare("INSERT INTO jobs (id, name, category, priority, bytes) VALUES ('a', 'a', 'fixture', 0, 3)"),
     ]);
     const stop = () => db.prepare("UPDATE jobs SET state = 'completed', running = 0 WHERE id = 'a'").run();
-    const advance = (ms) => worker.fetch("https://fixture.internal/advance", { method: "POST", body: String(ms) });
+    const fixture = (path, body) => within(
+      worker.fetch(`https://fixture.internal/${path}`, { method: "POST", body }).then((reply) => reply.json()), `fixture ${path}`);
+    const advance = (ms) => fixture("advance", String(ms));
 
     const wrong = [];
     const check = (label, actual, expected) => {
@@ -86,35 +116,38 @@ export async function assertSocketMarker(wrangler) {
         transport: { mode: "direct_tls" }, policy: { reuse_connections: true },
       }] });
       const id = providers.idFromName(route === "lane" ? `${host}#1` : host);
-      const call = (path, body) => providers.get(id).fetch(`https://provider.internal/${path}`, { method: "POST", body });
+      const call = (path, body) => within((async () => {
+        const response = await providers.get(id).fetch(`https://provider.internal/${path}`, { method: "POST", body });
+        return { status: response.status, body: await response.text() };
+      })(), `${host} ${path}`);
       const run = () => db.prepare("UPDATE jobs SET state = 'active', running = 1, started = 1, cleanup = 0, snapshot = ? WHERE id = 'a'")
         .bind(sealed).run();
       let sent = 0;
       // An object keeps the sockets only of a provider that is still saved.
       await db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed).run();
       await run();
+      const request = () => call(route, JSON.stringify({
+        job: "a", server: 0, ids: [`<${route}-${name}-${sent += 1}>`], lanes: 1,
+        snapshot: createHash("sha256").update(sealed).digest("hex").slice(0, 32),
+        ...(route === "lane" && { shard: 1, shards: 2 }),
+      }));
       return {
         object: id.toString(),
         run,
-        send: async () => {
-          const response = await call(route, JSON.stringify({
-            job: "a", server: 0, ids: [`<${route}-${name}-${sent += 1}>`], lanes: 1,
-            snapshot: createHash("sha256").update(sealed).digest("hex").slice(0, 32),
-            ...(route === "lane" && { shard: 1, shards: 2 }),
-          }));
-          await response.arrayBuffer();
-          return response.status;
-        },
-        marked: async () => (await call("fixture-marked")).json(),
-        alarm: async () => (await call("fixture-alarm")).json(),
+        request,
+        send: async () => (await request()).status,
+        checks: () => checks.get(id.toString()) ?? 0,
+        faults: async () => (await fixture("")).faults[id.toString()] ?? [],
+        marked: async () => JSON.parse((await call("fixture-marked")).body),
+        alarm: async () => JSON.parse((await call("fixture-alarm")).body),
         restart: () => assert.rejects(call("fixture-restart"), /fixture restart/),
-        connects: async () => (await (await worker.fetch("https://fixture.internal/")).json())[host] ?? 0,
+        connects: async () => (await fixture("")).connects[host] ?? 0,
       };
     };
     /// Holds the next batches at their last settings check. `skip` counts the checks before it
     /// when other batches have already set the marker.
     const hold = (target, count = 1, skip) => {
-      const held = Array.from({ length: count }, () => ({ reached: Promise.withResolvers(), go: Promise.withResolvers() }));
+      const held = Array.from({ length: count }, () => ({ reached: gate(), go: gate() }));
       let next = 0;
       on.check = ({ object, marked }) => {
         if (object !== target.object || next === count) return;
@@ -128,24 +161,34 @@ export async function assertSocketMarker(wrangler) {
     const refuse = async (target, skip) => {
       const [last] = hold(target, 1, skip);
       const answer = target.send();
-      const marked = await Promise.race([last.reached.promise, answer.then((status) => `answered ${status}`)]);
+      const marked = await reach(last.reached.promise, answer, "the batch to refuse");
       await stop();
       last.go.resolve();
       const status = await answer;
       await target.run();
       return [marked, status];
     };
+    /// Shows that `skip` finds the last check: the same batch reads without another one.
+    const checkLast = async (label, target, skip) => {
+      const [last] = hold(target, 1, skip);
+      const answer = target.send();
+      const marked = await reach(last.reached.promise, answer, label);
+      const before = target.checks();
+      last.go.resolve();
+      check(`${label}, marker at its last check, answer and later checks`,
+        [marked, await answer, target.checks() - before], [true, 200, 0]);
+    };
     /// Starts a batch whose article the provider does not send until `go`.
     const read = async (target) => {
-      const reached = Promise.withResolvers();
-      const go = Promise.withResolvers();
+      const reached = gate();
+      const go = gate();
       on.body = () => {
         delete on.body;
         reached.resolve();
         return go.promise;
       };
       const answer = target.send().catch(() => "lost");
-      await Promise.race([reached.promise, answer.then((status) => assert.fail(`the batch did not read: ${status}`))]);
+      await reach(reached.promise, answer, "the batch to read");
       return { answer, go: go.resolve };
     };
     /// A restart that lost sockets keeps new batches off the provider for exactly the delay.
@@ -162,6 +205,22 @@ export async function assertSocketMarker(wrangler) {
     };
 
     for (const route of ["original", "lane"]) {
+      // The refusals below hold a batch at its last check in these four states.
+      let control = await provider(route, "last-fresh");
+      await checkLast(`${route}, first batch`, control);
+      await checkLast(`${route}, batch beside a kept socket`, control, 1);
+      control = await provider(route, "last-reading");
+      const other = await read(control);
+      await checkLast(`${route}, batch beside a reading one`, control, 1);
+      other.go();
+      check(`${route}, reading batch beside it`, await other.answer, 200);
+      control = await provider(route, "last-restarted");
+      check(`${route}, batch before the restart`, await control.send(), 200);
+      await control.restart();
+      check(`${route}, batch right after the control's restart`, await control.send(), 429);
+      await advance(SETTLE_MS);
+      await checkLast(`${route}, batch after the restart's delay`, control, route === "lane" ? 2 : 1);
+
       // Nothing opened a socket, so no restart delays a batch, however often the object restarts.
       let target = await provider(route, "refused");
       check(`${route}, refused batch`, await refuse(target), [true, 409]);
@@ -182,9 +241,16 @@ export async function assertSocketMarker(wrangler) {
       // The last check may fail instead of refusing the batch.
       target = await provider(route, "failed");
       const [failing] = hold(target);
+      const failed = target.request();
+      check(`${route}, marker at the check that fails`,
+        await reach(failing.reached.promise, failed, `${route}, batch whose last check fails`), true);
+      check(`${route}, failed checks before the last one`, await target.faults(), []);
+      const before = target.checks();
       failing.go.resolve("fail");
-      const failed = await target.send().catch(() => 500);
-      check(`${route}, batch whose last check failed`, [failed, await target.connects()], [500, 0]);
+      // The object answers any error with this response. The fixture says which read threw it.
+      check(`${route}, batch whose last check failed`, await failed, { status: 500, body: "Internal service unavailable" });
+      check(`${route}, failed checks, later checks and connections`,
+        [await target.faults(), target.checks() - before, await target.connects()], [[true], 0, 0]);
       check(`${route}, marker after the failed check`, await target.marked(), false);
       await target.restart();
       check(`${route}, batch right after the failed check's restart`, await target.send(), 200);
@@ -194,7 +260,7 @@ export async function assertSocketMarker(wrangler) {
       target = await provider(route, "crashed");
       const [crashed] = hold(target);
       const lost = target.send().catch(() => "lost");
-      check(`${route}, marker during the last check`, await crashed.reached.promise, true);
+      check(`${route}, marker during the last check`, await reach(crashed.reached.promise, lost, `${route}, batch that the restart loses`), true);
       await target.restart();
       crashed.go.resolve();
       check(`${route}, batch that the restart lost`, await lost, "lost");
@@ -238,7 +304,7 @@ export async function assertSocketMarker(wrangler) {
         target = await provider(route, `both-${second}`);
         const [one, two] = hold(target, 2);
         const first = target.send();
-        await one.reached.promise;
+        await reach(one.reached.promise, first, `${label}, first batch`);
         // Every check now finds the marker, so let the second batch's first check pass.
         const last = on.check;
         let passed = false;
@@ -250,7 +316,8 @@ export async function assertSocketMarker(wrangler) {
           return last(detail);
         };
         const late = second === "reads" ? read(target) : target.send();
-        await two.reached.promise;
+        await reach(two.reached.promise, late, `${label}, second batch`);
+        const before = target.checks();
         await stop();
         one.go.resolve();
         check(`${label}, first batch`, await first, 409);
@@ -265,6 +332,7 @@ export async function assertSocketMarker(wrangler) {
           check(`${label}, batch right after the restart`, await target.send(), 200);
         } else {
           const { go } = await late;
+          check(`${label}, checks after its last one`, target.checks() - before, 0);
           await delayed(label, target);
           go();
         }
@@ -275,6 +343,7 @@ export async function assertSocketMarker(wrangler) {
     assert.deepEqual(wrong, [], `socket marker\n${wrong.join("\n")}`);
     process.stdout.write("Socket marker outlives a refused batch only while another batch has sockets\n");
   } finally {
+    gates.forEach(({ resolve }) => resolve());
     await mf.dispose();
   }
 }

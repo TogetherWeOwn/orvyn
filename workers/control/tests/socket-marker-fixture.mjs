@@ -15,6 +15,8 @@ globalThis.Date = class extends RealDate {
 };
 
 const connects = {};
+/// For each object, whether the marker was set at each settings read that the test made fail.
+const faults = {};
 const alarms = new Map();
 const marked = async (storage) => Number(await storage.get("leases") ?? 0) >= 2 ** 32;
 const tell = async (event, detail) =>
@@ -71,7 +73,10 @@ class D1Database {
       const bound = statement.bind(...values);
       return { first: async (...args) => {
         const detail = { object: String(this.ctx.id), marked: await marked(this.ctx.storage) };
-        if (await tell("check", detail) === "fail") throw new Error("fixture database error");
+        if (await tell("check", detail) === "fail") {
+          (faults[detail.object] ??= []).push(detail.marked);
+          throw new Error("fixture database error");
+        }
         return bound.first(...args);
       } };
     } };
@@ -132,6 +137,6 @@ export default {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/advance") clock += Number(await request.text());
-    return Response.json(connects);
+    return Response.json({ connects, faults });
   },
 };
