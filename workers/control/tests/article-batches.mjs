@@ -471,6 +471,96 @@ export async function assertArticleBatches(wrangler) {
     }
     for (const kind of ["auth", "limit", "outage"]) await refuse("original", kind, "running");
 
+    // A kept connection dies beside a login, and the settings query before it logs in again
+    // fails or finds the job stopped. The batch asks the provider for nothing more, and a
+    // refusal of the login counts whether it arrives before or after that query's answer.
+    const recheck = async (route, kind, change, order, fault = true) => {
+      const name = `recheck-${route}-${kind}-${change}-${order}-${fault ? "fault" : "none"}`;
+      const host = `closing-${name}.example.net`;
+      const { reply, policy, endpoint } = refusals[kind] ?? {};
+      const provider = (user) => seal({ servers: [{ ...server(host, user), policy: { reuse_connections: true, ...policy } }] });
+      const [before, after] = [provider("before"), provider("after")];
+      const twoDead = order === "two-dead";
+      await run("a", before);
+      await restart(before);
+      const primes = Array.from({ length: twoDead ? 2 : 1 }, (_, i) => `<prime-${name}-${i}>`);
+      const { status: primed, read: kept } = await send(route, "a", before, { ids: primes, host, lanes: 1 });
+      await check(`${name}, batch that leaves connections`, [primed, kept], [200, primes.length]);
+      const object = providers.idFromName(route === "lane" ? `${host}#1` : host).toString();
+      const [started, refused, answered] = [0, 0, 0].map(() => Promise.withResolvers());
+      const reports = [];
+      let dead = 0;
+      let queries = 0;
+      let used = 0;
+      on.leased = (_, lease) => {
+        if (lease.failure) reports.push([lease.status, Number(lease.answer) > 0]);
+      };
+      on.login = async () => {
+        if (queries) used += 1;
+        started.resolve();
+        if (order === "recheck-first") await answered.promise;
+        return reply;
+      };
+      on.closing = () => refused.resolve();
+      on.body = async () => {
+        if (queries) used += 1;
+        if (!twoDead) await (order === "refusal-first" ? refused : started).promise;
+        dead += 1;
+        return true;
+      };
+      on.settings = async (id) => {
+        if (id !== object || !dead) return undefined;
+        queries += 1;
+        // The other dead connection's query succeeds, but only after this one's failure.
+        if (queries > 1) return answered.promise;
+        if (twoDead) await until(() => dead === 2, `${name}: both connections die`);
+        if (change === "cleared") await stop("a", stopped["finished and cleaned up"]);
+        else if (change === "login") await restart(after);
+        // Without a fault nothing tells when the batch has the answer.
+        if (!fault) globalThis.setTimeout(answered.resolve, 100);
+        return fault ? "fail" : undefined;
+      };
+      on.failed = () => answered.resolve();
+      const from = logins.length;
+      await watch("settings");
+      const { status, read: count } = await send(route, "a", before, { ids: [`<${name}-1>`, `<${name}-2>`], host, lanes: 1 });
+      await watch("");
+      for (const event of Object.keys(on)) delete on[event];
+      await check(`${name}, batch`, [status, count], [fault ? 500 : 409, false]);
+      await check(`${name}, logins, and logins and articles after the query`, [logins.length - from, used], [twoDead ? 0 : 1, 0]);
+      const running = change === "running";
+      if (route === "lane") await check(`${name}, reports and grants`, reports, reply ? [[running ? 503 : 409, false]] : []);
+
+      const attempt = async (sealed, by) => {
+        await run("b", sealed);
+        const start = logins.length;
+        let answer;
+        await until(async () => (answer = await send(by, "b", sealed, { host })).status !== 429, `${name}: the next batch is answered`);
+        return [answer.status, answer.read, reply ? logins.length - start : 0];
+      };
+      for (const by of new Set(["original", route])) {
+        await check(`${name}, next batch of the same account, ${by}`, attempt(before, by), reply ? [503, false, 0] : [200, 1, 0]);
+      }
+      if (!reply) return;
+      // The original object cannot tell whether the job stopped, so a limit it met itself holds
+      // back only the account. It does look at the job again when a lane object reports one.
+      const wholeHost = endpoint || (kind === "limit" && route === "lane" && running);
+      await check(`${name}, next batch of another account`, attempt(after, "original"), wholeHost ? [503, false, 0] : [200, 1, 1]);
+    };
+    for (const route of ["original", "lane"]) {
+      for (const kind of ["auth", "limit", "outage"]) {
+        for (const order of ["refusal-first", "recheck-first"]) {
+          for (const change of ["running", "cleared", "login"]) await recheck(route, kind, change, order);
+        }
+        await recheck(route, kind, "cleared", "recheck-first", false);
+      }
+      // A login that the provider accepts, and a second dead connection.
+      for (const order of ["recheck-first", "two-dead"]) {
+        await recheck(route, "accepted", "running", order);
+        await recheck(route, "accepted", "cleared", order, false);
+      }
+    }
+
     // A lease without a failure is refused for a stopped job, and records nothing.
     const leaseHost = "lease-stopped.example.net";
     const leased = seal({ servers: [server(leaseHost, "leased")] });

@@ -19,12 +19,23 @@ class D1Database {
   prepare(query) {
     if (/\bsealed\b/.test(query)) used.queries++;
     const statement = this.inner.prepare(query);
+    if (this.ctx && watched === "settings" && /\bsealed\b/.test(query)) {
+      return { bind: (...values) => ({ first: (...args) => this.settings(statement.bind(...values), args) }) };
+    }
     if (!this.ctx || !query.includes("SELECT quota_used_bytes")) return statement;
     used.quotas++;
     return { bind: (...values) => {
       const bound = statement.bind(...values);
       return { first: (...args) => watch("quota", this.ctx, () => bound.first(...args)) };
     } };
+  }
+
+  /// The test may make the query fail, and hears when the batch has the error.
+  async settings(statement, args) {
+    const hostname = String(this.ctx.id);
+    if (await (await tell("settings", { hostname })).text() !== "fail") return statement.first(...args);
+    setTimeout(() => this.ctx.waitUntil(tell("failed", { hostname })), 0);
+    return this.inner.prepare("SELECT 1 FROM injected_failure").first();
   }
 
   batch(statements) {
