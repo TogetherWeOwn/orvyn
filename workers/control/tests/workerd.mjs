@@ -6138,7 +6138,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
     // The poster gave the checksum of the whole file.
     ...[0, 1, 2].map((lost) => [`interleaved volume without article ${lost} and its checksum`,
       wovenLost(3_000, lost, true, woven, woven), repaired]),
-    ["interleaved volume without article 1 and the checksum of another file",
+    ["interleaved volume without article 1 and another checksum",
       wovenLost(3_000, 1, false, changed(woven, 3_100), changed(woven, 3_100)), null],
     // Only the lost article holds other bytes, and the checksum of the whole file shows it.
     ...[
@@ -6150,7 +6150,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
       const body = foreign(genuine, sizes, lost);
       return [[`other data only in the lost article of ${place}`,
         beside(set, genuine, false, body, { name, sizes, lost, whole: body }), null],
-      [`lost article in ${place} of a volume with its checksum`,
+      [`lost article in ${place} with its checksum`,
         beside(set, genuine, true, genuine, { name: "suspect.vol0+1.par2", sizes, lost, whole: genuine }), repaired]];
     }),
     // The set of this volume is the only one that describes the note.

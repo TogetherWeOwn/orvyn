@@ -191,7 +191,7 @@ fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
             _ => None,
         });
         if last {
-            packets.last()
+            packets.next_back()
         } else {
             packets.next()
         }
