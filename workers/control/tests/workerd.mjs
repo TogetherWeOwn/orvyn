@@ -599,7 +599,7 @@ async function articles(request) {
   for (const id of ids) calls.push([id, server]);
   for (const id of ids) {
     const refused = await articleGates.get(id)?.();
-    if (refused) return refused;
+    if (refused instanceof Response) return refused;
   }
   if (ids.some((id) => id.startsWith("<sample-"))) {
     const fault = sampleFailure.fault?.(ids, server);
@@ -916,7 +916,7 @@ async function outbound(request) {
     const id = await request.text();
     calls.push([id, 0]);
     const refused = await articleGates.get(id)?.();
-    if (refused) return refused;
+    if (refused instanceof Response) return refused;
     const [name, data] = parts.get(id);
     return new Response(Buffer.concat([
       Buffer.from(`222 body\r\n=ybegin line=${data.length} size=${data.length} name=${name}\r\n`),
