@@ -242,10 +242,11 @@ function storedZip(files) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
-function par2Index(files, blockSize = 4096) {
+function par2Index(files, blockSize = 4096, recovery = false) {
   const md5 = (...parts) => createHash("md5").update(Buffer.concat(parts)).digest();
   const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
   const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
+  const sum = Buffer.alloc(blockSize);
   const described = files.map(([name, body]) => {
     const head = md5(body.subarray(0, 16 * 1024));
     const label = Buffer.from(name);
@@ -255,6 +256,7 @@ function par2Index(files, blockSize = 4096) {
       const slice = Buffer.alloc(blockSize);
       body.copy(slice, 0, at, Math.min(at + blockSize, body.length));
       slices.push(md5(slice), u32(crc32(slice)));
+      slice.forEach((byte, position) => { sum[position] ^= byte; });
     }
     const padding = Buffer.alloc((4 - (label.length % 4)) % 4);
     return { id, description: Buffer.concat([id, md5(body), head, u64(body.length), label, padding]),
@@ -267,7 +269,9 @@ function par2Index(files, blockSize = 4096) {
     const tail = Buffer.concat([set, Buffer.from(type, "latin1"), body]);
     return Buffer.concat([Buffer.from("PAR2\0PKT", "latin1"), u64(64 + body.length), md5(tail), tail]);
   };
-  return Buffer.concat([packet("PAR 2.0\0Main\0\0\0\0", main), ...described.flatMap(({ description, checksums }) =>
+  // The recovery slice with exponent 0 is the XOR of all source slices.
+  const repair = recovery ? [packet("PAR 2.0\0RecvSlic", Buffer.concat([u32(0), sum]))] : [];
+  return Buffer.concat([...repair, packet("PAR 2.0\0Main\0\0\0\0", main), ...described.flatMap(({ description, checksums }) =>
     [packet("PAR 2.0\0FileDesc", description), packet("PAR 2.0\0IFSC\0\0\0\0", checksums)])]);
 }
 
@@ -5796,7 +5800,7 @@ async function parityNameSmoke(bucket, staging, settings) {
   const digest = (body) => createHash("sha256").update(body).digest("hex");
   let lastJob;
   const published = async (name, articles, expected) => {
-    const id = await add(name, articles, 0, "", { pp: "1" });
+    const id = await addIndex(name, Array.isArray(articles) ? index(articles) : articles, 0, { pp: "1" });
     lastJob = id;
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
@@ -5839,6 +5843,7 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
   const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
     [["film.bin", film], copy]);
+  await damagedStartSmoke(published);
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
     parts.set(`<${id}>`, parts.get(`<${article}>`));
@@ -5850,6 +5855,72 @@ async function parityNameSmoke(bucket, staging, settings) {
   settings.output = saved;
   await save();
   if (shard === "parity-names") console.log(JSON.stringify({ wide, ambiguous, repaired, aliases }));
+}
+
+// Files with scrambled names whose first 16 KiB are damaged or lost.
+async function damagedStartSmoke(published) {
+  let posted = 0;
+  // Posts a file in articles of the given sizes. A lost article is in the NZB, but not on the server.
+  const post = (body, { sizes = [body.length], lost = -1, name } = {}) => {
+    const id = `damaged-start-${posted++}`;
+    name ??= createHash("md5").update(id).digest("hex").slice(0, 24);
+    let offset = 0;
+    const segments = sizes.map((size, number) => {
+      if (number !== lost) parts.set(`<${id}-${number}>`, [name, body.subarray(offset, offset + size), offset, body.length]);
+      offset += size;
+      return `<segment bytes="${size}" number="${number + 1}">${id}-${number}</segment>`;
+    });
+    assert.equal(offset, body.length);
+    return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file>`;
+  };
+  const changed = (body, ...offsets) => {
+    const copy = Buffer.from(body);
+    for (const offset of offsets) copy[offset] ^= 0xff;
+    return copy;
+  };
+  const [index, volume] = ["<swap-par2>", "<swap-recovery>"].map((article) => parts.get(article));
+  const parity = () => [post(index[1], { name: index[0] }), post(volume[1], { name: volume[0] })];
+  const repaired = [["film.bin", film]];
+
+  // One block holds the whole file, so no block of the download is intact.
+  const note = ["note.bin", Buffer.from(Array.from({ length: 6_000 }, (_, i) => (i * i + 5) % 253))];
+  // Two sets describe two versions with the same later blocks. Only the version in the set that is
+  // checked last was posted. The other set may borrow its blocks, but must not take it away.
+  const versions = [1, 2].map((version) => {
+    const file = [`version-${version}.bin`, Buffer.from(film)];
+    file[1].fill(version, 0, 64);
+    return { file, setId: par2Index([file]).subarray(32, 48) };
+  }).sort((left, right) => Buffer.compare(left.setId, right.setId)).map(({ file }) => file);
+  const lone = Buffer.from(Array.from({ length: 9_000 }, (_, i) => (i * 7 + 1) % 241));
+
+  for (const [name, files, expected] of [
+    ["last byte of the first 16 KiB", [post(changed(film, 16_383)), ...parity()], repaired],
+    ["byte 100", [post(changed(film, 100)), ...parity()], repaired],
+    ["lost first article", [post(film, { sizes: [4_096, 15_904], lost: 0 }), ...parity()], repaired],
+    ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0 }),
+      post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
+    // The first recovery slice is lost too.
+    ["scrambled volume", [post(changed(film, 18_000)), parity()[0],
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], repaired],
+    ["two versions", [post(versions[1][1]), post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }),
+      post(par2Index([versions[1]]), { name: "last.par2" })], versions],
+    // PAR2 describes only the film. Either download could be the damaged one, so both stay.
+    ["whole look-alike", [post(changed(film, 100), { name: "damaged.bin" }), ...parity(),
+      post(changed(film, 5_000), { name: "other.bin" })],
+    [...repaired, ["damaged.bin", changed(film, 100)], ["other.bin", changed(film, 5_000)]]],
+    ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0 })], null],
+    // Three blocks are those of the described film, but the first block holds other bytes.
+    ["look-alike without PAR2", [post(changed(film, 5, 100, 4_000), { sizes: [16_384, 3_616], lost: 1 }), ...parity()], null],
+  ]) {
+    const nzb = `<nzb><head></head>${files.join("")}</nzb>`;
+    if (expected) {
+      await published(`PAR2 ${name}`, nzb, expected);
+    } else {
+      const result = await finished(await addIndex(`PAR2 ${name}`, nzb, 0, { pp: "1" }));
+      assert.equal(result.status, "Failed", `${name}: a file that PAR2 does not describe is incomplete`);
+      assert.match(result.fail_message, /missing or damaged files without usable recovery data/);
+    }
+  }
 }
 
 async function publicationJournalSmoke(db, bucket, staging, settings) {
