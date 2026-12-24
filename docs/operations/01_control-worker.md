@@ -45,7 +45,9 @@ bash .github/scripts/build-workers.sh
 export WRANGLER_BUILD_PREBUILT=1
 wrangler d1 migrations apply DB --remote -c workers/control/wrangler.toml
 wrangler deploy -c workers/egress/wrangler.toml
-wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml
+# `lease_reports` in deploy-workers.sh has the number for the version you deploy.
+wrangler deploy --keep-vars -c workers/control/wrangler.articles.toml \
+  --tag "$(git rev-parse HEAD)" --message "lease-reports=1 by hand"
 wrangler deploy --keep-vars -c workers/par2-repair/wrangler.toml
 wrangler deploy --keep-vars -c workers/control/wrangler.toml
 ```
