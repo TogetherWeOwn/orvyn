@@ -489,7 +489,7 @@ impl<H: S3Http> MultipartStore for S3Store<H> {
             .ok_or(StorageError::S3Response(operation))
     }
 
-    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String> {
         use std::fmt::Write;
 
         let operation = "CompleteMultipartUpload";
@@ -515,7 +515,6 @@ impl<H: S3Http> MultipartStore for S3Store<H> {
         reply.check_status(operation)?;
         // S3 can flush a 200 status before completing, then embed an error in the XML.
         xml_field(&reply.body, "CompleteMultipartUploadResult", "ETag")
-            .map(|_| ())
             .ok_or(StorageError::S3Response(operation))
     }
 

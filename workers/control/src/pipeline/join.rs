@@ -98,7 +98,7 @@ impl Pipeline {
                         let length = (input.bytes() - offset).min(MAX_RANGE_BYTES as u64) as usize;
                         let bytes = context
                             .store
-                            .read_range(input.key(), offset, length)
+                            .read_staged(input.key(), input.etag(), offset, length)
                             .await?;
                         if transport_stream
                             && offset == 0
@@ -123,16 +123,7 @@ impl Pipeline {
                 let key = format!("part-group-{}", joined.len());
                 let artifact = stage.stage(&key, data).await.map_err(storage_error)?;
                 crate::meter::processed(artifact.bytes());
-                joined.push(Artifact {
-                    scope: scope.clone(),
-                    key,
-                    name,
-                    bytes: artifact.bytes(),
-                    complete: true,
-                    digest: None,
-                    crcs: None,
-                    landed_ms: None,
-                });
+                joined.push(Artifact::staged(&scope, key, name, &artifact));
             }
             joined.extend(
                 files

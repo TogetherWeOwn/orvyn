@@ -350,7 +350,7 @@ impl MultipartStore for Opening<'_> {
         key: &str,
         upload_id: &str,
         parts: &[Part],
-    ) -> nzb_storage::Result<()> {
+    ) -> nzb_storage::Result<String> {
         let sources = self.sources.borrow().clone();
         for (source, generation) in sources {
             if self.cancel.is_cancelled() {

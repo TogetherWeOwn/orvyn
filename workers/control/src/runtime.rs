@@ -1,7 +1,10 @@
-use std::{future::Future, rc::Rc, time::Duration};
+use std::{cell::Cell, future::Future, rc::Rc, time::Duration};
 
-use futures_util::future::LocalBoxFuture;
-use nzb_core::observability::{self, Observation};
+use futures_util::{
+    future::{join, LocalBoxFuture},
+    FutureExt,
+};
+use nzb_core::observability;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
 use worker::{
@@ -108,7 +111,7 @@ impl worker::DurableObject for PipelineLauncher {
     }
 
     async fn fetch(&self, mut request: worker::Request) -> Result<worker::Response> {
-        let context = Observation::request("launcher", "/start", &request, true);
+        let context = observability::Observation::request("launcher", "/start", &request, true);
         let Ok(launch) = request.json::<Launch>().await else {
             return context.with_reference(worker::Response::error(
                 "Internal service unavailable",
@@ -173,6 +176,19 @@ pub struct Status {
     pub error: Option<WorkflowError>,
 }
 
+impl Status {
+    pub fn has_ended(&self) -> bool {
+        matches!(self.status.as_str(), "complete" | "errored" | "terminated")
+    }
+
+    /// Whether another version published the files, which can be files that this version refuses.
+    pub fn is_foreign(&self) -> bool {
+        self.output.as_ref().is_some_and(|outcome| {
+            outcome.version != VERSION && (outcome.output.is_some() || outcome.nested_jobs > 0)
+        })
+    }
+}
+
 #[derive(Deserialize)]
 pub struct WorkflowError {
     pub message: String,
@@ -192,6 +208,14 @@ impl Workflow {
 
     pub async fn instance(&self, id: &str) -> Result<Instance> {
         Ok(await_call(self.0.get(id)).await?.unchecked_into())
+    }
+
+    /// The instance, or `None` when Workflows never had it or no longer keeps it.
+    pub async fn find(&self, id: &str) -> Result<Option<Instance>> {
+        match self.instance(id).await {
+            Err(failure) if failure.to_string().contains("instance.not_found") => Ok(None),
+            instance => instance.map(Some),
+        }
     }
 
     /// Starts the job's pipeline next to the deployment's data. A Workflow instance runs near
@@ -311,35 +335,59 @@ fn duration_ms(text: &str) -> u64 {
     count.saturating_mul(unit_ms)
 }
 
-pub async fn step<T, F, Fut>(workflow: &WorkflowStep, name: &str, action: F) -> Result<T>
+/// Change this when a later version must not use the results that this version saves.
+pub const VERSION: u8 = 2;
+pub const FOREIGN_STEP: &str = "another version saved the result of this step";
+
+pub fn step<'a, T, F, Fut>(
+    workflow: &'a WorkflowStep,
+    name: &'a str,
+    action: F,
+) -> impl Future<Output = Result<T>> + 'a
 where
     T: Serialize + DeserializeOwned + 'static,
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
-    step_with_timeout(workflow, name, "2 hours", action).await
+    step_with_timeout(workflow, name, "2 hours", action)
 }
 
-pub async fn step_with_timeout<T, F, Fut>(
-    workflow: &WorkflowStep,
-    name: &str,
-    timeout: &str,
+pub fn step_with_timeout<'a, T, F, Fut>(
+    workflow: &'a WorkflowStep,
+    name: &'a str,
+    timeout: &'a str,
     action: F,
-) -> Result<T>
+) -> impl Future<Output = Result<T>> + 'a
 where
     T: Serialize + DeserializeOwned + 'static,
     F: Fn() -> Fut + 'static,
     Fut: Future<Output = Result<T>> + 'static,
 {
-    step_with_timeout_and_attempt(workflow, name, timeout, move |_| action()).await
+    saved_step(workflow, name, timeout, true, move |_| action())
 }
 
-pub async fn step_with_timeout_and_attempt<T, F, Fut>(
-    workflow: &WorkflowStep,
-    name: &str,
-    timeout: &str,
+/// A step whose result this version also accepts when another version saved it.
+pub fn any_version_step<'a, T, F, Fut>(
+    workflow: &'a WorkflowStep,
+    name: &'a str,
+    timeout: &'a str,
     action: F,
-) -> Result<T>
+) -> impl Future<Output = Result<T>> + 'a
+where
+    T: Serialize + DeserializeOwned + 'static,
+    F: Fn(bool) -> Fut + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
+{
+    saved_step(workflow, name, timeout, false, action)
+}
+
+fn saved_step<'a, T, F, Fut>(
+    workflow: &'a WorkflowStep,
+    name: &'a str,
+    timeout: &'a str,
+    own: bool,
+    action: F,
+) -> impl Future<Output = Result<T>> + 'a
 where
     T: Serialize + DeserializeOwned + 'static,
     F: Fn(bool) -> Fut + 'static,
@@ -350,12 +398,9 @@ where
         Box::pin(async move { Ok(serde_wasm_bindgen::to_value(&future.await?)?) })
             as LocalBoxFuture<'static, Result<JsValue>>
     });
-    let parent = observability::current().expect("Workflow observation");
-    let context = parent.step(name);
-    run_step(workflow, name, timeout, parent, action)
-        .await
-        .and_then(|value| Ok(serde_wasm_bindgen::from_value(value)?))
-        .map_err(|err| traced_failure(&context, &err.to_string()))
+    run_step(workflow, name, timeout, own, action).map(move |value| {
+        serde_wasm_bindgen::from_value(value?).map_err(|err| checkpoint_failure(name, err.into()))
+    })
 }
 
 type StepAction = dyn Fn(bool) -> LocalBoxFuture<'static, Result<JsValue>>;
@@ -364,12 +409,16 @@ async fn run_step(
     workflow: &WorkflowStep,
     name: &str,
     timeout: &str,
-    parent: Rc<Observation>,
+    own: bool,
     action: Box<StepAction>,
 ) -> Result<JsValue> {
+    let parent = observability::current().expect("Workflow observation");
     let timeout_ms = duration_ms(timeout);
     let step_name = name.to_owned();
+    let ran = Rc::new(Cell::new(false));
+    let running = ran.clone();
     let callback: Closure<dyn Fn(JsValue) -> Promise> = Closure::new(move |step_context| {
+        running.set(true);
         let context = parent.step(&step_name);
         context.start();
         let first_attempt = Reflect::get(&step_context, &"attempt".into())
@@ -403,18 +452,43 @@ async fn run_step(
     Reflect::set(&retries, &"backoff".into(), &"exponential".into())?;
     Reflect::set(&options, &"retries".into(), &retries)?;
     Reflect::set(&options, &"timeout".into(), &timeout.into())?;
-    await_call(workflow.run_step(name, &options, callback.as_ref().unchecked_ref())).await
+    let saved = workflow.run_step(name, &options, callback.as_ref().unchecked_ref());
+    let failure = |err| checkpoint_failure(name, err);
+    if !own {
+        return await_call(saved).await.map_err(failure);
+    }
+    // An earlier version uses the same step names, but it can accept bytes that this version
+    // refuses. So a second step saves whether this version ran the first one. It starts before
+    // the first one ends, because a paused instance stops as soon as no step is running.
+    let mut settle = None;
+    let settled = Promise::new(&mut |resolve, _| settle = Some(resolve));
+    let mark: Closure<dyn Fn() -> Promise> = Closure::new(move || settled.clone());
+    let marked = workflow.run_step(
+        &format!("{name} (saved by version {VERSION})"),
+        &options,
+        mark.as_ref().unchecked_ref(),
+    );
+    let saved = async {
+        let value = await_call(saved).await;
+        if let Some(settle) = settle {
+            settle.call1(&JsValue::UNDEFINED, &ran.get().into())?;
+        }
+        value
+    };
+    let (value, marked) = join(saved, await_call(marked)).await;
+    let value = value.map_err(failure)?;
+    if marked.map_err(failure)?.is_truthy() {
+        Ok(value)
+    } else {
+        Err(error(FOREIGN_STEP))
+    }
 }
 
 pub fn checkpoint_failure(name: &str, err: worker::Error) -> worker::Error {
     let context = observability::current()
         .expect("Workflow observation")
         .step(name);
-    traced_failure(&context, &err.to_string())
-}
-
-fn traced_failure(context: &Observation, message: &str) -> worker::Error {
-    let message = safe_failure(message);
+    let message = safe_failure(&err.to_string());
     context.failure(crate::failure::cause(&message).unwrap_or("workflow_step_failed"));
     error(context.reference().failure(&message))
 }

@@ -147,6 +147,7 @@ pub struct RecoverySet<'a> {
     creator: Option<Vec<u8>>,
     pub(crate) recovery: BTreeMap<u16, RecoverySlice>,
     pub(crate) volumes: &'a [&'a StagedArtifact],
+    members: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -158,11 +159,15 @@ struct Index {
     slice_count: usize,
     creator: Option<Vec<u8>>,
     recovery: BTreeMap<u16, RecoverySlice>,
+    /// The keys of the volumes that held a packet of the set.
+    members: BTreeSet<String>,
     eager_recovery: bool,
 }
 
 impl<'a> RecoverySet<'a> {
     /// Index ordered PAR2 volumes. The first valid Main packet selects the recovery set.
+    /// An unreadable volume is skipped, unless a packet is missing: it may hold that
+    /// packet, so the caller gets the storage error and can try again.
     pub async fn read(
         store: &impl RangeStore,
         volumes: &'a [&'a StagedArtifact],
@@ -173,10 +178,13 @@ impl<'a> RecoverySet<'a> {
         }
         let mut index = Index::default();
         let mut first_reader = None;
+        let mut unread = None;
         for (number, volume) in volumes.iter().enumerate() {
             let mut reader = Window::growing(store, volume);
             match index.read_volume(&mut reader, number, cancel, true).await {
-                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {}
+                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
+                    unread = Some(error);
+                }
                 result => result?,
             }
             if index.main.is_some() {
@@ -186,26 +194,57 @@ impl<'a> RecoverySet<'a> {
                 break;
             }
         }
-        if index.main.is_none() {
-            return Err(Error::MissingIndex("missing main packet"));
-        }
-        for (number, volume) in volumes.iter().enumerate() {
-            let mut reader = first_reader
-                .take()
-                .unwrap_or_else(|| Window::growing(store, volume));
-            let result = index.read_volume(&mut reader, number, cancel, false).await;
-            match result {
-                Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
-                    index.recovery.retain(|_, slice| slice.volume != number);
+        if index.main.is_some() {
+            unread = None;
+            for (number, volume) in volumes.iter().enumerate() {
+                let mut reader = first_reader
+                    .take()
+                    .unwrap_or_else(|| Window::growing(store, volume));
+                let result = index.read_volume(&mut reader, number, cancel, false).await;
+                match result {
+                    Err(Error::Storage(error)) if !matches!(error, StorageError::Cancelled) => {
+                        index.recovery.retain(|_, slice| slice.volume != number);
+                        unread = Some(error);
+                    }
+                    result => result?,
                 }
-                result => result?,
             }
         }
-        index.finish(volumes)
+        match (index.finish(volumes), unread) {
+            (Err(Error::MissingIndex(_)), Some(error)) => Err(error.into()),
+            (result, _) => result,
+        }
+    }
+
+    /// The ID in the first valid Main packet; `None` when no volume holds one.
+    /// An unreadable volume is an error only when no other volume holds a Main packet,
+    /// and then the storage error is the one returned.
+    pub async fn find_id(
+        store: &impl RangeStore,
+        volumes: &[StagedArtifact],
+        cancel: &CancellationToken,
+    ) -> Result<Option<Digest>> {
+        let mut result = Ok(None);
+        for volume in volumes {
+            let mut index = Index::default();
+            let mut reader = Window::growing(store, volume);
+            match index.read_volume(&mut reader, 0, cancel, true).await {
+                Ok(()) if index.main.is_some() => return Ok(index.id),
+                Err(error @ Error::Storage(StorageError::Cancelled)) => return Err(error),
+                Err(error) if !matches!(result, Err(Error::Storage(_))) => result = Err(error),
+                Ok(()) | Err(_) => {}
+            }
+        }
+        result
     }
 
     pub fn id(&self) -> Digest {
         self.id
+    }
+
+    /// Whether the volume held a packet of this set.
+    pub fn holds(&self, volume: &StagedArtifact) -> bool {
+        self.members.contains(volume.key())
     }
 
     pub fn block_size(&self) -> u64 {
@@ -388,6 +427,7 @@ impl Index {
                 return Err(Error::Limit("packet metadata"));
             }
             self.id = Some(set_id);
+            self.members.insert(reader.artifact.key().to_owned());
             match packet_type {
                 MAIN => {
                     self.add_main(set_id, &body)?;
@@ -489,6 +529,7 @@ impl Index {
                         alternates: Vec::new(),
                     },
                 );
+                self.members.insert(key.to_owned());
                 accepted += 1;
                 position = start + length;
             }
@@ -619,6 +660,7 @@ impl Index {
             creator: self.creator,
             recovery: self.recovery,
             volumes,
+            members: self.members,
         })
     }
 }

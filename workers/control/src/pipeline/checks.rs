@@ -243,19 +243,8 @@ impl Pipeline {
                     }
                 };
                 for ((index, key), artifact) in missing.into_iter().zip(repaired) {
-                    files.insert(
-                        names[index].clone(),
-                        Artifact {
-                            scope: target.into(),
-                            key,
-                            name: names[index].clone(),
-                            bytes: artifact.bytes(),
-                            complete: true,
-                            digest: None,
-                            crcs: None,
-                            landed_ms: None,
-                        },
-                    );
+                    let name = names[index].clone();
+                    files.insert(name.clone(), Artifact::staged(target, key, name, &artifact));
                 }
             }
             context
@@ -267,10 +256,11 @@ impl Pipeline {
     }
 }
 
+/// Checks every file the SFV manifests list, and returns the names of both.
 pub(super) async fn verify_sfv(
     context: &Phase<'_>,
     files: &BTreeMap<String, Artifact>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut expected = BTreeMap::new();
     let mut folded = BTreeMap::new();
     for name in files.keys() {
@@ -283,6 +273,7 @@ pub(super) async fn verify_sfv(
         output::stem_ext(name).1.eq_ignore_ascii_case("sfv")
             && (1..=MAX_SFV_BYTES).contains(&manifest.bytes)
     });
+    let mut checked: Vec<_> = candidates.clone().map(|(name, _)| name.clone()).collect();
     let mut manifests = stream::iter(candidates)
         .map(async |(_, manifest)| {
             let staged = context.open(manifest).await?;
@@ -337,8 +328,9 @@ pub(super) async fn verify_sfv(
         if sfv_crc(context, &files[name]).await? != checksum {
             return Err(error(format!("SFV checksum mismatch for {name}")));
         }
+        checked.push(name.clone());
     }
-    Ok(())
+    Ok(checked)
 }
 
 async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
@@ -486,7 +478,10 @@ pub(super) async fn volumes_match_parity(
         .collect::<BTreeSet<_>>();
     if archive.volumes.is_empty()
         || volume_names.len() != archive.volumes.len()
-        || archive.volumes.iter().any(|volume| !volume.complete)
+        || archive
+            .volumes
+            .iter()
+            .any(|volume| !volume.complete || volume.etag().is_none())
     {
         return Ok(false);
     }
@@ -540,7 +535,9 @@ pub(super) async fn volumes_match_parity(
                     complete: false,
                     digest: None,
                     crcs: None,
+                    etag: None,
                     landed_ms: None,
+                    unproven: false,
                 })
                 .collect(),
         );

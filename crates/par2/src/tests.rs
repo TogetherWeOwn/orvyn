@@ -177,7 +177,7 @@ impl nzb_storage::MultipartStore for CountingRanges<'_> {
         key: &str,
         upload_id: &str,
         parts: &[nzb_storage::Part],
-    ) -> nzb_storage::Result<()> {
+    ) -> nzb_storage::Result<String> {
         self.storage.complete(key, upload_id, parts).await
     }
 
@@ -254,7 +254,11 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
             ranges.short_at = Some(0);
             assert!(matches!(
                 RecoverySet::read(&ranges, &volumes, &cancel).await,
-                Err(Error::MissingIndex("missing main packet"))
+                Err(Error::Storage(StorageError::SizeMismatch { .. }))
+            ));
+            assert!(matches!(
+                RecoverySet::find_id(&ranges, std::slice::from_ref(&volume), &cancel).await,
+                Err(Error::Storage(StorageError::SizeMismatch { .. }))
             ));
 
             let during_read = CancellationToken::new();
@@ -262,6 +266,24 @@ fn indexing_reuses_first_window_without_hiding_short_reads_or_cancellation() {
             ranges.cancel_on_read = Some(&during_read);
             assert!(matches!(
                 RecoverySet::read(&ranges, &volumes, &during_read).await,
+                Err(Error::Storage(StorageError::Cancelled))
+            ));
+
+            let gone = job
+                .stage("gone", stream::iter([Ok(PARITY.to_vec())]))
+                .await?;
+            storage.delete(gone.key()).await?;
+            let blank = job
+                .stage("blank", stream::iter([Ok(vec![0; MAX_RANGE_BYTES + 1])]))
+                .await?;
+            let during_lookup = CancellationToken::new();
+            let ranges = FaultyRanges {
+                storage: &storage,
+                short_at: None,
+                cancel_on_read: Some(&during_lookup),
+            };
+            assert!(matches!(
+                RecoverySet::find_id(&ranges, &[gone, blank], &during_lookup).await,
                 Err(Error::Storage(StorageError::Cancelled))
             ));
             Ok(())
@@ -299,6 +321,35 @@ fn damaged_parity_volume_keeps_intact_packets_and_ignores_unreadable_volume() {
                 .unwrap();
             assert_eq!(set.recovery.keys().copied().collect::<Vec<_>>(), [1]);
             assert_eq!(set.files().len(), 2);
+            assert!(set.holds(&volume) && !set.holds(&unreadable));
+            let alone = RecoverySet::read_index(&storage, &index, &cancel).await;
+            let alone = alone.unwrap();
+            assert!(alone.holds(&index) && !alone.holds(&volume));
+            let id = set.id();
+            let volumes = [unreadable, volume, index];
+            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+            assert_eq!(found.unwrap(), Some(id));
+
+            let mut forged = Vec::new();
+            append_packet(
+                &mut forged,
+                &<md5::Md5 as md5::Digest>::digest([0; 12]),
+                b"PAR 2.0\0Main\0\0\0\0",
+                &[0; 12],
+            );
+            let forged = job.stage("forged", stream::iter([Ok(forged)])).await?;
+            let [unreadable, _, index] = volumes;
+            let volumes = [forged, index];
+            let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+            assert_eq!(found.unwrap(), Some(id));
+
+            let [forged, _] = volumes;
+            let mut volumes = [unreadable, forged];
+            for _ in 0..2 {
+                let found = RecoverySet::find_id(&storage, &volumes, &cancel).await;
+                assert!(matches!(found, Err(Error::Storage(_))), "{found:?}");
+                volumes.reverse();
+            }
             Ok(())
         },
     ))

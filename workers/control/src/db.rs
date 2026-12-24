@@ -7,6 +7,8 @@ use worker::{wasm_bindgen::JsValue, D1Database, D1PreparedStatement, D1Result, E
 
 use crate::credentials::QueueReadGate;
 
+pub const NEW_ATTEMPT_PHASE: &str = "Starting again";
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Job {
     pub id: String,
@@ -29,8 +31,15 @@ pub struct Job {
     pub created: u64,
     pub finished: Option<u64>,
     pub started_at_ms: Option<u64>,
+    #[serde(skip_serializing)]
     pub output_prefix: Option<String>,
+    #[serde(default, rename(serialize = "output_prefix"))]
+    pub folder: Option<String>,
+    #[serde(skip_serializing)]
+    pub folder_number: u32,
     pub attempt: u32,
+    #[serde(skip_serializing)]
+    pub ended_attempt: Option<u32>,
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
     pub proof_fixture: Option<crate::failure::ProofFixture>,
@@ -53,6 +62,22 @@ pub struct Job {
 }
 
 impl Job {
+    /// Ends the name of the folder that this attempt publishes to. An older version ends every folder
+    /// with the job's ID, so it never builds this name.
+    pub fn folder_suffix(&self) -> String {
+        format!("{}-{}", self.id, self.folder_number)
+    }
+
+    /// The folder of a finished job. A late write of an older version can still change
+    /// `output_prefix`, so that counts only when the older version finished the job.
+    pub fn output_folder(&self) -> Option<&str> {
+        let output = self.output.as_deref()?;
+        let folder = self.folder.as_deref();
+        folder
+            .filter(|folder| output.ends_with(folder))
+            .or(self.output_prefix.as_deref())
+    }
+
     pub fn failure_message(&self) -> Option<&str> {
         self.failure
             .as_deref()
@@ -379,6 +404,7 @@ impl Db {
     pub async fn claim_phase(
         &self,
         id: &str,
+        attempt: Option<u32>,
         phase: Option<&str>,
         post_processing: bool,
     ) -> Result<Option<ClaimedPhase>> {
@@ -392,14 +418,15 @@ impl Db {
         let result = self
             .sql(
                 "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
-                    AND state <> 'cancelling'
+                    AND state <> 'cancelling' AND attempt = coalesce(?4, attempt)
                     AND (NOT ?3 OR (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1)
                     THEN ?2 ELSE phase END
                  WHERE id = ?1
                  RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
                     (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit,
                     (SELECT post_processing_paused FROM queue_control WHERE id = 1) AS post_processing_paused",
-                &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into()],
+                &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into(),
+                    attempt.map_or(JsValue::NULL, Into::into)],
             )?
             .all()
             .await?;
@@ -600,7 +627,9 @@ impl Db {
             // Use the committed publication record, even after an import moves the file.
             format!("SELECT jobs.*, (publication_destination IS NOT NULL AND output IS NOT NULL) AS can_remove_output,
                 (SELECT min(object_key) FROM (
-                    SELECT object_key FROM completed_objects WHERE job_id = jobs.id LIMIT 2
+                    SELECT object_key FROM completed_objects WHERE job_id = jobs.id
+                    AND (jobs.folder IS NULL OR substr(object_key, 1, length(jobs.folder) + 1) = jobs.folder || '/')
+                    LIMIT 2
                 ) HAVING count(*) = 1) AS single_output_key,
                 (SELECT json_group_array(json_object('name', phase, 'actions', json_array(state)))
                 FROM (SELECT phase, state FROM job_audit WHERE job_id = jobs.id ORDER BY sequence DESC LIMIT 20)) AS history_stages
@@ -759,6 +788,116 @@ impl Db {
     pub async fn audit(&self, id: &str) -> Result<Vec<Audit>> {
         self.sql("SELECT state, phase, at FROM job_audit WHERE job_id = ? ORDER BY sequence DESC LIMIT 100", &[id.into()])?
             .all().await?.results()
+    }
+
+    /// Asks the queue to end this attempt and start a new one. An older version that takes over
+    /// drops the request, because it writes its own phase. Returns false once the attempt is over.
+    pub async fn request_new_attempt(&self, id: &str, attempt: u32) -> Result<bool> {
+        let result = self
+            .sql(
+                "UPDATE jobs SET phase = iif(running = 1, ?3, phase)
+                 WHERE id = ?1 AND attempt = ?2 AND state IN ('active', 'paused', 'queued')",
+                &[id.into(), attempt.into(), NEW_ATTEMPT_PHASE.into()],
+            )?
+            .run()
+            .await?;
+        Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+    }
+
+    /// Rejects an end that an older version recorded while the attempt still ran. The files of the
+    /// attempt are gone by then, so the queue must start a new one.
+    pub async fn reject_end(&self, id: &str, attempt: u32) -> Result<()> {
+        self.sql(
+            "UPDATE jobs SET state = 'failed', phase = ?3, output = NULL
+             WHERE id = ?1 AND attempt = ?2 AND cleanup = 1 AND finished IS NULL",
+            &[id.into(), attempt.into(), NEW_ATTEMPT_PHASE.into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    /// Returns a job that is not in history yet to the queue as a new attempt, after a cleanup of its
+    /// published files. The attempt that it had must have ended, or an older version could go on with
+    /// it. Nested NZBs that were staged but never released are withdrawn, or they would count as
+    /// duplicates of the ones that the new attempt stages. Without its NZB the job cannot run again,
+    /// so it fails.
+    pub async fn start_over(&self, id: &str, attempt: u32, has_index: bool) -> Result<()> {
+        let update = |changes: &str| {
+            self.sql(
+                &format!(
+                    "WITH ended AS (SELECT id FROM jobs WHERE id = ?1 AND attempt = ?2
+                         AND (running = 1 AND state IN ('active', 'paused')
+                             OR state IN ('completed', 'failed') AND finished IS NULL))
+                     {changes}"
+                ),
+                &[id.into(), attempt.into()],
+            )
+        };
+        let nested = update(
+            "UPDATE jobs SET state = 'deleted', hidden = 1, phase = 'Intake failed', cleanup = 1
+             WHERE state = 'ingesting' AND nested_parent IN ended",
+        )?;
+        let published = update(
+            "INSERT OR IGNORE INTO final_objects (job_id, object_key)
+             SELECT job_id, object_key FROM completed_objects WHERE job_id IN ended",
+        )?;
+        let kept = update("DELETE FROM completed_objects WHERE job_id IN ended")?;
+        let parent = update(if has_index {
+            "UPDATE jobs SET state = iif(state = 'paused', state, 'queued'), phase = 'Waiting',
+                running = 0, started = 0, attempt = attempt + 1, started_at_ms = NULL, done_bytes = 0,
+                download_rate = 0, rate_updated_ms = 0, output = NULL, output_prefix = NULL, failure = NULL,
+                publication_destination = NULL, failed_output = 1, cleanup = 1, quota_charged_at = NULL,
+                restarted = 1
+             WHERE id IN ended"
+        } else {
+            "UPDATE jobs SET state = 'failed', output = NULL, output_prefix = NULL, cleanup = 1,
+                ended_attempt = attempt, failure = 'The files were not checked before an update. Add the NZB again'
+             WHERE id IN ended"
+        })?;
+        self.0.batch(vec![nested, published, kept, parent]).await?;
+        Ok(())
+    }
+
+    /// Moves the job to its next folder, because a write that is still on its way to this one must not
+    /// reach the files that replace it. The files in this one are then removed.
+    pub async fn leave_folder(&self, id: &str, number: u32) -> Result<()> {
+        self.sql(
+            "UPDATE jobs SET folder = NULL, folder_number = folder_number + 1, output_prefix = NULL
+             WHERE id = ? AND folder_number = ?",
+            &[id.into(), number.into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
+    /// Returns false once the job has left the folder that has the file.
+    pub async fn set_upload(&self, id: &str, key: &str, upload_id: Option<&str>) -> Result<bool> {
+        let result = self
+            .sql(
+                "UPDATE folder_objects SET upload_id = ?3 WHERE job_id = ?1 AND object_key = ?2",
+                &[
+                    id.into(),
+                    key.into(),
+                    upload_id.map_or(JsValue::NULL, Into::into),
+                ],
+            )?
+            .run()
+            .await?;
+        Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+    }
+
+    /// Whether ended attempts or older versions left files outside the job's folder.
+    pub async fn has_other_files(&self, id: &str) -> Result<bool> {
+        let others: Option<u8> = self
+            .sql(
+                "SELECT EXISTS (SELECT 1 FROM final_objects WHERE job_id = ?1) AS others",
+                &[id.into()],
+            )?
+            .first(Some("others"))
+            .await?;
+        Ok(others != Some(0))
     }
 
     pub async fn progress(&self, id: &str, phase: &str, bytes: u64) -> Result<()> {
@@ -1043,6 +1182,15 @@ impl Db {
             ),
             args,
         )?;
+        // A write that an older version began before the job was done can be recorded after it.
+        let late = self.sql(
+            &format!(
+                "{selected} INSERT OR IGNORE INTO completed_objects (job_id, object_key)
+             SELECT job_id, object_key FROM final_objects
+             WHERE job_id IN (SELECT id FROM selected WHERE ?2 AND has_output AND {allowed})"
+            ),
+            args,
+        )?;
         let update = self.sql(&format!(
             "{selected} UPDATE jobs SET hidden = 1, history_removed = 1, history_pinned = 0,
                grab_payload = NULL, cleanup = max(cleanup, state = 'failed'),
@@ -1051,11 +1199,11 @@ impl Db {
              WHERE id IN (SELECT id FROM selected WHERE {allowed})
              RETURNING id"
         ), args)?;
-        let batch = self.0.batch(vec![summary, discard, update]);
+        let batch = self.0.batch(vec![summary, discard, late, update]);
         let results = crate::meter::route_io(crate::meter::Binding::D1, batch).await?;
         let missing = || crate::error("missing history deletion result");
-        let [summary, _, update] =
-            <[worker::D1Result; 3]>::try_from(results).map_err(|_| missing())?;
+        let [summary, _, _, update] =
+            <[worker::D1Result; 4]>::try_from(results).map_err(|_| missing())?;
         let summary = summary.results::<Selection>()?.pop().ok_or_else(missing)?;
         if summary.count > 2000 {
             return Ok(HistoryDeletion::TooMany);
@@ -1328,58 +1476,54 @@ impl CleanupJournal for Journal<'_> {
     }
 }
 
+const FOLDER_CLOSED: &str = "the job no longer publishes to this folder";
+
 pub struct FinalJournal<'a> {
     pub db: &'a Db,
-    pub job_id: &'a str,
+    pub job: &'a Job,
 }
 
 impl PublicationJournal for FinalJournal<'_> {
     async fn reserve(&self, key: &str) -> nzb_storage::Result<Option<String>> {
         #[derive(Deserialize)]
         struct Previous {
-            upload_id: String,
+            upload_id: Option<String>,
         }
-        let args = [self.job_id.into(), key.into()];
-        let reserve = self
+        // No row means that the job has left the folder or that its run is over. The files have moved
+        // on by then, so nothing would find one that is added now.
+        let previous: Option<Previous> = self
             .db
             .sql(
-                "INSERT OR IGNORE INTO final_objects (job_id, object_key) VALUES (?, ?)",
-                &args,
+                "INSERT INTO folder_objects (job_id, object_key)
+                 SELECT id, ?2 FROM jobs
+                 WHERE id = ?1 AND folder_number = ?3 AND running = 1 AND cleanup = 0
+                 ON CONFLICT (job_id, object_key) DO UPDATE SET upload_id = upload_id
+                 RETURNING upload_id",
+                &[
+                    self.job.id.as_str().into(),
+                    key.into(),
+                    self.job.folder_number.into(),
+                ],
             )
-            .map_err(journal_error)?;
-        let read = self
-            .db
-            .sql(
-                "SELECT upload_id FROM final_uploads WHERE job_id = ? AND object_key = ?",
-                &args,
-            )
-            .map_err(journal_error)?;
-        let results = self
-            .db
-            .0
-            .batch(vec![reserve, read])
+            .map_err(journal_error)?
+            .first(None)
             .await
             .map_err(journal_error)?;
-        let [_, previous] = <[_; 2]>::try_from(results)
-            .map_err(|_| journal_error(crate::error("missing publication journal result")))?;
-        Ok(previous
-            .results::<Previous>()
-            .map_err(journal_error)?
-            .pop()
-            .map(|row| row.upload_id))
+        previous
+            .map(|row| row.upload_id)
+            .ok_or_else(|| journal_error(crate::error(FOLDER_CLOSED)))
     }
 
     async fn record_upload(&self, key: &str, upload_id: &str) -> nzb_storage::Result<()> {
-        self.db
-            .sql(
-                "INSERT INTO final_uploads (job_id, object_key, upload_id) VALUES (?, ?, ?)
-                 ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = excluded.upload_id",
-                &[self.job_id.into(), key.into(), upload_id.into()],
-            )
-            .map_err(journal_error)?
-            .run()
+        let recorded = self
+            .db
+            .set_upload(&self.job.id, key, Some(upload_id))
             .await
             .map_err(journal_error)?;
-        Ok(())
+        if recorded {
+            Ok(())
+        } else {
+            Err(journal_error(crate::error(FOLDER_CLOSED)))
+        }
     }
 }

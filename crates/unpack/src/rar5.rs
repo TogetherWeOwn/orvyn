@@ -18,7 +18,7 @@ use crate::{
     bridge::{self, Bridge, Event},
     codecs,
     input::{Reader, CATALOG_RANGE_BYTES},
-    validate_path, window, Error, Events, Result, StreamingVolumes, VolumeSource, Volumes,
+    validate_path, window, Error, Events, Located, Result, StreamingVolumes, VolumeSource, Volumes,
     WindowPool, MAX_VOLUMES,
 };
 use futures_util::{
@@ -88,11 +88,12 @@ struct Volume {
 }
 
 impl Volumes for &[Volume] {
-    async fn locate(&mut self, index: usize) -> Result<(&str, u64)> {
+    async fn locate(&mut self, index: usize) -> Result<Located<'_>> {
         let volume = self
             .get(index)
             .ok_or(Error::Invalid("missing packed volume"))?;
-        Ok((&volume.key, volume.bytes))
+        // The member's CRC32 covers what these reads return.
+        Ok((&volume.key, volume.bytes, None))
     }
 }
 
@@ -484,10 +485,10 @@ pub async fn stream_rar5_catalog<B: RangeStore>(
         match events.next().await? {
             Event::Rar5Prefix(mut member, received, ack) => {
                 for entry in &events.volumes.ready[..received] {
-                    let (key, bytes) = entry.as_ref().ok_or(Error::Runtime)?;
+                    let volume = entry.as_ref().ok_or(Error::Runtime)?;
                     member.volumes.push(Volume {
-                        key: key.clone(),
-                        bytes: *bytes,
+                        key: volume.key().to_owned(),
+                        bytes: volume.bytes(),
                     });
                 }
                 if !update(member).await? {
