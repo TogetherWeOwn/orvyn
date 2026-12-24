@@ -57,14 +57,25 @@ gh api -X GET orgs/TogetherWeOwn/audit-log -f per_page=5 \
   --jq '.[] | "\(.created_at / 1000 | todate) \(.event_name): \(.violations[].message)"'
 ```
 
-**To verify a policy.** GitHub refuses to re-run a `startup_failure`, so use a new pull request. A push to an open one does not start PR Limits. Then list the runs for its head commit:
+**To verify a policy.** GitHub refuses to re-run a `startup_failure`, so open a new pull request. Check it before you push to it again: the lookup below uses the latest commit, and a push does not start PR Limits.
+
+1. Find the number of the new PR with `gh pr list --repo TogetherWeOwn/orvyn`.
+2. Set `pr` to that number, for example `pr=340`.
+3. List the runs for its head commit:
 
 ```sh
-gh run list --commit "$HEAD_SHA" --event pull_request_target --json workflowName,conclusion,url
+head_sha=$(gh pr view "${pr:?set pr to the PR number}" --repo TogetherWeOwn/orvyn --json headRefOid --jq .headRefOid) &&
+  gh run list --repo TogetherWeOwn/orvyn --commit "${head_sha:?no head commit found}" --event pull_request_target \
+    --json headSha,workflowName,status,conclusion,url
 ```
 
+Keep both `:?` guards. Given an empty value, `gh pr view` picks a PR itself and `gh run list` lists the runs of every commit, so another PR's `success` can look like proof.
+
 - **PR Vouch and PR Limits** start when the PR opens. Both must end in `success`, and PR Vouch must leave one `vouch:` label on the PR.
-- **Deploy preview and Clean up preview** do not start when a PR opens. Without the `preview` label their later runs are `skipped`, which is not proof that they work. Check them the next time a PR needs a [preview](./00_development.md#test-sites): the first must comment the site's URL, and the second must delete the site when the label is removed or the PR closes.
+- **Deploy preview** does not start when a PR opens. It deploys when someone adds the `preview` label, and again when a PR with that label gets a push or is reopened.
+- **Clean up preview** deletes the site when someone removes the `preview` label, even though the PR no longer has it, or when a PR that still has it closes.
+
+Both preview workflows also start for other labels, and for PRs without `preview`, but those runs end as `skipped`. A skipped run is not proof that a preview works. Check both the next time a PR needs a [preview](./00_development.md#test-sites): the first must comment the site's URL, and the second must delete the site.
 
 ## After a deploy
 
