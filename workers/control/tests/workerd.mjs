@@ -5933,6 +5933,9 @@ async function damagedStartSmoke(bucket, published) {
     ["sole whole look-alike", [post(other, { name: "other.bin" }), ...parity()], [...repaired, ["other.bin", other]]],
     ["two whole look-alikes", [post(changed(film, 100), { name: copy }), ...parity(), post(other, { name: "other.bin" })],
       [...repaired, [copy, changed(film, 100)], ["other.bin", other]]],
+    // Both have the first 16 KiB of the film. PAR2 proves that one of them is the film.
+    ["film and a look-alike with the same start", [post(film, { name: "upload-1.bin" }), post(changed(film, 18_000), { name: "upload-2.bin" }),
+      ...parity()], [...repaired, ["upload-2.bin", changed(film, 18_000)]]],
     // The damaged copy of an archive is kept, but not unpacked.
     ["damaged archive", [post(changed(zip[1], 9_000)), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
       [["inside/inside.txt", inside[1]], ["d0.zip", changed(zip[1], 9_000)]], "3"],
@@ -5952,10 +5955,8 @@ async function damagedStartSmoke(bucket, published) {
     ["look-alike with different zeros", [post(otherZeros, { ...lostStart, whole: otherZeros }), ...parity()], null],
     // The other file has the first 16 KiB of the film, so it is taken for the film and repaired.
     // The film itself is incomplete. If it went too, nobody would know that the other file is gone.
+    // The second set sees only the repaired film.
     ["look-alike with the same start", [post(changed(film, 18_000)), post(film, { ...lostStart, whole: film }),
-      ...parity()], null],
-    // A second set sees only the repaired film.
-    ["look-alike with the same start in two sets", [post(changed(film, 18_000)), post(film, { ...lostStart, whole: film }),
       post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], null],
     // Without the poster's checksum, the film and the look-alikes cannot be told apart.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
@@ -5965,13 +5966,13 @@ async function damagedStartSmoke(bucket, published) {
     const nzb = `<nzb><head></head>${files.join("")}</nzb>`;
     if (expected) {
       await published(`PAR2 ${name}`, nzb, expected, pp);
-    } else {
-      const id = await addIndex(`PAR2 ${name}`, nzb, 0, { pp: "1" });
-      const result = await finished(id);
-      assert.equal(result.status, "Failed", `${name}: a file that PAR2 does not describe is incomplete`);
-      assert.match(result.fail_message, /missing or damaged files without usable recovery data/);
-      assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name}-${id}/` })).objects, []);
+      continue;
     }
+    const id = await addIndex(`PAR2 ${name}`, nzb, 0, { pp: "1" });
+    const result = await finished(id);
+    assert.equal(result.status, "Failed", `${name}: a job that could hide a file must fail`);
+    assert.match(result.fail_message, /missing or damaged files without usable recovery data/, name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/PAR2 ${name}-${id}/` })).objects, []);
   }
 }
 

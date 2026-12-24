@@ -1683,7 +1683,6 @@ impl Pipeline {
                     &covered,
                     &mut identify_budget,
                     &mut files,
-                    &mut lenders,
                 )
                 .await?;
                 let mut inputs = BTreeMap::new();
@@ -1803,7 +1802,7 @@ impl Pipeline {
                     // Not a file whose repair took the place of a download. That download can be
                     // another file with the same start, and dropping one more would hide it.
                     let kept = |position: &usize, name: &[u8]| {
-                        absent.contains(position)
+                        absent.iter().any(|(absent, _)| absent == position)
                             || std::str::from_utf8(name)
                                 .ok()
                                 .and_then(|name| files.get(name))
@@ -1817,6 +1816,9 @@ impl Pipeline {
                             .filter_map(|(_, file)| file.checksum(set.block_size())),
                     );
                 }
+                lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
+                    Some((lender?, verified.files()[position].complete))
+                }));
                 group += 1;
             }
 
@@ -1856,12 +1858,14 @@ impl Pipeline {
                     retained: Vec::new(),
                 })
             } else {
-                // A copy with damage is published as it came. An archive in it cannot be unpacked.
-                let copies: Vec<_> = lenders
-                    .iter()
-                    .filter(|name| !covered.contains(*name))
-                    .filter_map(|name| files.remove(name))
-                    .collect();
+                // What lent its blocks is not the finished file, unless PAR2 found no damage in it.
+                // It is published as it came, but not unpacked: an archive with damage would fail.
+                let mut copies = Vec::new();
+                for (name, identical) in &lenders {
+                    if !covered.contains(name) {
+                        copies.extend(files.remove(name).filter(|_| !identical));
+                    }
+                }
                 let (verified, unchecked): (Vec<_>, Vec<_>) = files
                     .into_values()
                     .partition(|artifact| covered.contains(&artifact.name));

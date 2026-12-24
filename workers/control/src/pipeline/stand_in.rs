@@ -11,8 +11,8 @@ use super::*;
 pub(super) const IDENTIFY_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Finds a download for each file of the set that none matched, and adds it under the PAR2 name,
-/// so its intact blocks count. It also stays under its own name, which goes to `lenders`.
-/// Returns the positions of the files that no download matched.
+/// so its intact blocks count. It also stays under its own name.
+/// Returns the position of each file that none matched, with the name of the download found for it.
 pub(super) async fn lend(
     context: &Phase<'_>,
     scopes: &StagedScopes,
@@ -20,27 +20,24 @@ pub(super) async fn lend(
     covered: &BTreeSet<String>,
     budget: &mut u64,
     files: &mut BTreeMap<String, Artifact>,
-    lenders: &mut Vec<String>,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<(usize, Option<String>)>> {
     let described = &set.files()[..set.recoverable_files()];
-    let mut absent: Vec<_> = described
-        .iter()
-        .enumerate()
-        .filter_map(|(position, file)| Some((position, std::str::from_utf8(&file.name).ok()?)))
-        .filter(|(position, name)| {
-            described[*position].length != 0 && safe_name(name) && !files.contains_key(*name)
+    let named = |position: usize| std::str::from_utf8(&described[position].name).ok();
+    let targets: Vec<_> = (0..described.len())
+        .filter(|&position| {
+            described[position].length != 0
+                && named(position).is_some_and(|name| safe_name(name) && !files.contains_key(name))
         })
         .collect();
-    let targets: Vec<_> = absent.iter().map(|&(position, _)| position).collect();
-    let mut found = Vec::new();
+    let mut absent: Vec<_> = targets.iter().map(|&position| (position, None)).collect();
     // A lost article is the usual damage, so incomplete downloads get the budget first.
     for complete in [false, true] {
         for (name, artifact) in files.iter() {
             if artifact.complete != complete
                 || covered.contains(name)
-                || !absent
-                    .iter()
-                    .any(|&(position, _)| described[position].length == artifact.bytes)
+                || !absent.iter().any(|(position, lender)| {
+                    lender.is_none() && described[*position].length == artifact.bytes
+                })
             {
                 continue;
             }
@@ -49,21 +46,21 @@ pub(super) async fn lend(
                 .identify(&context.store, &staged, &targets, budget, &context.cancel)
                 .await
                 .map_err(|err| error(err.to_string()))?;
-            if let Some(place) = absent
-                .iter()
-                .position(|&(position, _)| Some(position) == owner)
-            {
-                let mut artifact = artifact.clone();
-                artifact.name = absent.swap_remove(place).1.to_owned();
-                found.push(artifact);
-                lenders.push(name.clone());
+            for (position, lender) in &mut absent {
+                if Some(*position) == owner && lender.is_none() {
+                    *lender = Some(name.clone());
+                }
             }
         }
     }
-    for artifact in found {
-        files.insert(artifact.name.clone(), artifact);
+    for (position, lender) in &absent {
+        if let (Some(name), Some(lender)) = (named(*position), lender) {
+            let mut artifact = files[lender].clone();
+            artifact.name = name.to_owned();
+            files.insert(artifact.name.clone(), artifact);
+        }
     }
-    Ok(targets)
+    Ok(absent)
 }
 
 /// Drops the incomplete downloads whose poster gave them the checksum of a finished file.
