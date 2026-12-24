@@ -9,7 +9,7 @@ use worker::{
 
 use crate::{
     check_etag,
-    multipart::{check_cancel, MAX_PARTS},
+    multipart::{check_cancel, MAX_PARTS, SMALLEST_CHUNK},
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
     staging::{begin_recorded, publish_multipart, reserve_publication},
     ByteStream, CancellationToken, CleanupJournal, Destination, MultipartStore, Part, PartChunks,
@@ -284,9 +284,7 @@ impl MultipartStore for R2Store {
 
 /// The body of a request for `length` bytes that may still be on their way. The request fails when they end early.
 pub async fn part_body(chunks: PartChunks, length: usize) -> worker::Data {
-    /// A stream costs more than it saves for less.
-    const SMALLEST_STREAM: usize = 256 * 1024;
-    if length < SMALLEST_STREAM {
+    if length < SMALLEST_CHUNK {
         let bytes = chunks.concat().await;
         if bytes.len() == length {
             return bytes.into();

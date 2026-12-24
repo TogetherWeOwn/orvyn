@@ -46,6 +46,10 @@ impl TransferWindow {
     }
 }
 
+/// Smaller chunks are gathered into one of at least this size, because each one costs a trip through JavaScript. R2 hands
+/// out a stored object in far smaller ones.
+pub(crate) const SMALLEST_CHUNK: usize = 256 * 1024;
+
 /// The bytes of one part while they are being produced.
 pub type PartChunks = mpsc::Receiver<Vec<u8>>;
 
@@ -195,6 +199,7 @@ async fn stream_parts(
         let fill = async {
             let mut sender = sender;
             let end = sent + length as u64;
+            let mut gathered = Vec::new();
             while sent < end {
                 if chunk.is_empty() {
                     chunk = next().await?.ok_or(StorageError::SizeMismatch {
@@ -205,13 +210,23 @@ async fn stream_parts(
                 }
                 let rest = chunk.split_off(chunk.len().min((end - sent) as usize));
                 sent += chunk.len() as u64;
-                if sender
-                    .send(std::mem::replace(&mut chunk, rest))
-                    .await
-                    .is_err()
-                {
-                    // The upload says why it stopped.
-                    break;
+                let piece = std::mem::replace(&mut chunk, rest);
+                let small = piece.len() < SMALLEST_CHUNK;
+                if small {
+                    if gathered.is_empty() {
+                        gathered.reserve_exact(2 * SMALLEST_CHUNK);
+                    }
+                    gathered.extend_from_slice(&piece);
+                    if gathered.len() < SMALLEST_CHUNK && sent < end {
+                        continue;
+                    }
+                }
+                let large = if small { Vec::new() } else { piece };
+                for bytes in [std::mem::take(&mut gathered), large] {
+                    if !bytes.is_empty() && sender.send(bytes).await.is_err() {
+                        // The upload says why it stopped.
+                        return Ok(());
+                    }
                 }
             }
             Ok(())

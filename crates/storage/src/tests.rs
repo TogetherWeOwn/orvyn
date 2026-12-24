@@ -47,7 +47,8 @@ struct StoreState {
     fail_complete_response: bool,
     /// The streamed part that fails after its first chunk.
     refuse_part: Option<u16>,
-    streamed: usize,
+    /// The chunks of all streamed parts.
+    streamed: Vec<usize>,
 }
 
 fn etag(object: &[u8]) -> String {
@@ -1102,7 +1103,7 @@ impl<const STREAMS: bool> MultipartStore for Lending<'_, STREAMS> {
     ) -> Result<String> {
         let mut bytes = Vec::new();
         while let Some(chunk) = chunks.next().await {
-            self.0.state.borrow_mut().streamed += chunk.len();
+            self.0.state.borrow_mut().streamed.push(chunk.len());
             bytes.extend_from_slice(&chunk);
             if self.0.state.borrow().refuse_part == Some(number) {
                 return Err(failure("upload"));
@@ -1190,7 +1191,11 @@ fn odd_chunks<'a>(
 ) -> impl Stream<Item = Result<Vec<u8>>> + 'a {
     stream::unfold(0, move |start| async move {
         let end = total.min(start + 1_000_003);
-        waiting.set(waiting.get().max(end - store.state.borrow().streamed));
+        waiting.set(
+            waiting
+                .get()
+                .max(end - store.state.borrow().streamed.iter().sum::<usize>()),
+        );
         (start < end).then(|| (Ok((start..end).map(|at| (at / 7) as u8).collect()), end))
     })
 }
@@ -1215,6 +1220,25 @@ fn a_store_that_streams_gets_each_part_while_it_is_produced() {
         ]
     );
     assert!(waiting.get() <= 3 * 1_000_003, "{} bytes", waiting.get());
+}
+
+#[test]
+fn a_streamed_part_gathers_small_chunks_and_passes_large_ones_on() {
+    const SMALL: usize = 4096;
+    const LARGE: usize = 3 << 20;
+    let store = MockStore::default();
+    // One small chunk is left over in the second part.
+    let small = (0..=PART_SIZE / SMALL).map(|at| vec![at as u8; SMALL]);
+    let input: Vec<_> = small.chain((0..2).map(|at| vec![at; LARGE])).collect();
+    let expected = input.concat();
+    let total = expected.len() as u64;
+    let chunks = stream::iter(input.into_iter().map(Ok));
+    stream_to(&store, chunks, total, &CancellationToken::new()).unwrap();
+    let state = store.state.borrow();
+    let (gathered, rest) = state.streamed.split_at(state.streamed.len() - 3);
+    assert!(gathered.len() <= 64, "{} chunks", gathered.len());
+    assert_eq!(rest, [SMALL, LARGE, LARGE]);
+    assert!(state.files["out"] == expected);
 }
 
 #[test]
