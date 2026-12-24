@@ -34,6 +34,14 @@ const stopped = {
   "paused without the slot": "state = 'paused', running = 0",
 };
 
+async function until(done, label) {
+  const deadline = Date.now() + 30_000;
+  while (!await done()) {
+    assert.ok(Date.now() < deadline, label);
+    await setTimeout(20);
+  }
+}
+
 /// Sends article batches that arrive after their job stopped or got other settings.
 export async function assertArticleBatches(wrangler) {
   const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(wrangler))("miniflare");
@@ -50,6 +58,8 @@ export async function assertArticleBatches(wrangler) {
 
   const asked = [];
   const held = Promise.withResolvers();
+  const holds = new Map([["<held>", held]]);
+  let onForward;
   const mf = new Miniflare(convertV4MiniflareOptions({
     handleStructuredLogs() {},
     workers: [{
@@ -58,9 +68,13 @@ export async function assertArticleBatches(wrangler) {
       d1Databases: { DB: "article-batches" },
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
       async outboundService(request) {
+        if (new URL(request.url).hostname === "forwarded.example.net") {
+          await onForward();
+          return new Response(null, { status: 204 });
+        }
         const { hostname, user, id } = await request.json();
         asked.push(`${user}@${hostname} ${id}`);
-        if (id === "<held>") await held.promise;
+        await holds.get(id)?.promise;
         const body = Buffer.from("abc");
         const crc = crc32(body).toString(16).padStart(8, "0");
         const data = Buffer.from(body.map((byte) => byte + 42)).toString("latin1");
@@ -88,18 +102,18 @@ export async function assertArticleBatches(wrangler) {
     // provider's original object, and to a lane object that leases its connections.
     const routes = {
       service: (body) => articles.fetch("https://articles.internal/articles", { method: "POST", body }),
-      original: (body) => providers.get(providers.idFromName("first.example.net"))
+      original: (body, host) => providers.get(providers.idFromName(host))
         .fetch("https://provider.internal/original", { method: "POST", body }),
-      lane: (body) => providers.get(providers.idFromName("first.example.net#1"))
+      lane: (body, host) => providers.get(providers.idFromName(`${host}#1`))
         .fetch("https://provider.internal/lane", { method: "POST", body }),
     };
     let sent = 0;
-    const send = async (route, job, sealed, { id = `<batch-${sent += 1}>`, server = 0 } = {}) => {
+    const send = async (route, job, sealed, { ids = [`<batch-${sent += 1}>`], server = 0, host = "first.example.net", lanes = 2 } = {}) => {
       const before = asked.length;
       const response = await routes[route](JSON.stringify({
-        job, server, ids: [id], ...(sealed && { snapshot: digest(sealed) }),
-        ...(route === "lane" && { shard: 1, shards: 2, lanes: 2 }),
-      }));
+        job, server, ids, ...(sealed && { snapshot: digest(sealed) }),
+        ...(route === "lane" && { shard: 1, shards: 2, lanes }),
+      }), host);
       const body = Buffer.from(await response.arrayBuffer());
       const read = response.status === 200
         && JSON.parse(body.subarray(4, 4 + body.readUInt32LE())).articles.filter(Boolean).length;
@@ -163,9 +177,9 @@ export async function assertArticleBatches(wrangler) {
     }
 
     await run("a", first);
-    const reading = send("service", "a", first, { id: "<held>", server: 1 });
+    const reading = send("service", "a", first, { ids: ["<held>"], server: 1 });
     while (!asked.some((line) => line.endsWith("<held>"))) await setTimeout(10);
-    const waiting = send("service", "a", first, { id: "<waited>", server: 1 });
+    const waiting = send("service", "a", first, { ids: ["<waited>"], server: 1 });
     await setTimeout(500);
     await stop("a", stopped["finished and cleaned up"]);
     held.resolve();
@@ -173,10 +187,77 @@ export async function assertArticleBatches(wrangler) {
     await check("batch that waited for a connection while its job stopped",
       waiting.then(({ status }) => [status, asked.some((line) => line.endsWith("<waited>"))]), [409, false]);
 
+    const read = (id) => asked.filter((line) => line.endsWith(` ${id}`)).map((line) => line.split(" ")[0]);
+    const restart = (sealed) => db.batch([
+      db.prepare(`UPDATE jobs SET ${stopped["finished and cleaned up"]} WHERE id = 'a'`),
+      db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed),
+      db.prepare("UPDATE jobs SET state = 'active', running = 1, snapshot = ? WHERE id = 'a'").bind(sealed),
+    ]);
+    // The provider's only free connections are taken, so the next batch waits. It names no
+    // settings, as in earlier versions, unless `tagged`.
+    const wait = async (route, change, tagged) => {
+      const name = `${route}-${change}${tagged ? "-tagged" : ""}`;
+      const host = `${name}.example.net`;
+      const connections = route === "lane" ? 4 : 1;
+      const before = seal({ servers: [server(host, "before", connections)] });
+      const laterHost = change === "host" ? `later-${host}` : host;
+      const after = change === "same" || change === "running" ? before
+        : seal({ servers: [server(laterHost, "after", connections)] });
+      await run("a", before);
+      await restart(before);
+      const ids = route === "lane" ? [`<held-${name}-1>`, `<held-${name}-2>`] : [`<held-${name}>`];
+      const gate = Promise.withResolvers();
+      ids.forEach((id) => holds.set(id, gate));
+      const waited = `<waited-${name}>`;
+      const holder = send(route, "a", before, { ids, host, lanes: 1 });
+      try {
+        await until(() => ids.every((id) => read(id).length), `${name}: the first batch reads`);
+        await used();
+        const late = send(route, "a", tagged && before, { ids: [waited], host });
+        let polls = 0;
+        await until(async () => (polls += (await used()).polls) >= 5, `${name}: the second batch waits`);
+        assert.deepEqual(read(waited), [], `${name}: the second batch has not read`);
+        if (change !== "running") await restart(after);
+        gate.resolve();
+        const { status, read: count } = await holder;
+        await check(`${name}, batch that was already reading`, [status, count], [200, ids.length]);
+        await check(`${name}, batch that waited`, late.then(({ status }) => [status, read(waited)]),
+          after === before ? [200, [`before@${host}`]] : [409, []]);
+      } finally {
+        gate.resolve();
+      }
+      if (after === before) return;
+      // The provider can refuse the new login until the old one's connections are closed.
+      let next;
+      await until(async () => (next = await send(route, "a", after, { host: laterHost })).status !== 429,
+        `${name}: the new settings are read`);
+      await check(`${name}, new settings`, next, { status: 200, read: 1, asked: [`after@${laterHost}`] });
+    };
+    for (const route of Object.keys(routes)) {
+      for (const change of ["login", "host", "same", "running"]) await wait(route, change, false);
+      await wait(route, "login", true);
+    }
+
+    // Settings replaced after the route or a lane object chose them, before the provider's
+    // original object reads. A lane object forwards a batch when the provider has one connection.
+    for (const route of ["service", "lane"]) {
+      const host = `forwarded-${route}.example.net`;
+      const id = `<forwarded-${route}>`;
+      const before = seal({ servers: [server(host, "before", 1)] });
+      const after = seal({ servers: [server(host, "after", 1)] });
+      await run("a", before);
+      onForward = () => {};
+      await check(`${route}, forwarded batch`, send(route, "a", undefined, { ids: [`<forwarded-first-${route}>`], host }),
+        { status: 200, read: 1, asked: [`before@${host}`] });
+      onForward = () => restart(after);
+      await check(`${route}, forwarded batch whose settings were replaced`,
+        send(route, "a", undefined, { ids: [id], host }), refused);
+    }
+
     assert.deepEqual(wrong, [], `article batches\n${wrong.join("\n")}`);
     process.stdout.write(`Article batches follow their job: ${sent} batches, ${asked.length} articles read\n`);
   } finally {
-    held.resolve();
+    holds.forEach(({ resolve }) => resolve());
     await mf.dispose();
   }
 }

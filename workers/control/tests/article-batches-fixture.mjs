@@ -1,7 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import { ArticleService, ProviderConnections as Provider } from "../articles-build/index.js";
 
-const used = { queries: 0, decrypts: 0 };
+const used = { queries: 0, decrypts: 0, polls: 0 };
+
+// A batch that waits for a connection looks again on a timer of this length.
+const { setTimeout } = globalThis;
+globalThis.setTimeout = (run, delay, ...rest) => {
+  if (delay === 20 || delay === 500) used.polls++;
+  return setTimeout(run, delay, ...rest);
+};
 
 class D1Database {
   constructor(inner) {
@@ -81,7 +88,11 @@ export class ProviderConnections extends DurableObject {
     this.provider = new Provider(ctx, observed(env));
   }
 
-  fetch(request) {
+  async fetch(request) {
+    // Lets the test change the job between the batch's route and its provider object.
+    if (new URL(request.url).pathname === "/original" && (await request.clone().text()).includes("<forwarded")) {
+      await fetch("https://forwarded.example.net/", { method: "POST" });
+    }
     return this.provider.fetch(request);
   }
 
@@ -94,7 +105,7 @@ export default {
   fetch(request, env) {
     if (new URL(request.url).pathname === "/fixture-used") {
       const seen = { ...used };
-      Object.assign(used, { queries: 0, decrypts: 0 });
+      Object.assign(used, { queries: 0, decrypts: 0, polls: 0 });
       return Response.json(seen);
     }
     return new ArticleService().fetch(request, observed(env));
