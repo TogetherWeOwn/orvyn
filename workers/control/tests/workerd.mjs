@@ -6611,7 +6611,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const caseAlias = await add("Case alias archive", ["case-pack-par2", "case-upper-par2", "case-pack"], 0, "", { pp: "3" });
   const caseAliasResult = await finished(caseAlias);
   assert.equal(caseAliasResult.status, "Completed", caseAliasResult.fail_message);
-  const caseOutputs = (await bucket.list({ prefix: `tv/Case alias archive-${caseAlias}-1/` })).objects.map(({ key }) => key);
+  const caseOutputs = (await bucket.list({ prefix: `${caseAliasResult.path.replace("/media/incoming/", "")}/` })).objects.map(({ key }) => key);
   assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
   const firstFile = earlyReceipt.first_file;
@@ -6890,9 +6890,9 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const resumedExtension = await finished(heldExtension);
   assert.equal(resumedExtension.status, "Completed", resumedExtension.fail_message);
   // The resumed job is a second attempt, which has its own folder.
-  const heldRoot = `tv/Extension hold-${heldExtension}-1`;
+  const heldRoot = `tv/Extension hold-${heldExtension}`;
   const heldKeys = (await bucket.list({ prefix: heldRoot })).objects.map(({ key }) => key);
-  assert.deepEqual(heldKeys, [`${heldRoot}-1/Extension hold.mkv`]);
+  assert.deepEqual(heldKeys, [`${heldRoot}-2/Extension hold.mkv`]);
   assert.deepEqual(Buffer.from(await (await bucket.get(heldKeys[0])).arrayBuffer()), mkv);
 
   settings.passwords = [];
