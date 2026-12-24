@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::gf::{Planes, POLYNOMIAL};
 use crate::{
     verify_stripes::{hash_chain, verify_hash, HashChain},
-    BlockStatus, Error, Result, SliceChecksum, Verification, VerificationExecutor, VerificationJob,
+    BlockStatus, Error, Result, Verification, VerificationExecutor, VerificationJob,
     VerificationReply,
 };
 
@@ -31,6 +31,10 @@ const MIN_STRIPE_BYTES: usize = 64 * 1024;
 const MAX_STRIPE_BYTES: usize = 1024 * 1024;
 const STRIPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024 * OUTPUTS_PER_JOB;
+/// The packet header of a recovery slice, and its exponent.
+const SLICE_HEADER: u64 = 64 + 4;
+/// The fewest bytes other than zero that identify a recovery slice.
+const MIN_PROOF: usize = 16;
 const REPAIR_PART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
 const MAX_PART_REQUEST: usize = 512 * 1024;
@@ -500,16 +504,11 @@ impl Scratch {
     }
 }
 
-type Missing<'a> = (usize, u64, &'a SliceChecksum);
-
 type Factors<'a> = (Source<'a>, Vec<u16>);
 
 impl<'a> RepairPlan<'a> {
-    fn repair_terms(&self, missing: &[Missing<'_>]) -> Vec<Factors<'a>> {
-        let weights: Vec<_> = missing
-            .iter()
-            .map(|&(index, _, _)| &self.inverse[index])
-            .collect();
+    /// The sums of chosen slices with these weights, without what other blocks add to the slices.
+    fn repair_terms(&self, weights: &[&Vec<u16>]) -> Vec<Factors<'a>> {
         let mut terms = Vec::with_capacity(self.blocks.len());
         for (row, &(_, source)) in self.recovery.iter().enumerate() {
             terms.push((source, weights.iter().map(|weights| weights[row]).collect()));
@@ -547,26 +546,89 @@ impl<'a> RepairPlan<'a> {
         length: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
-        if !offset.is_multiple_of(2)
-            || !length.is_multiple_of(2)
-            || offset
-                .checked_add(length as u64)
-                .is_none_or(|end| end > self.verification.set.block_size())
-        {
-            return Err(Error::Invalid("recovery stripe range"));
-        }
         let exponent = (exponent % FIELD_ORDER) as u16;
-        let terms = self
-            .blocks
-            .iter()
-            .map(|block| {
-                let source = block.source.ok_or(Error::Invalid(
-                    "recovery generation requires verified source blocks",
-                ))?;
-                Ok((source, vec![self.field.power(block.base_log, exponent)]))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        stripe(executor, &terms, 1, offset, length, 1, cancel).await
+        // A missing block is the sum that rebuilds it from the chosen slices and the other blocks.
+        let mut weights = vec![0; self.recovery.len()];
+        for block in &self.blocks {
+            if let Some(index) = block.missing {
+                let power = self.field.power(block.base_log, exponent);
+                for (weight, &inverse) in weights.iter_mut().zip(&self.inverse[index]) {
+                    *weight ^= self.field.mul(power, inverse);
+                }
+            }
+        }
+        let mut terms = self.repair_terms(&[&weights]);
+        let present = self.blocks.iter().filter(|block| block.source.is_some());
+        for ((_, factors), block) in terms[self.recovery.len()..].iter_mut().zip(present) {
+            factors[0] ^= self.field.power(block.base_log, exponent);
+        }
+        stripe(executor, &terms, 1, offset, length, IN_FLIGHT, cancel).await
+    }
+
+    /// Whether a volume with gaps holds packets of this set and nothing else, although some
+    /// recovery slices lost their header. What arrived of each must be equal to the slice computed
+    /// from the files. `exponent` is the one of the first slice of the volume.
+    ///
+    /// The length of a range proves nothing. If too little of a packet arrived, the volume is not
+    /// accounted for, because anything can be lost there.
+    pub async fn accounts_for(
+        &self,
+        executor: &impl StripeExecutor,
+        store: &impl RangeStore,
+        volume: usize,
+        gaps: &[(u64, u64)],
+        mut exponent: u32,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let set = self.verification.set;
+        let key = set.volumes[volume].key();
+        let Some(strays) = set.uncovered(volume, gaps) else {
+            return Ok(false);
+        };
+        for stray in strays {
+            let mut start = stray.range.start;
+            let first = exponent.wrapping_add(stray.slices);
+            let mut next = first;
+            while start < stray.range.end {
+                let body = start + SLICE_HEADER;
+                let end = body + set.block_size();
+                // The checksum of the slice is in its header, so nothing can check a part of it.
+                if end > stray.range.end || !gaps.iter().any(|gap| gap.0 <= start && gap.1 >= body)
+                {
+                    return Ok(false);
+                }
+                let (mut position, mut proof) = (body, 0);
+                for &(gap, resume) in gaps.iter().chain([&(end, end)]) {
+                    while position < gap.min(end) {
+                        // The field has words of two bytes.
+                        let skip = ((position - body) % 2) as usize;
+                        let offset = position - body - skip as u64;
+                        let length = (gap.min(end) - body - offset)
+                            .next_multiple_of(2)
+                            .min(MAX_STRIPE_BYTES as u64)
+                            as usize;
+                        let count = (gap.min(end) - position).min((length - skip) as u64) as usize;
+                        let arrived = store.read_range(key, position, count).await?;
+                        let slice = self
+                            .recovery_stripe(executor, next, offset, length, cancel)
+                            .await?;
+                        if arrived != slice[skip..skip + count] {
+                            return Ok(false);
+                        }
+                        proof += arrived.iter().filter(|&&byte| byte != 0).count();
+                        position += count as u64;
+                    }
+                    position = position.max(resume);
+                }
+                if proof < MIN_PROOF {
+                    return Ok(false);
+                }
+                start = end;
+                next += 1;
+            }
+            exponent = exponent.wrapping_add(next - first);
+        }
+        Ok(true)
     }
 
     /// Reconstruct the requested files together. Recovery stripes for a
@@ -620,7 +682,11 @@ impl<'a> RepairPlan<'a> {
             block_bytes
                 .checked_mul(count as u64)
                 .ok_or(Error::Limit("repair scratch size"))?;
-            let terms = self.repair_terms(group);
+            let weights: Vec<_> = group
+                .iter()
+                .map(|&(index, _, _)| &self.inverse[index])
+                .collect();
+            let terms = self.repair_terms(&weights);
             let width = stripe_width(block_bytes, count);
             let rpcs = terms.len().div_ceil(TERMS_PER_JOB).clamp(1, IN_FLIGHT);
             let mut checks: Vec<_> = group

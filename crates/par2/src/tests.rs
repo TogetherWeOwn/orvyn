@@ -1891,12 +1891,15 @@ fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
     }
 }
 
-/// Whether the packets of a two-file set explain a volume, given what arrived of it.
-fn explained(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)], named: bool) -> bool {
+/// Whether a volume of a two-file set is accounted for, given what arrived of it. The second file
+/// is lost, so what the lost slice held is computed from another slice.
+fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
-    let index = two_file_parity(400, &[1; 500], &[2; 300]);
-    let mut volume = index.clone();
+    let first: Vec<u8> = (0..500).map(|byte| (byte * 7 + 1) as u8).collect();
+    let second: Vec<u8> = (0..300).map(|byte| (byte * 3 + 5) as u8).collect();
+    let intact = two_file_parity(400, &first, &second);
+    let mut volume = intact.clone();
     change(&mut volume);
     for &(start, end) in gaps {
         volume[start as usize..end as usize].fill(0);
@@ -1908,14 +1911,28 @@ fn explained(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)], named: bool) ->
         "layout",
         &cancel,
         async |job| {
-            let index = job.stage("index", stream::iter([Ok(index)])).await?;
+            let intact = job.stage("intact", stream::iter([Ok(intact)])).await?;
             let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
-            let volumes = [&index, &volume];
+            let first = job.stage("first", stream::iter([Ok(first)])).await?;
+            let volumes = [&intact, &volume];
             let set = RecoverySet::read(&storage, &volumes, &cancel)
                 .await
                 .unwrap();
-            assert!(set.accounts_for(0, &[], false));
-            result = set.accounts_for(1, gaps, named);
+            assert_eq!(set.uncovered(0, &[]), Some(&[][..]));
+            let verified = set
+                .verify(
+                    &storage,
+                    |name| (name == b"one!").then_some(&first),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let plan = verified.repair_plan(&storage, &cancel).await.unwrap();
+            let executor = InlineExecutor(&storage);
+            result = plan
+                .accounts_for(&executor, &storage, 1, gaps, 0, &cancel)
+                .await
+                .unwrap();
             Ok(())
         },
     ))
@@ -1924,41 +1941,47 @@ fn explained(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)], named: bool) ->
 }
 
 #[test]
-fn a_volume_is_known_by_what_its_packets_cover() {
+fn a_volume_is_accounted_for_by_what_arrived_of_each_packet() {
     let same = |_: &mut Vec<u8>| {};
-    let slice = {
-        let parity = two_file_parity(400, &[1; 500], &[2; 300]);
-        let kind = parity
-            .windows(16)
-            .position(|kind| kind == b"PAR 2.0\0RecvSlic");
-        kind.unwrap() as u64 - 48
-    };
-    for named in [false, true] {
-        assert!(explained(same, &[], named));
-        assert!(!explained(|volume| volume.push(0), &[], named));
-        assert!(!explained(|volume| volume.fill(7), &[], named));
-        assert!(!explained(
-            |volume| volume[slice as usize + 100] ^= 1,
-            &[],
-            named
-        ));
-        // A header that arrived covers the lost part of its packet.
-        assert!(explained(same, &[(slice + 100, slice + 200)], named));
-        assert!(explained(same, &[(slice + 20, slice + 468)], named));
-        // Other data that arrived beside a gap is not covered.
-        assert!(!explained(
-            |volume| volume.splice(0..0, [7; 200]).for_each(drop),
-            &[(100, 150)],
-            named,
-        ));
-    }
-    // Without its header, the rest of a packet is explained only in a file named like a volume.
-    assert!(explained(same, &[(slice, slice + 100)], true));
-    assert!(!explained(same, &[(slice, slice + 100)], false));
-    // No single packet can hold this much.
-    assert!(!explained(
-        |volume| volume.splice(0..0, [7; 2_000]).for_each(drop),
-        &[(0, 100)],
-        true,
+    let parity = two_file_parity(400, &[1; 500], &[2; 300]);
+    let size = parity.len() as u64;
+    let (slice, next) = (size - 2 * 468, size - 468);
+    assert!(parity[slice as usize + 48..].starts_with(b"PAR 2.0\0RecvSlic"));
+
+    assert!(accounted(same, &[]));
+    assert!(!accounted(|volume| volume.push(0), &[]));
+    assert!(!accounted(|volume| volume.fill(7), &[]));
+    assert!(!accounted(|volume| volume[slice as usize + 100] ^= 1, &[]));
+    // A header that arrived covers the lost part of its packet.
+    assert!(accounted(same, &[(slice + 100, slice + 200)]));
+    assert!(accounted(same, &[(slice + 64, next)]));
+    // Without its header, a slice is known by what it must hold.
+    assert!(accounted(same, &[(slice, slice + 100)]));
+    assert!(accounted(same, &[(next - 20, next + 101)]));
+    assert!(accounted(
+        same,
+        &[
+            (slice, slice + 300),
+            (next, next + 99),
+            (next + 201, next + 303)
+        ]
     ));
+    for left in [7, 100, 300] {
+        let other = |volume: &mut Vec<u8>| {
+            for byte in &mut volume[(size - left) as usize..] {
+                *byte ^= 0x55;
+            }
+        };
+        assert!(!accounted(other, &[(next, size - left)]));
+        // The same, after a volume that is whole.
+        let longer = |volume: &mut Vec<u8>| volume.extend(vec![7; 468]);
+        assert!(!accounted(longer, &[(size, size + 468 - left)]));
+    }
+    // Too little arrived, or nothing. It can be another file.
+    assert!(!accounted(same, &[(next, size - 10)]));
+    assert!(!accounted(same, &[(next, size)]));
+    assert!(!accounted(same, &[(0, slice)]));
+    let short = |volume: &mut Vec<u8>| volume.extend([0; 468]);
+    assert!(!accounted(short, &[(size, size + 468)]));
+    assert!(!accounted(short, &[(size, size + 300)]));
 }

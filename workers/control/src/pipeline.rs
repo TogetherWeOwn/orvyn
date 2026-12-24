@@ -533,6 +533,9 @@ enum Verified {
     NeedRecovery {
         blocks: usize,
         group: Option<String>,
+        /// If there are any, only these are still needed: they are not known to be volumes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unproven: Vec<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checked: Vec<CheckedFile>,
     },
@@ -1535,8 +1538,7 @@ impl Pipeline {
     async fn verify(
         &self,
         downloads: Vec<Artifact>,
-        deferred_groups: BTreeSet<String>,
-        parity_hints: &BTreeMap<String, String>,
+        deferred: &[(usize, String)],
         keep_parity: bool,
         reuse: &[CheckedFile],
     ) -> Result<Option<Verified>> {
@@ -1547,10 +1549,9 @@ impl Pipeline {
             let mut files = BTreeMap::new();
             let mut volumes = Vec::new();
             let mut groups = BTreeSet::new();
-            let mut empty_parity = Vec::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
-            let mut verified_groups = BTreeSet::new();
+            let mut verified_sets = BTreeSet::new();
             let mut checked = Vec::new();
             let mut original_names = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
@@ -1595,11 +1596,6 @@ impl Pipeline {
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
-                let base = parity_name(&artifact.name);
-                if artifact.bytes == 0 && base.is_some() {
-                    empty_parity.push(artifact);
-                    continue;
-                }
                 if let Some((staged, prefix, _)) = probe {
                     if let Some(group) = parity_key(&artifact.name, &prefix) {
                         groups.insert(group.clone());
@@ -1635,10 +1631,6 @@ impl Pipeline {
             let mut replaced = Vec::new();
             let mut finished = Vec::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
-            let names = |artifact: &Artifact| {
-                let hint = parity_hints.get(&artifact.scope).cloned();
-                [parity_name(&artifact.name), hint].into_iter().flatten()
-            };
             let mut accounted = BTreeSet::new();
             for key in &groups {
                 // A volume without its first packet can hold packets of any set, or its own set. It
@@ -1670,19 +1662,20 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
-                let mut group_names = BTreeSet::new();
+                verified_sets.insert(set.id());
+                let mut unproven = Vec::new();
                 for (volume, (staged, artifact, _)) in members.iter().enumerate() {
-                    let named = parity_name(&artifact.name).is_some();
                     let gaps = artifact.loss().gaps;
-                    // A job from an earlier version did not record the gaps.
-                    if (artifact.complete || !gaps.is_empty())
-                        && set.accounts_for(volume, &gaps, named)
-                    {
-                        accounted.insert(staged.key().to_owned());
-                        group_names.extend(names(artifact));
+                    match set.uncovered(volume, &gaps) {
+                        Some([]) => {
+                            accounted.insert(staged.key().to_owned());
+                        }
+                        Some(_) if !accounted.contains(staged.key()) => {
+                            unproven.push((volume, gaps));
+                        }
+                        _ => {}
                     }
                 }
-                verified_groups.extend(group_names.iter().cloned());
                 let present: Vec<_> = set
                     .files()
                     .iter()
@@ -1770,17 +1763,16 @@ impl Pipeline {
                         missing.push((position, format!("group-{group}/file-{position}")));
                     }
                 }
-                if !missing.is_empty() {
+                if !missing.is_empty() || !unproven.is_empty() {
                     let plan = match verified.repair_plan(&context.store, &context.cancel).await {
                         Ok(plan) => plan,
                         Err(nzb_par2::Error::InsufficientRecovery { missing, available })
-                            if !deferred_groups.is_empty() =>
+                            if !deferred.is_empty() =>
                         {
                             return Ok(Verified::NeedRecovery {
                                 blocks: missing.saturating_sub(available).max(1),
-                                group: deferred_groups
-                                    .into_iter()
-                                    .find(|name| group_names.contains(name)),
+                                group: members.iter().find_map(|part| parity_name(&part.1.name)),
+                                unproven: Vec::new(),
                                 checked,
                             });
                         }
@@ -1848,6 +1840,25 @@ impl Pipeline {
                             replaced.push(posted.clone());
                         }
                     }
+                    for (volume, gaps) in unproven {
+                        let (staged, artifact, _) = members[volume];
+                        let exponent =
+                            recovery_volume(&artifact.name).map_or(0, |slices| slices.start);
+                        if plan
+                            .accounts_for(
+                                &executor,
+                                &context.store,
+                                volume,
+                                &gaps,
+                                exponent,
+                                &context.cancel,
+                            )
+                            .await
+                            .map_err(|err| error(err.to_string()))?
+                        {
+                            accounted.insert(staged.key().to_owned());
+                        }
+                    }
                 }
                 if files
                     .values()
@@ -1876,17 +1887,12 @@ impl Pipeline {
                 }));
                 group += 1;
             }
-            // What no set explains as a volume is another file. An empty one has only its name.
+            // What no set accounts for as a volume is another file.
             for (staged, artifact, _) in volumes {
                 if !accounted.contains(staged.key()) {
                     replaced.push(artifact);
                 } else if keep_parity && artifact.complete && safe_name(&artifact.name) {
                     retained.push(artifact);
-                }
-            }
-            for artifact in empty_parity {
-                if !names(&artifact).any(|name| verified_groups.contains(&name)) {
-                    replaced.push(artifact);
                 }
             }
             // What was replaced comes back. It waits for the last set, because a set that finds two
@@ -1898,22 +1904,45 @@ impl Pipeline {
                 lenders.push((name, false));
             }
 
-            if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
-                return Ok(Verified::NeedRecovery {
-                    blocks: 1,
-                    group: Some(unverified.clone()),
-                    checked,
-                });
-            }
             stand_in::retire(&finished, &mut files, &mut unknown);
-            if !deferred_groups.is_empty()
-                && (unknown != 0 || files.values().any(|part| !part.complete))
-            {
+            if !deferred.is_empty() && (unknown != 0 || files.values().any(|part| !part.complete)) {
                 return Ok(Verified::NeedRecovery {
                     blocks: 1,
                     group: None,
+                    unproven: Vec::new(),
                     checked,
                 });
+            }
+            if !deferred.is_empty() {
+                // Its name does not prove that a file is a volume.
+                let (index, _) = context.index().await?;
+                let settings = context.settings()?;
+                let mut unproven = Vec::new();
+                let mut unverified = None;
+                for (number, name) in deferred {
+                    let file = &index.files()[*number];
+                    match download::probe_volume(&self.env, context, file, &settings).await {
+                        Some(set) if verified_sets.contains(&set) => {}
+                        Some(_) => unverified = Some(name.clone()),
+                        None => unproven.push(*number),
+                    }
+                }
+                download::flush_stats(context.db, true).await;
+                // One volume describes its whole set.
+                if unverified.is_some() || !unproven.is_empty() {
+                    let blocks = if unverified.is_some() {
+                        unproven.clear();
+                        1
+                    } else {
+                        usize::MAX
+                    };
+                    return Ok(Verified::NeedRecovery {
+                        blocks,
+                        group: unverified,
+                        unproven,
+                        checked,
+                    });
+                }
             }
             if unknown != 0
                 || files.is_empty()
@@ -2413,7 +2442,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         Vec::new()
     };
-    let (mut primary, mut deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
+    let (mut primary, deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
         pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
     });
     let verified_parity = primary
@@ -2531,38 +2560,26 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut completion = Completion::new(articles, minimum);
-    let parity_hints = Rc::new(
-        sizes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, file)| {
-                parity_name(&file.hint).map(|name| (format!("{}-d{index}", pipeline.id), name))
-            })
-            .collect::<BTreeMap<_, _>>(),
-    );
-    let groups = |indices: &[usize]| {
-        indices
-            .iter()
-            .filter_map(|&index| parity_name(&sizes[index].hint))
-            .collect::<BTreeSet<_>>()
-    };
+    let mut deferred: Vec<_> = deferred
+        .into_iter()
+        .map(|index| (index, parity_name(&sizes[index].hint).unwrap_or_default()))
+        .collect();
     let verify_step = |name: String,
                        downloads: Vec<Artifact>,
-                       groups: BTreeSet<String>,
+                       deferred: Vec<(usize, String)>,
                        checked: Rc<Vec<CheckedFile>>| {
-        let (pipeline, parity_hints) = (pipeline.clone(), parity_hints.clone());
+        let pipeline = pipeline.clone();
         async move {
             step_with_timeout(workflow, &name, "7 days", move || {
-                let (pipeline, downloads, groups, parity_hints, checked) = (
+                let (pipeline, downloads, deferred, checked) = (
                     pipeline.clone(),
                     downloads.clone(),
-                    groups.clone(),
-                    parity_hints.clone(),
+                    deferred.clone(),
                     checked.clone(),
                 );
                 async move {
                     pipeline
-                        .verify(downloads, groups, &parity_hints, keep_parity, &checked)
+                        .verify(downloads, &deferred, keep_parity, &checked)
                         .await
                 }
             })
@@ -2600,7 +2617,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let verified = verify_step(
                 initial_check.into(),
                 state.artifacts.clone(),
-                groups(&deferred),
+                deferred.clone(),
                 Rc::new(Vec::new()),
             )
             .await;
@@ -2745,7 +2762,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     verify_step(
                         name.clone(),
                         state.artifacts.clone(),
-                        groups(&deferred),
+                        deferred.clone(),
                         checked.clone(),
                     )
                     .await
@@ -2760,7 +2777,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let Some(verified) = verified? else {
                 return Ok(cancelled);
             };
-            let (blocks, group) = match verified {
+            let (blocks, group, unproven) = match verified {
                 Verified::Files(files) => break (files, false, BTreeSet::new(), Vec::new()),
                 Verified::Fallback {
                     mut unchecked_archives,
@@ -2780,10 +2797,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 Verified::NeedRecovery {
                     blocks,
                     group,
+                    unproven,
                     checked: results,
                 } => {
                     checked = Rc::new(results);
-                    (blocks, group)
+                    (blocks, group, unproven)
                 }
                 Verified::Unrepairable { repair_failure } => {
                     if (early_incomplete || !published.is_empty())
@@ -2797,22 +2815,24 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 }
             };
             if let Some(group) = group {
-                deferred.sort_by_cached_key(|&index| {
-                    parity_name(&sizes[index].hint).as_deref() != Some(&group)
-                });
+                deferred.sort_by_key(|(_, name)| *name != group);
             }
             let mut advertised = 0usize;
             let minimum = 1usize << round.min(9);
+            if !unproven.is_empty() {
+                deferred.retain(|(index, _)| unproven.contains(index));
+            }
             let take = deferred
                 .iter()
                 .enumerate()
-                .find_map(|(position, &index)| {
-                    advertised =
-                        advertised.saturating_add(recovery_volume(&sizes[index].hint).unwrap_or(0));
+                .find_map(|(position, &(index, _))| {
+                    advertised = advertised.saturating_add(
+                        recovery_volume(&sizes[index].hint).map_or(0, |volume| volume.len()),
+                    );
                     (position + 1 >= minimum && advertised >= blocks).then_some(position + 1)
                 })
                 .unwrap_or(deferred.len());
-            let batch = deferred.drain(..take).collect::<Vec<_>>();
+            let batch: Vec<_> = deferred.drain(..take).map(|(index, _)| index).collect();
             if !download_batch(
                 &pipeline,
                 workflow,
@@ -3989,17 +4009,15 @@ fn safe_name(name: &str) -> bool {
         && !matches!(name, "." | "..")
 }
 
-fn recovery_volume(name: &str) -> Option<usize> {
+/// The exponents of the recovery slices that the name of a volume announces.
+fn recovery_volume(name: &str) -> Option<std::ops::Range<u32>> {
     let lower = name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".par2")?;
     let (_, suffix) = stem.rsplit_once(".vol")?;
     let (start, count) = suffix.split_once('+')?;
-    start.parse::<u32>().ok()?;
-    count
-        .parse::<u32>()
-        .ok()
-        .filter(|&count| count > 0)
-        .map(|count| count as usize)
+    let start = start.parse::<u32>().ok()?;
+    let count = count.parse::<u32>().ok().filter(|&count| count > 0)?;
+    Some(start..start.checked_add(count)?)
 }
 
 pub(crate) fn parity_name(name: &str) -> Option<String> {

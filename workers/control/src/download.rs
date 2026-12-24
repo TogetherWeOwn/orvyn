@@ -3212,6 +3212,9 @@ impl<'a> ArticleSource<'a> {
     }
 }
 
+/// Articles that one request of a volume probe asks for.
+const PROBE_WAVE: u64 = 8;
+
 pub struct FileProbe {
     pub meta: ArticleMeta,
     pub parity_header: bool,
@@ -3238,6 +3241,93 @@ pub async fn probe_file(
         meta: article.meta,
         parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
     })
+}
+
+/// The PAR2 set of a file, if packets of that set cover all of it. Articles that lie inside a
+/// packet are not fetched, because its header says where the next packet starts.
+pub async fn probe_volume(
+    env: &Env,
+    context: &crate::pipeline::Phase<'_>,
+    file: &nzb_index::NzbFile,
+    settings: &config::Settings,
+) -> Option<[u8; 16]> {
+    let mut source = ArticleSource::new(env, context, settings, file.date, false).ok()?;
+    let (mut set, mut covered, mut size) = (None, 0u64, u64::MAX);
+    // The longest packets are the slices. The distance between two tells where the next ones are.
+    let (mut longest, mut slice, mut stride) = (0, 0, 0u64);
+    // What arrived after the last packet.
+    let mut held = Vec::new();
+    let (mut numbers, mut articles) = (Vec::<usize>::new(), VecDeque::new());
+    loop {
+        // All articles of a file but the last have the same size. If not, this finds the wrong one.
+        let wanted = covered + held.len() as u64;
+        let next = (wanted / size) as usize;
+        if !numbers.contains(&next) {
+            // Articles of the last guess that are still here were not needed so far. More guesses
+            // wait for them, so a volume wastes one wave at most.
+            let mut steps = 1;
+            if articles.iter().all(Option::is_none) {
+                numbers.clear();
+                articles.clear();
+                steps = PROBE_WAVE;
+            }
+            // Between short slices, every article has a header.
+            let stride = if longest < size.saturating_mul(2) && longest != 0 {
+                size
+            } else {
+                stride
+            };
+            let known = numbers.len();
+            numbers.extend(
+                (0..steps)
+                    .map(|step| {
+                        (wanted.saturating_add(stride.saturating_mul(step)) / size) as usize
+                    })
+                    .filter(|&number| number < file.segments().len()),
+            );
+            numbers.dedup();
+            let wave: Vec<_> = numbers[known..]
+                .iter()
+                .map(|&number| file.segments()[number].clone())
+                .collect();
+            articles.extend(source.fetch_bodies(&wave, 0).await.ok()?);
+        }
+        let found = numbers.iter().position(|&number| number == next)?;
+        let Article { meta, body } = articles.get_mut(found)?.take()?;
+        let skip = wanted.checked_sub(meta.offset)?;
+        held.extend_from_slice(body.get(skip as usize..).filter(|rest| !rest.is_empty())?);
+        size = size.min(body.len() as u64);
+        while held.len() >= 64 {
+            let id = nzb_par2::probe_set_id(&held)?;
+            if *set.get_or_insert(id) != id {
+                return None;
+            }
+            let length = u64::from_le_bytes(held[8..16].try_into().ok()?);
+            if length >= longest {
+                stride = if length == longest {
+                    covered - slice
+                } else {
+                    0
+                };
+                (longest, slice) = (length, covered);
+            }
+            covered = covered
+                .checked_add(length)
+                .filter(|&end| end <= meta.size)?;
+            if length > held.len() as u64 {
+                held.clear();
+                break;
+            }
+            let rest = held.split_off(length as usize);
+            let packet = std::mem::replace(&mut held, rest);
+            if <md5::Md5 as md5::Digest>::digest(&packet[32..])[..] != packet[16..32] {
+                return None;
+            }
+        }
+        if covered == meta.size {
+            return set;
+        }
+    }
 }
 
 pub async fn missing_articles(

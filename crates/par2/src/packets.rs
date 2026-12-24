@@ -164,35 +164,41 @@ pub struct RecoverySet<'a> {
     pub(crate) recovery: BTreeMap<u16, RecoverySlice>,
     pub(crate) volumes: &'a [&'a StagedArtifact],
     layouts: Vec<Layout>,
-    longest: u64,
+}
+
+/// A range of a volume that no packet header covers.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stray {
+    pub(crate) range: Range<u64>,
+    /// Recovery slices whose header is before the range.
+    pub(crate) slices: u32,
 }
 
 /// How the packets of a set cover one volume.
 #[derive(Debug, Default)]
 struct Layout {
     /// Ranges between well-formed packets.
-    strays: Vec<Range<u64>>,
+    strays: Vec<Stray>,
     /// Packets whose bytes do not match their checksum.
     broken: Vec<Range<u64>>,
-    /// Starts of packets with an unusable header.
-    torn: Vec<u64>,
-    packets: usize,
+    /// Recovery slices so far.
+    slices: u32,
     /// End of the last well-formed packet.
     end: u64,
 }
 
 impl Layout {
     fn packet(&mut self, packet: Range<u64>) {
-        if packet.start > self.end {
-            self.strays.push(self.end..packet.start);
-        }
+        self.gap(packet.start);
         self.end = self.end.max(packet.end);
-        self.packets += 1;
     }
 
-    fn finish(&mut self, size: u64) {
-        if size > self.end {
-            self.strays.push(self.end..size);
+    fn gap(&mut self, end: u64) {
+        if end > self.end {
+            self.strays.push(Stray {
+                range: self.end..end,
+                slices: self.slices,
+            });
         }
     }
 }
@@ -208,8 +214,6 @@ struct Index {
     recovery: BTreeMap<u16, RecoverySlice>,
     eager_recovery: bool,
     layouts: Vec<Layout>,
-    /// Length of the longest intact packet that is not a recovery slice.
-    longest: u64,
 }
 
 impl<'a> RecoverySet<'a> {
@@ -276,54 +280,25 @@ impl<'a> RecoverySet<'a> {
         self.creator.as_deref()
     }
 
-    /// Whether a volume holds packets of this set and nothing else, as far as its bytes arrived.
-    /// `gaps` are the ranges that did not, in order.
+    /// The ranges of a volume that no packet header of this set covers. `gaps` are the ranges that
+    /// did not arrive, in order. None if bytes that arrived whole are not of this set, so that the
+    /// volume is another file.
     ///
-    /// A lost packet header leaves the rest of its packet unexplained. That is accepted only in a
-    /// file `named` like a PAR2 volume, and only when one packet can hold all of it.
-    pub fn accounts_for(&self, volume: usize, gaps: &[(u64, u64)], named: bool) -> bool {
+    /// The length of an uncovered range proves nothing: see `RepairPlan::accounts_for`.
+    pub fn uncovered(&self, volume: usize, gaps: &[(u64, u64)]) -> Option<&[Stray]> {
         let layout = &self.layouts[volume];
-        layout.packets != 0
-            && layout.broken.iter().all(|packet| {
-                gaps.iter()
-                    .any(|&(start, end)| start < packet.end && packet.start < end)
-            })
+        let damaged = |range: &Range<u64>| {
+            gaps.iter()
+                .any(|&(start, end)| start < range.end && range.start < end)
+        };
+        (layout.end + layout.strays.len() as u64 != 0
             && layout
                 .strays
                 .iter()
-                .all(|stray| self.lost_packets(layout, stray, gaps, named))
-    }
-
-    fn lost_packets(
-        &self,
-        layout: &Layout,
-        stray: &Range<u64>,
-        gaps: &[(u64, u64)],
-        named: bool,
-    ) -> bool {
-        let slice = (HEADER as u64 + 4).saturating_add(self.block_size);
-        let mut arrived = stray.start;
-        for &(start, end) in gaps {
-            if end <= stray.start || start >= stray.end {
-                continue;
-            }
-            let length = start.saturating_sub(arrived);
-            let explained = length == 0
-                || if arrived == stray.start {
-                    length < HEADER as u64 && layout.torn.contains(&arrived)
-                } else {
-                    named && length < slice.max(self.longest)
-                };
-            if !explained {
-                return false;
-            }
-            arrived = end.min(stray.end);
-        }
-        let tail = stray.end - arrived;
-        tail == 0
-            || named
-                && arrived != stray.start
-                && (tail < self.longest || tail < slice && slice <= stray.end - stray.start)
+                .map(|stray| &stray.range)
+                .chain(&layout.broken)
+                .all(damaged))
+        .then_some(&layout.strays)
     }
 
     /// Recovery slices indexed. Those from large-block sets are checked when
@@ -418,7 +393,6 @@ impl Index {
             let mut header = [0; HEADER];
             reader.fill(candidate, &mut header).await?;
             let length = u64_at(&header, 8);
-            layout.torn.push(candidate);
             let Some(end) = candidate.checked_add(length).filter(|&end| end <= size) else {
                 continue;
             };
@@ -455,6 +429,7 @@ impl Index {
                 position = resume.max(candidate + 1);
                 if resume > candidate {
                     layout.packet(candidate..resume);
+                    layout.slices += ((resume - candidate) / length) as u32;
                 }
                 continue;
             }
@@ -489,14 +464,13 @@ impl Index {
                 if packet_type.starts_with(b"PAR 2.0\0") {
                     layout.broken.push(candidate..end);
                     layout.packet(candidate..end);
+                    layout.slices += u32::from(packet_type == RECOVERY);
                 }
                 continue;
             }
             position = end;
             layout.packet(candidate..end);
-            if packet_type != RECOVERY {
-                self.longest = self.longest.max(length);
-            }
+            layout.slices += u32::from(packet_type == RECOVERY);
             if retained == 0 {
                 continue;
             }
@@ -525,7 +499,7 @@ impl Index {
                 _ => unreachable!(),
             }
         }
-        layout.finish(size);
+        layout.gap(size);
         self.layouts.push(layout);
         Ok(())
     }
@@ -738,7 +712,6 @@ impl Index {
             recovery: self.recovery,
             volumes,
             layouts: self.layouts,
-            longest: self.longest,
         })
     }
 }
