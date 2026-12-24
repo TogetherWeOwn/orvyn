@@ -1,5 +1,4 @@
-// Asks the test before every staging put and counter write, so it can hold one or make it fail,
-// and after every phase claim has read the database, so it can hold the answer.
+// Asks the test before every staging put and counter write, so it can hold one or make it fail.
 const ask = async (event) => {
   const reply = await fetch("https://counter-writes.example.net/", { method: "POST", body: JSON.stringify(event) });
   if (!reply.ok) throw new Error("fixture counter write failure");

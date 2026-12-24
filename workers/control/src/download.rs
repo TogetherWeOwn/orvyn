@@ -2488,9 +2488,11 @@ fn shared_limit(limit: u32, share: u32) -> u32 {
 }
 
 impl ArticleSource<'_> {
-    /// The generation to count a batch in, read right before the batch is sent. It is at most one
-    /// control refresh old: a batch sent that soon after a reset is not counted. Batches that wait
-    /// together share one read.
+    /// The generation to count a batch in, checked right before the batch is sent. It is read again
+    /// once a control refresh (five seconds) has passed since the last successful read started. That
+    /// is a refresh interval, not a bound on its age: after a reset, a slow answer or repeated errors
+    /// can leave batches uncounted until a fresh read succeeds. Batches that wait together share one
+    /// read.
     async fn counter_generation(&self, server: usize) -> u32 {
         let _reading = self.reading_generations.lock().await;
         let age = worker::Date::now()

@@ -7696,7 +7696,6 @@ async function laneOwnershipSmoke(db, outcome) {
   process.stdout.write(`Lane counters stay with their checkpoint when another lane's write is ${outcome}\n`);
 }
 
-// D1 reads the reset generation for a claim, but its answer arrives after a reset and a control refresh.
 async function delayedClaimSmoke(db) {
   await db.prepare("DELETE FROM server_stats").run();
   const article = "step-stats-delayed-claim";
