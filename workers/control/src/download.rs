@@ -251,6 +251,9 @@ pub struct ArticleMeta {
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// The checksum of the whole file, when the poster gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_crc32: Option<u32>,
 }
 
 struct Article {
@@ -2030,6 +2033,7 @@ fn decode(body: &[u8]) -> Option<Article> {
             size: info.file_size,
             bytes: info.bytes_written,
             crc32: Some(info.crc32),
+            file_crc32: info.file_crc32,
         },
         body: decoded,
     })
@@ -3091,6 +3095,7 @@ impl FileStream<'_> {
                 }
                 self.cursor.meta = Some(ArticleMeta {
                     crc32: None,
+                    file_crc32: None,
                     ..meta.clone()
                 });
                 if self.output.quick_verify_ignored(&meta.name)
@@ -3274,6 +3279,30 @@ pub async fn probe_file(
         meta: article.meta,
         parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
     })
+}
+
+/// The checksum of the whole file, which some posters write on its last article.
+pub async fn file_crc32(
+    env: &Env,
+    context: &crate::pipeline::Phase<'_>,
+    file: &nzb_index::NzbFile,
+    settings: &config::Settings,
+    size: u64,
+) -> Result<Option<u32>> {
+    let Some(last) = file.segments().last() else {
+        return Ok(None);
+    };
+    let article = ArticleSource::new(env, context, settings, file.date, false)?
+        .fetch_bodies(std::slice::from_ref(last), 0)
+        .await
+        .map_err(|err| error(err.to_string()))?
+        .pop_front()
+        .flatten();
+    Ok(article
+        .filter(|Article { meta, body }| {
+            meta.size == size && meta.offset + body.len() as u64 == size
+        })
+        .and_then(|article| article.meta.file_crc32))
 }
 
 pub async fn missing_articles(
