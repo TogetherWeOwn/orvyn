@@ -12,7 +12,9 @@ tree=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --staged) staged=1; shift ;;
-    --tree) tree="$2"; shift 2 ;;
+    --tree)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "usage: $0 [--staged] [--tree <tree-ish>]" >&2; exit 2; }
+      tree="$2"; shift 2 ;;
     *) echo "usage: $0 [--staged] [--tree <tree-ish>]" >&2; exit 2 ;;
   esac
 done
@@ -109,12 +111,149 @@ resolve_zizmor() {
   printf '%s\n' "$bin"
 }
 
+is_reusable_workflow() {
+  local ref="$1" file="$2"
+  git cat-file -e "$ref:$file" 2>/dev/null || return 1
+  git cat-file -p "$ref:$file" | awk '
+    BEGIN { found = 0; in_block = 0; block_indent = -1 }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+      match($0, /^[ \t]*/)
+      indent = RLENGTH
+      if (in_block) {
+        if (indent > block_indent) next
+        in_block = 0
+        block_indent = -1
+      }
+      line = $0
+      sub(/[ \t]+#.*$/, "", line)
+      if (line ~ /:[ \t]*[|>][0-9+-]*[ \t]*$/) {
+        in_block = 1
+        if (line ~ /^[ \t]*-[ \t]+/) {
+          match(line, /^[ \t]*-[ \t]+/)
+          block_indent = RLENGTH
+        } else {
+          block_indent = indent
+        }
+        next
+      }
+      if (line ~ /(^|[^A-Za-z0-9_-])workflow_call([^A-Za-z0-9_-]|$)/) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+check_local_action_refs() {
+  local workdir="$1" ref_tree="$2"
+  shift 2
+  local rc=0 f
+  [[ $# -gt 0 ]] || return 0
+  while IFS=$'\t' read -r file lineno raw_ref; do
+    [[ -n "$file" ]] || continue
+    local rel="${raw_ref#\$/}"
+    while [[ "$rel" == ./* ]]; do rel="${rel#./}"; done
+    rel="${rel%/}"
+    case "$rel" in
+      .github/workflows/*.yml|.github/workflows/*.yaml)
+        if [[ ! -f "$workdir/$rel" ]]; then
+          printf '%s:%s: missing local workflow "%s"\n' "$file" "$lineno" "$raw_ref" >&2
+          rc=1
+        fi
+        ;;
+      *)
+        local ok=0 prefix=""
+        if [[ -n "$rel" ]]; then
+          prefix="$rel/"
+        fi
+        if [[ -f "$workdir/${prefix}action.yml" || -f "$workdir/${prefix}action.yaml" || -f "$workdir/${prefix}Dockerfile" ]]; then
+          ok=1
+        elif [[ -n "$ref_tree" && "$rel" != .github/* ]]; then
+          if git cat-file -e "$ref_tree:${prefix}action.yml" 2>/dev/null \
+            || git cat-file -e "$ref_tree:${prefix}action.yaml" 2>/dev/null \
+            || git cat-file -e "$ref_tree:${prefix}Dockerfile" 2>/dev/null; then
+            ok=1
+          fi
+        fi
+        if [[ $ok -eq 0 ]]; then
+          printf '%s:%s: missing local action "%s" (expected %saction.yml, action.yaml, or Dockerfile)\n' \
+            "$file" "$lineno" "$raw_ref" "$prefix" >&2
+          rc=1
+        fi
+        ;;
+    esac
+  done < <(
+    for f in "$@"; do
+      [[ -f "$workdir/$f" ]] || continue
+      awk -v fname="$f" '
+        BEGIN { in_block = 0; block_indent = -1 }
+        {
+          sub(/\r$/, "")
+          if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+          match($0, /^[ \t]*/)
+          indent = RLENGTH
+          if (in_block) {
+            if (indent > block_indent) next
+            in_block = 0
+            block_indent = -1
+          }
+          line = $0
+          sub(/[ \t]+#.*$/, "", line)
+          if (line ~ /:[ \t]*[|>][0-9+-]*[ \t]*$/) {
+            in_block = 1
+            if (line ~ /^[ \t]*-[ \t]+/) {
+              match(line, /^[ \t]*-[ \t]+/)
+              block_indent = RLENGTH
+            } else {
+              block_indent = indent
+            }
+            next
+          }
+          val = ""
+          if (line ~ /^[ \t]*(-[ \t]+)?uses[ \t]*:[ \t]*/) {
+            val = line
+            sub(/^[ \t]*(-[ \t]+)?uses[ \t]*:[ \t]*/, "", val)
+          } else if (line ~ /^[ \t]*(-[ \t]+)?\{/ && line ~ /[{, \t]uses[ \t]*:[ \t]*/) {
+            val = line
+            sub(/^.*[{, \t]uses[ \t]*:[ \t]*/, "", val)
+            sub(/[ \t]*[,}].*$/, "", val)
+          }
+          if (val == "") next
+          sub(/[ \t]+$/, "", val)
+          if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+              (substr(val, 1, 1) == "\047" && substr(val, length(val), 1) == "\047")) {
+            val = substr(val, 2, length(val) - 2)
+          }
+          if (val ~ /^([.]\/|[$]\/)/ && index(val, "${{") == 0) {
+            printf "%s\t%d\t%s\n", fname, FNR, val
+          }
+        }
+      ' "$workdir/$f"
+    done
+  )
+  return "$rc"
+}
+
+collect_all_ref_files() {
+  local workdir="$1" f
+  shopt -s nullglob
+  for f in "$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml; do
+    printf '%s\0' "${f#"$workdir"/}"
+  done
+  shopt -u nullglob
+  if [[ -d "$workdir/.github/actions" ]]; then
+    while IFS= read -r -d '' f; do
+      printf '%s\0' "${f#"$workdir"/}"
+    done < <(find "$workdir/.github/actions" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
+  fi
+}
+
 run_linters() {
-  local workdir="$1"
-  shift
-  local mode="$1"
-  shift
-  local al_bin zm_bin rc=0
+  local workdir="$1" mode="$2" ref_tree="$3"
+  local al_bin zm_bin rc=0 f
   al_bin=$(resolve_actionlint)
   zm_bin=$(resolve_zizmor)
 
@@ -125,11 +264,10 @@ run_linters() {
   fi
 
   if [[ "$mode" == "all" ]]; then
-    local wf_all=()
+    local wf_all=() rel_wf=() all_refs=()
     shopt -s nullglob
     wf_all=("$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml)
     shopt -u nullglob
-    local rel_wf=()
     if [[ ${#wf_all[@]} -gt 0 ]]; then
       for f in "${wf_all[@]}"; do rel_wf+=("${f#"$workdir"/}"); done
     fi
@@ -137,23 +275,14 @@ run_linters() {
       (cd "$workdir" && "$al_bin" "${al_args[@]}" "${rel_wf[@]}") || rc=1
     fi
     (cd "$workdir" && "$zm_bin" "${zm_args[@]}" .github) || rc=1
+    while IFS= read -r -d '' f; do
+      all_refs+=("$f")
+    done < <(collect_all_ref_files "$workdir")
+    if [[ ${#all_refs[@]} -gt 0 ]]; then
+      check_local_action_refs "$workdir" "$ref_tree" "${all_refs[@]}" || rc=1
+    fi
     return "$rc"
   fi
-
-  local al_all="$1" zm_all="$2"
-  shift 2
-  local wf_files=() zm_files=() sep=0
-  for arg in "$@"; do
-    if [[ "$arg" == "--" ]]; then
-      sep=1
-      continue
-    fi
-    if [[ $sep -eq 0 ]]; then
-      wf_files+=("$arg")
-    else
-      zm_files+=("$arg")
-    fi
-  done
 
   if [[ $al_all -eq 1 ]]; then
     local wf_all=()
@@ -173,67 +302,108 @@ run_linters() {
   elif [[ ${#zm_files[@]} -gt 0 ]]; then
     (cd "$workdir" && "$zm_bin" "${zm_args[@]}" "${zm_files[@]}") || rc=1
   fi
+  if [[ $ref_all -eq 1 ]]; then
+    ref_files=()
+    while IFS= read -r -d '' f; do
+      ref_files+=("$f")
+    done < <(collect_all_ref_files "$workdir")
+  fi
+  if [[ ${#ref_files[@]} -gt 0 ]]; then
+    check_local_action_refs "$workdir" "$ref_tree" "${ref_files[@]}" || rc=1
+  fi
   return "$rc"
 }
 
 if [[ $staged -eq 0 ]]; then
-  run_linters "$root" all
+  run_linters "$root" all ""
   exit $?
 fi
+
+[[ -n "$tree" ]] || tree=$(git write-tree)
+git rev-parse --verify --quiet "${tree}^{tree}" >/dev/null || {
+  echo "invalid tree: $tree" >&2
+  exit 1
+}
+
+if git rev-parse --verify --quiet "HEAD^{tree}" >/dev/null 2>&1; then
+  base="HEAD"
+else
+  base=$(git hash-object -t tree /dev/null)
+fi
+
+pathspecs=(
+  '.github/workflows' '.github/actions'
+  '.github/dependabot.yml' '.github/dependabot.yaml'
+  '.github/actionlint.yaml' '.github/actionlint.yml'
+  '.github/zizmor.yml' '.github/zizmor.yaml'
+)
 
 changed=()
 while IFS= read -r -d '' f; do
   changed+=("$f")
-done < <(git diff --cached --name-only --diff-filter=ACMR -z -- \
-  '.github/workflows' '.github/actions' \
-  '.github/dependabot.yml' '.github/dependabot.yaml' \
-  '.github/actionlint.yaml' '.github/actionlint.yml' \
-  '.github/zizmor.yml' '.github/zizmor.yaml')
+done < <(git diff-tree -r --no-renames --name-only --diff-filter=ACMR -z "$base" "$tree" -- "${pathspecs[@]}")
 
-deleted_configs=()
+deleted=()
 while IFS= read -r -d '' f; do
-  deleted_configs+=("$f")
-done < <(git diff --cached --name-only --diff-filter=D -z -- \
-  '.github/actionlint.yaml' '.github/actionlint.yml' \
-  '.github/zizmor.yml' '.github/zizmor.yaml')
+  deleted+=("$f")
+done < <(git diff-tree -r --no-renames --name-only --diff-filter=D -z "$base" "$tree" -- "${pathspecs[@]}")
 
-if [[ ${#changed[@]} -eq 0 && ${#deleted_configs[@]} -eq 0 ]]; then
+if [[ ${#changed[@]} -eq 0 && ${#deleted[@]} -eq 0 ]]; then
   exit 0
 fi
 
 wf_files=()
 zm_files=()
+ref_files=()
 al_all=0
 zm_all=0
-if [[ ${#deleted_configs[@]} -gt 0 ]]; then
-  for f in "${deleted_configs[@]}"; do
+ref_all=0
+
+if [[ ${#deleted[@]} -gt 0 ]]; then
+  for f in "${deleted[@]}"; do
     case "$f" in
       .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
       .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
+      .github/actions/*/action.yml|.github/actions/*/action.yaml|.github/actions/*/Dockerfile)
+        al_all=1; ref_all=1 ;;
+      .github/workflows/*.yml|.github/workflows/*.yaml)
+        al_all=1; ref_all=1 ;;
     esac
   done
 fi
+
 if [[ ${#changed[@]} -gt 0 ]]; then
   for f in "${changed[@]}"; do
     case "$f" in
       .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
       .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
-      .github/workflows/*.yml|.github/workflows/*.yaml) wf_files+=("$f"); zm_files+=("$f") ;;
-      .github/actions/*/action.yml|.github/actions/*/action.yaml) al_all=1; zm_files+=("$f") ;;
+      .github/workflows/*.yml|.github/workflows/*.yaml)
+        if is_reusable_workflow "$base" "$f" || is_reusable_workflow "$tree" "$f"; then
+          al_all=1
+        else
+          wf_files+=("$f")
+        fi
+        zm_files+=("$f")
+        ref_files+=("$f") ;;
+      .github/actions/*/action.yml|.github/actions/*/action.yaml|.github/actions/*/Dockerfile)
+        al_all=1
+        ref_all=1
+        case "$f" in
+          *.yml|*.yaml) zm_files+=("$f") ;;
+        esac ;;
       .github/dependabot.yml|.github/dependabot.yaml) zm_files+=("$f") ;;
     esac
   done
 fi
 
-if [[ $al_all -eq 0 && $zm_all -eq 0 && ${#wf_files[@]} -eq 0 && ${#zm_files[@]} -eq 0 ]]; then
+if [[ $al_all -eq 0 && $zm_all -eq 0 && $ref_all -eq 0 && ${#wf_files[@]} -eq 0 && ${#zm_files[@]} -eq 0 && ${#ref_files[@]} -eq 0 ]]; then
   exit 0
 fi
 
-[[ -n "$tree" ]] || tree=$(git write-tree)
 git cat-file -e "$tree:.github" 2>/dev/null || exit 0
 stage_dir=$(mktemp -d)
 trap 'rm -rf "$stage_dir"' EXIT
 mkdir -p "$stage_dir/.git"
 git archive "$tree" .github | tar -xf - -C "$stage_dir"
 
-run_linters "$stage_dir" subset "$al_all" "$zm_all" ${wf_files[@]+"${wf_files[@]}"} -- ${zm_files[@]+"${zm_files[@]}"}
+run_linters "$stage_dir" subset "$tree"
