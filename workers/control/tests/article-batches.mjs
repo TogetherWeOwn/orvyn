@@ -144,7 +144,7 @@ export async function assertArticleBatches(wrangler) {
     await check("the next batch", send("original", "a", first), served("first"));
     const warm = await used();
     await check("the next batch's decrypts", warm.decrypts, 0);
-    // The first batch looks at its job again once the ledger is written.
+    // Every batch queries them twice: to choose its provider, and again right before it reads.
     await check("settings queries of the first and the next batch", [cold.queries, warm.queries], [2, 2]);
 
     for (const route of Object.keys(routes)) {
@@ -378,7 +378,8 @@ export async function assertArticleBatches(wrangler) {
       for (const change of ["cleared", "login", "same"]) await gate(path, change, true);
     }
 
-    // A lane object that still holds its lease asks only for the job. A lease lasts a second.
+    // A lane object that still holds its lease queries only its batch's settings, first of all and
+    // right before it reads. A lease lasts a second.
     // The provider is this check's own: an object that had sockets and was evicted while idle
     // refuses batches for a second when it starts again.
     const warmHost = "warm-lane.example.net";

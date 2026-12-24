@@ -1193,18 +1193,16 @@ impl ProviderConnections {
         worker::Date::now().as_millis() < self.settled.get()
     }
 
-    /// Stores the ledger if it changed, and returns whether it did.
-    async fn save(&self) -> Result<bool> {
+    async fn save(&self) -> Result<()> {
         let mut ledger = self.leases.borrow().counts();
         if self.sockets_open.get() {
             ledger |= SOCKETS_OPEN;
         }
         // Set first, so a change made during the write is written after it.
-        let changed = self.saved.replace(Some(ledger)) != Some(ledger);
-        if changed {
+        if self.saved.replace(Some(ledger)) != Some(ledger) {
             self.state.storage().put(LEDGER, ledger).await?;
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// The most sockets this object has open, or may still open for its running batches.
@@ -1422,8 +1420,7 @@ impl ProviderConnections {
                 self.leases.borrow_mut().release(shard, serial);
             }
         }
-        self.save().await?;
-        Ok(())
+        self.save().await
     }
 
     fn disconnect(&self, server: &config::Server) {
