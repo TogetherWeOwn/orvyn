@@ -1,12 +1,57 @@
-use std::ops::Range;
-
 use md5::{Digest as _, Md5};
-use nzb_storage::{CancellationToken, RangeStore, StagedArtifact, StorageError, MAX_RANGE_BYTES};
+use nzb_storage::{CancellationToken, RangeStore, StagedArtifact};
 
-use crate::{packets::hash_range, Digest, Error, RecoverySet, Result, Window};
+use crate::{packets::hash_range, Digest, File, RecoverySet, Result};
 
 const MAX_TRIES: u64 = 64;
 const ZEROS: [u8; 8192] = [0; 8192];
+
+fn zeros(count: u64) -> impl Iterator<Item = &'static [u8]> {
+    (0..count)
+        .step_by(ZEROS.len())
+        .map(move |start| &ZEROS[..(count - start).min(ZEROS.len() as u64) as usize])
+}
+
+/// The length and the CRC-32 of a described file.
+pub struct FileChecksum {
+    length: u64,
+    padding: u64,
+    /// Of the file with its last block padded, as PAR2 describes it.
+    padded_crc32: u32,
+}
+
+impl FileChecksum {
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// Whether a whole file with this length and CRC-32 is the described file.
+    pub fn matches(&self, length: u64, crc32: u32) -> bool {
+        let mut checksum = crc32fast::Hasher::new_with_initial_len(crc32, length);
+        for zeros in zeros(self.padding) {
+            checksum.update(zeros);
+        }
+        self.length == length && self.padded_crc32 == checksum.finalize()
+    }
+}
+
+impl File {
+    /// `None` when the set has no checksums for the blocks of the file.
+    pub fn checksum(&self, block_size: u64) -> Option<FileChecksum> {
+        let mut checksum = crc32fast::Hasher::new();
+        for slice in &self.slices {
+            checksum.combine(&crc32fast::Hasher::new_with_initial_len(
+                slice.crc32,
+                block_size,
+            ));
+        }
+        Some(FileChecksum {
+            length: self.length,
+            padding: (self.slices.len() as u64 * block_size).checked_sub(self.length)?,
+            padded_crc32: checksum.finalize(),
+        })
+    }
+}
 
 impl RecoverySet<'_> {
     /// Finds which of the `targets` a download holds a block of. The download has another name and
@@ -35,11 +80,8 @@ impl RecoverySet<'_> {
             if hash_range(store, download, start..end, &mut checksum, cancel).await? {
                 continue;
             }
-            let mut padding = start + block_size - end;
-            while padding > 0 {
-                let count = padding.min(ZEROS.len() as u64) as usize;
-                checksum.update(&ZEROS[..count]);
-                padding -= count as u64;
+            for zeros in zeros(start + block_size - end) {
+                checksum.update(zeros);
             }
             let found: Digest = checksum.finalize().into();
             let mut owners = targets.iter().copied().filter(|&target| {
@@ -56,43 +98,4 @@ impl RecoverySet<'_> {
         }
         Ok(None)
     }
-}
-
-/// Compares ranges of a download that lost articles with the same ranges of a finished file.
-/// Returns how many bytes are the same, or `None` when one differs. Lost articles leave zeros,
-/// so a zero in the download counts as neither.
-pub async fn agreeing_bytes(
-    store: &impl RangeStore,
-    download: &StagedArtifact,
-    finished: &StagedArtifact,
-    ranges: &[Range<u64>],
-    cancel: &CancellationToken,
-) -> Result<Option<u64>> {
-    let mut received = Window::growing(store, download);
-    let mut expected = Window::growing(store, finished);
-    let mut same = 0;
-    for range in ranges {
-        let mut position = range.start;
-        while position < range.end {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled.into());
-            }
-            let max = (range.end - position).min(MAX_RANGE_BYTES as u64) as usize;
-            let received = received.at(position, max).await?;
-            let expected = expected.at(position, received.len()).await?;
-            if expected.is_empty() {
-                return Err(Error::Invalid("object offset"));
-            }
-            for (&byte, expected) in received.iter().zip(expected) {
-                if byte != 0 {
-                    if byte != *expected {
-                        return Ok(None);
-                    }
-                    same += 1;
-                }
-            }
-            position += expected.len() as u64;
-        }
-    }
-    Ok(Some(same))
 }

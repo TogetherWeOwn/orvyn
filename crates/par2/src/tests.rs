@@ -1851,34 +1851,44 @@ fn a_download_is_identified_by_a_block_that_only_one_file_has() {
 }
 
 #[test]
-fn agreeing_bytes_skip_lost_ranges_and_stop_at_a_difference() {
-    let storage = support::Memory::default();
-    let cancel = CancellationToken::new();
-    let finished: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
-    let mut lost = finished.clone();
-    lost[..90_000].fill(0);
-    let received = |range: std::ops::Range<usize>| {
-        Some(lost[range].iter().filter(|&&byte| byte != 0).count() as u64)
-    };
-    let (ends, all) = (received(100_000..200_000), received(0..199_999));
-    let mut differs = lost.clone();
-    differs[199_999] ^= 1;
-    futures_executor::block_on(run_job(&storage, &storage, "agree", &cancel, async |job| {
-        let finished = job.stage("finished", stream::iter([Ok(finished)])).await?;
-        let lost = job.stage("lost", stream::iter([Ok(lost)])).await?;
-        let differs = job.stage("differs", stream::iter([Ok(differs)])).await?;
-        for (download, ranges, expected) in [
-            (&lost, vec![0..90_000, 100_000..200_000], ends),
-            (&lost, vec![0..40_000, 40_000..90_000], Some(0)),
-            (&differs, vec![0..90_000, 90_000..199_999], all),
-            (&differs, vec![0..50_000, 150_000..200_000], None),
-        ] {
-            let agreed = agreeing_bytes(&storage, download, &finished, &ranges, &cancel).await;
-            assert_eq!(agreed.unwrap(), expected, "{ranges:?}");
-        }
-        Ok(())
-    }))
-    .unwrap();
+fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
+    let block_size = 10_000;
+    for length in [1, 9_999, 10_000, 10_001, 30_500] {
+        let data: Vec<u8> = (0..length)
+            .map(|index| (index * 7 % 251 + 1) as u8)
+            .collect();
+        let file = File {
+            id: [0; 16],
+            name: b"file.bin".to_vec(),
+            length,
+            md5: [0; 16],
+            first_16k_md5: [0; 16],
+            slices: data
+                .chunks(block_size)
+                .map(|chunk| {
+                    let mut block = chunk.to_vec();
+                    block.resize(block_size, 0);
+                    SliceChecksum {
+                        md5: [0; 16],
+                        crc32: crc32fast::hash(&block),
+                    }
+                })
+                .collect(),
+        };
+        let checksum = file.checksum(block_size as u64).unwrap();
+        let crc32 = crc32fast::hash(&data);
+        assert_eq!(checksum.length(), length);
+        assert!(checksum.matches(length, crc32), "{length}");
+        assert!(!checksum.matches(length, crc32 ^ 1), "{length}");
+        // The same bytes with one of the padding zeros are another file.
+        let longer = crc32fast::hash(&[&data[..], &[0]].concat());
+        assert!(!checksum.matches(length + 1, longer), "{length}");
+        let unchecked = File {
+            slices: Vec::new(),
+            ..file
+        };
+        assert!(unchecked.checksum(block_size as u64).is_none());
+    }
 }
 
 #[test]

@@ -5935,7 +5935,7 @@ async function damagedStartSmoke(bucket, published) {
       [...repaired, [copy, changed(film, 100)], ["other.bin", other]]],
     // The damaged copy of an archive is kept, but not unpacked.
     ["damaged archive", [post(changed(zip[1], 9_000)), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
-      [inside, ["d0.zip", changed(zip[1], 9_000)]], "3"],
+      [["inside/inside.txt", inside[1]], ["d0.zip", changed(zip[1], 9_000)]], "3"],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),

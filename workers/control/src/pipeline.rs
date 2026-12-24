@@ -1638,7 +1638,8 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
-            let mut absent = Vec::new();
+            let mut lenders = Vec::new();
+            let mut finished = Vec::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             for parity_group in parity.values() {
                 let volumes = parity_group.volumes.iter().collect::<Vec<_>>();
@@ -1675,13 +1676,14 @@ impl Pipeline {
                         .filter_map(|file| std::str::from_utf8(&file.name).ok())
                         .map(str::to_owned),
                 );
-                let mut unmatched = stand_in::lend(
+                stand_in::lend(
                     context,
                     &scopes,
                     &set,
                     &covered,
                     &mut identify_budget,
                     &mut files,
+                    &mut lenders,
                 )
                 .await?;
                 let mut inputs = BTreeMap::new();
@@ -1797,10 +1799,13 @@ impl Pipeline {
                         );
                     }
                 }
-                for file in &mut unmatched {
-                    file.checked(set.block_size(), verified.files());
+                if files.values().any(|download| !download.complete) {
+                    finished.extend(
+                        set.files()
+                            .iter()
+                            .filter_map(|file| file.checksum(set.block_size())),
+                    );
                 }
-                absent.append(&mut unmatched);
                 group += 1;
             }
 
@@ -1811,7 +1816,7 @@ impl Pipeline {
                     checked,
                 });
             }
-            stand_in::retire(context, &scopes, absent, &covered, &mut files, &mut unknown).await?;
+            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
             if !deferred_groups.is_empty()
                 && (unknown != 0 || files.values().any(|part| !part.complete))
             {
@@ -1840,14 +1845,21 @@ impl Pipeline {
                     retained: Vec::new(),
                 })
             } else {
+                // A copy with damage is published as it came. An archive in it cannot be unpacked.
+                let copies: Vec<_> = lenders
+                    .iter()
+                    .filter(|name| !covered.contains(*name))
+                    .filter_map(|name| files.remove(name))
+                    .collect();
                 let (verified, unchecked): (Vec<_>, Vec<_>) = files
                     .into_values()
                     .partition(|artifact| covered.contains(&artifact.name));
-                if unchecked.is_empty() {
+                if unchecked.is_empty() && copies.is_empty() {
                     Ok(Verified::Files(
                         verified.into_iter().chain(retained).collect(),
                     ))
                 } else {
+                    retained.extend(copies);
                     Ok(Verified::Fallback {
                         unchecked_archives: unchecked,
                         verified,
@@ -2677,8 +2689,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     if pp == 1 {
                         break (unchecked_archives, true, covered, retained);
                     }
-                    unchecked_archives.extend(retained);
-                    break (unchecked_archives, false, BTreeSet::new(), Vec::new());
+                    break (unchecked_archives, false, BTreeSet::new(), retained);
                 }
                 Verified::NeedRecovery {
                     blocks,

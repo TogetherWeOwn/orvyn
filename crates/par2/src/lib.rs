@@ -8,7 +8,7 @@ mod verify_stripes;
 #[cfg(target_arch = "wasm32")]
 pub mod workers;
 
-pub use identify::agreeing_bytes;
+pub use identify::FileChecksum;
 pub use packets::{last_packet, probe_set_id, File, FileNames, RecoverySet, SliceChecksum};
 pub use repair::{InlineExecutor, PartJob, RepairPlan, Span, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
