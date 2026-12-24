@@ -4685,7 +4685,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const copyRoot = `tv/Corrupt copy-${copyJob}`;
   assert.deepEqual(Buffer.from(await (await bucket.get(`${copyRoot}/film.bin`)).arrayBuffer()), film);
   assert.deepEqual((await bucket.list({ prefix: `${copyRoot}/` })).objects.map(({ key }) => key),
-    [`${copyRoot}/film.bin`]);
+    [`${copyRoot}/5c0e8a2f9d4b4f71a3e6b2d8`, `${copyRoot}/film.bin`]);
   assert.deepEqual((await arr("history", {
     name: "delete", value: copyJob, del_files: 1,
   })).nzo_ids, [copyJob]);
@@ -5858,7 +5858,7 @@ async function parityNameSmoke(bucket, staging, settings) {
   assert.ok(Buffer.compare(copyIndex.subarray(32, 48), parts.get("<swap-par2>")[1].subarray(32, 48)) > 0);
   parts.set("<parity-repaired-index>", ["copy.par2", copyIndex]);
   const repaired = await published("PAR2 repaired name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-repaired-index"],
-    [["film.bin", film], copy]);
+    [["film.bin", film], copy, parts.get("<corrupt-copy>")]);
   await damagedStartSmoke(bucket, published);
   const archiveAliasIds = queueAliasIds.map((article) => {
     const id = `parity-name-${article}`;
@@ -5924,21 +5924,36 @@ async function damagedStartSmoke(bucket, published) {
   const otherZeros = Buffer.from(film).fill(0, 4_200, 4_300);
   const inside = ["inside.txt", Buffer.from(Array.from({ length: 18_000 }, (_, i) => (i * 13 + 3) % 239))];
   const zip = ["inside.zip", storedZip([inside])];
+  // Another file with the size and the first 16 KiB of the film. All bytes after that differ.
+  const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
+  const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
+  const scrambled = "0f3c5a7e9b1d2f4068a7c9e1b3d5f702";
+  const video = ["show.mkv", Buffer.from(film)];
+  video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
   for (const [name, files, expected, pp] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
+    ["first byte after the first 16 KiB", [post(changed(film, 16_384), { name: copy }), ...parity()],
+      [...repaired, [copy, changed(film, 16_384)]]],
     ["byte 100", [post(changed(film, 100), { name: copy }), ...parity()], [...repaired, [copy, changed(film, 100)]]],
     // The film was never posted. The only candidate is another file with four of its five blocks.
     ["sole whole look-alike", [post(other, { name: "other.bin" }), ...parity()], [...repaired, ["other.bin", other]]],
     ["two whole look-alikes", [post(changed(film, 100), { name: copy }), ...parity(), post(other, { name: "other.bin" })],
       [...repaired, [copy, changed(film, 100)], ["other.bin", other]]],
+    // The first 16 KiB are equal, and that proves nothing about the rest.
+    ["whole look-alike with the same start", [post(tail, { name: "other.bin" }), ...parity()], [...repaired, ["other.bin", tail]]],
+    // It also keeps a name that is changed in other files.
+    ["scrambled video", [post(changed(video[1], 18_000), { name: scrambled }), post(par2Index([video], 4_096, true), { name: "show.par2" })],
+      [video, [scrambled, changed(video[1], 18_000)]]],
     // Both have the first 16 KiB of the film. PAR2 proves that one of them is the film.
     ["film and a look-alike with the same start", [post(film, { name: "upload-1.bin" }), post(changed(film, 18_000), { name: "upload-2.bin" }),
       ...parity()], [...repaired, ["upload-2.bin", changed(film, 18_000)]]],
     // The damaged copy of an archive is kept, but not unpacked.
-    ["damaged archive", [post(changed(zip[1], 9_000)), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
-      [["inside/inside.txt", inside[1]], ["d0.zip", changed(zip[1], 9_000)]], "3"],
+    ...[["damaged archive", 9_000], ["archive with a damaged end", 17_000]].map(([name, offset]) => [name,
+      [post(changed(zip[1], offset), { name: scrambled }), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
+      [["inside/inside.txt", inside[1]], [scrambled, changed(zip[1], offset)]], "3"]),
+    ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
@@ -5953,13 +5968,14 @@ async function damagedStartSmoke(bucket, published) {
     ["look-alike with a different lost start", [post(otherStart, { ...lostStart, whole: otherStart }), ...parity()], null],
     // A hundred zeros arrived where the film has other bytes. They are not a gap.
     ["look-alike with different zeros", [post(otherZeros, { ...lostStart, whole: otherZeros }), ...parity()], null],
-    // The other file has the first 16 KiB of the film, so it is taken for the film and repaired.
-    // The film itself is incomplete. If it went too, nobody would know that the other file is gone.
+    // The other file is taken for the film and repaired. The film itself is incomplete.
     // The second set sees only the repaired film.
-    ["look-alike with the same start", [post(changed(film, 18_000)), post(film, { ...lostStart, whole: film }),
-      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], null],
+    ["look-alike with the same start", [post(tail, { name: scrambled }), post(film, { ...lostStart, whole: film }),
+      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], [...repaired, [scrambled, tail]]],
+    ["incomplete look-alike with the same start", [post(tail, { ...lostTail, whole: tail }), ...parity()], null],
     // Without the poster's checksum, the film and the look-alikes cannot be told apart.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
+    ["lost later article without a checksum", [post(film, lostTail), ...parity()], null],
     ["lost checksum", [post(note[1], { sizes: [2_000, 4_000], lost: 1, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], null],
   ]) {
