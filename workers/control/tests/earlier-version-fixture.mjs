@@ -3,7 +3,8 @@
 /// over after this version's check: it kept a damaged archive, saved a publication plan, or published
 /// two files and lost that result. In "early" it published an archive before its PAR2 check, and in
 /// "recorded" it ended the attempt. In "returned" it also took over the next attempt. In "early",
-/// "extra" and "returned" its last writes land when the job is about to end.
+/// "extra" and "returned" its last writes land when the job is about to end. In "cleaned" only its
+/// cleanup is left. A step that ran out of time does not stop, so it goes on beside this version.
 export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
   const { DB, STAGING, COMPLETED, PIPELINE } = env;
   const state = `_staging/${id}-overlap0-rar5/manifest.json`;
@@ -23,7 +24,20 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
       DB.prepare("UPDATE jobs SET output_prefix = coalesce(output_prefix, ?) WHERE id = ?").bind(root, id),
     ]);
   };
+  const clean = async () => { // lists the job's files and deletes them, as that version did
+    const { results } = await DB.prepare("SELECT object_key FROM final_objects WHERE job_id = ? LIMIT 24").bind(id).all();
+    const keys = results.map(({ object_key }) => object_key);
+    if (!keys.length) return;
+    await COMPLETED.delete(keys);
+    await DB.prepare("DELETE FROM final_objects WHERE job_id = ? AND object_key IN (SELECT value FROM json_each(?))")
+      .bind(id, JSON.stringify(keys)).run();
+  };
   const steps = async (name, callback, context) => {
+    if (mode === "cleaned") {
+      const result = await callback(context);
+      await clean();
+      return result;
+    }
     if (instanceId !== id) {
       if (name === "prepare and publish standalone files" && mode === "returned" && !lost) {
         lost = true;

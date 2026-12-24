@@ -6060,7 +6060,9 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   const damaged = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
   const encrypted = parts.get("<parity-encrypted>");
   const verdicts = {};
-  for (const name of ["first", "second", "par2"]) parts.set(`<earlier-${name}>`, parts.get(`<early-${name}>`));
+  for (const name of ["first", "second", "par2"]) {
+    for (const copy of ["earlier", "cleaned"]) parts.set(`<${copy}-${name}>`, parts.get(`<early-${name}>`));
+  }
   articleGates.set("<earlier-second>", () => until(async () =>
     (await bucket.list({ prefix: "tv/Earlier version early" })).objects.some(({ key }) => key.endsWith("/first/first.txt"))));
   settings.passwords = [];
@@ -6073,6 +6075,10 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["early", ["earlier-par2", "earlier-first", "earlier-second"], 0, [
       ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
     ], "3"],
+    ["cleaned", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
+    ["cleaned", ["cleaned-par2", "cleaned-first", "cleaned-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
     ["refused", damaged, 1, []],
     ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
     ["planned", ["parity-film", "swap-par2"], 0, []],
@@ -6081,7 +6087,7 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "3"],
   ]) {
     const early = mode === "early";
-    Object.assign(settings.output, { direct_unpack: early, password_action: early ? "fail" : "keep_archive" });
+    Object.assign(settings.output, { direct_unpack: early || mode === "cleaned", password_action: early ? "fail" : "keep_archive" });
     await save();
     const name = `Earlier version ${mode} ${pp} ${expected.length}`;
     const id = await add(name, articles, 0, "", { pp });
