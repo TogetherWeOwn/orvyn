@@ -572,6 +572,8 @@ struct Deferred {
 struct Pipeline {
     env: Env,
     id: String,
+    /// The attempt that this run belongs to. An older version's lane or slice request names none.
+    attempt: Option<u32>,
 }
 
 pub struct Phase<'a> {
@@ -797,11 +799,18 @@ impl Pipeline {
         crate::download::flush_stats(&db, false).await;
         let claimed = loop {
             let claimed = db
-                .claim_phase(&self.id, records_phase.then_some(name), post_processing)
+                .claim_phase(
+                    &self.id,
+                    self.attempt,
+                    records_phase.then_some(name),
+                    post_processing,
+                )
                 .await?
                 .ok_or_else(|| error("job unavailable"))?;
             let active = &claimed.job;
-            if active.state == "cancelling" {
+            // An older version can start the next attempt while this run goes on.
+            let replaced = self.attempt.is_some_and(|own| own != active.attempt);
+            if replaced || active.state == "cancelling" {
                 return Ok(None);
             }
             if active.running == 0 {
@@ -2293,13 +2302,17 @@ impl PipelineRunner {
         id: String,
         env: Env,
         workflow: WorkflowStep,
+        instance: String,
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
         let context = Observation::job("control", &id, "download pipeline");
         context.start();
+        let attempt = crate::coordinator::instance_attempt(&instance, &id)
+            .ok_or_else(|| error("invalid pipeline instance"))?;
         let pipeline = Pipeline {
             env: env.clone(),
             id: id.clone(),
+            attempt: Some(attempt),
         };
         let outcome = observability::scope(Some(context.clone()), async {
             let outcome = async {
@@ -2311,7 +2324,7 @@ impl PipelineRunner {
             };
             let outcome = match outcome.await {
                 Err(err) if err.to_string() == crate::runtime::FOREIGN_STEP => {
-                    request_new_attempt(&pipeline, &workflow)
+                    request_new_attempt(&pipeline, attempt, &workflow)
                         .await
                         .map(|()| Outcome::default())
                 }
@@ -3506,14 +3519,16 @@ pub(crate) async fn forget_rar5(env: &Env, db: &Db, id: &str) -> Result<()> {
 /// queued nested NZBs, and it would go on with them if it took over again. So the queue ends this
 /// attempt before it starts a new one. During a deploy the queue can still run an older version
 /// that ignores the request, so this repeats it.
-async fn request_new_attempt(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
+async fn request_new_attempt(
+    pipeline: &Pipeline,
+    attempt: u32,
+    workflow: &WorkflowStep,
+) -> Result<()> {
     let pipeline = pipeline.clone();
     any_version_step(workflow, "wait for a new attempt", "2 hours", move |_| {
         let pipeline = pipeline.clone();
         async move {
             let db = Db::new(&pipeline.env)?;
-            let job = db.job(&pipeline.id).await?;
-            let attempt = job.ok_or_else(|| error("missing job"))?.attempt;
             for _ in 0..NEW_ATTEMPT_REQUESTS {
                 if !db.request_new_attempt(&pipeline.id, attempt).await? {
                     return Ok(());
@@ -3532,7 +3547,7 @@ async fn request_new_attempt(pipeline: &Pipeline, workflow: &WorkflowStep) -> Re
 
 /// Removes the files that ended attempts and older versions left in their own folders.
 async fn remove_other_files(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<()> {
-    let found = Db::new(&pipeline.env)?.end_publication(&pipeline.id).await;
+    let found = Db::new(&pipeline.env)?.has_other_files(&pipeline.id).await;
     if matches!(found, Ok(false)) {
         return Ok(());
     }
@@ -3918,6 +3933,7 @@ impl Pipeline {
                         request,
                         download_only,
                         deadline,
+                        attempt: self.attempt,
                     })?;
                     let mut response = crate::runtime::object(&self.env, "LANES", &name)?
                         .fetch_with_request(worker::Request::new_with_init(
@@ -3991,6 +4007,8 @@ struct LaneRequest {
     download_only: bool,
     #[serde(default)]
     deadline: Option<u64>,
+    #[serde(default)]
+    attempt: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4037,6 +4055,7 @@ impl worker::DurableObject for DownloadLane {
             let pipeline = Pipeline {
                 env: self.env.clone(),
                 id: lane.job,
+                attempt: lane.attempt,
             };
             let deadline = lane
                 .deadline

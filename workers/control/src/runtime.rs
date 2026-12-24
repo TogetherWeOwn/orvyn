@@ -177,6 +177,10 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn has_ended(&self) -> bool {
+        matches!(self.status.as_str(), "complete" | "errored" | "terminated")
+    }
+
     /// Whether another version published the files, which can be files that this version refuses.
     pub fn is_foreign(&self) -> bool {
         self.output.as_ref().is_some_and(|outcome| {
@@ -204,6 +208,14 @@ impl Workflow {
 
     pub async fn instance(&self, id: &str) -> Result<Instance> {
         Ok(await_call(self.0.get(id)).await?.unchecked_into())
+    }
+
+    /// The instance, or `None` when Workflows never had it or no longer keeps it.
+    pub async fn find(&self, id: &str) -> Result<Option<Instance>> {
+        match self.instance(id).await {
+            Err(failure) if failure.to_string().contains("instance.not_found") => Ok(None),
+            instance => instance.map(Some),
+        }
     }
 
     /// Starts the job's pipeline next to the deployment's data. A Workflow instance runs near

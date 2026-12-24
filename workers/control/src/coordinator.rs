@@ -189,6 +189,8 @@ pub(crate) struct PriorityResult {
 
 const SETTLE_WINDOW_MS: u64 = 30_000;
 const SETTLE_FAST_MS: u64 = 2_000;
+/// The failure of a job whose post-processing the owner cancelled.
+const CANCELLED: &str = "Post-processing cancelled";
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
 const CLEANUP_RETRY: Duration = Duration::from_secs(30);
@@ -211,10 +213,22 @@ impl From<worker::Error> for WorkflowSyncFailure {
 }
 
 pub(crate) fn instance_id(job: &Job) -> String {
-    if job.attempt == 0 {
-        job.id.clone()
+    attempt_id(&job.id, job.attempt)
+}
+
+fn attempt_id(id: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        id.into()
     } else {
-        format!("{}-{}", job.id, job.attempt)
+        format!("{id}-{attempt}")
+    }
+}
+
+/// The attempt that a Workflow instance of the job runs.
+pub(crate) fn instance_attempt(instance: &str, id: &str) -> Option<u32> {
+    match instance.strip_prefix(id)? {
+        "" => Some(0),
+        number => number.strip_prefix('-')?.parse().ok(),
     }
 }
 
@@ -1218,7 +1232,18 @@ impl QueueCoordinator {
         yield_slot: Option<(u64, bool)>,
     ) -> std::result::Result<(), WorkflowSyncFailure> {
         let instance_id = instance_id(&job);
-        let instance = if job.started == 0 {
+        // A late write of an older version can say that this attempt was started when it was not.
+        let started = match job.started {
+            0 => None,
+            _ => Workflow::new(&self.env)?.find(&instance_id).await?,
+        };
+        let instance = if let Some(instance) = started {
+            instance
+        } else {
+            if job.attempt > 0 && !self.earlier_attempts_ended(&job).await? {
+                self.soon.set(true);
+                return Ok(());
+            }
             let instance = Workflow::start(&self.env, &instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
@@ -1227,8 +1252,6 @@ impl QueueCoordinator {
             .run()
             .await?;
             instance
-        } else {
-            Workflow::new(&self.env)?.instance(&instance_id).await?
         };
         let status = instance.status().await.map_err(|_| {
             if job.started == 0 {
@@ -1237,12 +1260,9 @@ impl QueueCoordinator {
                 WorkflowSyncFailure::Sync
             }
         })?;
-        let ended = matches!(
-            status.status.as_str(),
-            "complete" | "errored" | "terminated"
-        );
+        let ended = status.has_ended();
         let restart = job.phase == crate::db::NEW_ATTEMPT_PHASE || status.is_foreign();
-        if restart && job.state != "cancelling" {
+        if restart && matches!(job.state.as_str(), "active" | "paused") {
             if ended {
                 self.start_over(db, &job, true).await?;
             } else {
@@ -1296,11 +1316,12 @@ impl QueueCoordinator {
                          SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state = 'completed'
                            AND parent.running = 1 AND parent.cleanup = 1 AND parent.output IS NULL
                        ) AS release FROM jobs WHERE nested_parent = ?1 AND state = 'ingesting'
+                         AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND ended_attempt = ?4)
                      ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'), 'deleted'),
                        hidden = NOT intake.release, cleanup = NOT intake.release,
                        phase = CASE WHEN NOT intake.release THEN 'Intake failed' WHEN media_duplicate = 2 THEN ?3 ELSE 'Waiting' END
                      FROM intake WHERE jobs.id = intake.id",
-                    &[job.id.as_str().into(), nested_jobs.into(), media_duplicates::HOLD_PHASE.into()],
+                    &[job.id.as_str().into(), nested_jobs.into(), media_duplicates::HOLD_PHASE.into(), job.attempt.into()],
                 )?;
                 let parent = db.sql(
                     "WITH nested_ready AS MATERIALIZED (
@@ -1316,13 +1337,13 @@ impl QueueCoordinator {
                      WHEN ?7 > 0 THEN 'Not all nested NZBs were ready to queue'
                      ELSE ?3 END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
-                     cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
+                     cleanup = 1, ended_attempt = attempt, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      failed_output = CASE WHEN state <> 'cancelling' THEN ?8 ELSE 0 END,
                      output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
                      done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready)) THEN bytes ELSE done_bytes END,
                      benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready))
                        THEN ?4 END
-                     WHERE id = ?2 AND running = 1 AND cleanup = 0",
+                     WHERE id = ?2 AND running = 1 AND cleanup = 0 AND attempt = ?9",
                     &[
                         output
                             .as_deref()
@@ -1336,6 +1357,7 @@ impl QueueCoordinator {
                         u8::from(discard).into(),
                         nested_jobs.into(),
                         u8::from(retained).into(),
+                        job.attempt.into(),
                     ],
                 )?;
                 let finalized = db.0.batch(vec![parent, nested]).await?;
@@ -1391,6 +1413,23 @@ impl QueueCoordinator {
         Ok(())
     }
 
+    /// An older version can record an end, and take a retry, for an attempt whose run goes on. That
+    /// run publishes to whatever folder the job's row names, so it must not meet the next attempt.
+    async fn earlier_attempts_ended(&self, job: &Job) -> Result<bool> {
+        let workflow = Workflow::new(&self.env)?;
+        let mut ended = true;
+        for attempt in 0..job.attempt {
+            let Some(instance) = workflow.find(&attempt_id(&job.id, attempt)).await? else {
+                continue;
+            };
+            if !instance.status().await?.has_ended() {
+                instance.terminate().await?;
+                ended = false;
+            }
+        }
+        Ok(ended)
+    }
+
     async fn start_over(&self, db: &Db, job: &Job, has_index: bool) -> Result<()> {
         crate::pipeline::forget_rar5(&self.env, db, &job.id).await?;
         db.start_over(&job.id, job.attempt, has_index).await?;
@@ -1423,14 +1462,40 @@ impl QueueCoordinator {
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
-        if job.state == "completed" && job.finished.is_none() && job.output.is_some() {
-            let workflow = Workflow::new(&self.env)?;
-            let status = workflow
-                .instance(&instance_id(&job))
-                .await?
-                .status()
-                .await?;
-            if status.is_foreign() {
+        let held = job.state == "paused"
+            && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
+        // An older version recorded this end, and it can be the end of an attempt that was replaced.
+        // Nothing else can record one now, because the job is in cleanup.
+        if job.finished.is_none()
+            && (job.started == 1 || job.running == 1)
+            && job.ended_attempt != Some(job.attempt)
+            && (held || matches!(job.state.as_str(), "completed" | "failed" | "deleted"))
+        {
+            let cancelled = job.state == "deleted" || job.failure.as_deref() == Some(CANCELLED);
+            let run = Workflow::new(&self.env)?.find(&instance_id(&job)).await?;
+            let again = if let Some(run) = run {
+                let status = run.status().await?;
+                if !status.has_ended() {
+                    if !cancelled {
+                        db.reject_end(id, job.attempt).await?;
+                    }
+                    run.terminate().await?;
+                    self.soon.set(true);
+                    return Ok(());
+                }
+                let published = status
+                    .output
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.output.is_some());
+                match job.state.as_str() {
+                    "completed" => job.output.is_some() && status.is_foreign(),
+                    "failed" => published || job.phase == crate::db::NEW_ATTEMPT_PHASE,
+                    _ => false,
+                }
+            } else {
+                true
+            };
+            if again && !cancelled {
                 let has_index = staging::index_exists(&self.env, id).await?;
                 return self.start_over(db, &job, has_index).await;
             }
@@ -1449,16 +1514,15 @@ impl QueueCoordinator {
             return Ok(());
         }
         if job.state == "deleted" && job.running == 0 && job.started == 1 {
-            let instance = Workflow::new(&self.env)?
-                .instance(&instance_id(&job))
-                .await?;
-            match instance.status().await?.status.as_str() {
-                "paused" => {
-                    instance.terminate().await?;
+            let run = Workflow::new(&self.env)?.find(&instance_id(&job)).await?;
+            if let Some(run) = run {
+                let status = run.status().await?;
+                if !status.has_ended() {
+                    if status.status == "paused" {
+                        run.terminate().await?;
+                    }
                     return Ok(());
                 }
-                "complete" | "errored" | "terminated" => {}
-                _ => return Ok(()),
             }
         }
         let store = R2Store(self.env.bucket("STAGING")?);
@@ -1514,8 +1578,6 @@ impl QueueCoordinator {
                 return Ok(());
             }
         }
-        let held = job.state == "paused"
-            && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
         let keep_index = held || job.state == "failed" && job.finished.is_none();
         let settings =
             if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {

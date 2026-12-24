@@ -1487,7 +1487,7 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://publication-journal-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const claimMode = /^Publish claim (paired|retry|category|rename|cancel|failed|s3|plain)(?: |$)/.exec(jobName)?.[1];
     if (claimMode) {
@@ -1495,16 +1495,16 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://publish-claim-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (sampleResumeName.test(jobName)) {
       const fixture = sampleResumeFixture(this.env, event.payload, jobName);
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
     if (catalogMode) {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const sfvMode = /^SFV manifests (match|conflict|badcase|retry) /.exec(jobName)?.[1];
     if (sfvMode) {
@@ -1512,25 +1512,25 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://sfv-manifest-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Extracted scopes ")) {
       const fixture = extractedScopesFixture(this.env, (proof) =>
         fetch("https://extracted-scope-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Staged change ")) {
       const fixture = stagedChangeFixture(this.env, event.payload, jobName.split(" ").slice(2), (proof) =>
         fetch("https://staged-change-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Earlier version ")) {
       const { steps, outcome } = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
-      return await outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps)));
+      return await outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps), event.instanceId));
     }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
@@ -1790,7 +1790,7 @@ export class DownloadPipeline extends Pipeline {
         return Reflect.get(target, property);
       },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step, run));
+    return new PipelineRunner().run(event.payload, env, fast(step, run), event.instanceId);
   }
 }
 `;
@@ -6061,7 +6061,7 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   const encrypted = parts.get("<parity-encrypted>");
   const verdicts = {};
   for (const name of ["first", "second", "par2"]) {
-    for (const copy of ["earlier", "cleaned"]) parts.set(`<${copy}-${name}>`, parts.get(`<early-${name}>`));
+    for (const copy of ["earlier", "cleaned", "cleared"]) parts.set(`<${copy}-${name}>`, parts.get(`<early-${name}>`));
   }
   articleGates.set("<earlier-second>", () => until(async () =>
     (await bucket.list({ prefix: "tv/Earlier version early" })).objects.some(({ key }) => key.endsWith("/first/first.txt"))));
@@ -6071,12 +6071,19 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["recorded", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["returned", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["late", ["parity-film", "swap-par2"], 2, [["film.bin", film]]],
+    ["denied", ["parity-film", "swap-par2"], 2, [["film.bin", film]]],
+    ["beside", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["replaced", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["extra", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
     ["early", ["earlier-par2", "earlier-first", "earlier-second"], 0, [
       ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
     ], "3"],
     ["cleaned", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
     ["cleaned", ["cleaned-par2", "cleaned-first", "cleaned-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
+    ["cleared", ["cleared-par2", "cleared-first", "cleared-second"], 0, [
       ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
     ], "3"],
     ["refused", damaged, 1, []],
@@ -6091,6 +6098,10 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     await save();
     const name = `Earlier version ${mode} ${pp} ${expected.length}`;
     const id = await add(name, articles, 0, "", { pp });
+    if (mode === "beside") {
+      assert.equal((await finished(id)).status, "Failed", name);
+      await arr("retry", { value: id }, { method: "POST" });
+    }
     const result = await finished(id);
     const prefix = `tv/${name}-${id}`;
     const left = async () => (await bucket.list({ prefix })).objects.map(({ key }) => key);
@@ -6118,10 +6129,16 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
       assert.deepEqual(await left(), [other], name);
       await bucket.delete(other);
     }
+    if (mode === "late") { // the earlier version's last statement ends a job, also one that waits to start again
+      await assert.rejects(db.batch([
+        db.prepare("UPDATE jobs SET state = 'queued', cleanup = 1, finished = NULL WHERE id = ?").bind(id),
+        db.prepare("UPDATE jobs SET running = 0, cleanup = 0, finished = unixepoch() WHERE id = ? AND cleanup = 1").bind(id),
+      ]), /started again/);
+    }
     // The same result, but its version had also deleted the NZB. It had put off a failed cleanup, or not.
     for (const running of mode === "recorded" ? [1, 0] : []) {
       await db.prepare(`UPDATE jobs SET state = 'completed', output = ?, attempt = 0, running = ?, cleanup = 1,
-        finished = NULL WHERE id = ?`).bind(result.path, running, id).run();
+        ended_attempt = NULL, finished = NULL WHERE id = ?`).bind(result.path, running, id).run();
       await api("/api?mode=resume");
       const { status, fail_message } = await finished(id);
       assert.equal(status, "Failed", `${name} ${running}`);

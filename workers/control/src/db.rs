@@ -38,6 +38,8 @@ pub struct Job {
     #[serde(skip_serializing)]
     pub folder_number: u32,
     pub attempt: u32,
+    #[serde(skip_serializing)]
+    pub ended_attempt: Option<u32>,
     pub post_processing: u8,
     #[serde(default, skip_serializing)]
     pub proof_fixture: Option<crate::failure::ProofFixture>,
@@ -402,6 +404,7 @@ impl Db {
     pub async fn claim_phase(
         &self,
         id: &str,
+        attempt: Option<u32>,
         phase: Option<&str>,
         post_processing: bool,
     ) -> Result<Option<ClaimedPhase>> {
@@ -415,14 +418,15 @@ impl Db {
         let result = self
             .sql(
                 "UPDATE jobs SET phase = CASE WHEN ?2 IS NOT NULL AND running = 1
-                    AND state <> 'cancelling'
+                    AND state <> 'cancelling' AND attempt = coalesce(?4, attempt)
                     AND (NOT ?3 OR (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1)
                     THEN ?2 ELSE phase END
                  WHERE id = ?1
                  RETURNING *, (SELECT sealed FROM configuration WHERE id = 1) AS live_sealed,
                     (SELECT speed_limit FROM queue_control WHERE id = 1) AS live_speed_limit,
                     (SELECT post_processing_paused FROM queue_control WHERE id = 1) AS post_processing_paused",
-                &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into()],
+                &[id.into(), phase.map_or(JsValue::NULL, Into::into), u8::from(post_processing).into(),
+                    attempt.map_or(JsValue::NULL, Into::into)],
             )?
             .all()
             .await?;
@@ -800,6 +804,19 @@ impl Db {
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
     }
 
+    /// Rejects an end that an older version recorded while the attempt still ran. The files of the
+    /// attempt are gone by then, so the queue must start a new one.
+    pub async fn reject_end(&self, id: &str, attempt: u32) -> Result<()> {
+        self.sql(
+            "UPDATE jobs SET state = 'failed', phase = ?3, output = NULL
+             WHERE id = ?1 AND attempt = ?2 AND cleanup = 1 AND finished IS NULL",
+            &[id.into(), attempt.into(), NEW_ATTEMPT_PHASE.into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
     /// Returns a job that is not in history yet to the queue as a new attempt, after a cleanup of its
     /// published files. The attempt that it had must have ended, or an older version could go on with
     /// it. Nested NZBs that were staged but never released are withdrawn, or they would count as
@@ -811,7 +828,7 @@ impl Db {
                 &format!(
                     "WITH ended AS (SELECT id FROM jobs WHERE id = ?1 AND attempt = ?2
                          AND (running = 1 AND state IN ('active', 'paused')
-                             OR state = 'completed' AND finished IS NULL))
+                             OR state IN ('completed', 'failed') AND finished IS NULL))
                      {changes}"
                 ),
                 &[id.into(), attempt.into()],
@@ -829,12 +846,13 @@ impl Db {
         let parent = update(if has_index {
             "UPDATE jobs SET state = iif(state = 'paused', state, 'queued'), phase = 'Waiting',
                 running = 0, started = 0, attempt = attempt + 1, started_at_ms = NULL, done_bytes = 0,
-                download_rate = 0, rate_updated_ms = 0, output = NULL, output_prefix = NULL,
-                publication_destination = NULL, failed_output = 1, cleanup = 1, quota_charged_at = NULL
+                download_rate = 0, rate_updated_ms = 0, output = NULL, output_prefix = NULL, failure = NULL,
+                publication_destination = NULL, failed_output = 1, cleanup = 1, quota_charged_at = NULL,
+                restarted = 1
              WHERE id IN ended"
         } else {
             "UPDATE jobs SET state = 'failed', output = NULL, output_prefix = NULL, cleanup = 1,
-                failure = 'The files were not checked before an update. Add the NZB again'
+                ended_attempt = attempt, failure = 'The files were not checked before an update. Add the NZB again'
              WHERE id IN ended"
         })?;
         self.0.batch(vec![nested, published, kept, parent]).await?;
@@ -870,13 +888,11 @@ impl Db {
         Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
     }
 
-    /// Ends the publication, and says whether the job left files outside its folder. An older version
-    /// now has every result that it needs, so it no longer has to be stopped.
-    pub async fn end_publication(&self, id: &str) -> Result<bool> {
+    /// Whether ended attempts or older versions left files outside the job's folder.
+    pub async fn has_other_files(&self, id: &str) -> Result<bool> {
         let others: Option<u8> = self
             .sql(
-                "UPDATE jobs SET output_prefix = NULL WHERE id = ?1
-                 RETURNING EXISTS (SELECT 1 FROM final_objects WHERE job_id = ?1) AS others",
+                "SELECT EXISTS (SELECT 1 FROM final_objects WHERE job_id = ?1) AS others",
                 &[id.into()],
             )?
             .first(Some("others"))

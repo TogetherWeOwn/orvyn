@@ -91,6 +91,8 @@ struct SliceRequest {
     deadline: u64,
     #[serde(default)]
     overlap: bool,
+    #[serde(default)]
+    attempt: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,6 +141,7 @@ pub(crate) async fn cleanup_rar5_dictionary(env: &Env, job: &str, key: &str) -> 
             index: 0,
             deadline: 0,
             overlap: false,
+            attempt: None,
         };
         request_slice(env, request, "/extract-cleanup").await?;
     }
@@ -397,6 +400,7 @@ impl Pipeline {
             deadline: crate::meter::deadline()
                 .ok_or_else(|| error("missing RAR5 slice deadline"))?,
             overlap,
+            attempt: self.attempt,
         };
         let mut response = request_slice(&self.env, request, "/extract-slice").await?;
         if overlap {
@@ -622,6 +626,7 @@ pub(crate) async fn extract_rar5_slice(
     let pipeline = Pipeline {
         env: env.clone(),
         id: request.job,
+        attempt: request.attempt,
     };
     let done = crate::meter::deadline_scope(
         request.deadline,

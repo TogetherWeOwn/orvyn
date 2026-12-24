@@ -5,10 +5,16 @@
 /// "recorded" it ended the attempt. In "returned" it also took over the next attempt. In "early",
 /// "extra" and "returned" its last writes land when the job is about to end. In "cleaned" only its
 /// cleanup is left. A step that ran out of time does not stop, so it goes on beside this version.
+/// In "late" and "denied" its queue had also read how the first attempt ended, and it saves that
+/// when the second attempt has published. In "cleared" its cleanup ends between two publications,
+/// and then it takes over the second one. In "beside" it put the job in history while the first
+/// attempt still ran, and it publishes that attempt to the folder of the owner's retry. In "replaced"
+/// it started the retry itself beside the first attempt, and this version takes over both runs.
 export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
   const { DB, STAGING, COMPLETED, PIPELINE } = env;
   const state = `_staging/${id}-overlap0-rar5/manifest.json`;
   const files = [];
+  const ended = ["recorded", "late", "denied"].includes(mode);
   let checked;
   let late = false;
   let lost = false;
@@ -32,10 +38,53 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
     await DB.prepare("DELETE FROM final_objects WHERE job_id = ? AND object_key IN (SELECT value FROM json_each(?))")
       .bind(id, JSON.stringify(keys)).run();
   };
+  const running = async () => !["complete", "errored", "terminated"].includes((await (await PIPELINE.get(id)).status()).status);
   const steps = async (name, callback, context) => {
     if (mode === "cleaned") {
       const result = await callback(context);
       await clean();
+      return result;
+    }
+    if (instanceId === id && mode === "replaced") {
+      const result = await callback(context);
+      if (!lost) {
+        lost = true;
+        await DB.prepare("UPDATE jobs SET attempt = 1 WHERE id = ?").bind(id).run();
+        await PIPELINE.create({ id: `${id}-1`, params: id });
+      } else if (name.startsWith("download from file ") && result) {
+        const folder = await DB.prepare("SELECT 'tv/' || name || '-' || id || '-' || folder_number AS folder FROM jobs WHERE id = ?")
+          .bind(id).first("folder");
+        await COMPLETED.put(`${folder}/other.bin`, "published by the replaced run");
+      }
+      return result;
+    }
+    if (name === "publish archive 1" && mode === "cleared" && !lost) {
+      lost = true;
+      await DB.prepare("UPDATE jobs SET output_prefix = NULL WHERE id = ?").bind(id).run();
+      const prefix = await DB.prepare("SELECT output_prefix FROM jobs WHERE id = ?").bind(id).first("output_prefix");
+      if (prefix?.startsWith("/failed/")) throw new Error("invalid publication path");
+      const output = `/media/incoming/${await write("second/second.txt", "published by the earlier version")}`;
+      await DB.prepare(`UPDATE jobs SET state = 'completed', phase = 'Cleaning staging', cleanup = 1, output = ?
+        WHERE id = ? AND running = 1 AND cleanup = 0`).bind(output, id).run();
+      return output;
+    }
+    if (name === "prepare and publish standalone files" && mode === "beside") {
+      if (instanceId === id) {
+        await DB.prepare(`UPDATE jobs SET state = 'failed', phase = 'Failed', failure = 'Pipeline step failed', running = 0,
+          cleanup = 0, finished = unixepoch() WHERE id = ?`).bind(id).run();
+        await new Promise((resolve) => setTimeout(resolve, 60_000));
+        throw new Error("fixture held the first attempt too long");
+      }
+      const result = await callback(context);
+      const folder = await DB.prepare("SELECT folder FROM jobs WHERE id = ?").bind(id).first("folder");
+      if (await running()) await COMPLETED.put(`${folder}/film.bin`, "published by the earlier version");
+      return result;
+    }
+    if (instanceId === `${id}-1` && ["late", "denied"].includes(mode) && name === "prepare and publish standalone files") {
+      const result = await callback(context);
+      await DB.prepare(`UPDATE jobs SET state = iif(?2, 'completed', 'failed'), failure = iif(?2, NULL, 'Pipeline step failed'),
+        phase = 'Cleaning staging', cleanup = 1, output = iif(?2, '/media/incoming/tv/' || name || '-' || id, NULL)
+        WHERE id = ?1 AND running = 1 AND cleanup = 0`).bind(id, Number(mode === "late")).run();
       return result;
     }
     if (instanceId !== id) {
@@ -49,8 +98,7 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
         late = true;
         // An earlier version goes on with every attempt that has not ended, and its last writes can
         // land after the cleanup.
-        const { status } = await (await PIPELINE.get(id)).status();
-        if (!["complete", "errored", "terminated"].includes(status)) throw new Error("the ended attempt can still publish");
+        if (await running()) throw new Error("the ended attempt can still publish");
         for (const key of ["stale.bin", "film.bin"]) await write(key, "landed late");
       }
       return callback(context);
@@ -72,7 +120,7 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
       return result;
     }
     if (name === "PAR2 verification and repair") {
-      if (["digest", "kept", "planned", "extra", "early", "recorded"].includes(mode)) return checked = await callback(context);
+      if (ended || ["digest", "kept", "planned", "extra", "early", "cleared", "beside"].includes(mode)) return checked = await callback(context);
       if (["published", "returned"].includes(mode)) {
         await publish("stale.bin", "published by the earlier version");
         await publish("film.bin", "published by the earlier version");
@@ -110,10 +158,11 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
     return callback(context);
   };
   const outcome = async ({ version, ...result }) => {
+    if (mode === "cleared" && !lost) throw new Error("fixture never cleared the path");
     if (["early", "extra"].includes(mode) || mode === "returned" && instanceId !== id) {
       for (const key of mode === "early" ? ["first/first.txt"] : ["film.bin", "stale.bin"]) await write(key, "landed late");
     }
-    return mode === "recorded" && instanceId === id ? result : { version, ...result };
+    return ended && instanceId === id ? result : { version, ...result };
   };
   return { steps, outcome };
 }

@@ -30,7 +30,7 @@ export class ArchiveIntake extends WorkerEntrypoint {
 export class DownloadPipeline extends WorkflowEntrypoint {
   async run(event, step) {
     const { PipelineRunner } = await import("./archive-build/index.js");
-    return new PipelineRunner().run(event.payload, this.env, step);
+    return new PipelineRunner().run(event.payload, this.env, step, event.instanceId);
   }
 }
 
