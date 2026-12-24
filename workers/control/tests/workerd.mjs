@@ -20,6 +20,8 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
   await import("./warnings-batch.mjs");
+  const { assertArticleBatches } = await import("./article-batches.mjs");
+  await assertArticleBatches(process.argv[2]);
   await import("../../par2-repair/tests/analytics.mjs");
 }
 if (shard === "all" || shard === "queue") {
