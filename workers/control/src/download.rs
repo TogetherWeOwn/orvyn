@@ -3168,26 +3168,6 @@ impl<'a> ArticleSource<'a> {
     }
 }
 
-/// The last or the first article of a file, and `None` when it is lost.
-async fn probe(
-    env: &Env,
-    context: &crate::pipeline::Phase<'_>,
-    file: &nzb_index::NzbFile,
-    settings: &config::Settings,
-    last: bool,
-    progress: u64,
-) -> Result<Option<Article>> {
-    let segment = if last {
-        file.segments().last()
-    } else {
-        file.segments().first()
-    };
-    let mut source = ArticleSource::new(env, context, settings, file.date, false)?;
-    let articles = source.fetch_bodies(segment.map_or(&[], std::slice::from_ref), progress);
-    let mut articles = articles.await.map_err(|err| error(err.to_string()))?;
-    Ok(articles.pop_front().flatten())
-}
-
 pub struct FileProbe {
     pub meta: ArticleMeta,
     pub parity_header: bool,
@@ -3200,9 +3180,13 @@ pub async fn probe_file(
     settings: &config::Settings,
     progress: u64,
 ) -> Option<FileProbe> {
-    let article = probe(env, context, file, settings, false, progress)
+    let first = file.segments().first()?;
+    let mut source = ArticleSource::new(env, context, settings, file.date, false).ok()?;
+    let article = source
+        .fetch_bodies(std::slice::from_ref(first), progress)
         .await
-        .ok()??;
+        .ok()?
+        .pop_front()??;
     if article.meta.offset != 0 || (article.body.len() < 64 && article.meta.size >= 64) {
         return None;
     }
@@ -3220,7 +3204,15 @@ pub async fn file_crc32(
     settings: &config::Settings,
     size: u64,
 ) -> Result<Option<u32>> {
-    let article = probe(env, context, file, settings, true, 0).await?;
+    let Some(last) = file.segments().last() else {
+        return Ok(None);
+    };
+    let article = ArticleSource::new(env, context, settings, file.date, false)?
+        .fetch_bodies(std::slice::from_ref(last), 0)
+        .await
+        .map_err(|err| error(err.to_string()))?
+        .pop_front()
+        .flatten();
     Ok(article
         .filter(|Article { meta, body }| {
             meta.size == size && meta.offset + body.len() as u64 == size
