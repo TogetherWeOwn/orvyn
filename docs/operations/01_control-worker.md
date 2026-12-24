@@ -69,11 +69,7 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
 - Deploy the corresponding control and articles versions together, except when you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix).
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
-- A build from before the stricter PAR2 check (#329) can publish a damaged file that the newer build refuses, also in a job that the newer build had already checked. What happens next depends on whether history already showed the job when the newer build returned:
-  - **Not in history yet.** The job needs no manual step. It starts again and downloads its files again. The newer build publishes in a folder whose name ends in a number, such as `-1` or `-2`, and the older build never writes to such a folder. The older build's files are removed before history says `Completed`, and nested NZBs that were not queued yet are withdrawn. A job can start again more than once while a deploy is under way. If the older build had already deleted the job's NZB, the job fails and asks you to add the NZB again.
-  - **Files that land late.** A write that the older build had already begun can finish after that. It can leave a file in the older build's folder, which has the same name without the number. That folder is never the job's `path`. **Delete history and files** on a `Completed` job removes the file too. It does not find a file that lands after the deletion, or one of a job that has failed. Then delete that folder yourself.
-  - **In history.** The job keeps the older build's result and files, and the newer build does not check them. [Check a job that an older build finished](#check-a-job-that-an-older-build-finished) if you need to trust them. Pausing the queue before a rollback only delays such a job.
-- If you roll back while the newer build is publishing a job, the older build can fail that job, because it cannot finish the job in the newer build's folder. Retry the job. It can also publish the job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** on the older build removes both. For single files that the newer build finished, the older build reports the folder in `storage` and not the file.
+- **Fix forward past the stricter PAR2 check (#329).** No older build can run jobs safely, so do not roll back to one with a queue that runs. See [Going back past the PAR2 check](#going-back-past-the-par2-check).
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
 - Before rolling back to a build that predates migration 0010, record any timed pause and let URL grabs and the jobs they created finish. If work must be recovered after rollback, use the verified pre-deploy D1 bookmark or re-submit any affected source URLs. Reset a lingering manual pause after rollback when it came from a timer.
@@ -87,6 +83,32 @@ Cloudflare does not roll a Worker back past a Durable Object migration. Control 
 1. Set `PLACEMENT_HINT` to an empty string on the serving version.
 2. Wait until `queue_control.previous_coordinator` is `NULL` and `coordinator` is `queue`, about six minutes later. The regional object clears that column itself, after deleting its alarm, so a `NULL` means it has stopped. Its logs show `queue_coordinator_retired`.
 3. Deploy the older version. Older code ignores the added columns.
+
+### Going back past the PAR2 check
+
+A build from before #329 can show a job as `Completed` with a damaged file. The best known case is a file that the post renamed and that needs PAR2 repair. The defect is in the older build itself. It damages such a job there with or without an upgrade before it, and also a job that the newer build had started. So fix a problem forward if you can.
+
+If you must go back, for example to get the dashboard or the API working, let the older build run no job at all. A paused queue does not stop a `Force` job, so do these steps on the newer build first:
+
+1. Stop your apps from adding jobs. Pause every waiting job by itself, also each `Force` job. Do not pause the queue yet, because that can fail the job that runs.
+2. Wait until the job that runs has ended.
+3. Pause the queue without a time limit.
+4. Check that `SELECT count(*) FROM jobs WHERE running = 1 OR cleanup = 1 OR state IN ('active', 'cancelling', 'ingesting')` returns 0.
+5. Roll back. Until the newer build is back, do not resume the queue or a job, do not retry a job, and do not add one.
+6. Deploy the newer build again. Then resume the queue and the jobs.
+
+The database limits the damage if you skip a step, but it does not make the older build safe:
+
+- **It enforces** that the older build fails a job that the newer build was publishing or had started again. It never shows half of the files as `Completed`. Retry the job on the newer build. A retry on the older build of a job that was started again fails once more, and history then says that a newer version started it again.
+- **It does not enforce** that the older build leaves other jobs alone. It runs a job that waits, that you retry or resume, or that has `Force` priority, and it can damage it.
+
+What happens to a job that the older build did run depends on whether history already showed it when the newer build returned:
+
+- **Not in history yet.** The job needs no manual step. It starts again and downloads its files again. The newer build publishes in a folder whose name ends in a number, such as `-1` or `-2`, and the older build never writes to such a folder. The older build's files are removed before history says `Completed`, and nested NZBs that were not queued yet are withdrawn. A job can start again more than once while a deploy is under way. If the older build had already deleted the job's NZB, the job fails and asks you to add the NZB again.
+- **Files that land late.** A write that the older build had already begun can finish after that. It can leave a file in the older build's folder, which has the same name without the number. That folder is never the job's `path`. **Delete history and files** on a `Completed` job removes the file too, if the database still lists it. It does not find a file that lands after the deletion, one of a job that has failed, or one that the older build wrote while it cleaned up the same job. Then delete that folder yourself.
+- **In history.** The job keeps the older build's result and files, and the newer build does not check them. [Check a job that an older build finished](#check-a-job-that-an-older-build-finished) if you need to trust them.
+
+The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both. For single files that the newer build finished, the older build reports the folder in `storage` and not the file.
 
 ### Check a job that an older build finished
 
