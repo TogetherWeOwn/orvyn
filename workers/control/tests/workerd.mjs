@@ -20,6 +20,8 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
   await import("./warnings-batch.mjs");
+  const { assertStoppedLogin } = await import("./stopped-login.mjs");
+  await assertStoppedLogin(process.argv[2]);
   const { assertArticleBatches } = await import("./article-batches.mjs");
   await assertArticleBatches(process.argv[2]);
   const { assertSocketMarker } = await import("./socket-marker.mjs");
