@@ -418,10 +418,13 @@ struct Artifact {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed_ms: Option<u64>,
-    /// PAR2 data which could not be read may describe this archive volume, so only unpacking it
-    /// shows that it is whole.
+    /// PAR2 data may describe this archive volume as another file or could not be read, so only
+    /// unpacking the volume shows that it is whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unproven: bool,
+    /// Some article of this download had no checksum, so a wrong byte in it would not show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unchecked: bool,
 }
 
 impl Artifact {
@@ -438,6 +441,7 @@ impl Artifact {
             etag: staged.etag().map(str::to_owned),
             landed_ms: None,
             unproven: false,
+            unchecked: false,
         }
     }
 
@@ -1505,6 +1509,7 @@ impl Pipeline {
                 }),
             landed_ms: Some(landed),
             unproven: false,
+            unchecked: !cursor.meta.as_ref().is_some_and(|meta| meta.checked),
         })
     }
 
@@ -1730,6 +1735,7 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
+            let mut sizes = BTreeSet::new();
             let mut lenders = Vec::new();
             let mut replaced = Vec::new();
             let mut finished = Vec::new();
@@ -1759,6 +1765,12 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
+                sizes.extend(
+                    set.files()
+                        .iter()
+                        .map(|file| file.length)
+                        .filter(|&size| size != 0),
+                );
                 verified_groups.extend(parity_group.names.iter().cloned());
                 let id = hex_bytes(&set.id());
                 verified_groups.insert(id.clone());
@@ -1905,7 +1917,7 @@ impl Pipeline {
                 if files
                     .values()
                     .chain(&replaced)
-                    .any(|download| !download.complete)
+                    .any(|download| !download.complete || download.unchecked)
                 {
                     // Not a file whose repair replaced a download with the same name. That download
                     // can be another file, and dropping one more would hide it.
@@ -1949,15 +1961,30 @@ impl Pipeline {
                     deferred: None,
                 });
             }
-            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
+            let lent = stand_in::retire(
+                &self.env,
+                context,
+                &finished,
+                lenders,
+                &covered,
+                &mut files,
+                &mut unknown,
+            )
+            .await?;
             // A lost volume, or one without a readable packet, may describe the files that no
             // set covers. Its name proves nothing, because two sets can share a base name.
             unread |= !strays.is_empty();
+            // A file with the size of a described file can be a damaged copy of it. Only the
+            // checksums of its articles show that it is what was posted.
+            let doubtful = |covered: &BTreeSet<String>, name: &str, file: &Artifact| {
+                !covered.contains(name) && (unread || file.unchecked && sizes.contains(&file.bytes))
+            };
+            // What lent its blocks is not unpacked, so no archive checksum vouches for it.
             let unproven = |covered: &BTreeSet<String>| {
-                unread
-                    && files
-                        .keys()
-                        .any(|name| !covered.contains(name) && !checks_itself(policy, name))
+                files.iter().any(|(name, file)| {
+                    doubtful(covered, name, file)
+                        && (lent.contains(name) || !checks_itself(policy, name))
+                })
             };
             let incomplete = unknown != 0 || files.values().any(|part| !part.complete);
             // Two sets can share a base name, so a file that no verified set describes may
@@ -2004,8 +2031,8 @@ impl Pipeline {
                 )
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
-            for file in files.values_mut() {
-                file.unproven = unread && !covered.contains(&file.name);
+            for (name, file) in &mut files {
+                file.unproven = doubtful(&covered, name, file);
             }
             if group == 0 {
                 Ok(Verified::Fallback {
@@ -2014,9 +2041,9 @@ impl Pipeline {
                     retained: Vec::new(),
                 })
             } else {
-                // What lent its blocks is not the finished file, unless PAR2 found no damage in it.
-                // It is published as it came, but not unpacked: an archive with damage would fail.
-                let copies = stand_in::copies(&lenders, &covered, &original_names, &mut files);
+                // What lent its blocks is published as it came, but not unpacked: an archive with
+                // damage would fail.
+                let copies = stand_in::copies(&lent, &covered, &original_names, &mut files);
                 let (verified, unchecked): (Vec<_>, Vec<_>) = files
                     .into_values()
                     .partition(|artifact| covered.contains(&artifact.name));

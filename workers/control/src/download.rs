@@ -224,6 +224,10 @@ pub struct ArticleMeta {
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// The article matched a checksum that its poster gave it. In [`Cursor::meta`], every article
+    /// of the file so far did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
     /// The checksum of the whole file, when the poster gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_crc32: Option<u32>,
@@ -2006,6 +2010,7 @@ fn decode(body: &[u8]) -> Option<Article> {
             size: info.file_size,
             bytes: info.bytes_written,
             crc32: Some(info.crc32),
+            checked: info.checked,
             file_crc32: info.file_crc32,
         },
         body: decoded,
@@ -2999,12 +3004,13 @@ impl FileStream<'_> {
                 continue;
             };
             let meta = &article.meta;
-            if let Some(first) = &self.cursor.meta {
+            if let Some(first) = &mut self.cursor.meta {
                 if first.name != meta.name || first.size != meta.size {
                     return Err(download_error(
                         "yEnc filename or size changed within a file",
                     ));
                 }
+                first.checked &= meta.checked;
             } else {
                 if meta.size > self.max_size {
                     return Err(download_error(

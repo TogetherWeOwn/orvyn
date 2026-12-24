@@ -333,7 +333,7 @@ pub(super) async fn verify_sfv(
     Ok(checked)
 }
 
-async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
+pub(super) async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {
     if context.cancel.is_cancelled() {
         return Err(error("SFV verification cancelled"));
     }
@@ -539,6 +539,7 @@ pub(super) async fn volumes_match_parity(
                     etag: None,
                     landed_ms: None,
                     unproven: false,
+                    unchecked: false,
                 })
                 .collect(),
         );

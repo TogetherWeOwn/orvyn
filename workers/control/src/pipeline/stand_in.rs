@@ -63,62 +63,89 @@ pub(super) async fn lend(
     Ok(absent)
 }
 
-/// Drops the incomplete downloads whose poster gave them the checksum of a finished file.
+/// Drops the downloads that are a finished file: those in which PAR2 found no damage, and those
+/// with a possible gap whose poster gave them the checksum of a finished file.
+/// Returns the names of the others that lent their blocks and that no set describes.
 ///
-/// The lost part can hold anything, so the bytes that arrived prove nothing, even when all of them
-/// are in the finished file. Without the checksum the download stays, and it fails the job.
+/// A lost part, or an article without a checksum, can hold anything, so the bytes that arrived
+/// prove nothing, even when all of them are in the finished file. Such a download stays, and it
+/// fails the job, unless its bytes match the poster's checksum of the whole file.
 pub(super) async fn retire(
     env: &Env,
     context: &Phase<'_>,
     finished: &[FileChecksum],
+    lenders: Vec<(String, bool)>,
+    covered: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<()> {
-    let incomplete: Vec<_> = files
+) -> Result<BTreeSet<String>> {
+    let mut discard = |files: &mut BTreeMap<String, Artifact>, name: &str| {
+        // A complete download without a name still fails the job.
+        *unknown -= files.remove(name).map_or(0, |download| {
+            usize::from(!download.complete && name == format!("unknown-{}", download.scope))
+        });
+    };
+    let mut lent = BTreeSet::new();
+    for (name, identical) in lenders {
+        if covered.contains(&name) {
+            continue;
+        }
+        if identical {
+            discard(files, &name);
+        } else {
+            lent.insert(name);
+        }
+    }
+    lent.retain(|name| files.contains_key(name));
+    let gaps: Vec<_> = files
         .values()
-        .filter(|download| !download.complete)
+        .filter(|file| !file.complete || file.unchecked && lent.contains(&file.name))
         .cloned()
         .collect();
-    if finished.is_empty() || incomplete.is_empty() {
-        return Ok(());
+    if finished.is_empty() || gaps.is_empty() {
+        return Ok(lent);
     }
     let settings = context.settings()?;
     let (index, _) = context.index().await?;
-    for Artifact {
-        scope, name, bytes, ..
-    } in incomplete
-    {
+    for download in gaps {
+        let Artifact {
+            scope, name, bytes, ..
+        } = &download;
         let file = scope
             .rsplit_once("-d")
             .and_then(|(_, number)| index.files().get(number.parse::<usize>().ok()?));
-        let (Some(file), true) = (file, finished.iter().any(|file| file.length() == bytes)) else {
+        let (Some(file), true) = (file, finished.iter().any(|file| file.length() == *bytes)) else {
             break;
         };
-        let crc32 = download::file_crc32(env, context, file, &settings, bytes).await?;
-        if !crc32.is_some_and(|crc32| finished.iter().any(|file| file.matches(bytes, crc32))) {
+        let Some(crc32) = download::file_crc32(env, context, file, &settings, *bytes).await? else {
+            break;
+        };
+        if download.complete && checks::sfv_crc(context, &download).await? == crc32 {
+            if let Some(file) = files.get_mut(name) {
+                file.unchecked = false;
+            }
+        } else if finished.iter().any(|file| file.matches(*bytes, crc32)) {
+            discard(files, name);
+            lent.remove(name);
+        } else {
             break;
         }
-        *unknown -= usize::from(name == format!("unknown-{scope}"));
-        files.remove(&name);
     }
-    Ok(())
+    Ok(lent)
 }
 
-/// Takes the downloads that lent their blocks out of `files`, except those that PAR2 names.
-/// Returns those that are not the finished file, each with the name it was posted with. Another
-/// name is used only when that one is taken or cannot be published.
+/// Takes the downloads that lent their blocks out of `files`, except those that a checksum file
+/// lists. Returns them with the name they were posted with. Another name is used only when that one
+/// is taken or cannot be published.
 pub(super) fn copies(
-    lenders: &[(String, bool)],
+    lent: &BTreeSet<String>,
     covered: &BTreeSet<String>,
     original_names: &[(String, String)],
     files: &mut BTreeMap<String, Artifact>,
 ) -> Vec<Artifact> {
     let mut copies: Vec<Artifact> = Vec::new();
-    for (name, identical) in lenders {
-        if covered.contains(name) {
-            continue;
-        }
-        let Some(mut copy) = files.remove(name).filter(|_| !identical) else {
+    for name in lent.difference(covered) {
+        let Some(mut copy) = files.remove(name) else {
             continue;
         };
         let original = original_names.iter().find(|(renamed, _)| renamed == name);
