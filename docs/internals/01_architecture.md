@@ -30,7 +30,7 @@ An isolate holds at most 128 MB, JavaScript and WebAssembly together. WebAssembl
 - Pass the size of an upload with `stage_sized` when it is known. R2 then gets the bytes while they are produced, so no part waits in memory. S3 needs whole parts and gets smaller ones once memory is tight. An archive member is only unpacked once all its volumes are there, so such an upload never waits for a download.
 - Downloads share an isolate with each other and with the unpacker, so they send R2 each article as it arrives. A download that starts paused or with a limit below 1 MiB/s collects each part first, one at a time, because R2 may give up an upload that nothing reaches for minutes. How long it waits is not documented. If R2 drops an upload, the step reads that part again.
 - The [memory test](../evidence/worker-memory/README.md) searches for the archives that need the most. Run it again after a change to any of these.
-- Three download lanes in the isolate that unpacks can still exceed the limit ([#334](https://github.com/TogetherWeOwn/orvyn/issues/334)).
+- One job runs at a time, but it can unpack two archives at once while its lanes download. Count all of them together, because workerd runs them in one isolate and Cloudflare doesn't say whether it does.
 
 ## Data
 
