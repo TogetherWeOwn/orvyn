@@ -66,8 +66,9 @@ export function connect({ hostname }) {
   const answer = async (line) => {
     if (line.startsWith("AUTHINFO USER ")) {
       user = line.slice(14);
-      await tell("login", { hostname, user });
-      return say("381 more");
+      // The test may answer in the provider's place, or close the connection.
+      const reply = await (await tell("login", { hostname, user })).text();
+      return reply === "close" ? wire.close() : say(reply || "381 more");
     }
     if (line.startsWith("AUTHINFO PASS ")) return say("281 ok");
     if (line.startsWith("BODY ")) {
@@ -123,10 +124,15 @@ function watchedState(ctx) {
   });
 }
 
+/// Keeps evicted objects from being garbage collected. That closes their kept connections
+/// outside any request, and a batch that runs at that moment can then wait forever.
+const providers = [];
+
 export class ProviderConnections extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.provider = new Provider(watchedState(ctx), observed(env, ctx));
+    providers.push(this.provider);
   }
 
   async fetch(request) {
@@ -135,8 +141,12 @@ export class ProviderConnections extends DurableObject {
     if (pathname === "/original" && (await request.clone().text()).includes("<forwarded")) {
       await tell("forwarded", {});
     }
+    const lease = pathname === "/lease" && await request.clone().json();
     const response = await this.provider.fetch(request);
-    if (pathname === "/lease") await tell("leased", {});
+    if (lease) {
+      const answer = await response.clone().text();
+      await tell("leased", { job: lease.job, failure: lease.failure, status: response.status, answer });
+    }
     return response;
   }
 

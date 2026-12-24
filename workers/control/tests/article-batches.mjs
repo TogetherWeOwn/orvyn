@@ -70,11 +70,12 @@ export async function assertArticleBatches(wrangler) {
       durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
       async outboundService(request) {
         const event = new URL(request.url).hostname.split(".")[0];
-        const { hostname, user, id } = await request.json();
+        const detail = await request.json();
+        const { hostname, user, id } = detail;
         if (event === "login") logins.push(`${user}@${hostname}`);
         if (event !== "news") {
-          await on[event]?.(hostname);
-          return new Response(null, { status: 204 });
+          const reply = await on[event]?.(hostname, detail);
+          return typeof reply === "string" ? new Response(reply) : new Response(null, { status: 204 });
         }
         asked.push(`${user}@${hostname} ${id}`);
         await holds.get(id)?.promise;
@@ -377,6 +378,115 @@ export async function assertArticleBatches(wrangler) {
     for (const path of ["lane-renewed-quota", "lane-renewed-cooldown"]) {
       for (const change of ["cleared", "login", "same"]) await gate(path, change, true);
     }
+
+    // A login that the provider refuses while the job changes. The failure is the account's or the
+    // endpoint's, so its cooldown starts even when the job that met it has stopped. In `beside`
+    // the refused login shares its batch with a kept connection that dies, which is where the
+    // batch learns that its job has stopped.
+    const refusals = {
+      auth: { reply: "502 permission denied" },
+      limit: { reply: "502 too many connections" },
+      "limit-unpenalized": { reply: "502 too many connections", policy: { disable_penalties: true } },
+      "auth-unpenalized": { reply: "502 permission denied", policy: { disable_penalties: true }, none: true },
+      outage: { reply: "close", policy: { outage_backoff_seconds: 60 }, endpoint: true },
+      "outage-without-backoff": { reply: "close", none: true },
+    };
+    const refuse = async (path, kind, change) => {
+      const name = `refused-${path}-${kind}-${change}`;
+      const host = `${name}.example.net`;
+      const { reply, policy, none, endpoint } = refusals[kind];
+      const provider = (user) => seal({ servers: [{ ...server(host, user), policy: { reuse_connections: true, ...policy } }] });
+      const [before, after] = [provider("before"), provider("after")];
+      const stale = change === "cleared" || change === "login";
+      const [route, beside] = path.split("-");
+      await run("a", before);
+      await restart(before);
+      if (beside) {
+        await check(`${name}, batch that leaves a connection`, send(route, "a", before, { host, lanes: 1 }),
+          { status: 200, read: 1, asked: [`before@${host}`] });
+      }
+      const changeJob = async () => {
+        if (change === "cleared") await stop("a", stopped["finished and cleaned up"]);
+        else if (change !== "running") await restart(change === "login" ? after : before);
+      };
+      const reports = [];
+      const refusal = Promise.withResolvers();
+      on.leased = (_, lease) => {
+        if (lease.failure) reports.push([lease.status, Number(lease.answer) > 0]);
+      };
+      on.login = async () => {
+        if (!beside) await changeJob();
+        refusal.resolve();
+        return reply;
+      };
+      if (beside) {
+        on.body = async () => {
+          await refusal.promise;
+          await changeJob();
+          return true;
+        };
+      }
+      const ids = beside ? [`<${name}-1>`, `<${name}-2>`] : [`<${name}>`];
+      const { status, read: count } = await send(route, "a", before, { ids, host, lanes: 1 });
+      for (const event of ["leased", "login", "body"]) delete on[event];
+      await check(`${name}, refused batch`, [status, count], beside ? [409, false] : [200, 0]);
+      if (route === "lane") {
+        await check(`${name}, reports and grants`, reports,
+          [stale ? [409, false] : [none ? 200 : 503, none === true]]);
+      }
+
+      // Another job has the same account, then one has the other account.
+      const attempt = async (job, sealed, by) => {
+        await run(job, sealed);
+        const from = logins.length;
+        let answer;
+        await until(async () => (answer = await send(by, job, sealed, { host })).status !== 429, `${name}: the next batch is answered`);
+        return [answer.status, answer.read, logins.slice(from)];
+      };
+      const cooling = [503, false, []];
+      for (const by of none ? ["lane"] : ["original", "lane"]) {
+        await check(`${name}, next batch of the same account, ${by}`, attempt("b", before, by),
+          none ? [200, 1, [`before@${host}`]] : cooling);
+      }
+      // A connection limit that a running job met holds back the whole host, as it always did.
+      await check(`${name}, next batch of another account`, attempt("b", after, "original"),
+        endpoint || (kind.startsWith("limit") && !stale) ? cooling : [200, 1, [`after@${host}`]]);
+      // Unblocking lifts every cooldown but a connection limit, and says when one is left.
+      const unblock = async () => (await providers.get(providers.idFromName(host)).fetch("https://provider.internal/provider", {
+        method: "POST", body: JSON.stringify({ host, port: 563, action: "unblock" }),
+      })).json();
+      if (route === "lane" && !beside && change === "cleared") {
+        await check(`${name}, unblock`, unblock(), { status: true, connection_limit_cooldown: kind.startsWith("limit") });
+        await check(`${name}, next batch after unblocking`, attempt("b", before, "original"),
+          kind.startsWith("limit") ? cooling : [200, 1, [`before@${host}`]]);
+      }
+    };
+    for (const kind of Object.keys(refusals)) {
+      for (const change of ["cleared", "login", "same", "running"]) await refuse("lane", kind, change);
+    }
+    for (const path of ["original-beside", "lane-beside"]) {
+      for (const kind of ["auth", "limit", "outage", "outage-without-backoff"]) {
+        for (const change of ["cleared", "login"]) await refuse(path, kind, change);
+      }
+    }
+    for (const kind of ["auth", "limit", "outage"]) await refuse("original", kind, "running");
+
+    // A lease without a failure is refused for a stopped job, and records nothing.
+    const leaseHost = "lease-stopped.example.net";
+    const leased = seal({ servers: [server(leaseHost, "leased")] });
+    const lease = async () => {
+      const reply = await providers.get(providers.idFromName(leaseHost)).fetch("https://provider.internal/lease", {
+        method: "POST",
+        body: JSON.stringify({ job: "a", server: 0, snapshot: digest(leased), shard: 1, shards: 2, cap: 4, holding: 0 }),
+      });
+      return [reply.status, Number(await reply.text()) > 0];
+    };
+    await run("a", leased);
+    await check("lease of a running job", lease(), [200, true]);
+    await stop("a", stopped["finished and cleaned up"]);
+    await check("lease of a stopped job", lease(), [409, false]);
+    await run("a", leased);
+    await check("lease after a stopped job's", lease(), [200, true]);
 
     // A lane object that still holds its lease queries only its batch's settings, first of all and
     // right before it reads. A lease lasts a second.
