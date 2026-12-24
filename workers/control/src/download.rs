@@ -207,6 +207,7 @@ struct LeaseRequest {
     refused: Option<FailureKind>,
     /// The storage key and length of the failed account's or endpoint's own cooldown. It starts
     /// instead of the failure's when the job is not known to run with the settings that failed.
+    /// The live policy can change the length of an outage's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cooldown: Option<(String, u64)>,
 }
@@ -1435,9 +1436,17 @@ impl ProviderConnections {
         let storage = self.state.storage();
         let Some(snapshot) = snapshot.filter(|_| active || request.cooldown.is_none()) else {
             if let Some((key, length)) = &request.cooldown {
-                storage
-                    .put(key, worker::Date::now().as_millis() + length)
-                    .await?;
+                // The remembered live settings may be old, so they count only after a read.
+                let length = if refusal.is_ok() {
+                    Cooldown::live_length(&current, key, *length)
+                } else {
+                    *length
+                };
+                if length != 0 {
+                    storage
+                        .put(key, worker::Date::now().as_millis() + length)
+                        .await?;
+                }
             }
             return refusal;
         };
@@ -1822,6 +1831,23 @@ impl Cooldown {
             FailureKind::Auth => Some((&self.account, 300_000)),
             FailureKind::Other => (backoff != 0).then_some((&self.endpoint, backoff)),
         }
+    }
+
+    /// How long the reported cooldown `key` lasts with the live policy. Its job's settings may be
+    /// gone, but an outage's key names the endpoint. Other keys, and an endpoint that is no
+    /// longer saved, keep the reported `length`.
+    fn live_length(current: &config::ArticleSettings, key: &str, length: u64) -> u64 {
+        current
+            .servers
+            .iter()
+            .find_map(|server| {
+                let keys = Self::new(server);
+                (keys.endpoint == key).then(|| {
+                    keys.penalty(&server.policy, FailureKind::Other, true)
+                        .map_or(0, |(_, length)| length)
+                })
+            })
+            .unwrap_or(length)
     }
 
     async fn record(
