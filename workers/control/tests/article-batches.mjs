@@ -319,16 +319,27 @@ export async function assertArticleBatches(wrangler) {
       }
     }
 
-    // A lane object that still holds its lease asks only for the job. Leases last a second, so
-    // some of these batches renew theirs.
-    await run("a", first);
-    const queries = [];
-    for (let i = 0; i < 5; i += 1) {
+    // A lane object that still holds its lease asks only for the job. A lease lasts a second.
+    // The provider is this check's own: an object that had sockets and was evicted while idle
+    // refuses batches for a second when it starts again.
+    const warmHost = "warm-lane.example.net";
+    const warmLane = seal({ servers: [server(warmHost, "warm")] });
+    await run("a", warmLane);
+    let leases = 0;
+    on.leased = () => { leases += 1; };
+    const lane = () => send("lane", "a", warmLane, { host: warmHost });
+    const warmed = { status: 200, read: 1, asked: [`warm@${warmHost}`] };
+    await check("lane, first batch", lane(), warmed);
+    await until(async () => {
       await used();
-      await check("lane, warm batch", send("lane", "a", first), served("first"));
-      queries.push((await used()).queries);
-    }
-    await check("lane, settings queries of a batch with a held lease", Math.min(...queries), 1);
+      leases = 0;
+      await check("lane, warm batch", lane(), warmed);
+      const { queries, decrypts } = await used();
+      // A renewed lease adds the original object's query and the check after the wait.
+      await check(`lane, settings queries and decrypts with ${leases} new leases`, [queries, decrypts], [1 + 2 * leases, 0]);
+      return !leases;
+    }, "a warm batch uses the lease of the one before it");
+    delete on.leased;
 
     assert.deepEqual(wrong, [], `article batches\n${wrong.join("\n")}`);
     process.stdout.write(`Article batches follow their job: ${sent} batches, ${asked.length} articles read\n`);
