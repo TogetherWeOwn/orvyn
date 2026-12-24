@@ -68,6 +68,8 @@ const SETTLE_MS: u64 = 1_000;
 /// `SOCKETS_OPEN` while an object may have sockets.
 const LEDGER: &str = "leases";
 const SOCKETS_OPEN: u64 = 1 << 32;
+/// Storage key of the cooldown after a connection limit, which holds back every account.
+const RETRY_AFTER: &str = "retry_after";
 const CONTROL_REFRESH_MS: u64 = 5_000;
 const RATE_SAMPLE_MS: u64 = 3_000;
 const STATS_FLUSH_MS: u64 = 15_000;
@@ -197,6 +199,10 @@ struct LeaseRequest {
     holding: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
+    /// The storage key and length of the cooldown to start if the job has stopped, when the
+    /// original object can no longer read the settings the failure belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldown: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -967,7 +973,11 @@ impl ProviderConnections {
                         );
                         if settings.await?.is_none() {
                             stopped.set(true);
-                            return Ok(first);
+                            // A dead kept connection is no failure of the provider.
+                            return Ok(ReadBatch {
+                                failure: None,
+                                ..first
+                            });
                         }
                         read_articles(server, ids, batch.stat, limit, charged, None, keep).await
                     } else {
@@ -1009,9 +1019,6 @@ impl ProviderConnections {
             return Response::error("Provider sessions were disconnected", 409);
         };
         let results = result?;
-        if stopped.get() {
-            return job_stopped();
-        }
         self.record_connection_peak(&batch, cap, limit.peak().max(reused_peak.get()));
         if results
             .iter()
@@ -1045,17 +1052,26 @@ impl ProviderConnections {
             }
         }
         if batch.shard == 0 {
-            keys.record(&storage, &live.policy, failure.as_ref())
+            let failure = failure.as_ref().map(FailureKind::from);
+            keys.record(&storage, &live.policy, failure, stopped.get())
                 .await?;
         } else if let Some(failure) = &failure {
             // The original object owns the cooldowns. It records the failure and the next
             // lease tells every object about it.
             let reply = self
-                .ask_lease(&batch, server, cap_connections, Some(failure.into()))
+                .ask_lease(
+                    &batch,
+                    server,
+                    cap_connections,
+                    Some((failure.into(), &live.policy)),
+                )
                 .await;
-            if !matches!(reply, Ok(_) | Err(429 | 503)) {
+            if !matches!(reply, Ok(_) | Err(409 | 429 | 503)) {
                 observability::note("provider_failure_report_lost");
             }
+        }
+        if stopped.get() {
+            return job_stopped();
         }
         if !idle.is_empty() {
             let mut scheduled = self.idle_alarm.lock().await;
@@ -1309,13 +1325,18 @@ impl ProviderConnections {
         batch: &Batch,
         server: &config::Server,
         cap: u8,
-        failure: Option<FailureKind>,
+        failure: Option<(FailureKind, &config::ProviderPolicy)>,
     ) -> std::result::Result<(), u16> {
         // A later answer replaces the lease, so it must not overtake one still on its way.
         let _asking = self.asking.lock().await;
         // Until the answer is here this object opens no more sockets than it reports.
         let holding = self.holding() as u16;
         self.held.set((holding, 0));
+        let cooldown = failure.and_then(|(failure, policy)| {
+            let keys = Cooldown::new(server);
+            let (key, length) = keys.penalty(policy, failure, true)?;
+            Some((key.to_owned(), length))
+        });
         let request = LeaseRequest {
             job: batch.job.clone(),
             server: batch.server,
@@ -1324,7 +1345,8 @@ impl ProviderConnections {
             shards: batch.shards,
             cap,
             holding,
-            failure,
+            failure: failure.map(|(failure, _)| failure),
+            cooldown,
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
         // A call that fails met an original object that was restarting.
@@ -1362,16 +1384,21 @@ impl ProviderConnections {
         let db = Db::new(&self.env)?;
         let settings =
             config::ArticleSettings::for_batch(&self.env, &db, &request.job, &mut request.snapshot);
+        let storage = self.state.storage();
         let Some((snapshot, current)) = settings.await? else {
+            if let Some((key, length)) = &request.cooldown {
+                storage
+                    .put(key, worker::Date::now().as_millis() + length)
+                    .await?;
+            }
             return job_stopped();
         };
         let server =
             provider(&snapshot, request.server)?.with_proxy(current.outbound_proxy.as_ref());
         let server = server.as_ref();
         let live = current.saved_server(server).unwrap_or(server);
-        let storage = self.state.storage();
         let keys = Cooldown::new(server);
-        keys.record_kind(&storage, &live.policy, request.failure)
+        keys.record(&storage, &live.policy, request.failure, false)
             .await?;
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
@@ -1497,10 +1524,8 @@ impl ProviderConnections {
                 storage
                     .delete_multiple(vec![keys.manual, keys.endpoint, keys.account])
                     .await?;
-                let connection_limit_cooldown = storage
-                    .get::<u64>("retry_after")
-                    .await?
-                    .is_some_and(|until| now < until);
+                let limits = vec![RETRY_AFTER, keys.limit.as_str()];
+                let connection_limit_cooldown = Cooldown::any(&storage, limits, now).await?;
                 self.forward(server, raw).await;
                 Response::from_json(
                     &serde_json::json!({"status": true, "connection_limit_cooldown": connection_limit_cooldown}),
@@ -1627,7 +1652,8 @@ impl ProviderConnections {
                                 ConnectError::Nntp(reason) => reason,
                                 _ => NntpError::Closed,
                             };
-                            keys.record(&storage, &server.policy, Some(&reason)).await?;
+                            keys.record(&storage, &server.policy, Some((&reason).into()), false)
+                                .await?;
                             observability::deployed_failure(&self.env, 502, class);
                             failure(message, 502)
                         }
@@ -1664,6 +1690,9 @@ impl ProviderConnections {
 
 struct Cooldown {
     account: String,
+    /// The connection limit of a job that stopped. Its account may have been replaced by one
+    /// that has connections left, so this holds back only the account that met the limit.
+    limit: String,
     endpoint: String,
     manual: String,
 }
@@ -1693,11 +1722,10 @@ impl provider_gate::Reads for StoredReads<'_> {
 impl Cooldown {
     fn new(server: &config::Server) -> Self {
         let endpoint = format!("{}:{}", server.host_key(), server.port);
+        let account = crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()));
         Self {
-            account: format!(
-                "account:{}",
-                crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()))
-            ),
+            account: format!("account:{account}"),
+            limit: format!("limit:{account}"),
             endpoint: format!("endpoint:{endpoint}"),
             manual: format!("manual:{endpoint}"),
         }
@@ -1709,10 +1737,14 @@ impl Cooldown {
         policy: &config::ProviderPolicy,
         now: u64,
     ) -> Result<bool> {
-        let mut keys = vec!["retry_after", self.manual.as_str()];
+        let mut keys = vec![RETRY_AFTER, &self.limit, &self.manual];
         if !policy.disable_penalties {
             keys.extend([self.account.as_str(), self.endpoint.as_str()]);
         }
+        Self::any(storage, keys, now).await
+    }
+
+    async fn any(storage: &worker::Storage, keys: Vec<&str>, now: u64) -> Result<bool> {
         let values = storage.get_multiple(keys.clone()).await?;
         for key in keys {
             let value = values.get(&key.into());
@@ -1723,37 +1755,36 @@ impl Cooldown {
         Ok(false)
     }
 
+    /// The storage key and length of the cooldown that a failure starts.
+    fn penalty(
+        &self,
+        policy: &config::ProviderPolicy,
+        failure: FailureKind,
+        stopped: bool,
+    ) -> Option<(&str, u64)> {
+        let backoff = u64::from(policy.outage_backoff_seconds) * 1000;
+        match failure {
+            FailureKind::Limit if stopped => Some((&self.limit, 60_000)),
+            FailureKind::Limit => Some((RETRY_AFTER, 60_000)),
+            _ if policy.disable_penalties => None,
+            FailureKind::Auth => Some((&self.account, 300_000)),
+            FailureKind::Other => (backoff != 0).then_some((&self.endpoint, backoff)),
+        }
+    }
+
     async fn record(
         &self,
         storage: &worker::Storage,
         policy: &config::ProviderPolicy,
-        failure: Option<&NntpError>,
-    ) -> Result<()> {
-        self.record_kind(storage, policy, failure.map(FailureKind::from))
-            .await
-    }
-
-    async fn record_kind(
-        &self,
-        storage: &worker::Storage,
-        policy: &config::ProviderPolicy,
         failure: Option<FailureKind>,
+        stopped: bool,
     ) -> Result<()> {
-        let now = worker::Date::now().as_millis();
-        match failure {
-            Some(FailureKind::Limit) => storage.put("retry_after", now + 60_000).await?,
-            Some(FailureKind::Auth) if !policy.disable_penalties => {
-                storage.put(&self.account, now + 300_000).await?
-            }
-            Some(_) if !policy.disable_penalties && policy.outage_backoff_seconds != 0 => {
-                storage
-                    .put(
-                        &self.endpoint,
-                        now + u64::from(policy.outage_backoff_seconds) * 1000,
-                    )
-                    .await?
-            }
-            _ => {}
+        if let Some((key, length)) =
+            failure.and_then(|failure| self.penalty(policy, failure, stopped))
+        {
+            storage
+                .put(key, worker::Date::now().as_millis() + length)
+                .await?;
         }
         Ok(())
     }
