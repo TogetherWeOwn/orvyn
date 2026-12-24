@@ -24,6 +24,16 @@ Cloudflare may run several Durable Objects of one class in the same isolate, whe
 - Grouped lanes read through several provider objects, which borrow connections from the provider's original object. Every object reads a part of every batch: one that served a single lane would leave its connections idle whenever that lane has nothing to read. A version without these loans cannot count them, so nothing may read through it until every lane object has closed its sockets. `provider_batch` in `download.rs` does this for every batch.
 - A wake-up from one object runs the waiting code inside that object, where the other object's requests never finish. Wait for shared state on the object's own timer.
 
+## Memory
+
+An isolate holds at most 128 MB, JavaScript and WebAssembly together. WebAssembly memory never shrinks, so what one archive needed is gone for every archive after it.
+
+- [`heap.rs`](../../crates/unpack/src/heap.rs) keeps the large buffers of the archive module in one region of 68 MiB. Decoder windows fill it from the start and storage parts from the end. Use `passing_buffer` for a large buffer that is gone before a decoder runs.
+- A buffer in a request, a response or a storage call counts until that call ends. Read a large object in pieces, as `load_tail` does in [`rar5.rs`](../../workers/control/src/pipeline/rar5.rs), and ask `range_limit` in [`isolate.rs`](../../crates/storage/src/isolate.rs) how much to read at once.
+- Pass the size of an upload with `stage_sized` when it is known. Uploads then switch to smaller parts once memory is tight.
+- The [memory test](../evidence/worker-memory/README.md) searches for the archives that need the most. Run it again after a change to any of these.
+- Three download lanes in the isolate that unpacks can still exceed the limit ([#334](https://github.com/TogetherWeOwn/orvyn/issues/334)).
+
 ## Data
 
 - D1 is the only SQL database, one per environment, shared by control and articles.

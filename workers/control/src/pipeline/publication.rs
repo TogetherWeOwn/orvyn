@@ -376,11 +376,11 @@ impl Pipeline {
                 return Err(error("invalid publication path"));
             }
 
-            let mut used = BTreeSet::new();
+            let mut prior = BTreeSet::new();
             let mut metadata_bytes = 0;
             for scope in completed {
                 let manifest: DestinationManifest = context.read_checkpoint(scope).await?;
-                used.extend(manifest.names);
+                prior.extend(manifest.names);
                 metadata_bytes += manifest.metadata_bytes;
             }
             let prior_bytes = metadata_bytes;
@@ -406,6 +406,7 @@ impl Pipeline {
             };
             let volumes = context.open_archive(archive).await?;
             let volumes = volumes.iter().collect::<Vec<_>>();
+            let mut names = BTreeSet::new();
             let mut claim = |path: &str| {
                 let (folder, leaf) = path.rsplit_once('/').unwrap_or(("", path));
                 let (stem, extension) = output::stem_ext(leaf);
@@ -420,16 +421,16 @@ impl Pipeline {
                     ));
                 }
                 let canonical = name.to_lowercase();
-                if !used.insert(canonical.clone()) {
+                if prior.contains(&canonical) || !names.insert(canonical) {
                     return Err(nzb_unpack::Error::Invalid("output filenames collide"));
                 }
                 metadata_bytes += "unpacked/".len() + 2 * path.len();
-                if used.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
+                if prior.len() + names.len() > MAX_OUTPUTS || metadata_bytes > MAX_MANIFEST {
                     return Err(nzb_unpack::Error::Invalid(
                         "output exceeds the publication metadata limit",
                     ));
                 }
-                Ok((format!("{root}/{name}"), canonical))
+                Ok(format!("{root}/{name}"))
             };
             let stored = match (&destination, archive.format.as_str()) {
                 (Destination::R2(_), "zip") => nzb_unpack::stored_zip(
@@ -448,11 +449,8 @@ impl Pipeline {
                 let executor =
                     ServiceExecutor(context.env.service("PAR2")?, crate::meter::service_call);
                 let mut outputs = Vec::with_capacity(layout.members.len());
-                let mut entries = Vec::with_capacity(layout.members.len());
                 let claimed = layout.members.iter().try_for_each(|member| {
-                    let (key, canonical) = claim(&member.path)?;
-                    outputs.push((member, key));
-                    entries.push((member.path.clone(), canonical));
+                    outputs.push((member, claim(&member.path)?));
                     Ok::<_, nzb_unpack::Error>(())
                 });
                 let composer = super::compose::Composer::from_env(context.env);
@@ -493,22 +491,22 @@ impl Pipeline {
                                     super::stored::Reads::Legacy,
                                 )
                                 .await
-                                .map(|()| entries)
                             }
-                            result => result.map(|_| entries),
+                            result => result.map(drop),
                         }
                     }
-                    (Ok(()), None) => super::stored::publish(
-                        bucket,
-                        &executor,
-                        layout,
-                        &outputs,
-                        &context.cancel,
-                        &final_journal,
-                        super::stored::Reads::for_job(job_bytes, context.env, context.id)?,
-                    )
-                    .await
-                    .map(|()| entries),
+                    (Ok(()), None) => {
+                        super::stored::publish(
+                            bucket,
+                            &executor,
+                            layout,
+                            &outputs,
+                            &context.cancel,
+                            &final_journal,
+                            super::stored::Reads::for_job(job_bytes, context.env, context.id)?,
+                        )
+                        .await
+                    }
                     (Err(error), _) => Err(error),
                 }
             } else {
@@ -523,34 +521,35 @@ impl Pipeline {
                     &context.cancel,
                     Some(&*dictionaries),
                     async |path: &str, size, bytes| {
-                        let (key, canonical) = claim(path)?;
+                        let key = claim(path)?;
                         destination
                             .upload(&key, bytes, size, &context.cancel, &final_journal)
                             .await?;
                         crate::meter::output(size);
-                        Ok(canonical)
+                        Ok(())
                     },
                 )
                 .await
+                .map(drop)
             };
             if let Some(pool) = pool {
                 pool.close().await;
             }
-            let entries = result.map_err(|err| {
+            result.map_err(|err| {
                 if err.is_password_error() {
                     error("No supplied archive password worked")
                 } else {
                     error(err.to_string())
                 }
             })?;
-            if entries.is_empty() {
+            if names.is_empty() {
                 return Err(error("empty archive output manifest"));
             }
             context
                 .write_checkpoint(
                     scope,
                     &DestinationManifest {
-                        names: entries.into_iter().map(|(_, name)| name).collect(),
+                        names: names.into_iter().collect(),
                         metadata_bytes: metadata_bytes - prior_bytes,
                     },
                 )

@@ -156,6 +156,7 @@ pub(crate) fn add_decoder_paged<I: Read>(
                     actaul_kb: mem_size,
                 });
             }
+            let dict_size = reachable_dictionary(dict_size, uncompressed_len);
             let mut lz =
                 LzmaReader::new_with_props(input, uncompressed_len, props, dict_size, None)
                     .map_err(|e| Error::bad_password(e, !password.is_empty()))?;
@@ -181,6 +182,7 @@ pub(crate) fn add_decoder_paged<I: Read>(
                 });
             }
 
+            let dic_size = reachable_dictionary(dic_size, uncompressed_len);
             let lz = if threads < 2 || window.is_some() {
                 let mut reader = Lzma2Reader::new(input, dic_size, None);
                 if let Some((threshold, factory)) = window {
@@ -356,6 +358,26 @@ fn get_ppmd_order_memory_size(coder: &Coder, max_mem_limit_kb: usize) -> Result<
     }
 
     Ok((order, memory_size))
+}
+
+/// The memory [`add_decoder`] checks against its limit.
+pub(crate) fn decoder_memory_kb(coder: &Coder) -> Result<usize, Error> {
+    Ok(match coder.encoder_method_id() {
+        EncoderMethod::ID_LZMA => {
+            lzma_get_memory_usage_by_props(get_lzma_dic_size(coder)?, coder.properties[0])? as usize
+        }
+        EncoderMethod::ID_LZMA2 => lzma2_get_memory_usage(get_lzma2_dic_size(coder)?) as usize,
+        #[cfg(feature = "ppmd")]
+        EncoderMethod::ID_PPMD => {
+            get_ppmd_order_memory_size(coder, usize::MAX)?.1 as usize / 1024
+        }
+        _ => 0,
+    })
+}
+
+/// No match reaches further back than the coder's whole output.
+fn reachable_dictionary(declared: u32, uncompressed_len: u64) -> u32 {
+    u32::try_from(uncompressed_len).map_or(declared, |len| declared.min(len))
 }
 
 fn get_lzma2_dic_size(coder: &Coder) -> Result<u32, Error> {

@@ -78,6 +78,20 @@ pub(super) struct MemberEntry {
     pub(super) segments: Vec<DataSegment>,
 }
 
+impl MemberEntry {
+    /// `header` without raw name bytes that only repeat the name, because an
+    /// archive of many long paths would hold each of them twice.
+    pub(super) fn compact(mut header: FileHeader) -> FileHeader {
+        header.name_raw = header.name_raw.filter(|raw| raw != header.name.as_bytes());
+        header
+    }
+
+    pub(super) fn name_raw(&self) -> Option<Vec<u8>> {
+        let header = &self.file_header;
+        header.name_raw.clone().or_else(|| Some(header.name.clone().into_bytes()))
+    }
+}
+
 /// Internal entry tracking a RAR5 service header and its subdata.
 #[derive(Debug, Clone)]
 pub(super) struct ServiceEntry {
@@ -677,7 +691,7 @@ impl RarArchive {
                     entry.file_header.host_os,
                     &entry.file_header.name,
                 ),
-                name_raw: entry.file_header.name_raw.clone(),
+                name_raw: entry.name_raw(),
                 unpacked_size: entry.file_header.unpacked_size,
                 is_directory: entry.file_header.is_directory,
                 volumes: VolumeSpan {
@@ -855,7 +869,7 @@ impl RarArchive {
         MemberInfo {
             name: member_name,
             raw_name: fh.name.clone(),
-            raw_name_bytes: fh.name_raw.clone(),
+            raw_name_bytes: entry.name_raw(),
             unpacked_size: fh.unpacked_size,
             compressed_size: total_compressed,
             is_directory: fh.is_directory,

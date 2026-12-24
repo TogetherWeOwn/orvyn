@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::stream;
-use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES};
+use nzb_storage::{range_limit, RangeStore, StagedScopes, StorageError};
 
 use super::{archive_volume, storage_error, Artifact, Pipeline};
 use crate::error;
@@ -95,7 +95,7 @@ impl Pipeline {
                         let Some(input) = inputs.get(index) else {
                             return Ok(None);
                         };
-                        let length = (input.bytes() - offset).min(MAX_RANGE_BYTES as u64) as usize;
+                        let length = (input.bytes() - offset).min(range_limit() as u64) as usize;
                         let bytes = context
                             .store
                             .read_staged(input.key(), input.etag(), offset, length)
@@ -121,7 +121,11 @@ impl Pipeline {
                     }
                 });
                 let key = format!("part-group-{}", joined.len());
-                let artifact = stage.stage(&key, data).await.map_err(storage_error)?;
+                let bytes = inputs.iter().map(|input| input.bytes()).sum();
+                let artifact = stage
+                    .stage_sized(&key, Some(bytes), data)
+                    .await
+                    .map_err(storage_error)?;
                 crate::meter::processed(artifact.bytes());
                 joined.push(Artifact::staged(&scope, key, name, &artifact));
             }

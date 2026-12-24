@@ -14,6 +14,7 @@ use futures_executor::block_on;
 use futures_util::{stream, StreamExt};
 
 use super::*;
+use crate::multipart::TransferWindow;
 use crate::s3::{
     AddressingStyle, Credentials, Method, S3Config, S3Http, S3Reply, S3Request, S3Store,
 };
@@ -1115,7 +1116,7 @@ fn borrowing_stores_get_reused_part_buffers_back() {
             stream::iter(chunks),
             Some(280),
             &cancel,
-            crate::multipart::TransferWindow {
+            TransferWindow {
                 part_size: SIZE,
                 buffers: 2,
             },
@@ -1137,5 +1138,34 @@ fn borrowing_stores_get_reused_part_buffers_back() {
             Call::Part(4, SIZE),
             Call::Part(5, 24),
         ]
+    );
+}
+
+#[test]
+fn transfers_shrink_to_the_room_that_is_left() {
+    const MIB: usize = 1024 * 1024;
+    let pair = TransferWindow {
+        part_size: 16 * MIB,
+        buffers: 2,
+    };
+    let four = TransferWindow {
+        part_size: 8 * MIB,
+        buffers: 4,
+    };
+    let fitted = |window: TransferWindow, bytes, room: usize| {
+        let window = window.fitted(bytes, |needed| needed <= room * MIB);
+        (window.part_size / MIB, window.buffers)
+    };
+    let known = Some(1 << 30);
+    assert_eq!(fitted(pair, known, 48), (16, 2));
+    assert_eq!(fitted(pair, known, 47), (16, 1));
+    assert_eq!(fitted(pair, known, 31), (8, 1));
+    assert_eq!(fitted(four, known, 33), (8, 3));
+    assert_eq!(fitted(four, known, 0), (8, 1));
+    // 10,000 parts of 8 MiB hold 84 GB.
+    assert_eq!(fitted(TransferWindow::SERIAL, None, 0), (16, 1));
+    assert_eq!(
+        fitted(TransferWindow::SERIAL, Some(90_000_000_000), 0),
+        (16, 1)
     );
 }

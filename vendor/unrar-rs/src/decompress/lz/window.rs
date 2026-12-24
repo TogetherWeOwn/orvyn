@@ -276,9 +276,7 @@ impl WindowStorage {
     /// Bytes for a `len`-byte window: the heap up to `source.max_owned`, the
     /// source's allocator above it.
     fn try_for(len: usize, source: &WindowSource) -> RarResult<Self> {
-        if let Some(allocator) = source.allocator.as_deref()
-            && len as u64 > source.max_owned
-        {
+        if let Some(allocator) = Self::lender(len, source) {
             if len as u64 > source.max_allocated {
                 return Err(RarError::DictionaryTooLarge {
                     size: len as u64,
@@ -288,6 +286,13 @@ impl WindowStorage {
             return Self::try_from_allocator(len, allocator);
         }
         Self::try_contiguous(len).map_err(|_| RarError::AllocationFailed { bytes: len as u64 })
+    }
+
+    fn lender(len: usize, source: &WindowSource) -> Option<&dyn WindowAllocator> {
+        source
+            .allocator
+            .as_deref()
+            .filter(|_| len as u64 > source.max_owned)
     }
 
     fn paged(&self) -> Option<std::sync::MutexGuard<'_, nzb_window::PagedWindow>> {
@@ -660,8 +665,15 @@ impl Window {
         }
 
         if dict_size > self.buf.len() {
-            // The old storage, caller memory included, is dropped once the new
-            // one is in place.
+            if WindowStorage::lender(dict_size, &self.source).is_none() {
+                // The heap never holds two windows. A one-byte window stands in
+                // for the old one if the new one can't be had.
+                self.buf = WindowStorage::try_contiguous(1)
+                    .map_err(|_| RarError::AllocationFailed { bytes: 1 })?;
+                self.dict_size = 1;
+                self.pos = 0;
+            }
+            // Memory a caller lent is dropped once the new storage is in place.
             self.buf = WindowStorage::try_for(dict_size, &self.source)?;
         }
 

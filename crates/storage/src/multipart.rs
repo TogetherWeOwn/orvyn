@@ -10,7 +10,7 @@ use futures_util::{
     StreamExt,
 };
 
-use crate::{CancellationToken, Result, StorageError};
+use crate::{fits_in_isolate, CancellationToken, Result, StorageError};
 
 /// All parts except the final remainder have the same size, as R2 requires.
 pub const PART_SIZE: usize = 16 * 1024 * 1024;
@@ -27,6 +27,22 @@ impl TransferWindow {
         part_size: PART_SIZE,
         buffers: 1,
     };
+
+    /// Sends fewer parts at once, and then smaller ones, until those on their way fit next to the one that is
+    /// being filled. The part limit rules out smaller parts for `bytes` that are unknown or too many.
+    pub fn fitted(mut self, bytes: Option<u64>, fits: impl Fn(usize) -> bool) -> Self {
+        const SMALLEST_PART: usize = PART_SIZE / 2;
+        while self.buffers > 1 && !fits((self.buffers + 1) * self.part_size) {
+            self.buffers -= 1;
+        }
+        if self.part_size > SMALLEST_PART
+            && !fits(2 * self.part_size)
+            && bytes.is_some_and(|bytes| bytes <= SMALLEST_PART as u64 * MAX_PARTS as u64)
+        {
+            self.part_size = SMALLEST_PART;
+        }
+        self
+    }
 }
 
 pub type ByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Vec<u8>>> + 'a>>;
@@ -92,6 +108,7 @@ pub(crate) async fn transfer(
     cancel: &CancellationToken,
     window: TransferWindow,
 ) -> Result<(u64, Option<String>)> {
+    let window = window.fitted(expected_bytes, fits_in_isolate);
     let mut input = pin!(input);
     let mut uploads = FuturesUnordered::new();
     let mut available = Vec::new();

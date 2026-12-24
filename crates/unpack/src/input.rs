@@ -3,11 +3,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use nzb_storage::part_range;
+use nzb_storage::{fits_in_isolate, part_range, PART_SIZE};
 
 use crate::{
     bridge::{Bridge, Event, ReadRange},
-    Error, Result,
+    heap, Error, Result,
 };
 
 pub(crate) const CATALOG_RANGE_BYTES: u64 = 64 * 1024;
@@ -152,7 +152,7 @@ impl Cache {
                 return Ok((position - offset) as usize);
             }
             (offset, length)
-        } else if self.packed {
+        } else if self.packed || !fits_in_isolate(2 * PART_SIZE) {
             packed_range(position, volume_size)
         } else {
             part_range(position, volume_size)
@@ -269,7 +269,9 @@ impl Reader {
         })
     }
 
-    pub(crate) fn set_packed_reads(&self) -> io::Result<()> {
+    /// The decoder keeps up to `window` bytes in one buffer.
+    pub(crate) fn set_packed_reads(&self, window: u64) -> io::Result<()> {
+        heap::make_room(window);
         self.input
             .cache
             .lock()
