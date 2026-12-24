@@ -32,14 +32,14 @@ cache_root="${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/workflow-lint"
 
 resolve_actionlint() {
   if [[ -z "${GITHUB_ACTIONS:-}" ]] && command -v actionlint >/dev/null 2>&1; then
-    if [[ "$(actionlint -version 2>/dev/null | head -n1)" == "$ACTIONLINT_VERSION" ]]; then
+    if [[ "$(actionlint -version 2>/dev/null | awk 'NR==1')" == "$ACTIONLINT_VERSION" ]]; then
       command -v actionlint
       return 0
     fi
   fi
   local dir="$cache_root/actionlint-$ACTIONLINT_VERSION"
   local bin="$dir/actionlint"
-  if [[ -x "$bin" ]] && [[ "$("$bin" -version 2>/dev/null | head -n1)" == "$ACTIONLINT_VERSION" ]]; then
+  if [[ -x "$bin" ]] && [[ "$("$bin" -version 2>/dev/null | awk 'NR==1')" == "$ACTIONLINT_VERSION" ]]; then
     printf '%s\n' "$bin"
     return 0
   fi
@@ -117,6 +117,7 @@ is_reusable_workflow() {
   git cat-file -p "$ref:$file" | awk '
     BEGIN { found = 0; in_block = 0; block_indent = -1 }
     {
+      if (found) next
       sub(/\r$/, "")
       if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
       match($0, /^[ \t]*/)
@@ -140,7 +141,7 @@ is_reusable_workflow() {
       }
       if (line ~ /(^|[^A-Za-z0-9_-])workflow_call([^A-Za-z0-9_-]|$)/) {
         found = 1
-        exit 0
+        next
       }
     }
     END { exit(found ? 0 : 1) }
@@ -189,6 +190,114 @@ check_local_action_refs() {
     for f in "$@"; do
       [[ -f "$workdir/$f" ]] || continue
       awk -v fname="$f" '
+        function strip_comment(s, i, n, ch, prev, in_dq, in_sq) {
+          n = length(s); in_dq = 0; in_sq = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(s, i, 1)
+            if (in_dq) {
+              if (ch == "\\" && i < n) { i++; continue }
+              if (ch == "\"") in_dq = 0
+              continue
+            }
+            if (in_sq) {
+              if (ch == "\047") {
+                if (i < n && substr(s, i + 1, 1) == "\047") { i++; continue }
+                in_sq = 0
+              }
+              continue
+            }
+            if (ch == "\"") { in_dq = 1; continue }
+            if (ch == "\047") { in_sq = 1; continue }
+            if (ch == "#" && i > 1) {
+              prev = substr(s, i - 1, 1)
+              if (prev == " " || prev == "\t") return substr(s, 1, i - 1)
+            }
+          }
+          return s
+        }
+        function strip_quotes(s, c1, c2) {
+          sub(/^[ \t]+/, "", s)
+          sub(/[ \t]+$/, "", s)
+          if (length(s) >= 2) {
+            c1 = substr(s, 1, 1)
+            c2 = substr(s, length(s), 1)
+            if ((c1 == "\"" && c2 == "\"") || (c1 == "\047" && c2 == "\047")) {
+              return substr(s, 2, length(s) - 2)
+            }
+          }
+          return s
+        }
+        function emit_if_local(v) {
+          v = strip_quotes(v)
+          if (v ~ /^([.]\/|[$]\/)/ && index(v, "${{") == 0) {
+            printf "%s\t%d\t%s\n", fname, FNR, v
+          }
+        }
+        function find_key_colon(e, i, n, ch, in_dq, in_sq) {
+          n = length(e); in_dq = 0; in_sq = 0
+          for (i = 1; i <= n; i++) {
+            ch = substr(e, i, 1)
+            if (in_dq) {
+              if (ch == "\\" && i < n) { i++; continue }
+              if (ch == "\"") in_dq = 0
+              continue
+            }
+            if (in_sq) {
+              if (ch == "\047") {
+                if (i < n && substr(e, i + 1, 1) == "\047") { i++; continue }
+                in_sq = 0
+              }
+              continue
+            }
+            if (ch == "\"") { in_dq = 1; continue }
+            if (ch == "\047") { in_sq = 1; continue }
+            if (ch == ":") return i
+          }
+          return 0
+        }
+        function scan_flow_map(s, i, n, ch, in_dq, in_sq, depth, start, entry, ci, key, val) {
+          sub(/^[ \t]*(-[ \t]+)?[{]/, "", s)
+          sub(/[}][ \t]*$/, "", s)
+          n = length(s)
+          in_dq = 0; in_sq = 0; depth = 0; start = 1
+          for (i = 1; i <= n + 1; i++) {
+            ch = (i <= n) ? substr(s, i, 1) : ","
+            if (in_dq) {
+              if (ch == "\\" && i < n) { i++; continue }
+              if (ch == "\"") in_dq = 0
+              continue
+            }
+            if (in_sq) {
+              if (ch == "\047") {
+                if (i < n && substr(s, i + 1, 1) == "\047") { i++; continue }
+                in_sq = 0
+              }
+              continue
+            }
+            if (ch == "\"") { in_dq = 1; continue }
+            if (ch == "\047") { in_sq = 1; continue }
+            if (ch == "{" || ch == "[") { depth++; continue }
+            if (ch == "}" || ch == "]") { if (depth > 0) depth--; continue }
+            if (ch == "," && depth == 0) {
+              entry = substr(s, start, i - start)
+              start = i + 1
+              ci = find_key_colon(entry)
+              if (ci > 0) {
+                key = substr(entry, 1, ci - 1)
+                sub(/^[ \t]+/, "", key)
+                sub(/[ \t]+$/, "", key)
+                val = substr(entry, ci + 1)
+                sub(/^[ \t]+/, "", val)
+                sub(/[ \t]+$/, "", val)
+                if (key == "uses" || key == "\"uses\"" || key == "\047uses\047") {
+                  emit_if_local(val)
+                } else if (val ~ /^[{].*[}]$/) {
+                  scan_flow_map(val)
+                }
+              }
+            }
+          }
+        }
         BEGIN { in_block = 0; block_indent = -1 }
         {
           sub(/\r$/, "")
@@ -200,8 +309,7 @@ check_local_action_refs() {
             in_block = 0
             block_indent = -1
           }
-          line = $0
-          sub(/[ \t]+#.*$/, "", line)
+          line = strip_comment($0)
           if (line ~ /:[ \t]*[|>][0-9+-]*[ \t]*$/) {
             in_block = 1
             if (line ~ /^[ \t]*-[ \t]+/) {
@@ -212,23 +320,12 @@ check_local_action_refs() {
             }
             next
           }
-          val = ""
-          if (line ~ /^[ \t]*(-[ \t]+)?uses[ \t]*:[ \t]*/) {
+          if (line ~ /^[ \t]*(-[ \t]+)?(uses|"uses"|\047uses\047)[ \t]*:[ \t]*/) {
             val = line
-            sub(/^[ \t]*(-[ \t]+)?uses[ \t]*:[ \t]*/, "", val)
-          } else if (line ~ /^[ \t]*(-[ \t]+)?\{/ && line ~ /[{, \t]uses[ \t]*:[ \t]*/) {
-            val = line
-            sub(/^.*[{, \t]uses[ \t]*:[ \t]*/, "", val)
-            sub(/[ \t]*[,}].*$/, "", val)
-          }
-          if (val == "") next
-          sub(/[ \t]+$/, "", val)
-          if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
-              (substr(val, 1, 1) == "\047" && substr(val, length(val), 1) == "\047")) {
-            val = substr(val, 2, length(val) - 2)
-          }
-          if (val ~ /^([.]\/|[$]\/)/ && index(val, "${{") == 0) {
-            printf "%s\t%d\t%s\n", fname, FNR, val
+            sub(/^[ \t]*(-[ \t]+)?(uses|"uses"|\047uses\047)[ \t]*:[ \t]*/, "", val)
+            emit_if_local(val)
+          } else if (line ~ /^[ \t]*(-[ \t]+)?[{]/) {
+            scan_flow_map(line)
           }
         }
       ' "$workdir/$f"
@@ -238,16 +335,28 @@ check_local_action_refs() {
 }
 
 collect_all_ref_files() {
-  local workdir="$1" f
+  local workdir="$1" ref_tree="$2" f
   shopt -s nullglob
   for f in "$workdir"/.github/workflows/*.yml "$workdir"/.github/workflows/*.yaml; do
     printf '%s\0' "${f#"$workdir"/}"
   done
   shopt -u nullglob
-  if [[ -d "$workdir/.github/actions" ]]; then
+  if [[ -n "$ref_tree" ]]; then
     while IFS= read -r -d '' f; do
       printf '%s\0' "${f#"$workdir"/}"
-    done < <(find "$workdir/.github/actions" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
+    done < <(find "$workdir" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
+  else
+    if [[ -d "$workdir/.github/actions" ]]; then
+      while IFS= read -r -d '' f; do
+        printf '%s\0' "${f#"$workdir"/}"
+      done < <(find "$workdir/.github/actions" -type f \( -name 'action.yml' -o -name 'action.yaml' \) -print0)
+    fi
+    while IFS= read -r -d '' f; do
+      case "$f" in
+        .github/actions/*) ;;
+        *) printf '%s\0' "$f" ;;
+      esac
+    done < <(git ls-files -z -- ':(glob)**/action.yml' ':(glob)**/action.yaml' 'action.yml' 'action.yaml')
   fi
 }
 
@@ -277,7 +386,7 @@ run_linters() {
     (cd "$workdir" && "$zm_bin" "${zm_args[@]}" .github) || rc=1
     while IFS= read -r -d '' f; do
       all_refs+=("$f")
-    done < <(collect_all_ref_files "$workdir")
+    done < <(collect_all_ref_files "$workdir" "$ref_tree")
     if [[ ${#all_refs[@]} -gt 0 ]]; then
       check_local_action_refs "$workdir" "$ref_tree" "${all_refs[@]}" || rc=1
     fi
@@ -306,7 +415,7 @@ run_linters() {
     ref_files=()
     while IFS= read -r -d '' f; do
       ref_files+=("$f")
-    done < <(collect_all_ref_files "$workdir")
+    done < <(collect_all_ref_files "$workdir" "$ref_tree")
   fi
   if [[ ${#ref_files[@]} -gt 0 ]]; then
     check_local_action_refs "$workdir" "$ref_tree" "${ref_files[@]}" || rc=1
@@ -336,6 +445,8 @@ pathspecs=(
   '.github/dependabot.yml' '.github/dependabot.yaml'
   '.github/actionlint.yaml' '.github/actionlint.yml'
   '.github/zizmor.yml' '.github/zizmor.yaml'
+  ':(glob)**/action.yml' ':(glob)**/action.yaml' ':(glob)**/Dockerfile'
+  'action.yml' 'action.yaml' 'Dockerfile'
 )
 
 changed=()
@@ -364,8 +475,12 @@ if [[ ${#deleted[@]} -gt 0 ]]; then
     case "$f" in
       .github/actionlint.yaml|.github/actionlint.yml) al_all=1 ;;
       .github/zizmor.yml|.github/zizmor.yaml) zm_all=1 ;;
-      .github/actions/*/action.yml|.github/actions/*/action.yaml|.github/actions/*/Dockerfile)
+      action.yml|action.yaml|*/action.yml|*/action.yaml)
         al_all=1; ref_all=1 ;;
+      .github/actions/*/Dockerfile)
+        al_all=1; ref_all=1 ;;
+      Dockerfile|*/Dockerfile)
+        ref_all=1 ;;
       .github/workflows/*.yml|.github/workflows/*.yaml)
         al_all=1; ref_all=1 ;;
     esac
@@ -385,12 +500,13 @@ if [[ ${#changed[@]} -gt 0 ]]; then
         fi
         zm_files+=("$f")
         ref_files+=("$f") ;;
-      .github/actions/*/action.yml|.github/actions/*/action.yaml|.github/actions/*/Dockerfile)
+      action.yml|action.yaml|*/action.yml|*/action.yaml)
         al_all=1
         ref_all=1
-        case "$f" in
-          *.yml|*.yaml) zm_files+=("$f") ;;
-        esac ;;
+        zm_files+=("$f") ;;
+      .github/actions/*/Dockerfile)
+        al_all=1
+        ref_all=1 ;;
       .github/dependabot.yml|.github/dependabot.yaml) zm_files+=("$f") ;;
     esac
   done
@@ -400,10 +516,27 @@ if [[ $al_all -eq 0 && $zm_all -eq 0 && $ref_all -eq 0 && ${#wf_files[@]} -eq 0 
   exit 0
 fi
 
-git cat-file -e "$tree:.github" 2>/dev/null || exit 0
+archive_paths=()
+if git cat-file -e "$tree:.github" 2>/dev/null; then
+  archive_paths+=(".github")
+fi
+if [[ $ref_all -eq 1 ]]; then
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      .github/*) ;;
+      action.yml|action.yaml|*/action.yml|*/action.yaml)
+        archive_paths+=("$f") ;;
+    esac
+  done < <(git ls-tree -r --name-only -z "$tree")
+fi
+
+if [[ ${#archive_paths[@]} -eq 0 ]]; then
+  exit 0
+fi
+
 stage_dir=$(mktemp -d)
 trap 'rm -rf "$stage_dir"' EXIT
 mkdir -p "$stage_dir/.git"
-git archive "$tree" .github | tar -xf - -C "$stage_dir"
+git archive "$tree" "${archive_paths[@]}" | tar -xf - -C "$stage_dir"
 
 run_linters "$stage_dir" subset "$tree"
