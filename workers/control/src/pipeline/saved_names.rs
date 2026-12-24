@@ -1,5 +1,5 @@
 pub(super) trait Staged {
-    fn identity(&self) -> (&str, &str, u64);
+    fn identity(&self) -> (&str, &str, u64, Option<String>);
 }
 
 pub(super) fn covered<T: Staged>(staged: &[T], saved: &[T]) -> bool {
@@ -18,11 +18,17 @@ mod tests {
         scope: &'static str,
         key: &'static str,
         bytes: u64,
+        etag: Option<&'static str>,
     }
 
     impl Staged for File {
-        fn identity(&self) -> (&str, &str, u64) {
-            (self.scope, self.key, self.bytes)
+        fn identity(&self) -> (&str, &str, u64, Option<String>) {
+            (
+                self.scope,
+                self.key,
+                self.bytes,
+                self.etag.map(String::from),
+            )
         }
     }
 
@@ -31,6 +37,7 @@ mod tests {
             scope: "job-1",
             key,
             bytes,
+            etag: Some("etag"),
         }
     }
 
@@ -47,9 +54,15 @@ mod tests {
         assert!(!covered(&staged, &[]));
         assert!(!covered(&staged, &[file("a", 10), file("c", 5)]));
         assert!(!covered(&staged, &[file("a", 11)]));
+        let unidentified = File {
+            etag: None,
+            ..file("a", 10)
+        };
+        assert!(!covered(&staged, &[unidentified]));
         let other = File {
             scope: "job-2",
             key: "a",
+            etag: Some("etag"),
             bytes: 10,
         };
         assert!(!covered(&staged, &[other]));
@@ -67,6 +80,7 @@ mod tests {
         let other_scope = File {
             scope: "job-2",
             key: "a",
+            etag: Some("etag"),
             bytes: 10,
         };
         assert!(!covered(&staged, &[file("b", 5), other_scope]));

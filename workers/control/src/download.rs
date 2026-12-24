@@ -251,6 +251,10 @@ pub struct ArticleMeta {
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// The article matched a checksum that its poster gave it. In [`Cursor::meta`], every article
+    /// of the file so far did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
     /// The checksum of the whole file, when the poster gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_crc32: Option<u32>,
@@ -2033,6 +2037,7 @@ fn decode(body: &[u8]) -> Option<Article> {
             size: info.file_size,
             bytes: info.bytes_written,
             crc32: Some(info.crc32),
+            checked: info.checked,
             file_crc32: info.file_crc32,
         },
         body: decoded,
@@ -3081,12 +3086,13 @@ impl FileStream<'_> {
                 continue;
             };
             let meta = &article.meta;
-            if let Some(first) = &self.cursor.meta {
+            if let Some(first) = &mut self.cursor.meta {
                 if first.name != meta.name || first.size != meta.size {
                     return Err(download_error(
                         "yEnc filename or size changed within a file",
                     ));
                 }
+                first.checked &= meta.checked;
             } else {
                 if meta.size > self.max_size {
                     return Err(download_error(
@@ -3255,30 +3261,53 @@ impl<'a> ArticleSource<'a> {
 
 pub struct FileProbe {
     pub meta: ArticleMeta,
-    pub parity_header: bool,
+    pub parity_set: Option<[u8; 16]>,
 }
 
-pub async fn probe_file(
+/// Read the first article of each file. A file has no probe when that article is missing.
+/// Files share a request only while the same providers can still have their posts.
+pub async fn probe_files(
     env: &Env,
     context: &crate::pipeline::Phase<'_>,
-    file: &nzb_index::NzbFile,
+    files: &[&nzb_index::NzbFile],
     settings: &config::Settings,
     progress: u64,
-) -> Option<FileProbe> {
-    let first = file.segments().first()?;
-    let mut source = ArticleSource::new(env, context, settings, file.date, false).ok()?;
-    let article = source
-        .fetch_bodies(std::slice::from_ref(first), progress)
-        .await
-        .ok()?
-        .pop_front()??;
-    if article.meta.offset != 0 || (article.body.len() < 64 && article.meta.size >= 64) {
-        return None;
+) -> nzb_storage::Result<Vec<Option<FileProbe>>> {
+    let mut probes: Vec<_> = files.iter().map(|_| None).collect();
+    let now = worker::Date::now().as_millis();
+    let mut firsts: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(position, file)| Some((position, file.date, file.segments().first()?)))
+        .collect();
+    while let Some(&(_, date, _)) = firsts.first() {
+        let age = config::age_days(date, now);
+        let (posts, others): (Vec<_>, Vec<_>) = firsts
+            .into_iter()
+            .partition(|&(_, other, _)| config::age_days(other, now) == age);
+        firsts = others;
+        // Time passes before each request, so the newest post decides who can still have them.
+        let newest = posts.iter().map(|&(_, date, _)| date).max();
+        let posted_at = newest.unwrap_or(date);
+        let mut source = ArticleSource::new(env, context, settings, posted_at, false)
+            .map_err(|_| download_error("could not open an article source"))?;
+        for wave in posts.chunks(MAX_WAVE) {
+            let segments: Vec<_> = wave.iter().map(|&(_, _, first)| first.clone()).collect();
+            let articles = source.fetch_bodies(&segments, progress).await?;
+            for (&(position, ..), article) in wave.iter().zip(articles) {
+                probes[position] = article
+                    .filter(|article| {
+                        article.meta.offset == 0
+                            && (article.body.len() >= 64 || article.meta.size < 64)
+                    })
+                    .map(|article| FileProbe {
+                        parity_set: nzb_par2::probe_set_id(&article.body),
+                        meta: article.meta,
+                    });
+            }
+        }
     }
-    Some(FileProbe {
-        meta: article.meta,
-        parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
-    })
+    Ok(probes)
 }
 
 /// The checksum of the whole file, which some posters write on its last article.

@@ -74,6 +74,7 @@ export class QueueCoordinator extends DurableObject {
 export class FixturePipeline extends WorkflowEntrypoint {
   async run(event, step) {
     if (event.payload.startsWith("job-second")) await step.waitForEvent("Hold the queue slot", { type: "finish" });
-    return { output: `default/${event.payload}` };
+    // The queue starts a job again when its result has another version than VERSION in runtime.rs.
+    return { output: `default/${event.payload}`, version: 2 };
   }
 }

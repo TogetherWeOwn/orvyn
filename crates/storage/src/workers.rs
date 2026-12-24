@@ -8,6 +8,7 @@ use worker::{
 };
 
 use crate::{
+    check_etag,
     multipart::{check_cancel, MAX_PARTS},
     s3::{self, S3Http, S3Reply, S3Request, S3Store},
     staging::{begin_recorded, publish_multipart, reserve_publication},
@@ -166,6 +167,7 @@ impl R2Store {
                             .await
                             .map_err(error)?
                             .ok_or(StorageError::MissingObject)?;
+                        check_etag(artifact.etag(), &object.etag())?;
                         if object.size() != bytes {
                             return Err(StorageError::SizeMismatch {
                                 expected: bytes,
@@ -231,7 +233,7 @@ impl MultipartStore for R2Store {
         (None, etag)
     }
 
-    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<()> {
+    async fn complete(&self, key: &str, upload_id: &str, parts: &[Part]) -> Result<String> {
         let error = backend("complete R2 multipart upload");
         let upload = self
             .0
@@ -240,8 +242,8 @@ impl MultipartStore for R2Store {
         let parts = parts
             .iter()
             .map(|part| worker::UploadedPart::new(part.number, part.etag.clone()));
-        upload.complete(parts).await.map_err(error)?;
-        Ok(())
+        let object = upload.complete(parts).await.map_err(error)?;
+        Ok(object.etag())
     }
 
     async fn abort(&self, key: &str, upload_id: &str) -> Result<()> {
@@ -290,16 +292,17 @@ fn missing_r2_upload(error: &worker::Error, operation: &str) -> bool {
 }
 
 impl StagingStore for R2Store {
-    async fn read(&self, key: &str) -> Result<ByteStream<'_>> {
+    async fn read(&self, key: &str) -> Result<(String, ByteStream<'_>)> {
         let error = backend("read staged R2 object");
         let object = self.0.get(key).execute().await.map_err(error)?;
+        let object = object.ok_or(StorageError::MissingObject)?;
         let stream = object
-            .as_ref()
-            .and_then(worker::Object::body)
+            .body()
             .ok_or(StorageError::MissingObject)?
             .stream()
             .map_err(error)?;
-        Ok(Box::pin(stream.map(move |chunk| chunk.map_err(error))))
+        let body = stream.map(move |chunk| chunk.map_err(error));
+        Ok((object.etag(), Box::pin(body)))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -312,11 +315,22 @@ impl StagingStore for R2Store {
 
 impl RangeStore for R2Store {
     async fn read_range(&self, key: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
+        self.read_staged(key, None, offset, length).await
+    }
+
+    async fn read_staged(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>> {
         if length == 0 {
             crate::range::validate_range(offset, length)?;
             return Ok(Vec::new());
         }
-        let (_, bytes) = self.read_range_with_metadata(key, offset, length).await?;
+        let (object, bytes) = self.read_range_with_metadata(key, offset, length).await?;
+        check_etag(etag, &object.etag())?;
         Ok(bytes)
     }
 

@@ -82,13 +82,15 @@ try {
     }, fault);
     assert.deepEqual(result.next, retry ? { failed: false, started: 1, running: 1, attempt } : null, fault);
     if (!failed || retry) assert.ok(["queued", "running", "waiting"].includes(result.status), fault);
+    // the queue looks for a run of every earlier attempt before it starts one
+    const earlier = Array.from({ length: attempt }, (_, n) => ["earlier", n ? `${id}-${n}` : id]);
     for (const [op, observedId, params] of result.calls) {
-      assert.equal(observedId, instance, fault);
+      if (op !== "earlier") assert.equal(observedId, instance, fault);
       if (op === "create") assert.equal(params, id, fault);
     }
-    if (!placed && fault === "adopt") assert.deepEqual(result.calls, [["create", instance, id], ["lookup", instance]]);
-    if (fault === "first-poll") assert.deepEqual(result.calls, [["create", instance, id], ["lookup", instance]]);
-    if (fault === "placed-lookup") assert.deepEqual(result.calls, [["lookup", instance], ["lookup", instance]]);
+    if (!placed && fault === "adopt") assert.deepEqual(result.calls, [...earlier, ["create", instance, id], ["lookup", instance]]);
+    if (fault === "first-poll") assert.deepEqual(result.calls, [...earlier, ["create", instance, id], ["lookup", instance]]);
+    if (fault === "placed-lookup") assert.deepEqual(result.calls, [...earlier, ["lookup", instance], ...earlier, ["lookup", instance]]);
     const jobRef = "j-" + createHash("sha256").update(id + "\0job").digest("hex").slice(0, 20);
     const error = classification && `workflow_launch_${classification}`;
     expected.push({ jobRef, error, instance, exists: !failed || result.next !== null });
