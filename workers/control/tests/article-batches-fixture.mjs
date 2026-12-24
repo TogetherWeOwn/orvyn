@@ -35,6 +35,14 @@ function observed(env) {
   });
 }
 
+/// The operation after which the test may change the job, set through `/fixture-watch`.
+let watched = "";
+async function watch(name, ctx, run) {
+  const result = await run();
+  if (watched === name) await tell(name, { hostname: String(ctx.id) });
+  return result;
+}
+
 const tell = (event, detail) =>
   fetch(`https://${event}.example.net/`, { method: "POST", body: JSON.stringify(detail) });
 
@@ -88,10 +96,26 @@ export function connect({ hostname }) {
   };
 }
 
+function watchedState(ctx) {
+  const pass = (target, property) => {
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const storage = new Proxy(ctx.storage, {
+    get(target, property) {
+      if (property !== "put") return pass(target, property);
+      return (...args) => args[0] === "leases" ? watch("ledger", ctx, () => target.put(...args)) : target.put(...args);
+    },
+  });
+  return new Proxy(ctx, {
+    get: (target, property) => property === "storage" ? storage : pass(target, property),
+  });
+}
+
 export class ProviderConnections extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.provider = new Provider(ctx, observed(env));
+    this.provider = new Provider(watchedState(ctx), observed(env));
   }
 
   async fetch(request) {
@@ -111,8 +135,13 @@ export class ProviderConnections extends DurableObject {
 }
 
 export default {
-  fetch(request, env) {
-    if (new URL(request.url).pathname === "/fixture-used") {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/fixture-watch") {
+      watched = await request.text();
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === "/fixture-used") {
       const seen = { ...used };
       Object.assign(used, { queries: 0, decrypts: 0, polls: 0 });
       return Response.json(seen);

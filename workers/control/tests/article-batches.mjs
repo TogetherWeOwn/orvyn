@@ -264,8 +264,10 @@ export async function assertArticleBatches(wrangler) {
     // - reclaim: the original object takes back a lane object's lease, which closes its sockets;
     // - lease: a lane object's lease waits until the original object closed its own sockets;
     // - granted: the job changes after the lease was granted, before the lane object has it;
+    // - ledger, lane-ledger: the object records that it opens sockets before it does;
     // - reused: the kept connection it reads on is dead, so it logs in again.
     // The job changes while that is under way.
+    const watch = (body) => articles.fetch("https://articles.internal/fixture-watch", { method: "POST", body });
     const delay = async (path, change, tagged) => {
       const name = `${path}-${change}${tagged ? "-tagged" : ""}`;
       const host = `closing-${name}.example.net`;
@@ -286,6 +288,9 @@ export async function assertArticleBatches(wrangler) {
       const late = `<late-${name}>`;
       const events = [];
       let changed;
+      const route = ["lease", "granted", "lane-ledger"].includes(path) ? "lane" : "original";
+      const object = providers.idFromName(route === "lane" ? `${host}#1` : host).toString();
+      const watched = path.endsWith("ledger") && "ledger";
       const swap = () => changed ??= (async () => {
         events.push("under way");
         if (change === "cleared") await stop("a", stopped["finished and cleaned up"]);
@@ -294,11 +299,14 @@ export async function assertArticleBatches(wrangler) {
       })();
       if (path === "granted") on.leased = swap;
       else if (path === "reused") on.body = async (id) => id === late && !changed && (await swap(), true);
+      else if (watched) on[watched] = (id) => id === object && swap();
       else on.closing = (hostname) => hostname === host && swap();
       const from = logins.length;
-      const route = path === "lease" || path === "granted" ? "lane" : "original";
+      if (watched) await watch(watched);
       const { status } = await send(route, "a", tagged && before, { ids: [late], host });
       events.push("answered");
+      if (watched) await watch("");
+      delete on[watched];
       delete on.leased;
       delete on.body;
       delete on.closing;
@@ -313,7 +321,7 @@ export async function assertArticleBatches(wrangler) {
         `${name}: the new settings are read`);
       await check(`${name}, new settings`, next, { status: 200, read: 1, asked: [`after@${host}`] });
     };
-    for (const path of ["reclaim", "lease", "granted", "reused"]) {
+    for (const path of ["reclaim", "lease", "granted", "ledger", "lane-ledger", "reused"]) {
       for (const change of ["cleared", "login", "host", "same", "running"]) {
         for (const tagged of [true, false]) await delay(path, change, tagged);
       }
