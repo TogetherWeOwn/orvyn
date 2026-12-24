@@ -1907,7 +1907,17 @@ impl Pipeline {
                             .filter(|name| safe_name(name))
                             .ok_or_else(|| error("invalid PAR2 filename"))?
                             .to_owned();
-                        files.insert(name.clone(), Artifact::staged(&scope, key, name, &result));
+                        let repaired = Artifact::staged(&scope, key, name.clone(), &result);
+                        // This name can be on a look-alike of a file in an earlier set. It is that
+                        // one, and not this file with damage, when it holds no block of this file.
+                        let foreign = !verified.files()[position]
+                            .blocks
+                            .contains(&nzb_par2::BlockStatus::Verified);
+                        replaced.extend(
+                            files
+                                .insert(name.clone(), repaired)
+                                .filter(|_| foreign && lenders.contains(&(name, false))),
+                        );
                     }
                 }
                 // A name that differs in case only is the name of the file, not a scrambled one.
