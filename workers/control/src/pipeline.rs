@@ -81,7 +81,6 @@ const MAX_FILES_PER_STEP: usize = 64;
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
 const PROBES_IN_FLIGHT: usize = 6;
-const PARITY_TAIL_BYTES: u64 = 64 * 1024;
 const MAX_EARLY_ARCHIVES: usize = 32;
 const MAX_CHECKED_VOLUMES: usize = 8;
 const WITHDRAW_PAGES: usize = 12;
@@ -660,27 +659,6 @@ impl Phase<'_> {
             .map_err(storage_error)?;
         job.artifact(&artifact.key, artifact.bytes)
             .map_err(storage_error)
-    }
-
-    /// The first bytes of a download, or the header of the packet that ends it when it is a PAR2
-    /// volume that lost its start and has no name that tells.
-    async fn parity_header(
-        &self,
-        staged: &StagedArtifact,
-        artifact: &Artifact,
-        start: Vec<u8>,
-    ) -> Result<Vec<u8>> {
-        use nzb_storage::RangeStore;
-        if artifact.complete || parity_key(&artifact.name, &start).is_some() {
-            return Ok(start);
-        }
-        let length = artifact.bytes.min(PARITY_TAIL_BYTES);
-        let tail = self
-            .store
-            .read_range(staged.key(), artifact.bytes - length, length as usize)
-            .await
-            .map_err(storage_error)?;
-        Ok(nzb_par2::last_packet(&tail).map_or(start, |packet| packet[..64].to_vec()))
     }
 
     async fn open_from(
@@ -1483,9 +1461,8 @@ impl Pipeline {
                 let prefix = if artifact.bytes == 0 {
                     Vec::new()
                 } else {
-                    let start = context.store.read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
-                        .await.map_err(storage_error)?;
-                    context.parity_header(&staged, artifact, start).await?
+                    context.store.read_range(staged.key(), 0, artifact.bytes.min(64) as usize)
+                        .await.map_err(storage_error)?
                 };
                 if let Some(key) = parity_key(&artifact.name, &prefix) {
                     if group.as_ref().is_some_and(|previous| *previous != key) {
@@ -1581,8 +1558,7 @@ impl Pipeline {
                         .await
                         .map_err(storage_error)?;
                     let first_16k: [u8; 16] = <md5::Md5 as md5::Digest>::digest(&head).into();
-                    let start = head[..head.len().min(64)].to_vec();
-                    let prefix = context.parity_header(&staged, artifact, start).await?;
+                    let prefix = head[..head.len().min(64)].to_vec();
                     Ok::<_, worker::Error>(Some((staged, prefix, first_16k)))
                 })
                 .buffered(PROBES_IN_FLIGHT)

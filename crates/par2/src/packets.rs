@@ -33,19 +33,6 @@ pub fn probe_set_id(bytes: &[u8]) -> Option<[u8; 16]> {
     Some(array_at(bytes, 32))
 }
 
-/// The packet that ends a PAR2 volume, from the last bytes of a file. It identifies a volume
-/// whose start was lost. A file that only contains PAR2 volumes does not end with a packet.
-pub fn last_packet(tail: &[u8]) -> Option<&[u8]> {
-    (0..tail.len())
-        .rev()
-        .map(|start| &tail[start..])
-        .find(|packet| {
-            probe_set_id(packet).is_some()
-                && u64_at(packet, 8) == packet.len() as u64
-                && Md5::digest(&packet[32..])[..] == packet[16..32]
-        })
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct SliceChecksum {
     pub md5: Digest,

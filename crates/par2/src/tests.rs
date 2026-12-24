@@ -1890,21 +1890,3 @@ fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
         assert!(unchecked.checksum(block_size as u64).is_none());
     }
 }
-
-#[test]
-fn a_volume_without_its_start_is_known_by_its_last_packet() {
-    let id = probe_set_id(PARITY);
-    let mut lost = PARITY.to_vec();
-    lost[..600].fill(0);
-    assert_eq!(probe_set_id(&lost), None);
-    assert_eq!(last_packet(&lost).and_then(probe_set_id), id);
-    assert_eq!(last_packet(&lost[1_000..]).and_then(probe_set_id), id);
-
-    let mut stored = lost.clone();
-    stored.extend(b"end of archive");
-    assert_eq!(last_packet(&stored), None);
-    let end = lost.len() - 1;
-    lost[end] ^= 1;
-    assert_eq!(last_packet(&lost), None);
-    assert_eq!(last_packet(&[]), None);
-}
