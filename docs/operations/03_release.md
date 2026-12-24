@@ -17,6 +17,8 @@ Production deploys the moment a PR merges, so the previous release must keep wor
 
 The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) catches the mechanical violations.
 
+A schema that the previous release can use does not make that release's own results correct. Before you merge #329, [drain the queue](./01_control-worker.md#deploying-the-par2-check-for-the-first-time).
+
 ## Version tags
 
 `release.yml` only labels what is live; it never deploys. Its header and inputs describe the nightly, stable and preview channels. Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies.
