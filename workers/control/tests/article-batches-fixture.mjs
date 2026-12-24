@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { ArticleService, ProviderConnections as Provider } from "../articles-build/index.js";
 
-const used = { queries: 0, decrypts: 0, polls: 0 };
+const used = { queries: 0, quotas: 0, decrypts: 0, polls: 0 };
 
 // A batch that waits for a connection looks again on a timer of this length.
 const { setTimeout } = globalThis;
@@ -11,13 +11,20 @@ globalThis.setTimeout = (run, delay, ...rest) => {
 };
 
 class D1Database {
-  constructor(inner) {
+  constructor(inner, ctx) {
     this.inner = inner;
+    this.ctx = ctx;
   }
 
   prepare(query) {
     if (/\bsealed\b/.test(query)) used.queries++;
-    return this.inner.prepare(query);
+    const statement = this.inner.prepare(query);
+    if (!this.ctx || !query.includes("SELECT quota_used_bytes")) return statement;
+    used.quotas++;
+    return { bind: (...values) => {
+      const bound = statement.bind(...values);
+      return { first: (...args) => watch("quota", this.ctx, () => bound.first(...args)) };
+    } };
   }
 
   batch(statements) {
@@ -25,8 +32,8 @@ class D1Database {
   }
 }
 
-function observed(env) {
-  const database = new D1Database(env.DB);
+function observed(env, ctx) {
+  const database = new D1Database(env.DB, ctx);
   return new Proxy(env, {
     get(target, property) {
       if (property === "CONFIG_KEY") used.decrypts++;
@@ -103,6 +110,10 @@ function watchedState(ctx) {
   };
   const storage = new Proxy(ctx.storage, {
     get(target, property) {
+      if (property === "get") {
+        return (...args) => args[0]?.includes?.("retry_after") && Array.isArray(args[0])
+          ? watch("cooldown", ctx, () => target.get(...args)) : target.get(...args);
+      }
       if (property !== "put") return pass(target, property);
       return (...args) => args[0] === "leases" ? watch("ledger", ctx, () => target.put(...args)) : target.put(...args);
     },
@@ -115,7 +126,7 @@ function watchedState(ctx) {
 export class ProviderConnections extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.provider = new Provider(watchedState(ctx), observed(env));
+    this.provider = new Provider(watchedState(ctx), observed(env, ctx));
   }
 
   async fetch(request) {
@@ -143,7 +154,7 @@ export default {
     }
     if (pathname === "/fixture-used") {
       const seen = { ...used };
-      Object.assign(used, { queries: 0, decrypts: 0, polls: 0 });
+      Object.assign(used, { queries: 0, quotas: 0, decrypts: 0, polls: 0 });
       return Response.json(seen);
     }
     return new ArticleService().fetch(request, observed(env));

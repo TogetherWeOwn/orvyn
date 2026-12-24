@@ -328,6 +328,56 @@ export async function assertArticleBatches(wrangler) {
       }
     }
 
+    // The gates that a warm batch passes before it reads on a kept connection. The job changes
+    // when a gate has its answer and the batch does not know it yet. A batch that renews its
+    // lease passes both gates again after the wait.
+    const gate = async (path, change, tagged) => {
+      const name = `${path}-${change}${tagged ? "-tagged" : ""}`;
+      const host = `gate-${name}.example.net`;
+      const kept = change === "same" || change === "running";
+      const provider = (hostname, user, policy) => seal({ servers: [{ ...server(hostname, user),
+        policy: { reuse_connections: true, quota_bytes: 1e9, ...policy } }] });
+      const before = provider(host, "before");
+      const after = kept ? before : provider(change === "host" ? `later-${host}` : host, "after");
+      await run("a", before);
+      await restart(before);
+      const [, route, renewed, watched] = /^(original|lane)(-renewed)?-(quota|cooldown)$/.exec(path);
+      await check(`${name}, batch that leaves a connection`, send(route, "a", before, { host, lanes: 1 }),
+        { status: 200, read: 1, asked: [`before@${host}`] });
+      if (renewed) await setTimeout(1100);
+      const late = `<late-${name}>`;
+      const events = [];
+      const object = providers.idFromName(route === "lane" ? `${host}#1` : host).toString();
+      let skip = renewed && watched === "quota" ? 1 : 0;
+      on[watched] = async (id) => {
+        if (id !== object || events.length || skip-- > 0) return;
+        events.push("under way");
+        if (change === "cleared") await stop("a", stopped["finished and cleaned up"]);
+        else if (change !== "running") await restart(after);
+        events.push("changed");
+      };
+      const from = logins.length;
+      await used();
+      await watch(watched);
+      const { status } = await send(route, "a", tagged && before, { ids: [late], host, lanes: 1 });
+      events.push("answered");
+      await watch("");
+      delete on[watched];
+      const { queries, quotas } = await used();
+      await check(`${name}, order`, events, ["under way", "changed", "answered"]);
+      await check(`${name}, status, articles and logins`, [status, read(late), logins.slice(from)],
+        kept ? [200, [`before@${host}`], []] : [409, [], []]);
+      if (kept && tagged && !renewed) await check(`${name}, settings and quota queries`, [queries, quotas], [1, 1]);
+    };
+    for (const path of ["original-quota", "original-cooldown", "lane-quota"]) {
+      for (const change of ["cleared", "login", "host", "same", "running"]) {
+        for (const tagged of [true, false]) await gate(path, change, tagged);
+      }
+    }
+    for (const path of ["lane-renewed-quota", "lane-renewed-cooldown"]) {
+      for (const change of ["cleared", "login", "same"]) await gate(path, change, true);
+    }
+
     // A lane object that still holds its lease asks only for the job. A lease lasts a second.
     // The provider is this check's own: an object that had sockets and was evicted while idle
     // refuses batches for a second when it starts again.
