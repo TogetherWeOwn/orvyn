@@ -7629,6 +7629,7 @@ async function laneStatsSmoke(db) {
   const settings = await fixtureSettings();
   await laneOwnershipSmoke(db, "failed");
   await laneOwnershipSmoke(db, "interrupted");
+  await delayedClaimSmoke(db);
   await counterFlushSmoke(db);
 
   settings.servers = [{ ...inputConfig.servers[1], host: "abcdef01.proof.example.net", connections: 4 }];
@@ -7693,6 +7694,33 @@ async function laneOwnershipSmoke(db, outcome) {
   assert.deepEqual(await readStepStats(db),
     stepStatsTotals(outcome === "failed" ? [sizes[0], ...sizes] : sizes));
   process.stdout.write(`Lane counters stay with their checkpoint when another lane's write is ${outcome}\n`);
+}
+
+// D1 reads the reset generation for a claim, but its answer arrives after a reset and a control refresh.
+async function delayedClaimSmoke(db) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const article = "step-stats-delayed-claim";
+  parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+  const { servers } = await api("/api/settings");
+  const sent = () => calls.some(([id]) => id === `<${article}>`);
+  let delayed = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "claim" || event.phase !== "Downloading" || sent()) return false;
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+    await setTimeout(5_000 / pollDivisor + 100);
+    delayed += 1;
+    return false;
+  };
+  const id = await add("Counters after a delayed claim", [article], 0, "", { pp: "0" });
+  const result = await finished(id);
+  counterWrites = undefined;
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.ok(delayed > 0, "the claim that seeds the download is delayed");
+  assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]),
+    "a batch sent after a delayed claim counts in the new generation");
+  process.stdout.write("Batches sent after a delayed phase claim are counted\n");
 }
 
 // The 15 second write takes the counters of a part whose checkpoint is still being uploaded.

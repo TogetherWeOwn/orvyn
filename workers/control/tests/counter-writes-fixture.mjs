@@ -1,4 +1,5 @@
-// Asks the test before every staging put and counter write, so it can hold one or make it fail.
+// Asks the test before every staging put and counter write, so it can hold one or make it fail,
+// and after every phase claim has read the database, so it can hold the answer.
 const ask = async (event) => {
   const reply = await fetch("https://counter-writes.example.net/", { method: "POST", body: JSON.stringify(event) });
   if (!reply.ok) throw new Error("fixture counter write failure");
@@ -22,6 +23,20 @@ export const heldCounterWrites = (env) => {
   const db = proxied(env.DB, {
     prepare: (sql) => {
       const statement = env.DB.prepare(sql);
+      if (sql.startsWith("UPDATE jobs SET phase = CASE")) {
+        const bind = statement.bind.bind(statement);
+        statement.bind = (...args) => {
+          const ready = bind(...args);
+          const all = ready.all.bind(ready);
+          ready.all = async () => {
+            const claimed = await all();
+            await ask({ kind: "claim", phase: args[1] });
+            return claimed;
+          };
+          return ready;
+        };
+        return statement;
+      }
       const table = /^INSERT INTO (job_file_progress|server_stats) /.exec(sql)?.[1];
       if (!table) return statement;
       const bind = statement.bind.bind(statement);
