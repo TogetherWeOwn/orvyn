@@ -71,6 +71,37 @@ test("a deploy records with Articles, and with no other Worker, which lease repo
   for (const [config, message] of Object.entries(messages)) if (config !== articles) assert.equal(message, run);
 });
 
+const id = "live-articles";
+const known = { "workers/tag": "a".repeat(40), "workers/message": "lease-reports=1 https://example.com/run" };
+const running = (annotations, versions = [{ version_id: id, percentage: 100 }]) =>
+  ({ live: { [articles]: versions }, versions: { [id]: annotations } });
+
+test("a compatible Articles version lets this release and the next one deploy", (t) => {
+  const first = deploy(t, running(known));
+  assert.equal(first.status, 0, first.stderr);
+  const next = deploy(t, first.state);
+  assert.equal(next.status, 0, next.stderr);
+});
+
+const { "workers/tag": tag, "workers/message": message } = known;
+for (const [name, state] of Object.entries({
+  "from before the stamp": running({ "workers/tag": tag, "workers/message": "https://example.com/run" }),
+  "with other lease reports": running({ "workers/tag": tag, "workers/message": "lease-reports=10 https://example.com/run" }),
+  "with the stamp elsewhere in its message": running({ "workers/tag": tag, "workers/message": "fix lease-reports=1" }),
+  "without a release tag": running({ "workers/message": message }),
+  "without annotations": running(undefined),
+  "split between versions": running(known, [{ version_id: id, percentage: 90 }, { version_id: "other", percentage: 10 }]),
+  "below 100%": running(known, [{ version_id: id, percentage: 90 }]),
+  "without versions": running(known, []),
+  "with an unreadable status": running(known, null),
+})) {
+  test(`an Articles deployment ${name} stops the deploy before any change`, (t) => {
+    const { status, changes } = deploy(t, state);
+    assert.notEqual(status, 0);
+    assert.deepEqual(changes, []);
+  });
+}
+
 test("the recorded lease reports are the ones that the original object reads", () => {
   const source = readFileSync(join(root, "workers/control/src/download.rs"), "utf8");
   const script = readFileSync(join(__dirname, "deploy-workers.sh"), "utf8");

@@ -68,12 +68,15 @@ export async function assertLeaseRollout(wrangler, older) {
     "older lane": { lane: older, legacy: !older },
     ...(older && {
       "older lane, original updated on its restart": { lane: older, original: older, restarted: current, only: ({ restarts }) => restarts },
+      "older original": { original: older },
+      "older original, updated on its restart": { original: older, restarted: current, only: ({ restarts }) => restarts },
+      "original rolled back on its restart": { restarted: older, only: ({ restarts }) => restarts },
     }),
   };
   const wrong = [];
   let count = 0;
   for (const [order, builds] of Object.entries(orders)) {
-    const modern = order === "same version";
+    const modern = !builds.lane && !builds.legacy;
     for (const result of await reportFailures(wrangler, builds)) {
       count += 1;
       const { kind, change, when, restarts, faults, stale, verdict, status, failed, stopped, report } = result;
@@ -85,6 +88,18 @@ export async function assertLeaseRollout(wrangler, older) {
           wrong.push(`${name.filter(Boolean).join(", ")}: ${label} ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
         }
       };
+      // Original objects of an older version find a refused login nowhere but in `failure`.
+      if (modern) {
+        const named = { auth: [undefined, "Auth"], limit: [undefined, "Limit"], outage: ["Other", undefined] }[kind];
+        check("failure and refused login named", [report.failure, report.refused], named);
+      }
+      // The report always arrives after the restart.
+      const receiver = (restarts && builds.restarted) || builds.original;
+      if (modern && older && receiver === older) {
+        if (kind === "outage") check("cooldown is not another's", verdict === "wrong", false);
+        else check("cooldown", verdict, "lost");
+        continue;
+      }
       // An older lane object names only its settings. The original object knows them from the
       // database, or from before when it neither restarted nor read others for the job.
       const { stored, read } = changes[change];
@@ -93,8 +108,6 @@ export async function assertLeaseRollout(wrangler, older) {
       check("answer", status, faults ? 500 : stale ? 409 : 503);
       check("failed reads", failed.length > 0, faults > 0);
       if (modern && stale) check("stopped job's next batch", stopped, [409, []]);
-      // Original objects of an older version know no other way to learn of a failure.
-      if (modern) check("failure named", report.failure, { auth: "Auth", limit: "Limit", outage: "Other" }[kind]);
     }
   }
   assert.deepEqual(wrong, [], `lease rollout\n${wrong.join("\n")}`);

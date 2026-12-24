@@ -87,13 +87,25 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - The deploy summary records each Worker's previous version and the D1 Time Travel bookmark taken before migrations. Roll a Worker back with `wrangler rollback <version> -c <config>`, and D1 with `wrangler d1 time-travel restore DB --bookmark <bookmark>` only when a migration must be undone. Rollback-safe migrations make the Worker rollback enough.
 - Or merge a revert; it deploys like any other change.
 - `Previous versions` in a run's summary is what was live before that run. `Deployed` is what the run put live, so rolling back to the `Deployed` version of the last run changes nothing: Cloudflare restarts a Durable Object only for [a different version](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
-- Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Between versions that have it, any order is safe.
+- Going back to a version without the `/lane-articles` route has [its own steps](#going-back-past-the-lane-fix). Between versions that have it, any order is safe, but going back past [`lease-reports=1`](#lease-reports) in one step loses cooldowns.
 - `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
 
 ### Lease reports
 
-A lane object reports a failed login to the provider's original object, which may run another version. `deploy-workers.sh` starts the message of each Articles version with `lease-reports=1` when its original objects take reports of both kinds: a `failure`, as every version so far sends it, and a `refused` login that older original objects cannot misread. No lane object sends `refused` yet.
+A lane object reports a failed login to the provider's original object, which may run another version. It names a refused login or connection limit in `refused`, because original objects from before that field could charge them to an account that did not fail. Those ignore the field, so they start no cooldown.
+
+`deploy-workers.sh` starts the message of each Articles version with `lease-reports=1` when its original objects read `refused`. Before it changes anything, the script requires the live Articles Worker to run one such version at 100%, with a release tag. A first deploy passes.
+
+When the check stops a deploy:
+
+- **The live version is older.** Deploy the last version whose lane objects do not send `refused` yet but whose original objects read it. Then run the deploy again.
+- **The deployment is split.** Move it to one version with `wrangler versions deploy <version>@100% -c workers/control/wrangler.articles.toml`.
+- **A dashboard or secret edit made a version without the message.** Deploy the running commit [by hand](./01_control-worker.md#deploys), which records it again. Do not copy the message onto a build that you have not checked.
+
+To go back to a version from before `lease-reports=1`, first roll Articles back to the version that reads `refused` without sending it. Go further only after its lane objects have replaced the newer ones. Rolling back directly charges no wrong account either, but the older original objects then drop the newer lanes' refused logins.
+
+A deployment at 100% says which version new objects start, not which version each running object has. An original object can still run an older version after the check passed, and nothing reports that. Until it restarts, it starts no cooldown for refused logins that newer lane objects report, and the account is tried again with every batch. The check also cannot see a deploy or rollback that someone makes while the script runs, and it does not cover previews, staging or deploys by hand.
 
 ### Going back past the lane fix
 
