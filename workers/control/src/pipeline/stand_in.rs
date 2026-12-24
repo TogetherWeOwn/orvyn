@@ -12,6 +12,7 @@ pub(super) const IDENTIFY_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Finds a download for each file of the set that none matched, and adds it under the PAR2 name,
 /// so its intact blocks count. It also stays under its own name, which goes to `lenders`.
+/// Returns the positions of the files that no download matched.
 pub(super) async fn lend(
     context: &Phase<'_>,
     scopes: &StagedScopes,
@@ -20,7 +21,7 @@ pub(super) async fn lend(
     budget: &mut u64,
     files: &mut BTreeMap<String, Artifact>,
     lenders: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     let described = &set.files()[..set.recoverable_files()];
     let mut absent: Vec<_> = described
         .iter()
@@ -62,7 +63,7 @@ pub(super) async fn lend(
     for artifact in found {
         files.insert(artifact.name.clone(), artifact);
     }
-    Ok(())
+    Ok(targets)
 }
 
 /// Drops the incomplete downloads whose poster gave them the checksum of a finished file.

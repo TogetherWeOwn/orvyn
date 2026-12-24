@@ -1676,7 +1676,7 @@ impl Pipeline {
                         .filter_map(|file| std::str::from_utf8(&file.name).ok())
                         .map(str::to_owned),
                 );
-                stand_in::lend(
+                let absent = stand_in::lend(
                     context,
                     &scopes,
                     &set,
@@ -1800,10 +1800,21 @@ impl Pipeline {
                     }
                 }
                 if files.values().any(|download| !download.complete) {
+                    // Not a file whose repair took the place of a download. That download can be
+                    // another file with the same start, and dropping one more would hide it.
+                    let kept = |position: &usize, name: &[u8]| {
+                        absent.contains(position)
+                            || std::str::from_utf8(name)
+                                .ok()
+                                .and_then(|name| files.get(name))
+                                .is_some_and(|artifact| artifact.scope != scope)
+                    };
                     finished.extend(
                         set.files()
                             .iter()
-                            .filter_map(|file| file.checksum(set.block_size())),
+                            .enumerate()
+                            .filter(|(position, file)| kept(position, &file.name))
+                            .filter_map(|(_, file)| file.checksum(set.block_size())),
                     );
                 }
                 group += 1;

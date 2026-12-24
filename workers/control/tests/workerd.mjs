@@ -5950,6 +5950,13 @@ async function damagedStartSmoke(bucket, published) {
     ["look-alike with a different lost start", [post(otherStart, { ...lostStart, whole: otherStart }), ...parity()], null],
     // A hundred zeros arrived where the film has other bytes. They are not a gap.
     ["look-alike with different zeros", [post(otherZeros, { ...lostStart, whole: otherZeros }), ...parity()], null],
+    // The other file has the first 16 KiB of the film, so it is taken for the film and repaired.
+    // The film itself is incomplete. If it went too, nobody would know that the other file is gone.
+    ["look-alike with the same start", [post(changed(film, 18_000)), post(film, { ...lostStart, whole: film }),
+      ...parity()], null],
+    // A second set sees only the repaired film.
+    ["look-alike with the same start in two sets", [post(changed(film, 18_000)), post(film, { ...lostStart, whole: film }),
+      post(par2Index(repaired, 8_192, true), { name: "film.par2" }), ...parity()], null],
     // Without the poster's checksum, the film and the look-alikes cannot be told apart.
     ["lost first article without a checksum", [post(film, lostStart), ...parity()], null],
     ["lost checksum", [post(note[1], { sizes: [2_000, 4_000], lost: 1, whole: note[1] }),
