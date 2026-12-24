@@ -167,7 +167,8 @@ fn gap(parts: &mut Vec<Part>, covered: u64, end: u64) {
 ///
 /// Programs repeat these packets in the same order, so the first one also comes after the last one.
 /// The last one of a volume can be a packet that is not repeated, so the first one also comes after
-/// the one before that.
+/// the one before that. If no volume shows its start or its end, the first or the last packet that
+/// is left of each volume stands for it.
 fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
     let mut pairs = Vec::new();
     for parts in layouts.iter().filter(|parts| !parts.is_empty()) {
@@ -183,6 +184,31 @@ fn order(layouts: &[Vec<Part>]) -> Vec<(Digest, Digest)> {
             }
         }
         pairs.extend(last.map(|last| (last, EDGE)));
+    }
+    let known = |parts: &Vec<Part>, last: bool| {
+        let mut packets = parts.iter().filter_map(|part| match part.claim {
+            Claim::Packet(packet) if part.intact => Some(packet),
+            _ => None,
+        });
+        if last {
+            packets.last()
+        } else {
+            packets.next()
+        }
+    };
+    if pairs.iter().all(|pair| pair.0 != EDGE) {
+        pairs.extend(
+            layouts
+                .iter()
+                .filter_map(|parts| Some((EDGE, known(parts, false)?))),
+        );
+    }
+    if pairs.iter().all(|pair| pair.1 != EDGE) {
+        pairs.extend(
+            layouts
+                .iter()
+                .filter_map(|parts| Some((known(parts, true)?, EDGE))),
+        );
     }
     pairs.sort_unstable();
     pairs.dedup();

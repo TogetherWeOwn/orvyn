@@ -6011,8 +6011,9 @@ async function damagedStartSmoke(bucket, published, fetched) {
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
     ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
+    // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
     ["scrambled volume with a lost start", [post(film), parity()[0],
-      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], repaired],
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
     ["whole files that end with PAR2 data", [post(film), ...parity(), post(backup, { name: "backup.bin" }), post(bundle, { name: "bundle.7z" })],
       [...repaired, ["backup.bin", backup], ["bundle.7z", bundle]]],
     ["incomplete file that ends with PAR2 data", [post(film), ...parity(), post(backup, lostBackup)], null],

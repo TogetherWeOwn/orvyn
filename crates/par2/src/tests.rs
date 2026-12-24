@@ -1971,11 +1971,15 @@ fn a_damaged_packet_without_a_slice_is_compared_with_an_intact_copy() {
     assert!(!accounted(same, &[(checksums + 16, checksums + 32)]));
 }
 
-/// An intact index with one slice, and a volume with four more. As in the volumes of par2cmdline,
-/// the other packets are repeated between the slices.
-fn woven() -> (Vec<u8>, Vec<u8>) {
+/// An intact index with one slice, and a volume with more. As in the volumes of par2cmdline, the
+/// other packets are repeated between the slices: this many after each slice.
+fn woven_after(counts: &[usize]) -> (Vec<u8>, Vec<u8>) {
     let (first, second) = two_files();
-    let all = parity(400, &[(b"one!", &first), (b"two!", &second)], 5);
+    let all = parity(
+        400,
+        &[(b"one!", &first), (b"two!", &second)],
+        counts.len() as u32 + 1,
+    );
     let mut packets = Vec::new();
     let mut rest = &all[..];
     while !rest.is_empty() {
@@ -1988,13 +1992,17 @@ fn woven() -> (Vec<u8>, Vec<u8>) {
     let index = [others.concat(), slices[0].to_vec()].concat();
     let mut volume = Vec::new();
     let mut repeated = others.iter().cycle();
-    for (slice, count) in slices[1..].iter().zip([1, 2, 5, 7]) {
+    for (slice, &count) in slices[1..].iter().zip(counts) {
         volume.extend(*slice);
         for packet in repeated.by_ref().take(count) {
             volume.extend(*packet);
         }
     }
     (index, volume)
+}
+
+fn woven() -> (Vec<u8>, Vec<u8>) {
+    woven_after(&[1, 2, 5, 7])
 }
 
 fn cut(size: usize, article: usize) -> Vec<(u64, u64)> {
@@ -2039,6 +2047,19 @@ fn a_lost_article_can_hold_whole_packets_between_damaged_ones() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn a_lost_article_can_hold_many_packets() {
+    let (index, volume) = woven_after(&[1, 1, 2, 1, 1, 2, 1, 1, 2, 5]);
+    let checksum = crc32fast::hash(&volume);
+    for start in [100, 1_300] {
+        let gaps = [(start, start + 3_500)];
+        let given = |crc32| accounts_for_volume(index.clone(), volume.clone(), &gaps, crc32);
+        assert!(given(None), "{gaps:?}");
+        assert!(given(Some(checksum)), "{gaps:?}");
+        assert!(!given(Some(checksum ^ 1)), "{gaps:?}");
     }
 }
 

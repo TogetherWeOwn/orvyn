@@ -20,7 +20,7 @@ const SLICE_HEADER: u64 = 64 + 4;
 const MIN_PROOF: usize = 16;
 /// The most ways to fill a range without a header that are compared, the most steps to find them,
 /// and the most packets that are read for it. A volume that needs more is not accounted for.
-const MAX_FILLINGS: usize = 1024;
+const MAX_FILLINGS: usize = 4096;
 const MAX_COPIES: usize = 256;
 const MAX_STEPS: usize = 1 << 16;
 
@@ -642,23 +642,25 @@ async fn fill_range(
         if taken > MAX_STEPS || fillings.len() == MAX_FILLINGS {
             break;
         }
+        // The search leaves out what cannot be compared: a packet of which nothing arrived.
         if let Packet::Copy(checksum) = packet {
-            let known = matches.contains_key(&(number, start, packet));
-            copies += usize::from(!known && !volume.unknown(&(start..end)));
-            if copies > MAX_COPIES {
-                break;
-            }
-            if !is_copy(
-                set,
-                store,
-                (number, volume),
-                (start, checksum),
-                matches,
-                cancel,
-            )
-            .await?
-            {
-                continue;
+            if volume.lost(&(start..end)) < end - start {
+                copies += usize::from(!matches.contains_key(&(number, start, packet)));
+                if copies > MAX_COPIES {
+                    break;
+                }
+                if !is_copy(
+                    set,
+                    store,
+                    (number, volume),
+                    (start, checksum),
+                    matches,
+                    cancel,
+                )
+                .await?
+                {
+                    continue;
+                }
             }
         }
         packets.push((start, packet));
@@ -679,6 +681,26 @@ async fn fill_range(
             });
         }
         packets.pop();
+    }
+    let lost: BTreeSet<_> = fillings
+        .iter()
+        .flat_map(|filling| &filling.packets)
+        .collect();
+    if volume.crc32.is_some() && lost.len() > MAX_COPIES {
+        return Ok(Vec::new());
+    }
+    for &&(start, packet) in &lost {
+        if let Packet::Copy(checksum) = packet {
+            is_copy(
+                set,
+                store,
+                (number, volume),
+                (start, checksum),
+                matches,
+                cancel,
+            )
+            .await?;
+        }
     }
     Ok(fillings)
 }
