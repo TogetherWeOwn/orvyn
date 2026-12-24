@@ -1945,15 +1945,16 @@ impl Pipeline {
                 group += 1;
             }
             // The first 16 KiB do not prove that a download is the file that took its place, so it
-            // comes back, unless a set has a file with its name. It waits for the last set, because
-            // a set that finds two candidates for one file takes none.
-            for old in replaced {
-                if !files.contains_key(&old.name) {
-                    unknown +=
-                        usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
-                    lenders.push((old.name.clone(), false));
-                    files.insert(old.name.clone(), old);
+            // comes back, without its name if a later set has a file with that name. It waits for the
+            // last set, because a set that finds two candidates for one file takes none.
+            for mut old in replaced {
+                let unnamed = format!("unknown-{}", old.scope);
+                if files.contains_key(&old.name) {
+                    old.name.clone_from(&unnamed);
                 }
+                unknown += usize::from(!old.complete && old.name == unnamed);
+                lenders.push((old.name.clone(), false));
+                files.insert(old.name.clone(), old);
             }
 
             if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {

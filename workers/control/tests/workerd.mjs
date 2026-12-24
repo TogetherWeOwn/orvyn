@@ -6389,6 +6389,12 @@ async function damagedStartSmoke(bucket, published) {
     ["incomplete archive that ends with PAR2 data", [post(film), ...parity(), post(bundle, { ...lostMain, whole: bundle })], null],
     ["two versions", [post(versions[1][1]), post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }),
       post(par2Index([versions[1]]), { name: "last.par2" })], versions],
+    // The first set takes the look-alike for its file, and then the last set has a file with its name.
+    ["look-alike with the name of another file", [post(changed(versions[0][1], 18_000), { name: versions[1][0] }), post(versions[1][1]),
+      post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }), post(par2Index([versions[1]]), { name: "last.par2" })],
+      [...versions, ["unknown-job-d0", changed(versions[0][1], 18_000)]]],
+    ["incomplete look-alike with the name of another file", [post(versions[0][1], { ...lostTail, name: versions[1][0] }), post(versions[1][1]),
+      post(par2Index([versions[0]], 4_096, true), { name: "first.par2" }), post(par2Index([versions[1]]), { name: "last.par2" })], null],
     ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0, whole: lone })], null],
     // Every byte that arrived is a byte of the film. Only the lost article was different.
     ["look-alike with a different lost start", [post(otherStart, { ...lostStart, whole: otherStart }), ...parity()], null],
