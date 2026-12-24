@@ -16,7 +16,9 @@ use nzb_core::{
     observability::{self, Par2RecoveryDispatch},
 };
 use nzb_index::NzbDocument;
-use nzb_par2::{workers::ServiceExecutor, CheckedFile, DownloadDigest, FileNames, RecoverySet};
+use nzb_par2::{
+    workers::ServiceExecutor, CheckedFile, Damaged, DownloadDigest, FileNames, RecoverySet,
+};
 use nzb_storage::{
     cleanup_job,
     s3::S3Store,
@@ -81,10 +83,8 @@ const MAX_FILES_PER_STEP: usize = 64;
 /// 1,000 per invocation; speed-limit polling and progress writes count against it.
 const STEP_D1_BUDGET: u32 = 400;
 const PROBES_IN_FLIGHT: usize = 6;
-const MAX_EARLY_ARCHIVES: usize = 32;
+const MAX_STAGED_ARCHIVES: usize = 32;
 const MAX_CHECKED_VOLUMES: usize = 8;
-const WITHDRAW_PAGES: usize = 12;
-const WITHDRAW_PHASE: &str = "Withdrawing early output";
 
 #[derive(Deserialize)]
 struct StagedKey {
@@ -531,11 +531,9 @@ enum Verified {
         retained: Vec<Artifact>,
     },
     NeedRecovery {
+        /// Blocks that the first damaged set needs, 0 if only the contents of the volumes are open.
+        /// Always written: without a required field, any other result would be read as this one.
         blocks: usize,
-        group: Option<String>,
-        /// If there are any, only these are still needed: they are not known to be volumes.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        unproven: Vec<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checked: Vec<CheckedFile>,
     },
@@ -1538,7 +1536,7 @@ impl Pipeline {
     async fn verify(
         &self,
         downloads: Vec<Artifact>,
-        deferred: &[(usize, String)],
+        deferred: bool,
         keep_parity: bool,
         reuse: &[CheckedFile],
     ) -> Result<Option<Verified>> {
@@ -1551,7 +1549,6 @@ impl Pipeline {
             let mut groups = BTreeSet::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
-            let mut verified_sets = BTreeSet::new();
             let mut checked = Vec::new();
             let mut original_names = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
@@ -1662,16 +1659,20 @@ impl Pipeline {
                     )
                     .map(|repair_failure| Verified::Unrepairable { repair_failure });
                 }
-                verified_sets.insert(set.id());
                 let mut unproven = Vec::new();
                 for (volume, (staged, artifact, _)) in members.iter().enumerate() {
                     let gaps = artifact.loss().gaps;
-                    match set.uncovered(volume, &gaps) {
+                    match set.unproven(volume, &gaps) {
                         Some([]) => {
                             accounted.insert(staged.key().to_owned());
                         }
                         Some(_) if !accounted.contains(staged.key()) => {
-                            unproven.push((volume, gaps));
+                            unproven.push(Damaged {
+                                volume,
+                                gaps,
+                                exponent: recovery_volume(&artifact.name)
+                                    .map_or(0, |slices| slices.start),
+                            });
                         }
                         _ => {}
                     }
@@ -1764,18 +1765,14 @@ impl Pipeline {
                     }
                 }
                 if !missing.is_empty() || !unproven.is_empty() {
-                    let plan = match verified.repair_plan(&context.store, &context.cancel).await {
+                    if deferred {
+                        return Ok(Verified::NeedRecovery {
+                            blocks: verified.missing_blocks(),
+                            checked,
+                        });
+                    }
+                    let plan = match verified.repair_plan() {
                         Ok(plan) => plan,
-                        Err(nzb_par2::Error::InsufficientRecovery { missing, available })
-                            if !deferred.is_empty() =>
-                        {
-                            return Ok(Verified::NeedRecovery {
-                                blocks: missing.saturating_sub(available).max(1),
-                                group: members.iter().find_map(|part| parity_name(&part.1.name)),
-                                unproven: Vec::new(),
-                                checked,
-                            });
-                        }
                         Err(err) => {
                             return failed::plan_failure(err, policy.retain_failed_output)
                                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
@@ -1840,24 +1837,12 @@ impl Pipeline {
                             replaced.push(posted.clone());
                         }
                     }
-                    for (volume, gaps) in unproven {
-                        let (staged, artifact, _) = members[volume];
-                        let exponent =
-                            recovery_volume(&artifact.name).map_or(0, |slices| slices.start);
-                        if plan
-                            .accounts_for(
-                                &executor,
-                                &context.store,
-                                volume,
-                                &gaps,
-                                exponent,
-                                &context.cancel,
-                            )
-                            .await
-                            .map_err(|err| error(err.to_string()))?
-                        {
-                            accounted.insert(staged.key().to_owned());
-                        }
+                    let proven = plan
+                        .accounts_for(&executor, &context.store, &unproven, &context.cancel)
+                        .await
+                        .map_err(|err| error(err.to_string()))?;
+                    for (volume, _) in unproven.iter().zip(proven).filter(|(_, proven)| *proven) {
+                        accounted.insert(members[volume.volume].0.key().to_owned());
                     }
                 }
                 if files
@@ -1905,44 +1890,10 @@ impl Pipeline {
             }
 
             stand_in::retire(&finished, &mut files, &mut unknown);
-            if !deferred.is_empty() && (unknown != 0 || files.values().any(|part| !part.complete)) {
-                return Ok(Verified::NeedRecovery {
-                    blocks: 1,
-                    group: None,
-                    unproven: Vec::new(),
-                    checked,
-                });
-            }
-            if !deferred.is_empty() {
-                // Its name does not prove that a file is a volume.
-                let (index, _) = context.index().await?;
-                let settings = context.settings()?;
-                let mut unproven = Vec::new();
-                let mut unverified = None;
-                for (number, name) in deferred {
-                    let file = &index.files()[*number];
-                    match download::probe_volume(&self.env, context, file, &settings).await {
-                        Some(set) if verified_sets.contains(&set) => {}
-                        Some(_) => unverified = Some(name.clone()),
-                        None => unproven.push(*number),
-                    }
-                }
-                download::flush_stats(context.db, true).await;
-                // One volume describes its whole set.
-                if unverified.is_some() || !unproven.is_empty() {
-                    let blocks = if unverified.is_some() {
-                        unproven.clear();
-                        1
-                    } else {
-                        usize::MAX
-                    };
-                    return Ok(Verified::NeedRecovery {
-                        blocks,
-                        group: unverified,
-                        unproven,
-                        checked,
-                    });
-                }
+            // Neither the name of a file nor its packet headers prove what is in it, so the files that
+            // are named like volumes are downloaded and checked too, also if nothing needs repair.
+            if deferred {
+                return Ok(Verified::NeedRecovery { blocks: 0, checked });
             }
             if unknown != 0
                 || files.is_empty()
@@ -2177,49 +2128,6 @@ impl Pipeline {
         .await
     }
 
-    async fn withdraw_published(&self) -> Result<Option<bool>> {
-        self.phase(WITHDRAW_PHASE, async |context| {
-            for _ in 0..WITHDRAW_PAGES {
-                if context.cancel.is_cancelled() {
-                    return Err(error("withdrawal cancelled"));
-                }
-                if !crate::coordinator::clean_outputs(context.env, context.db, context.id).await? {
-                    continue;
-                }
-                let prefix = format!("_staging/{}-verified", self.id);
-                let markers: Vec<String> = context
-                    .db
-                    .sql(
-                        "SELECT object_key FROM staging_uploads WHERE job_id = ?1
-                         AND substr(object_key, 1, length(?2)) = ?2",
-                        &[self.id.as_str().into(), prefix.as_str().into()],
-                    )?
-                    .all()
-                    .await?
-                    .results::<StagedKey>()?
-                    .into_iter()
-                    .map(|row| row.object_key)
-                    .collect();
-                let journal = context.journal();
-                for key in markers {
-                    context.store.0.delete(&key).await?;
-                    journal.forget(&key).await.map_err(storage_error)?;
-                }
-                context
-                    .db
-                    .sql(
-                        "UPDATE jobs SET output_prefix = NULL WHERE id = ?",
-                        &[self.id.as_str().into()],
-                    )?
-                    .run()
-                    .await?;
-                return Ok(true);
-            }
-            Ok(false)
-        })
-        .await
-    }
-
     async fn output(
         &self,
         scope: Option<&str>,
@@ -2442,23 +2350,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     } else {
         Vec::new()
     };
-    let (mut primary, deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
+    let (mut primary, mut deferred): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&index| {
         pp == 0 || !sizes[index].defer_parity || recovery_volume(&sizes[index].hint).is_none()
     });
-    let verified_parity = primary
-        .iter()
-        .copied()
-        .filter(|&index| parity_name(&sizes[index].hint).is_some())
-        .collect::<Vec<_>>();
-    let early_publication = direct_destination
-        && !keep_parity
-        && !verified_parity.is_empty()
-        && early_publication(&sizes, &all_plans, &policy);
+    let staged_unpack =
+        direct_destination && !keep_parity && unpacks_to_staging(&sizes, &all_plans, &policy);
     let mut plans = all_plans
         .into_iter()
         .filter(|plan| {
             archive_enabled(&policy, &plan.archive)
-                && (early_publication
+                && (staged_unpack
                     || !(direct_destination
                         && (!policy.deobfuscate || publication::has_path_catalog(&plan.archive))))
         })
@@ -2467,7 +2368,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let overlap_plan = if direct_destination
         && output_planning
         && sizes.first().is_some_and(|file| file.overlap_rar5)
-        && !early_publication
+        && !staged_unpack
         && !keep_parity
         && !policy.join_numbered_parts
         && !policy.join_transport_streams
@@ -2560,32 +2461,22 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut completion = Completion::new(articles, minimum);
-    let mut deferred: Vec<_> = deferred
-        .into_iter()
-        .map(|index| (index, parity_name(&sizes[index].hint).unwrap_or_default()))
-        .collect();
-    let verify_step = |name: String,
-                       downloads: Vec<Artifact>,
-                       deferred: Vec<(usize, String)>,
-                       checked: Rc<Vec<CheckedFile>>| {
-        let pipeline = pipeline.clone();
-        async move {
-            step_with_timeout(workflow, &name, "7 days", move || {
-                let (pipeline, downloads, deferred, checked) = (
-                    pipeline.clone(),
-                    downloads.clone(),
-                    deferred.clone(),
-                    checked.clone(),
-                );
-                async move {
-                    pipeline
-                        .verify(downloads, &deferred, keep_parity, &checked)
-                        .await
-                }
-            })
-            .await
-        }
-    };
+    let verify_step =
+        |name: String, downloads: Vec<Artifact>, deferred: bool, checked: Rc<Vec<CheckedFile>>| {
+            let pipeline = pipeline.clone();
+            async move {
+                step_with_timeout(workflow, &name, "7 days", move || {
+                    let (pipeline, downloads, checked) =
+                        (pipeline.clone(), downloads.clone(), checked.clone());
+                    async move {
+                        pipeline
+                            .verify(downloads, deferred, keep_parity, &checked)
+                            .await
+                    }
+                })
+                .await
+            }
+        };
     let initial_check = "PAR2 verification and repair";
     let inputs_unchanged = Rc::new(Cell::new(true));
     let downloads = async {
@@ -2617,7 +2508,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             let verified = verify_step(
                 initial_check.into(),
                 state.artifacts.clone(),
-                deferred.clone(),
+                !deferred.is_empty(),
                 Rc::new(Vec::new()),
             )
             .await;
@@ -2635,38 +2526,14 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         };
         Ok::<_, worker::Error>((downloaded, verified))
     };
-    let direct_unpack = async {
-        if early_publication {
-            (
-                Vec::new(),
-                direct::publish_verified(
-                    &pipeline,
-                    workflow,
-                    ready.clone(),
-                    plans,
-                    verified_parity,
-                    sizes
-                        .iter()
-                        .map(|file| file.hint.to_ascii_lowercase())
-                        .collect(),
-                )
-                .await,
-            )
-        } else {
-            (
-                direct::run(
-                    &pipeline,
-                    workflow,
-                    ready.clone(),
-                    plans,
-                    output_planning,
-                    policy.direct_unpack_concurrency,
-                )
-                .await,
-                (Vec::new(), false),
-            )
-        }
-    };
+    let direct_unpack = direct::run(
+        &pipeline,
+        workflow,
+        ready.clone(),
+        plans,
+        output_planning,
+        policy.direct_unpack_concurrency,
+    );
     let overlap_scope = format!("{}{}", pipeline.id, rar5::OVERLAP_SUFFIX);
     let overlap = async {
         let Some(plan) = overlap_plan.as_ref() else {
@@ -2721,11 +2588,8 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             ),
         }
     };
-    let (
-        downloaded,
-        (mut extracted, (mut published, early_incomplete)),
-        (overlapped, attempted_overlap, direct_fallback),
-    ) = futures_util::future::join3(downloads, direct_unpack, overlap).await;
+    let (downloaded, mut extracted, (overlapped, attempted_overlap, direct_fallback)) =
+        futures_util::future::join3(downloads, direct_unpack, overlap).await;
     extracted.extend(direct_fallback);
     let (downloaded, mut first_verified) = downloaded?;
     if !downloaded {
@@ -2762,22 +2626,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     verify_step(
                         name.clone(),
                         state.artifacts.clone(),
-                        deferred.clone(),
+                        !deferred.is_empty(),
                         checked.clone(),
                     )
                     .await
                 }
             };
-            if verified.is_err()
-                && (early_incomplete || !published.is_empty())
-                && withdraw_early(&pipeline, workflow).await?.is_none()
-            {
-                return Ok(cancelled);
-            }
             let Some(verified) = verified? else {
                 return Ok(cancelled);
             };
-            let (blocks, group, unproven) = match verified {
+            let blocks = match verified {
                 Verified::Files(files) => break (files, false, BTreeSet::new(), Vec::new()),
                 Verified::Fallback {
                     mut unchecked_archives,
@@ -2796,43 +2654,18 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                 }
                 Verified::NeedRecovery {
                     blocks,
-                    group,
-                    unproven,
                     checked: results,
                 } => {
                     checked = Rc::new(results);
-                    (blocks, group, unproven)
+                    blocks
                 }
                 Verified::Unrepairable { repair_failure } => {
-                    if (early_incomplete || !published.is_empty())
-                        && withdraw_early(&pipeline, workflow).await?.is_none()
-                    {
-                        return Ok(cancelled);
-                    }
                     return pipeline
                         .retain_failed(workflow, state.artifacts, repair_failure, &name, cancelled)
                         .await;
                 }
             };
-            if let Some(group) = group {
-                deferred.sort_by_key(|(_, name)| *name != group);
-            }
-            let mut advertised = 0usize;
-            let minimum = 1usize << round.min(9);
-            if !unproven.is_empty() {
-                deferred.retain(|(index, _)| unproven.contains(index));
-            }
-            let take = deferred
-                .iter()
-                .enumerate()
-                .find_map(|(position, &(index, _))| {
-                    advertised = advertised.saturating_add(
-                        recovery_volume(&sizes[index].hint).map_or(0, |volume| volume.len()),
-                    );
-                    (position + 1 >= minimum && advertised >= blocks).then_some(position + 1)
-                })
-                .unwrap_or(deferred.len());
-            let batch: Vec<_> = deferred.drain(..take).map(|(index, _)| index).collect();
+            let batch = std::mem::take(&mut deferred);
             if !download_batch(
                 &pipeline,
                 workflow,
@@ -2873,12 +2706,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         })
         .await;
-        if joined.is_err()
-            && (early_incomplete || !published.is_empty())
-            && withdraw_early(&pipeline, workflow).await?.is_none()
-        {
-            return Ok(cancelled);
-        }
         let Some(joined) = joined? else {
             return Ok(cancelled);
         };
@@ -2898,11 +2725,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             }
         }
         if unordered {
-            if (early_incomplete || !published.is_empty())
-                && withdraw_early(&pipeline, workflow).await?.is_none()
-            {
-                return Ok(cancelled);
-            }
             let repair_failure = failed::unrepairable(
                 "two files claim the same archive volume",
                 policy.retain_failed_output,
@@ -2981,8 +2803,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         && output_planning
         && archives.len() == 1
         && singles.is_empty()
-        && published.is_empty()
-        && !early_incomplete;
+        && extracted.is_empty();
     if attempted_overlap {
         if direct_rar5 && !verify_only && overlapped.as_ref() == archives.first() {
             let Some(path) = publish_rar5(&pipeline, workflow, &overlap_scope).await? else {
@@ -3010,9 +2831,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         for (position, archive) in archives.iter().enumerate() {
             if archive.format != "rar"
                 || extracted.iter().any(|(candidate, _)| candidate == archive)
-                || published
-                    .iter()
-                    .any(|early| same_archive(archive, &early.archive))
             {
                 continue;
             }
@@ -3039,6 +2857,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     let mut stream_destination = resumed_rar5.is_empty()
+        && extracted.is_empty()
         && direct_destination
         && !verify_only
         && !archives.is_empty()
@@ -3047,8 +2866,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     if stream_destination && policy.deobfuscate {
         stream_destination = false;
         if archives.iter().all(publication::has_path_catalog)
-            && published.is_empty()
-            && !early_incomplete
             && (archives.len() == 1 || check_multi_archive_paths)
             && archives
                 .iter()
@@ -3077,20 +2894,6 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
             };
             stream_destination = static_names;
         }
-    }
-    if early_incomplete
-        || !published.is_empty()
-            && !(stream_destination
-                && published.iter().all(|early| {
-                    archives
-                        .iter()
-                        .any(|archive| same_archive(archive, &early.archive))
-                }))
-    {
-        if withdraw_early(&pipeline, workflow).await?.is_none() {
-            return Ok(cancelled);
-        }
-        published.clear();
     }
     let mut checked = None;
     if check_in_publication {
@@ -3124,22 +2927,15 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         }
     }
     if stream_destination {
-        let mut completed = published
-            .iter()
-            .map(|early| early.scope.clone())
-            .collect::<Vec<_>>();
-        let mut output = published.last().map(|early| early.path.clone());
+        let mut completed = Vec::new();
+        let mut output = None;
         let first_checked = checked.is_some();
         if let Some((scope, path)) = checked {
             output = Some(path);
             completed.push(scope);
         }
         for (position, archive) in archives.into_iter().enumerate() {
-            if (first_checked && position == 0)
-                || published
-                    .iter()
-                    .any(|early| same_archive(&archive, &early.archive))
-            {
+            if first_checked && position == 0 {
                 continue;
             }
             let scope = format!("{}-destination{position}", pipeline.id);
@@ -3469,10 +3265,6 @@ fn prepared_outcome(
     }))
 }
 
-fn same_archive(left: &Archive, right: &Archive) -> bool {
-    left == right
-}
-
 fn same_slot(left: &str, right: &str) -> bool {
     let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
     left == right
@@ -3485,28 +3277,10 @@ fn all_covered(covered: &BTreeSet<(String, String)>, volumes: &[Artifact]) -> bo
         .all(|volume| covered.contains(&(volume.scope.clone(), volume.key.clone())))
 }
 
-async fn withdraw_early(pipeline: &Pipeline, workflow: &WorkflowStep) -> Result<Option<()>> {
-    let rounds = publication::MAX_OUTPUTS.div_ceil(24 * WITHDRAW_PAGES) + 1;
-    for round in 0..rounds {
-        let Some(done) = step(workflow, &format!("withdraw early publication {round}"), {
-            let pipeline = pipeline.clone();
-            move || {
-                let pipeline = pipeline.clone();
-                async move { pipeline.withdraw_published().await }
-            }
-        })
-        .await?
-        else {
-            return Ok(None);
-        };
-        if done {
-            return Ok(Some(()));
-        }
-    }
-    Err(error("early publication could not be withdrawn"))
-}
-
-fn early_publication(
+/// Whether to unpack the archives of a job to staging during the download, and not straight to the
+/// destination after it. Nothing may go to the destination before all files are verified. A single
+/// archive is only whole at the end of the download, so it would gain nothing from this.
+fn unpacks_to_staging(
     sizes: &[FilePlan],
     plans: &[direct::PlannedArchive],
     policy: &crate::output::Policy,
@@ -3519,8 +3293,8 @@ fn early_publication(
         .iter()
         .filter(|plan| plan.archive.format == "rar" && plan.indices.len() == 1)
         .count();
-    !plans.is_empty()
-        && plans.len() <= MAX_EARLY_ARCHIVES
+    planned.len() < sizes.len()
+        && (2..=MAX_STAGED_ARCHIVES).contains(&plans.len())
         && single_rar < 2
         && plans.iter().all(|plan| {
             archive_enabled(policy, &plan.archive)

@@ -6053,7 +6053,7 @@ async function damagedStartSmoke(bucket, published, fetched) {
         { sizes: [index[1].length, 1_000, 100], lost: 1 })], null]),
     ["other data after packets with an archive", [post(zip[1], { name: zip[0] }), post(par2Index([zip], 4_096, true), { name: "zip.par2" }),
       ...plain(mixed.subarray(0, 1_604), "mixed.par2", { sizes: [index[1].length, 1_000, 100], lost: 1 })], null, "3"],
-    // On demand, a file with the name of a volume is not downloaded unless it is needed.
+    // On demand, a file with the name of a volume is downloaded after the first check.
     ...[["whole", {}], ["damaged", lostTail]].flatMap(([state, damage]) => {
       const files = (body, lost) => [post(film, { ...damage, name: "film.bin" }), ...parity(), post(body, { ...lost, name: "swap.vol2+1.par2" })];
       return [[`ordinary volume name beside a ${state} film`, files(lone), [...repaired, ["swap.vol2+1.par2", lone]]],
@@ -6676,7 +6676,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const whole = await add("Early publication without damage", ["early-par2", "early-first", "early-second"], 0, "", { pp: "3" });
   assert.equal((await finished(whole)).status, "Completed");
   const wholeReceipt = await api(`/api/receipts/${whole}`);
-  assert.ok(wholeReceipt.totals.steps - wholeReceipt.stages.fetch.steps <= 5, JSON.stringify(wholeReceipt));
+  // Two archives take one step each to unpack to staging. After the check, their output is prepared and published.
+  assert.ok(wholeReceipt.totals.steps - wholeReceipt.stages.fetch.steps <= 8, JSON.stringify(wholeReceipt));
   const queue = await mf.getDurableObjectNamespace("QUEUE", "control");
   const coordinator = queue.get(queue.idFromName("queue"));
   const settled = await coordinator.fetch(`https://queue.internal/fixture-settled?id=${early}`);

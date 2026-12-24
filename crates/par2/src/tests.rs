@@ -92,7 +92,7 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
             [BlockStatus::Missing, BlockStatus::Missing]
         );
         assert_eq!(check.missing_blocks(), 3);
-        let plan = check.repair_plan(&storage, &cancel).await.unwrap();
+        let plan = check.repair_plan().unwrap();
         let ranges = CountingRanges {
             storage: &storage,
             reads: Cell::new(0),
@@ -131,7 +131,7 @@ fn independent_par2_fixture_recovers_missing_file_and_damaged_block() {
             .await
             .unwrap();
         assert!(repaired.files().iter().all(|file| file.complete));
-        let plan = repaired.repair_plan(&storage, &cancel).await.unwrap();
+        let plan = repaired.repair_plan().unwrap();
         for (&exponent, slice) in &set.recovery {
             let mut generated = Vec::new();
             for offset in [0, 4] {
@@ -356,7 +356,7 @@ fn wrong_size_duplicate_and_foreign_packets_do_not_inflate_recovery() {
                 .await
                 .unwrap();
             assert!(matches!(
-                missing.repair_plan(&storage, &cancel).await,
+                missing.repair_plan(),
                 Err(Error::InsufficientRecovery {
                     missing: 2,
                     available: 1
@@ -375,8 +375,7 @@ fn wrong_size_duplicate_and_foreign_packets_do_not_inflate_recovery() {
                 .await
                 .unwrap();
             let repaired = verified
-                .repair_plan(&storage, &cancel)
-                .await
+                .repair_plan()
                 .unwrap()
                 .stage_files(
                     &InlineExecutor(&storage),
@@ -415,7 +414,7 @@ fn grouped_repair_assembles_multiple_stripes_and_odd_file_tails() {
                 .await
                 .unwrap();
             let verification = set.verify(&storage, |_| None, &cancel).await.unwrap();
-            let plan = verification.repair_plan(&storage, &cancel).await.unwrap();
+            let plan = verification.repair_plan().unwrap();
             let ranges = CountingRanges {
                 storage: &storage,
                 reads: Cell::new(0),
@@ -543,8 +542,7 @@ fn multi_part_repair_copies_intact_and_rebuilt_ranges_in_order() {
             .unwrap();
         assert_eq!(verified.missing_blocks(), 3);
         let repaired = verified
-            .repair_plan(&storage, &cancel)
-            .await
+            .repair_plan()
             .unwrap()
             .stage_files(
                 &InlineExecutor(&storage),
@@ -675,8 +673,7 @@ fn repaired_parts_must_hold_the_hashed_bytes() {
                     failing_hash,
                 };
                 let repaired = verified
-                    .repair_plan(&storage, &cancel)
-                    .await
+                    .repair_plan()
                     .unwrap()
                     .stage_files(&executor, &storage, job, &[(0, "big".into())], &cancel)
                     .await;
@@ -824,8 +821,7 @@ fn a_failed_copy_stops_the_source_hash() {
                 .await
                 .unwrap();
             Ok(verified
-                .repair_plan(&storage, &cancel)
-                .await
+                .repair_plan()
                 .unwrap()
                 .stage_files(&executor, &storage, job, &[(0, "big".into())], &cancel)
                 .await
@@ -1338,8 +1334,7 @@ fn rebuilt_file_rejects_forged_digest(packet: &[u8; 16]) {
                 .await
                 .unwrap();
             let result = verified
-                .repair_plan(&storage, &cancel)
-                .await
+                .repair_plan()
                 .unwrap()
                 .stage_files(
                     &InlineExecutor(&storage),
@@ -1643,24 +1638,6 @@ fn stripe_terms_share_one_input_buffer() {
     assert_eq!(output, expected);
 }
 
-struct ByteCounter<'a> {
-    storage: &'a support::Memory,
-    bytes: Cell<u64>,
-}
-
-impl RangeStore for ByteCounter<'_> {
-    async fn read_range(
-        &self,
-        key: &str,
-        offset: u64,
-        length: usize,
-    ) -> nzb_storage::Result<Vec<u8>> {
-        let bytes = self.storage.read_range(key, offset, length).await?;
-        self.bytes.set(self.bytes.get() + bytes.len() as u64);
-        Ok(bytes)
-    }
-}
-
 const LARGE_BLOCK: usize = 1024 * 1024;
 const LARGE_ROWS: usize = 8;
 
@@ -1683,116 +1660,56 @@ fn damage_slice(volume: &mut [u8], row: usize) {
 }
 
 #[test]
-fn large_block_recovery_is_checked_only_when_selected() {
-    let storage = support::Memory::default();
-    let cancel = CancellationToken::new();
-    let (original, volume, source) = large_block_set(&[1]);
-    futures_executor::block_on(run_job(&storage, &storage, "lazy", &cancel, async |job| {
-        let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
-        let source = job.stage("source", stream::iter([Ok(source)])).await?;
-        let volumes = [&volume];
-        let counter = ByteCounter {
-            storage: &storage,
-            bytes: Cell::new(0),
-        };
-        let set = RecoverySet::read(&counter, &volumes, &cancel)
-            .await
-            .unwrap();
-        assert_eq!(set.recovery_slices(), LARGE_ROWS);
-        assert!(counter.bytes.get() < 128 * 1024, "{}", counter.bytes.get());
-        let verified = set
-            .verify(&storage, |_| Some(&source), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(verified.missing_blocks(), 1);
-        counter.bytes.set(0);
-        let plan = verified.repair_plan(&counter, &cancel).await.unwrap();
-        assert_eq!(counter.bytes.get(), LARGE_BLOCK as u64);
-        let repaired = plan
-            .stage_files(
-                &InlineExecutor(&storage),
-                &storage,
-                job,
-                &[(0, "big".into())],
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(storage.get(repaired[0].key()).unwrap() == original);
-        Ok(())
-    }))
-    .unwrap();
-}
-
-#[test]
-fn a_damaged_selected_slice_falls_back_to_the_next_exponent() {
-    let storage = support::Memory::default();
-    let cancel = CancellationToken::new();
-    let (original, mut volume, source) = large_block_set(&[1]);
-    damage_slice(&mut volume, 0);
-    futures_executor::block_on(run_job(&storage, &storage, "fall", &cancel, async |job| {
-        let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
-        let source = job.stage("source", stream::iter([Ok(source)])).await?;
-        let volumes = [&volume];
-        let set = RecoverySet::read(&storage, &volumes, &cancel)
-            .await
-            .unwrap();
-        let verified = set
-            .verify(&storage, |_| Some(&source), &cancel)
-            .await
-            .unwrap();
-        let counter = ByteCounter {
-            storage: &storage,
-            bytes: Cell::new(0),
-        };
-        let plan = verified.repair_plan(&counter, &cancel).await.unwrap();
-        assert_eq!(counter.bytes.get(), 2 * LARGE_BLOCK as u64);
-        let repaired = plan
-            .stage_files(
-                &InlineExecutor(&storage),
-                &storage,
-                job,
-                &[(0, "big".into())],
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(storage.get(repaired[0].key()).unwrap() == original);
-        Ok(())
-    }))
-    .unwrap();
-}
-
-#[test]
-fn too_few_intact_large_block_slices_are_unrepairable() {
-    let storage = support::Memory::default();
-    let cancel = CancellationToken::new();
-    let (_, mut volume, source) = large_block_set(&[0, 1]);
-    for row in 0..LARGE_ROWS - 1 {
-        damage_slice(&mut volume, row);
+fn a_damaged_large_slice_is_not_used() {
+    for (blocks, rows, enough) in [
+        (&[1][..], 0..0, true),
+        (&[1], 0..1, true),
+        (&[0, 1], 0..LARGE_ROWS - 1, false),
+    ] {
+        let storage = support::Memory::default();
+        let cancel = CancellationToken::new();
+        let (original, mut volume, source) = large_block_set(blocks);
+        for row in rows.clone() {
+            damage_slice(&mut volume, row);
+        }
+        futures_executor::block_on(run_job(&storage, &storage, "large", &cancel, async |job| {
+            let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
+            let source = job.stage("source", stream::iter([Ok(source)])).await?;
+            let volumes = [&volume];
+            let set = RecoverySet::read(&storage, &volumes, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(set.recovery_slices(), LARGE_ROWS - rows.len());
+            // The damage arrived, so the volume is another file.
+            assert_eq!(set.unproven(0, &[]).is_some(), rows.is_empty());
+            let verified = set
+                .verify(&storage, |_| Some(&source), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(verified.missing_blocks(), blocks.len());
+            let plan = match verified.repair_plan() {
+                Ok(plan) if enough => plan,
+                Err(Error::InsufficientRecovery {
+                    missing: 2,
+                    available: 1,
+                }) if !enough => return Ok(()),
+                other => panic!("{:?}", other.err()),
+            };
+            let repaired = plan
+                .stage_files(
+                    &InlineExecutor(&storage),
+                    &storage,
+                    job,
+                    &[(0, "big".into())],
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert!(storage.get(repaired[0].key()).unwrap() == original);
+            Ok(())
+        }))
+        .unwrap();
     }
-    futures_executor::block_on(run_job(&storage, &storage, "few", &cancel, async |job| {
-        let volume = job.stage("volume", stream::iter([Ok(volume)])).await?;
-        let source = job.stage("source", stream::iter([Ok(source)])).await?;
-        let volumes = [&volume];
-        let set = RecoverySet::read(&storage, &volumes, &cancel)
-            .await
-            .unwrap();
-        let verified = set
-            .verify(&storage, |_| Some(&source), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(verified.missing_blocks(), 2);
-        assert!(matches!(
-            verified.repair_plan(&storage, &cancel).await,
-            Err(Error::InsufficientRecovery {
-                missing: 2,
-                available: 1
-            })
-        ));
-        Ok(())
-    }))
-    .unwrap();
 }
 
 /// Blocks 0 and 1 tell the files apart, block 2 is the same, and block 3 of the first is zeros.
@@ -1892,12 +1809,11 @@ fn a_file_is_known_by_the_checksum_of_its_unpadded_bytes() {
 }
 
 /// Whether a volume of a two-file set is accounted for, given what arrived of it. The second file
-/// is lost, so what the lost slice held is computed from another slice.
+/// is lost, so what a damaged slice held is computed from an intact slice of another volume.
 fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
     let storage = support::Memory::default();
     let cancel = CancellationToken::new();
-    let first: Vec<u8> = (0..500).map(|byte| (byte * 7 + 1) as u8).collect();
-    let second: Vec<u8> = (0..300).map(|byte| (byte * 3 + 5) as u8).collect();
+    let (first, second) = two_files();
     let intact = two_file_parity(400, &first, &second);
     let mut volume = intact.clone();
     change(&mut volume);
@@ -1918,7 +1834,7 @@ fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
             let set = RecoverySet::read(&storage, &volumes, &cancel)
                 .await
                 .unwrap();
-            assert_eq!(set.uncovered(0, &[]), Some(&[][..]));
+            assert_eq!(set.unproven(0, &[]), Some(&[][..]));
             let verified = set
                 .verify(
                     &storage,
@@ -1927,12 +1843,24 @@ fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
                 )
                 .await
                 .unwrap();
-            let plan = verified.repair_plan(&storage, &cancel).await.unwrap();
-            let executor = InlineExecutor(&storage);
-            result = plan
-                .accounts_for(&executor, &storage, 1, gaps, 0, &cancel)
+            let plan = verified.repair_plan().unwrap();
+            // The intact volume is in the list too: one volume does not decide for another.
+            let damaged = |volume, gaps: &[(u64, u64)]| Damaged {
+                volume,
+                gaps: gaps.to_vec(),
+                exponent: 0,
+            };
+            let proven = plan
+                .accounts_for(
+                    &InlineExecutor(&storage),
+                    &storage,
+                    &[damaged(1, gaps), damaged(0, &[])],
+                    &cancel,
+                )
                 .await
                 .unwrap();
+            assert!(proven[1]);
+            result = proven[0];
             Ok(())
         },
     ))
@@ -1940,10 +1868,18 @@ fn accounted(change: impl Fn(&mut Vec<u8>), gaps: &[(u64, u64)]) -> bool {
     result
 }
 
+fn two_files() -> (Vec<u8>, Vec<u8>) {
+    (
+        (0..500).map(|byte| (byte * 7 + 1) as u8).collect(),
+        (0..300).map(|byte| (byte * 3 + 5) as u8).collect(),
+    )
+}
+
 #[test]
 fn a_volume_is_accounted_for_by_what_arrived_of_each_packet() {
     let same = |_: &mut Vec<u8>| {};
-    let parity = two_file_parity(400, &[1; 500], &[2; 300]);
+    let (first, second) = two_files();
+    let parity = two_file_parity(400, &first, &second);
     let size = parity.len() as u64;
     let (slice, next) = (size - 2 * 468, size - 468);
     assert!(parity[slice as usize + 48..].starts_with(b"PAR 2.0\0RecvSlic"));
@@ -1952,12 +1888,31 @@ fn a_volume_is_accounted_for_by_what_arrived_of_each_packet() {
     assert!(!accounted(|volume| volume.push(0), &[]));
     assert!(!accounted(|volume| volume.fill(7), &[]));
     assert!(!accounted(|volume| volume[slice as usize + 100] ^= 1, &[]));
-    // A header that arrived covers the lost part of its packet.
-    assert!(accounted(same, &[(slice + 100, slice + 200)]));
-    assert!(accounted(same, &[(slice + 64, next)]));
-    // Without its header, a slice is known by what it must hold.
-    assert!(accounted(same, &[(slice, slice + 100)]));
-    assert!(accounted(same, &[(next - 20, next + 101)]));
+    // What arrived of a slice is what the files give for it, with its header or without it.
+    for gap in [
+        (slice + 100, slice + 200),
+        (slice + 64, next),
+        (slice, slice + 100),
+        (slice + 20, slice + 30),
+        (next - 20, next + 101),
+    ] {
+        assert!(accounted(same, &[gap]), "{gap:?}");
+        let other = |volume: &mut Vec<u8>| {
+            for at in slice + 300..slice + 310 {
+                volume[at as usize] ^= 0x55;
+            }
+        };
+        assert_eq!(
+            accounted(other, &[gap]),
+            gap == (slice + 64, next),
+            "{gap:?}"
+        );
+        // The part of the header that arrived counts too.
+        if gap.0 > slice + 32 || gap.1 < slice + 50 {
+            let other = |volume: &mut Vec<u8>| volume[slice as usize + 18] ^= 1;
+            assert!(!accounted(other, &[gap]), "{gap:?}");
+        }
+    }
     assert!(accounted(
         same,
         &[
@@ -1984,4 +1939,21 @@ fn a_volume_is_accounted_for_by_what_arrived_of_each_packet() {
     let short = |volume: &mut Vec<u8>| volume.extend([0; 468]);
     assert!(!accounted(short, &[(size, size + 468)]));
     assert!(!accounted(short, &[(size, size + 300)]));
+}
+
+#[test]
+fn a_damaged_packet_without_a_slice_is_compared_with_an_intact_copy() {
+    let same = |_: &mut Vec<u8>| {};
+    let (first, second) = two_files();
+    let parity = two_file_parity(400, &first, &second);
+    let checksums = parity
+        .windows(16)
+        .position(|kind| kind == b"PAR 2.0\0IFSC\0\0\0\0")
+        .unwrap() as u64
+        - 48;
+    assert!(accounted(same, &[(checksums + 70, checksums + 90)]));
+    let other = |volume: &mut Vec<u8>| volume[checksums as usize + 95] ^= 1;
+    assert!(!accounted(other, &[(checksums + 70, checksums + 90)]));
+    // Without its checksum, nothing says which packet it was.
+    assert!(!accounted(same, &[(checksums + 16, checksums + 32)]));
 }
