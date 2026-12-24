@@ -26,7 +26,45 @@ The `Migrations` job in `Check` (`.github/scripts/check-migrations.cjs`) catches
 1. Environment `production` holds `CLOUDFLARE_API_TOKEN`, `R2_S3_ACCESS_KEY_ID`, `R2_S3_SECRET_ACCESS_KEY`, `WEB_ANALYTICS_SITE_TOKEN`, `CLOUDFLARE_OBSERVABILITY_TOKEN` and `OPS_ALERT_WEBHOOK` as secrets and `CLOUDFLARE_ACCOUNT_ID` as a variable. Its only protection is a branch policy for `main`.
 2. Environment `staging` holds the non-production `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, the `WORKERS_DEV_SUBDOMAIN` variable and the test-site sweep key. Its branch policy admits `main` only; `preview.yml` runs from `main` (`pull_request_target`) and builds PR code in a job without secrets. Optional variables `PREVIEW_CF_ACCESS_TEAM_DOMAIN` and `PREVIEW_CF_ACCESS_AUD` put an Access application in front of previews; without them preview control denies requests.
 3. The `preview` label exists in the repository.
-4. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+4. Each workflow that uses `pull_request_target` has an [Actions policy](#actions-policies).
+5. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+
+### Actions policies
+
+GitHub [blocks `pull_request_target` by default](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target) in public repositories. Each workflow that uses it needs a repository policy that targets the file. The policies live in **Settings > Actions > Policies**, not in git, so no check in CI notices a missing one.
+
+| Workflow | Policy | Allowed events |
+| -------- | ------ | -------------- |
+| `pr-vouch.yml` | `Events for pr-vouch` (39642) | `pull_request_target`, `issue_comment`, `push` |
+| `pr-limits.yml` | `Events for pr-limits` (39643) | `pull_request_target`, `schedule`, `workflow_dispatch` |
+| `preview-cleanup.yml` | `Events for preview-cleanup` (39648) | `pull_request_target`, `workflow_dispatch` |
+| `preview.yml` | `Events for preview` (39649) | `pull_request_target` |
+
+A policy blocks every event it does not list, so it must name each event under the file's `on:`. When you rename one of these files or change its events, update the policy too. Before you allow `pull_request_target` for another file, confirm that no job runs PR code with secrets or a write token. Print the live policies with:
+
+```sh
+repo=repos/TogetherWeOwn/orvyn
+gh api "$repo/actions/policies" --jq '.policies[].id' | while read -r id; do
+  gh api "$repo/actions/policies/$id" --jq '"\(.id) \(.enforcement) \(.conditions.workflow_path.include) \(.rules[].parameters.allowed_events)"'
+done
+```
+
+**When a run has no jobs.** A blocked run ends at once as `startup_failure` with zero jobs and no log. `gh run view` blames "a workflow file issue", but the file can be valid, and its other events can still pass. **Policy insights**, below **Policies** in the settings sidebar, lists blocked runs. An organization owner can read the reason in the audit log:
+
+```sh
+gh api -X GET orgs/TogetherWeOwn/audit-log -f per_page=5 \
+  -f phrase='repo:TogetherWeOwn/orvyn action:workflows.actions_policy_violation' \
+  --jq '.[] | "\(.created_at / 1000 | todate) \(.event_name): \(.violations[].message)"'
+```
+
+**To verify a policy.** GitHub refuses to re-run a `startup_failure`, so use a new pull request. A push to an open one does not start PR Limits. Then list the runs for its head commit:
+
+```sh
+gh run list --commit "$HEAD_SHA" --event pull_request_target --json workflowName,conclusion,url
+```
+
+- **PR Vouch and PR Limits** start when the PR opens. Both must end in `success`, and PR Vouch must leave one `vouch:` label on the PR.
+- **Deploy preview and Clean up preview** do not start when a PR opens. Without the `preview` label their later runs are `skipped`, which is not proof that they work. Check them the next time a PR needs a [preview](./00_development.md#test-sites): the first must comment the site's URL, and the second must delete the site when the label is removed or the PR closes.
 
 ## After a deploy
 
