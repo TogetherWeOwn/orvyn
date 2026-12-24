@@ -5957,6 +5957,18 @@ async function damagedStartSmoke(bucket, published, fetched) {
     return copy;
   };
   const interior = [1, 2, 3, 4, 5, 6, 7];
+  // The packets of the film's volume, with other packets between the slices as in the larger volumes
+  // of par2cmdline.
+  const packets = [];
+  for (let at = 0; at < volume[1].length; at += packets.at(-1).length) {
+    packets.push(volume[1].subarray(at, at + Number(volume[1].readBigUInt64LE(at + 8))));
+  }
+  const [slice, main, description, checksums, nextSlice] = packets;
+  const woven = Buffer.concat([slice, main, nextSlice, description, checksums, ...packets.slice(5)]);
+  const articles = (body, size) => Array.from({ length: Math.ceil(body.length / size) }, (_, n) => Math.min(size, body.length - n * size));
+  // The volume beside a film. `body` is what was posted, and one of its articles is lost.
+  const wovenLost = (size, lost, damaged, body = woven, whole) => [post(film, damaged ? { ...lostTail, name: "film.bin" } : {}),
+    ...parity(), post(body, { name: "suspect.vol0+2.par2", sizes: articles(woven, size), lost, whole })];
   // The damaged film has a second, genuine volume that repairs it.
   const beside = (set, spare, damaged, ...suspect) => [post(film, damaged ? { ...lostTail, name: "film.bin" } : {}),
     post(set, { name: "set.par2" }), ...damaged ? [post(spare, { name: "spare.vol0+1.par2" })] : [], post(...suspect)];
@@ -5997,12 +6009,10 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
     ["lost first article of one block", [post(note[1], { sizes: [2_000, 4_000], lost: 0, whole: note[1] }),
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [note]],
-    // Whole packets are lost at its end, and nothing tells that they were packets.
     ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
-      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], null],
-    // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
     ["scrambled volume with a lost start", [post(film), parity()[0],
-      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
+      post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], repaired],
     ["whole files that end with PAR2 data", [post(film), ...parity(), post(backup, { name: "backup.bin" }), post(bundle, { name: "bundle.7z" })],
       [...repaired, ["backup.bin", backup], ["bundle.7z", bundle]]],
     ["incomplete file that ends with PAR2 data", [post(film), ...parity(), post(backup, lostBackup)], null],
@@ -6082,14 +6092,16 @@ async function damagedStartSmoke(bucket, published, fetched) {
         [`film and a look-alike with a name of set ${order}`, [...files(), post(film)], [...repaired, file, ["d0", tail]]],
         [`incomplete look-alike with a name of set ${order}`, files(lostTail), null]];
     }),
-    // Article 1 holds the header of a slice. The rest of the slice is what the film gives for it, so
-    // the damaged volume stays usable. The other articles hold whole packets, of which nothing is left.
+    // All that arrived is what the set and the film give for it, so the damaged volume stays usable.
     ...[0, 1, 2].flatMap((lost) => [[`volume without article ${lost}`,
-      [post(film, { ...lostTail, name: "film.bin" }), parity()[0], slicesLost(lost)], lost === 1 ? repaired : null],
-      [`whole film and a volume without article ${lost}`, [post(film), parity()[0], slicesLost(lost)], lost === 1 ? repaired : null]]),
-    // The same bytes arrive as from the volume without its last article, so both must fail.
-    ["other data after a slice", [post(film), ...parity(), post(Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, volume[1].length - 5_500)]),
-      { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost: 2 })], null],
+      [post(film, { ...lostTail, name: "film.bin" }), parity()[0], slicesLost(lost)], repaired],
+      [`whole film and a volume without article ${lost}`, [post(film), parity()[0], slicesLost(lost)], repaired]]),
+    // The other data is lost too. The article after it has the checksum, or the length is not that of packets.
+    ...[["another checksum", [4_500, 1_000, 3_000, 732], true], ["another length", [4_500, 1_000, 3_736], false]].map(([place, sizes, summed]) => {
+      const body = Buffer.concat([volume[1].subarray(0, 5_500), lone.subarray(0, 3_000), volume[1].subarray(8_500), Buffer.alloc(summed ? 0 : 4)]);
+      return [`lost other data after a slice, ${place}`, [post(film), ...parity(),
+        post(body, { name: volume[0], sizes, lost: 2, whole: summed ? body : undefined })], null];
+    }),
     ["other data in a slice without a header", [post(film), parity()[0], post(Buffer.concat([volume[1].subarray(0, 5_500), changed(volume[1], 6_001).subarray(5_500)]),
       { name: volume[0], sizes: [4_500, 1_000, volume[1].length - 5_500], lost: 1 })], null],
     // Packet boundaries and the set ID say nothing about the bytes inside a packet.
@@ -6116,10 +6128,34 @@ async function damagedStartSmoke(bucket, published, fetched) {
       [post(zip[1], { name: zip[0] }), post(par2Index([zip], 4_096), { name: "zip.par2" }),
         post(foreign(zipVolume, zipSizes, 2), { name: "zip.vol0+1.par2", sizes: zipSizes, lost })],
       lost < 0 ? [["inside/inside.txt", inside[1]], ["zip.vol0+1.par2", foreign(zipVolume, zipSizes, 2)]] : null, "3"]),
+    // A lost article can hold the end of one packet, whole packets, and the start of one more.
+    ...[3_000, 5_000].flatMap((size) => articles(woven, size).flatMap((_, lost) => [false, true].map((damaged) => [
+      `interleaved volume without article ${lost} of ${size} beside a ${damaged ? "damaged" : "whole"} film`,
+      wovenLost(size, lost, damaged), repaired]))),
+    ...[1, 3].map((lost) => [`interleaved volume without article ${lost} and another byte beside it`,
+      wovenLost(3_000, lost, false, changed(woven, lost * 3_000 - 1)), null]),
+    // The poster gave the checksum of the whole file.
+    ...[0, 1, 2].map((lost) => [`interleaved volume without article ${lost} and its checksum`,
+      wovenLost(3_000, lost, true, woven, woven), repaired]),
+    ["interleaved volume without article 1 and the checksum of another file",
+      wovenLost(3_000, 1, false, changed(woven, 3_100), changed(woven, 3_100)), null],
+    // Only the lost article holds other bytes, and the checksum of the whole file shows it.
+    ...[
+      ["a 1 MiB slice", hugeIndex, huge, hugeSizes, 6, "holiday.bin"],
+      ["most of a slice", largeIndex, large, largeVolume.sizes, 6, "suspect.vol0+1.par2"],
+      ["the first of two slices", index[1], volume[1], smallSizes, 2, "holiday.bin"],
+      ["the block checksums", largeIndex, large, checksumSizes, 1, "suspect.vol0+1.par2"],
+    ].flatMap(([place, set, genuine, sizes, lost, name]) => {
+      const body = foreign(genuine, sizes, lost);
+      return [[`other data only in the lost article of ${place}`,
+        beside(set, genuine, false, body, { name, sizes, lost, whole: body }), null],
+      [`lost article in ${place} of a volume with its checksum`,
+        beside(set, genuine, true, genuine, { name: "suspect.vol0+1.par2", sizes, lost, whole: genuine }), repaired]];
+    }),
     // The set of this volume is the only one that describes the note.
     ["volume of another set", [post(film), ...parity(), post(noteSet, { name: "swap.vol2+1.par2" })], [...repaired, note]],
     ["large volume without its first article", [post(film), post(largeIndex, { name: "large.par2" }), post(large, { ...largeVolume, lost: 0 })], repaired],
-    ["large volume without its last article", [post(film), post(largeIndex, { name: "large.par2" }), post(large, { ...largeVolume, lost: 8 })], null],
+    ["large volume without its last article", [post(film), post(largeIndex, { name: "large.par2" }), post(large, { ...largeVolume, lost: 8 })], repaired],
     // The only volume of another set lost its first packet. It must not hide the set of the film.
     ["damaged volume of another set", [post(noteSet, { name: "note.par2", sizes: [200, noteSet.length - 200], lost: 0 }), post(note[1], { name: note[0] }),
       post(film, { ...lostTail, name: "film.bin" }), ...parity()], [...repaired, note]],
