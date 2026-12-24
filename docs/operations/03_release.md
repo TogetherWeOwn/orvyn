@@ -69,7 +69,7 @@ head_sha=$(gh pr view "${pr:?set pr to the PR number}" --repo TogetherWeOwn/orvy
     --json headSha,workflowName,status,conclusion,url
 ```
 
-Keep both `:?` guards. Given an empty value, `gh pr view` picks a PR itself and `gh run list` lists the runs of every commit, so another PR's `success` can look like proof.
+Keep both `:?` guards. Given an empty value, `gh pr view` uses the current branch's PR and `gh run list` lists the runs of every commit, so another PR's `success` can look like proof.
 
 - **PR Vouch and PR Limits** start when the PR opens. Both must end in `success`, and PR Vouch must leave one `vouch:` label on the PR.
 - **Deploy preview** does not start when a PR opens. It deploys when someone adds the `preview` label, and again when a PR with that label gets a push or is reopened.
