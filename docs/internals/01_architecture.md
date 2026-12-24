@@ -29,6 +29,7 @@ Cloudflare may run several Durable Objects of one class in the same isolate, whe
 - D1 is the only SQL database, one per environment, shared by control and articles.
 - The R2 staging bucket holds temporary data in multipart parts (`PART_SIZE`), never one object per article, and is cleaned up on completion or cancellation. The final destination is `nzb-completed` or an external S3-compatible bucket, chosen at runtime in the dashboard.
 - Record usage per job and Workflow step in D1. Aggregate route, job and failure metrics in Analytics Engine.
+- PAR2 can rebuild a file from blocks of a download that is not that file, so the finished file does not prove what the download was. Such a look-alike is published beside the finished file only when the poster's checksums cover all of its bytes: one on every article, or one for the whole file. It is dropped when PAR2 finds no damage in it, or when the poster gave it the checksum of the finished file. Otherwise the job fails. A lost article and an article without a checksum can both hide the only difference between two files of one size.
 
 ## Transport
 

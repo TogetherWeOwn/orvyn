@@ -84,6 +84,17 @@ Cloudflare does not roll a Worker back past a Durable Object migration. Control 
 2. Wait until `queue_control.previous_coordinator` is `NULL` and `coordinator` is `queue`, about six minutes later. The regional object clears that column itself, after deleting its alarm, so a `NULL` means it has stopped. Its logs show `queue_coordinator_retired`.
 3. Deploy the older version. Older code ignores the added columns.
 
+### Deploying the PAR2 check for the first time
+
+Merging #329 deploys it. The build before it goes on running jobs until the new one has taken over, and it can show a job as `Completed` with a damaged file. The newer build does not check a job that is already in history. So drain the queue before you merge:
+
+1. Run `SELECT name FROM d1_migrations WHERE name LIKE '%publication_folder.sql'` on every database that the release reaches. If it returns a row, stop and do not merge. That database already ran a draft of the migration, so the deploy would skip the final one, or fail on it before it uploads a Worker. Do not rename the row. Compare the schema first, or recreate the database if it is disposable.
+2. Do steps 1 to 4 of [Going back past the PAR2 check](#going-back-past-the-par2-check) on the older build.
+3. Merge. Wait until the deploy has succeeded, and then six minutes more. The older queue object can go on for that long.
+4. Resume the queue and the jobs.
+
+Only a drained queue makes this safe. A paused queue alone still runs a `Force` job on the older build.
+
 ### Going back past the PAR2 check
 
 A build from before #329 can show a job as `Completed` with a damaged file. The best known case is a file that the post renamed and that needs PAR2 repair. The defect is in the older build itself. It damages such a job there with or without an upgrade before it, and also a job that the newer build had started. So fix a problem forward if you can.

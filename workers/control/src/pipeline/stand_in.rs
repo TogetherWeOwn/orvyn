@@ -99,7 +99,7 @@ pub(super) async fn retire(
     }
     let gaps: Vec<_> = files
         .values()
-        .filter(|file| !file.complete || file.unchecked && lent.contains(&file.name))
+        .filter(|file| !file.complete || !file.checked && lent.contains(&file.name))
         .cloned()
         .collect();
     if finished.is_empty() || gaps.is_empty() {
@@ -122,7 +122,7 @@ pub(super) async fn retire(
         };
         if download.complete && checks::sfv_crc(context, &download).await? == crc32 {
             if let Some(file) = files.get_mut(name) {
-                file.unchecked = false;
+                file.checked = true;
             }
         } else if finished.iter().any(|file| file.matches(*bytes, crc32)) {
             discard(files, name);

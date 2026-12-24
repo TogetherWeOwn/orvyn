@@ -6129,6 +6129,9 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   for (const name of ["first", "second", "par2"]) {
     for (const copy of ["earlier", "cleaned", "cleared"]) parts.set(`<${copy}-${name}>`, parts.get(`<early-${name}>`));
   }
+  const lookAlike = Buffer.from(film);
+  lookAlike[5_000] ^= 0xff;
+  parts.set("<earlier-look-alike>", ["other.bin", lookAlike]);
   articleGates.set("<earlier-second>", () => until(async () =>
     (await bucket.list({ prefix: "tv/Earlier version early" })).objects.some(({ key }) => key.endsWith("/first/first.txt"))));
   settings.passwords = [];
@@ -6154,6 +6157,8 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ], "3"],
     ["refused", damaged, 1, []],
     ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
+    // This version publishes the look-alike as well, but only when it knows that every article had a checksum.
+    ["digest", ["earlier-look-alike", "swap-par2", "swap-recovery"], 0, []],
     ["planned", ["parity-film", "swap-par2"], 0, []],
     ["kept", ["parity-encrypted"], 1, [encrypted], "3"],
     ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "2"],

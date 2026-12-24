@@ -422,9 +422,10 @@ struct Artifact {
     /// unpacking the volume shows that it is whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unproven: bool,
-    /// Some article of this download had no checksum, so a wrong byte in it would not show.
+    /// Every article of this download matched a checksum. An earlier version did not record it, and
+    /// this version also uses its downloads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    unchecked: bool,
+    checked: bool,
 }
 
 impl Artifact {
@@ -441,7 +442,7 @@ impl Artifact {
             etag: staged.etag().map(str::to_owned),
             landed_ms: None,
             unproven: false,
-            unchecked: false,
+            checked: true,
         }
     }
 
@@ -1511,7 +1512,7 @@ impl Pipeline {
                 }),
             landed_ms: Some(landed),
             unproven: false,
-            unchecked: !cursor.meta.as_ref().is_some_and(|meta| meta.checked),
+            checked: cursor.meta.as_ref().is_some_and(|meta| meta.checked),
         })
     }
 
@@ -1919,7 +1920,7 @@ impl Pipeline {
                 if files
                     .values()
                     .chain(&replaced)
-                    .any(|download| !download.complete || download.unchecked)
+                    .any(|download| !download.complete || !download.checked)
                 {
                     // Not a file whose repair replaced a download with the same name. That download
                     // can be another file, and dropping one more would hide it.
@@ -1980,7 +1981,7 @@ impl Pipeline {
             // checksums of its articles show that it is what was posted.
             let doubtful = |covered: &BTreeSet<String>, file: &Artifact| {
                 !covered.contains(&file.name)
-                    && (unread || file.unchecked && sizes.contains(&file.bytes))
+                    && (unread || !file.checked && sizes.contains(&file.bytes))
             };
             // What lent its blocks is not unpacked, so no archive checksum vouches for it.
             let unproven = |covered: &BTreeSet<String>| {
