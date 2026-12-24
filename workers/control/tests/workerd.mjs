@@ -102,6 +102,8 @@ const film = Buffer.from(Array.from({ length: 20000 }, (_, i) => (i * 31 + 7) % 
 const corruptCopy = Buffer.from(film);
 corruptCopy[18000] ^= 0xff;
 parts.set("<corrupt-copy>", ["5c0e8a2f9d4b4f71a3e6b2d8", corruptCopy]);
+// The film itself. It was damaged on the way, in an article without a checksum.
+parts.set("<spoiled-film>", ["5c0e8a2f9d4b4f71a3e6b2d8", corruptCopy, 0, film.length, crc32(film), false]);
 parts.set("<swap-par2>", ["swap.par2", await read(root, "tests/fixtures/swap.par2")]);
 parts.set("<swap-recovery>", ["swap.vol0+2.par2", await read(root, "tests/fixtures/swap.vol0+2.par2")]);
 parts.set("<early-first>", earlyZips[0]);
@@ -198,7 +200,7 @@ for (const [position, part] of rawParts.entries()) {
   rawOffset = end;
 }
 /** One article of a file as it is on the server. `whole` is the checksum of the whole file. */
-function yencFrame(name, file, offset, part, number, whole) {
+function yencFrame(name, file, offset, part, number, whole, checked = true) {
   const hex = (checksum) => checksum.toString(16).padStart(8, "0");
   const body = [...part].flatMap((byte) => {
     const coded = (byte + 42) % 256;
@@ -208,7 +210,7 @@ function yencFrame(name, file, offset, part, number, whole) {
     Buffer.from(`=ybegin part=${number} line=128 size=${file.length} name=${name}\r\n`
       + `=ypart begin=${offset + 1} end=${offset + part.length}\r\n`),
     Buffer.from(body),
-    Buffer.from(`\r\n=yend size=${part.length} part=${number} pcrc32=${hex(crc32(part))}${whole === undefined ? "" : ` crc32=${hex(whole)}`}\r\n`),
+    Buffer.from(`\r\n=yend size=${part.length} part=${number}${checked ? ` pcrc32=${hex(crc32(part))}` : ""}${whole === undefined ? "" : ` crc32=${hex(whole)}`}\r\n`),
   ]);
 }
 const rawYencFaults = new Map([
@@ -648,7 +650,7 @@ async function articles(request) {
   const header = Buffer.from(JSON.stringify({
     articles: segments.map((part) => part ? {
       name: part[0], offset: part[2] ?? 0, size: part[3] ?? part[1].length, bytes: part[1].length,
-      file_crc32: part[4],
+      file_crc32: part[4], checked: part[5] ?? true,
     } : null),
     wire_bytes: wireBytes,
     wire_ms: 1,
@@ -5896,13 +5898,13 @@ async function parityNameSmoke(bucket, staging, settings) {
     [["film.bin", film], copy, parts.get("<corrupt-copy>")]);
   const headless = Buffer.from(parts.get("<swap-recovery>")[1]).fill(0, 0, 64);
   parts.set("<parity-headless-recovery>", ["swap.vol0+2.par2", headless]);
-  const rejoined = await published("PAR2 volume without a set ID", ["corrupt-copy", "swap-par2", "parity-headless-recovery"],
+  const rejoined = await published("PAR2 volume without a set ID", ["spoiled-film", "swap-par2", "parity-headless-recovery"],
     [["film.bin", film]]);
   settings.output.download_all_parity = false;
   await save();
   parts.set("<parity-blank-index>", ["swap.par2", Buffer.alloc(504)]);
   const separate = await published("PAR2 damaged index beside another set",
-    ["corrupt-copy", "parity-blank-index", "swap-recovery", "shared-a-par2", "shared-a"],
+    ["spoiled-film", "parity-blank-index", "swap-recovery", "shared-a-par2", "shared-a"],
     [["film.bin", film], ["a.bin", sharedBytes]]);
   parts.set("<parity-damaged-film>", ["film.bin", corruptCopy]);
   parts.set("<parity-shared-name>", ["swap.par2", parts.get("<shared-a-par2>")[1]]);
@@ -5962,9 +5964,9 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-damaged-other>", ["a.bin", Buffer.from(sharedBytes).fill(0, 0, 16)]);
   parts.set("<parity-silent-volume>", ["swap.vol2+2.par2", Buffer.alloc(parts.get("<shared-a-par2>")[1].length)]);
   for (const [name, articles] of [
-    ["PAR2 lost volume of another set with its name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"]],
-    ["PAR2 unreadable volume of another set with its name", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
-    ["PAR2 lost volume beside another file", ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"]],
+    ["PAR2 lost volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"]],
+    ["PAR2 unreadable volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
+    ["PAR2 lost volume beside another file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"]],
     ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
     ["PAR2 never arrived", ["parity-damaged-film", "parity-lost"]],
     ["PAR2 of one set unreadable", ["parity-damaged-film", "parity-blank-index", "shared-a-par2", "shared-a"]],
@@ -5981,7 +5983,7 @@ async function parityNameSmoke(bucket, staging, settings) {
   const zip = ["film.zip", storedZip([["film.bin", film]])];
   parts.set("<parity-film-zip>", zip);
   parts.set("<parity-note-sfv>", ["note.sfv", Buffer.from(`note.txt ${crc32(note[1]).toString(16).padStart(8, "0")}\n`)]);
-  const lostVolume = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume"];
+  const lostVolume = ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume"];
   await published("PAR2 lost volume and no other file", lostVolume, [["film.bin", film]]);
   const extra = await published("PAR2 lost volume beside a file with an SFV", [...lostVolume, "parity-note", "parity-note-sfv"],
     [["film.bin", film], note, parts.get("<parity-note-sfv>")]);
@@ -6043,7 +6045,7 @@ async function stagedChangeSmoke(bucket, staging, settings) {
   ]) {
     // Up to three files are published by the step that prepares them.
     const name = `Staged change ${object} ${when} ${extra}`;
-    const id = await add(name, ["corrupt-copy", "swap-par2", "swap-recovery", "shared-a", "shared-a-par2",
+    const id = await add(name, ["spoiled-film", "swap-par2", "swap-recovery", "shared-a", "shared-a-par2",
       ...others.slice(0, extra).map((_, index) => `staged-other-${index}`)], 0, "", { pp: "1" });
     const result = await finished(id);
     const prefix = `tv/${name}-${id}-1/`;
@@ -6079,7 +6081,7 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   settings.reject_duplicates = false;
   const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   await save();
-  const damaged = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
+  const damaged = ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
   const encrypted = parts.get("<parity-encrypted>");
   const verdicts = {};
   for (const name of ["first", "second", "par2"]) {
@@ -6205,7 +6207,8 @@ async function damagedStartSmoke(bucket, published) {
   let posted = 0;
   // Posts a file in articles of the given sizes. A lost article is in the NZB, but not on the server.
   // `whole` is the file whose checksum the poster wrote on the last article, as Nyuu does.
-  const post = (body, { sizes = [body.length], lost = -1, name, whole, raw } = {}) => {
+  // `bare` is the first article without a checksum of its own.
+  const post = (body, { sizes = [body.length], lost = -1, name, whole, raw, bare = -1 } = {}) => {
     const id = `${raw ? "download-raw" : "damaged"}-start-${posted++}`;
     name ??= createHash("md5").update(id).digest("hex").slice(0, 24);
     let offset = 0;
@@ -6213,9 +6216,9 @@ async function damagedStartSmoke(bucket, published) {
       const part = body.subarray(offset, offset + size);
       const checksum = whole && number === sizes.length - 1 ? crc32(whole) : undefined;
       if (raw) {
-        rawFrames.set(`<${id}-${number}>`, number === lost ? null : yencFrame(name, body, offset, part, number + 1, checksum));
+        rawFrames.set(`<${id}-${number}>`, number === lost ? null : yencFrame(name, body, offset, part, number + 1, checksum, number !== bare));
       } else if (number !== lost) {
-        parts.set(`<${id}-${number}>`, [name, part, offset, body.length, checksum]);
+        parts.set(`<${id}-${number}>`, [name, part, offset, body.length, checksum, number !== bare]);
       }
       offset += size;
       return `<segment bytes="${size}" number="${number + 1}">${id}-${number}</segment>`;
@@ -6247,6 +6250,7 @@ async function damagedStartSmoke(bucket, published) {
   const lone = Buffer.from(Array.from({ length: 9_000 }, (_, i) => (i * 7 + 1) % 241));
   // Files that PAR2 does not describe. Each differs from the film in the named places only.
   const other = changed(film, 5_000);
+  const sfv = ["other.sfv", Buffer.from(`other.bin ${crc32(other).toString(16).padStart(8, "0")}\n`)];
   const otherStart = changed(film, 5, 100, 4_000);
   const otherZeros = Buffer.from(film).fill(0, 4_200, 4_300);
   const inside = ["inside.txt", Buffer.from(Array.from({ length: 18_000 }, (_, i) => (i * 13 + 3) % 239))];
@@ -6254,6 +6258,11 @@ async function damagedStartSmoke(bucket, published) {
   // Another file with the size and the first 16 KiB of the film. All bytes after that differ.
   const tail = Buffer.from(film.map((byte, offset) => offset < 16_384 ? byte : byte ^ 0xff));
   const lostTail = { sizes: [16_384, 1_808, 1_808], lost: 1 };
+  // Another file with the size and the CRC-32 of the film. The bytes are the CRC-32 polynomial.
+  const twin = Buffer.from(film);
+  [0x41, 0x06, 0x71, 0xdb, 0x01].forEach((bits, position) => { twin[5_000 + position] ^= bits; });
+  assert.equal(crc32(twin), crc32(film));
+  const lostVolume = post(volume[1], { name: "swap.vol2+2.par2", lost: 0 });
   const scrambled = "0f3c5a7e9b1d2f4068a7c9e1b3d5f702";
   // Files that end with PAR2 packets, but are not PAR2 volumes. The archive carries its own set.
   // In `lostMain` only the packet that lists the files of that set is lost.
@@ -6295,6 +6304,25 @@ async function damagedStartSmoke(bucket, published) {
     ...[["damaged archive", 9_000], ["archive with a damaged end", 17_000]].map(([name, offset]) => [name,
       [post(changed(zip[1], offset), { name: scrambled }), post(par2Index([zip], 4_096, true), { name: "zip.par2" })],
       [["inside/inside.txt", inside[1]], [scrambled, changed(zip[1], offset)]], "3"]),
+    // The first article of these has no checksum, so nothing shows that it arrived undamaged.
+    ...[["start", 100], ["end", 18_000]].flatMap(([place, offset]) => [
+      [`look-alike with another ${place} and no checksum`, [post(changed(film, offset), { name: copy, bare: 0 }), ...parity()], null],
+      [`film with a damaged ${place}`, [post(changed(film, offset), { name: copy, bare: 0, whole: film }), ...parity()], repaired],
+    ]),
+    ["look-alike with one article without a checksum",
+      [post(other, { name: "other.bin", sizes: [4_096, 4_096, 11_808], bare: 1, raw: true }), ...parity()], null],
+    ["look-alike whose checksum is of another file", [post(other, { bare: 0, whole: lone }), ...parity()], null],
+    ["look-alike with a checksum of the whole file only", [post(other, { name: "other.bin", bare: 0, whole: other }), ...parity()],
+      [...repaired, ["other.bin", other]]],
+    ["look-alike with the CRC-32 of the film", [post(twin, { name: "other.bin", bare: 0, whole: twin }), ...parity()],
+      [...repaired, ["other.bin", twin]]],
+    ["look-alike in an SFV", [post(other, { name: "other.bin", bare: 0 }), ...parity(), post(sfv[1], { name: sfv[0] })],
+      [...repaired, ["other.bin", other], sfv]],
+    // Only one of the two lends its blocks to the film.
+    ["two look-alikes and one checksum", [post(changed(film, 100), { name: copy }), ...parity(),
+      post(other, { name: "other.bin", bare: 0 })], null],
+    // The lost volume can describe the look-alike. No archive is unpacked that lent its blocks.
+    ["look-alike beside a lost volume", [post(other, { name: "other.zip" }), ...parity(), lostVolume], null],
     ["lost later article", [post(film, { ...lostTail, whole: film }), ...parity()], repaired],
     ["lost first article", [post(film, { ...lostStart, whole: film }), ...parity()], repaired],
     ["lost first yEnc article", [post(film, { ...lostStart, whole: film, raw: true }), ...parity()], repaired],
