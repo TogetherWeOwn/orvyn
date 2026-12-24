@@ -1735,7 +1735,7 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
-            let mut sizes = BTreeSet::new();
+            let mut sizes = Vec::new();
             let mut lenders = Vec::new();
             let mut replaced = Vec::new();
             let mut finished = Vec::new();
@@ -1976,14 +1976,15 @@ impl Pipeline {
             unread |= !strays.is_empty();
             // A file with the size of a described file can be a damaged copy of it. Only the
             // checksums of its articles show that it is what was posted.
-            let doubtful = |covered: &BTreeSet<String>, name: &str, file: &Artifact| {
-                !covered.contains(name) && (unread || file.unchecked && sizes.contains(&file.bytes))
+            let doubtful = |covered: &BTreeSet<String>, file: &Artifact| {
+                !covered.contains(&file.name)
+                    && (unread || file.unchecked && sizes.contains(&file.bytes))
             };
             // What lent its blocks is not unpacked, so no archive checksum vouches for it.
             let unproven = |covered: &BTreeSet<String>| {
-                files.iter().any(|(name, file)| {
-                    doubtful(covered, name, file)
-                        && (lent.contains(name) || !checks_itself(policy, name))
+                files.values().any(|file| {
+                    doubtful(covered, file)
+                        && (lent.contains(&file.name) || !checks_itself(policy, &file.name))
                 })
             };
             let incomplete = unknown != 0 || files.values().any(|part| !part.complete);
@@ -2031,8 +2032,8 @@ impl Pipeline {
                 )
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
-            for (name, file) in &mut files {
-                file.unproven = doubtful(&covered, name, file);
+            for file in files.values_mut() {
+                file.unproven = doubtful(&covered, file);
             }
             if group == 0 {
                 Ok(Verified::Fallback {
@@ -2579,7 +2580,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let ready = Rc::new(direct::Ready::new(sizes.len()));
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
-        primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
+        let (parity, others): (Vec<_>, Vec<_>) = primary
+            .iter()
+            .partition(|&&index| parity_name(&sizes[index].hint).is_some());
+        primary = [parity, others].concat();
     }
     let pause_after = if policy.pause_download_during_processing {
         direct::pause_after(&mut plans, &primary)
@@ -4427,7 +4431,8 @@ async fn match_parity_names(
             .map(|name| (&files[name].scope, &files[name].key))
             .collect::<BTreeSet<_>>();
         if objects.len() == 1 {
-            names.sort_by_key(|name| earlier.contains(name));
+            let new = names.iter().position(|name| !earlier.contains(name));
+            names.swap(0, new.unwrap_or(0));
             names.truncate(1);
         }
         if let [old] = names.as_slice() {

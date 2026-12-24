@@ -65,7 +65,8 @@ pub(super) async fn lend(
 
 /// Drops the downloads that are a finished file: those in which PAR2 found no damage, and those
 /// with a possible gap whose poster gave them the checksum of a finished file.
-/// Returns the names of the others that lent their blocks and that no set describes.
+/// Returns the names of the downloads that lent their blocks and that no set describes. Some of
+/// them can be dropped.
 ///
 /// A lost part, or an article without a checksum, can hold anything, so the bytes that arrived
 /// prove nothing, even when all of them are in the finished file. Such a download stays, and it
@@ -78,14 +79,14 @@ pub(super) async fn retire(
     covered: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<BTreeSet<String>> {
+) -> Result<Vec<String>> {
     let mut discard = |files: &mut BTreeMap<String, Artifact>, name: &str| {
         // A complete download without a name still fails the job.
         *unknown -= files.remove(name).map_or(0, |download| {
             usize::from(!download.complete && name == format!("unknown-{}", download.scope))
         });
     };
-    let mut lent = BTreeSet::new();
+    let mut lent = Vec::new();
     for (name, identical) in lenders {
         if covered.contains(&name) {
             continue;
@@ -93,10 +94,9 @@ pub(super) async fn retire(
         if identical {
             discard(files, &name);
         } else {
-            lent.insert(name);
+            lent.push(name);
         }
     }
-    lent.retain(|name| files.contains_key(name));
     let gaps: Vec<_> = files
         .values()
         .filter(|file| !file.complete || file.unchecked && lent.contains(&file.name))
@@ -126,7 +126,6 @@ pub(super) async fn retire(
             }
         } else if finished.iter().any(|file| file.matches(*bytes, crc32)) {
             discard(files, name);
-            lent.remove(name);
         } else {
             break;
         }
@@ -138,13 +137,16 @@ pub(super) async fn retire(
 /// lists. Returns them with the name they were posted with. Another name is used only when that one
 /// is taken or cannot be published.
 pub(super) fn copies(
-    lent: &BTreeSet<String>,
+    lent: &[String],
     covered: &BTreeSet<String>,
     original_names: &[(String, String)],
     files: &mut BTreeMap<String, Artifact>,
 ) -> Vec<Artifact> {
     let mut copies: Vec<Artifact> = Vec::new();
-    for name in lent.difference(covered) {
+    for name in lent {
+        if covered.contains(name) {
+            continue;
+        }
         let Some(mut copy) = files.remove(name) else {
             continue;
         };
