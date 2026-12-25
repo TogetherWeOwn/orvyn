@@ -450,7 +450,9 @@ export class Site {
    */
   async left(id) {
     const db = await this.mf.getD1Database("DB", "control");
-    const { output_prefix: folder } = await db.prepare("SELECT output_prefix FROM jobs WHERE id = ?").bind(id).first();
+    // Workers from before migration 0031 have no column `folder`. They keep the folder in output_prefix.
+    const job = await db.prepare("SELECT * FROM jobs WHERE id = ?").bind(id).first();
+    const folder = job.folder ?? job.output_prefix;
     const { results } = await db.prepare("SELECT object_key FROM completed_objects WHERE job_id = ?1 UNION SELECT object_key FROM final_objects WHERE job_id = ?1").bind(id).all();
     const found = new Map(), internal = [];
     const bucket = await this.mf.getR2Bucket("COMPLETED", "control");
