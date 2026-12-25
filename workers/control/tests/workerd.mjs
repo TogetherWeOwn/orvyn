@@ -217,11 +217,14 @@ const rawYencFaults = new Map([
 ]);
 const rawFaults = [...rawYencFaults.keys(), "truncated", "trailing", "limited"];
 for (const fault of rawFaults) parts.set(`<download-raw-${fault}>`, ["raw.txt", Buffer.from("abc")]);
-rawFrames.set(
-  "<download-raw-invalid-name>",
-  Buffer.from("=ybegin line=128 size=3 name=../raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n", "latin1"),
+const invalidNameFrame = Buffer.from(
+  "=ybegin line=128 size=3 name=../raw.txt\r\n\x8b\x8c\x8d\r\n=yend size=3 crc32=352441c2\r\n",
+  "latin1",
 );
-parts.set("<download-raw-invalid-name>", ["raw.txt", Buffer.from("abc")]);
+for (const id of ["<download-raw-invalid-name>", "<download-raw-invalid-name-subject>"]) {
+  rawFrames.set(id, invalidNameFrame);
+  parts.set(id, ["raw.txt", Buffer.from("abc")]);
+}
 const rawYencRejectionReferences = new Map();
 const cooldownSegments = Array.from({ length: 16 }, (_, position) => `policy-cooldown-${position}`);
 for (const [position, segment] of cooldownSegments.entries()) {
@@ -587,7 +590,12 @@ async function articles(request) {
         wire_ms: 1,
         present,
       },
-      counters: { bytes: wireBytes, articles_ok: 0, articles_missing: 0, errors: 0 },
+      counters: {
+        bytes: wireBytes,
+        articles_ok: 0,
+        articles_missing: stat ? 0 : frames.filter((frame) => frame === null).length,
+        errors: 0,
+      },
     }));
     const length = Buffer.alloc(4);
     length.writeUInt32LE(header.length);
@@ -2179,12 +2187,12 @@ async function assertYencNames(bucket) {
     assert.ok(refs.length > 0);
     const outcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
       && refs.some((ref) => line.includes(`ref: '${ref}'`)));
-    for (const outcome of outcomes) assert.match(outcome, /rejected_yenc: 0/);
+    assert.deepEqual(outcomes, []);
   });
 
   await check("raw ../raw.txt with unsafe subject", async () => {
     const nzb = `<nzb><file poster="fixture" date="1" subject='"../raw.txt" yEnc'><groups><group>alt.test</group></groups>`
-      + `<segments><segment bytes="3" number="1">download-raw-invalid-name</segment></segments></file></nzb>`;
+      + `<segments><segment bytes="3" number="1">download-raw-invalid-name-subject</segment></segments></file></nzb>`;
     await assertPublished("Raw body invalid-name-subject", nzb, [["d0", Buffer.from("abc")]], "0");
   });
 
@@ -2252,9 +2260,9 @@ async function assertYencNames(bucket) {
     });
   }
 
-  for (const [slug, opts, expectedRejected] of [
-    ["missing-second", { lost: 1 }, 0],
-    ["corrupt-second", { corrupt: 1 }, 1],
+  for (const [slug, opts, expectedOutcome] of [
+    ["missing-second", { lost: 1 }, /missing: 1, provider_errors: 0, rejected_yenc: 0\b/],
+    ["corrupt-second", { corrupt: 1 }, /missing: 0, provider_errors: 0, rejected_yenc: 1\b/],
   ]) {
     await check(`raw ${slug} still fails`, async () => {
       const { ids, file } = postRaw(slug, ["Show: The Film.bin", "Show: The Film.bin"], '"film.bin" yEnc', opts);
@@ -2265,12 +2273,12 @@ async function assertYencNames(bucket) {
       assert.match(failed.fail_message, /missing or damaged files and no PAR2 recovery data/);
       assert.deepEqual((await bucket.list({ prefix: `tv/${title}-${id}/` })).objects, []);
       const refs = rawYencRejectionReferences.get(`<${ids[0]}>`) ?? [];
-      assert.ok(refs.length > 0, slug);
+      assert.ok(refs.length > 0, `${slug}: no raw batch ref recorded`);
       const outcomes = observations.filter((line) => line.includes("error_class: 'article_batch_outcome'")
         && refs.some((ref) => line.includes(`ref: '${ref}'`)));
-      assert.ok(outcomes.length > 0, slug);
+      assert.ok(outcomes.length > 0, `${slug}: no article_batch_outcome logged`);
       for (const outcome of outcomes) {
-        assert.match(outcome, new RegExp(`rejected_yenc: ${expectedRejected}\\b`), `${slug}: ${outcome}`);
+        assert.match(outcome, expectedOutcome, `${slug}: ${outcome}`);
       }
     });
   }

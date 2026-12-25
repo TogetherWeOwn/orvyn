@@ -1400,7 +1400,10 @@ impl Pipeline {
         }
         let complete = cursor.meta.is_some() && !cursor.partial;
         let name = output_name(
-            cursor.meta.as_ref().map_or(&ArticleName::Empty, |meta| &meta.name),
+            cursor
+                .meta
+                .as_ref()
+                .map_or(&ArticleName::Empty, |meta| &meta.name),
             index.files().get(number).map(|file| file.subject.as_str()),
         )
         .to_owned();
