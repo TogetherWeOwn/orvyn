@@ -173,7 +173,9 @@ Use this when an Articles version that fails the [check](#checking-an-articles-t
      ```
    - Otherwise nobody has tested that old build with the live Control and D1. Make a branch from `main`, without any revert that took it below the floor, whose lane objects name a refused login in `failure` again and leave `refused: None,`. Have it reviewed and checked.
 
-   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Migrations go first, as in every deploy. The commands stop at the first failure, and before any change when the commit is no bridge:
+   In a clean checkout of that commit, build and deploy only Articles, with its full SHA for `<commit>` and Wrangler 4.169.0. Migrations go first, as in every deploy. The commands stop at the first failure, and before any change when the commit is no bridge.
+
+   To stop at a Wrangler prompt, press Ctrl-C. Do not answer `n`: Wrangler reports that as a success, and the next command runs.
 
    ```sh
    (
