@@ -75,7 +75,7 @@ export async function assertLaneAccount(wrangler) {
         }
         if (event !== "login") return new Response(null, { status: 204 });
         logins.push(user);
-        return new Response(await login?.());
+        return new Response(await login?.(user));
       },
     }],
   }));
@@ -140,20 +140,22 @@ export async function assertLaneAccount(wrangler) {
     };
 
     // The provider refuses a login while its job is cleaned up, and the next job has another
-    // account, or another port of the same host after an outage. `reader` met the refusal, and
-    // lane object 2 did not. With `warm` that one had read for the refused account just before.
+    // account, another port of the same host after an outage, or the same account with penalties
+    // turned off. `reader` met the refusal, and lane object 2 did not. With `warm` that one had
+    // read for the refused account just before.
     const refusals = {
       auth: { reply: "502 permission denied" },
       limit: { reply: "502 too many connections" },
-      outage: { reply: "close", policy: { outage_backoff_seconds: 60 }, port: 443 },
+      outage: { reply: "close", policy: { outage_backoff_seconds: 60 }, next: { user: "refused", port: 443 } },
+      unpenalized: { reply: "502 permission denied", next: { user: "refused", policy: { disable_penalties: true } } },
     };
     const refuse = async (kind, reader, warm) => {
       const name = `${kind}-${reader === 1 ? "lane" : reader}-${warm ? "warm" : "cold"}`;
       const host = `${name}.example.net`;
-      const { reply, policy, port } = refusals[kind];
+      const { reply, policy, next = {} } = refusals[kind];
+      const { user = "other", port } = next;
       const refused = seal({ servers: [settings(host, "refused", policy)] });
-      const other = port ? "refused" : "other";
-      const replacement = seal({ servers: [settings(host, other, policy, port)] });
+      const replacement = seal({ servers: [settings(host, user, { ...policy, ...next.policy }, port)] });
       await run("a", refused);
       if (warm) check(`${name}, lane object 2 before the refusal`, await attempt(host, 2, "a", refused), [200, 1, ["refused"]]);
       login = async () => {
@@ -166,7 +168,9 @@ export async function assertLaneAccount(wrangler) {
       check(`${name}, articles and logins of the refused batch`, [Boolean(read), logins.slice(from)], [false, ["refused"]]);
 
       await run("b", replacement);
-      check(`${name}, replacement`, await attempt(host, 2, "b", replacement), [200, 1, [other]]);
+      // With penalties off the same account may still have a connection that it left.
+      const [status, count, users] = await attempt(host, 2, "b", replacement);
+      check(`${name}, replacement`, [status, count, users.every((name) => name === user)], [200, 1, true]);
       for (const route of [2, 1, "original", "service"]) {
         await run("a", refused);
         check(`${name}, refused account again, ${route}`, await attempt(host, route, "a", refused), [503, false, []]);
@@ -199,6 +203,31 @@ export async function assertLaneAccount(wrangler) {
       asked.push(leases - before);
     }
     check("warm lane object, leases asked for with each batch", asked, [1, 0, 0, 1, 0]);
+
+    // One account's login fails without a cooldown, so its report is answered with a new lease. That
+    // answer does not count for the other account, whose own is almost a second old.
+    const reported = "reported.example.net";
+    const pair = seal({ servers: [settings(reported, "one"), settings(reported, "two", {}, 443)] });
+    await run("a", pair);
+    const [dialing, failing] = [0, 0].map(() => Promise.withResolvers());
+    release = () => failing.resolve("close");
+    login = (user) => {
+      if (user !== "one") return undefined;
+      dialing.resolve();
+      return failing.promise;
+    };
+    const failed = send(reported, 2, "a", pair);
+    await Promise.race([dialing.promise, failed.then((answer) => assert.fail(`the batch ended with ${answer}`))]);
+    check("failure report, other account", await attempt(reported, 2, "a", pair, { server: 1 }), [200, 1, ["two"]]);
+    await advance(LEASE_MS - 1);
+    const unreported = leases;
+    release();
+    check("failure report, batch whose login failed", await failed, [200, 0]);
+    login = undefined;
+    check("failure report, requests to the original object", leases - unreported, 1);
+    await advance(1);
+    check("failure report, other account a second later", (await attempt(reported, 2, "a", pair, { server: 1 })).slice(0, 2), [200, 1]);
+    check("failure report, leases asked for in all", leases - unreported, 2);
 
     // Batches of two accounts wait for the same lane object's connections. Each asks for its own
     // lease once, however often it looks for a free connection while the slow answers come.
