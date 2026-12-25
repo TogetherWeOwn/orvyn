@@ -1663,7 +1663,8 @@ export class DownloadPipeline extends Pipeline {
           });
         }
       }
-      if (name.startsWith("publish verified archive ")) return trace(name, callback);
+      if (name.startsWith("publish verified archive ") ||
+          (jobName === "Composed archive" && name.startsWith("check paths and extract to destination "))) return trace(name, callback);
       if (name === "PAR2 verification and repair" && dataKeys.size) {
         measuring = true;
         reads = 0;
@@ -1756,7 +1757,7 @@ export class DownloadPipeline extends Pipeline {
               return Promise.reject(new Error("temporary nested NZB range failure"));
             }
           }
-          if (options?.range) activeReads?.push(key);
+          if (options?.range) activeReads?.push({ key, offset: options.range.offset, length: options.range.length });
           if (measuring && dataKeys.has(key) && options?.range?.length !== 16384) reads += 1;
           return bucket.get(key, options);
         };
@@ -6225,6 +6226,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const composeStart = composeCalls.length;
   const par2Before = par2Requests.length;
   const retryDeleteStart = composeProbeDeletes.length;
+  const composedReadStart = earlyReads.length;
   composeProbeDeleteFailures = 1;
   const composed = await addIndex("Composed archive", spannedIndex(), 0, { pp: "3" });
   const composedResult = await finished(composed);
@@ -6235,6 +6237,15 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
   assert.ok(composedCalls.includes("head"), "staged volumes are matched before copying");
+  // The receipt covers the resumed volume's slices after the first. Past the partial first slice,
+  // only the part spanning both volumes is read, to upload it.
+  const memberOffset = 30 + "spanned.bin".length;
+  const memberReads = earlyReads.slice(composedReadStart).flatMap(({ reads }) => reads)
+    .filter(({ key, offset, length }) => key === `_staging/${composed}-d0/file` && offset + length >= partBytes)
+    .map(({ offset, length }) => [offset, length]);
+  const spanning = 2 * partBytes + memberOffset;
+  assert.deepEqual(memberReads, [[memberOffset, partBytes - memberOffset], [spanning, spannedVolumes[0][1].length - spanning]],
+    "slices checksummed in the resumed receipt are not read again");
   assert.equal(composedCalls.filter((call) => call === "copy").length, 2, "parts inside one volume are copied by R2");
   assert.equal(composedCalls.filter((call) => call === "upload").length, 2);
   assert.ok(!par2Requests.slice(par2Before).includes("/publish"));
@@ -6272,6 +6283,10 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(refusedResult.status, "Completed", refusedResult.fail_message);
   assert.ok(composeCalls.slice(refusedStart).includes("create"), "composition is tried first");
   assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
+  for (const probed of [staging, bucket]) {
+    assert.deepEqual((await probed.list({ prefix: "_staging/compose-probe/" })).objects.map(({ key }) => key), [],
+      "a refused composition leaves no probe");
+  }
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
   assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
@@ -6403,7 +6418,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
   const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
-  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
+  const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.map(({ key }) => key).filter((key) => indexKeys.includes(key)));
   assert.deepEqual(indexReads, [indexKeys, []], "both indexes are read once across both early-publication steps");
   const baselineIndexGets = 6;
   const indexGets = indexReads.flat().length;
@@ -6428,7 +6443,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyDamagedResult = await finished(damaged);
   assert.equal(earlyDamagedResult.status, "Failed");
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
-  assert.ok(!earlyReads.some(({ reads }) => reads.includes(`_staging/${damaged}-d2/file`)),
+  assert.ok(!earlyReads.some(({ reads }) => reads.some(({ key }) => key === `_staging/${damaged}-d2/file`)),
     "the damaged archive is never published early");
   assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
