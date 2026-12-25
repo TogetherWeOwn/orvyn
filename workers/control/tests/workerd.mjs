@@ -448,6 +448,8 @@ let activePeerBatches = 0;
 let peakPeerBatches = 0;
 let quotaRaceCharged;
 let quotaRaceOpen = false;
+let switchedOff;
+let serverOnAgain = false;
 const rejectedFeedItems = [];
 let retryArticleAvailable = false;
 let articleFailures = 0;
@@ -538,6 +540,15 @@ async function articles(request) {
     })();
     await quotaRaceCharged;
     return new Response("Provider transfer quota is reached", { status: 423 });
+  }
+  if (!serverOnAgain && ids.includes("<switched-off-17>")) {
+    // The lane read the settings before this, so it still asks. The provider object refuses it.
+    switchedOff ??= api("/api/settings").then((settings) => {
+      settings.servers[server].enabled = false;
+      return api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+    });
+    await switchedOff;
+    return new Response(null, { status: 204 });
   }
   if (server === 1 && ids.some((id) => id.startsWith("<quota-wave-"))) {
     return new Response("Provider transfer quota is reached", { status: 423 });
@@ -7453,6 +7464,25 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   await arr("reset_quota", { value: 1 }, { method: "POST" });
   assert.equal((await finished(runningQuota)).status, "Completed");
   assert.equal(calls.filter(([id]) => id === "<quota-running-1>").length, 1);
+  const switchedOffSegments = Array.from({ length: 24 }, (_, position) => {
+    const id = `switched-off-${position + 1}`;
+    parts.set(`<${id}>`, ["switched-off.txt", Buffer.from("abc"), position * 3, 72]);
+    return `<segment bytes="3" number="${position + 1}">${id}</segment>`;
+  }).join("");
+  const switchedOffJob = (await api("/api?mode=addfile&name=Server%20off%20during%20download.nzb&pp=0", {
+    method: "POST", body: `<nzb><file poster="fixture" date="1" subject='"switched-off.txt" yEnc'><groups><group>alt.test</group></groups><segments>${switchedOffSegments}</segments></file></nzb>`,
+  })).nzo_ids[0];
+  await until(() => switchedOff);
+  await switchedOff;
+  await setTimeout(200);
+  assert.equal(await db.prepare("SELECT state FROM jobs WHERE id = ?").bind(switchedOffJob).first("state"), "active",
+    "a download waits while its only server is switched off");
+  assert.equal(calls.filter(([id]) => id === "<switched-off-17>").length, 0);
+  serverOnAgain = true;
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(transferSettings) });
+  const switchedOn = await finished(switchedOffJob);
+  assert.equal(switchedOn.status, "Completed", switchedOn.fail_message);
+  assert.equal(calls.filter(([id]) => id === "<switched-off-1>").length, 1);
   backupProvider.enabled = true;
   backupProvider.tier = 3;
   transferSettings.download.parallel_peers = false;
