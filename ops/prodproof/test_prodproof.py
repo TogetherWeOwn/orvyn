@@ -696,9 +696,6 @@ class FakeS3:
         data = self.objects[(bucket, key)]
         return len(data), hashlib.sha256(data).hexdigest()
 
-    def delete(self, bucket, key):
-        self.objects.pop((bucket, key), None)
-
 
 class FakeWorld:
 
@@ -709,7 +706,7 @@ class FakeWorld:
         self.s3, self.jobs, self.calls, self.paused = FakeS3(), {}, [], 0
         self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
-        self.outage, self.revision, self.in_flight = None, 1, None
+        self.outage, self.revision, self.in_flight, self.grants = None, 1, None, []
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -736,9 +733,14 @@ class FakeWorld:
     def serving(self, script):
         return [("v1", 100, "a" * 40)]
 
-    def r2_grant(self, buckets, label):
+    def r2_grant(self, buckets, label, seconds):
         from contextlib import nullcontext
+        self.grants.append((label, seconds))
         return nullcontext(self.s3)
+
+    def delete_object(self, bucket, key):
+        self.calls.append(("delete object", key))
+        self.s3.objects.pop((bucket, key), None)
 
     def sql(self, database, query, *params):
         if "SELECT output_prefix" in query:
@@ -825,7 +827,7 @@ class FakeWorld:
             self.calls.append(("del_files", params.get("del_files")))
             if params.get("del_files"):
                 for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
-                    self.s3.delete(self.plan.completed_bucket, key)
+                    self.s3.objects.pop((self.plan.completed_bucket, key))
         return {}
 
     def submit(self, name, nzb, priority=0, proof_fixture=None):
@@ -1016,7 +1018,7 @@ class ReadbackTest(unittest.TestCase):
         self.assertTrue(all(result["ok"] for result in results))
 
     def test_reports_missing_and_unexpected_objects_before_streaming(self):
-        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects.pop((self.bucket, "second/b.bin"))
         self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
         with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
             with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
@@ -1158,7 +1160,7 @@ class RunTest(unittest.TestCase):
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
                 world.config["servers"].append({"host": "new", "port": 563, "enabled": True})
                 state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run",
                                     state=state).recover()
             finally:
@@ -1358,7 +1360,7 @@ class SafetyTest(unittest.TestCase):
     def test_r2_grant_is_revoked_after_a_lost_create_and_verified_gone(self):
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
         cf.account, cf.call, cf.revoke_tokens = "acct", Mock(side_effect=ConnectionError("lost")), Mock()
-        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x"):
+        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x", 60):
             pass
         cf.revoke_tokens.assert_called_once_with("x")
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
@@ -1501,7 +1503,7 @@ class RoundTwoTest(RunTest):
                 job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
                 crashed.journal(jobs={"zip": job})
 
-                def refused(buckets, label):
+                def refused(buckets, label, seconds):
                     raise RuntimeError("HTTP 429")
                 world.r2_grant = refused
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
@@ -1540,7 +1542,7 @@ class RoundTwoTest(RunTest):
                 for key in list(world.s3.objects):
                     if job in key[1] and not key[1].startswith("_indexes/"):
                         world.s3.objects.pop(key)
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 with patch.object(proof.time, "sleep", lambda _: world.jobs[job].update(cleanup=0)):
                     receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
@@ -1687,3 +1689,84 @@ class RoundThreeTest(RunTest):
                                     Path(tmp) / "run").execute()
             self.assertEqual(receipt["failure"]["step"], "lock")
             self.assertFalse((Path(tmp) / "run" / "state.json").exists())
+
+
+class GrantWorld(FakeWorld):
+    """Uses the real token and object requests, and records them."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.issued, self.refuse_delete = [], None
+
+    def r2_grant(self, *args):
+        return cloud.Cloudflare.r2_grant(self, *args)
+
+    def delete_object(self, bucket, key):
+        return cloud.Cloudflare.delete_object(self, bucket, key)
+
+    def call(self, path, method="GET", body=None):
+        if path == "/tokens":
+            self.issued.append((time.time(), body))
+            return {"id": "key", "value": "value-of-the-token"}
+        assert method == "DELETE" and path.startswith("/r2/buckets/"), (method, path)
+        if self.refuse_delete:
+            raise self.refuse_delete
+        bucket, key = path.removeprefix("/r2/buckets/").split("/objects/")
+        self.s3.objects.pop((bucket, urllib.parse.unquote(key)), None)
+
+
+class GrantTest(unittest.TestCase):
+    setUp = RunTest.setUp
+
+    def prove(self, world, timeout=1800, cases=("zip",)):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(origin, "Lease", FakeLease),
+              patch.object(cloud, "S3", lambda *_: world.s3)):
+            operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+            run = proof.Run(world, world, world.plan, operator, "a" * 40, list(cases), Path(tmp) / "run", timeout)
+            receipt = run.execute()
+            world.issued_by_run = list(world.issued)
+            recovery = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
+        return receipt, recovery
+
+    def lifetimes(self, issued):
+        return [round(datetime.fromisoformat(body["expires_on"]).timestamp() - at) for at, body in issued]
+
+    def test_grants_only_read_and_the_runs_objects_are_still_removed(self):
+        world = GrantWorld(deployment.load("staging"))
+        receipt, recovery = self.prove(world)
+        self.assertEqual(len(world.issued), 2)
+        for _, body in world.issued:
+            [policy] = body["policies"]
+            self.assertEqual(policy["permission_groups"], [{"id": "6a018a9f2fc74eb6b293b0c548f38b39"}])
+        self.assertTrue(receipt["ok"], receipt.get("failure"))
+        self.assertTrue(recovery["ok"], recovery.get("failure"))
+        self.assertEqual(world.s3.objects, {})
+
+    def test_a_grant_lasts_as_long_as_its_run_can(self):
+        for timeout, cases, run, recovery in ((1800, ("zip",), 3600, 1800), (1800, ("zip", "repair"), 4200, 2400),
+                                              (14400, ("zip",), 16200, 1800)):
+            with self.subTest(timeout=timeout, cases=cases):
+                world = GrantWorld(deployment.load("staging"))
+                self.prove(world, timeout, cases)
+                for actual, expected in zip(self.lifetimes(world.issued), (run, recovery), strict=True):
+                    self.assertAlmostEqual(actual, expected, delta=2)
+
+    def test_a_grant_that_cannot_list_uploads_fails_before_the_queue_is_touched(self):
+        world = GrantWorld(deployment.load("staging"))
+
+        def uploads(bucket, prefix):
+            raise cloud.HttpError("GET", f"https://r2.example/{bucket}/", 501)
+        world.s3.uploads = uploads
+        receipt, _ = self.prove(world)
+        self.assertEqual(receipt["failure"]["step"], "publish")
+        self.assertNotIn(("pause", None), world.calls)
+
+    def test_an_index_that_stays_is_reported(self):
+        for status, reason in ((404, "the object remains"), (403, "HTTP 403")):
+            with self.subTest(status=status):
+                world = GrantWorld(deployment.load("staging"))
+                world.refuse_delete = cloud.HttpError("DELETE", "https://api.cloudflare.com/client/v4/r2", status)
+                receipt, _ = self.prove(world)
+                self.assertFalse(receipt["ok"])
+                [error] = receipt["cleanup_errors"]
+                self.assertIn(reason, error)
