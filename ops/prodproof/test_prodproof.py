@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout, suppress
+from contextlib import ExitStack, closing, redirect_stdout, suppress
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -11,6 +11,7 @@ import signal
 import shutil
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -710,6 +711,7 @@ class FakeWorld:
         self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
         self.outage, self.revision, self.in_flight = None, 1, None
+        self.tag, self.migrated, self.window_fault, self.waiting, self.started = None, True, None, [], {}
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -747,8 +749,8 @@ class FakeWorld:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
         if "staging_uploads" in query and self.leave_staging:
             return [{"1": 1}]
-        if "FROM queue_control" in query:
-            return [{"paused": self.paused, "pause_until": None}]
+        if "queue_control" in query:
+            return self.queue_control(query, params)
         if "started_at_ms" in query:
             return [{"id": job} for job in self.foreign]
         if query.lstrip().startswith("UPDATE jobs SET quota_epoch"):
@@ -760,6 +762,31 @@ class FakeWorld:
             return [{"id": job, "name": row["name"]} for job, row in self.jobs.items()
                     if row["name"].startswith(params[1])]
         return []
+
+    def queue_control(self, query, params):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE queue_control (id INTEGER, paused INTEGER, pause_until INTEGER"
+                       + (", dispatch_tag TEXT)" if self.migrated else ")"))
+            db.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (self.paused,))
+            if self.migrated:
+                db.execute("UPDATE queue_control SET dispatch_tag = ?", (self.tag,))
+            fault = self.window_fault if query.startswith("UPDATE") else None
+            if fault == "not applied":
+                raise ConnectionError("POST /query: TimeoutError")
+            rows = [dict(row) for row in db.execute(query, params)]
+            if self.migrated:
+                self.tag = db.execute("SELECT dispatch_tag FROM queue_control").fetchone()[0]
+            if fault:
+                raise ConnectionError("POST /query: response lost")
+            return rows
+
+    def dispatch(self):
+        """The coordinator starts a waiting Force job, paused queue or not, unless a tag holds it."""
+        while self.waiting and self.tag is None:
+            job = self.waiting.pop()
+            self.started[job] = [s["host"] for s in self.config["servers"] if s["enabled"]]
+            self.foreign.append(job)
 
     name = "staging"
 
@@ -819,6 +846,7 @@ class FakeWorld:
             return {"queue": {"slots": []}}
         if mode in ("pause", "resume"):
             self.paused = int(mode == "pause")
+            self.dispatch()
         if mode == "history" and params.get("name") == "delete":
             job = self.jobs[params["value"]]
             job["history_removed"] = 1
@@ -832,6 +860,7 @@ class FakeWorld:
         enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
         assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
+        self.dispatch()
         job = f"job-{len(self.jobs):022d}"
         case = name.rsplit("-", 1)[1].removesuffix(".nzb")
         prefix = f"default/{name.removesuffix('.nzb')}-{job}/"
