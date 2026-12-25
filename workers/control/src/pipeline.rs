@@ -1531,7 +1531,7 @@ impl Pipeline {
             use nzb_storage::RangeStore;
             let settings = context.settings()?;
             let policy = settings.output;
-            let mut files = BTreeMap::<String, Artifact>::new();
+            let mut files = BTreeMap::new();
             let mut parity = BTreeMap::<String, ParityGroup>::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
@@ -1614,7 +1614,8 @@ impl Pipeline {
                     unknown += 1;
                     artifact.name = format!("unknown-{}", artifact.scope);
                 }
-                if let Some(first) = files.get_mut(&artifact.name) {
+                let first: Option<&mut Artifact> = files.get_mut(&artifact.name);
+                if let Some(first) = first {
                     if first.complete && artifact.complete {
                         return Err(error("output filenames collide"));
                     }

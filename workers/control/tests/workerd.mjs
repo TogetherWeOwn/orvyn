@@ -5990,6 +5990,9 @@ async function damagedStartSmoke(bucket, published) {
       const copies = [post(film, { ...lostTail, name: "film.bin", whole: film }), post(film, { name: "film.bin" })];
       return [`incomplete copy listed ${bad}`, [...bad === "first" ? copies : copies.reverse(), parity()[0]], repaired];
     }),
+    // PAR2 can rebuild the film, but the whole file with its name is another one and would be lost.
+    ["incomplete film and another file with its name", [post(film, { ...lostStart, name: "film.bin", whole: film }),
+      post(other, { name: "film.bin" }), ...parity()], null],
     // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
     ["scrambled volume with a lost start", [post(film), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
