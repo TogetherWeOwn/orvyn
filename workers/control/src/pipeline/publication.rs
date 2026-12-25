@@ -736,7 +736,7 @@ async fn publish_standalone_r2(
     let destination =
         crate::history::seal_destination(context.env, context.id, &settings.destination)?;
     let claim = context.db.sql(
-        "WITH gate(open) AS (
+        &format!("WITH gate(open) AS (
              SELECT (SELECT post_processing_paused FROM queue_control WHERE id = 1) IS NOT 1
          )
          UPDATE jobs SET (phase, output_prefix, publication_destination) = (
@@ -745,8 +745,10 @@ async fn publish_standalone_r2(
                     CASE WHEN open THEN coalesce(publication_destination, ?3) ELSE publication_destination END
              FROM gate
          )
-         WHERE id = ?1 AND running = 1 AND state <> 'cancelling'
+         WHERE id = ?1 AND running = 1 AND {}
          RETURNING CASE WHEN (SELECT open FROM gate) THEN output_prefix END AS output_prefix",
+            crate::hold::WANTED
+        ),
         &[context.id.into(), root.into(), destination.into()],
     )?;
     let staging_journal = context.journal();
@@ -767,6 +769,7 @@ async fn publish_standalone_r2(
     let (claim, staged, manifest) =
         futures_util::future::join3(claim.first::<Claim>(None), staged, manifest).await;
     let Some(claim) = claim? else {
+        crate::meter::refuse();
         return Ok(Some(Publication::Cancelled));
     };
     manifest?;
