@@ -374,10 +374,10 @@ impl Drop for OwnedSocket {
     }
 }
 
+/// Does not wait for `closed` when the close fails. That promise belongs to the request that
+/// opened the socket, and this can run outside any request, where waiting for it throws.
 async fn close_socket(socket: &mut Socket) {
-    if socket.close().await.is_err() {
-        let _ = socket.closed().await;
-    }
+    let _ = socket.close().await;
 }
 
 impl AsyncRead for OwnedSocket {
