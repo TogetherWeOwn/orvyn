@@ -1470,7 +1470,9 @@ impl Pipeline {
                     }
                     group = Some(key);
                     parity.push(staged);
-                } else if !artifact.complete {
+                } else if !artifact.complete
+                    && !downloads.iter().any(|copy| copy.complete && copy.name == artifact.name)
+                {
                     damaged.insert(artifact.name.as_bytes(), staged);
                 }
             }
@@ -1529,13 +1531,14 @@ impl Pipeline {
             use nzb_storage::RangeStore;
             let settings = context.settings()?;
             let policy = settings.output;
-            let mut files = BTreeMap::new();
+            let mut files = BTreeMap::<String, Artifact>::new();
             let mut parity = BTreeMap::<String, ParityGroup>::new();
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut verified_groups = BTreeSet::new();
             let mut checked = Vec::new();
             let mut original_names = Vec::new();
+            let downloads = drop_copies(downloads);
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -1611,9 +1614,19 @@ impl Pipeline {
                     unknown += 1;
                     artifact.name = format!("unknown-{}", artifact.scope);
                 }
-                if files.insert(artifact.name.clone(), artifact).is_some() {
-                    return Err(error("duplicate downloaded filename"));
+                if let Some(first) = files.get_mut(&artifact.name) {
+                    if first.complete && artifact.complete {
+                        return Err(error("output filenames collide"));
+                    }
+                    // The whole copy keeps the name. The other one can hold another file, so it
+                    // still fails the job unless `stand_in::retire` proves what it is.
+                    if artifact.complete {
+                        std::mem::swap(first, &mut artifact);
+                    }
+                    unknown += 1;
+                    artifact.name = format!("unknown-{}", artifact.scope);
                 }
+                files.insert(artifact.name.clone(), artifact);
             }
             let scope = format!("{}-repair", self.id);
             let journal = context.journal();
@@ -2655,20 +2668,16 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     }
 
     let (files, verify_only, covered, retained) = if pp == 0 {
+        let files = drop_copies(std::mem::take(&mut state.artifacts));
         let mut names = BTreeSet::new();
-        if state.artifacts.iter().any(|file| {
+        if files.iter().any(|file| {
             !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
         }) {
             return Err(error(
                 "download has missing or damaged files or invalid filenames",
             ));
         }
-        (
-            std::mem::take(&mut state.artifacts),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
-        )
+        (files, false, BTreeSet::new(), Vec::new())
     } else {
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
@@ -4001,6 +4010,18 @@ impl Archive {
         }
         landed
     }
+}
+
+/// Drops each whole download that repeats the name and the bytes of an earlier one. An NZB lists
+/// a file twice when it was posted twice.
+fn drop_copies(mut downloads: Vec<Artifact>) -> Vec<Artifact> {
+    let mut seen = BTreeSet::new();
+    downloads.retain(|file| {
+        file.crcs
+            .as_ref()
+            .is_none_or(|crcs| seen.insert((file.name.clone(), file.bytes, crcs.parts.clone())))
+    });
+    downloads
 }
 
 fn group_archives(files: Vec<Artifact>) -> (Vec<Archive>, Vec<Artifact>) {

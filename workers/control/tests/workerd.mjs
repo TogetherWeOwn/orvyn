@@ -5939,6 +5939,10 @@ async function damagedStartSmoke(bucket, published) {
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
 
+  const clash = [film, tail].map((body) => post(body, { name: "film.bin" }));
+  const clashed = await finished(await addIndex("Two files with one name", `<nzb><head></head>${clash.join("")}</nzb>`, 0, { pp: "1" }));
+  assert.equal(clashed.fail_message, "output filenames collide");
+
   for (const [name, files, expected, pp] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
       [...repaired, [copy, changed(film, 16_383)]]],
@@ -5976,6 +5980,16 @@ async function damagedStartSmoke(bucket, published) {
     // Its first packet names the set, so the slices that arrived count.
     ["scrambled volume with a lost end", [post(changed(film, 18_000), { name: copy }), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 1 })], [...repaired, [copy, changed(film, 18_000)]]],
+    ["file listed twice", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" }), post(lone, { name: "lone.bin" })],
+      [...repaired, ["lone.bin", lone]]],
+    ["file listed twice without processing", [post(film, { name: "film.bin" }), post(film, { name: "film.bin" })], repaired, "0"],
+    ["archive and PAR2 listed twice", [post(zip[1], { name: zip[0] }), post(zip[1], { name: zip[0] }),
+      ...[1, 2].map(() => post(par2Index([zip]), { name: "zip.par2" }))], [["inside/inside.txt", inside[1]]], "3"],
+    // The reposted copy is whole. The poster's checksum proves that the other one is the same file.
+    ...["first", "last"].map((bad) => {
+      const copies = [post(film, { ...lostTail, name: "film.bin", whole: film }), post(film, { name: "film.bin" })];
+      return [`incomplete copy listed ${bad}`, [...bad === "first" ? copies : copies.reverse(), parity()[0]], repaired];
+    }),
     // Nothing tells whether this was a volume, or another file with PAR2 packets at its end.
     ["scrambled volume with a lost start", [post(film), parity()[0],
       post(volume[1], { sizes: [4_500, volume[1].length - 4_500], lost: 0 })], null],
