@@ -457,8 +457,8 @@ impl Webhook {
     }
 
     pub fn sends(&self, event: WebhookEvent) -> bool {
-        self.events.as_ref().map_or_else(
-            || match event {
+        self.events.as_ref().map_or(
+            match event {
                 WebhookEvent::Completed => self.completed,
                 WebhookEvent::Failed => self.failed,
             },
