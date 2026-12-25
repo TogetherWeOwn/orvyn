@@ -648,6 +648,8 @@ pub struct ProviderConnections {
     saved: Cell<Option<u64>>,
     /// The sockets a lane object may have open, and until when it need not ask again.
     held: Cell<(u16, u64)>,
+    /// The account and endpoint whose cooldowns the original object checked for `held`.
+    held_for: RefCell<Option<Cooldown>>,
     /// Until when the original object keeps a connection for its own reads, and until when it
     /// leaves the others to the lane objects because they have too few.
     reserved: Cell<u64>,
@@ -681,6 +683,7 @@ impl DurableObject for ProviderConnections {
             settled: Cell::new(0),
             saved: Cell::new(None),
             held: Cell::default(),
+            held_for: RefCell::default(),
             reserved: Cell::default(),
             short: Cell::default(),
             asking: futures_util::lock::Mutex::new(()),
@@ -840,13 +843,15 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
+        let mut checked = 0;
         // Set when the batch waited for connections, in which time its job, the live settings,
         // the quota and the cooldown can change.
         let mut waited = false;
         let (mut limit, mut promise) = loop {
             if batch.shard != 0 {
-                match self.renew_lease(&batch, server, cap_connections).await {
-                    Ok(asked) => waited |= asked,
+                let lease = self.renew_lease(&batch, server, &keys, cap_connections, &mut checked);
+                match lease.await {
+                    Ok(delayed) => waited |= delayed,
                     Err(status) => {
                         self.close_idle(server);
                         return Response::error("Provider is busy", status);
@@ -1339,21 +1344,38 @@ impl ProviderConnections {
         })
     }
 
-    /// Asks the original object for this object's connections, unless it did so just now, and
-    /// returns whether it asked. The error is the status to answer the batch with, which is 404
-    /// when the original object runs a version without leases.
+    /// Asks the original object for this object's connections, unless it did so just now for the
+    /// same account and endpoint, and returns whether that took any time. Until `checked` the
+    /// batch's own last answer counts too, so that waiting batches of two accounts do not ask in
+    /// turns. The error is the status to answer the batch with, which is 404 when the original
+    /// object runs a version without leases.
     async fn renew_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
+        keys: &Cooldown,
         cap: u8,
+        checked: &mut u64,
     ) -> std::result::Result<bool, u16> {
-        let mut asked = false;
-        while self.held.get().1 <= worker::Date::now().as_millis() {
+        let mut waited = false;
+        loop {
+            // The answer that another batch waits for may do for this one too.
+            if self.asking.try_lock().is_none() {
+                drop(self.asking.lock().await);
+                waited = true;
+            }
+            let now = worker::Date::now().as_millis();
+            let same =
+                self.held_for.borrow().as_ref().is_some_and(|held| {
+                    held.account == keys.account && held.endpoint == keys.endpoint
+                });
+            if (same || now < *checked) && now < self.held.get().1 {
+                return Ok(waited);
+            }
             self.ask_lease(batch, server, cap, None).await?;
-            asked = true;
+            *checked = worker::Date::now().as_millis() + shards::LEASE_MS;
+            waited = true;
         }
-        Ok(asked)
     }
 
     async fn ask_lease(
@@ -1405,6 +1427,7 @@ impl ProviderConnections {
             }
         }
         self.held.set((granted, renew));
+        self.held_for.replace(Some(Cooldown::new(server)));
         Ok(())
     }
 
