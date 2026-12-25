@@ -48,7 +48,7 @@ Set three values at the top of the commands:
 - `env` stays empty for production. For a staging copy, set it to `staging` and use the staging names.
 - `first` stays `no`. Set it to `yes` only when you know that the account does not have all of these Workers yet.
 
-Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. If a deployment is split, choose one of its versions, for Articles never an unmarked one if the other has `lease-reports=1`. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
+Before any change, each Worker must run one version at 100%. The commands also stop when they cannot read what a Worker runs. They check one Worker at a time and lock nothing, so first make sure that nobody else merges to `main`, deploys, rolls back or edits a variable or secret until they finish. If a deployment is split, choose one of its versions, for Articles never an unmarked one if the other has `lease-reports=1`. Run `wrangler versions deploy <version>@100% -c <config>`, [check that it is live](./03_release.md#recovering), and start again.
 
 Wrangler can end with success after you decline a prompt, so its exit status does not prove a change. The commands therefore stop unless every migration is applied, and unless each Worker runs the version from this run at 100%. At the migration prompt, Ctrl-C stops them too. A stop can leave some Workers deployed. All of them are deployed only when the last line says `all Workers run` and the commit.
 
@@ -67,8 +67,13 @@ Wrangler can end with success after you decline a prompt, so its exit status doe
       jq -er '.versions | select(length == 1 and .[0].percentage == 100) | .[0].version_id'
   }
   missing() {
-    wrangler deployments status -c "$1" ${env:+"--env=$env"} --json 2>&1 |
-      grep -F 'This Worker does not exist on your account. [code: 10007]'
+    if answer=$(wrangler deployments status -c "$1" ${env:+"--env=$env"} --json 2>&1); then
+      return 1
+    fi
+    case $answer in
+      *'This Worker does not exist on your account. [code: 10007]'*) ;;
+      *) return 1 ;;
+    esac
   }
   ready() {
     for config in "$egress" "$articles" "$par2" "$control"; do
