@@ -133,12 +133,13 @@ class Run:
         return self.state["jobs"]
 
     def journal(self, **changes):
-        self.state.update(changes)
+        updated = {**self.state, **changes}
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.directory / "state.json"
         pending = path.with_suffix(".pending")
-        pending.write_text(json.dumps(self.state, indent=2) + "\n")
+        pending.write_text(json.dumps(updated, indent=2) + "\n")
         pending.replace(path)
+        self.state.update(changes)
 
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
