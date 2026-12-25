@@ -5876,7 +5876,7 @@ async function parityNameSmoke(bucket, staging, settings) {
 // Files with scrambled names whose first 16 KiB are damaged or lost.
 let posted = 0;
 async function damagedStartSmoke(bucket, published, fetched) {
-  // Posts a file in articles of the given sizes. A lost article is in the NZB, but not on the server.
+  // Posts a file in articles of the given sizes. Lost articles are in the NZB, but not on the server.
   // `whole` is the file whose checksum the poster wrote on the last article, as Nyuu does. `sums`
   // gives the checksum of the whole file that each article has.
   const post = (body, { sizes = [body.length], lost = -1, name, whole, raw, sums } = {}) => {
@@ -5887,8 +5887,8 @@ async function damagedStartSmoke(bucket, published, fetched) {
       const part = body.subarray(offset, offset + size);
       const checksum = sums ? sums[number] : whole && number === sizes.length - 1 ? crc32(whole) : undefined;
       if (raw) {
-        rawFrames.set(`<${id}-${number}>`, number === lost ? null : yencFrame(name, body, offset, part, number + 1, checksum));
-      } else if (number !== lost) {
+        rawFrames.set(`<${id}-${number}>`, [lost].flat().includes(number) ? null : yencFrame(name, body, offset, part, number + 1, checksum));
+      } else if (![lost].flat().includes(number)) {
         parts.set(`<${id}-${number}>`, [name, part, offset, body.length, checksum]);
       }
       offset += size;
@@ -5991,6 +5991,17 @@ async function damagedStartSmoke(bucket, published, fetched) {
     post(set, { name: "set.par2" }), ...damaged ? [post(spare, { name: "spare.vol0+1.par2" })] : [], post(...suspect)];
   const video = ["show.mkv", Buffer.from(film)];
   video[1].set([0x1a, 0x45, 0xdf, 0xa3]);
+
+  // An extra copy of the film, or a file that differs from it. `marks` are the checksums, as below.
+  const copySizes = [4_096, 4_096, 4_096, 4_096, 3_616];
+  const extra = (name, body, lost, marks = "") => post(body, { name, sizes: copySizes, lost, raw: true,
+    sums: [...marks].map((mark) => ({ w: crc32(film), b: crc32(body), o: 0x12345678 })[mark]) });
+  const inGap = (lost) => foreign(film, copySizes, lost);
+  // The lost bytes of this film are zeros, so PAR2 finds nothing wrong with what arrived.
+  const zeroFilm = ["film.bin", Buffer.from(film).fill(0, 4_096, 8_192)];
+  const zeroSet = () => post(par2Index([zeroFilm]), { name: "zero.par2" });
+  const zeroGap = (name, sums) => post(zeroFilm[1], { name, sizes: copySizes, lost: 1, raw: true, sums });
+  const empty = ["empty.bin", Buffer.alloc(0)];
 
   for (const [name, files, expected, pp] of [
     ["last byte of the first 16 KiB", [post(changed(film, 16_383), { name: copy }), ...parity()],
@@ -6103,7 +6114,45 @@ async function damagedStartSmoke(bucket, published, fetched) {
       [`${name} with a different lost article`, [post(changed(film, 18_000), { ...lostTail, name, whole: changed(film, 18_000) }), ...parity()], null],
       [`damaged ${name}`, [post(film, { ...lostTail, name }), ...parity()], repaired],
     ]),
-    ["wholly lost file", [post(note[1], { name: note[0], lost: 0 }), post(noteSet, { name: "note.par2" })], [note]],
+    // Nothing arrived, so it can be any file. Only a file that nobody posted is made from PAR2 alone.
+    ...["note.bin", "NOTE.BIN"].map((name) => [`wholly lost ${name}`,
+      [post(note[1], { name, lost: 0 }), post(noteSet, { name: "note.par2" })], null]),
+    ["file that was not posted", [post(noteSet, { name: "note.par2" })], [note]],
+    ["empty file", [post(film), ...parity(), post(empty[1], { name: empty[0] })], [...repaired, empty]],
+    ["empty file that PAR2 names", [post(film), post(empty[1], { name: empty[0] }), post(par2Index([...repaired, empty]), { name: "both.par2" })],
+      [...repaired, empty]],
+    ["lost empty file that PAR2 names", [post(film), post(empty[1], { name: empty[0], lost: 0 }),
+      post(par2Index([...repaired, empty]), { name: "both.par2" })], null],
+    // The whole film arrived too, so another download with its name is one more file.
+    ...["film.bin", "FILM.BIN"].flatMap((name, spelling) => [0, 1, 2, 3, 4].flatMap((lost) => {
+      const whole = lost % 2 ? scrambled : "holiday.bin";
+      const files = (one) => (lost + spelling) % 2 ? [one, post(film, { name: whole }), ...parity()] : [post(film, { name: whole }), one, ...parity()];
+      return [
+        [`whole film and an extra ${name} without article ${lost}`, files(extra(name, lost % 2 ? film : inGap(lost), lost)), null],
+        ...lost % 2 ? [] : [[`whole film and a proven ${name} without article ${lost}`, files(extra(name, film, lost, "wwwww")),
+          // With equal first 16 KiB, neither of the two is taken for the film, so the whole copy keeps its name.
+          spelling && lost < 4 ? repaired : [...repaired, [whole, film]]]],
+      ];
+    })),
+    ["whole film and another film.bin with a checksum", [post(film, { name: "holiday.bin" }), extra("film.bin", inGap(1), 1, "bbbbb"), ...parity()], null],
+    ["two damaged films", [extra("film.bin", film, 1), extra("FILM.BIN", film, 3), ...parity()], null],
+    ["damaged film and a proven copy", [extra("film.bin", film, 1), extra("holiday.bin", film, 3, "wwwww"), ...parity()], null],
+    ["proven film and a proven copy", [extra("film.bin", film, 1, "wwwww"), extra("holiday.bin", film, 3, "wwwww"), ...parity()], repaired],
+    // The checksum is the one of the film, but a byte that arrived is not.
+    ...["holiday.bin", "FILM.BIN"].flatMap((name) => [[0, 4, "w----"], [16_383, 1, "w----"], [17_000, 0, "-w---"], [19_999, [1, 2], "----w"]]
+      .map(([at, lost, marks]) => [`${name} with another byte ${at} and the checksum of the film`,
+        [post(film), extra(name, changed(film, at), lost, marks), ...parity()], null])),
+    ["copy of the film with two checksums", [post(film), extra("holiday.bin", film, 1, "w---o"), ...parity()], null],
+    ...[[4, "w----"], [0, "-w---"], [[1, 3], "----w"]].map(([lost, marks]) => [`copy of the film without article ${lost}`,
+      [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], repaired]),
+    // One download has the name of the film in another case, and all that arrived is in the film.
+    ["damaged FILM.BIN without its first article", [extra("FILM.BIN", film, 0), ...parity()], repaired],
+    ["other FILM.BIN without its first article", [extra("FILM.BIN", changed(film, 18_000), 0), ...parity()], null],
+    ["film with zeros in its gap", [zeroGap("film.bin"), zeroSet()], [zeroFilm]],
+    ["film with zeros in its gap and another checksum", [zeroGap("film.bin", [0x12345678]), zeroSet()], null],
+    ["other name with zeros in its gap", [zeroGap("holiday.bin"), zeroSet()], null],
+    ["other name with zeros in its gap and a checksum", [zeroGap("holiday.bin", [crc32(zeroFilm[1])]), zeroSet()], [zeroFilm]],
+    ["zeros in the gap of an extra film", [zeroGap("film.bin"), post(zeroFilm[1], { name: "holiday.bin" }), zeroSet()], null],
     ["damaged film with a checksum", [post(film, { ...lostStart, name: "film.bin", whole: film }), ...parity()], repaired],
     ...neighbours.flatMap(({ file, set }, order) => {
       const files = (lost) => [post(tail, { name: file[0], ...lost }), ...parity(), post(set, { name: "notes.par2" })];
@@ -6239,23 +6288,32 @@ async function damagedStartSmoke(bucket, published, fetched) {
   // and an article of the second part is lost.
   const [longIndex, long] = [false, true].map((recovery) => par2Index(repaired, 18 * 1024 * 1024, recovery));
   const longSizes = articles(long, 1_000_000);
-  for (const [title, body, last, expected] of [
-    ["volume", long, undefined, repaired],
-    ["other data", foreign(long, longSizes, 17), undefined, null],
-    ["volume with two checksums", long, 0x12345678, null],
+  // A copy of a long film, with the checksum of that film. Another byte came before or after the interruption.
+  const longFilm = ["film.bin", Buffer.from(long).map((byte, at) => byte ^ (at % 249 + 1))];
+  const longSet = par2Index([longFilm], 1024 * 1024);
+  const besideVolume = [film, longIndex, "film.vol0+1.par2"];
+  const besideFilm = [longFilm[1], longSet, "holiday.bin"];
+  for (const [title, body, last, expected, [whole, set, label], given = body] of [
+    ["volume", long, undefined, film, besideVolume],
+    ["other data", foreign(long, longSizes, 17), undefined, null, besideVolume],
+    ["volume with two checksums", long, 0x12345678, null, besideVolume],
+    ["copy", longFilm[1], undefined, longFilm[1], besideFilm],
+    ["other start", changed(longFilm[1], 100), undefined, null, besideFilm, longFilm[1]],
+    ["other end", changed(longFilm[1], long.length - 100), undefined, null, besideFilm, longFilm[1]],
+    ["copy with two checksums", longFilm[1], 0x12345678, null, besideFilm],
   ]) {
     const name = `PAR2 resumed ${title} ${fetched}`;
     const first = `<damaged-start-${posted}-0>`;
     const start = calls.length;
-    const file = post(body, { name: "film.vol0+1.par2", sizes: longSizes, lost: 17, sums: Object.assign([crc32(body)], { [longSizes.length - 1]: last }) });
-    const id = await addIndex(name, `<nzb><head></head>${file}${post(film)}${post(longIndex, { name: "film.par2" })}</nzb>`, 0, { pp: "1" });
+    const file = post(body, { name: label, sizes: longSizes, lost: 17, sums: Object.assign([crc32(given)], { [longSizes.length - 1]: last }) });
+    const id = await addIndex(name, `<nzb><head></head>${file}${post(whole, { name: "film.bin", sizes: articles(whole, 1_000_000) })}${post(set, { name: "film.par2" })}</nzb>`, 0, { pp: "1" });
     const result = await finished(id);
     assert.equal(calls.slice(start).filter(([article]) => article === first).length, 1, `${name} continues from its checkpoint`);
     await until(() => observations.some((line) => line.includes(`fixture interrupted ref: 'j-${id}'`)));
     const { objects } = await bucket.list({ prefix: `tv/${name}-${id}/` });
     assert.equal(result.status, expected ? "Completed" : "Failed", `${name}: ${result.fail_message}`);
     assert.deepEqual(objects.map(({ key }) => key.split("/").pop()), expected ? ["film.bin"] : []);
-    if (expected) assert.deepEqual(Buffer.from(await (await bucket.get(objects[0].key)).arrayBuffer()), film);
+    if (expected) assert.ok(expected.equals(Buffer.from(await (await bucket.get(objects[0].key)).arrayBuffer())), name);
   }
   // Only its bytes show that a file is a volume, so all of it is downloaded. On demand, that is after the film.
   for (const [title, set, body, sizes] of [
