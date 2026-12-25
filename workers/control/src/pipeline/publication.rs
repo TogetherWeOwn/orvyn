@@ -990,7 +990,9 @@ async fn rename(
     {
         let mut signatures = stream::iter(batch.iter().enumerate())
             .filter(|(_, artifact)| {
-                futures_util::future::ready(!policy.rename_ignored(&artifact.name))
+                futures_util::future::ready(
+                    !artifact.verbatim && !policy.rename_ignored(&artifact.name),
+                )
             })
             .map(|(index, artifact)| async move {
                 let (stem, extension) = output::stem_ext(&artifact.name);
@@ -1042,7 +1044,7 @@ async fn rename(
         artifact.name = policy.file_path(folder, &name, &extension);
     }
     for (index, artifact) in batch.iter_mut().enumerate() {
-        if renamed.contains(&index) {
+        if renamed.contains(&index) || artifact.verbatim {
             continue;
         }
         let (folder, leaf) = artifact
