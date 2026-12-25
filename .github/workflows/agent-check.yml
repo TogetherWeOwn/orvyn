@@ -1,0 +1,75 @@
+name: agent-check
+run-name: agent-check ${{ inputs.check }} ${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: Named check in .github/agent-check.sh
+        type: choice
+        options: [fmt]
+        required: true
+      sha:
+        description: Full commit the branch must point at when dispatched
+        type: string
+        required: true
+      request:
+        description: Request id, shown in the run name
+        type: string
+        required: true
+      start_by:
+        description: Unix time after which the job must do nothing
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  agent-check:
+    name: agent-check
+    if: >-
+      github.repository == 'TogetherWeOwn/orvyn'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-orvyn[bot]"]'), github.actor)
+      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-orvyn[bot]"]'), github.triggering_actor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Admit
+        id: admit
+        shell: bash
+        env:
+          LC_ALL: C
+          SHA: ${{ inputs.sha }}
+          REQUEST: ${{ inputs.request }}
+          START_BY: ${{ inputs.start_by }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ || ! "$REQUEST" =~ ^[A-Za-z0-9._:-]{1,128}$ || ! "$START_BY" =~ ^[1-9][0-9]{9}$ ]]; then
+            echo "::error::Malformed sha, request or start_by. Nothing ran."
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" == "$SHA" ]] && (( $(date +%s) <= START_BY )); then
+            echo run=true >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Too late, or the branch moved. Nothing ran."
+          fi
+
+      - name: Checkout
+        if: steps.admit.outputs.run == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install repository Rust toolchain
+        if: steps.admit.outputs.run == 'true'
+        shell: bash
+        run: rustup toolchain install --no-self-update
+
+      - name: Run check
+        if: steps.admit.outputs.run == 'true'
+        shell: bash
+        env:
+          CHECK: ${{ inputs.check }}
+        run: bash .github/agent-check.sh "$CHECK"
