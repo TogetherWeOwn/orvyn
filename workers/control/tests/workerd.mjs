@@ -6137,8 +6137,6 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   const lookAlike = Buffer.from(film);
   lookAlike[5_000] ^= 0xff;
   parts.set("<earlier-look-alike>", ["other.bin", lookAlike]);
-  articleGates.set("<earlier-second>", () => until(async () =>
-    (await bucket.list({ prefix: "tv/Earlier version early" })).objects.some(({ key }) => key.endsWith("/first/first.txt"))));
   settings.passwords = [];
   for (const [mode, articles, attempt, expected, pp = "1"] of [
     ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
@@ -6188,8 +6186,7 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ]));
     assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
     assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
-    // Withdrawing the early files also moves the job to its next folder.
-    if (expected.length) assert.equal(folder, `${prefix}-${attempt + (early ? 2 : 1)}/`, name);
+    if (expected.length) assert.equal(folder, `${prefix}-${attempt + 1}/`, name);
     if (expected.length === 1) assert.equal(result.storage, `${result.path}/${expected[0][0]}`, name);
     const landed = { early: ["first/first.txt"], extra: ["film.bin", "stale.bin"], returned: ["film.bin", "stale.bin"] };
     const late = (landed[mode] ?? []).map((file) => `${prefix}/${file}`);

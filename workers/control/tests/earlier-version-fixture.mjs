@@ -106,6 +106,10 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
     }
     if (name.startsWith("download from file ")) {
       const result = await callback(context);
+      if (mode === "early" && !lost) {
+        lost = true;
+        await publish("first/first.txt", "published by the earlier version");
+      }
       for (const committed of result.committed) {
         const { etag, checked: known, ...artifact } = committed.artifact;
         if (mode === "digest" && artifact.name === "film.bin") {
@@ -134,10 +138,6 @@ export function earlierVersionFixture(env, { payload: id, instanceId }, mode) {
           .bind(`job-${id.slice(4).split("").reverse().join("")}`, id).run();
       }
       return files.filter((file) => !file.name.endsWith(".par2"));
-    }
-    if (name === "publish verified archive 0" && mode === "early") {
-      await publish("first/first.txt", "published by the earlier version");
-      return { Published: "" };
     }
     if (name === "extract archive 0" && mode === "kept") {
       await publish("stale.bin", "published by the earlier version");
