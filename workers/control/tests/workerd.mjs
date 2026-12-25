@@ -5963,6 +5963,9 @@ async function damagedStartSmoke(bucket, published) {
       [[latinName, film]]],
     ["lost article of a name that is not UTF-8", [post(note[1], { name: latinName, sizes: [2_000, 4_000], lost: 1 }),
       post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]]]],
+    // PAR2 describes a file that is not in the NZB. This one only has a name that reads the same.
+    ["other file with a name that is not UTF-8", [post(tail.subarray(0, 6_000), { name: latinName }),
+      post(par2Index([[latin, note[1]]], 8_192, true), { name: "latin.par2" })], [[latinName, note[1]], ["job-d0", tail.subarray(0, 6_000)]]],
     ["look-alike without a name", [post(tail, { name: "" }), ...parity()], [...repaired, ["unknown-job-d0", tail]]],
     // The name of the note and a path cannot be used, so the position in the NZB is the name.
     ["look-alikes without a usable name", [post(tail, { name: "Note.BIN" }), ...parity(), post(note[1]),
