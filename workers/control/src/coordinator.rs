@@ -189,8 +189,11 @@ pub(crate) struct PriorityResult {
 
 const SETTLE_WINDOW_MS: u64 = 30_000;
 const SETTLE_FAST_MS: u64 = 2_000;
+/// The failure of a job whose post-processing the owner cancelled.
+const CANCELLED: &str = "Post-processing cancelled";
 const CLEANUP_PAGE: u32 = 64;
 const CLEANUP_CONCURRENCY: usize = 16;
+const CLEANUP_RETRY: Duration = Duration::from_secs(30);
 
 enum WorkflowSyncFailure {
     Launch(LaunchFailure),
@@ -210,10 +213,22 @@ impl From<worker::Error> for WorkflowSyncFailure {
 }
 
 pub(crate) fn instance_id(job: &Job) -> String {
-    if job.attempt == 0 {
-        job.id.clone()
+    attempt_id(&job.id, job.attempt)
+}
+
+fn attempt_id(id: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        id.into()
     } else {
-        format!("{}-{}", job.id, job.attempt)
+        format!("{id}-{attempt}")
+    }
+}
+
+/// The attempt that a Workflow instance of the job runs.
+pub(crate) fn instance_attempt(instance: &str, id: &str) -> Option<u32> {
+    match instance.strip_prefix(id)? {
+        "" => Some(0),
+        number => number.strip_prefix('-')?.parse().ok(),
     }
 }
 
@@ -350,7 +365,7 @@ impl QueueCoordinator {
                  AND phase IN ('Waiting for post-processing', 'Verifying and repairing',
                      'Extracting archives', 'Preparing output', 'Retaining failed repair files',
                      'Withdrawing early output')
-                 AND (output_prefix IS NULL OR (phase <> 'Preparing output' AND EXISTS (
+                 AND (coalesce(folder, output_prefix) IS NULL OR (phase <> 'Preparing output' AND EXISTS (
                      SELECT 1 FROM staging_uploads WHERE staging_uploads.job_id = jobs.id
                      AND substr(staging_uploads.object_key, 1, length('_staging/' || jobs.id || '-verified'))
                        = '_staging/' || jobs.id || '-verified')))",
@@ -457,7 +472,7 @@ impl QueueCoordinator {
             )?.run().await?)?,
             JobChange::Category { category } => changed(db.sql(
                 "UPDATE jobs SET category = ?1 WHERE id = ?2 AND state IN ('queued', 'paused', 'active')
-                    AND hidden = 0 AND output_prefix IS NULL AND phase <> 'Publishing'
+                    AND hidden = 0 AND coalesce(folder, output_prefix) IS NULL AND phase <> 'Publishing'
                     AND NOT EXISTS (SELECT 1 FROM staging_uploads WHERE job_id = jobs.id
                         AND object_key = '_staging/' || jobs.id || ?3)",
                 &[category.as_str().into(), id.into(), crate::pipeline::RAR5_DESTINATION_SUFFIX.into()],
@@ -979,9 +994,14 @@ impl QueueCoordinator {
         struct Cleaning {
             id: String,
         }
-        let cleaning: Vec<Cleaning> = if probe.cleanup != 0 || touched {
+        let cleanup_wait = probe.cleanup_at.map(|at| at - probe.observed_at);
+        if let Some(wait) = cleanup_wait.filter(|wait| *wait > 0) {
+            self.wake(Duration::from_secs(wait.unsigned_abs())).await?;
+        }
+        let cleaning: Vec<Cleaning> = if cleanup_wait.is_some_and(|wait| wait <= 0) || touched {
             db.prepare(
-                "SELECT id FROM jobs WHERE cleanup = 1 ORDER BY running DESC, sequence LIMIT 8",
+                "SELECT id FROM jobs WHERE cleanup = 1 AND cleanup_after <= unixepoch()
+                 ORDER BY running DESC, cleanup_after, sequence LIMIT 8",
             )
             .all()
             .await?
@@ -990,7 +1010,9 @@ impl QueueCoordinator {
             Vec::new()
         };
         for job in &cleaning {
-            self.cleanup(db, &job.id).await?;
+            if self.cleanup(db, &job.id).await.is_err() {
+                self.defer_cleanup(db, &job.id).await?;
+            }
         }
         touched |= !cleaning.is_empty();
         let removing_outputs = if probe.outputs_due != 0 || touched {
@@ -1210,7 +1232,18 @@ impl QueueCoordinator {
         yield_slot: Option<(u64, bool)>,
     ) -> std::result::Result<(), WorkflowSyncFailure> {
         let instance_id = instance_id(&job);
-        let instance = if job.started == 0 {
+        // A late write of an older version can say that this attempt was started when it was not.
+        let started = match job.started {
+            0 => None,
+            _ => Workflow::new(&self.env)?.find(&instance_id).await?,
+        };
+        let instance = if let Some(instance) = started {
+            instance
+        } else {
+            if job.attempt > 0 && !self.earlier_attempts_ended(&job).await? {
+                self.soon.set(true);
+                return Ok(());
+            }
             let instance = Workflow::start(&self.env, &instance_id, &job.id).await?;
             db.sql(
                 "UPDATE jobs SET started = 1 WHERE id = ? AND running = 1",
@@ -1219,8 +1252,6 @@ impl QueueCoordinator {
             .run()
             .await?;
             instance
-        } else {
-            Workflow::new(&self.env)?.instance(&instance_id).await?
         };
         let status = instance.status().await.map_err(|_| {
             if job.started == 0 {
@@ -1229,8 +1260,19 @@ impl QueueCoordinator {
                 WorkflowSyncFailure::Sync
             }
         })?;
+        let ended = status.has_ended();
+        let restart = job.phase == crate::db::NEW_ATTEMPT_PHASE || status.is_foreign();
+        if restart && matches!(job.state.as_str(), "active" | "paused") {
+            if ended {
+                self.start_over(db, &job, true).await?;
+            } else {
+                instance.terminate().await?;
+                self.soon.set(true);
+            }
+            return Ok(());
+        }
         match status.status.as_str() {
-            "complete" | "errored" | "terminated" => {
+            _ if ended => {
                 let download_bytes = status
                     .output
                     .as_ref()
@@ -1274,11 +1316,12 @@ impl QueueCoordinator {
                          SELECT 1 FROM jobs AS parent WHERE parent.id = ?1 AND parent.state = 'completed'
                            AND parent.running = 1 AND parent.cleanup = 1 AND parent.output IS NULL
                        ) AS release FROM jobs WHERE nested_parent = ?1 AND state = 'ingesting'
+                         AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND ended_attempt = ?4)
                      ) UPDATE jobs SET state = iif(intake.release, iif(priority = -2 OR media_duplicate = 2, 'paused', 'queued'), 'deleted'),
                        hidden = NOT intake.release, cleanup = NOT intake.release,
                        phase = CASE WHEN NOT intake.release THEN 'Intake failed' WHEN media_duplicate = 2 THEN ?3 ELSE 'Waiting' END
                      FROM intake WHERE jobs.id = intake.id",
-                    &[job.id.as_str().into(), nested_jobs.into(), media_duplicates::HOLD_PHASE.into()],
+                    &[job.id.as_str().into(), nested_jobs.into(), media_duplicates::HOLD_PHASE.into(), job.attempt.into()],
                 )?;
                 let parent = db.sql(
                     "WITH nested_ready AS MATERIALIZED (
@@ -1294,13 +1337,13 @@ impl QueueCoordinator {
                      WHEN ?7 > 0 THEN 'Not all nested NZBs were ready to queue'
                      ELSE ?3 END,
                      phase = CASE WHEN state <> 'cancelling' AND ?5 IS NOT NULL THEN ?5 ELSE 'Cleaning staging' END,
-                     cleanup = 1, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
+                     cleanup = 1, ended_attempt = attempt, output = CASE WHEN state <> 'cancelling' THEN ?1 END, download_rate = 0,
                      failed_output = CASE WHEN state <> 'cancelling' THEN ?8 ELSE 0 END,
                      output_prefix = CASE WHEN state <> 'cancelling' AND ?1 IS NOT NULL THEN output_prefix END,
                      done_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready)) THEN bytes ELSE done_bytes END,
                      benchmark_download_bytes = CASE WHEN state <> 'cancelling' AND (?1 IS NOT NULL OR (SELECT complete FROM nested_ready))
                        THEN ?4 END
-                     WHERE id = ?2 AND running = 1 AND cleanup = 0",
+                     WHERE id = ?2 AND running = 1 AND cleanup = 0 AND attempt = ?9",
                     &[
                         output
                             .as_deref()
@@ -1314,6 +1357,7 @@ impl QueueCoordinator {
                         u8::from(discard).into(),
                         nested_jobs.into(),
                         u8::from(retained).into(),
+                        job.attempt.into(),
                     ],
                 )?;
                 let finalized = db.0.batch(vec![parent, nested]).await?;
@@ -1369,11 +1413,93 @@ impl QueueCoordinator {
         Ok(())
     }
 
+    /// An older version can record an end, and take a retry, for an attempt whose run goes on. That
+    /// run publishes to whatever folder the job's row names, so it must not meet the next attempt.
+    async fn earlier_attempts_ended(&self, job: &Job) -> Result<bool> {
+        let workflow = Workflow::new(&self.env)?;
+        let mut ended = true;
+        for attempt in 0..job.attempt {
+            let Some(instance) = workflow.find(&attempt_id(&job.id, attempt)).await? else {
+                continue;
+            };
+            if !instance.status().await?.has_ended() {
+                instance.terminate().await?;
+                ended = false;
+            }
+        }
+        Ok(ended)
+    }
+
+    async fn start_over(&self, db: &Db, job: &Job, has_index: bool) -> Result<()> {
+        crate::pipeline::forget_rar5(&self.env, db, &job.id).await?;
+        db.start_over(&job.id, job.attempt, has_index).await?;
+        observability::note("foreign_step_restarted");
+        self.soon.set(true);
+        Ok(())
+    }
+
+    /// Charges a completed download to the quota in the statement that frees its queue slot, so the
+    /// next download cannot start uncounted. `finished` stays unset and keeps the job out of history.
+    async fn defer_cleanup(&self, db: &Db, id: &str) -> Result<()> {
+        Observation::job("queue", id, "clean up job").failure("job_cleanup_failed");
+        let retry = crate::runtime::poll_interval(&self.env, CLEANUP_RETRY).as_secs();
+        db.sql(
+            "UPDATE jobs SET running = 0, cleanup_after = unixepoch() + ?2,
+             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL AND quota_charged_at IS NULL
+               THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
+             quota_charged_at = CASE WHEN state = 'completed' AND finished IS NULL
+               THEN coalesce(quota_charged_at, unixepoch()) ELSE quota_charged_at END
+             WHERE id = ?1 AND cleanup = 1",
+            &[id.into(), (retry.max(1) as f64).into()],
+        )?
+        .run()
+        .await?;
+        Ok(())
+    }
+
     async fn cleanup(&self, db: &Db, id: &str) -> Result<()> {
         let job = db
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
+        let held = job.state == "paused"
+            && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
+        // An older version recorded this end, and it can be the end of an attempt that was replaced.
+        // Nothing else can record one now, because the job is in cleanup.
+        if job.finished.is_none()
+            && (job.started == 1 || job.running == 1)
+            && job.ended_attempt != Some(job.attempt)
+            && (held || matches!(job.state.as_str(), "completed" | "failed" | "deleted"))
+        {
+            let cancelled = job.state == "deleted" || job.failure.as_deref() == Some(CANCELLED);
+            let run = Workflow::new(&self.env)?.find(&instance_id(&job)).await?;
+            let again = if let Some(run) = run {
+                let status = run.status().await?;
+                if !status.has_ended() {
+                    if !cancelled {
+                        db.reject_end(id, job.attempt).await?;
+                    }
+                    run.terminate().await?;
+                    self.soon.set(true);
+                    return Ok(());
+                }
+                let published = status
+                    .output
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.output.is_some());
+                match job.state.as_str() {
+                    "completed" => job.output.is_some() && status.is_foreign(),
+                    "failed" => published || job.phase == crate::db::NEW_ATTEMPT_PHASE,
+                    _ => false,
+                }
+            } else {
+                true
+            };
+            if again && !cancelled {
+                let has_index = staging::index_exists(&self.env, id).await?;
+                return self.start_over(db, &job, has_index).await;
+            }
+        }
         if job.failed_output != 0 && matches!(job.state.as_str(), "queued" | "paused" | "ingesting")
         {
             if self.clean_outputs(db, id).await? {
@@ -1388,16 +1514,15 @@ impl QueueCoordinator {
             return Ok(());
         }
         if job.state == "deleted" && job.running == 0 && job.started == 1 {
-            let instance = Workflow::new(&self.env)?
-                .instance(&instance_id(&job))
-                .await?;
-            match instance.status().await?.status.as_str() {
-                "paused" => {
-                    instance.terminate().await?;
+            let run = Workflow::new(&self.env)?.find(&instance_id(&job)).await?;
+            if let Some(run) = run {
+                let status = run.status().await?;
+                if !status.has_ended() {
+                    if status.status == "paused" {
+                        run.terminate().await?;
+                    }
                     return Ok(());
                 }
-                "complete" | "errored" | "terminated" => {}
-                _ => return Ok(()),
             }
         }
         let store = R2Store(self.env.bucket("STAGING")?);
@@ -1453,8 +1578,6 @@ impl QueueCoordinator {
                 return Ok(());
             }
         }
-        let held = job.state == "paused"
-            && [Hold::Password.phase(), Hold::Extensions.phase()].contains(&job.phase.as_str());
         let keep_index = held || job.state == "failed" && job.finished.is_none();
         let settings =
             if job.finished.is_none() && matches!(job.state.as_str(), "completed" | "failed") {
@@ -1545,7 +1668,7 @@ impl QueueCoordinator {
                THEN publication_destination END,
              failed_output = iif(state = 'failed' AND hidden = 0, failed_output, 0),
              finished = CASE WHEN ?4 = 1 THEN NULL ELSE coalesce(finished, ?2) END,
-             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL
+             quota_epoch = CASE WHEN state = 'completed' AND finished IS NULL AND quota_charged_at IS NULL
                THEN (SELECT quota_epoch FROM queue_control WHERE id = 1) ELSE quota_epoch END,
              sealed_password = CASE WHEN ?3 = 1 THEN sealed_password ELSE NULL END,
              phase = CASE state WHEN 'completed' THEN iif(phase = 'Marked completed', phase, 'Completed') WHEN 'failed' THEN 'Failed'
@@ -1580,11 +1703,18 @@ impl QueueCoordinator {
         Ok(())
     }
     async fn clean_outputs(&self, db: &Db, id: &str) -> Result<bool> {
-        clean_outputs(&self.env, db, id).await
+        clean_outputs(&self.env, db, id, REMOVED).await
     }
 }
 
-pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> {
+/// Marks a removed file in `final_objects`.
+pub(crate) const REMOVED: i32 = 1;
+/// The same for a file that was removed again just before the job is done.
+pub(crate) const REMOVED_LAST: i32 = 2;
+
+/// Removes one page of the files that the job left behind, and marks them. Those in the current
+/// folder are in `folder_objects`, so they stay. Returns true once none is left.
+pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str, mark: i32) -> Result<bool> {
     {
         use crate::pipeline::FAILED_PREFIX;
         use nzb_storage::{s3::S3Store, workers::WorkerHttp};
@@ -1592,6 +1722,9 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
             .job(id)
             .await?
             .ok_or_else(|| error("missing cleanup job"))?;
+        // A write that was already on its way can bring a file back after this. So a job that goes on
+        // keeps the row. It removes the file again before it is done, and history deletes it once more.
+        let keep = !matches!(job.state.as_str(), "completed" | "failed" | "deleted");
         if job.state == "completed" {
             let preserve = db.sql(
                 "INSERT OR IGNORE INTO completed_objects (job_id, object_key)
@@ -1614,8 +1747,14 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
                  WHERE final_objects.job_id = ?1 AND NOT (
                      ?2 AND substr(object_key, 1, length(?3)) = ?3
                      AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND hidden = 0 AND state = 'failed')
-                 ) LIMIT 24",
-                &[id.into(), job.failed_output.into(), FAILED_PREFIX.into()],
+                 ) AND NOT (?4 AND removed = ?5) LIMIT 24",
+                &[
+                    id.into(),
+                    job.failed_output.into(),
+                    FAILED_PREFIX.into(),
+                    u8::from(keep).into(),
+                    mark.into(),
+                ],
             )?
             .all()
             .await?
@@ -1678,18 +1817,27 @@ pub(crate) async fn clean_outputs(env: &Env, db: &Db, id: &str) -> Result<bool> 
             .iter()
             .map(|entry| entry.object_key.as_str())
             .collect();
-        db.sql(
-            "DELETE FROM final_objects WHERE job_id = ?1
-             AND object_key IN (SELECT value FROM json_each(?2))",
+        let keys = serde_json::to_string(&keys).map_err(|e| error(e.to_string()))?;
+        let page = "job_id = ?1 AND object_key IN (SELECT value FROM json_each(?2))";
+        let forget = db.sql(
+            &format!(
+                "DELETE FROM final_objects WHERE {page}
+                 AND NOT (?3 AND substr(object_key, 1, length(?4)) <> ?4)"
+            ),
             &[
                 id.into(),
-                serde_json::to_string(&keys)
-                    .map_err(|e| error(e.to_string()))?
-                    .into(),
+                keys.as_str().into(),
+                u8::from(keep).into(),
+                FAILED_PREFIX.into(),
             ],
-        )?
-        .run()
-        .await?;
+        )?;
+        let args = [id.into(), keys.as_str().into()];
+        let aborted = db.sql(&format!("DELETE FROM final_uploads WHERE {page}"), &args)?;
+        let removed = db.sql(
+            &format!("UPDATE final_objects SET removed = ?3 WHERE {page}"),
+            &[id.into(), keys.as_str().into(), mark.into()],
+        )?;
+        db.0.batch(vec![forget, aborted, removed]).await?;
         Ok(false)
     }
 }
@@ -1704,7 +1852,7 @@ struct Probe {
     stale_intake: u8,
     grabs: u8,
     ingesting: u8,
-    cleanup: u8,
+    cleanup_at: Option<i64>,
     outputs_due: u8,
     queued: u8,
     webhook_at: Option<u64>,
@@ -1725,7 +1873,7 @@ impl Probe {
             probe_stale_intake: u8,
             probe_grabs: u8,
             probe_ingesting: u8,
-            probe_cleanup: u8,
+            probe_cleanup_at: Option<i64>,
             probe_outputs_due: u8,
             probe_queued: u8,
             probe_webhook_at: Option<u64>,
@@ -1747,7 +1895,7 @@ impl Probe {
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting'
                     AND grab_payload IS NOT NULL) AS probe_grabs,
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'ingesting') AS probe_ingesting,
-                EXISTS (SELECT 1 FROM jobs WHERE cleanup = 1) AS probe_cleanup,
+                (SELECT min(cleanup_after) FROM jobs WHERE cleanup = 1) AS probe_cleanup_at,
                 EXISTS (SELECT 1 FROM jobs WHERE remove_output_after <= unixepoch()) AS probe_outputs_due,
                 EXISTS (SELECT 1 FROM jobs WHERE state = 'queued' AND cleanup = 0) AS probe_queued,
                 ({}) AS probe_webhook_at,
@@ -1778,7 +1926,7 @@ impl Probe {
             stale_intake: row.probe_stale_intake,
             grabs: row.probe_grabs,
             ingesting: row.probe_ingesting,
-            cleanup: row.probe_cleanup,
+            cleanup_at: row.probe_cleanup_at,
             outputs_due: row.probe_outputs_due,
             queued: row.probe_queued,
             webhook_at: row.probe_webhook_at,

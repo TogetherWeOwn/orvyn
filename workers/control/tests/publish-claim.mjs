@@ -52,7 +52,7 @@ export async function publishClaimSmoke(context) {
     })));
   };
   const steps = (id) => (proofs.get(id) ?? []).filter(({ name }) => name !== undefined);
-  const row = (id) => db.prepare("SELECT output_prefix, publication_destination, category, name FROM jobs WHERE id = ?")
+  const row = (id) => db.prepare("SELECT folder, output_prefix, publication_destination, category, name FROM jobs WHERE id = ?")
     .bind(id).first();
 
   const summary = {};
@@ -83,7 +83,8 @@ export async function publishClaimSmoke(context) {
     } else {
       assert.equal(result.status, "Completed", `${mode}: ${result.fail_message}`);
       assert.deepEqual(actual, sorted, mode);
-      assert.equal(job.output_prefix, prefix.slice(0, -1), mode);
+      assert.equal(job.folder, prefix.slice(0, -1), mode);
+      assert.equal(job.output_prefix, null, mode);
       assert.deepEqual(unsealDestination(configKey, id, job.publication_destination), destination, mode);
     }
     if (process.env.PUBLISH_CLAIM_DEBUG) console.log(JSON.stringify({ mode, observed: observed.map(({ row, ...step }) => step) }));
@@ -104,7 +105,7 @@ export async function publishClaimSmoke(context) {
     return found.length === attempts && found.every((step) => sameClaim(step, wanted));
   });
 
-  const tv = (name) => (id) => `tv/${name}-${id}/`;
+  const tv = (name) => (id) => `tv/${name}-${id}-1/`;
   const paired = await run("paired", {
     root: tv("Publish claim paired"),
     expect: {
@@ -121,14 +122,14 @@ export async function publishClaimSmoke(context) {
     expect: {
       attempts: (observed) => count(observed, archiveSteps[0]).map(({ completed }) => completed).join() === "false,true",
       claims: (observed) => every(observed, archiveSteps[0], claim, 2) && every(observed, archiveSteps.slice(1), claim),
-      prefix: (observed) => count(observed, archiveSteps[0]).every(({ row }) => row.output_prefix !== undefined),
+      stopped: (observed, job, id) => count(observed, archiveSteps[0]).every(({ row }) => row.output_prefix === `/failed/${id}`),
     },
   });
   summary.retry = retried.observed.map(({ name, attempt, reads, writes }) => ({ name, attempt, reads, writes }));
-  assert.equal(count(retried.observed, archiveSteps[0])[1].row.output_prefix, retried.job.output_prefix);
+  assert.equal(count(retried.observed, archiveSteps[0])[1].row.folder, retried.job.folder);
 
   const category = await run("category", {
-    root: (id) => `${moved}/Publish claim category-${id}/`,
+    root: (id) => `${moved}/Publish claim category-${id}-1/`,
     expect: {
       injected: (observed) => count(observed, archiveSteps[0]).every(({ injected }) => injected),
       claims: (observed) => count(observed, archiveSteps[0]).every((step) => sameClaim(step, separate))
@@ -138,7 +139,7 @@ export async function publishClaimSmoke(context) {
   assert.equal(category.job.category, moved);
   summary.category = category.observed.map(({ name, reads, writes }) => ({ name, reads, writes }));
   const rename = await run("rename", {
-    root: (id) => `tv/${renamed}-${id}/`,
+    root: (id) => `tv/${renamed}-${id}-1/`,
     expect: {
       injected: (observed) => count(observed, archiveSteps[0]).every(({ injected }) => injected),
       claims: (observed) => count(observed, archiveSteps[0]).every((step) => sameClaim(step, separate))
@@ -167,7 +168,7 @@ export async function publishClaimSmoke(context) {
   const s3 = await run("s3", {
     count: 2,
     destination: { kind: "s3", external },
-    root: (id) => `tv/Publish claim s3-${id}/`,
+    root: (id) => `tv/Publish claim s3-${id}-1/`,
     expect: {
       claims: (observed) => every(observed, archiveSteps.slice(0, 2), claim),
     },

@@ -176,6 +176,19 @@ pub struct Status {
     pub error: Option<WorkflowError>,
 }
 
+impl Status {
+    pub fn has_ended(&self) -> bool {
+        matches!(self.status.as_str(), "complete" | "errored" | "terminated")
+    }
+
+    /// Whether another version published the files, which can be files that this version refuses.
+    pub fn is_foreign(&self) -> bool {
+        self.output.as_ref().is_some_and(|outcome| {
+            outcome.version != VERSION && (outcome.output.is_some() || outcome.nested_jobs > 0)
+        })
+    }
+}
+
 #[derive(Deserialize)]
 pub struct WorkflowError {
     pub message: String,
@@ -195,6 +208,14 @@ impl Workflow {
 
     pub async fn instance(&self, id: &str) -> Result<Instance> {
         Ok(await_call(self.0.get(id)).await?.unchecked_into())
+    }
+
+    /// The instance, or `None` when Workflows never had it or no longer keeps it.
+    pub async fn find(&self, id: &str) -> Result<Option<Instance>> {
+        match self.instance(id).await {
+            Err(failure) if failure.to_string().contains("instance.not_found") => Ok(None),
+            instance => instance.map(Some),
+        }
     }
 
     /// Starts the job's pipeline next to the deployment's data. A Workflow instance runs near
@@ -315,7 +336,7 @@ fn duration_ms(text: &str) -> u64 {
 }
 
 /// Change this when a later version must not use the results that this version saves.
-const MARK: &str = "(saved by version 2)";
+pub const VERSION: u8 = 2;
 pub const FOREIGN_STEP: &str = "another version saved the result of this step";
 
 pub fn step<'a, T, F, Fut>(
@@ -443,7 +464,7 @@ async fn run_step(
     let settled = Promise::new(&mut |resolve, _| settle = Some(resolve));
     let mark: Closure<dyn Fn() -> Promise> = Closure::new(move || settled.clone());
     let marked = workflow.run_step(
-        &format!("{name} {MARK}"),
+        &format!("{name} (saved by version {VERSION})"),
         &options,
         mark.as_ref().unchecked_ref(),
     );

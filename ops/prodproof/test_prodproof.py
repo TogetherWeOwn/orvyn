@@ -478,6 +478,22 @@ class FirewallRecoveryTest(unittest.TestCase):
         self.assertIn("unverified iptables-legacy", error)
         self.assertTrue(lease.state["firewall"])
 
+    def test_a_rule_that_cannot_be_deleted_does_not_keep_the_others(self):
+        lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1, 2]})
+        stuck = lease._rule(1)
+        self.insert("inserted", lease._rule(2))
+        self.insert("inserted", stuck)
+
+        def refuse_stuck(*args, **kwargs):
+            if "-D" in args and list(args[5:]) == stuck:
+                raise subprocess.CalledProcessError(1, args)
+            return self.tables(*args, **kwargs)
+        self.use(refuse_stuck)
+        [error] = lease.retire()
+        self.assertEqual(self.tables.chains["inserted"], [stuck])
+        self.assertIn("delete in iptables inserted", error)
+        self.assertTrue(lease.state["firewall"])
+
     def test_journal_backend_must_be_a_known_variant(self):
         lease = self.lease(host=self.HOST, port=1, firewall={"chain": "inserted", "ports": [1], "backend": "-F"})
         [error] = lease.retire()
@@ -693,6 +709,7 @@ class FakeWorld:
         self.s3, self.jobs, self.calls, self.paused = FakeS3(), {}, [], 0
         self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
+        self.outage, self.revision, self.in_flight = None, 1, None
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -724,7 +741,7 @@ class FakeWorld:
         return nullcontext(self.s3)
 
     def sql(self, database, query, *params):
-        if "SELECT output_prefix" in query:
+        if "AS output_prefix" in query:
             return [{"output_prefix": self.output_prefixes.get(params[0])}]
         if "FROM jobs WHERE id" in query:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
@@ -752,10 +769,14 @@ class FakeWorld:
 
     def settings(self):
         import copy
-        return copy.deepcopy(self.config), "r1"
+        if self.outage == "read":
+            raise ConnectionError("GET /api/settings: response lost")
+        return copy.deepcopy(self.config), f"r{self.revision}"
 
     def save_settings(self, edit):
         config, _ = self.settings()
+        if self.outage == "write":
+            raise ConnectionError("PUT /api/settings: response lost")
         if self.restore_conflict and any(srv["host"].startswith("fixture") for srv in config["servers"]):
             raise RuntimeError("PUT /api/settings: HTTP 409")
         if self.before_configure and not any(srv["host"].startswith("fixture") for srv in config["servers"]):
@@ -768,9 +789,23 @@ class FakeWorld:
         if self.configure_fault == "lost" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
             self.configure_fault = None
             self.config = config
+            self.revision += 1
             raise ConnectionError("PUT /api/settings: response lost")
+        if self.configure_fault == "in flight" and any(srv["host"].startswith("fixture") for srv in config["servers"]):
+            self.configure_fault = None
+            self.in_flight = (self.revision, config)
+            raise ConnectionError("PUT /api/settings: TimeoutError")
         self.calls.append(("settings", [s["host"] for s in config["servers"] if s["enabled"]]))
         self.config = config
+        self.revision += 1
+        if self.outage == "readback":
+            self.outage = "read"
+
+    def land_in_flight(self):
+        revision, config = self.in_flight
+        if revision == self.revision:
+            self.config = config
+            self.revision += 1
 
     def json(self, path):
         if path.startswith("/api/receipts/"):
@@ -799,7 +834,7 @@ class FakeWorld:
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
         job = f"job-{len(self.jobs):022d}"
         case = name.rsplit("-", 1)[1].removesuffix(".nzb")
-        prefix = f"default/{name.removesuffix('.nzb')}-{job}/"
+        prefix = f"default/{name.removesuffix('.nzb')}-{job}-1/"
         stem = hashlib.sha256(f"prodproof v1 {case}".encode()).hexdigest()[:12]
         for path, data in fixtures._members(case, "prodproof v1").items():
             if self.corrupt:
@@ -1354,6 +1389,7 @@ class SafetyTest(unittest.TestCase):
         run.state = {"completed_path": "/complete"}
         job = "job-" + "a" * 22
         self.assertEqual(run.output_root(job, f"/complete/default/x-{job}"), f"default/x-{job}/")
+        self.assertEqual(run.output_root(job, f"/complete/default/x-{job}-2"), f"default/x-{job}-2/")
         self.assertIsNone(run.output_root(job, "/complete/default"))
         self.assertIsNone(run.output_root(job, f"/elsewhere/default/x-{job}"))
 
@@ -1521,9 +1557,9 @@ class RoundTwoTest(RunTest):
         world.jobs[job] = {"name": f"{run.tag}-zip.nzb", "state": "deleted", "finished": 1, "running": 0,
                            "cleanup": 0, "hidden": 1, "history_removed": 0, "output": None,
                            "remove_output_after": None, "snapshot_cleared": 1}
-        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}/x.bin")] = b"x"
+        world.s3.objects[(world.plan.completed_bucket, f"movies/{run.tag}-zip-{job}-2/x.bin")] = b"x"
         found = run.leftovers(world.s3, "zip", job, None)
-        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}/"])
+        self.assertEqual(list(found), [f"{world.plan.completed_bucket}/movies/{run.tag}-zip-{job}"])
 
 
 class RoundThreeTest(RunTest):
@@ -1543,6 +1579,68 @@ class RoundThreeTest(RunTest):
         self.assertEqual(receipt["failure"]["step"], "configure")
         self.assertEqual([(s["host"], s["enabled"]) for s in world.config["servers"]], [("real", True)])
         self.assertEqual(world.paused, 0)
+
+    def test_lost_configure_response_and_failed_confirmation_keep_the_queue_paused(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.configure_fault = "lost"
+        original = world.save_settings
+
+        def save(edit):
+            try:
+                original(edit)
+            except ConnectionError:
+                world.outage = "read"
+                raise
+        world.save_settings = save
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertTrue(any(s["host"].startswith("fixture") for s in world.config["servers"]))
+        self.assertEqual(world.paused, 1)
+        self.assertNotIn(("resume", None), world.calls)
+        self.assertTrue(any("queue left paused" in e for e in receipt["cleanup_errors"]))
+
+    def test_recover_resumes_only_after_readback_proves_restoration(self):
+        for fault in ("lost", None):
+            for outage in ("read", "write", "readback"):
+                with self.subTest(fault=fault, outage=outage), tempfile.TemporaryDirectory() as tmp, \
+                        patch.object(origin, "Lease", FakeLease):
+                    world = FakeWorld(deployment.load("staging"))
+                    baseline = world.settings()[0]
+                    operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
+
+                    def new_run(world=world, operator=operator, tmp=tmp):
+                        return proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run")
+                    crashed = new_run()
+                    crashed.preflight()
+                    crashed.hold_queue()
+                    world.configure_fault = fault
+                    with suppress(ConnectionError):
+                        crashed.configure(FakeLease(None, None, None).open({}, 1))
+                    self.assertEqual(crashed.state["settings_intent"], fault == "lost")
+
+                    for _ in range(2):
+                        world.outage = outage
+                        receipt = new_run().recover()
+                        self.assertFalse(receipt["ok"])
+                        self.assertEqual(world.paused, 1)
+                        self.assertNotIn(("resume", None), world.calls)
+
+                    world.outage = None
+                    receipt = new_run().recover()
+                    self.assertTrue(receipt["ok"], receipt.get("failure"))
+                    self.assertEqual(world.settings()[0], baseline)
+                    self.assertEqual(world.paused, 0)
+                    self.assertEqual(world.calls.count(("resume", None)), 1)
+
+    def test_a_configure_write_still_in_flight_cannot_land_after_the_queue_resumes(self):
+        world = FakeWorld(deployment.load("staging"))
+        world.configure_fault = "in flight"
+        baseline = world.settings()[0]
+        receipt = self.run_proof(world)
+        self.assertEqual(receipt["failure"]["step"], "configure")
+        self.assertEqual(world.paused, 0)
+        world.land_in_flight()
+        self.assertEqual(world.settings()[0], baseline)
 
     def test_safety_is_rechecked_on_the_revision_being_edited(self):
         for setting, reason in (({"history_max_entries": 10}, "history retention"),

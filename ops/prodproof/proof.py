@@ -20,7 +20,7 @@ import origin
 JOB = re.compile(r"job-[A-Za-z0-9_-]{22}")
 TAG = re.compile(r"proof-[0-9a-f]{8}")
 TERMINAL = {"completed", "failed", "deleted"}
-JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_objects")
+JOURNALS = ("staging_uploads", "folder_objects", "final_uploads", "final_objects", "completed_objects")
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
@@ -140,6 +140,9 @@ class Run:
         pending.write_text(json.dumps(self.state, indent=2) + "\n")
         pending.replace(path)
 
+    def settings_unproven(self):
+        return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
+
     def step(self, name, **detail):
         self.receipt["steps"].append({"step": name, "at": int(time.time()), **detail})
 
@@ -162,7 +165,7 @@ class Run:
         if not output or not output.startswith(base):
             return None
         root = output[len(base):].rstrip("/") + "/"
-        return root if root.endswith(f"-{job}/") and root.count("/") >= 2 else None
+        return root if re.search(rf"-{job}(-\d+)?/$", root) and root.count("/") >= 2 else None
 
     def queue_control(self):
         rows = self.cloud.sql(self.database, "SELECT paused, pause_until FROM queue_control WHERE id = 1")
@@ -417,10 +420,11 @@ class Run:
         found = {}
         scopes = [(staging, f"_staging/{job}-"), (staging, f"_indexes/{job}.nzb"), (staging, f"_indexes/grab/{job}/"),
                   (completed, f"failed/{job}/"), (completed, f"/failed/{job}/")]
-        scopes += [(completed, f"{folder}{self.tag}-{label}-{job}/") for folder in s3.folders(completed)]
+        scopes += [(completed, f"{folder}{self.tag}-{label}-{job}") for folder in s3.folders(completed)]
         if prefix:
             scopes.append((completed, prefix))
-        recorded = self.cloud.sql(self.database, "SELECT output_prefix FROM jobs WHERE id = ?", job)
+        recorded = self.cloud.sql(
+            self.database, "SELECT coalesce(folder, output_prefix) AS output_prefix FROM jobs WHERE id = ?", job)
         if recorded and recorded[0]["output_prefix"]:
             scopes.append((completed, recorded[0]["output_prefix"].rstrip("/") + "/"))
         scopes += [(completed, key) for key in self.state.get("observed_keys", {}).get(job, [])]
@@ -461,14 +465,9 @@ class Run:
                 errors.append(redact(f"{label}: {type(error).__name__}: {error}"))
                 return False
 
-        if self.state.get("settings_intent") and not self.state.get("settings_applied"):
-            def confirm():
-                current, _ = self.target.settings()
-                landed = any(f"{s['host']}:{s['port']}" == self.state["fixture_provider"] for s in current["servers"])
-                self.journal(settings_applied=landed, settings_intent=False)
-            attempt("settings write outcome", confirm)
-        if self.state.get("settings_applied"):
+        if self.settings_unproven():
             def settings():
+                # Always write: the new revision rejects a configure request that is still in flight.
                 baseline, fixture = self.state["baseline"], self.state["fixture_provider"]
                 self.target.save_settings(lambda config: restore_owned(config, baseline, fixture))
                 restored, _ = self.target.settings()
@@ -476,7 +475,7 @@ class Run:
                     raise RuntimeError("owned settings differ from the recorded baseline")
                 if hasattr(self, "baseline"):
                     self.receipt["settings_identical"] = restored == self.baseline
-                self.journal(settings_applied=False)
+                self.journal(settings_applied=False, settings_intent=False)
             attempt("settings", settings)
 
         def reconcile():
@@ -524,7 +523,7 @@ class Run:
                     raise RuntimeError(f"jobs started while the fixture provider was configured: {foreign}")
             attempt("proof window", window)
         if self.state.get("paused_by_run"):
-            if self.state.get("settings_applied"):
+            if self.settings_unproven():
                 errors.append("queue left paused because settings were not restored; run recover")
             else:
                 def resume():

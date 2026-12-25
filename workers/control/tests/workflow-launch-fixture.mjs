@@ -12,7 +12,7 @@ export default {
   },
 };
 
-function pipeline(env, fault, calls) {
+function pipeline(env, fault, calls, instanceId) {
   const fail = () => new Error(env.LAUNCH_CANARY);
   if (fault === "binding") return undefined;
   return {
@@ -29,6 +29,10 @@ function pipeline(env, fault, calls) {
       return instance;
     },
     get(id) {
+      if (instanceId && id !== instanceId) {
+        calls.push(["earlier", id]);
+        return env.PIPELINE.get(id);
+      }
       calls?.push(["lookup", id]);
       switch (fault) {
         case "lookup": case "placed-lookup":
@@ -79,7 +83,7 @@ export class QueueCoordinator extends DurableObject {
       const coordinator = new Coordinator(this.ctx, {
         ...this.env,
         PLACEMENT_HINT: placed ? "weur" : problem === "invalid-hint" ? this.env.LAUNCH_CANARY : undefined,
-        PIPELINE: pipeline(this.env, problem, calls),
+        PIPELINE: pipeline(this.env, problem, calls, instanceId),
         LAUNCHER: problem === "placement" ? undefined : this.env.LAUNCHER,
       });
       let failed = false;
