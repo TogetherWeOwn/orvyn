@@ -14,7 +14,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -379,6 +379,7 @@ const sampleIndex = (numbers) => `<?xml version="1.0" encoding="utf-8"?>\n<nzb x
   + numbers.map((number) => `<segment bytes="${parts.get(`<sample-${number}>`)[1].length}" number="${number}">sample-${number}</segment>`).join("")
   + `</segments></file></nzb>\n`;
 const articleGates = new Map();
+let counterWrites;
 const sampleFailure = { fault: undefined, log: [], hooks: [] };
 
 const subjects = new Map([
@@ -584,7 +585,10 @@ async function articles(request) {
     return new Response(body, { headers: { "x-raw-articles": "1" } });
   }
   for (const id of ids) calls.push([id, server]);
-  for (const id of ids) await articleGates.get(id)?.();
+  for (const id of ids) {
+    const refused = await articleGates.get(id)?.();
+    if (refused) return refused;
+  }
   if (ids.some((id) => id.startsWith("<sample-"))) {
     const fault = sampleFailure.fault?.(ids, server);
     for (const id of ids) sampleFailure.log.push({ article: id, server, outcome: fault ?? (parts.has(id) ? "ok" : "missing") });
@@ -884,6 +888,22 @@ async function outbound(request) {
     trips.set(object, (trips.get(object) ?? 0) + 1);
     stageTrips.set(job, trips);
     return new Response(null, { status: 204 });
+  }
+  if (url.hostname === "counter-writes.example.net") {
+    const reply = await counterWrites?.(await request.json());
+    return new Response(null, { status: reply === "ask again" ? 202 : reply ? 500 : 204 });
+  }
+  if (url.hostname === "nntp-articles.example.net") {
+    const id = await request.text();
+    calls.push([id, 0]);
+    const refused = await articleGates.get(id)?.();
+    if (refused) return refused;
+    const [name, data] = parts.get(id);
+    return new Response(Buffer.concat([
+      Buffer.from(`222 body\r\n=ybegin line=${data.length} size=${data.length} name=${name}\r\n`),
+      data.map((byte) => byte + 42),
+      Buffer.from(`\r\n=yend size=${data.length} crc32=${crc32(data).toString(16).padStart(8, "0")}\r\n.\r\n`),
+    ]));
   }
   if (url.hostname === "nested-proof.example.net") {
     const job = url.pathname.slice(1);
@@ -1197,6 +1217,7 @@ import { sampleResumeFixture, sampleResumeName } from "./tests/sample-resume-fix
 import { sfvManifestFixture } from "./tests/sfv-manifest-fixture.mjs";
 import { extractedScopesFixture } from "./tests/extracted-scopes-fixture.mjs";
 import { stagingAbortFixture, withStagingAbortFaults } from "./tests/staging-abort-fixture.mjs";
+import { heldCounterWrites } from "./tests/counter-writes-fixture.mjs";
 const stageJournal = (db) => {
   const inner = new WeakMap();
   const staged = new WeakMap();
@@ -1425,6 +1446,10 @@ const countStagedHeads = (bucket, counting = () => true) => new Proxy(bucket, {
 });
 class CountingDownloadLane extends Lane {
   constructor(ctx, env) {
+    if (${shard === "lane-stats"}) {
+      super(ctx, heldCounterWrites(env));
+      return;
+    }
     super(ctx, new Proxy(env, {
       get: (target, property) => {
         if (property === "STAGING") return countStagedHeads(target.STAGING);
@@ -1482,6 +1507,10 @@ export class DownloadPipeline extends Pipeline {
     const { PipelineRunner } = await import("./archive-build/index.js");
     const { DB, STAGING } = this.env;
     const jobName = await DB.prepare("SELECT name FROM jobs WHERE id = ?").bind(event.payload).first("name");
+    if (${shard === "lane-stats"}) {
+      return new PipelineRunner().run(event.payload, heldCounterWrites(this.env),
+        fast(step, (name, callback, context) => callback(context)));
+    }
     const journalMode = /^Publication journal (paired|journal|write|inline|cancel)(?: |$)/.exec(jobName)?.[1];
     if (journalMode) {
       const fixture = publicationJournalFixture(this.env, event.payload, journalMode, (proof) =>
@@ -1798,11 +1827,21 @@ const controlModules = [
     contents: await read(root, "tests/sfv-manifest-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/extracted-scopes-fixture.mjs", root)),
     contents: await read(root, "tests/extracted-scopes-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/counter-writes-fixture.mjs", root)),
+    contents: await read(root, "tests/counter-writes-fixture.mjs") },
+  { type: "ESModule", path: fileURLToPath(new URL("tests/nntp-socket-fixture.mjs", root)),
+    contents: await read(root, "tests/nntp-socket-fixture.mjs") },
   { type: "ESModule", path: fileURLToPath(new URL("tests/staging-abort-fixture.mjs", root)),
     contents: await read(root, "tests/staging-abort-fixture.mjs") },
   ...await modules(root, "entry.mjs"),
   ...await modules(root, "archive-build/index.js", "archive-build"),
 ];
+if (shard === "lane-stats") {
+  const archive = controlModules.find(({ path }) => path.endsWith("/archive-build/index.js"));
+  const contents = archive.contents.toString().replace('"cloudflare:sockets"', '"../tests/nntp-socket-fixture.mjs"');
+  assert.notEqual(contents, archive.contents.toString());
+  archive.contents = contents;
+}
 const syntheticSecret = `fixture-private-${randomBytes(16).toString("hex")}`;
 const webhookPathCanary = randomBytes(16).toString("hex");
 const webhookQueryCanary = randomBytes(16).toString("hex");
@@ -1864,6 +1903,9 @@ const miniflareOptions = convertV4MiniflareOptions({
         CF_ACCESS_TEAM_DOMAIN: issuer, CF_ACCESS_AUD: audience, CF_ACCESS_DEV_BYPASS: "true",
         BYOB_READS: shard === "raw" ? process.env.NZB_RAW_BYOB ?? "1" : "1",
         ...(shard === "step-stats" ? { DOWNLOAD_LANES: "1" } : {}),
+        ...(shard === "lane-stats" ? {
+          DOWNLOAD_LANES: "4", PROVIDER_LANE_SOCKET: "1", PROVIDER_SHARD_ZONE: "proof.example.net",
+        } : {}),
         ...benchmarkBindings, BENCHMARK_WORKER_SCRIPTS: "fixture-control,fixture-articles,fixture-repair",
         ...composeBindings,
       },
@@ -7489,12 +7531,335 @@ async function stepStatsSmoke(db) {
   const id = await add("Step stats", files, 0, "", { pp: "0" });
   const result = await finished(id);
   assert.equal(result.status, "Completed", result.fail_message);
-  assert.deepEqual((await db.prepare("SELECT host FROM fixture_stats_writes").all()).results,
-    [{ host: "news.example.net" }]);
+  const writes = (await db.prepare("SELECT host FROM fixture_stats_writes").all()).results;
+  assert.ok(writes.length <= files.length, `counters are written at most once per file checkpoint: ${writes.length}`);
   assert.deepEqual(await db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").all()
     .then(({ results }) => results), [{ bytes: 16_120, articles_ok: 16, articles_missing: 0, errors: 0 }]);
   await db.batch(["fixture_stats_insert", "fixture_stats_update"].map((name) => db.prepare(`DROP TRIGGER ${name}`)));
-  process.stdout.write("Grouped step counters written once\n");
+  process.stdout.write("Grouped step counters written with their checkpoints\n");
+  await stepStatsResetSmoke(db);
+  await stepStatsRetrySmoke(db);
+  await stepStatsEvictionSmoke(db);
+}
+
+const stepStatsTotals = (sizes) => ({
+  bytes: sizes.reduce((sum, size) => sum + size, 0), articles_ok: sizes.length, articles_missing: 0, errors: 0,
+});
+const readStepStats = (db) => db.prepare("SELECT bytes, articles_ok, articles_missing, errors FROM server_stats").first();
+function gateStepStats(name, held) {
+  const sizes = Array.from({ length: 16 }, (_, position) => 2_000 + position);
+  const files = sizes.map((size, position) => {
+    const article = `step-stats-${name}-${position}`;
+    parts.set(`<${article}>`, [`${name}-${String(position).padStart(2, "0")}.bin`, Buffer.alloc(size, 0x61 + position)]);
+    return article;
+  });
+  const gates = held.map((position) => {
+    const gate = { position, reached: Promise.withResolvers(), release: Promise.withResolvers() };
+    articleGates.set(`<${files[position]}>`, () => {
+      gate.reached.resolve();
+      return gate.release.promise;
+    });
+    return gate;
+  });
+  return { sizes, files, gates };
+}
+
+async function stepStatsResetSmoke(db) {
+  const { sizes, files, gates } = gateStepStats("reset", [4, 10]);
+  const { host, port } = await db.prepare("SELECT host, port FROM server_stats").first();
+  const id = await add("Step stats reset", files, 0, "", { pp: "0" });
+  const zero = stepStatsTotals([]);
+  let since = 0;
+  for (const { position, reached, release } of gates) {
+    await reached.promise;
+    await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    assert.deepEqual(await readStepStats(db), zero);
+    release.resolve();
+    since = position + 1;
+  }
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.deepEqual(await readStepStats(db), stepStatsTotals(sizes.slice(since)),
+    "batches sent before a reset stay out of the counters and later ones count");
+  process.stdout.write("Batches in flight during a counter reset stay out of the counters\n");
+}
+
+const reached = (point, name) => Promise.race([
+  point.promise,
+  setTimeout(30_000, undefined, { ref: false }).then(() => { throw new Error(`The fixture never reached ${name}`); }),
+]);
+
+// The first try of an article is held across a reset for longer than a control refresh, then refused.
+// The retry is sent after the reset, so it counts.
+async function resetDuringRetry(article, refusal) {
+  const held = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let tries = 0;
+  articleGates.set(`<${article}>`, async () => {
+    tries += 1;
+    if (tries > 1) return undefined;
+    held.resolve();
+    await release.promise;
+    return refusal();
+  });
+  const id = await add(`Counters ${article}`, [article], 0, "", { pp: "0" });
+  await reached(held, "held");
+  const { servers } = await api("/api/settings");
+  for (const { host, port } of servers) {
+    await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+  }
+  await setTimeout(5_000 / pollDivisor + 100);
+  release.resolve();
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.equal(tries, 2, "the article is read once more after the refusal");
+}
+
+async function stepStatsRetrySmoke(db) {
+  for (const status of [429, 502]) {
+    const article = `step-stats-retry-${status}`;
+    parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+    await resetDuringRetry(article, () => new Response("fixture refusal", { status }));
+    assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]), `a retry after a ${status} counts in the new generation`);
+  }
+  process.stdout.write("Retries sent after a counter reset are counted\n");
+}
+
+async function laneStatsSmoke(db) {
+  const settings = await fixtureSettings();
+  await laneOwnershipSmoke(db, "failed");
+  await laneOwnershipSmoke(db, "interrupted");
+  await delayedClaimSmoke(db);
+  await counterFlushSmoke(db);
+  db = await checkpointResultSmoke(db);
+
+  settings.servers = [{ ...inputConfig.servers[1], host: "abcdef01.proof.example.net", connections: 4 }];
+  await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  await db.prepare("DELETE FROM server_stats").run();
+  const article = "nntp-retry";
+  parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+  await resetDuringRetry(article, () => new Response("500 try again\r\n"));
+  const { articles_ok, errors } = await readStepStats(db) ?? {};
+  assert.deepEqual({ articles_ok, errors }, { articles_ok: 1, errors: 0 }, "a lane's own retry counts in the new generation");
+  process.stdout.write("Lane socket retries sent after a counter reset are counted\n");
+}
+
+const fileCheckpoint = (db, id, file) => db.prepare(`SELECT download_checkpoint FROM job_file_progress
+  WHERE job_id = ? AND file_id = ? AND download_checkpoint IS NOT NULL`).bind(id, file).first();
+function deferredWrite() {
+  return { reached: Promise.withResolvers(), release: Promise.withResolvers() };
+}
+
+// Lane 0 writes its counters while lane 1 has read its article but not checkpointed it.
+async function laneOwnershipSmoke(db, outcome) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const sizes = [4_000, 5_000];
+  const files = sizes.map((size, lane) => {
+    const article = `step-stats-lane-${outcome}-${lane}`;
+    parts.set(`<${article}>`, [`${outcome}-${lane}.bin`, Buffer.alloc(size, 0x61 + lane)]);
+    return article;
+  });
+  const lane0 = Promise.withResolvers();
+  articleGates.set(`<${files[0]}>`, () => lane0.promise);
+  const upload = deferredWrite();
+  const write = deferredWrite();
+  counterWrites = async (event) => {
+    if (event.kind === "put" && event.key.endsWith("-d1/file")) {
+      upload.reached.resolve();
+      await upload.release.promise;
+    }
+    if (event.kind === "write" && event.file === 0 && event.counters) {
+      write.reached.resolve(event.counters);
+      return write.release.promise;
+    }
+    return false;
+  };
+  const id = await add(`Counter lanes ${outcome}`, files, 0, "", { pp: "0" });
+  await reached(upload.reached, "upload.reached");
+  lane0.resolve();
+  const written = await reached(write.reached, "write.reached");
+  upload.release.resolve();
+  await until(() => fileCheckpoint(db, id, 1));
+  assert.deepEqual(await readStepStats(db), stepStatsTotals([sizes[1]]),
+    "a lane's checkpoint includes its counters while another lane's write is pending");
+  assert.deepEqual(written.map(([, , bytes]) => bytes), [sizes[0]], "a lane writes only its own counters");
+  if (outcome === "interrupted") {
+    const lanes = await mf.getDurableObjectNamespace("LANES", "control");
+    await assert.rejects(lanes.get(lanes.idFromName(`${id}-f0`)).fetch("https://lane.internal/fixture-abort"), /fixture lane abort/);
+  }
+  counterWrites = undefined;
+  write.release.resolve(true);
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  // A failed checkpoint keeps its counters and the step reads the article again. An aborted lane keeps nothing.
+  assert.deepEqual(await readStepStats(db),
+    stepStatsTotals(outcome === "failed" ? [sizes[0], ...sizes] : sizes));
+  process.stdout.write(`Lane counters stay with their checkpoint when another lane's write is ${outcome}\n`);
+}
+
+async function delayedClaimSmoke(db) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const article = "step-stats-delayed-claim";
+  parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(3_000, 0x61)]);
+  const { servers } = await api("/api/settings");
+  const sent = () => calls.some(([id]) => id === `<${article}>`);
+  let delayed = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "claim" || event.phase !== "Downloading" || sent()) return false;
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+    await setTimeout(5_000 / pollDivisor + 100);
+    delayed += 1;
+    return false;
+  };
+  const id = await add("Counters after a delayed claim", [article], 0, "", { pp: "0" });
+  const result = await finished(id);
+  counterWrites = undefined;
+  assert.equal(result.status, "Completed", result.fail_message);
+  assert.ok(delayed > 0, "the claim that seeds the download is delayed");
+  assert.deepEqual(await readStepStats(db), stepStatsTotals([3_000]),
+    "a batch sent after a delayed claim counts in the new generation");
+  process.stdout.write("Batches sent after a delayed phase claim are counted\n");
+}
+
+// What a checkpoint write did, by what happens before its step hears about it. The provider's own
+// call log says how often the article was sent.
+async function checkpointResultSmoke(db) {
+  const seen = {};
+  for (const outcome of ["committed", "refused", "lost"]) {
+    for (const then of ["retry", "restart", "reset"]) {
+      const article = `step-stats-checkpoint-${outcome}-${then}`;
+      parts.set(`<${article}>`, [`${article}.bin`, Buffer.alloc(4_000, 0x61)]);
+      let counts;
+      [db, counts] = await checkpointResult(db, outcome, then, index([article]), article);
+      seen[`${outcome}, ${then}`] = counts;
+    }
+  }
+  const data = Buffer.alloc(20 * 1024 * 1024 + 13, 0x61);
+  const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+    const body = data.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<step-stats-checkpoint-parts-${i}>`, ["parts.bin", body, i * segmentBytes, data.length]);
+    return `<segment bytes="${body.length}" number="${i + 1}">step-stats-checkpoint-parts-${i}</segment>`;
+  });
+  const [, { sent, counted }] = await checkpointResult(db, "lost", "retry",
+    `<nzb><file poster="fixture" date="1" subject='"parts.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`,
+    "step-stats-checkpoint-parts");
+  seen["lost, retry, first of three parts"] = { extra: counted - sent };
+  process.stdout.write(`Checkpoint results: ${JSON.stringify(seen)}\n`);
+  const once = { sent: 1, counted: 1, writes: 1 };
+  assert.deepEqual(seen, {
+    "committed, retry": once,
+    "committed, restart": once,
+    "committed, reset": { ...once, counted: 0 },
+    // The refused step reads the article again. A restart forgets the first read, a reset leaves it out.
+    "refused, retry": { sent: 2, counted: 2, writes: 3 },
+    "refused, restart": { sent: 2, counted: 1, writes: 2 },
+    "refused, reset": { sent: 2, counted: 1, writes: 3 },
+    "lost, retry": once,
+    "lost, restart": once,
+    "lost, reset": { ...once, counted: 0 },
+    "lost, retry, first of three parts": { extra: 0 },
+  });
+  process.stdout.write("A checkpoint that commits without its result being heard is counted once\n");
+  return db;
+}
+
+async function checkpointResult(db, outcome, then, nzb, article) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const held = deferredWrite();
+  let writes = 0;
+  counterWrites = async (event) => {
+    if (event.kind !== "write" || !event.counters) return false;
+    if (!event.committed) {
+      writes += 1;
+      if (writes > 1) return false;
+      if (outcome !== "refused") return "ask again";
+    }
+    held.reached.resolve();
+    await held.release.promise;
+    return outcome !== "committed";
+  };
+  const id = await addIndex(article, nzb, 0, { pp: "0" });
+  await reached(held.reached, "the checkpoint write");
+  assert.equal(await fileCheckpoint(db, id, 0) !== null, outcome !== "refused", `${article} is in the database unless refused`);
+  if (then === "restart") {
+    await mf.setOptions(miniflareOptions);
+    db = await mf.getD1Database("DB", "control");
+    // A local restart leaves the workflow where it was. Starting it over resumes from the checkpoints.
+    await (await (await mf.getBindings("control")).PIPELINE.get(id)).restart();
+  }
+  if (then === "reset") {
+    const { servers } = await api("/api/settings");
+    for (const { host, port } of servers) {
+      await api("/api/server-stats/reset", { method: "POST", body: JSON.stringify({ host, port }) });
+    }
+  }
+  held.release.resolve();
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  counterWrites = undefined;
+  const sent = calls.filter(([name]) => name.startsWith(`<${article}`)).length;
+  return [db, { sent, counted: (await readStepStats(db))?.articles_ok ?? 0, writes }];
+}
+
+// The 15 second write takes the counters of a part whose checkpoint is still being uploaded.
+async function counterFlushSmoke(db) {
+  await db.prepare("DELETE FROM server_stats").run();
+  const data = Buffer.alloc(20 * 1024 * 1024 + 13, 0x61);
+  const segments = Array.from({ length: Math.ceil(data.length / segmentBytes) }, (_, i) => {
+    const body = data.subarray(i * segmentBytes, (i + 1) * segmentBytes);
+    parts.set(`<step-stats-flush-${i}>`, ["flush.bin", body, i * segmentBytes, data.length]);
+    return `<segment bytes="${body.length}" number="${i + 1}">step-stats-flush-${i}</segment>`;
+  });
+  const last = Promise.withResolvers();
+  articleGates.set(`<step-stats-flush-${segments.length - 1}>`, () => last.promise);
+  const tail = deferredWrite();
+  const flush = deferredWrite();
+  counterWrites = async (event) => {
+    if (event.kind === "put" && event.key.endsWith("/tail-1")) {
+      tail.reached.resolve();
+      await tail.release.promise;
+    }
+    if (event.kind === "write" && event.file === undefined) {
+      flush.reached.resolve();
+      return flush.release.promise;
+    }
+    return false;
+  };
+  const id = await addIndex("Counter flush", `<nzb><file poster="fixture" date="1" subject='"flush.bin" yEnc'><groups><group>alt.test</group></groups><segments>${segments.join("")}</segments></file></nzb>`, 0, { pp: "0" });
+  await reached(tail.reached, "tail.reached");
+  await setTimeout(15_500);
+  last.resolve();
+  await reached(flush.reached, "flush.reached");
+  tail.release.resolve();
+  await setTimeout(1_000);
+  assert.equal(await fileCheckpoint(db, id, 0), null, "a checkpoint waits for the write that has its counters");
+  counterWrites = undefined;
+  flush.release.resolve(true);
+  const result = await finished(id);
+  assert.equal(result.status, "Completed", result.fail_message);
+  const { bytes, articles_ok } = await readStepStats(db);
+  assert.deepEqual({ bytes, articles_ok }, { bytes: data.length, articles_ok: segments.length },
+    "counters of a failed timed write land with the checkpoint");
+  process.stdout.write("A checkpoint waits for a timed counter write and keeps its counters when it fails\n");
+}
+
+// Restarts workerd in the middle of a step, which drops everything the isolates held in memory.
+async function stepStatsEvictionSmoke(db) {
+  const { sizes, files, gates: [gate] } = gateStepStats("evicted", [6]);
+  await db.prepare("DELETE FROM server_stats").run();
+  const id = await add("Step stats evicted", files, 0, "", { pp: "0" });
+  await gate.reached.promise;
+  await mf.setOptions(miniflareOptions);
+  gate.release.resolve();
+  const restarted = await mf.getD1Database("DB", "control");
+  const { results } = await restarted.prepare(`SELECT download_checkpoint FROM job_file_progress
+    WHERE job_id = ? AND download_checkpoint IS NOT NULL`).bind(id).all();
+  assert.equal(results.length, gate.position, "every file before the held one has its checkpoint");
+  assert.deepEqual(await readStepStats(restarted), stepStatsTotals(sizes.slice(0, gate.position)),
+    "the counters of checkpointed files survive the loss of the isolate");
+  process.stdout.write("Checkpointed counters survive an isolate eviction\n");
 }
 
 async function laneSmoke(db, bucket) {
@@ -7601,6 +7966,7 @@ try {
   if (shard === "publication-journal") await publicationJournalSmoke(db, bucket, staging, await fixtureSettings());
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
+  if (shard === "lane-stats") await laneStatsSmoke(db);
   if (shard === "lanes") await laneSmoke(db, bucket);
   if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
