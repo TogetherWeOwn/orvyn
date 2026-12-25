@@ -9,6 +9,7 @@ import urllib.parse
 
 import cloud
 import deployment
+import fixtures
 import origin
 import proof
 from test_prodproof import FakeLease, FakeWorld
@@ -42,11 +43,15 @@ class GrantTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(os.umask, os.umask(0o077))
 
-    def prove(self, world, timeout=1800, cases=("zip",)):
+    def prove(self, world, timeout=1800, jobs=1):
         with (tempfile.TemporaryDirectory() as tmp, patch.object(origin, "Lease", FakeLease),
               patch.object(cloud, "S3", lambda *_: world.s3)):
+            # Further jobs come from prepared directories: the other built-in cases need par2 or 7z.
+            cases = ["zip"] + [str(Path(tmp) / f"zip{number}") for number in range(1, jobs)]
+            for case in cases[1:]:
+                fixtures.build("zip", case)
             operator = {"targets": {"staging": {"lock": str(Path(tmp) / "lock")}}, "origin": {}}
-            run = proof.Run(world, world, world.plan, operator, "a" * 40, list(cases), Path(tmp) / "run", timeout)
+            run = proof.Run(world, world, world.plan, operator, "a" * 40, cases, Path(tmp) / "run", timeout)
             receipt = run.execute()
             world.issued_by_run = list(world.issued)
             recovery = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
@@ -67,11 +72,10 @@ class GrantTest(unittest.TestCase):
         self.assertEqual(world.s3.objects, {})
 
     def test_a_grant_lasts_as_long_as_its_run_can(self):
-        for timeout, cases, run, recovery in ((1800, ("zip",), 3600, 1800), (1800, ("zip", "repair"), 4200, 2400),
-                                              (14400, ("zip",), 16200, 1800)):
-            with self.subTest(timeout=timeout, cases=cases):
+        for timeout, jobs, run, recovery in ((1800, 1, 3600, 1800), (1800, 2, 4200, 2400), (14400, 1, 16200, 1800)):
+            with self.subTest(timeout=timeout, jobs=jobs):
                 world = GrantWorld(deployment.load("staging"))
-                self.prove(world, timeout, cases)
+                self.prove(world, timeout, jobs)
                 for actual, expected in zip(self.lifetimes(world.issued), (run, recovery), strict=True):
                     self.assertAlmostEqual(actual, expected, delta=2)
 
