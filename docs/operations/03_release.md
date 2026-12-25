@@ -91,6 +91,10 @@ Watch the release for 30 minutes with `tools/obs-watch.py --watch-release "$SHA"
 - `wrangler rollback` does not change the `deploy / production` status, so version tags keep following the last successful deploy until the next one; hold the nightly (`PAUSE_NIGHTLY=true`) while rolled back.
 - A release stuck as a draft holds no tag. Delete it and start again.
 
+### Lease reports
+
+A lane object reports a failed login to the provider's original object, which may run another version. `deploy-workers.sh` starts the message of each Articles version with `lease-reports=1` when its original objects take reports of both kinds: a `failure`, as every version so far sends it, and a `refused` login that older original objects cannot misread. No lane object sends `refused` yet.
+
 ### Going back past the lane fix
 
 Before the `/lane-articles` route in `workers/control/src/download.rs`, a job could stay at `Downloading` for good: three download lanes in one isolate block each other, and the provider object keeps counting a batch that an aborted lane never read.
