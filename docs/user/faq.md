@@ -13,3 +13,20 @@ To the destination set in the dashboard: R2 or an external S3-compatible bucket.
 Orvyn repairs with PAR2 when enough recovery data exists and it can identify each damaged download. If it cannot, the job ends as failed without publishing any files, and a webhook can tell you.
 
 If no article of a file listed in the NZB arrives, the job fails, even when PAR2 could rebuild that file. A damaged PAR2 volume can only be used if its articles carry a matching checksum of the whole volume. Some gaps in a volume are too large to verify even with that checksum.
+
+## Can a completed file be damaged?
+
+`Completed` means that Orvyn found nothing in the post that shows damage. It compares the files with:
+
+- the checksum of each article, and the checksum of the whole file if the poster gave one
+- PAR2 data
+- SFV files (`.sfv`) and MD5 lists (`.md5`, `MD5SUMS` or `md5sum`, also with `.txt` after the name) that were posted beside the files
+
+If one of these shows that a file is wrong, the job fails and nothing is published. It also fails if a list is wrong and the file is right, because Orvyn cannot tell which of them to trust.
+
+Some damage leaves no sign in the post, and then the job can complete with it:
+
+- A file without any checksum is published as it arrived.
+- Parts of a download can be lost or have no checksum. If it has the name and size of a file in the PAR2 set, Orvyn publishes the PAR2 version. If the poster had used that name for another file that differs only in those parts, that file is left out without a message.
+- A line in a list counts only if it has the name of a file in the post. Lists of more than 256 KiB, SHA lists, and what a list says about files inside an archive are not used. The archive's own checksums protect those files, but TAR archives have none.
+- If post-processing is set to **Download only**, Orvyn does not use PAR2 data or lists.

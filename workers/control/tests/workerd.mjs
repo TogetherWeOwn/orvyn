@@ -6565,8 +6565,8 @@ async function damagedStartSmoke(bucket, published, fetched) {
     ["copy of the film with two checksums", [post(film), extra("holiday.bin", film, 1, "w---o"), ...parity()], null],
     ...[[4, "w----"], [0, "-w---"], [[1, 3], "----w"]].map(([lost, marks]) => [`copy of the film without article ${lost}`,
       [post(film, { name: "film.bin" }), extra("holiday.bin", film, lost, marks), ...parity()], repaired]),
-    // One download has the name of the film in another case, and all that arrived is in the film.
-    ["damaged FILM.BIN without its first article", [extra("FILM.BIN", film, 0), ...parity()], repaired],
+    // A name in another case is another name, unless the file begins like the film.
+    ["damaged FILM.BIN without its first article", [extra("FILM.BIN", film, 0), ...parity()], null],
     ["other FILM.BIN without its first article", [extra("FILM.BIN", changed(film, 18_000), 0), ...parity()], null],
     ["film with zeros in its gap", [zeroGap("film.bin"), zeroSet()], [zeroFilm]],
     ["film with zeros in its gap and another checksum", [zeroGap("film.bin", [0x12345678]), zeroSet()], null],

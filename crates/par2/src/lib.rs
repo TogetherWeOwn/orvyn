@@ -14,7 +14,7 @@ pub use packets::{probe_set_id, File, FileNames, RecoverySet, SliceChecksum};
 pub use repair::{InlineExecutor, PartJob, RepairPlan, Span, StripeExecutor, StripeJob};
 pub use verify::{BlockStatus, FileStatus, Verification};
 pub use verify_stripes::{
-    CheckedFile, DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
+    file_md5, CheckedFile, DownloadDigest, VerificationExecutor, VerificationJob, VerificationReply,
 };
 pub use volumes::Damaged;
 

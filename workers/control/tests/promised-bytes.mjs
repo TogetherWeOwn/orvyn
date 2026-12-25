@@ -12,15 +12,16 @@ export async function promisedBytesSmoke(context) {
   // mark for each article: the checksum of the whole file that it gives. `w` is the one of the film, `b` the
   // one of this file, `o` the one of a third file and `-` none. `arrives` are the bytes that the server has, when
   // they are not the ones that were posted. That shows only in the articles that have no checksum, the `bare` ones.
+  // With `own`, an article gives its own checksum in the place of the one of the whole file, as some posters do.
   const article = (file, raw) => {
-    const { body, name, arrives = body, sizes = [body.length], lost = [], sums = "", bare = [] } = file;
+    const { body, name, arrives = body, sizes = [body.length], lost = [], sums = "", bare = [], own = false } = file;
     const id = `${raw ? "download-raw" : "promised"}-bytes-${posted++}`;
     let offset = 0;
     const segments = sizes.map((size, number) => {
       const part = arrives.subarray(offset, offset + size);
-      const whole = { w: crc32(film), b: crc32(body), o: 0x12345678 }[sums[number]];
+      const whole = own ? crc32(body.subarray(offset, offset + size)) : { w: crc32(film), b: crc32(body), o: 0x12345678 }[sums[number]];
       const gone = [lost].flat().includes(number);
-      const checked = !bare.includes(number);
+      const checked = !bare.includes(number) || whole === crc32(part);
       if (raw) rawFrames.set(`<${id}-${number}>`, gone ? null : yencFrame(name, body, offset, part, number + 1, whole, checked));
       else if (!gone) parts.set(`<${id}-${number}>`, [name, part, offset, body.length, whole, checked]);
       offset += size;
@@ -55,7 +56,7 @@ export async function promisedBytesSmoke(context) {
   // Each case has the downloads and whether the job must fail, or `either` if it may. `files` are what the sets
   // describe.
   const either = "either";
-  const check = (name, downloads, refuse = false, files = described) => cases.push({ name, downloads, refuse, files });
+  const check = (name, downloads, refuse = false, files = described, pp = "1") => cases.push({ name, downloads, refuse, files, pp });
 
   // Files that a set does not describe, but that look like its volumes or have the name of its file.
   for (const [state, base] of [["whole", whole], ["damaged", hurt]]) {
@@ -133,10 +134,11 @@ export async function promisedBytesSmoke(context) {
     }
   }
 
-  // Ordinary damage that a set repairs, and the same damage with a byte that contradicts it.
+  // Ordinary damage that a set repairs, and the same damage with a byte that contradicts it. The name of the film in
+  // another case counts only if the first 16 KiB arrived.
   for (const name of ["film.bin", "FILM.BIN"]) {
     for (const lost of [0, 1, 2, 3, 4]) {
-      check(`damaged ${name} without article ${lost}`, [{ name, body: film, sizes: five, lost }, ...pair]);
+      check(`damaged ${name} without article ${lost}`, [{ name, body: film, sizes: five, lost }, ...pair], name === "FILM.BIN" && lost < 4);
       const at = lost ? 100 : 18_000;
       check(`damaged ${name} without article ${lost} and with another byte ${at}`, [{ name, body: changed(film, at), sizes: five, lost }, ...pair], true);
     }
@@ -209,8 +211,100 @@ export async function promisedBytesSmoke(context) {
     ]) check(`look-alikes ${names.join(" and ")} ${title}`, [...downloads, ...slices3], refuse, reels);
   }
 
+  // A file that no set describes. All its articles arrived, but one has another byte and no checksum. What else the
+  // post says of the file shows the damage. In the healthy twin, the same bytes arrived and the post says the same of
+  // them.
+  const extra = Buffer.concat([lone, lone]).subarray(0, 14_000);
+  const received = changed(extra, 5_000);
+  const hex = (body) => crc32(body).toString(16).padStart(8, "0");
+  const md5 = (body) => createHash("md5").update(body).digest("hex");
+  const list = (name, text) => ({ name, body: Buffer.from(text) });
+  const extraFile = (body, more) => ({ name: "extra.mkv", body, arrives: received, sizes: [4_096, 4_096, 5_808], bare: [1], ...more });
+  const posts = {
+    "the checksum of the file in its last article": (body) => [extraFile(body, { sums: "--b" })],
+    "the checksum of the file in every article": (body) => [extraFile(body, { sums: "bbb", bare: [0, 1, 2] })],
+    "two checksums of the file": (body) => [extraFile(body, { sums: "b-o" })],
+    "the checksum of each article in the wrong place": (body) => [extraFile(body, { own: true, bare: [0, 1, 2] })],
+    "an SFV": (body) => [extraFile(body), list("extra.sfv", `extra.mkv ${hex(body)}\n`)],
+    "an MD5 list": (body) => [extraFile(body, { bare: [0, 1, 2] }), list("sums.md5", `${md5(body)} *extra.mkv\n`)],
+    "an MD5 list and one unchecked article": (body) => [extraFile(body), list("sums.md5", `${md5(body)} *extra.mkv\n`)],
+    "an MD5SUMS file": (body) => [list("MD5SUMS", `${md5(film)}  film.bin\n${md5(body)}  extra.mkv\n`), extraFile(body)],
+    "an md5sum.txt file with paths": (body) => [extraFile(body), list("md5sum.txt", `${md5(body)}  ./release/extra.mkv\n`)],
+    "an MD5 list of another tool": (body) => [extraFile(body), list("Sums.MD5", `\ufeff; made by a tool\r\nMD5 (EXTRA.mkv) = ${md5(body).toUpperCase()}\r\n`)],
+    "a long MD5 list": (body) => [extraFile(body), list("sums.md5", `${md5(body)} *extra.mkv\n`.padStart(256 * 1_024, "\n"))],
+  };
+  const settings3 = [["beside a whole film", [whole, enough], described], ["beside a damaged film", [hurt, enough], described], ["without PAR2", [], []]];
+  for (const [title, post] of Object.entries(posts)) {
+    for (const [beside, others, files] of settings3) {
+      check(`extra file with ${title}, damaged, ${beside}`, [...others, ...post(extra)], true, files);
+      check(`extra file with ${title}, healthy, ${beside}`, [...others, ...post(received)], false, files);
+    }
+  }
+  check("extra file that is not repaired, damaged", posts["the checksum of the file in its last article"](extra), true, [], "0");
+  check("extra file that is not repaired, healthy", posts["the checksum of the file in its last article"](received), false, [], "0");
+  check("extra file without a checksum", [whole, enough, extraFile(received, { bare: [0, 1, 2] })]);
+
+  // Another file has the name of the film, and it differs only where nothing arrived or where no checksum was. A list
+  // tells it from the film. If all of it arrived, both are published.
+  const lists = { "an SFV": (name, body) => list("film.sfv", `${name} ${hex(body)}\n`), "an MD5 list": (name, body) => list("film.md5", `${md5(body)} *${name}\n`) };
+  const unchecked = (body) => ({ name: "film.bin", body, arrives: changed(film, 5_000), sizes: five, bare: [1] });
+  const cut = (body, name = "film.bin") => ({ name, body, sizes: five, lost: 1 });
+  for (const [title, listed] of Object.entries(lists)) {
+    for (const [body, other] of [[film, false], [changed(film, 5_000), true]]) {
+      const kind = other ? "other film.bin" : "film";
+      check(`${kind} with an unchecked article and ${title}`, [unchecked(body), enough, listed("film.bin", body)]);
+      check(`${kind} with a lost article and ${title}`, [cut(body), enough, listed("film.bin", body)], other);
+      check(`${kind} posted as holiday.bin with a lost article, the film's checksum and ${title}`,
+        [{ ...cut(film, "holiday.bin"), sums: "wwwww" }, enough, listed("holiday.bin", body)], other);
+      check(`film posted under a scrambled name and ${title} for that name of the ${kind}`, [{ name: scrambled, body: film }, enough, listed(scrambled, body)], other);
+      check(`film posted under a scrambled name and ${title} for the name of the ${kind}`, [{ name: scrambled, body: film }, enough, listed("film.bin", body)], other);
+      check(`whole film and ${title} of the ${kind}`, [whole, enough, listed("film.bin", body)], other);
+    }
+    check(`film.bin and FILM.BIN in ${title}`, [whole, enough, { name: "FILM.BIN", body: tail, sizes: five, bare: [4] }, listed("FILM.BIN", tail)], either);
+    check(`film.bin and a damaged FILM.BIN in ${title}`, [whole, enough, { name: "FILM.BIN", body: tail, arrives: changed(tail, 19_000), sizes: five, bare: [4] }, listed("FILM.BIN", tail)], true);
+  }
+  // A list can name the file that numbered parts are joined to. The folder has that file and not its parts.
+  const split = (body) => [body.subarray(0, 7_000), body.subarray(7_000)];
+  for (const [title, name, text] of [["an SFV", "joined.sfv", (body) => `joined.bin ${hex(body)}\n`], ["an MD5 list", "joined.md5", (body) => `${md5(body)} *joined.bin\n`]]) {
+    for (const [state, body] of [["damaged", changed(extra, 9_000)], ["healthy", extra]]) {
+      const [first, last] = split(body);
+      check(`numbered parts with ${title}, ${state}`, [parity(["joined.bin.001", first]), parity(["joined.bin.002", last], { arrives: split(extra)[1], bare: [0] }), list(name, text(body))],
+        state === "damaged", [["joined.bin", body]], "2");
+    }
+  }
+
+  // The name of the film in another case is another name, and nothing else shows what was lost.
+  for (const body of [film, changed(film, 5_000)]) check(`FILM.BIN with a lost article ${body === film ? "of the film" : "of another file"}`, [cut(body, "FILM.BIN"), enough], true);
+
+  // What a list says is no reason to refuse these.
+  const healthy = [whole, enough, extraFile(received)];
+  for (const [title, name, text] of [
+    ["has no usable line", "sums.md5", "see the web site\n"], ["is empty", "sums.md5", ""], ["is no text", "MD5SUMS", Buffer.from(Array.from({ length: 900 }, (_, at) => at % 256))],
+    ["has no usable line", "sums.sfv", "see the web site\n"],
+    ["is too long to read", "sums.md5", `${md5(received)} *extra.mkv\n`.padEnd(256 * 1_024 + 1, "; a comment\n")],
+    ["names a file that the NZB does not have", "sums.md5", `${md5(received)} *extra.mkv\n${md5(lone)} *lone.bin\n`],
+    ["names a file that the NZB does not have", "sums.sfv", `extra.mkv ${hex(received)}\nlone.bin ${hex(lone)}\n`],
+    ["names itself", "MD5SUMS", `${md5(Buffer.alloc(0))}  MD5SUMS\n${md5(received)}  extra.mkv\n`],
+    ["names a volume", "sums.md5", `${md5(enough.body)} *film.par2\n${md5(film)} *film.bin\n`],
+    ["has the checksums of an archive's files", "sums.md5", `${md5(lone)} *disc/film.bin\n${md5(film)} *film.bin\n`],
+  ]) check(`healthy extra file and a list ${name} that ${title}`, [...healthy, list(name, text)]);
+  check("empty file and an MD5 list", [whole, enough, { name: empty[0], body: empty[1] }, list("sums.md5", `${md5(empty[1])} *empty.bin\n`)]);
+
+  // Lists that do not agree, and a list that is damaged.
+  const both = [lists["an SFV"]("extra.mkv", received), lists["an MD5 list"]("extra.mkv", received)];
+  check("healthy extra file and an SFV and an MD5 list", [...healthy, ...both]);
+  check("healthy extra file and an SFV of another file and an MD5 list", [...healthy, lists["an SFV"]("extra.mkv", extra), both[1]], true);
+  check("healthy extra file and an MD5 list of another file and an SFV", [...healthy, both[0], lists["an MD5 list"]("extra.mkv", extra)], true);
+  check("healthy extra file and two MD5 lists that differ", [...healthy, both[1], list("more.md5", `${md5(extra)} *extra.mkv\n`)], true);
+  const line = both[1].body;
+  check("healthy extra file and a damaged MD5 list", [...healthy, { ...both[1], arrives: Buffer.from(line.map((byte, at) => at === 3 ? (byte === 48 ? 49 : 48) : byte)), bare: [0] }], true);
+  check("healthy extra file and a damaged MD5 list with its checksum", [...healthy, { ...both[1], arrives: changed(line, line.length - 1), sizes: [30, line.length - 30], bare: [1], sums: "-b" }], true);
+  const kept = parity(["list.par2", par2Index([["film.md5", line]], 100, true)]);
+  check("healthy extra file and a damaged MD5 list that PAR2 repairs", [...healthy, { ...both[1], sizes: [30, line.length - 30], lost: 1 }, kept], false, [...described, ["film.md5", line]]);
+
   // Each case runs in one of the four modes: with articles that the lane decodes or that arrive decoded, and
-  // with all volumes from the start or on demand. `PROMISED_BYTES=0,1` runs all cases in these modes.
+  // with all volumes from the start or on demand. The digest of a download is known in two of them.
+  // `PROMISED_BYTES=0,1` runs all cases in these modes.
   const modes = [[false, false], [true, true], [false, true], [true, false]];
   const chosen = process.env.PROMISED_BYTES?.split(",").map(Number);
   const wanted = new RegExp(process.env.PROMISED_CASE ?? "");
@@ -219,14 +313,14 @@ export async function promisedBytesSmoke(context) {
   const wrong = [];
   let jobs = 0;
   for (const [mode, [raw, all]] of modes.entries()) {
-    settings.output = { ...output, download_all_parity: all, direct_unpack: false, quick_verify: true };
+    settings.output = { ...output, download_all_parity: all, direct_unpack: false, quick_verify: raw === all, join_numbered_parts: true };
     await save();
-    for (const [position, { name, downloads, refuse, files }] of cases.entries()) {
+    for (const [position, { name, downloads, refuse, files, pp }] of cases.entries()) {
       if (chosen ? !chosen.includes(mode) : position % modes.length !== mode) continue;
       if (!wanted.test(name)) continue;
       const title = `${name} (${raw ? "raw" : "decoded"}, ${all ? "all" : "needed"} volumes)`;
       const job = `PAR2 promised ${mode}-${position}`;
-      const id = await addIndex(job, `<nzb><head></head>${downloads.map((file) => article(file, raw)).join("")}</nzb>`, 0, { pp: "1" });
+      const id = await addIndex(job, `<nzb><head></head>${downloads.map((file) => article(file, raw)).join("")}</nzb>`, 0, { pp });
       const { status, fail_message, path, storage } = await finished(id);
       const { objects } = await bucket.list({ prefix: `tv/${job}-${id}` });
       const folder = `${path?.replace("/media/incoming/", "")}/`;

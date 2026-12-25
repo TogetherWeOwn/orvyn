@@ -150,7 +150,7 @@ Add the job's NZB again on the newer build and compare the results. You need the
 1. In the settings, above **Media duplicates**, note whether **Reject matching article indexes** and **Reject matching job names** are on. The first one is on by default. While it is on, the NZB is refused with status 409, even after you delete the old job from history.
 2. Turn both off and save. Add the NZB with the same category and post-processing. Then set both back to what they were and save. Do this right away, because any duplicate is accepted while they are off. If **Media duplicates** holds or rejects the job, set that to **Allow** for the same moment.
 3. Wait until history shows the new job as `Completed` or `Failed`. The old job and its files are still there, unchanged.
-4. If the new job is `Completed`, use the files in the folder in its `path`. If it is `Failed`, the newer build could not prove the files, so do not trust the old ones either.
+4. If the new job is `Completed`, use the files in the folder in its `path`. The newer build found nothing in the post that shows damage. It [cannot see damage](../user/faq.md#can-a-completed-file-be-damaged) in a file without any checksum. If it is `Failed`, the newer build could not prove the files, so do not trust the old ones either.
 5. Choose **Delete history and files** on the old job. This removes only files that this job wrote, also those outside the folder in its `path`. Then delete the copies that you or an app made of them, as described in [Read a job only when it is done](#read-a-job-only-when-it-is-done).
 
 ### Composed publication

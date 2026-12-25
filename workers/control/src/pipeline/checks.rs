@@ -2,16 +2,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{stream, StreamExt};
 use md5::{digest::common::hazmat::SerializableState, Digest as _, Md5};
+use nzb_core::checksum_lists::{Checksum, Claims, ListKind};
 use nzb_par2::{workers::ServiceExecutor, DownloadDigest, RecoverySet};
 use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES, PART_SIZE};
 use serde::{Deserialize, Serialize};
 use worker::Result;
 
-use super::{parity_name, safe_name, storage_error, Artifact, Phase, Pipeline, MAX_FILES};
+use super::{
+    parity_name, safe_name, stand_in::Described, storage_error, Artifact, Downloads, Phase,
+    Pipeline,
+};
 use crate::{error, output};
 
-const MAX_SFV_BYTES: u64 = 256 * 1024;
-const SFV_READS_IN_FLIGHT: usize = 2;
+const MAX_LIST_BYTES: u64 = 256 * 1024;
+const LIST_READS_IN_FLIGHT: usize = 2;
 pub(super) const MAX_RANGE_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const PREFIX_BYTES: usize = 16 * 1024;
 const MAX_EXTRACTED_PARITY_SETS: usize = 24;
@@ -253,81 +257,171 @@ impl Pipeline {
     }
 }
 
-/// Checks every file the SFV manifests list, and returns the names of both.
-pub(super) async fn verify_sfv(
-    context: &Phase<'_>,
-    files: &BTreeMap<String, Artifact>,
-) -> Result<Vec<String>> {
-    let mut expected = BTreeMap::new();
-    let mut folded = BTreeMap::new();
-    for name in files.keys() {
-        folded
-            .entry(name.to_lowercase())
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(name));
-    }
-    let candidates = files.iter().filter(|(name, manifest)| {
-        output::stem_ext(name).1.eq_ignore_ascii_case("sfv")
-            && (1..=MAX_SFV_BYTES).contains(&manifest.bytes)
-    });
-    let mut checked: Vec<_> = candidates.clone().map(|(name, _)| name.clone()).collect();
-    let mut manifests = stream::iter(candidates)
-        .map(async |(_, manifest)| {
-            let staged = context.open(manifest).await?;
-            context
-                .store
-                .read_range(staged.key(), 0, manifest.bytes as usize)
-                .await
-                .map_err(storage_error)
-        })
-        .buffered(SFV_READS_IN_FLIGHT);
-    while let Some(bytes) = manifests.next().await {
-        let bytes = bytes?;
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
-            if line.is_empty() || line.starts_with(';') {
-                continue;
-            }
-            let Some((path, checksum)) = line.rsplit_once(char::is_whitespace) else {
-                continue;
-            };
-            let Some(checksum) = (checksum.len() == 8)
-                .then(|| u32::from_str_radix(checksum, 16).ok())
+/// What the SFV files and MD5 lists of a job say about its files.
+pub(super) struct Lists {
+    /// The files that a list proves, and the lists.
+    pub proven: BTreeSet<String>,
+    /// The files that a list names, when none of them has its checksum.
+    unmet: Vec<(Vec<String>, Vec<Checksum>)>,
+    conflict: bool,
+    budget: u64,
+}
+
+impl Lists {
+    /// Reads the lists and checks the files with the names in them. A file also has the name that it was
+    /// posted with. `volumes` are the PAR2 volumes that are published.
+    pub(super) async fn read(
+        context: &Phase<'_>,
+        files: &BTreeMap<String, Artifact>,
+        volumes: &[Artifact],
+        downloads: &Downloads,
+        described: &[Described],
+    ) -> Result<Self> {
+        let mut lists = Self {
+            proven: BTreeSet::new(),
+            unmet: Vec::new(),
+            conflict: false,
+            budget: MAX_RANGE_SCAN_BYTES,
+        };
+        // This job fails without them.
+        if described.is_empty() && files.values().any(|file| !file.complete) {
+            return Ok(lists);
+        }
+        let volumes = volumes.iter().map(|volume| (&volume.name, volume));
+        let files: Vec<_> = files.iter().chain(volumes).collect();
+        let mut names = Vec::new();
+        let mut texts = Vec::new();
+        for (number, &(name, file)) in files.iter().enumerate() {
+            let posted = file.download(downloads).map(|download| &download.name);
+            for name in [Some(name), posted.filter(|posted| *posted != name)]
+                .into_iter()
                 .flatten()
-            else {
-                continue;
-            };
-            let path = path.trim_end();
-            let Some(name) = files
-                .get_key_value(path)
-                .map(|(name, _)| name)
-                .or_else(|| folded.get(&path.to_lowercase()).copied().flatten())
-            else {
-                continue;
-            };
-            if expected
-                .insert(name, checksum)
-                .is_some_and(|old| old != checksum)
-                || expected.len() > MAX_FILES
             {
-                return Err(error("conflicting or excessive SFV entries"));
+                names.push((name.as_str(), number));
+                if let Some(kind) = ListKind::of(name) {
+                    if file.complete && (1..=MAX_LIST_BYTES).contains(&file.bytes) {
+                        texts.push((number, kind, file));
+                    }
+                }
             }
         }
-    }
-    let bytes = expected
-        .keys()
-        .map(|name| files[*name].bytes)
-        .fold(0u64, u64::saturating_add);
-    if bytes > MAX_RANGE_SCAN_BYTES {
-        return Err(error("SFV verification exceeds the range-read budget"));
-    }
-    for (name, checksum) in expected {
-        if sfv_crc(context, &files[name]).await? != checksum {
-            return Err(error(format!("SFV checksum mismatch for {name}")));
+        let mut claims = Claims::new(names);
+        let mut texts = stream::iter(texts)
+            .map(async |(number, kind, file)| {
+                let staged = context.open(file).await?;
+                context
+                    .store
+                    .read_range(staged.key(), 0, file.bytes as usize)
+                    .await
+                    .map(|bytes| (number, kind, bytes))
+                    .map_err(storage_error)
+            })
+            .buffered(LIST_READS_IN_FLIGHT);
+        while let Some(text) = texts.next().await {
+            let (number, kind, bytes) = text?;
+            let (name, file) = files[number];
+            if claims.read(number, kind, &String::from_utf8_lossy(&bytes)) && !file.contradicted() {
+                lists.proven.insert(name.clone());
+            }
         }
-        checked.push(name.clone());
+        let Ok(claims) = claims.finish() else {
+            lists.conflict = true;
+            return Ok(lists);
+        };
+        for claim in claims {
+            let mut unmet = Vec::new();
+            for number in claim.files {
+                let (name, file) = files[number];
+                if file.complete
+                    && lists
+                        .holds(context, (name, file), described, &claim.checksums)
+                        .await?
+                {
+                    lists.proven.insert(name.clone());
+                    unmet.clear();
+                    break;
+                }
+                unmet.push(name.clone());
+            }
+            if !unmet.is_empty() {
+                lists.unmet.push((unmet, claim.checksums));
+            }
+        }
+        Ok(lists)
     }
-    Ok(checked)
+
+    /// Fails if a file is not the one that a list names. `dropped` are the downloads that were left out,
+    /// each with the finished file that it is.
+    pub(super) async fn settle(
+        mut self,
+        context: &Phase<'_>,
+        files: &BTreeMap<String, Artifact>,
+        dropped: &[(String, String)],
+        described: &[Described],
+    ) -> Result<()> {
+        if self.conflict {
+            return Err(error("two checksum lines for one file"));
+        }
+        'unmet: for (names, checksums) in std::mem::take(&mut self.unmet) {
+            for (_, name) in dropped.iter().filter(|(name, _)| names.contains(name)) {
+                let finished = (name, &files[name]);
+                if self.holds(context, finished, described, &checksums).await? {
+                    continue 'unmet;
+                }
+            }
+            let kind = match checksums[..] {
+                [Checksum::Md5(_), ..] => "MD5",
+                _ => "SFV",
+            };
+            return Err(error(format!("{kind} checksum mismatch for {}", names[0])));
+        }
+        Ok(())
+    }
+
+    /// Whether the file has one of the checksums. PAR2 has compared the files that it describes with
+    /// their MD5, so they are not read again.
+    async fn holds(
+        &mut self,
+        context: &Phase<'_>,
+        (name, file): (&String, &Artifact),
+        described: &[Described],
+        checksums: &[Checksum],
+    ) -> Result<bool> {
+        let known = described.iter().find(|known| known.name == *name);
+        if let [Checksum::Md5(_), ..] = checksums {
+            let recorded = file.digest.as_ref().map(|digest| digest.full);
+            let md5 = match known.map(|known| known.md5).or(recorded) {
+                Some(md5) => md5,
+                None => {
+                    self.spend(file)?;
+                    let service = context.env.service("PAR2")?;
+                    let executor = ServiceExecutor(service, crate::meter::service_call);
+                    let staged = context.open(file).await?;
+                    nzb_par2::file_md5(&executor, &staged, &context.cancel)
+                        .await
+                        .map_err(|err| error(err.to_string()))?
+                }
+            };
+            return Ok(checksums.contains(&Checksum::Md5(md5)));
+        }
+        if let Some(known) = known.and_then(|known| known.checksum.as_ref()) {
+            let same = |checksum: &Checksum| matches!(checksum, Checksum::Crc32(crc32) if known.matches(file.bytes, *crc32));
+            if checksums.iter().any(same) {
+                return Ok(true);
+            }
+        }
+        if file.crcs.is_none() {
+            self.spend(file)?;
+        }
+        Ok(checksums.contains(&Checksum::Crc32(sfv_crc(context, file).await?)))
+    }
+
+    fn spend(&mut self, file: &Artifact) -> Result<()> {
+        let left = self.budget.checked_sub(file.bytes);
+        self.budget =
+            left.ok_or_else(|| error("the checksum lists exceed the range-read budget"))?;
+        Ok(())
+    }
 }
 
 pub(super) async fn sfv_crc(context: &Phase<'_>, file: &Artifact) -> Result<u32> {

@@ -758,7 +758,7 @@ impl<'a> RepairPlan<'a> {
                 hash_chain(
                     executor,
                     long[0].0,
-                    file,
+                    (file.length, Some(file.first_16k_md5)),
                     |offset, end| window(&long, &long_starts, offset, end),
                     cancel,
                 )
@@ -811,12 +811,12 @@ impl<'a> RepairPlan<'a> {
             };
             let verified = match hashed {
                 Some(HashChain {
-                    matches: false,
+                    digest,
                     crc32: Some(_),
-                }) => return Err(Error::RepairChecksum),
+                }) if digest != Some(file.md5) => return Err(Error::RepairChecksum),
                 Some(HashChain {
-                    matches: true,
                     crc32: Some(source),
+                    ..
                 }) => match uploaded_crc(copied.take(), file.length) {
                     Some(uploaded) if uploaded == source => true,
                     Some(_) => return Err(Error::RepairChecksum),

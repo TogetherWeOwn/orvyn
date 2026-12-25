@@ -107,25 +107,13 @@ pub(super) async fn agrees(
 }
 
 /// Puts a download back, under a free key if another file has its name. Returns the key.
-pub(super) fn keep(
-    files: &mut BTreeMap<String, Artifact>,
-    original_names: &mut Vec<(String, String)>,
-    download: Artifact,
-) -> String {
+pub(super) fn keep(files: &mut BTreeMap<String, Artifact>, download: Artifact) -> String {
     let position = download.scope.rsplit('-').next().unwrap_or("file");
     let key = [&download.name, position, &download.scope]
         .into_iter()
         .find(|key| !key.is_empty() && !files.contains_key(*key))
         .unwrap_or(&download.scope)
         .to_owned();
-    if key != download.name {
-        let original = original_names
-            .iter()
-            .find(|(renamed, _)| *renamed == download.name)
-            .map_or(&download.name, |(_, original)| original)
-            .clone();
-        original_names.push((key.clone(), original));
-    }
     files.insert(key.clone(), download);
     key
 }
@@ -134,6 +122,7 @@ pub(super) fn keep(
 pub(super) struct Described {
     pub name: String,
     pub first_16k: [u8; 16],
+    pub md5: [u8; 16],
     pub checksum: Option<FileChecksum>,
 }
 
@@ -142,9 +131,10 @@ pub(super) struct Evidence<'a> {
     pub scopes: &'a StagedScopes,
     /// The scope of the repaired files.
     pub repair: &'a str,
-    pub first_16k: &'a BTreeMap<(String, String), [u8; 16]>,
+    pub downloads: &'a Downloads,
     pub covered: &'a BTreeSet<String>,
-    pub original_names: &'a [(String, String)],
+    /// The files that a checksum list proves.
+    pub listed: &'a BTreeSet<String>,
     /// The downloads whose blocks were compared with the file that has the name, as [pair] writes it.
     pub agreed: &'a BTreeSet<String>,
     /// The sizes that a damaged copy of a described file can have.
@@ -164,49 +154,48 @@ pub(super) fn pair(download: &Artifact, name: &str) -> String {
 /// file.
 ///
 /// The usual damaged file has no checksum. It is accepted if it has the name of the finished file, if
-/// nothing contradicts it, and if no other download is that file. Another file that differs only in
-/// the unknown bytes cannot be told apart from it.
+/// nothing contradicts it, and if no other download is that file. A name in another case counts only
+/// with the same first 16 KiB. Another file that differs only in the unknown bytes cannot be told
+/// apart from it. A list may show the difference, so this returns what was dropped, each with the name
+/// of the finished file.
 pub(super) async fn retire(
     context: &Phase<'_>,
     described: &[Described],
     evidence: Evidence<'_>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<()> {
+) -> Result<Vec<(String, String)>> {
     let everything = (u64::MAX, &[BlockStatus::Missing][..]);
     let no_loss = download::Loss::default();
     let mut dropped = Vec::new();
     // The downloads that only have the name of a file, and the files that a checksum proves.
     let mut named = Vec::new();
     let mut proven = BTreeSet::new();
-    let mut whole = Vec::new();
     for (key, download) in files.iter() {
-        let proven_whole = download.checked || evidence.covered.contains(key);
+        let proven_whole =
+            download.checked || evidence.covered.contains(key) || evidence.listed.contains(key);
         if download.complete && (proven_whole || !evidence.sizes.contains(&download.bytes)) {
             continue;
         }
         let loss = download.loss();
-        if let ([crc32], true) = (&loss.checksums[..], download.complete) {
-            if checks::sfv_crc(context, download).await? == *crc32 {
-                whole.push(key.clone());
-                continue;
-            }
-        }
         let lost: u64 = loss.gaps.iter().map(|&(start, end)| end - start).sum();
         if lost >= download.bytes {
             continue;
         }
-        let posted = evidence
-            .original_names
-            .iter()
-            .find(|(renamed, _)| renamed == key)
-            .map_or(&download.name, |(_, original)| original);
+        let posted = download.posted(evidence.downloads);
+        let origin = download.download(evidence.downloads);
+        let first_16k = origin.and_then(|download| download.first_16k);
         for file in described {
             let Some(finished) = files.get(&file.name).filter(|file| file.complete) else {
                 continue;
             };
             let known = match loss.checksums[..] {
-                [] if posted.eq_ignore_ascii_case(&file.name) => false,
+                [] if posted == file.name
+                    || first_16k == Some(file.first_16k)
+                        && posted.eq_ignore_ascii_case(&file.name) =>
+                {
+                    false
+                }
                 [crc32]
                     if file
                         .checksum
@@ -226,7 +215,7 @@ pub(super) async fn retire(
             }
             if known {
                 proven.insert(file.name.clone());
-                dropped.push(key.clone());
+                dropped.push((key.clone(), file.name.clone()));
             } else {
                 named.push((file, key.clone()));
             }
@@ -251,10 +240,9 @@ pub(super) async fn retire(
                 && other.bytes == finished.bytes
                 && !other.is(finished)
                 && !evidence.covered.contains(name)
-                && evidence
-                    .first_16k
-                    .get(&(other.scope.clone(), other.key.clone()))
-                    == Some(&file.first_16k)
+                && other
+                    .download(evidence.downloads)
+                    .is_some_and(|other| other.first_16k == Some(file.first_16k))
             {
                 let other = context.open_from(evidence.scopes, other).await?;
                 let finished = context.open_from(evidence.scopes, finished).await?;
@@ -263,46 +251,42 @@ pub(super) async fn retire(
                 }
             }
         }
-        dropped.push(key.clone());
+        dropped.push((key.clone(), file.name.clone()));
     }
-    for key in whole {
-        if let Some(download) = files.get_mut(&key) {
-            download.checked = true;
-        }
-    }
-    for key in dropped {
-        if let Some(download) = files.remove(&key) {
+    for (key, _) in &dropped {
+        if let Some(download) = files.remove(key) {
             // A complete download without a name still fails the job.
-            let unnamed = !download.complete && key == format!("unknown-{}", download.scope);
+            let unnamed = !download.complete && *key == format!("unknown-{}", download.scope);
             *unknown -= usize::from(unnamed);
         }
     }
-    Ok(())
+    Ok(dropped)
 }
 
-/// Takes the downloads that lent their blocks out of `files`, except those that a checksum file
-/// lists. Returns them with the name they were posted with. Another name is used only when that one
-/// is taken or cannot be published.
+/// Takes the downloads that lent their blocks out of `files`. One that a checksum list proves stays,
+/// unless another file has its name. Returns them with the name they were posted with. Another name
+/// is used only when that one is taken or cannot be published.
 pub(super) fn copies(
     lent: &[String],
-    covered: &BTreeSet<String>,
-    original_names: &[(String, String)],
+    proven: impl Fn(&str) -> bool,
+    downloads: &Downloads,
     files: &mut BTreeMap<String, Artifact>,
 ) -> Vec<Artifact> {
     let mut copies: Vec<Artifact> = Vec::new();
     for name in lent {
-        if covered.contains(name) {
+        let Some(lender) = files.get(name) else {
+            continue;
+        };
+        let same = |file: &&Artifact| file.name.eq_ignore_ascii_case(&lender.name);
+        if proven(name) && files.values().filter(same).count() == 1 {
             continue;
         }
         let Some(mut copy) = files.remove(name) else {
             continue;
         };
-        let original = original_names.iter().find(|(renamed, _)| renamed == name);
         let position = copy.scope.rsplit('-').next().unwrap_or("file");
-        let free = original
-            .map(|(_, original)| original.as_str())
+        let free = [copy.posted(downloads), name.as_str(), position]
             .into_iter()
-            .chain([name.as_str(), position])
             .find(|wanted| {
                 crate::output::safe_path(wanted)
                     && files

@@ -12,6 +12,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_core::{
+    checksum_lists::ListKind,
     lane_slots::{Claim, Slots},
     observability::{self, Par2RecoveryDispatch},
 };
@@ -464,11 +465,35 @@ impl Artifact {
         }
     }
 
+    /// Whether all of it arrived, but the file does not have the checksum that the poster gave.
+    fn contradicted(&self) -> bool {
+        self.complete && !self.checked && !self.loss().checksums.is_empty()
+    }
+
+    fn download<'a>(&self, downloads: &'a Downloads) -> Option<&'a Download> {
+        downloads.get(&(self.scope.clone(), self.key.clone()))
+    }
+
+    /// The name that the download was posted with.
+    fn posted<'a>(&'a self, downloads: &'a Downloads) -> &'a str {
+        let download = self.download(downloads);
+        download.map_or(&self.name, |download| &download.name)
+    }
+
     /// Whether both are the same staged object.
     fn is(&self, other: &Self) -> bool {
         (&self.scope, &self.key) == (&other.scope, &other.key)
     }
 }
+
+/// A download as it came, by its scope and key.
+struct Download {
+    name: String,
+    /// The MD5 of its first 16 KiB. None for an empty file.
+    first_16k: Option<[u8; 16]>,
+}
+
+type Downloads = BTreeMap<(String, String), Download>;
 
 impl PartialEq for Artifact {
     fn eq(&self, other: &Self) -> bool {
@@ -1494,7 +1519,7 @@ impl Pipeline {
             .file_committed(&self.id, context.file_id(number), &name, complete, progress)
             .await?;
         let written = generation.as_ref().map(|object| object.etag.clone());
-        Ok(Artifact {
+        let mut artifact = Artifact {
             scope,
             key: "file".into(),
             name,
@@ -1523,7 +1548,12 @@ impl Pipeline {
             landed_ms: Some(landed),
             unproven: false,
             checked: cursor.meta.as_ref().is_some_and(|meta| meta.checked),
-        })
+        };
+        if artifact.contradicted() {
+            let crc32 = checks::sfv_crc(context, &artifact).await?;
+            artifact.checked = artifact.loss().checksums.contains(&crc32);
+        }
+        Ok(artifact)
     }
 
     async fn unrecoverable(
@@ -1618,7 +1648,6 @@ impl Pipeline {
             let mut unknown = 0usize;
             let mut retained = Vec::new();
             let mut checked = Vec::new();
-            let mut original_names = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -1658,12 +1687,15 @@ impl Pipeline {
                 .buffered(PROBES_IN_FLIGHT)
                 .try_collect()
                 .await?;
-            let first_16k: BTreeMap<_, _> = downloads
+            let origins: Downloads = downloads
                 .iter()
                 .zip(&probes)
-                .filter_map(|(artifact, probe)| {
-                    let (_, _, digest) = probe.as_ref()?;
-                    Some(((artifact.scope.clone(), artifact.key.clone()), *digest))
+                .map(|(artifact, probe)| {
+                    let origin = Download {
+                        name: artifact.name.clone(),
+                        first_16k: probe.as_ref().map(|(_, _, digest)| *digest),
+                    };
+                    ((artifact.scope.clone(), artifact.key.clone()), origin)
                 })
                 .collect();
             let downloaded: BTreeSet<String> = probes
@@ -1680,12 +1712,10 @@ impl Pipeline {
                     }
                     if !recognized_filename(&artifact.name) {
                         if let Some(extension) = signature_extension(&prefix) {
-                            let name = format!(
+                            artifact.name = format!(
                                 "{}.{extension}",
                                 artifact.scope.rsplit('-').next().unwrap_or("file")
                             );
-                            let original = std::mem::replace(&mut artifact.name, name.clone());
-                            original_names.push((name, original));
                         }
                     }
                 }
@@ -1800,7 +1830,7 @@ impl Pipeline {
                 let taken = match_parity_names(
                     context,
                     &scopes,
-                    &first_16k,
+                    &origins,
                     &set,
                     &covered,
                     &mut files,
@@ -1962,15 +1992,17 @@ impl Pipeline {
                         accounted.insert(members[volume.volume].0.key().to_owned());
                     }
                 }
-                if files
-                    .values()
-                    .chain(&replaced)
-                    .any(|download| !download.complete || !download.checked)
+                if files.keys().any(|name| ListKind::of(name).is_some())
+                    || files
+                        .values()
+                        .chain(&replaced)
+                        .any(|download| !download.complete || !download.checked)
                 {
                     described.extend(set.files().iter().filter_map(|file| {
                         Some(stand_in::Described {
                             name: std::str::from_utf8(&file.name).ok()?.to_owned(),
                             first_16k: file.first_16k_md5,
+                            md5: file.md5,
                             checksum: file.checksum(set.block_size()),
                         })
                     }));
@@ -1988,7 +2020,11 @@ impl Pipeline {
                     sizes.insert(artifact.bytes);
                     strays.insert(artifact.scope.clone());
                     replaced.push(artifact);
-                } else if keep_parity && artifact.complete && safe_name(&artifact.name) {
+                } else if keep_parity
+                    && artifact.complete
+                    && !artifact.contradicted()
+                    && safe_name(&artifact.name)
+                {
                     retained.push(artifact);
                 }
             }
@@ -1997,7 +2033,7 @@ impl Pipeline {
             for old in replaced {
                 unknown +=
                     usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
-                let name = stand_in::keep(&mut files, &mut original_names, old);
+                let name = stand_in::keep(&mut files, old);
                 lenders.push((name, false));
             }
             // Neither the name of a file nor its packet headers prove what is in it, so the files that
@@ -2005,6 +2041,9 @@ impl Pipeline {
             if deferred {
                 return Ok(Verified::NeedRecovery { blocks: 0, checked });
             }
+            // A list can prove a download that PAR2 takes for a damaged copy of another file.
+            let mut lists =
+                checks::Lists::read(context, &files, &retained, &origins, &described).await?;
             let mut lent = Vec::new();
             for (name, identical) in lenders {
                 if !identical {
@@ -2015,15 +2054,15 @@ impl Pipeline {
                     files.remove(&name);
                 }
             }
-            stand_in::retire(
+            let dropped = stand_in::retire(
                 context,
                 &described,
                 stand_in::Evidence {
                     scopes: &scopes,
                     repair: &scope,
-                    first_16k: &first_16k,
+                    downloads: &origins,
                     covered: &covered,
-                    original_names: &original_names,
+                    listed: &lists.proven,
                     agreed: &agreed,
                     sizes: &sizes,
                 },
@@ -2031,48 +2070,43 @@ impl Pipeline {
                 &mut unknown,
             )
             .await?;
+            let listed = std::mem::take(&mut lists.proven);
+            let proven = |name: &str| covered.contains(name) || listed.contains(name);
             // A volume that no set accounts for may describe the files that no set covers. Its name
             // proves nothing, because two sets can share a base name. A file with the size of a
             // described file can be a damaged copy of it. Only the checksums of its articles show that
             // it is what was posted.
-            let doubtful = |covered: &BTreeSet<String>, name: &str, file: &Artifact| {
-                !covered.contains(name)
+            let doubtful = |name: &str, file: &Artifact| {
+                !proven(name)
                     && (unread && !strays.contains(&file.scope)
                         || !file.checked && sizes.contains(&file.bytes))
             };
-            // What lent its blocks is not unpacked, so no archive checksum vouches for it.
-            let unproven = |covered: &BTreeSet<String>| {
-                files.iter().any(|(name, file)| {
-                    doubtful(covered, name, file)
-                        && (lent.contains(name) || !checks_itself(policy, name))
-                })
-            };
+            // What lent its blocks is not unpacked, so no archive checksum vouches for it. An archive
+            // can have damage that unpacking does not find.
             let failed = unknown != 0
                 || files.is_empty()
                 || files.len() > MAX_FILES
-                || files.values().any(|part| !part.complete);
-            if !failed && (group == 0 || unproven(&covered)) {
-                covered.extend(checks::verify_sfv(context, &files).await?);
-            }
-            if failed || unproven(&covered) {
+                || files.iter().any(|(name, file)| {
+                    !file.complete
+                        || !proven(name) && file.contradicted()
+                        || doubtful(name, file)
+                            && (lent.contains(name) || !checks_itself(policy, name))
+                });
+            if failed {
                 return failed::unrepairable(
                     "download has missing or damaged files without usable recovery data",
                     policy.retain_failed_output,
                 )
                 .map(|repair_failure| Verified::Unrepairable { repair_failure });
             }
+            lists.settle(context, &files, &dropped, &described).await?;
             for (name, file) in &mut files {
-                file.unproven = doubtful(&covered, name, file);
+                file.unproven = doubtful(name, file);
             }
             // What lent its blocks is published as it came, but not unpacked: an archive with damage
             // would fail.
-            retained.extend(stand_in::copies(
-                &lent,
-                &covered,
-                &original_names,
-                &mut files,
-            ));
-            // Without a set, only unpacking checks the archives, also those that an SFV lists.
+            retained.extend(stand_in::copies(&lent, proven, &origins, &mut files));
+            // Without PAR2, only unpacking checks the archives, also those that a list proves.
             let (verified, unchecked): (Vec<_>, Vec<_>) = files
                 .into_values()
                 .partition(|artifact| group != 0 && covered.contains(&artifact.name));
@@ -2765,7 +2799,10 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
     let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
         if state.artifacts.iter().any(|file| {
-            !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
+            !file.complete
+                || file.contradicted()
+                || !safe_name(&file.name)
+                || !names.insert(file.name.as_str())
         }) {
             return Err(error(
                 "download has missing or damaged files or invalid filenames",
@@ -4168,7 +4205,7 @@ fn reusable(checked: &[CheckedFile]) -> usize {
 async fn match_parity_names(
     context: &Phase<'_>,
     scopes: &StagedScopes,
-    first_16k: &BTreeMap<(String, String), [u8; 16]>,
+    downloads: &Downloads,
     set: &RecoverySet<'_>,
     earlier: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
@@ -4207,8 +4244,9 @@ async fn match_parity_names(
         {
             continue;
         }
-        let digest = match first_16k.get(&(artifact.scope.clone(), artifact.key.clone())) {
-            Some(&digest) => digest,
+        let first_16k = artifact.download(downloads);
+        let digest = match first_16k.and_then(|download| download.first_16k) {
+            Some(digest) => digest,
             None => {
                 let staged = context.open_from(scopes, artifact).await?;
                 let bytes = context

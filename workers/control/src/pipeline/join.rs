@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::stream;
+use nzb_core::checksum_lists::ListKind;
 use nzb_storage::{RangeStore, StagedScopes, StorageError, MAX_RANGE_BYTES};
 
-use super::{archive_volume, storage_error, Artifact, Pipeline};
+use super::{archive_volume, checks::Lists, storage_error, Artifact, Pipeline};
 use crate::error;
 
 const TS_PACKET: u64 = 188;
@@ -125,6 +126,17 @@ impl Pipeline {
                 crate::meter::processed(artifact.bytes());
                 joined.push(Artifact::staged(&scope, key, name, &artifact));
             }
+            // A list can name the file that the parts are for.
+            let named: BTreeMap<_, _> = files
+                .iter()
+                .filter(|file| !joined.is_empty() && ListKind::of(&file.name).is_some())
+                .chain(&joined)
+                .map(|file| (file.name.clone(), file.clone()))
+                .collect();
+            Lists::read(context, &named, &[], &BTreeMap::new(), &[])
+                .await?
+                .settle(context, &named, &[], &[])
+                .await?;
             joined.extend(
                 files
                     .into_iter()

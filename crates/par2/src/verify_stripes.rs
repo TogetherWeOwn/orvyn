@@ -588,29 +588,51 @@ pub(crate) async fn verify_hash(
     file: &crate::File,
     cancel: &CancellationToken,
 ) -> Result<bool> {
-    Ok(
-        hash_chain(executor, source.key(), file, |_, _| Vec::new(), cancel)
-            .await?
-            .matches,
-    )
+    let hashed = whole_hash(executor, source, Some(file.first_16k_md5), cancel).await?;
+    Ok(hashed == Some(file.md5))
+}
+
+/// The MD5 of a staged file.
+pub async fn file_md5(
+    executor: &impl VerificationExecutor,
+    source: &StagedArtifact,
+    cancel: &CancellationToken,
+) -> Result<Digest> {
+    whole_hash(executor, source, None, cancel)
+        .await?
+        .ok_or(Error::Invalid("verification hash response"))
+}
+
+async fn whole_hash(
+    executor: &impl VerificationExecutor,
+    source: &StagedArtifact,
+    prefix: Option<Digest>,
+    cancel: &CancellationToken,
+) -> Result<Option<Digest>> {
+    let file = (source.bytes(), prefix);
+    let chain = hash_chain(executor, source.key(), file, |_, _| Vec::new(), cancel).await?;
+    Ok(chain.digest)
 }
 
 pub(crate) struct HashChain {
-    pub(crate) matches: bool,
+    /// `None` when the file cannot be the expected one.
+    pub(crate) digest: Option<Digest>,
     pub(crate) crc32: Option<u32>,
 }
 
 pub(crate) async fn hash_chain(
     executor: &impl VerificationExecutor,
     key: &str,
-    file: &crate::File,
+    (length, first_16k): (u64, Option<Digest>),
     spans_for: impl Fn(u64, u64) -> Vec<Span>,
     cancel: &CancellationToken,
 ) -> Result<HashChain> {
-    if file.length == 0 {
+    if length == 0 {
         let empty: Digest = Md5::new().finalize().into();
         return Ok(HashChain {
-            matches: file.md5 == empty && file.first_16k_md5 == empty,
+            digest: first_16k
+                .is_none_or(|prefix| prefix == empty)
+                .then_some(empty),
             crc32: Some(0),
         });
     }
@@ -619,12 +641,12 @@ pub(crate) async fn hash_chain(
     let mut total = crc32fast::Hasher::new();
     loop {
         check_cancel(cancel)?;
-        let stop = offset.saturating_add(HASH_BYTES).min(file.length);
+        let stop = offset.saturating_add(HASH_BYTES).min(length);
         let spans = spans_for(offset, stop);
         let layout = !spans.is_empty();
         let job = VerificationJob::Hash {
             key: key.into(),
-            length: file.length,
+            length,
             offset,
             state,
             bytes: Some(HASH_BYTES),
@@ -643,7 +665,7 @@ pub(crate) async fn hash_chain(
         if layout {
             let Some(crc32) = crc32 else {
                 return Ok(HashChain {
-                    matches: false,
+                    digest: None,
                     crc32: None,
                 });
             };
@@ -653,9 +675,9 @@ pub(crate) async fn hash_chain(
             ));
         }
         let crc32 = layout.then(|| total.clone().finalize());
-        if offset == 0 && prefix != Some(file.first_16k_md5) {
+        if offset == 0 && first_16k.is_some() && prefix != first_16k {
             return Ok(HashChain {
-                matches: false,
+                digest: None,
                 crc32,
             });
         }
@@ -667,15 +689,15 @@ pub(crate) async fn hash_chain(
             Some(end)
                 if end > offset
                     && end <= offset + HASH_BYTES
-                    && (end == file.length || end.is_multiple_of(STRIPE_BYTES)) =>
+                    && (end == length || end.is_multiple_of(STRIPE_BYTES)) =>
             {
                 end
             }
             _ => return Err(Error::Invalid("verification hash checkpoint")),
         };
-        if offset >= file.length {
+        if offset >= length {
             return Ok(HashChain {
-                matches: digest == file.md5,
+                digest: Some(digest),
                 crc32,
             });
         }
@@ -798,25 +820,21 @@ mod tests {
     #[test]
     fn an_empty_file_hashes_without_a_request() {
         let empty: Digest = Md5::new().finalize().into();
-        let file = |md5| crate::File {
-            id: [0; 16],
-            name: b"empty".to_vec(),
-            length: 0,
-            md5,
-            first_16k_md5: empty,
-            slices: Vec::new(),
-        };
         let cancel = CancellationToken::new();
-        for (md5, matches) in [(empty, true), ([1; 16], false)] {
+        for (prefix, digest) in [
+            (None, Some(empty)),
+            (Some(empty), Some(empty)),
+            (Some([1; 16]), None),
+        ] {
             let chain = futures_executor::block_on(hash_chain(
                 &Unreachable,
                 "_staging/fixture/empty",
-                &file(md5),
+                (0, prefix),
                 |_, _| Vec::new(),
                 &cancel,
             ))
             .unwrap();
-            assert_eq!(chain.matches, matches);
+            assert_eq!(chain.digest, digest);
         }
     }
 
