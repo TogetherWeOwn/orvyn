@@ -13,7 +13,31 @@
       }
     } catch {}
 
+    const reloadedKey = "dashboard-reloaded";
+    function showNotice(message, failed) {
+      const notice = document.getElementById("notice");
+      notice.toggleAttribute("data-error", failed);
+      notice.textContent = message;
+    }
+
+    async function reloadForNewBuild(asset, safeToReload = () => true) {
+      try {
+        if (sessionStorage.getItem(reloadedKey)) return false;
+        const response = await fetch("./", { signal: AbortSignal.timeout(10_000) });
+        const page = await response.text();
+        if (!response.ok || !page.includes("data-settings-hash=") || page.includes(asset) || !safeToReload()) return false;
+        sessionStorage.setItem(reloadedKey, "1");
+        location.reload();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
     document.addEventListener("DOMContentLoaded", () => {
+      try {
+        if (sessionStorage.getItem(reloadedKey)) showNotice("The dashboard was updated. Enter your API key to continue.", false);
+      } catch {}
       document.querySelector(".skip-link").addEventListener("click", (event) => {
         const heading = document.querySelector("main > section:not([hidden]) h1");
         if (heading) {
@@ -22,6 +46,16 @@
         }
       });
     });
+
+    const parsed = new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+    document.addEventListener("error", async ({ target }) => {
+      if (target.rel !== "stylesheet") return;
+      const untouched = () => navigator.userActivation?.hasBeenActive === false;
+      if (await reloadForNewBuild(target.getAttribute("href"), untouched)) return;
+      await parsed;
+      if (document.getElementById("notice").hasAttribute("data-error")) return;
+      showNotice("Could not load the dashboard styles. Reload the page to try again.", true);
+    }, true);
 
     document.addEventListener("submit", loadDashboard);
     async function loadDashboard(event) {
@@ -33,10 +67,13 @@
       button.disabled = true;
       try {
         await import("./app.{{script_hash}}.js");
+        try {
+          sessionStorage.removeItem(reloadedKey);
+        } catch {}
       } catch {
-        const notice = document.getElementById("notice");
-        notice.setAttribute("data-error", "");
-        notice.textContent = "Could not load the dashboard. Reload the page to try again.";
+        if (!await reloadForNewBuild("./app.{{script_hash}}.js")) {
+          showNotice("Could not load the dashboard. Reload the page to try again.", true);
+        }
         return;
       } finally {
         button.disabled = false;
