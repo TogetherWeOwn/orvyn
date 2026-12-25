@@ -99,9 +99,9 @@ export class QueueCoordinator {
       const rows = [];
       keys.forEach((key, i) => rows.push(db.prepare("INSERT INTO staging_uploads VALUES (?, ?, ?)")
         .bind(id, key, i === 0 ? multipart.uploadId : null)));
-      finals.forEach(key => rows.push(db.prepare("INSERT INTO final_objects VALUES (?, ?)").bind(id, key)));
+      finals.forEach(key => rows.push(db.prepare("INSERT INTO final_objects (job_id, object_key) VALUES (?, ?)").bind(id, key)));
       rows.push(db.prepare("INSERT INTO staging_uploads VALUES (?, ?, NULL)").bind(neighbor, stagingNeighbors[0]));
-      rows.push(db.prepare("INSERT INTO final_objects VALUES (?, ?)").bind(neighbor, finalNeighbor));
+      rows.push(db.prepare("INSERT INTO final_objects (job_id, object_key) VALUES (?, ?)").bind(neighbor, finalNeighbor));
       await db.batch(rows);
 
       this.failDelete = failDelete;
@@ -109,13 +109,13 @@ export class QueueCoordinator {
       let interrupted = null;
       for (let tick = 0; tick < 16 && !(await audit()).row.finished; tick++) {
         this.tickTrace = { r2: [], d1: [] };
-        try {
-          const response = await this.coordinator.alarm();
-          if (!response.ok || await response.text() !== "ok") throw new Error("queue tick failed");
-        } catch (error) {
-          if (!failDelete || interrupted) throw error;
+        const armed = this.failDelete;
+        const response = await this.coordinator.alarm();
+        if (!response.ok || await response.text() !== "ok") throw new Error("queue tick failed");
+        if (armed && !this.failDelete) {
           interrupted = await audit();
           this.tickTrace.failed = true;
+          await db.prepare("UPDATE jobs SET cleanup_after = 0 WHERE id = ?").bind(id).run();
         }
         ticks.push(this.tickTrace);
         this.tickTrace = null;

@@ -69,11 +69,11 @@ For a failed or partial deployment, use the run summary and Cloudflare's Deploym
 - Roll control back before the PAR2 service: control copies stored ZIP members through the PAR2 service's `/publish` route, so an older PAR2 version under a newer control fails those publications.
 - Deploy the corresponding control and articles versions together, except when you go [back past the lane fix](./03_release.md#going-back-past-the-lane-fix).
 - Across a dictionary checkpoint layout change (4 KiB rows or the version 3 column layout), an active large RAR5 extraction using the newer layout fails its next slice. Retry that job after the rollback.
-- A build from before the stricter PAR2 check (#329) can publish a damaged file that the newer build refuses, also in a job that the newer build had already checked. A job that finishes on the older build keeps that result, and the newer build cannot correct it. Pausing the queue only delays such a job. If you must be able to trust its files, add it again on the newer build.
-- A job that is still running when the newer build returns needs no manual step. If the older build saved a result after the job's downloads, the job starts again: its published files are removed, nested NZBs that were not queued yet are withdrawn, and its files are downloaded again.
+- **Fix forward past the stricter PAR2 check (#329).** No older build can run jobs safely, so do not roll back to one with a queue that runs. See [Going back past the PAR2 check](#going-back-past-the-par2-check).
 - If a migration needs an undo, pause writers and use the rehearsed recovery procedure and the recorded bookmark. Time Travel replaces data written after the bookmark, so reconcile that data before restoring. Recheck the queue, service bindings and API after recovery.
 - `--keep-vars` keeps a variable an older build does not set. To turn `BYOB_READS` or `PUBLISH_COMPOSE` off, set it to `"0"` or `off` in the Wrangler files and release, or roll back to versions that have it off; deleting the line is not enough.
 - Before rolling back to a build that predates migration 0010, record any timed pause and let URL grabs and the jobs they created finish. If work must be recovered after rollback, use the verified pre-deploy D1 bookmark or re-submit any affected source URLs. Reset a lingering manual pause after rollback when it came from a timer.
+- Before rolling back to a build that predates migration 0030, let deferred cleanups finish if you can: wait until `SELECT count(*) FROM jobs WHERE cleanup = 1 AND quota_charged_at IS NOT NULL` returns 0. The older build ignores a deferred download's quota charge until that job's cleanup finishes, so it can start another download at the quota. It then charges the job at that time, even if you reset the quota or a new period began after the first charge. It never counts a download that you deleted from the queue while its cleanup was deferred.
 - Before rolling back to a release that accepts only hour-based bandwidth windows, restore a pre-upgrade settings copy or remove the minute-based windows while the new Worker is active. Keep the additive D1 migration in place.
 
 Cloudflare does not roll a Worker back past a Durable Object migration. Control versions from migration `v3` onward define `PipelineLauncher` and `DownloadLane`, so an earlier control version cannot be restored that way. To return downloads to one file at a time, started from the queue object, deploy the serving control version again with `DOWNLOAD_LANES` set to `1` and `PLACEMENT_HINT` set to an empty string. The Articles Worker's `PLACEMENT_HINT` only places provider objects created later. Code that is older again ships as a new version that still exports both classes.
@@ -83,6 +83,42 @@ Cloudflare does not roll a Worker back past a Durable Object migration. Control 
 1. Set `PLACEMENT_HINT` to an empty string on the serving version.
 2. Wait until `queue_control.previous_coordinator` is `NULL` and `coordinator` is `queue`, about six minutes later. The regional object clears that column itself, after deleting its alarm, so a `NULL` means it has stopped. Its logs show `queue_coordinator_retired`.
 3. Deploy the older version. Older code ignores the added columns.
+
+### Going back past the PAR2 check
+
+A build from before #329 can show a job as `Completed` with a damaged file. The best known case is a file that the post renamed and that needs PAR2 repair. The defect is in the older build itself. It damages such a job there with or without an upgrade before it, and also a job that the newer build had started. So fix a problem forward if you can.
+
+If you must go back, for example to get the dashboard or the API working, let the older build run no job at all. A paused queue does not stop a `Force` job, so do these steps on the newer build first:
+
+1. Stop your apps from adding jobs. Pause every waiting job by itself, also each `Force` job. Do not pause the queue yet, because that can fail the job that runs.
+2. Wait until the job that runs has ended.
+3. Pause the queue without a time limit.
+4. Check that `SELECT count(*) FROM jobs WHERE running = 1 OR cleanup = 1 OR state IN ('active', 'cancelling', 'ingesting')` returns 0.
+5. Roll back. Until the newer build is back, do not resume the queue or a job, do not retry a job, and do not add one.
+6. Deploy the newer build again. Then resume the queue and the jobs.
+
+The database limits the damage if you skip a step, but it does not make the older build safe:
+
+- **It enforces** that the older build fails a job that the newer build was publishing or had started again. It never shows half of the files as `Completed`. Retry the job on the newer build. A retry on the older build of a job that was started again fails once more, and history then says that a newer version started it again.
+- **It does not enforce** that the older build leaves other jobs alone. It runs a job that waits, that you retry or resume, or that has `Force` priority, and it can damage it.
+
+What happens to a job that the older build did run depends on whether history already showed it when the newer build returned:
+
+- **Not in history yet.** The job needs no manual step. It starts again and downloads its files again. The newer build publishes in a folder whose name ends in a number, such as `-1` or `-2`, and the older build never writes to such a folder. The older build's files are removed before history says `Completed`, and nested NZBs that were not queued yet are withdrawn. A job can start again more than once while a deploy is under way. If the older build had already deleted the job's NZB, the job fails and asks you to add the NZB again.
+- **Files that land late.** A write that the older build had already begun can finish after that. It can leave a file in the older build's folder, which has the same name without the number. That folder is never the job's `path`. **Delete history and files** on a `Completed` job removes the file too, if the database still lists it. It does not find a file that lands after the deletion, one of a job that has failed, or one that the older build wrote while it cleaned up the same job. Then delete that folder yourself.
+- **In history.** The job keeps the older build's result and files, and the newer build does not check them. [Check a job that an older build finished](#check-a-job-that-an-older-build-finished) if you need to trust them.
+
+The older build can also publish a job again in its own folder and leave the newer build's copy in the numbered folder. **Delete history and files** removes both. For single files that the newer build finished, the older build reports the folder in `storage` and not the file.
+
+### Check a job that an older build finished
+
+Add the job's NZB again on the newer build and compare the results. You need the original NZB file. Do this for one job at a time:
+
+1. In the settings, above **Media duplicates**, note whether **Reject matching article indexes** and **Reject matching job names** are on. The first one is on by default. While it is on, the NZB is refused with status 409, even after you delete the old job from history.
+2. Turn both off and save. Add the NZB with the same category and post-processing. Then set both back to what they were and save. Do this right away, because any duplicate is accepted while they are off. If **Media duplicates** holds or rejects the job, set that to **Allow** for the same moment.
+3. Wait until history shows the new job as `Completed` or `Failed`. The old job and its files are still there, unchanged.
+4. If the new job is `Completed`, use the files in the folder in its `path`. If it is `Failed`, the newer build could not prove the files, so do not trust the old ones either.
+5. Choose **Delete history and files** on the old job. This removes only files that this job wrote, also those outside the folder in its `path`. Then delete the copies that you or an app made of them, as described in [Read a job only when it is done](#read-a-job-only-when-it-is-done).
 
 ### Composed publication
 
@@ -228,6 +264,14 @@ mv -T "$work/staging/$job" "$work/ready/$job"
 The script compares every byte with the bucket and moves the job into `ready` only if all files match. If it fails, the app sees nothing. Fix the cause and run it again. Do not copy straight into `ready`: the app can import a partial file and delete the old library file for it. Keep `staging` and `ready` on the same filesystem so that the folder appears all at once. Copy from the remote, not from the mount, so that the check reads the bucket itself.
 
 The import takes the working copy, and the finished files stay in the bucket until you delete them.
+
+### Read a job only when it is done
+
+Files appear in the bucket, and on a mount of it, before their job is done. A job can still remove them, for example when it starts again after a deploy or a rollback. Until then they can be damaged, and `copy-job.sh` copies them all the same: it proves that the copy matches the bucket, not that the files are good.
+
+- Wait until history says `Completed`, or for the `download.completed` webhook. Then read only the folder in the job's `path`. Do not use a folder that you found by listing the bucket, because a job that starts again publishes in another folder, and an older build can leave damaged files in a folder that is not the job's `path`.
+- If you copied a job earlier than that, delete the copy from `staging` and `ready`, and from the library if an app imported it. Once history says `Completed`, copy the folder in `path`. Do this even if the folder has the same name.
+- If history says `Failed`, delete the copy and do not make another.
 
 ### Keep other apps' files out of Playerr
 

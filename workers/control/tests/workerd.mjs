@@ -32,6 +32,8 @@ if (shard === "all" || shard === "queue") {
   await import("./rss-skip.mjs");
   const { assertCleanupBatch } = await import("./cleanup-batch.mjs");
   await assertCleanupBatch(process.argv[2]);
+  const { assertCleanupRetry } = await import("./cleanup-retry.mjs");
+  await assertCleanupRetry(process.argv[2]);
   const { assertWebhookTail } = await import("./webhook-tail.mjs");
   await assertWebhookTail(process.argv[2]);
   const { assertStagingFinish } = await import("./staging-finish.mjs");
@@ -1485,7 +1487,7 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://publication-journal-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const claimMode = /^Publish claim (paired|retry|category|rename|cancel|failed|s3|plain)(?: |$)/.exec(jobName)?.[1];
     if (claimMode) {
@@ -1493,16 +1495,16 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://publish-claim-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (sampleResumeName.test(jobName)) {
       const fixture = sampleResumeFixture(this.env, event.payload, jobName);
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const catalogMode = /^Archive catalogs (legacy|static|dynamic|precedence|retry|cancel)(?: |$)/.exec(jobName)?.[1];
     if (catalogMode) {
       const fixture = archiveCatalogFixture(this.env, event.payload, catalogMode);
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     const sfvMode = /^SFV manifests (match|conflict|badcase|retry) /.exec(jobName)?.[1];
     if (sfvMode) {
@@ -1510,25 +1512,25 @@ export class DownloadPipeline extends Pipeline {
         fetch("https://sfv-manifest-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Extracted scopes ")) {
       const fixture = extractedScopesFixture(this.env, (proof) =>
         fetch("https://extracted-scope-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Staged change ")) {
       const fixture = stagedChangeFixture(this.env, event.payload, jobName.split(" ").slice(2), (proof) =>
         fetch("https://staged-change-proof.example.net/" + event.payload, {
           method: "POST", body: JSON.stringify(proof),
         }));
-      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run));
+      return new PipelineRunner().run(event.payload, fixture.env, fast(step, fixture.run), event.instanceId);
     }
     if (jobName.startsWith("Earlier version ")) {
-      const run = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
-      return new PipelineRunner().run(event.payload, this.env, fast(step, run));
+      const { steps, outcome } = earlierVersionFixture(this.env, event, jobName.split(" ")[2]);
+      return await outcome(await new PipelineRunner().run(event.payload, this.env, fast(step, steps), event.instanceId));
     }
     const stagingBucket = jobName === stagingAbortFixture ? withStagingAbortFaults(STAGING, DB, event.payload) : STAGING;
     let nested;
@@ -1788,7 +1790,7 @@ export class DownloadPipeline extends Pipeline {
         return Reflect.get(target, property);
       },
     });
-    return new PipelineRunner().run(event.payload, env, fast(step, run));
+    return new PipelineRunner().run(event.payload, env, fast(step, run), event.instanceId);
   }
 }
 `;
@@ -2056,7 +2058,7 @@ async function assertRawBatch(bucket, batchSize) {
   const fromBatch = ([id]) => id.startsWith(`<download-raw-${batchSize}-`);
   assert.deepEqual(statCalls.filter(fromBatch), expectedCalls);
   assert.deepEqual(calls.filter(fromBatch), expectedCalls);
-  const published = await bucket.get(`tv/${name}-${raw}/${rawName}`);
+  const published = await bucket.get(`tv/${name}-${raw}-1/${rawName}`);
   const digest = (data) => createHash("sha256").update(data).digest("hex");
   const sha256 = digest(Buffer.from(await published.arrayBuffer()));
   assert.equal(sha256, digest(Buffer.concat(rawParts)));
@@ -2077,7 +2079,7 @@ async function assertRawDecode(bucket, settings) {
     const failed = await finished(id);
     assert.equal(failed.status, "Failed");
     if (!rawYencFaults.has(fault)) assert.match(failed.fail_message, /provider errors prevented confirming/);
-    assert.deepEqual((await bucket.list({ prefix: `tv/Raw body ${fault}-${id}/` })).objects, []);
+    assert.deepEqual((await bucket.list({ prefix: `tv/Raw body ${fault}-${id}` })).objects, []);
     faults[fault] = failed.fail_message;
   }
   for (const fault of rawYencFaults.keys()) {
@@ -2377,7 +2379,7 @@ async function checkProviderTiers(bucket, settings) {
     assert.equal(result.status, "Completed", result.fail_message);
     const actualCalls = calls.filter(([id]) => id.startsWith(`<${prefix}-`));
     assert.deepEqual(actualCalls.sort(), expectedCalls.sort());
-    const output = await bucket.get(`tv/${name}-${job}/${prefix}.bin`);
+    const output = await bucket.get(`tv/${name}-${job}-1/${prefix}.bin`);
     const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
     assert.equal(hash(Buffer.from(await output.arrayBuffer())), hash(body));
     await arr("history", { name: "delete", value: job, del_files: 1 });
@@ -2473,7 +2475,7 @@ async function clientSmoke(bucket) {
     assert.equal(job.status, "Completed", job.fail_message);
     assert.deepEqual(await queue(), []);
     assert.equal(job.category, "tv");
-    const folder = `${directory}/${name}-${id}`;
+    const folder = `${directory}/${name}-${id}-1`;
     const [file, expected] = parts.get(`<${article}>`);
     assert.equal(job.path, `${config.misc.complete_dir}/${folder}`);
     assert.equal(job.storage, `${job.path}/${file}`);
@@ -2513,7 +2515,7 @@ async function clientSmoke(bucket) {
     assert.equal(raw.nzo_ids.length, 1);
     const pair = await until(() => history(path, raw.nzo_ids[0]));
     assert.equal(pair.status, "Completed", pair.fail_message);
-    assert.equal(pair.storage, `${config.misc.complete_dir}/${directory}/Pair-${article}-${pair.nzo_id}`);
+    assert.equal(pair.storage, `${config.misc.complete_dir}/${directory}/Pair-${article}-${pair.nzo_id}-1`);
     assert.equal(pair.path, pair.storage);
     const prefix = pair.storage.slice(config.misc.complete_dir.length + 1) + "/";
     assert.deepEqual((await bucket.list({ prefix })).objects.map(o => o.key.slice(prefix.length)).sort(),
@@ -4503,14 +4505,14 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const history = (await arr("history", { start: 0, limit: 20, category: "tv" })).history.slots;
   assert.deepEqual(history.find((slot) => slot.nzo_id === job), result);
   assert.equal(result.status, "Completed", result.fail_message);
-  assert.equal(result.storage, `/media/incoming/tv/Reconstruction-${job}`);
+  assert.equal(result.storage, `/media/incoming/tv/Reconstruction-${job}-1`);
   assert.equal(result.category, "tv");
   assert.equal(result.nzb_name, "Reconstruction.nzb");
   assert.equal(result.fail_message, "");
   assert.equal(result.script_line, "");
   assert.equal(result.action_line, "Completed");
   assert.ok(result.stage_log[0].actions.length > 0);
-  const prefix = `tv/Reconstruction-${job}/`;
+  const prefix = `tv/Reconstruction-${job}-1/`;
   assert.equal(await (await bucket.get(`${prefix}alpha.bin`)).text(), "12345678abcdefghZ");
   assert.equal(await (await bucket.get(`${prefix}beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await bucket.list({ prefix: `${prefix}encrypted/` })).objects.length, 1);
@@ -4539,7 +4541,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(processingResult.fail_message, "Post-processing cancelled");
   assert.equal(processingResult.storage, "");
   assert.ok(await bucket.head(`_indexes/${processingCancel}.nzb`));
-  assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Cancel post-processing-${processingCancel}` })).objects.length, 0);
   await arr("history", { name: "delete", value: processingCancel });
   await until(async () => (await bucket.head(`_indexes/${processingCancel}.nzb`)) === null);
   await until(async () => (await staging.list()).objects.length === 0);
@@ -4570,12 +4572,12 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const external = await api("/api?mode=addurl&name=https%3A%2F%2Findex.example.net%2Fplain.nzb");
   assert.equal((await finished(external.nzo_ids[0])).status, "Completed");
-  assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}/plain.txt`), empty);
+  assert.deepEqual(final.get(`/fixture-bucket/default/plain-${external.nzo_ids[0]}-1/plain.txt`), empty);
   assert.equal(await (await bucket.get(`_indexes/${external.nzo_ids[0]}.nzb`)).text(), index(["plain"]));
   assert.deepEqual((await staging.list()).objects, []);
 
   const externalId = external.nzo_ids[0];
-  const externalRoot = `default/plain-${externalId}`;
+  const externalRoot = `default/plain-${externalId}-1`;
   const extraKeys = Array.from({ length: 25 }, (_, i) => `${externalRoot}/${i.toString().padStart(2, "0")}.txt`);
   const originalPaths = [...extraKeys, `${externalRoot}/plain.txt`].map((path) => `/fixture-bucket/${path}`);
   const [failPath, absentPath] = originalPaths;
@@ -4677,7 +4679,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
   const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
-  const repairRoot = `tv/Repair only-${repairOnly}`;
+  const repairRoot = `tv/Repair only-${repairOnly}-1`;
   assert.equal(await (await bucket.get(`${repairRoot}/beta.bin`)).text(), "ABCDEFGHijk");
   assert.equal((await api(`/api/jobs?history_nzo_ids=${repairOnly}`)).history[0].can_remove_output, 1);
   await bucket.put(`${repairRoot}/unmanaged.txt`, "neighbor");
@@ -4694,7 +4696,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const copyJob = await add("Corrupt copy", ["corrupt-copy", "swap-par2", "swap-recovery"], 0, "", { pp: "1" });
   const copyResult = await finished(copyJob);
   assert.equal(copyResult.status, "Completed", copyResult.fail_message);
-  const copyRoot = `tv/Corrupt copy-${copyJob}`;
+  const copyRoot = `tv/Corrupt copy-${copyJob}-1`;
   assert.deepEqual(Buffer.from(await (await bucket.get(`${copyRoot}/film.bin`)).arrayBuffer()), film);
   assert.deepEqual((await bucket.list({ prefix: `${copyRoot}/` })).objects.map(({ key }) => key),
     [`${copyRoot}/film.bin`]);
@@ -4706,7 +4708,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     { pp: "1" });
   const sharedResult = await finished(sharedJob);
   assert.equal(sharedResult.status, "Completed", sharedResult.fail_message);
-  const sharedRoot = `tv/Shared PAR2 bytes-${sharedJob}`;
+  const sharedRoot = `tv/Shared PAR2 bytes-${sharedJob}-1`;
   assert.deepEqual((await bucket.list({ prefix: `${sharedRoot}/` })).objects.map(({ key }) => key).sort(),
     [`${sharedRoot}/a.bin`, `${sharedRoot}/b.bin`, `${sharedRoot}/c6.bin`]);
   for (const name of ["a.bin", "b.bin", "c6.bin"]) {
@@ -4715,7 +4717,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const aliasJob = await add("Aliased PAR2 candidates", queueAliasIds, 0, "", { pp: "1" });
   const aliasResult = await finished(aliasJob);
   assert.equal(aliasResult.status, "Completed", aliasResult.fail_message);
-  const aliasRoot = `tv/Aliased PAR2 candidates-${aliasJob}`;
+  const aliasRoot = `tv/Aliased PAR2 candidates-${aliasJob}-1`;
   for (const [name, body] of [["a2.bin", aliasX], ["b2.bin", aliasX], ["c2.bin", aliasY], ["obfuscated.bin", aliasY]]) {
     assert.deepEqual(Buffer.from(await (await bucket.get(`${aliasRoot}/${name}`)).arrayBuffer()), body, name);
   }
@@ -4790,7 +4792,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(articleFailures, 2);
   assert.deepEqual(calls.filter(([id]) => id === "<retry-first>").map(([, server]) => server), [1]);
   assert.deepEqual(calls.filter(([id]) => id === "<retry-second>").map(([, server]) => server), [1, 1, 0]);
-  assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}/retry-parts.bin`)).text(), "abcdef");
+  assert.equal(await (await bucket.get(`default/Retry articles-${retriedPart}-1/retry-parts.bin`)).text(), "abcdef");
 
   settings.output.download_all_parity = true;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
@@ -4944,8 +4946,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     password: "fixture-pass", cat: "tv", priority: "-100", pp: "2",
   })).nzo_ids[0];
   assert.equal((await finished(secured)).status, "Completed");
-  assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}/encrypted/` })).objects.length, 1);
-  assert.ok(await bucket.head(`tv/Remote secured archive-${secured}/encrypted.zip`));
+  assert.equal((await bucket.list({ prefix: `tv/Remote secured archive-${secured}-1/encrypted/` })).objects.length, 1);
+  assert.ok(await bucket.head(`tv/Remote secured archive-${secured}-1/encrypted.zip`));
   const multipart = await api("/api?mode=addfile&name=Multipart.nzb", { method: "POST", body: largeIndex() });
   const multipartId = multipart.nzo_ids[0];
   const finishedMultipart = await finished(multipartId);
@@ -4954,7 +4956,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.deepEqual(calls.map(([id]) => id).filter((id) => firstPart.includes(id)).sort(), firstPart.sort(),
     "a retry must skip every article in the first part, including the split article");
   assert.equal(simulatedFailures, 2, "the fixture must exhaust the in-step retries");
-  const keyName = `default/Multipart-${multipartId}/large.bin`;
+  const keyName = `default/Multipart-${multipartId}-1/large.bin`;
   assert.equal((await bucket.head(keyName)).size, largeBytes);
   const end = await bucket.get(keyName, { range: { offset: largeBytes - 7, length: 7 } });
   assert.equal(await end.text(), "aaaaaaa");
@@ -4970,7 +4972,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     const result = await finished(id);
     assert.equal(result.status, status, result.fail_message);
     assert.equal(calls.filter(([article]) => article === `<${name}-0>`).length, reads);
-    const object = await bucket.head(`default/${name}-${id}/large.bin`);
+    const object = await bucket.head(`default/${name}-${id}-1/large.bin`);
     assert.equal(object?.size, status === "Completed" ? multipartSize(name) : undefined);
   }
   await installStagingAbortFaults(db);
@@ -4979,7 +4981,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   });
   const abortResult = await finished(abortJob);
   assert.equal(abortResult.status, "Completed", abortResult.fail_message);
-  assert.equal((await bucket.head(`default/${stagingAbortFixture}-${abortJob}/large.bin`)).size, largeBytes);
+  assert.equal((await bucket.head(`default/${stagingAbortFixture}-${abortJob}-1/large.bin`)).size, largeBytes);
   const jobRef = `j-${createHash("sha256").update(abortJob).update("\0job").digest("hex").slice(0, 20)}`;
   await until(() => observations.some((line) => line.includes(`job_ref: '${jobRef}'`) && line.includes("staging_multipart_abort_failed")));
   const jobEvents = observations.filter((line) => line.includes(`job_ref: '${jobRef}'`));
@@ -5021,13 +5023,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     await until(() => releaseRarVolume);
     const marker = await until(() => staging.get(`_staging/${direct}-direct0/unpacked/large/marker.txt`));
     assert.equal(await marker.text(), "first entry ready\n");
-    assert.equal((await bucket.list({ prefix: `tv/Direct RAR-${direct}/` })).objects.length, 0);
+    assert.equal((await bucket.list({ prefix: `tv/Direct RAR-${direct}` })).objects.length, 0);
   } finally {
     releaseRarVolume?.();
   }
   const directResult = await finished(direct);
   assert.equal(directResult.status, "Completed", directResult.fail_message);
-  await assertPayload(bucket, `tv/Direct RAR-${direct}/large/payload.bin`);
+  await assertPayload(bucket, `tv/Direct RAR-${direct}-1/large/payload.bin`);
   const directAudit = await api(`/api/audit/${direct}`);
   assert.ok(directAudit.some((event) => event.phase === "Direct Unpack"));
   assert.ok(directAudit.every((event) => event.phase !== "Extracting archives"));
@@ -5035,7 +5037,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const repaired = await add("Repaired RAR", ["rar-repair-first", "rar-damaged", "rar-parity", "rar-recovery"], 0);
   const repairedResult = await finished(repaired);
   assert.equal(repairedResult.status, "Completed", repairedResult.fail_message);
-  await assertPayload(bucket, `tv/Repaired RAR-${repaired}/large/payload.bin`);
+  await assertPayload(bucket, `tv/Repaired RAR-${repaired}-1/large/payload.bin`);
   const repairedAudit = await api(`/api/audit/${repaired}`);
   assert.ok(repairedAudit.some((event) => event.phase === "Direct Unpack"));
   assert.ok(repairedAudit.some((event) => event.phase === "Extracting archives"));
@@ -5044,7 +5046,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const mixed = await add("Paged RAR literals", ["rar-literals"], 0);
   const mixedResult = await finished(mixed);
   assert.equal(mixedResult.status, "Completed", mixedResult.fail_message);
-  const mixedObject = await bucket.get(`tv/Paged RAR literals-${mixed}/mixed/mixed.bin`);
+  const mixedObject = await bucket.get(`tv/Paged RAR literals-${mixed}-1/mixed/mixed.bin`);
   assert.equal(mixedObject.size, 75_497_472);
   const mixedDigest = createHash("sha256");
   for await (const chunk of mixedObject.body) mixedDigest.update(chunk);
@@ -5058,7 +5060,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const resumed = await add("Resumed RAR", ["rar-resume"], 0);
   const resumedResult = await finished(resumed);
   assert.equal(resumedResult.status, "Completed", resumedResult.fail_message);
-  const resumedObject = await bucket.get(`tv/Resumed RAR-${resumed}/resume/payload.bin`);
+  const resumedObject = await bucket.get(`tv/Resumed RAR-${resumed}-1/resume/payload.bin`);
   assert.equal(resumedObject.size, 272 * 1024 ** 2);
   const resumedDigest = createHash("sha256");
   for await (const chunk of resumedObject.body) resumedDigest.update(chunk);
@@ -5071,7 +5073,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const seven = await add("Large dictionary", ["dictionary-7z"], 0);
   const sevenResult = await finished(seven);
   assert.equal(sevenResult.status, "Completed", sevenResult.fail_message);
-  await assertPayload(bucket, `tv/Large dictionary-${seven}/history/payload.bin`);
+  await assertPayload(bucket, `tv/Large dictionary-${seven}-1/history/payload.bin`);
 
   console.log("Direct Unpack, repaired volumes and large dictionaries passed");
   const allDay = { days: [0, 1, 2, 3, 4, 5, 6], start_hour: 0, end_hour: 24 };
@@ -5120,7 +5122,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const liveStatus = (await api("/api?mode=status")).status;
   assert.ok(Number(liveStatus.kbpersec) > 0);
   assert.equal(Number(liveStatus.speedlimit_abs), 128);
-  assert.equal((await finished(throttle)).storage, `/media/incoming/tv/Scheduled-${throttle}`);
+  assert.equal((await finished(throttle)).storage, `/media/incoming/tv/Scheduled-${throttle}-1`);
   assert.ok(throttleTimes[1] - throttleTimes[0] >= 2_800, "pace article waves at the scheduled cap");
   assert.ok((await api(`/api/audit/${throttle}`)).every((event) => event.phase !== "Verifying and repairing"));
   settings.bandwidth_schedules = [];
@@ -5246,7 +5248,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     .find((job) => job.name === "sized"));
   assert.equal(sized.status, "Completed", sized.fail_message);
   assert.equal(sized.bytes, parts.get("<feed-sized>")[1].length);
-  assert.equal(feed.path, `/media/incoming/media/films/feed-${feed.nzo_id}`);
+  assert.equal(feed.path, `/media/incoming/media/films/feed-${feed.nzo_id}-1`);
   assert.equal(feed.storage, `${feed.path}/feed.txt`);
   assert.equal(feed.size, `${feed.bytes} B`);
   assert.equal(feed.script, "None");
@@ -5263,7 +5265,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   assert.equal(feedEvent.event, "download.completed");
   assert.equal(feedEvent.name, "feed");
   assert.equal(feedEvent.category, "movies");
-  assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}`);
+  assert.equal(feedEvent.output_prefix, `media/films/feed-${feed.nzo_id}-1`);
   assert.equal(feedEvent.output, feed.path);
   assert.equal(feedEvent.bytes, feed.bytes);
   assert.ok(feedEvent.duration_ms >= 0);
@@ -5495,8 +5497,13 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     return indexes.every((index) => index === null);
   });
 
+  // A finished job whose sealed settings cannot be read must not hold back the jobs behind it.
+  const unreadable = `job-${randomBytes(16).toString("base64url")}`;
+  await db.prepare("INSERT INTO jobs (id, name, category, priority, bytes, state, phase, hidden, cleanup, snapshot) VALUES (?, 'Unreadable settings', 'movies', 0, 1, 'failed', 'Failed', 1, 1, 'unreadable')")
+    .bind(unreadable).run();
   const retry = await add("Retry", ["retry"], 0, "", { pp: "0" });
   const failed = await finished(retry);
+  assert.equal(await db.prepare("SELECT cleanup FROM jobs WHERE id = ?").bind(unreadable).first("cleanup"), 0);
   assert.equal(failed.status, "Failed");
   assert.match(failed.fail_message, /missing or damaged/);
   assert.deepEqual((await staging.list()).objects, []);
@@ -5602,7 +5609,7 @@ async function archiveCatalogSmoke(db, bucket, staging, settings) {
     });
     const name = `Archive catalogs ${mode} ${sample}`;
     const id = await add(name, members.map(({ article }) => article), 0, "", { pp: "3" });
-    const root = `tv/${name}-${id}/`;
+    const root = `tv/${name}-${id}-1/`;
     if (mode === "cancel") {
       try {
         await until(() => catalogCancel.waiting === 2);
@@ -5704,7 +5711,7 @@ async function signatureSmoke(bucket, settings) {
     const id = await add(name, [article], 0, "", { pp: "3" });
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}-1/`;
     const objects = (await bucket.list({ prefix })).objects;
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
       key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
@@ -5774,7 +5781,7 @@ async function sfvManifestSmoke(bucket, staging, settings) {
     });
     const id = await add(name, ids.reverse(), 0, "", { pp: "1" });
     const result = await finished(id);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}-1/`;
     const objects = (await bucket.list({ prefix })).objects;
     const attempts = sfvManifestReads.get(id);
     if (mode === "conflict" || mode === "badcase") {
@@ -5827,7 +5834,7 @@ async function parityNameSmoke(bucket, staging, settings) {
     lastJob = id;
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}-1/`;
     const { objects } = await bucket.list({ prefix });
     const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
       key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
@@ -5945,7 +5952,7 @@ async function parityNameSmoke(bucket, staging, settings) {
     const result = await finished(id);
     assert.equal(result.status, "Failed", name);
     assert.match(result.fail_message, /without usable recovery data/, name);
-    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects, [], name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, [], name);
   }
   settings.output.download_all_parity = true;
   await save();
@@ -5981,7 +5988,7 @@ async function parityNameSmoke(bucket, staging, settings) {
     const result = await finished(id);
     assert.equal(result.status, "Failed", name);
     assert.match(result.fail_message, /password/, name);
-    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects, [], name);
+    assert.deepEqual((await bucket.list({ prefix: `tv/${name}-${id}` })).objects, [], name);
   }
   Object.assign(settings, { passwords, reject_duplicates });
   const archiveAliasIds = queueAliasIds.map((article) => {
@@ -6017,7 +6024,7 @@ async function stagedChangeSmoke(bucket, staging, settings) {
     const id = await add(name, ["corrupt-copy", "swap-par2", "swap-recovery", "shared-a", "shared-a-par2",
       ...others.slice(0, extra).map((_, index) => `staged-other-${index}`)], 0, "", { pp: "1" });
     const result = await finished(id);
-    const prefix = `tv/${name}-${id}/`;
+    const prefix = `tv/${name}-${id}-1/`;
     const { objects } = await bucket.list({ prefix });
     const attempts = stagedChangeReads.get(id);
     const step = extra ? "publish standalone files" : "prepare and publish standalone files";
@@ -6053,12 +6060,32 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
   const damaged = ["corrupt-copy", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-damaged-other"];
   const encrypted = parts.get("<parity-encrypted>");
   const verdicts = {};
+  for (const name of ["first", "second", "par2"]) {
+    for (const copy of ["earlier", "cleaned", "cleared"]) parts.set(`<${copy}-${name}>`, parts.get(`<early-${name}>`));
+  }
+  articleGates.set("<earlier-second>", () => until(async () =>
+    (await bucket.list({ prefix: "tv/Earlier version early" })).objects.some(({ key }) => key.endsWith("/first/first.txt"))));
   settings.passwords = [];
-  settings.output.password_action = "keep_archive";
-  await save();
   for (const [mode, articles, attempt, expected, pp = "1"] of [
     ["good", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
     ["published", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["recorded", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["returned", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["late", ["parity-film", "swap-par2"], 2, [["film.bin", film]]],
+    ["denied", ["parity-film", "swap-par2"], 2, [["film.bin", film]]],
+    ["beside", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["replaced", ["parity-film", "swap-par2"], 1, [["film.bin", film]]],
+    ["extra", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
+    ["early", ["earlier-par2", "earlier-first", "earlier-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
+    ["cleaned", ["parity-film", "swap-par2"], 0, [["film.bin", film]]],
+    ["cleaned", ["cleaned-par2", "cleaned-first", "cleaned-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
+    ["cleared", ["cleared-par2", "cleared-first", "cleared-second"], 0, [
+      ["first/first.txt", Buffer.from("published early")], ["second/second.txt", Buffer.from("published after verification")],
+    ], "3"],
     ["refused", damaged, 1, []],
     ["digest", ["parity-film", "swap-par2", "swap-recovery"], 0, [["film.bin", film]]],
     ["planned", ["parity-film", "swap-par2"], 0, []],
@@ -6066,18 +6093,58 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "2"],
     ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "3"],
   ]) {
+    const early = mode === "early";
+    Object.assign(settings.output, { direct_unpack: early || mode === "cleaned", password_action: early ? "fail" : "keep_archive" });
+    await save();
     const name = `Earlier version ${mode} ${pp} ${expected.length}`;
     const id = await add(name, articles, 0, "", { pp });
+    if (mode === "beside") {
+      assert.equal((await finished(id)).status, "Failed", name);
+      await arr("retry", { value: id }, { method: "POST" });
+    }
     const result = await finished(id);
-    const prefix = `tv/${name}-${id}/`;
-    const actual = await Promise.all((await bucket.list({ prefix })).objects.map(async ({ key }) => [
-      key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
+    const prefix = `tv/${name}-${id}`;
+    const left = async () => (await bucket.list({ prefix })).objects.map(({ key }) => key);
+    const folder = `${result.path.replace("/media/incoming/", "")}/`;
+    const published = (await left()).filter((key) => key.startsWith(folder));
+    const actual = await Promise.all(published.map(async (key) => [
+      key.slice(folder.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()).toString("base64"),
     ]));
     assert.deepEqual(actual, expected.map(([path, body]) => [path, body.toString("base64")]), name);
     assert.equal(result.status, expected.length ? "Completed" : "Failed", result.fail_message);
+    // Withdrawing the early files also moves the job to its next folder.
+    if (expected.length) assert.equal(folder, `${prefix}-${attempt + (early ? 2 : 1)}/`, name);
+    if (expected.length === 1) assert.equal(result.storage, `${result.path}/${expected[0][0]}`, name);
+    const landed = { early: ["first/first.txt"], extra: ["film.bin", "stale.bin"], returned: ["film.bin", "stale.bin"] };
+    const late = (landed[mode] ?? []).map((file) => `${prefix}/${file}`);
+    assert.deepEqual((await left()).filter((key) => !published.includes(key)), late, name);
     assert.equal(await db.prepare("SELECT attempt FROM jobs WHERE id = ?").bind(id).first("attempt"), attempt, name);
     assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, [], name);
     verdicts[name] = result.status;
+    if (late.length) { // deleting the job with its files also deletes the late ones, and no other file
+      const other = `${prefix} other/film.bin`;
+      await bucket.put(other, "another job");
+      await arr("history", { name: "delete", value: id, del_files: 1 });
+      await until(async () => (await left()).length === 1);
+      assert.deepEqual(await left(), [other], name);
+      await bucket.delete(other);
+    }
+    if (mode === "late") { // the earlier version's last statement ends a job, also one that waits to start again
+      await assert.rejects(db.batch([
+        db.prepare("UPDATE jobs SET state = 'queued', cleanup = 1, finished = NULL WHERE id = ?").bind(id),
+        db.prepare("UPDATE jobs SET running = 0, cleanup = 0, finished = unixepoch() WHERE id = ? AND cleanup = 1").bind(id),
+      ]), /started again/);
+    }
+    // The same result, but its version had also deleted the NZB. It had put off a failed cleanup, or not.
+    for (const running of mode === "recorded" ? [1, 0] : []) {
+      await db.prepare(`UPDATE jobs SET state = 'completed', output = ?, attempt = 0, running = ?, cleanup = 1,
+        ended_attempt = NULL, finished = NULL WHERE id = ?`).bind(result.path, running, id).run();
+      await api("/api?mode=resume");
+      const { status, fail_message } = await finished(id);
+      assert.equal(status, "Failed", `${name} ${running}`);
+      assert.match(fail_message, /Add the NZB again/);
+      assert.deepEqual(await left(), [], name);
+    }
   }
   parts.set("<earlier-child-1>", ["one.txt", Buffer.from("first nested file")]);
   parts.set("<earlier-child-2>", ["two.txt", Buffer.from("second nested file")]);
@@ -6132,7 +6199,7 @@ async function publicationJournalSmoke(db, bucket, staging, settings) {
     const name = `Publication journal ${mode}`;
     const ids = Object.keys(expected).map((_, index) => `publication-journal-${mode}-${index}`);
     const id = await add(name, ids, 0, "", { pp: "3" });
-    const root = `tv/${name}-${id}/`;
+    const root = `tv/${name}-${id}-1/`;
     if (mode === "cancel") {
       await until(() => publicationJournalProofs.get(id)?.some(({ waiting }) => waiting));
       await arr("cancel_pp", { value: id }, { method: "POST" });
@@ -6215,7 +6282,7 @@ async function extractedScopeSmoke(bucket, staging, settings) {
   const id = await add(name, ["extracted-scopes"], 0, "", { pp: "3" });
   const result = await finished(id);
   assert.equal(result.status, "Completed", result.fail_message);
-  const prefix = `tv/${name}-${id}/`;
+  const prefix = `tv/${name}-${id}-1/`;
   const { objects } = await bucket.list({ prefix });
   const actual = Object.fromEntries(await Promise.all(objects.map(async ({ key }) => [
     key.slice(prefix.length), digest(Buffer.from(await (await bucket.get(key)).arrayBuffer())),
@@ -6273,8 +6340,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(destinationResult.status, "Completed", destinationResult.fail_message);
   assert.ok(destinationResult.stage_log.some(({ name }) => name === "Publishing"));
   assert.ok(destinationResult.stage_log.every(({ name }) => name !== "Extracting archives" && name !== "Direct Unpack"));
-  assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}/direct/message.txt`)).text(), empty.toString());
-  assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}/direct/zero.txt`)).size, 0);
+  assert.equal(await (await bucket.get(`tv/Archive to destination-${directDestination}-1/direct/message.txt`)).text(), empty.toString());
+  assert.equal((await bucket.head(`tv/Archive to destination-${directDestination}-1/direct/zero.txt`)).size, 0);
   assert.equal((await staging.list({ prefix: `_staging/${directDestination}-` })).objects.length, 0);
   assert.ok(par2Requests.slice(publishStart).includes("/publish"), "stored ZIP members are copied part by part");
   assert.deepEqual(composeCalls, []);
@@ -6325,7 +6392,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const composedResult = await finished(composed);
   assert.equal(spannedFailures, 2, "the composed archive's download resumed after a failure");
   assert.equal(composedResult.status, "Completed", composedResult.fail_message);
-  const composedRoot = `tv/Composed archive-${composed}/spanned/spanned.bin`;
+  const composedRoot = `tv/Composed archive-${composed}-1/spanned/spanned.bin`;
   assert.ok(Buffer.from(await (await bucket.get(composedRoot)).arrayBuffer()).equals(spannedMember));
   assert.equal(await (await bucket.get(composedRoot.replace(/spanned\.bin$/, "after.txt"))).text(), empty.toString());
   const composedCalls = composeCalls.slice(composeStart);
@@ -6355,7 +6422,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await until(() => composeProbeErrors.some((message) => message.includes(`STAGING for ${failedDeletes[0]}`)));
   assert.ok(!composeCalls.slice(cleanupComposeStart).includes("create"));
   assert.ok(par2Requests.slice(cleanupPar2Start).includes("/publish"));
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Probe cleanup failed-${cleanupFailed}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   await staging.delete(failedDeletes[0]);
   composeAvailable = false;
@@ -6368,7 +6435,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(composeCalls.slice(refusedStart).includes("create"), "composition is tried first");
   assert.ok(!composeCalls.slice(refusedStart).includes("copy"));
   assert.ok(par2Requests.slice(refusedPar2).includes("/publish"));
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Refused composition-${refused}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   composeCopyStatus = 429;
   const throttledStart = composeCalls.length;
@@ -6383,7 +6450,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(!throttledCalls.includes("complete"));
   assert.ok(par2Requests.slice(throttledPar2).includes("/publish"));
   assert.equal(composeUploads.size, 0);
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Throttled composition-${throttled}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   composeRewriteSource = true;
   const rewrittenStart = composeCalls.length;
@@ -6397,7 +6464,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(!rewrittenCalls.includes("complete"), "nothing is completed from a rewritten volume");
   assert.ok(par2Requests.slice(rewrittenPar2).includes("/publish"));
   assert.equal(composeUploads.size, 0);
-  assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}/spanned/spanned.bin`)).arrayBuffer())
+  assert.ok(Buffer.from(await (await bucket.get(`tv/Rewritten composition-${rewritten}-1/spanned/spanned.bin`)).arrayBuffer())
     .equals(spannedMember));
   const padding = randomBytes(6 * 1024 * 1024);
   const batchIndex = (stem, names) => {
@@ -6420,7 +6487,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(oneRefusedResult.status, "Completed", oneRefusedResult.fail_message);
   assert.equal(composeCalls.slice(oneRefusedStart).filter((call) => call === "complete").length, 3);
   assert.ok(par2Requests.slice(oneRefusedPar2).includes("/publish"));
-  const oneRefusedRoot = `tv/Partly refused composition-${oneRefused}/`;
+  const oneRefusedRoot = `tv/Partly refused composition-${oneRefused}-1/`;
   const oneRefusedKeys = (await bucket.list({ prefix: oneRefusedRoot })).objects.map(({ key }) => key).sort();
   assert.deepEqual(oneRefusedKeys.map((key) => key.split("/").pop()),
     ["first.txt", "padding.bin", "second.txt", "third.txt"]);
@@ -6451,7 +6518,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       return 500;
     }
     if (!uploadId || !objectKey.endsWith("/pending.txt")) return null;
-    pendingJournaled.push(await db.prepare("SELECT upload_id FROM final_uploads WHERE object_key = ?")
+    pendingJournaled.push(await db.prepare("SELECT upload_id FROM folder_objects WHERE object_key = ?")
       .bind(objectKey).first("upload_id"));
     return 500;
   };
@@ -6466,7 +6533,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(pendingJournaled[0], pendingId, "the delayed upload ID reached the journal");
   await assert.rejects(bucket.resumeMultipartUpload(pendingKey, pendingId).uploadPart(1, "late"), /NoSuchUpload|does not exist/i,
     "cleanup closed the delayed upload");
-  assert.deepEqual((await bucket.list({ prefix: `tv/Batch failure with a pending upload-${batchFailed}/` })).objects, []);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Batch failure with a pending upload-${batchFailed}` })).objects, []);
   assert.equal(await db.prepare("SELECT count(*) AS total FROM final_objects WHERE job_id = ?").bind(batchFailed).first("total"), 0);
   const damagedDirect = storedZip([["message.txt", empty]]);
   damagedDirect[30 + "message.txt".length] ^= 1;
@@ -6475,7 +6542,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const damagedResult = await finished(damagedDestination);
   assert.equal(damagedResult.status, "Failed");
   assert.match(damagedResult.fail_message, /checksum/i);
-  assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Damaged archive to destination-${damagedDestination}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damagedDestination}-` })).objects.length, 0);
   const earlyStart = earlyReads.length;
   const early = await add("Early publication", ["early-truncated-par2", "early-par2", "early-first", "early-second"],
@@ -6485,17 +6552,17 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       earlyArchive.promise,
       setTimeout(20_000, undefined, { ref: false }).then(() => { throw new Error("Second archive was not requested"); }),
     ]);
-    const first = await until(() => bucket.get(`tv/Early publication-${early}/first/first.txt`));
+    const first = await until(() => bucket.get(`tv/Early publication-${early}-1/first/first.txt`));
     assert.equal(await first.text(), "published early");
   } finally {
     nextArchive.resolve();
   }
   const earlyResult = await finished(early);
   assert.equal(earlyResult.status, "Completed", earlyResult.fail_message);
-  assert.equal(await (await bucket.get(`tv/Early publication-${early}/second/second.txt`)).text(),
+  assert.equal(await (await bucket.get(`tv/Early publication-${early}-1/second/second.txt`)).text(),
     "published after verification");
-  assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}/` })).objects.map(({ key }) => key).sort(),
-    [`tv/Early publication-${early}/first/first.txt`, `tv/Early publication-${early}/second/second.txt`]);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Early publication-${early}-1/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Early publication-${early}-1/first/first.txt`, `tv/Early publication-${early}-1/second/second.txt`]);
   assert.equal((await staging.list({ prefix: `_staging/${early}-` })).objects.length, 0);
   const indexKeys = [`_staging/${early}-d0/file`, `_staging/${early}-d1/file`];
   const indexReads = earlyReads.slice(earlyStart).map(({ reads }) => reads.filter((key) => indexKeys.includes(key)));
@@ -6507,7 +6574,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const earlyDelivery = await until(() => notifications.find(([delivery]) => delivery === `${early}-finished`));
   const earlyEvent = assertSigned(earlyDelivery, signingSecret);
   assert.equal(earlyEvent.event, "download.completed");
-  assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}`);
+  assert.equal(earlyEvent.output_prefix, `tv/Early publication-${early}-1`);
   assert.equal(earlyEvent.output, earlyResult.storage);
 
   const uncovered = await add("Early uncovered archive", ["early-partial-par2", "early-first", "early-second"],
@@ -6515,7 +6582,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const uncoveredResult = await finished(uncovered);
   assert.equal(uncoveredResult.status, "Completed", uncoveredResult.fail_message);
   for (const [prefix, body] of [["first", "published early"], ["second", "published after verification"]]) {
-    assert.equal(await (await bucket.get(`tv/Early uncovered archive-${uncovered}/${prefix}/${prefix}.txt`)).text(), body);
+    assert.equal(await (await bucket.get(`tv/Early uncovered archive-${uncovered}-1/${prefix}/${prefix}.txt`)).text(), body);
   }
   assert.equal((await staging.list({ prefix: `_staging/${uncovered}-` })).objects.length, 0);
   const damaged = await add("Early damaged archive", ["early-par2", "early-first", "early-damaged"],
@@ -6525,7 +6592,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.match(earlyDamagedResult.fail_message, /PAR2|recovery/i);
   assert.ok(!earlyReads.some(({ reads }) => reads.includes(`_staging/${damaged}-d2/file`)),
     "the damaged archive is never published early");
-  assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Early damaged archive-${damaged}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${damaged}-` })).objects.length, 0);
   const earlyAmbiguous = await add("Early ambiguous volume", ["early-pack-par2", "early-pack", "early-pack-alias"], 0, "",
     { pp: "3" });
@@ -6535,7 +6602,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Publishing"), "pack.zip was published early");
   assert.ok(earlyAmbiguousResult.stage_log.some(({ name }) => name === "Withdrawing early output"),
     JSON.stringify(earlyAmbiguousResult.stage_log));
-  assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Early ambiguous volume-${earlyAmbiguous}` })).objects.length, 0);
   assert.equal((await staging.list({ prefix: `_staging/${earlyAmbiguous}-` })).objects.length, 0);
   parts.set("<case-upper>", ["Pack.zip", storedZip([["upper.txt", "upper"]])]);
   parts.set("<case-lower>", ["pack.zip", storedZip([["lower.txt", "lower"]])]);
@@ -6552,7 +6619,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const result = await finished(job);
     assert.equal(result.status, "Failed", title);
     assert.match(result.fail_message, /two files claim the same archive volume/, title);
-    assert.equal((await bucket.list({ prefix: `tv/${title}-${job}/` })).objects.length, 0, title);
+    assert.equal((await bucket.list({ prefix: `tv/${title}-${job}` })).objects.length, 0, title);
     assert.equal((await staging.list({ prefix: `_staging/${job}-` })).objects.length, 0, title);
   }
   settings.output = { ...settings.output, unpack_7z: false };
@@ -6560,14 +6627,14 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const packedVolume = await add("Same volume packed", ["alias-first", "alias-zero"], 0, "", { pp: "3" });
   const packedResult = await finished(packedVolume);
   assert.equal(packedResult.status, "Completed", packedResult.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume packed-${packedVolume}/` })).objects.map(({ key }) => key).sort(),
-    [`tv/Same volume packed-${packedVolume}/bundle.7z`, `tv/Same volume packed-${packedVolume}/bundle.7z.000`]);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Same volume packed-${packedVolume}-1/` })).objects.map(({ key }) => key).sort(),
+    [`tv/Same volume packed-${packedVolume}-1/bundle.7z`, `tv/Same volume packed-${packedVolume}-1/bundle.7z.000`]);
   settings.output = { ...settings.output, unpack_7z: true };
   await saveSettings();
   const caseAlias = await add("Case alias archive", ["case-pack-par2", "case-upper-par2", "case-pack"], 0, "", { pp: "3" });
   const caseAliasResult = await finished(caseAlias);
   assert.equal(caseAliasResult.status, "Completed", caseAliasResult.fail_message);
-  const caseOutputs = (await bucket.list({ prefix: `tv/Case alias archive-${caseAlias}/` })).objects.map(({ key }) => key);
+  const caseOutputs = (await bucket.list({ prefix: `${caseAliasResult.path.replace("/media/incoming/", "")}/` })).objects.map(({ key }) => key);
   assert.ok(caseOutputs.some((key) => key.endsWith("/inside.txt")), JSON.stringify(caseOutputs));
   const earlyReceipt = await api(`/api/receipts/${early}`);
   const firstFile = earlyReceipt.first_file;
@@ -6595,7 +6662,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const manifests = pauseManifests.get(article).filter((key) => key.endsWith("/manifest.json") && key.includes(`${stagedSets}-direct`));
     assert.deepEqual(manifests, Array.from({ length: count }, (_, n) => `_staging/${stagedSets}-direct${n}/manifest.json`));
   }
-  const prefix = `tv/Archive boundary pause-${stagedSets}/`;
+  const prefix = `tv/Archive boundary pause-${stagedSets}-1/`;
   const expected = new Map([["tail.txt", empty]]);
   for (const [stem, bytes] of directPauseMembers) {
     expected.set(`${stem}/${stem}.bin`, bytes);
@@ -6615,7 +6682,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const malformedNested = await add("Malformed NZB wrapper", ["nested-malformed"], 0);
   assert.equal((await finished(malformedNested)).status, "Completed");
   assert.equal(await db.prepare("SELECT count(*) AS count FROM jobs WHERE nested_parent = ?").bind(malformedNested).first("count"), 0);
-  const malformedOutput = (await bucket.list({ prefix: `tv/Malformed NZB wrapper-${malformedNested}/` })).objects;
+  const malformedOutput = (await bucket.list({ prefix: `tv/Malformed NZB wrapper-${malformedNested}-1/` })).objects;
   const invalid = malformedOutput.find(({ key }) => key.endsWith("/invalid.nzb"));
   assert.ok(invalid);
   assert.equal(await (await bucket.get(invalid.key)).text(), "<invalid>");
@@ -6625,11 +6692,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(singlesResult.status, "Completed", singlesResult.fail_message);
   const singlesReads = await until(() => singlesPublishReads.get(singlesJob));
   assert.deepEqual(singlesReads, [{ opens: Math.ceil(singlesPublishIds.length / 99) }]);
-  const singlesOutputs = (await bucket.list({ prefix: `tv/${singlesPublish}-${singlesJob}/` })).objects;
+  const singlesOutputs = (await bucket.list({ prefix: `tv/${singlesPublish}-${singlesJob}-1/` })).objects;
   assert.equal(singlesOutputs.length, singlesPublishIds.length);
   for (const id of singlesPublishIds) {
     const [name, body] = parts.get(`<${id}>`);
-    const object = await bucket.get(`tv/${singlesPublish}-${singlesJob}/${name}`);
+    const object = await bucket.get(`tv/${singlesPublish}-${singlesJob}-1/${name}`);
     assert.deepEqual(Buffer.from(await object.arrayBuffer()), body);
   }
 
@@ -6656,7 +6723,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.equal(new Set(attempts[1].keys.map((key) => key.split("/")[1])).size, 1);
   for (const child of siblings) assert.equal((await finished(child.id)).status, "Completed");
   const [nestedChild] = siblings;
-  const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}/` })).objects;
+  const childOutput = (await bucket.list({ prefix: `tv/container-${nestedChild.id}-1/` })).objects;
   assert.ok(childOutput.some(({ key }) => key.endsWith("/child.nzb")));
   const duplicateNested = await add("Duplicate child wrapper", ["nested-duplicate"], 0);
   assert.match((await finished(duplicateNested)).fail_message, /nested NZB.*duplicates/);
@@ -6664,7 +6731,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     "SELECT id FROM jobs WHERE nested_parent = ? AND state = 'deleted' AND hidden = 1 AND cleanup = 0"
   ).bind(duplicateNested).first());
   assert.equal(await staging.head(`_indexes/${rejectedChild.id}.nzb`), null);
-  assert.equal((await bucket.list({ prefix: `tv/Duplicate child wrapper-${duplicateNested}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Duplicate child wrapper-${duplicateNested}` })).objects.length, 0);
   const pausedParent = `job-${randomBytes(16).toString("base64url")}`;
   const pausedChild = `job-${randomBytes(16).toString("base64url")}`;
   const staleIntake = `job-${randomBytes(16).toString("base64url")}`;
@@ -6684,7 +6751,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   settings.output = structuredClone(defaults);
   const passthrough = await add("TAR left untouched", ["tar-passthrough"], 0);
   assert.equal((await finished(passthrough)).status, "Completed");
-  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}/passthrough.tar`)).arrayBuffer()), unsafeTar);
+  assert.deepEqual(Buffer.from(await (await bucket.get(`tv/TAR left untouched-${passthrough}-1/passthrough.tar`)).arrayBuffer()), unsafeTar);
   const previousPasswords = settings.passwords;
   settings.passwords = [];
   settings.output = {
@@ -6696,7 +6763,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   ], 0);
   const archiveHistory = await finished(archiveJob);
   assert.equal(archiveHistory.status, "Completed", archiveHistory.fail_message);
-  const archiveRoot = `tv/Archive processing fixtures-${archiveJob}/`;
+  const archiveRoot = `tv/Archive processing fixtures-${archiveJob}-1/`;
   assert.equal(await (await bucket.get(`${archiveRoot}bundle/nested/message.txt`)).text(), empty.toString());
   assert.equal(await (await bucket.get(`${archiveRoot}joined.bin`)).text(), "begin end");
   assert.deepEqual(Buffer.from(await (await bucket.get(`${archiveRoot}clip.ts`)).arrayBuffer()), Buffer.concat([transportPacket, transportPacket]));
@@ -6705,14 +6772,14 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const checkedArchive = await add("Verify archive fixture", ["bundle-tar"], 0, "", { pp: "1" });
   const checkedHistory = await finished(checkedArchive);
   assert.equal(checkedHistory.status, "Completed", checkedHistory.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Verify archive fixture-${checkedArchive}/` })).objects.map(({ key }) => key.split("/").at(-1)), ["bundle.tar"]);
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify archive fixture-${checkedArchive}-1/` })).objects.map(({ key }) => key.split("/").at(-1)), ["bundle.tar"]);
   const encryptedCheck = await add("Verify encrypted fixture", ["verify-encrypted"], 0, "", { pp: "1" });
   assert.equal((await finished(encryptedCheck)).status, "Completed");
-  assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}/encrypted.zip`));
+  assert.ok(await bucket.head(`tv/Verify encrypted fixture-${encryptedCheck}-1/encrypted.zip`));
   const splitCheck = await add("Verify partly covered split", ["split-par2", "split-first", "split-last"], 0, "", { pp: "1" });
   const splitResult = await finished(splitCheck);
   assert.equal(splitResult.status, "Completed", splitResult.fail_message);
-  assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}/` })).objects
+  assert.deepEqual((await bucket.list({ prefix: `tv/Verify partly covered split-${splitCheck}-1/` })).objects
     .map(({ key }) => key.split("/").at(-1)).sort(), ["split.z01", "split.zip"]);
   const opaqueCheck = await add("Verify partly covered RAR", ["opaque-rar-par2", "opaque-rar-first", "opaque-rar-last"], 0, "",
     { pp: "1" });
@@ -6762,7 +6829,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const result = await finished(id);
     assert.equal(result.status, "Failed");
     assert.match(result.fail_message, failure);
-    assert.equal((await bucket.list({ prefix: `tv/${name}-${id}/` })).objects.length, 0);
+    assert.equal((await bucket.list({ prefix: `tv/${name}-${id}` })).objects.length, 0);
     assert.equal((await staging.list({ prefix: `_staging/${id}-` })).objects.length, 0);
   }
 
@@ -6786,7 +6853,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
       title: "Mystery.Show.S02E03.1080p", category: "tv", filename: "video.mkv", bytes: 32, output: settings.output,
     }),
   });
-  assert.equal(preview.path, "/media/incoming/tv/Series/Mystery_Show/Season_02-job-0000000000000000000000/Mystery_Show_S02E03.mkv");
+  assert.equal(preview.path, "/media/incoming/tv/Series/Mystery_Show/Season_02-job-0000000000000000000000-1/Mystery_Show_S02E03.mkv");
   const compatiblePreview = await api("/api?mode=eval_sort&cat=tv&value=Mystery.Show.S02E03");
   assert.equal(compatiblePreview.path, preview.path.slice(0, preview.path.lastIndexOf("/")));
   for (const [kind, title, folder, expected] of [
@@ -6799,7 +6866,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     const result = await api("/api/output/preview", { method: "POST", body: JSON.stringify({
       title, category: "tv", filename: "", bytes: 0, output,
     }) });
-    assert.equal(result.path, `/media/incoming/tv/${expected}-job-0000000000000000000000`);
+    assert.equal(result.path, `/media/incoming/tv/${expected}-job-0000000000000000000000-1`);
   }
   const invalidPreview = await request("/api/output/preview", {
     method: "POST", headers: { "X-API-Key": key },
@@ -6813,7 +6880,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await api(`/api?mode=queue&name=resume&value=${sorted}`);
   const sortedJob = await finished(sorted);
   assert.equal(sortedJob.status, "Completed", sortedJob.fail_message);
-  const sortedRoot = `tv/Series/Mystery_Show/Season_02-${sorted}/`;
+  const sortedRoot = `tv/Series/Mystery_Show/Season_02-${sorted}-1/`;
   const sortedPaths = (await bucket.list({ prefix: sortedRoot })).objects.map(({ key }) => key.slice(sortedRoot.length));
   assert.deepEqual(sortedPaths.sort(), [
     "Mystery_Show_S02E03_Disc1.en.srt", "Mystery_Show_S02E03_Disc1.mkv",
@@ -6829,7 +6896,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const rejectedJob = await finished(rejected);
   assert.equal(rejectedJob.status, "Failed");
   assert.match(rejectedJob.fail_message, /unwanted file extension/);
-  assert.equal((await bucket.list({ prefix: `tv/Filtered archive-${rejected}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Filtered archive-${rejected}` })).objects.length, 0);
 
   settings.output.unwanted_action = "pause";
   await saveSettings();
@@ -6845,9 +6912,11 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await api(`/api?mode=queue&name=resume&value=${heldExtension}`);
   const resumedExtension = await finished(heldExtension);
   assert.equal(resumedExtension.status, "Completed", resumedExtension.fail_message);
-  const restored = await bucket.get(`tv/Extension hold-${heldExtension}/Extension hold.mkv`);
-  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), mkv);
-  assert.equal(await bucket.head(`tv/Extension hold-${heldExtension}/pause.EXE`), null);
+  // The resumed job is a second attempt, which has its own folder.
+  const heldRoot = `tv/Extension hold-${heldExtension}`;
+  const heldKeys = (await bucket.list({ prefix: heldRoot })).objects.map(({ key }) => key);
+  assert.deepEqual(heldKeys, [`${heldRoot}-2/Extension hold.mkv`]);
+  assert.deepEqual(Buffer.from(await (await bucket.get(heldKeys[0])).arrayBuffer()), mkv);
 
   settings.passwords = [];
   settings.output = { ...defaults, password_action: "pause" };
@@ -6879,8 +6948,8 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await saveSettings();
   const encrypted = await add("Keep encryption", ["password-continue"], 0);
   assert.equal((await finished(encrypted)).status, "Completed");
-  assert.ok(await bucket.head(`tv/Keep encryption-${encrypted}/encrypted.zip`));
-  assert.equal((await bucket.list({ prefix: `tv/Keep encryption-${encrypted}/encrypted/` })).objects.length, 0);
+  assert.ok(await bucket.head(`tv/Keep encryption-${encrypted}-1/encrypted.zip`));
+  assert.equal((await bucket.list({ prefix: `tv/Keep encryption-${encrypted}-1/encrypted/` })).objects.length, 0);
 
   settings.output = { ...defaults };
   settings.reject_duplicates = false;
@@ -6902,7 +6971,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const extractedParity = await add("Repair extracted parity", ["post-extract-parity"], 0);
   const extractedResult = await finished(extractedParity);
   assert.equal(extractedResult.status, "Completed", extractedResult.fail_message);
-  const extractedRoot = `tv/Repair extracted parity-${extractedParity}/`;
+  const extractedRoot = `tv/Repair extracted parity-${extractedParity}-1/`;
   const extractedKeys = (await bucket.list({ prefix: extractedRoot })).objects.map(({ key }) => key);
   assert.equal(extractedKeys.length, 2);
   assert.equal(await (await bucket.get(extractedKeys.find((key) => key.endsWith("/ALPHA.BIN")))).text(), "12345678abcdefghZ");
@@ -6917,7 +6986,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const degradedCalls = calls.slice(callStart).map(([id]) => id);
   assert.ok(degradedCalls.indexOf("<unavailable-recovery>") > degradedCalls.indexOf("<missing>"));
   assert.ok(degradedCalls.indexOf("<recovery>") > degradedCalls.indexOf("<unavailable-recovery>"));
-  assert.equal(await (await bucket.get(`tv/Degraded parity-${degraded}/beta.bin`)).text(), "ABCDEFGHijk");
+  assert.equal(await (await bucket.get(`tv/Degraded parity-${degraded}-1/beta.bin`)).text(), "ABCDEFGHijk");
 
   settings.output.download_all_parity = true;
   settings.output.keep_parity = true;
@@ -6926,7 +6995,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const allParity = await add("Retained parity", ["alpha-good", "beta-good", "par2", "recovery"], 0);
   assert.equal((await finished(allParity)).status, "Completed");
   assert.ok(calls.slice(callStart).some(([id]) => id === "<recovery>"));
-  assert.ok(await bucket.head(`tv/Retained parity-${allParity}/set.vol1+3.par2`));
+  assert.ok(await bucket.head(`tv/Retained parity-${allParity}-1/set.vol1+3.par2`));
   settings.output.collision = "suffix";
   await saveSettings();
   const indexAlias = await add("Retained index alias", ["split-damaged", "split-last", "split-index-alias"], 0, "",
@@ -6934,12 +7003,12 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const indexAliasResult = await finished(indexAlias);
   assert.equal(indexAliasResult.status, "Failed", "the damaged split.z01 is not published");
   assert.match(indexAliasResult.fail_message, /checksum/i);
-  assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Retained index alias-${indexAlias}` })).objects.length, 0);
   const healthyAlias = await add("Retained index beside volume", ["split-first", "split-last", "split-index-alias"], 0, "",
     { pp: "1" });
   const healthyAliasResult = await finished(healthyAlias);
   assert.equal(healthyAliasResult.status, "Completed", healthyAliasResult.fail_message);
-  const healthyBodies = await Promise.all((await bucket.list({ prefix: `tv/Retained index beside volume-${healthyAlias}/` }))
+  const healthyBodies = await Promise.all((await bucket.list({ prefix: `tv/Retained index beside volume-${healthyAlias}-1/` }))
     .objects.map(async ({ key }) => Buffer.from(await (await bucket.get(key)).arrayBuffer())));
   for (const [, body] of splitVolumes) assert.ok(healthyBodies.some((published) => published.equals(body)));
 
@@ -6965,7 +7034,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await until(() => cancellationEvents().length > 0);
   assert.equal(cancellationEvents().length, 1);
   assert.equal((await staging.list({ prefix: `_staging/${cancelledRecovery}-` })).objects.length, 0);
-  assert.equal((await bucket.list({ prefix: `tv/Cancel recovery-${cancelledRecovery}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/Cancel recovery-${cancelledRecovery}` })).objects.length, 0);
 
   settings.destination = { kind: "s3", external: {
     endpoint: "https://objects.example.net", bucket: "fixture-bucket", region: "auto",
@@ -6992,7 +7061,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   const interruptedPublish = await add("Interrupt publish", ["filter-plain"], 0);
   try {
     await until(() => releaseInterruptedPublish);
-    assert.equal(await db.prepare("SELECT upload_id FROM final_uploads WHERE job_id = ?")
+    assert.equal(await db.prepare("SELECT upload_id FROM folder_objects WHERE job_id = ?")
       .bind(interruptedPublish).first("upload_id"), "fixture");
     assert.ok([...uploads.keys()].some((path) => path.includes(interruptedPublish)));
     const { PIPELINE } = await mf.getBindings("control");
@@ -7000,7 +7069,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
     assert.equal((await finished(interruptedPublish)).status, "Failed");
     assert.ok(![...final.keys(), ...uploads.keys()].some((path) => path.includes(interruptedPublish)));
     assert.equal((await staging.list({ prefix: `_staging/${interruptedPublish}-` })).objects.length, 0);
-    for (const table of ["staging_uploads", "final_objects", "final_uploads"]) {
+    for (const table of ["staging_uploads", "folder_objects", "final_objects", "final_uploads"]) {
       assert.equal(await db.prepare(`SELECT count(*) AS count FROM ${table} WHERE job_id = ?`)
         .bind(interruptedPublish).first("count"), 0);
     }
@@ -7061,14 +7130,20 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
       .bind(key, upload.uploadId, started).run();
     return { key, upload, part };
   }));
-  const benchmarkJournal = () => db.prepare("SELECT count(*) AS count FROM benchmark_uploads").first("count");
+  // R2 refuses a key this long, so this upload can never be aborted. It sorts first.
+  const stuckUpload = `_benchmarks/${"0".repeat(1024)}`;
+  await db.prepare("INSERT INTO benchmark_uploads(object_key, upload_id, started_ms) VALUES (?, 'stuck', ?)")
+    .bind(stuckUpload, started).run();
+  const benchmarkJournal = () => db.prepare("SELECT count(*) AS count FROM benchmark_uploads WHERE object_key <> ?")
+    .bind(stuckUpload).first("count");
   assert.equal((await runSweep(started)).outcome, "ok");
   assert.ok(await staging.head(orphans[0]));
   assert.equal(await benchmarkJournal(), interrupted.length, "recent benchmark uploads are left running");
   assert.equal((await runSweep(started + 86_400_000)).outcome, "ok");
   assert.equal(await benchmarkJournal(), interrupted.length, "uploads at the cutoff are left running");
   assert.equal((await runSweep(started + 86_400_000 + 1_000)).outcome, "ok");
-  assert.equal(await benchmarkJournal(), 0);
+  assert.equal(await benchmarkJournal(), 0, "an upload that cannot be aborted holds back no other");
+  assert.equal((await db.prepare("DELETE FROM benchmark_uploads WHERE object_key = ?").bind(stuckUpload).run()).meta.changes, 1);
   for (const { key, upload, part } of interrupted) {
     await assert.rejects(upload.complete([part]));
     assert.equal(await staging.head(key), null);
@@ -7609,7 +7684,7 @@ async function laneSmoke(db, bucket) {
     const result = await finished(id);
     assert.equal(result.status, "Completed", result.fail_message);
     for (const lane of lanes) {
-      const object = await bucket.get(`tv/${name}-${id}/${name}-${lane}.bin`);
+      const object = await bucket.get(`tv/${name}-${id}-1/${name}-${lane}.bin`);
       assert.deepEqual(Buffer.from(await object.arrayBuffer()), Buffer.alloc(segments * bytes, 0x61 + lane));
     }
     return calls.filter(([article]) => article.startsWith(`<${name}-`)).length;

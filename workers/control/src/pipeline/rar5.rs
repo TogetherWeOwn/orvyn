@@ -51,6 +51,14 @@ struct DirectOutput {
 }
 
 impl Catalog {
+    /// Whether the file goes to the folder of this attempt. A catalog that an older version saved
+    /// names that version's own folder.
+    fn is_current(&self, context: &Phase<'_>) -> bool {
+        self.destination
+            .as_ref()
+            .is_none_or(|destination| destination.root.ends_with(&context.job.folder_suffix()))
+    }
+
     fn part_size(&self) -> usize {
         if self
             .destination
@@ -85,6 +93,8 @@ struct SliceRequest {
     deadline: u64,
     #[serde(default)]
     overlap: bool,
+    #[serde(default)]
+    attempt: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,6 +143,7 @@ pub(crate) async fn cleanup_rar5_dictionary(env: &Env, job: &str, key: &str) -> 
             index: 0,
             deadline: 0,
             overlap: false,
+            attempt: None,
         };
         request_slice(env, request, "/extract-cleanup").await?;
     }
@@ -164,6 +175,12 @@ impl Pipeline {
             .phase("Direct Unpack", async |context| {
                 let catalog_scope = format!("{scope}-catalog");
                 let mut catalog: Option<Catalog> = context.find_checkpoint(&catalog_scope).await?;
+                if catalog
+                    .as_ref()
+                    .is_some_and(|catalog| !catalog.is_current(context))
+                {
+                    return Ok(Overlap::Abandoned);
+                }
                 if crate::scheduler::post_processing_paused(context.db).await? {
                     return Ok(if catalog.is_some() {
                         Overlap::Abandoned
@@ -279,34 +296,14 @@ impl Pipeline {
     pub(super) async fn abandon_rar5_overlap(&self, scope: &str) -> Result<()> {
         self.phase("Direct Unpack", async |context| {
             let catalog: Option<Catalog> = context.find_checkpoint(&format!("{scope}-catalog")).await?;
-            if let Some(catalog) = catalog {
-                // A failed RPC can leave a slice running. Drain it before reading the
-                // upload journal so it cannot reserve a new upload during abandonment.
+            if catalog.is_some() {
+                // A failed RPC can leave a slice running. Drain it first, so it cannot reserve a new
+                // upload during abandonment.
                 cleanup_rar5_dictionary(
                     &self.env, context.id, &format!("_staging/{scope}-rar5/manifest.json"),
                 ).await?;
-                let destination = catalog.destination.ok_or_else(|| error("missing RAR5 overlap destination"))?;
-                let key = destination.key;
-                let db = context.db;
-                let upload: Option<String> = db
-                    .sql(
-                        "SELECT upload_id FROM final_uploads WHERE job_id = ?1 AND object_key = ?2",
-                        &[context.id.into(), key.as_str().into()],
-                    )?
-                    .first(Some("upload_id"))
-                    .await?;
-                if let Some(upload) = upload {
-                    R2Store(self.env.bucket("COMPLETED")?)
-                        .abort(&key, &upload)
-                        .await
-                        .map_err(storage_error)?;
-                }
-                db.sql(
-                    "DELETE FROM final_objects WHERE job_id = ?1 AND object_key = ?2",
-                    &[context.id.into(), key.into()],
-                )?
-                .run()
-                .await?;
+                // The unfinished file goes with the folder.
+                context.db.leave_folder(context.id, context.job.folder_number).await?;
             }
             context.db.sql(
                 "DELETE FROM staging_uploads WHERE job_id = ?1 AND object_key = '_staging/' || ?1 || ?2",
@@ -405,6 +402,7 @@ impl Pipeline {
             deadline: crate::meter::deadline()
                 .ok_or_else(|| error("missing RAR5 slice deadline"))?,
             overlap,
+            attempt: self.attempt,
         };
         let mut response = request_slice(&self.env, request, "/extract-slice").await?;
         if overlap {
@@ -429,6 +427,9 @@ impl Pipeline {
             let Some(destination) = &catalog.destination else {
                 return Ok(None);
             };
+            if !catalog.is_current(context) {
+                return Err(error(crate::runtime::FOREIGN_STEP));
+            }
             if !context.db.begin_publication(context.id).await? {
                 return Err(error("waiting for the job to resume RAR5 publication"));
             }
@@ -436,14 +437,26 @@ impl Pipeline {
             if !state.finished {
                 return Err(error("RAR5 extraction is incomplete"));
             }
-            context
+            let folder: Option<String> = context
                 .db
                 .sql(
-                    "UPDATE jobs SET output_prefix = ?1 WHERE id = ?2 AND output_prefix IS NULL",
-                    &[destination.root.as_str().into(), context.id.into()],
+                    "UPDATE jobs SET folder = ?1 WHERE id = ?2 AND folder_number = ?3 AND EXISTS (
+                     SELECT 1 FROM folder_objects WHERE job_id = ?2 AND object_key = ?4)
+                 RETURNING folder",
+                    &[
+                        destination.root.as_str().into(),
+                        context.id.into(),
+                        context.job.folder_number.into(),
+                        destination.key.as_str().into(),
+                    ],
                 )?
-                .run()
+                .first(Some("folder"))
                 .await?;
+            // The object that extracted the file can run an older version. That one records the file
+            // where an older cleanup can still find it.
+            if folder.is_none() {
+                return Err(error(crate::runtime::FOREIGN_STEP));
+            }
             let store = R2Store(context.env.bucket("COMPLETED")?);
             complete_member(
                 &store,
@@ -495,7 +508,7 @@ async fn direct_output(
         .job(context.id)
         .await?
         .ok_or_else(|| error("missing job"))?;
-    if job.output_prefix.is_some() {
+    if job.folder.is_some() || job.folder_number != context.job.folder_number {
         return Ok(None);
     }
     let root = super::publication::root_path(
@@ -503,7 +516,7 @@ async fn direct_output(
         None,
         settings.category_directory(&job.category),
         &job.name,
-        context.id,
+        &job.folder_suffix(),
     );
     let key = format!("{root}/{relative}");
     if !output::safe_path(&relative) || key.len() > 1024 || root.starts_with(super::FAILED_PREFIX) {
@@ -514,7 +527,7 @@ async fn direct_output(
         .sql(
             "INSERT INTO staging_uploads (job_id, object_key, upload_id)
              SELECT id, '_staging/' || id || ?1, NULL FROM jobs
-             WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
+             WHERE id = ?2 AND category = ?3 AND name = ?4 AND folder IS NULL AND folder_number = ?5
                  AND running = 1 AND state = 'active'
              ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
             &[
@@ -522,6 +535,7 @@ async fn direct_output(
                 context.id.into(),
                 job.category.as_str().into(),
                 job.name.as_str().into(),
+                job.folder_number.into(),
             ],
         )?
         .run()
@@ -616,6 +630,7 @@ pub(crate) async fn extract_rar5_slice(
     let pipeline = Pipeline {
         env: env.clone(),
         id: request.job,
+        attempt: request.attempt,
     };
     let done = crate::meter::deadline_scope(
         request.deadline,
@@ -1146,7 +1161,7 @@ async fn begin_destination(context: &Phase<'_>, store: &R2Store, object: &str) -
     .await?;
     let journal = FinalJournal {
         db: context.db,
-        job_id: context.id,
+        job: context.job,
     };
     store
         .begin_journaled_publication(object, &context.cancel, &journal)
