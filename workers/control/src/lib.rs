@@ -26,6 +26,7 @@ mod download;
 mod failure;
 mod feed_document;
 mod history;
+mod hold;
 mod inbox;
 mod indexers;
 mod integrations;

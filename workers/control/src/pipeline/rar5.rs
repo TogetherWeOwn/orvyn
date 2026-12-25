@@ -509,11 +509,14 @@ async fn direct_output(
     let claim = context
         .db
         .sql(
-            "INSERT INTO staging_uploads (job_id, object_key, upload_id)
-             SELECT id, '_staging/' || id || ?1, NULL FROM jobs
-             WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
-                 AND running = 1 AND state = 'active'
-             ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
+            &format!(
+                "INSERT INTO staging_uploads (job_id, object_key, upload_id)
+                 SELECT id, '_staging/' || id || ?1, NULL FROM jobs
+                 WHERE id = ?2 AND category = ?3 AND name = ?4 AND output_prefix IS NULL
+                     AND running = 1 AND {}
+                 ON CONFLICT(job_id, object_key) DO UPDATE SET upload_id = NULL",
+                crate::hold::WANTED
+            ),
             &[
                 RAR5_DESTINATION_SUFFIX.into(),
                 context.id.into(),
@@ -524,6 +527,7 @@ async fn direct_output(
         .run()
         .await?;
     if claim.meta()?.and_then(|meta| meta.changes).unwrap_or(0) == 0 {
+        crate::meter::refuse();
         return Ok(None);
     }
     Ok(Some(DirectOutput {

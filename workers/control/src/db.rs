@@ -831,11 +831,21 @@ impl Db {
     }
 
     pub async fn begin_publication(&self, id: &str) -> Result<bool> {
-        let result = self.sql(
-            "UPDATE jobs SET phase = 'Publishing' WHERE id = ? AND running = 1 AND state <> 'cancelling'",
-            &[id.into()],
-        )?.run().await?;
-        Ok(result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0)
+        let result = self
+            .sql(
+                &format!(
+                    "UPDATE jobs SET phase = 'Publishing' WHERE id = ? AND running = 1 AND {}",
+                    crate::hold::WANTED
+                ),
+                &[id.into()],
+            )?
+            .run()
+            .await?;
+        let begun = result.meta()?.and_then(|meta| meta.changes).unwrap_or(0) != 0;
+        if !begun {
+            crate::meter::refuse();
+        }
+        Ok(begun)
     }
 
     pub async fn clear_download_rate(&self, id: &str) -> Result<()> {

@@ -13,6 +13,13 @@ import { publishClaimSmoke } from "./publish-claim.mjs";
 import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
+if (process.argv[3] === "paused") {
+  // These cases start Workers of their own.
+  const { assertPausedDownloads } = await import("./paused-download.mjs");
+  await assertPausedDownloads();
+  process.exit();
+}
+
 const shard = process.argv[3] ?? "all";
 if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);

@@ -32,8 +32,9 @@ use worker::{Delay, Env, Result, WorkerVersionMetadata};
 
 use crate::{
     config,
+    coordinator::Command,
     db::{ClaimedPhase, Db, FinalJournal, Journal, LiveControls},
-    download, error,
+    download, error, hold,
     runtime::{step, step_with_timeout, step_with_timeout_and_attempt, WorkflowStep},
     staging,
 };
@@ -735,6 +736,25 @@ impl Pipeline {
         result
     }
 
+    /// Waits a little while post-processing is paused. Returns `false` if the job is paused too, so
+    /// that the step ends. This is not part of `metered_phase`, which is compiled for every phase.
+    async fn wait_for_post_processing(&self, db: &Db, job: &crate::db::Job) -> Result<bool> {
+        if !hold::standing(&self.env, db, &self.id).await?.goes_on {
+            crate::meter::refuse();
+            return Ok(false);
+        }
+        if job.phase != "Waiting for post-processing" {
+            db.progress(&self.id, "Waiting for post-processing", job.done_bytes)
+                .await?;
+        }
+        Delay::from(crate::runtime::poll_interval(
+            &self.env,
+            Duration::from_secs(10),
+        ))
+        .await;
+        Ok(true)
+    }
+
     async fn metered_phase<T>(
         &self,
         name: &str,
@@ -766,15 +786,9 @@ impl Pipeline {
             if !post_processing || !claimed.post_processing_paused {
                 break claimed;
             }
-            if active.phase != "Waiting for post-processing" {
-                db.progress(&self.id, "Waiting for post-processing", active.done_bytes)
-                    .await?;
+            if !self.wait_for_post_processing(&db, active).await? {
+                return Ok(None);
             }
-            Delay::from(crate::runtime::poll_interval(
-                &self.env,
-                Duration::from_secs(10),
-            ))
-            .await;
         };
         let ClaimedPhase {
             job: active,
@@ -2242,7 +2256,7 @@ impl PipelineRunner {
         &self,
         id: String,
         env: Env,
-        workflow: WorkflowStep,
+        engine: crate::runtime::EngineStep,
     ) -> std::result::Result<JsValue, JsValue> {
         use nzb_core::observability::{self, split_failure, Observation};
         let context = Observation::job("control", &id, "download pipeline");
@@ -2251,9 +2265,10 @@ impl PipelineRunner {
             env: env.clone(),
             id: id.clone(),
         };
+        let workflow = WorkflowStep::new(engine, hold::Gate::new(&env, &id));
         let outcome = observability::scope(Some(context.clone()), async {
             let outcome = run(pipeline, &workflow).await;
-            settle(&env, id.clone()).await;
+            announce(&env, Command::Settle { id: id.clone() }).await;
             outcome
         })
         .await
@@ -2299,13 +2314,14 @@ impl PipelineRunner {
     }
 }
 
-async fn settle(env: &Env, id: String) {
-    let notify = crate::coordinator::command(env, crate::coordinator::Command::Settle { id });
+/// Tells the queue about a change of this run, but does not wait long for it.
+pub(crate) async fn announce(env: &Env, change: Command) {
+    let notify = crate::coordinator::command(env, change);
     if !matches!(
         select(pin!(notify), Delay::from(Duration::from_secs(2))).await,
         Either::Left((Ok(_), _))
     ) {
-        worker::console_warn!("Could not announce the pipeline exit");
+        worker::console_warn!("Could not announce a change of the pipeline");
     }
 }
 
@@ -2393,6 +2409,11 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
         None
     };
     let ready = Rc::new(direct::Ready::new(sizes.len()));
+    if let Some(gate) = workflow.gate() {
+        // Unpacking must not wait in its step for a file that the pause holds back.
+        let ready = ready.clone();
+        gate.before_wait(move || ready.finish());
+    }
     let early_recovery = sizes.first().is_some_and(|file| file.early_recovery);
     if early_recovery && pp != 0 && !sizes.first().is_some_and(|file| file.manual_order) {
         primary.sort_by_key(|&index| parity_name(&sizes[index].hint).is_none());
