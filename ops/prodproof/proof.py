@@ -24,7 +24,9 @@ JOURNALS = ("staging_uploads", "final_uploads", "final_objects", "completed_obje
 PROVIDER_TABLES = ("server_stats", "server_transfer_daily", "server_quota_reset", "server_counters_reset")
 INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
+JOB_NAME_CHARS = 80
 READBACK_STREAMS = 4
+GRANT_SECONDS, GRANT_SECONDS_PER_JOB = 1200, 600  # A job may take 300 s to stop and 300 s to be removed.
 
 
 class ProofFailure(Exception):
@@ -140,6 +142,10 @@ class Run:
         pending.write_text(json.dumps(self.state, indent=2) + "\n")
         pending.replace(path)
 
+    @staticmethod
+    def grant_seconds(jobs):
+        return GRANT_SECONDS + GRANT_SECONDS_PER_JOB * jobs
+
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
 
@@ -154,11 +160,13 @@ class Run:
             FROM jobs WHERE id = ?""", job)
         return found[0] if found else None
 
-    def tagged_jobs(self):
+    def submitted_as(self, name):
+        """Jobs that hold the exact name of one submission. Control drops the .nzb suffix. One match is
+        the lost submission, because the random run tag is journaled before the request is sent."""
         check(TAG.fullmatch(self.tag), "restore", "invalid run tag")
-        rows = self.cloud.sql(self.database, "SELECT id, name FROM jobs WHERE substr(name, 1, ?) = ?",
-                              len(self.tag) + 1, self.tag + "-")
-        return {row["name"]: row["id"] for row in rows if JOB.fullmatch(row["id"])}
+        rows = self.cloud.sql(self.database, "SELECT id FROM jobs WHERE name = ? LIMIT 5",
+                              name.removesuffix(".nzb"))
+        return [row["id"] for row in rows if JOB.fullmatch(row["id"])]
 
     def output_root(self, job, output):
         base = self.state.get("completed_path", "").rstrip("/") + "/"
@@ -171,6 +179,27 @@ class Run:
         rows = self.cloud.sql(self.database, "SELECT paused, pause_until FROM queue_control WHERE id = 1")
         return rows[0] if rows else {"paused": 0, "pause_until": None}
 
+    def window_tag(self):
+        [row] = self.cloud.sql(self.database, "SELECT dispatch_tag FROM queue_control WHERE id = 1")
+        return row["dispatch_tag"]
+
+    def open_window(self):
+        """Only jobs named after this run can start from here on, Force jobs included."""
+        self.journal(dispatch_tag=True)
+        # A request that lands late must not close a queue that has been resumed.
+        self.cloud.sql(self.database, """UPDATE queue_control SET dispatch_tag = ?
+            WHERE id = 1 AND dispatch_tag IS NULL AND paused = 1 AND pause_until IS NULL""", self.tag)
+        check(self.window_tag() == self.tag, "configure", "the dispatch window did not open")
+
+    def close_window(self):
+        self.cloud.sql(self.database, "UPDATE queue_control SET dispatch_tag = NULL WHERE id = 1 AND dispatch_tag = ?",
+                       self.tag)
+        if self.window_tag() == self.tag:
+            raise RuntimeError("the dispatch tag remains")
+        if not self.state.get("paused_by_run") and self.held():
+            self.target.mode("pause", "POST")  # Changes nothing, but wakes the coordinator for held Force jobs.
+        self.journal(dispatch_tag=False)
+
     def held(self):
         control = self.queue_control()
         return bool(control["paused"]) and control["pause_until"] is None
@@ -181,8 +210,7 @@ class Run:
         ours = list(self.jobs.values()) or [""]
         rows = self.cloud.sql(self.database, f"""
             SELECT id FROM jobs WHERE started_at_ms >= ? AND id NOT IN ({','.join('?' * len(ours))})
-              AND substr(name, 1, ?) != ? LIMIT 5""",
-                              self.state["window_start_ms"], *ours, len(self.tag) + 1, self.tag + "-")
+            LIMIT 5""", self.state["window_start_ms"], *ours)
         return [row["id"] for row in rows]
 
     def guard(self, step):
@@ -251,6 +279,11 @@ class Run:
         check(not self.target.json("/api/admin")["post_processing_paused"], "preflight",
               "post-processing is paused")
         check(self.queue_control()["pause_until"] is None, "preflight", "a timed queue pause is active")
+        check(self.cloud.sql(self.database, """SELECT 1 FROM sqlite_master WHERE type = 'table'
+            AND name = 'queue_control' AND instr(sql, 'dispatch_tag')"""), "preflight",
+              "the database has no queue_control.dispatch_tag; deploy migration 0033 first")
+        check((tag := self.window_tag()) is None, "preflight",
+              f"the dispatch window of {tag} is open; run recover for that run")
         self.journal(completed_path=baseline["completed_path"])
         self.step("preflight", serving=self.serving_before, destination="r2")
 
@@ -266,6 +299,8 @@ class Run:
             paths = [member["path"] for member in manifest["members"]]
             check(len(set(paths)) == len(paths) and label not in self.manifests, "fixtures",
                   f"{label}: duplicate case or member paths in the manifest")
+            check(len(f"{self.tag}-{label}") <= JOB_NAME_CHARS, "fixtures",
+                  f"{label}: Control would shorten the job name")
             nzb = self.directory / f"{label}.nzb"
             self.items.update(origin.publish(directory, nzb))
             self.manifests[label] = manifest
@@ -281,6 +316,7 @@ class Run:
             self.journal(paused_by_run=True)
             self.target.mode("pause", "POST")
             check(self.held(), "configure", "queue did not pause")
+        self.open_window()
         self.journal(window_start_ms=int(time.time() * 1000))
         self.idle("configure")
 
@@ -479,14 +515,19 @@ class Run:
 
         def reconcile():
             for _ in range(12):
-                for name, job in self.tagged_jobs().items():
-                    label = name.removeprefix(self.tag + "-").removesuffix(".nzb")
-                    if self.jobs.get(label) != job:
-                        self.journal(jobs={**self.jobs, label: job})
-                        self.receipt["jobs"].setdefault(label, {"id": job})
+                ambiguous = {}
+                for label, name in self.state.get("submitting", {}).items():
+                    found = [] if label in self.jobs else self.submitted_as(name)
+                    if len(found) > 1:
+                        ambiguous[name] = found
+                    elif found:
+                        self.journal(jobs={**self.jobs, label: found[0]})
+                        self.receipt["jobs"].setdefault(label, {"id": found[0]})
                 pending = {label: name for label, name in self.state.get("submitting", {}).items()
                            if label not in self.jobs}
                 self.journal(submitting=pending)
+                if ambiguous:
+                    raise RuntimeError(f"several jobs share a submitted name, all left alone: {ambiguous}")
                 if not pending:
                     return
                 time.sleep(10)
@@ -521,9 +562,16 @@ class Run:
                 if foreign := self.foreign_dispatch():
                     raise RuntimeError(f"jobs started while the fixture provider was configured: {foreign}")
             attempt("proof window", window)
+        if self.state.get("dispatch_tag"):
+            if self.settings_unproven():
+                errors.append("dispatch window left open because settings were not restored; run recover")
+            else:
+                attempt("dispatch window", self.close_window)
         if self.state.get("paused_by_run"):
             if self.settings_unproven():
                 errors.append("queue left paused because settings were not restored; run recover")
+            elif self.state.get("dispatch_tag"):
+                errors.append("queue left paused because the dispatch window is still open; run recover")
             else:
                 def resume():
                     self.target.mode("resume", "POST")
@@ -552,8 +600,13 @@ class Run:
             if s3 is None:
                 errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
                 continue
-            attempt(f"history index {job}", lambda job=job: s3.delete(
-                self.deployment.completed_bucket, f"_indexes/{job}.nzb"))
+
+            def history_index(job=job):
+                bucket, key = self.deployment.completed_bucket, f"_indexes/{job}.nzb"
+                self.cloud.delete_object(bucket, key)
+                if s3.list(bucket, key):
+                    raise RuntimeError("the object remains")
+            attempt(f"history index {job}", history_index)
             if "cleanup" not in entry:
                 def audit_job(job=job, label=label, entry=entry):
                     entry["cleanup"] = self.leftovers(s3, label, job, self.state["prefixes"].get(label))
@@ -596,7 +649,7 @@ class Run:
                             current = "publish"
                             s3 = stack.enter_context(self.cloud.r2_grant(
                                 (self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                f"proof {self.tag}"))
+                                f"proof {self.tag}", self.timeout + self.grant_seconds(len(self.indexes))))
                             self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4),
                                                        socks5=self.transport == "socks5")
                             register_secret(self.endpoint["credentials"]["password"])
@@ -656,7 +709,8 @@ class Run:
             access, s3 = None, None
             try:
                 access = self.cloud.r2_grant((self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                             f"{grant} recovery")
+                                             f"{grant} recovery", self.grant_seconds(
+                                                 len(self.jobs) + len(self.state.get("submitting", {}))))
                 s3 = access.__enter__()
             except Exception as error:  # noqa: BLE001 - every other recovery step still runs
                 access = None

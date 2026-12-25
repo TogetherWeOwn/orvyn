@@ -449,8 +449,8 @@ impl Webhook {
     }
 
     pub fn sends(&self, event: WebhookEvent) -> bool {
-        self.events.as_ref().map_or_else(
-            || match event {
+        self.events.as_ref().map_or(
+            match event {
                 WebhookEvent::Completed => self.completed,
                 WebhookEvent::Failed => self.failed,
             },
@@ -1386,56 +1386,102 @@ impl ArticleSettings {
         cached(&DECODED_ARTICLES, env, "live", sealed_current(db).await?)
     }
 
+    /// The settings `id` downloads with and the live ones, or `None` when a batch must not be
+    /// read: its job stopped, or got other settings than the `expected` ones. A batch that
+    /// names none is bound to the ones found here, so that a later check refuses others.
     pub async fn for_batch(
         env: &Env,
         db: &Db,
         id: &str,
-        expected: Option<&str>,
-    ) -> Result<(std::rc::Rc<Self>, std::rc::Rc<Self>)> {
-        let scope = format!("job:{id}");
-        if let Some(snapshot) =
-            expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
-        {
-            return Ok((snapshot, Self::current(env, db).await?));
-        }
+        expected: &mut Option<String>,
+    ) -> Result<Option<(std::rc::Rc<Self>, std::rc::Rc<Self>)>> {
+        let (settings, current, active) = Self::for_report(env, db, id, expected).await?;
+        Ok(settings
+            .filter(|_| active)
+            .map(|settings| (settings, current)))
+    }
 
-        #[derive(Deserialize)]
-        struct BatchSettings {
+    /// The `expected` settings when they are still known, the live ones, and whether a batch may
+    /// be read with them. A failure that is reported late belongs to the `expected` settings,
+    /// even when the job has stopped or has others.
+    pub async fn for_report(
+        env: &Env,
+        db: &Db,
+        id: &str,
+        expected: &mut Option<String>,
+    ) -> Result<(Option<std::rc::Rc<Self>>, std::rc::Rc<Self>, bool)> {
+        #[derive(Default, Deserialize)]
+        struct Sealed {
             snapshot: Option<String>,
             live: Option<String>,
+            active: u8,
         }
-        let row: BatchSettings = db
+        let row: Option<Sealed> = db
             .sql(
-                "SELECT snapshot, (SELECT sealed FROM configuration WHERE id = 1) AS live
+                "SELECT snapshot, (SELECT sealed FROM configuration WHERE id = 1) AS live,
+                        running = 1 AND cleanup = 0 AND state <> 'cancelling'
+                          AND snapshot IS NOT NULL AS active
                  FROM jobs WHERE id = ?",
                 &[id.into()],
             )?
             .first(None)
-            .await?
-            .ok_or_else(|| error("job has no active configuration"))?;
-        let snapshot = cached(&DECODED_ARTICLES, env, &scope, row.snapshot)?;
-        let current = cached(&DECODED_ARTICLES, env, "live", row.live)?;
-        Ok((snapshot, current))
+            .await?;
+        let Sealed {
+            snapshot,
+            live,
+            active,
+        } = row.unwrap_or_default();
+        let found = snapshot.as_deref().map(digest);
+        let active = active != 0;
+        if active && expected.is_none() {
+            expected.clone_from(&found);
+        }
+        let current = cached(&DECODED_ARTICLES, env, "live", live)?;
+        if found.is_some() && found == *expected {
+            let scope = format!("job:{id}");
+            let settings = cached(&DECODED_ARTICLES, env, &scope, snapshot)?;
+            return Ok((Some(settings), current, active));
+        }
+        Ok((Self::named(expected.as_deref()), current, false))
     }
 
-    pub async fn snapshot(
+    /// What `for_report` still knows when the database cannot be read. Nothing shows then that
+    /// a batch may be read.
+    pub fn remembered(
+        expected: Option<&str>,
+    ) -> (Option<std::rc::Rc<Self>>, std::rc::Rc<Self>, bool) {
+        let live = DECODED_ARTICLES.with_borrow(|entries| {
+            let live = entries.iter().find(|entry| entry.scope == "live");
+            live.map(|entry| entry.settings.clone())
+        });
+        (Self::named(expected), live.unwrap_or_default(), false)
+    }
+
+    /// The settings with this digest, whichever job or read they were decoded for.
+    fn named(digest: Option<&str>) -> Option<std::rc::Rc<Self>> {
+        DECODED_ARTICLES.with_borrow(|entries| {
+            let named = entries.iter().find(|entry| Some(&*entry.digest) == digest);
+            named.map(|entry| entry.settings.clone())
+        })
+    }
+
+    /// The settings that name a batch's provider object. A cached copy is returned without a
+    /// look at the job, which that object checks with `for_batch` before it reads anything.
+    pub async fn for_route(
         env: &Env,
         db: &Db,
         id: &str,
-        expected: Option<&str>,
-    ) -> Result<std::rc::Rc<Self>> {
+        expected: &mut Option<String>,
+    ) -> Result<Option<std::rc::Rc<Self>>> {
         let scope = format!("job:{id}");
-        if let Some(settings) =
-            expected.and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
+        if let Some(settings) = expected
+            .as_deref()
+            .and_then(|digest| decoded(&DECODED_ARTICLES, &scope, digest))
         {
-            return Ok(settings);
+            return Ok(Some(settings));
         }
-        cached(
-            &DECODED_ARTICLES,
-            env,
-            &scope,
-            sealed_snapshot(db, id).await?,
-        )
+        let settings = Self::for_batch(env, db, id, expected).await?;
+        Ok(settings.map(|(snapshot, _)| snapshot))
     }
 
     pub fn saved_server(&self, server: &Server) -> Option<&Server> {

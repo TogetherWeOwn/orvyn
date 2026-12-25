@@ -140,11 +140,11 @@ pub async fn reset_counters(db: &Db, server: &config::Server) -> Result<()> {
     db.0.batch(vec![
         db.sql("UPDATE server_stats SET bytes = 0, articles_ok = 0, articles_missing = 0, errors = 0
             WHERE host = ?1 AND port = ?2", &args)?,
-        db.sql(&format!("INSERT INTO server_counters_reset (host, port, day, bytes, tried, failed)
-            SELECT ?1, ?2, {TODAY}, coalesce(sum(bytes), 0), coalesce(sum(tried), 0), coalesce(sum(failed), 0)
+        db.sql(&format!("INSERT INTO server_counters_reset (host, port, day, bytes, tried, failed, generation)
+            SELECT ?1, ?2, {TODAY}, coalesce(sum(bytes), 0), coalesce(sum(tried), 0), coalesce(sum(failed), 0), 1
                 FROM server_transfer_daily WHERE host = ?1 AND port = ?2 AND day = {TODAY}
             ON CONFLICT (host, port) DO UPDATE SET day = excluded.day, bytes = excluded.bytes,
-                tried = excluded.tried, failed = excluded.failed"), &args)?,
+                tried = excluded.tried, failed = excluded.failed, generation = generation + 1"), &args)?,
     ]).await?;
     Ok(())
 }

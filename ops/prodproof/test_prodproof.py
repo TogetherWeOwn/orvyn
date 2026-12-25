@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stdout, suppress
+from contextlib import ExitStack, closing, redirect_stdout, suppress
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -11,6 +11,7 @@ import signal
 import shutil
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -696,9 +697,6 @@ class FakeS3:
         data = self.objects[(bucket, key)]
         return len(data), hashlib.sha256(data).hexdigest()
 
-    def delete(self, bucket, key):
-        self.objects.pop((bucket, key), None)
-
 
 class FakeWorld:
 
@@ -710,6 +708,7 @@ class FakeWorld:
         self.foreign, self.journaled, self.restore_conflict, self.on_readback = [], {}, False, None
         self.bound, self.configure_fault, self.before_configure, self.output_prefixes = None, None, None, {}
         self.outage, self.revision, self.in_flight = None, 1, None
+        self.tag, self.migrated, self.window_fault, self.waiting, self.started = None, True, None, [], {}
         self.url = "https://control.example"
         self.config = {"destination": {"kind": "r2"}, "completed_path": "/complete",
                        "servers": [{"host": "real", "port": 563, "enabled": True}],
@@ -736,9 +735,13 @@ class FakeWorld:
     def serving(self, script):
         return [("v1", 100, "a" * 40)]
 
-    def r2_grant(self, buckets, label):
+    def r2_grant(self, buckets, label, seconds):
         from contextlib import nullcontext
         return nullcontext(self.s3)
+
+    def delete_object(self, bucket, key):
+        self.calls.append(("delete object", key))
+        self.s3.objects.pop((bucket, key), None)
 
     def sql(self, database, query, *params):
         if "SELECT output_prefix" in query:
@@ -747,8 +750,8 @@ class FakeWorld:
             return [dict(self.jobs[params[0]])] if params[0] in self.jobs else []
         if "staging_uploads" in query and self.leave_staging:
             return [{"1": 1}]
-        if "FROM queue_control" in query:
-            return [{"paused": self.paused, "pause_until": None}]
+        if "queue_control" in query:
+            return self.queue_control(query, params)
         if "started_at_ms" in query:
             return [{"id": job} for job in self.foreign]
         if query.lstrip().startswith("UPDATE jobs SET quota_epoch"):
@@ -756,10 +759,34 @@ class FakeWorld:
             return []
         if "FROM completed_objects" in query and "object_key" in query:
             return [{"object_key": key} for key in self.journaled.get(params[0], [])]
-        if "substr(name" in query:
-            return [{"id": job, "name": row["name"]} for job, row in self.jobs.items()
-                    if row["name"].startswith(params[1])]
+        if "WHERE name = ?" in query:
+            return [{"id": job} for job, row in self.jobs.items() if row["name"] == params[0]]
         return []
+
+    def queue_control(self, query, params):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE queue_control (id INTEGER, paused INTEGER, pause_until INTEGER"
+                       + (", dispatch_tag TEXT)" if self.migrated else ")"))
+            db.execute("INSERT INTO queue_control (id, paused) VALUES (1, ?)", (self.paused,))
+            if self.migrated:
+                db.execute("UPDATE queue_control SET dispatch_tag = ?", (self.tag,))
+            fault = self.window_fault if query.startswith("UPDATE") else None
+            if fault == "not applied":
+                raise ConnectionError("POST /query: TimeoutError")
+            rows = [dict(row) for row in db.execute(query, params)]
+            if self.migrated:
+                self.tag = db.execute("SELECT dispatch_tag FROM queue_control").fetchone()[0]
+            if fault:
+                raise ConnectionError("POST /query: response lost")
+            return rows
+
+    def dispatch(self):
+        """The coordinator starts a waiting Force job, paused queue or not, unless a tag holds it."""
+        while self.waiting and self.tag is None:
+            job = self.waiting.pop()
+            self.started[job] = [s["host"] for s in self.config["servers"] if s["enabled"]]
+            self.foreign.append(job)
 
     name = "staging"
 
@@ -819,19 +846,21 @@ class FakeWorld:
             return {"queue": {"slots": []}}
         if mode in ("pause", "resume"):
             self.paused = int(mode == "pause")
+            self.dispatch()
         if mode == "history" and params.get("name") == "delete":
             job = self.jobs[params["value"]]
             job["history_removed"] = 1
             self.calls.append(("del_files", params.get("del_files")))
             if params.get("del_files"):
                 for key in list(self.s3.list(self.plan.completed_bucket, job["output"][len("/complete/"):])):
-                    self.s3.delete(self.plan.completed_bucket, key)
+                    self.s3.objects.pop((self.plan.completed_bucket, key))
         return {}
 
     def submit(self, name, nzb, priority=0, proof_fixture=None):
         enabled = [s["host"] for s in self.config["servers"] if s["enabled"]]
         assert enabled and enabled[0].startswith("fixture"), "submitted before the fixture origin was configured"
         assert self.paused and priority == proof.FORCE, "fixtures must run at Force priority on a paused queue"
+        self.dispatch()
         job = f"job-{len(self.jobs):022d}"
         case = name.rsplit("-", 1)[1].removesuffix(".nzb")
         prefix = f"default/{name.removesuffix('.nzb')}-{job}/"
@@ -843,7 +872,7 @@ class FakeWorld:
         if self.extra_file:
             self.s3.objects[(self.plan.completed_bucket, f"{prefix}{stem}/stray.bin")] = b"x"
         self.s3.objects[(self.plan.completed_bucket, f"_indexes/{job}.nzb")] = b"index"
-        self.jobs[job] = {"name": name, "state": "completed",
+        self.jobs[job] = {"name": name.removesuffix(".nzb"), "state": "completed",
                           "phase": "Completed", "finished": 1, "running": 0, "cleanup": 0,
                           "hidden": 0, "history_removed": 0, "output": "/complete/" + prefix.rstrip("/"),
                           "remove_output_after": None, "failure": None, "done_bytes": 1, "snapshot_cleared": 1}
@@ -1016,7 +1045,7 @@ class ReadbackTest(unittest.TestCase):
         self.assertTrue(all(result["ok"] for result in results))
 
     def test_reports_missing_and_unexpected_objects_before_streaming(self):
-        self.s3.delete(self.bucket, "second/b.bin")
+        self.s3.objects.pop((self.bucket, "second/b.bin"))
         self.s3.objects[self.bucket, "second/stray.bin"] = b"unexpected"
         with patch.object(self.run, "guard"), patch.object(self.s3, "sha256") as checksum:
             with self.assertRaisesRegex(proof.ProofFailure, r"missing \['second/b.bin'\], unexpected \['second/stray.bin'\]"):
@@ -1158,7 +1187,7 @@ class RunTest(unittest.TestCase):
                 crashed.configure(FakeLease(None, None, None).open({}, 1))
                 world.config["servers"].append({"host": "new", "port": 563, "enabled": True})
                 state = __import__("json").loads((Path(tmp) / "run" / "state.json").read_text())
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run",
                                     state=state).recover()
             finally:
@@ -1358,7 +1387,7 @@ class SafetyTest(unittest.TestCase):
     def test_r2_grant_is_revoked_after_a_lost_create_and_verified_gone(self):
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
         cf.account, cf.call, cf.revoke_tokens = "acct", Mock(side_effect=ConnectionError("lost")), Mock()
-        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x"):
+        with self.assertRaises(ConnectionError), cf.r2_grant(["b"], "x", 60):
             pass
         cf.revoke_tokens.assert_called_once_with("x")
         cf = cloud.Cloudflare.__new__(cloud.Cloudflare)
@@ -1501,7 +1530,7 @@ class RoundTwoTest(RunTest):
                 job = world.submit(f"{crashed.tag}-zip.nzb", b"", priority=proof.FORCE)
                 crashed.journal(jobs={"zip": job})
 
-                def refused(buckets, label):
+                def refused(buckets, label, seconds):
                     raise RuntimeError("HTTP 429")
                 world.r2_grant = refused
                 receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
@@ -1540,7 +1569,7 @@ class RoundTwoTest(RunTest):
                 for key in list(world.s3.objects):
                     if job in key[1] and not key[1].startswith("_indexes/"):
                         world.s3.objects.pop(key)
-                world.r2_grant = lambda buckets, label: __import__("contextlib").nullcontext(world.s3)
+                world.r2_grant = lambda buckets, label, seconds: __import__("contextlib").nullcontext(world.s3)
                 with patch.object(proof.time, "sleep", lambda _: world.jobs[job].update(cleanup=0)):
                     receipt = proof.Run(world, world, world.plan, operator, "a" * 40, [], Path(tmp) / "run").recover()
             finally:
