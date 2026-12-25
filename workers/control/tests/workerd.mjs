@@ -349,6 +349,8 @@ parts.set("<password-title>", parts.get("<zip>"));
 parts.set("<password-continue>", parts.get("<zip>"));
 parts.set("<alpha-good>", ["alpha.bin", Buffer.from("12345678abcdefghZ")]);
 parts.set("<beta-good>", ["beta.bin", Buffer.from("ABCDEFGHijk")]);
+// The file "beta-damaged" is this article and one that is missing.
+parts.set("<beta-head>", ["beta.bin", Buffer.from("ABC"), 0, 11]);
 parts.set("<recovery-cancel>", parts.get("<recovery>"));
 parts.set("<processing-cancel>", ["processing.txt", empty]);
 parts.set("<post-extract-parity>", ["nested-parity.zip", storedZip([
@@ -395,6 +397,8 @@ const subjects = new Map([
 
 function index(ids, password = "") {
   return `<nzb><head>${password}</head>${ids.map((id) => {
+    if (id === "beta-damaged") return `<file poster="fixture" date="1" subject='"beta.bin" yEnc'><groups><group>alt.test</group></groups>`
+      + `<segments><segment bytes="3" number="1">beta-head</segment><segment bytes="8" number="2">missing</segment></segments></file>`;
     const part = parts.get(`<${id}>`);
     const name = subjects.get(id) ?? part?.[0] ?? "beta.bin";
     return `<file poster="fixture" date="1" subject='"${name}" yEnc'><groups><group>alt.test</group></groups><segments><segment bytes="${part?.[1].length ?? 11}" number="1">${id}</segment></segments></file>`;
@@ -4391,7 +4395,8 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     headers: { "X-API-Key": key },
   });
   assert.equal(duplicate.status, 409);
-  const job = await add("Reconstruction", ["alpha", "missing", "par2", "recovery", "zip"], 1,
+  // Nobody posted beta.bin, so PAR2 makes it.
+  const job = await add("Reconstruction", ["alpha", "par2", "recovery", "zip"], 1,
     '<meta type="password">fixture-pass</meta>');
   const clientQueue = (await arr("queue", { start: 0, limit: 0, category: "tv" })).queue;
   assert.deepEqual(clientQueue.slots.map((slot) => slot.nzo_id), [job, low]);
@@ -4659,7 +4664,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   }
   settings.destination = { kind: "r2" };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  const repairOnly = await add("Repair only", ["alpha", "missing", "par2", "recovery"], 0, "", { pp: "1" });
+  const repairOnly = await add("Repair only", ["alpha", "beta-damaged", "par2", "recovery"], 0, "", { pp: "1" });
   assert.equal((await finished(repairOnly)).status, "Completed");
   const repairRoot = `tv/Repair only-${repairOnly}`;
   assert.equal(await (await bucket.get(`${repairRoot}/beta.bin`)).text(), "ABCDEFGHijk");
@@ -7191,7 +7196,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   assert.ok(degradedCalls.indexOf("<unavailable-recovery>") > degradedCalls.indexOf("<missing>"));
   assert.ok(degradedCalls.indexOf("<recovery>") > degradedCalls.indexOf("<unavailable-recovery>"));
   assert.deepEqual((await bucket.list({ prefix: `tv/Degraded parity-${degraded}/` })).objects, []);
-  const recovered = await add("Recovered parity", ["alpha-good", "missing", "par2", "recovery"], 0);
+  const recovered = await add("Recovered parity", ["alpha-good", "beta-damaged", "par2", "recovery"], 0);
   assert.equal((await finished(recovered)).status, "Completed");
   assert.equal(await (await bucket.get(`tv/Recovered parity-${recovered}/beta.bin`)).text(), "ABCDEFGHijk");
 
