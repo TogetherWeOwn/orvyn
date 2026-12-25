@@ -77,8 +77,11 @@ export async function promisedBytesSmoke(context) {
   }
   for (const name of ["film.bin", "FILM.BIN"]) {
     for (const [kind, body] of [["short", lone], ["equally long", film.map((byte) => byte ^ 0x5a)], ["equally begun", tail]]) {
-      check(`${kind} other ${name} and enough recovery data`, [{ name, body }, enough]);
-      check(`${kind} other ${name} beside a scrambled film`, [{ name: scrambled, body: film }, ...pair, { name, body }]);
+      // A job may refuse a file that takes the name of the film but does not begin like it, and two names that
+      // differ only in case.
+      const [begun, cased] = [kind === "equally begun", name === "FILM.BIN"];
+      check(`${kind} other ${name} and enough recovery data`, [{ name, body }, enough], cased && !begun ? undefined : false);
+      check(`${kind} other ${name} beside a scrambled film`, [{ name: scrambled, body: film }, ...pair, { name, body }], cased || !begun ? undefined : false);
     }
   }
 

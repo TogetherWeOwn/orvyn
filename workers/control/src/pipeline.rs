@@ -454,9 +454,7 @@ impl Artifact {
         let recorded = || self.crcs.as_ref().map(|crcs| crcs.etag.clone());
         self.etag.clone().or_else(recorded)
     }
-}
 
-impl Artifact {
     fn loss(&self) -> download::Loss {
         download::Loss::read(self.loss.as_deref().unwrap_or_default())
     }
