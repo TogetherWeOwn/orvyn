@@ -27,6 +27,8 @@ const MAX_SLICES: usize = 4096;
 const MAX_PARTS: usize = 10_000;
 const OUTPUT_UPLOADS: usize = 2;
 const DIRECT_PART_SIZE: usize = 32 * 1024 * 1024;
+/// The status of a slice that did not run because its job is paused.
+const REFUSED: u16 = 409;
 pub(super) const RAR5_OUTPUT_SUFFIX: &str = "-rar5-output";
 pub(crate) const RAR5_DESTINATION_SUFFIX: &str = "-rar5-destination";
 pub(super) const OVERLAP_SUFFIX: &str = "-overlap0";
@@ -556,6 +558,9 @@ async fn request_slice(env: &Env, request: SliceRequest, route: &str) -> Result<
             &crate::runtime::post(&body)?,
         )?)
         .await?;
+    if response.status_code() == REFUSED {
+        crate::meter::refuse();
+    }
     if response.status_code() != 200 {
         return Err(error("RAR5 slice operation failed"));
     }
@@ -617,13 +622,20 @@ pub(crate) async fn extract_rar5_slice(
         env: env.clone(),
         id: request.job,
     };
-    let done = crate::meter::deadline_scope(
-        request.deadline,
-        pipeline.phase("Extracting archives", async |context| {
-            run_slice(context, state, &request.scope, request.index).await
-        }),
-    )
-    .await?;
+    let (done, refused) = crate::meter::deadline_scope(request.deadline, async {
+        let done = pipeline
+            .phase("Extracting archives", async |context| {
+                run_slice(context, state, &request.scope, request.index).await
+            })
+            .await;
+        (done, crate::meter::refused())
+    })
+    .await;
+    if refused {
+        // The Workflow step runs elsewhere, so it has to learn this from the answer.
+        return Response::error("The job is paused", REFUSED);
+    }
+    let done = done?;
     if request.overlap {
         Response::from_json(&done)
     } else {

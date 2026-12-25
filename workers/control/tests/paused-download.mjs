@@ -22,6 +22,9 @@ const modules = (from, paths) => Promise.all(paths.map(async (path) => {
 const control = await modules(root, ["tests/paused-download-fixture.mjs", "entry.mjs",
   "build/index.js", "build/index_bg.wasm", "archive-build/index.js", "archive-build/index_bg.wasm"]);
 const repair = await modules(repairRoot, ["build/index.js", "build/index_bg.wasm"]);
+/** Its only file has 272 MiB, so the steps let a Durable Object unpack it in slices. */
+const slicedRar = await readFile(new URL("tests/fixtures/resume.rar", root));
+const slicedSum = "8a206e3582c4282279bf51520bbce0c604e7e23f0669909e660c92f955af1b44";
 
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const noise = (bytes, label) => createCipheriv("aes-128-ctr", createHash("md5").update(label).digest(), Buffer.alloc(16))
@@ -194,15 +197,18 @@ class Bench {
   async published(job) {
     const { objects } = await this.completed.list(), found = {};
     for (const { key: path } of objects.filter((one) => one.key.includes(job.id) && !one.key.startsWith("_indexes/"))) {
-      found[path.split("/").at(-1)] = sha(Buffer.from(await (await this.completed.get(path)).arrayBuffer()));
+      const sum = createHash("sha256");
+      for await (const chunk of (await this.completed.get(path)).body) sum.update(chunk);
+      found[path.split("/").at(-1)] = sum.digest("hex");
     }
     return found;
   }
   /** The job is completed with exactly these files, and nothing of it is left in staging. */
-  async exact(job, files = job.files) {
+  exact(job, files = job.files) { return this.matches(job, Object.fromEntries(files.map(([name, data]) => [name, sha(data)]))); }
+  async matches(job, sums) {
     const slot = await this.outcome(job);
     assert.equal(slot.status, "Completed", `${job.name}: ${slot.fail_message}`);
-    assert.deepEqual(await this.published(job), Object.fromEntries(files.map(([name, data]) => [name, sha(data)])));
+    assert.deepEqual(await this.published(job), sums);
     await this.gone(job);
   }
   gone(job) {
@@ -353,6 +359,28 @@ const cases = {
     await bench.quiet(first);
     await bench.user("resume", first);
     await bench.exact(first, inner);
+  },
+  /** The same for a slice of a large RAR5 file, which waits in a Durable Object and not in the step. */
+  async "pause a RAR5 slice that waits"(bench) {
+    const gate = bench.hold("the first slice begins", { call: ({ when, name }) => when === "step" && name === "extract RAR5 0 slice 0" });
+    const first = await bench.submit("first", [["first.rar", slicedRar]], { pp: 3 });
+    await gate.reached();
+    await bench.queue("pause_pp");
+    gate.release();
+    await bench.until("the slice waits for post-processing", async () => (await bench.row(first)).phase === "Waiting for post-processing");
+    await bench.user("pause", first);
+    await bench.paused(first);
+    // The job goes on, the slice waits again, and now the whole queue is paused.
+    await bench.user("resume", first);
+    await bench.until("the slice begins again", () => bench.events.some(({ when, name }) => when === "step" && name === "extract RAR5 0 slice 0 after pause 1"));
+    await sleep(LOOK);
+    await bench.queue("pause");
+    await sleep(LOOK);
+    await bench.queue("resume_pp");
+    await bench.quiet(first);
+    assert.equal((await bench.row(first)).failure, null);
+    await bench.queue("resume");
+    await bench.matches(first, { "payload.bin": slicedSum });
   },
   async "delete a paused job"(bench) {
     const first = await parked(bench);
