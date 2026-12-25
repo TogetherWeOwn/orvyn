@@ -26,6 +26,7 @@ INTEGRATIONS = ("webhooks", "notifications", "feeds", "scheduled_actions")
 FORCE = 2
 JOB_NAME_CHARS = 80
 READBACK_STREAMS = 4
+GRANT_SECONDS, GRANT_SECONDS_PER_JOB = 1200, 600  # A job may take 300 s to stop and 300 s to be removed.
 
 
 class ProofFailure(Exception):
@@ -140,6 +141,10 @@ class Run:
         pending = path.with_suffix(".pending")
         pending.write_text(json.dumps(self.state, indent=2) + "\n")
         pending.replace(path)
+
+    @staticmethod
+    def grant_seconds(jobs):
+        return GRANT_SECONDS + GRANT_SECONDS_PER_JOB * jobs
 
     def settings_unproven(self):
         return bool(self.state.get("settings_intent") or self.state.get("settings_applied"))
@@ -561,8 +566,13 @@ class Run:
             if s3 is None:
                 errors.append(f"cleanup audit {job}: R2 access unavailable, cleanup unverified")
                 continue
-            attempt(f"history index {job}", lambda job=job: s3.delete(
-                self.deployment.completed_bucket, f"_indexes/{job}.nzb"))
+
+            def history_index(job=job):
+                bucket, key = self.deployment.completed_bucket, f"_indexes/{job}.nzb"
+                self.cloud.delete_object(bucket, key)
+                if s3.list(bucket, key):
+                    raise RuntimeError("the object remains")
+            attempt(f"history index {job}", history_index)
             if "cleanup" not in entry:
                 def audit_job(job=job, label=label, entry=entry):
                     entry["cleanup"] = self.leftovers(s3, label, job, self.state["prefixes"].get(label))
@@ -605,7 +615,7 @@ class Run:
                             current = "publish"
                             s3 = stack.enter_context(self.cloud.r2_grant(
                                 (self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                f"proof {self.tag}"))
+                                f"proof {self.tag}", self.timeout + self.grant_seconds(len(self.indexes))))
                             self.endpoint = lease.open(self.items, self.operator["origin"].get("connections", 4),
                                                        socks5=self.transport == "socks5")
                             register_secret(self.endpoint["credentials"]["password"])
@@ -665,7 +675,8 @@ class Run:
             access, s3 = None, None
             try:
                 access = self.cloud.r2_grant((self.deployment.staging_bucket, self.deployment.completed_bucket),
-                                             f"{grant} recovery")
+                                             f"{grant} recovery", self.grant_seconds(
+                                                 len(self.jobs) + len(self.state.get("submitting", {}))))
                 s3 = access.__enter__()
             except Exception as error:  # noqa: BLE001 - every other recovery step still runs
                 access = None
