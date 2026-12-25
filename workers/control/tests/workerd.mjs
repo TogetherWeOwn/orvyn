@@ -207,6 +207,8 @@ function yencFrame(name, file, offset, part, number, whole, checked = true) {
     const coded = (byte + 42) % 256;
     return [0, 10, 13, 61].includes(coded) ? [61, (coded + 64) % 256] : [coded];
   });
+  // No range fits a part without bytes, so an empty file is posted without parts.
+  if (!file.length) return Buffer.from(`=ybegin line=128 size=0 name=${name}\r\n=yend size=0 crc32=00000000\r\n`);
   return Buffer.concat([
     Buffer.from(`=ybegin part=${number} line=128 size=${file.length} name=${name}\r\n`
       + `=ypart begin=${offset + 1} end=${offset + part.length}\r\n`),
