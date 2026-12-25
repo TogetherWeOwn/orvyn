@@ -52,11 +52,22 @@ for config in "${configs[@]}"; do
     previous=$(jq -er '.versions | map("\(.version_id) (\(.percentage)%)") | select(length > 0) | join(", ")' <<< "$status")
   elif [[ $(<"$status_error") == *"This Worker does not exist on your account. [code: 10007]"* ]]; then
     previous="none (first deploy)"
+    status=
   else
     cat "$status_error" >&2
     exit 1
   fi
   printf -- '- Previous versions for %s · %s\n' "$config" "$previous" >> "$summary"
+  # This version's lane objects send reports that only a compatible original object records.
+  if [[ $config == "$articles" && -n $status ]]; then
+    live=$(jq -r '.versions | if length == 1 and .[0].percentage == 100 then .[0].version_id else empty end' <<< "$status")
+    if [[ -z $live ]] || ! "${wrangler[@]}" versions view "$live" --config "$config" "${env_args[@]}" --json |
+      jq -e --arg reports "lease-reports=$lease_reports" '.annotations | (.["workers/tag"] // "" | test("^[0-9a-f]{40}$"))
+        and (.["workers/message"] // "" | split(" ")[0] == $reports)' > /dev/null; then
+      echo "::error::Articles must run one version at 100% that takes lease reports $lease_reports. See Lease reports in docs/operations/03_release.md. Nothing was changed."
+      exit 1
+    fi
+  fi
 done
 bookmark=$("${wrangler[@]}" d1 time-travel info DB --config "$control" "${env_args[@]}" --json | jq -er '.bookmark')
 printf -- '- D1 bookmark before migrations · %s\n' "$bookmark" >> "$summary"

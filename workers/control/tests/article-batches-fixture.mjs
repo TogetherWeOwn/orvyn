@@ -159,7 +159,7 @@ export class ProviderConnections extends DurableObject {
     const response = await this.provider.fetch(request);
     if (lease) {
       const answer = await response.clone().text();
-      await tell("leased", { job: lease.job, failure: lease.failure, status: response.status, answer });
+      await tell("leased", { job: lease.job, failure: lease.failure ?? lease.refused, status: response.status, answer });
     }
     return response;
   }
