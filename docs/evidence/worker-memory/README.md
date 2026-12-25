@@ -2,6 +2,8 @@
 
 **Verdict: none of these can, in local workerd.** The worst of 43 synthetic archives in 31 groups needs at most 120.0 MB in one isolate, repeats included, with three download lanes and two unpacks in it. Cloudflare allows an isolate 128 MB. The same jobs needed up to 233.3 MB before [#334](https://github.com/TogetherWeOwn/orvyn/issues/334) was fixed. The worst archives that the fuzzer built need 117.0 MB for the decoder and storage, under its line of 118.8 MB.
 
+**These numbers are from before #329 and `main` were merged in.** Four of the 31 groups were measured again after that, and [none of them needs more than 119.2 MB](#after-329-and-main-were-merged-in). The other 27 groups and the fuzzer were not.
+
 **Not measured.** Where Cloudflare places lanes and the decoder, and how it counts memory. See [what this doesn't prove](#what-this-doesnt-prove).
 
 All archives are synthetic. Nothing was deployed.
@@ -17,6 +19,21 @@ All archives are synthetic. Nothing was deployed.
 | Archives that can reach 128 MB, one lane | 8 of 43 | 0 of 43 | 0 |
 
 For the built Workers, "before" is #335 at `25520248` and "now" is `a8669743`. `main` here is `91f915e2`. MB is 1,000,000 bytes, so the limit used here is the lower reading of Cloudflare's [128 MB for JavaScript and WebAssembly together](https://developers.cloudflare.com/workers/platform/limits/#memory).
+
+## After #329 and `main` were merged in
+
+The worst group of this change, the worst group of #335 and two more in which two archives unpack at once ran again on #329 at `b86a75e0` and `main` at `a840dbaa`. The most MB that the isolate can hold in each job:
+
+| Job | #335, 3 lanes | This change, 3 lanes | #335, 1 lane | This change, 1 lane |
+|---|---|---|---|---|
+| a long job file and many volumes | **142.9** | 119.2 | 126.5 | 117.7 |
+| two small windows at once | 126.0 | 69.1 | 119.2 | 69.7 |
+| three sets of volumes at once | **214.3** | 83.1 | **136.9** | 74.9 |
+| two small windows at once with an SFV file that has to read them | **151.1** | 69.2 | 119.5 | 69.5 |
+
+Each number is one run. "Two small windows at once" went over 128 MB on #335 before the merge and stayed below it in this run. That job varies by steps of 16 MB, as [described below](#the-upload-peak-after-the-downloads). Both versions wrote the same files, which match what the archives were built from. All of it ran on one virtual machine with 4 cores.
+
+The rows are in `merged-*.json`. "#335" is `4ca1c1ac`. Its rows name `1e629ecc`, a local commit with exactly the same files. "This change" is `b7929ad3`, and only the test script and this folder have changed since. #329 keeps the folder of a job in another column, so the test script first refused every job. It reads both columns now, which gives it another hash than the older results have.
 
 ## Two archives at the same moment
 
@@ -289,6 +306,6 @@ node --experimental-wasm-jspi fuzz.mjs --replay ../results/before-1.json
 node --experimental-wasm-jspi fuzz.mjs search.json 75 1
 ```
 
-[`results/`](results) holds the rows of every table. `jobs-*.json` are the jobs above, `repeats.json` has more runs of the worst one, `throughput.json` is the speed table, `workers.json` is #335's own table with `main`, and `before-*.json` and `after-*.json` are the searches, of which `after-4.json` is the new one. `replay-*.txt` are the logs of the earlier searches' archives run again on this code. Archives are described as plans, and `build.mjs` turns a plan into bytes.
+[`results/`](results) holds the rows of every table. `jobs-*.json` are the jobs of the tables with every job, `merged-*.json` are the four groups measured after the merge, `repeats.json` has more runs of the worst one, `throughput.json` is the speed table, `workers.json` is #335's own table with `main`, and `before-*.json` and `after-*.json` are the searches, of which `after-4.json` is the new one. `replay-*.txt` are the logs of the earlier searches' archives run again on this code. Archives are described as plans, and `build.mjs` turns a plan into bytes.
 
 Node 24 can crash with `Check failed: jit_page_` during a long search. The fuzzer then starts that family again, at most four times. After any other crash it ends without a result file.
