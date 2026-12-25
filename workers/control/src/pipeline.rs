@@ -456,7 +456,12 @@ impl Artifact {
     }
 
     fn loss(&self) -> download::Loss {
-        download::Loss::read(self.loss.as_deref().unwrap_or_default())
+        match &self.loss {
+            Some(loss) => download::Loss::read(loss),
+            // An earlier version did not record what it lost or could not check.
+            None if !self.checked => download::Loss::read(&format!("0?{}", self.bytes)),
+            None => download::Loss::default(),
+        }
     }
 
     /// Whether both are the same staged object.

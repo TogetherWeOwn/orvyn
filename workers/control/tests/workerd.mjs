@@ -6166,8 +6166,9 @@ async function earlierVersionSmoke(db, bucket, staging, settings) {
     ["digest", ["earlier-look-alike", "swap-par2", "swap-recovery"], 0, []],
     ["planned", ["parity-film", "swap-par2"], 0, []],
     ["kept", ["parity-encrypted"], 1, [encrypted], "3"],
-    ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "2"],
-    ["kept", ["parity-encrypted", "parity-blank-index"], 1, [], "3"],
+    // The earlier version did not record whether the blank file arrived whole, so the check already refuses.
+    ["kept", ["parity-encrypted", "parity-blank-index"], 0, [], "2"],
+    ["kept", ["parity-encrypted", "parity-blank-index"], 0, [], "3"],
   ]) {
     const early = mode === "early";
     Object.assign(settings.output, { direct_unpack: early || mode === "cleaned", password_action: early ? "fail" : "keep_archive" });
