@@ -1535,7 +1535,7 @@ impl ProviderConnections {
                                                 let bytes = body.len();
                                                 Some(serde_json::json!({
                                                     "bytes": bytes, "elapsed_ms": elapsed_ms,
-                                                    "mb_s": (elapsed_ms != 0).then(|| bytes as f64 / elapsed_ms as f64 / 1000.0),
+                                                    "mb_s": (elapsed_ms != 0).then_some(bytes as f64 / elapsed_ms as f64 / 1000.0),
                                                 }))
                                             }
                                             Some(Err(NntpError::Unavailable(_))) => {
