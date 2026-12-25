@@ -14,7 +14,7 @@ import { manifestDelayMs, manifestSizes } from "./sfv-manifest-fixture.mjs";
 import { abortCanary, installStagingAbortFaults, journalCanary, stagingAbortFixture } from "./staging-abort-fixture.mjs";
 
 const shard = process.argv[3] ?? "all";
-if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
+if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-manual", "sample-resume-app", "sample-failure-manual", "sample-failure-app", "queue", "dispatch-window", "archives", "operations", "signatures", "raw", "catalogs", "sfv", "parity-names", "publication-journal", "publish-claim", "step-stats", "lane-stats", "lanes", "extracted-scopes"].includes(shard)) {
   throw new Error(`Unknown workerd smoke shard: ${shard}`);
 }
 if (shard === "all" || shard === "operations") {
@@ -2405,6 +2405,41 @@ async function assertBulkJobCommands(db) {
       db.prepare(`DELETE FROM jobs WHERE ${select}`).bind(fixtureIds),
       db.prepare("UPDATE queue_control SET paused = 0 WHERE id = 1"),
     ]);
+  }
+}
+
+async function assertDispatchWindow(db) {
+  const settings = await api("/api/settings");
+  const save = (completed_path) => api("/api/settings", {
+    method: "PUT", body: JSON.stringify({ ...settings, completed_path }),
+  });
+  const setTag = (tag) => db.prepare("UPDATE queue_control SET dispatch_tag = ? WHERE id = 1").bind(tag).run();
+  for (const id of ["window-other", "window-tagged"]) parts.set(`<${id}>`, [`${id}.txt`, empty]);
+  assert.equal(await db.prepare("SELECT dispatch_tag FROM queue_control WHERE id = 1").first("dispatch_tag"), null);
+  await api("/api?mode=pause");
+  try {
+    await setTag("proof-0123abcd");
+    await save("/media/fixture-window");
+    const foreign = await add("proof-0123abcdef-other", ["window-other"], 2, "", { pp: "0" });
+    const tagged = await add("proof-0123abcd-tagged", ["window-tagged"], 2, "", { pp: "0" });
+    const ours = await finished(tagged);
+    assert.equal(ours.status, "Completed", ours.fail_message);
+    assert.ok(ours.storage.startsWith("/media/fixture-window/"), ours.storage);
+    assert.deepEqual(await db.prepare(`SELECT state, running, started, started_at_ms, snapshot
+      FROM jobs WHERE id = ?`).bind(foreign).first(),
+    { state: "queued", running: 0, started: 0, started_at_ms: null, snapshot: null });
+
+    await save("/media/after-window");
+    await setTag(null);
+    await api("/api?mode=resume");
+    const released = await finished(foreign);
+    assert.equal(released.status, "Completed", released.fail_message);
+    assert.ok(released.storage.startsWith("/media/after-window/"), released.storage);
+    console.log("Force jobs outside a dispatch window waited and ran after it");
+  } finally {
+    await setTag(null);
+    await save(settings.completed_path);
+    await api("/api?mode=resume");
   }
 }
 
@@ -5635,6 +5670,7 @@ async function queueSmoke(db, bucket, staging, runSweep) {
   const listedFinishes = (await api("/api/receipts?limit=200")).receipts.map(({ finished_ms }) => finished_ms);
   assert.deepEqual(listedFinishes, listedFinishes.toSorted((a, b) => b - a));
 
+  await assertDispatchWindow(db);
   console.log("Bandwidth schedules, feeds, inbox and notifications passed");
   return settings;
 }
@@ -7990,6 +8026,10 @@ try {
   if (shard.startsWith("sample-resume-")) await sampleResumeSmoke(db, bucket, staging, runSweep);
   if (shard.startsWith("sample-failure-")) await sampleFailureSmoke();
   if (shard === "all" || shard === "queue") settings = await queueSmoke(db, bucket, staging, runSweep);
+  if (shard === "dispatch-window") {
+    await fixtureSettings();
+    await assertDispatchWindow(db);
+  }
   if (shard === "all" || shard === "archives") await archiveSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "all" || shard === "operations") await operationsSmoke(db, bucket, staging, runSweep, settings);
   if (shard === "signatures") await signatureSmoke(bucket, await fixtureSettings());
