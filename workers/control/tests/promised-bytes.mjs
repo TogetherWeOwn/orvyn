@@ -52,8 +52,9 @@ export async function promisedBytesSmoke(context) {
   const described = [["film.bin", film]];
 
   const cases = [];
-  // Each case has the downloads and whether the job must fail, or undefined if it may. `files` are what the sets
+  // Each case has the downloads and whether the job must fail, or `either` if it may. `files` are what the sets
   // describe.
+  const either = "either";
   const check = (name, downloads, refuse = false, files = described) => cases.push({ name, downloads, refuse, files });
 
   // Files that a set does not describe, but that look like its volumes or have the name of its file.
@@ -80,8 +81,8 @@ export async function promisedBytesSmoke(context) {
       // A job may refuse a file that takes the name of the film but does not begin like it, and two names that
       // differ only in case.
       const [begun, cased] = [kind === "equally begun", name === "FILM.BIN"];
-      check(`${kind} other ${name} and enough recovery data`, [{ name, body }, enough], cased && !begun ? undefined : false);
-      check(`${kind} other ${name} beside a scrambled film`, [{ name: scrambled, body: film }, ...pair, { name, body }], cased || !begun ? undefined : false);
+      check(`${kind} other ${name} and enough recovery data`, [{ name, body }, enough], cased && !begun ? either : false);
+      check(`${kind} other ${name} beside a scrambled film`, [{ name: scrambled, body: film }, ...pair, { name, body }], cased || !begun ? either : false);
     }
   }
 
@@ -176,7 +177,7 @@ export async function promisedBytesSmoke(context) {
       const title = `named like a file of the ${order} set and ${amount} recovery data`;
       const alike = { name: "lone.bin", body: changed(film, 5_000) };
       // Without the blocks of the look-alike, which the first set replaced, the film cannot be rebuilt.
-      check(`look-alike ${title}`, [alike, ...sets], order === "first" && amount === "scarce" ? undefined : false, both);
+      check(`look-alike ${title}`, [alike, ...sets], order === "first" && amount === "scarce" ? either : false, both);
       check(`look-alike ${title} beside the film`, [alike, { name: scrambled, body: film }, ...sets], false, both);
       check(`look-alike without a checksum ${title}`, [{ ...alike, sizes: five, bare: [1] }, ...sets], true, both);
       for (const [lost, sums] of [[1, ""], [4, ""], [4, "bbbbb"]]) {
@@ -244,7 +245,7 @@ export async function promisedBytesSmoke(context) {
         }
         for (const [name, sum] of found) if (!known.has(sum)) problems.push(`unknown bytes in ${name}`);
         // The job cannot know that these are the bytes that were posted.
-        if (refuse && !problems.length) problems.push("completed without proof");
+        if (refuse === true && !problems.length) problems.push("completed without proof");
       }
       if ((await staging.list({ prefix: `_staging/${id}-` })).objects.length) problems.push("left staged objects");
       jobs += 1;
