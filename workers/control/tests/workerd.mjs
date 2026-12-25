@@ -19,6 +19,8 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 }
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
+  const { assertCorrectedPassword } = await import("./corrected-password.mjs");
+  await assertCorrectedPassword(process.argv[2]);
   await import("./warnings-batch.mjs");
   const { assertArticleBatches } = await import("./article-batches.mjs");
   await assertArticleBatches(process.argv[2]);

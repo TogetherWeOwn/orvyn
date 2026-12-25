@@ -84,6 +84,8 @@ thread_local! {
     static PENDING_STATS: RefCell<PendingStats> = RefCell::new(PendingStats::default());
     static RATE_SAMPLED: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
     static GROUPED_ARTICLES: Slots = const { Slots::new(GROUPED_ARTICLE_SLOTS) };
+    /// The configuration key, read once. It keeps a stored digest from confirming a guessed password.
+    static LOGIN_KEY: Cell<[u8; 32]> = const { Cell::new([0; 32]) };
 }
 
 fn add_stats(server: &config::Server, counters: &ServerCounters) {
@@ -665,6 +667,7 @@ struct IdleSession {
 #[cfg(feature = "articles-worker")]
 impl DurableObject for ProviderConnections {
     fn new(state: State, env: Env) -> Self {
+        LOGIN_KEY.set(config::config_key(&env).unwrap_or_default());
         Self {
             state,
             connections: ConnectionLimit::new(const { NonZeroU16::new(4).unwrap() })
@@ -1725,6 +1728,7 @@ impl ProviderConnections {
 }
 
 struct Cooldown {
+    /// A refused login. It holds back only that password, so that a corrected one works at once.
     account: String,
     /// The connection limit of a job that stopped. Its account may have been replaced by one
     /// that has connections left, so this holds back only the account that met the limit.
@@ -1759,8 +1763,12 @@ impl Cooldown {
     fn new(server: &config::Server) -> Self {
         let endpoint = format!("{}:{}", server.host_key(), server.port);
         let account = crate::pipeline::hex_bytes(&Sha256::digest(server.login.username.as_bytes()));
+        let login = Sha256::new_with_prefix(LOGIN_KEY.get())
+            .chain_update(&account)
+            .chain_update(&server.login.password)
+            .finalize();
         Self {
-            account: format!("account:{account}"),
+            account: format!("account:{}", crate::pipeline::hex_bytes(&login)),
             limit: format!("limit:{account}"),
             endpoint: format!("endpoint:{endpoint}"),
             manual: format!("manual:{endpoint}"),
