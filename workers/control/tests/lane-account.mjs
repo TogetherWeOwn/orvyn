@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { readFile, realpath } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
+import { migrate } from "./migrations.mjs";
+
+const root = new URL("../", import.meta.url);
+const configKey = randomBytes(32);
+/// How long a lane object uses a lease before it asks for another one.
+const LEASE_MS = 1_000;
+
+function seal(settings) {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", configKey, nonce);
+  return Buffer.concat([nonce, cipher.update(JSON.stringify(settings)), cipher.final(), cipher.getAuthTag()])
+    .toString("base64");
+}
+
+function article(id) {
+  const body = Buffer.from("abc");
+  const crc = crc32(body).toString(16).padStart(8, "0");
+  const data = Buffer.from(body.map((byte) => byte + 42)).toString("latin1");
+  return Buffer.from(`222 0 ${id}\r\n=ybegin line=128 size=3 name=a.txt\r\n${data}\r\n=yend size=3 crc32=${crc}\r\n.\r\n`, "latin1");
+}
+
+async function until(done, label) {
+  const deadline = Date.now() + 30_000;
+  while (!await done()) {
+    assert.ok(Date.now() < deadline, label);
+    await setTimeout(20);
+  }
+}
+
+/// Sends batches of two accounts through one lane object. Only the provider's original object
+/// knows the cooldowns, so a lease that it granted for one account says nothing about the other.
+export async function assertLaneAccount(wrangler) {
+  const { Miniflare, convertV4MiniflareOptions } = createRequire(await realpath(wrangler))("miniflare");
+  const modules = await Promise.all([
+    ["ESModule", "tests/lane-account-fixture.mjs"],
+    ["ESModule", "tests/article-batches-fixture.mjs"],
+    ["ESModule", "articles-build/index.js"],
+    ["CompiledWasm", "articles-build/index_bg.wasm"],
+  ].map(async ([type, path]) => ({
+    type, path: fileURLToPath(new URL(path, root)), contents: await readFile(new URL(path, root)),
+  })));
+  const contents = modules[2].contents.toString();
+  modules[2].contents = contents.replace('"cloudflare:sockets"', '"../tests/article-batches-fixture.mjs"');
+  assert.notEqual(modules[2].contents, contents, "the fixture replaces the provider's sockets");
+
+  const logins = [];
+  let leases = 0;
+  let leaseDelay = 0;
+  let login;
+  let body;
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    handleStructuredLogs() {},
+    workers: [{
+      name: "lane-account", compatibilityDate: "2026-04-01", modules,
+      bindings: { CONFIG_KEY: configKey.toString("base64"), BYOB_READS: "1" },
+      d1Databases: { DB: "lane-account" },
+      durableObjects: { PROVIDERS: { className: "ProviderConnections", useSQLite: true } },
+      async outboundService(request) {
+        const event = new URL(request.url).hostname.split(".")[0];
+        const { user, id } = await request.json();
+        if (event === "news") {
+          await body?.(id);
+          return new Response(article(id));
+        }
+        if (event === "leased") {
+          leases += 1;
+          await setTimeout(leaseDelay);
+        }
+        if (event !== "login") return new Response(null, { status: 204 });
+        logins.push(user);
+        return new Response(await login?.());
+      },
+    }],
+  }));
+  let release = () => {};
+  try {
+    const db = await mf.getD1Database("DB");
+    await migrate(db, wrangler);
+    const articles = await mf.getWorker("lane-account");
+    const providers = await mf.getDurableObjectNamespace("PROVIDERS");
+    await db.batch([
+      db.prepare("INSERT INTO configuration (id, sealed) VALUES (1, '')"),
+      ...["a", "b"].map((id) =>
+        db.prepare("INSERT INTO jobs (id, name, category, priority, bytes) VALUES (?1, ?1, 'fixture', 0, 3)").bind(id)),
+    ]);
+    const stop = db.prepare("UPDATE jobs SET state = 'completed', running = 0, cleanup = 0, snapshot = NULL WHERE running = 1");
+    /// Cleans up the job that runs and starts `id` with these settings, which are also the live ones.
+    const run = (id, sealed) => db.batch([
+      stop,
+      db.prepare("UPDATE configuration SET sealed = ? WHERE id = 1").bind(sealed),
+      db.prepare("UPDATE jobs SET state = 'active', running = 1, started = 1, snapshot = ? WHERE id = ?").bind(sealed, id),
+    ]);
+    const fixture = (path, sent) => articles.fetch(`https://articles.internal/fixture-${path}`, { method: "POST", body: sent });
+    const advance = (ms) => fixture("advance", String(ms));
+    const polls = async () => (await (await fixture("used")).json()).polls;
+
+    const wrong = [];
+    const check = (label, actual, expected) => {
+      try {
+        assert.deepEqual(actual, expected);
+      } catch {
+        wrong.push(`${label}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
+      }
+    };
+
+    const settings = (host, username, policy, port = 563) => ({
+      host, port, connections: 8, login: { username, password: "password" },
+      transport: { mode: "direct_tls" }, policy: { reuse_connections: true, ...policy },
+    });
+    let sent = 0;
+    /// Sends one batch through the original object, a numbered lane object or the Articles Worker.
+    const send = async (host, route, job, sealed, { count = 1, server = 0 } = {}) => {
+      const lane = typeof route === "number";
+      const target = route === "service" ? articles : providers.get(providers.idFromName(lane ? `${host}#${route}` : host));
+      const response = await target.fetch(`https://provider.internal/${{ service: "articles", original: "original" }[route] ?? "lane"}`, {
+        method: "POST",
+        body: JSON.stringify({
+          job, server, lanes: 1, ids: Array.from({ length: count }, () => `<${host}-${sent += 1}>`),
+          snapshot: createHash("sha256").update(sealed).digest("hex").slice(0, 32),
+          ...(lane && { shard: route, shards: 2 }),
+        }),
+      });
+      const reply = Buffer.from(await response.arrayBuffer());
+      return [response.status, response.status === 200
+        && JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE())).articles.filter(Boolean).length];
+    };
+    /// A batch's answer and the logins it took. An object can answer 429 while connections close.
+    const attempt = async (...batch) => {
+      const from = logins.length;
+      let answer;
+      await until(async () => (answer = await send(...batch))[0] !== 429, `${batch[0]}: a batch is answered`);
+      return [...answer, logins.slice(from)];
+    };
+
+    // The provider refuses a login while its job is cleaned up, and the next job has another
+    // account, or another port of the same host after an outage. `reader` met the refusal, and
+    // lane object 2 did not. With `warm` that one had read for the refused account just before.
+    const refusals = {
+      auth: { reply: "502 permission denied" },
+      limit: { reply: "502 too many connections" },
+      outage: { reply: "close", policy: { outage_backoff_seconds: 60 }, port: 443 },
+    };
+    const refuse = async (kind, reader, warm) => {
+      const name = `${kind}-${reader === 1 ? "lane" : reader}-${warm ? "warm" : "cold"}`;
+      const host = `${name}.example.net`;
+      const { reply, policy, port } = refusals[kind];
+      const refused = seal({ servers: [settings(host, "refused", policy)] });
+      const other = port ? "refused" : "other";
+      const replacement = seal({ servers: [settings(host, other, policy, port)] });
+      await run("a", refused);
+      if (warm) check(`${name}, lane object 2 before the refusal`, await attempt(host, 2, "a", refused), [200, 1, ["refused"]]);
+      login = async () => {
+        await stop.run();
+        return reply;
+      };
+      const from = logins.length;
+      const [, read] = await send(host, reader, "a", refused);
+      login = undefined;
+      check(`${name}, articles and logins of the refused batch`, [Boolean(read), logins.slice(from)], [false, ["refused"]]);
+
+      await run("b", replacement);
+      check(`${name}, replacement`, await attempt(host, 2, "b", replacement), [200, 1, [other]]);
+      for (const route of [2, 1, "original", "service"]) {
+        await run("a", refused);
+        check(`${name}, refused account again, ${route}`, await attempt(host, route, "a", refused), [503, false, []]);
+        await run("b", replacement);
+        check(`${name}, replacement after that`, (await attempt(host, 2, "b", replacement)).slice(0, 2), [200, 1]);
+      }
+      // The cooldown ends for this lane object too.
+      await advance(300_000);
+      await run("a", refused);
+      check(`${name}, refused account after its cooldown`, await attempt(host, 2, "a", refused), [200, 1, ["refused"]]);
+    };
+    for (const kind of Object.keys(refusals)) {
+      for (const warm of [false, true]) {
+        await refuse(kind, 1, warm);
+        // A limit that the original object meets itself holds back the whole host.
+        if (kind !== "limit") await refuse(kind, "original", warm);
+      }
+    }
+
+    // One account asks for its lease once a second, whichever job reads with it.
+    const warm = "warm.example.net";
+    const only = [0, 1].map(() => seal({ servers: [settings(warm, "only")] }));
+    const asked = [];
+    for (const [index, wait] of [0, 0, LEASE_MS - 1, 1, 0].entries()) {
+      await advance(wait);
+      const before = leases;
+      const job = index % 2 ? "b" : "a";
+      await run(job, only[index % 2]);
+      check(`warm lane object, batch ${index + 1}`, await attempt(warm, 2, job, only[index % 2]), [200, 1, index ? [] : ["only"]]);
+      asked.push(leases - before);
+    }
+    check("warm lane object, leases asked for with each batch", asked, [1, 0, 0, 1, 0]);
+
+    // Batches of two accounts wait for the same lane object's connections. Each asks for its own
+    // lease once, however often it looks for a free connection while the slow answers come.
+    const busy = "busy.example.net";
+    const both = seal({ servers: [settings(busy, "one"), settings(busy, "two", {}, 443)] });
+    await run("a", both);
+    const gate = Promise.withResolvers();
+    release = gate.resolve;
+    let reading = 0;
+    body = () => {
+      reading += 1;
+      return gate.promise;
+    };
+    const batches = [send(busy, 2, "a", both, { count: 4 })];
+    await until(() => reading === 4, "busy lane object: a batch reads on every connection");
+    const before = leases;
+    leaseDelay = 100;
+    await polls();
+    batches.push(send(busy, 2, "a", both), send(busy, 2, "a", both, { server: 1 }));
+    let seen = 0;
+    await until(async () => (seen += await polls()) >= 40, "busy lane object: both accounts wait");
+    check("busy lane object, leases asked for while two accounts wait", leases - before, 2);
+    check("busy lane object, articles asked for meanwhile", reading, 4);
+    gate.resolve();
+    // The last one can still get 429, because it needs one of the other account's connections closed.
+    check("busy lane object, first two batches", (await Promise.all(batches)).slice(0, 2), [[200, 4], [200, 1]]);
+
+    assert.deepEqual(wrong, [], `lane account\n${wrong.join("\n")}`);
+    process.stdout.write(`A lane object asks for a lease for each account: ${sent} articles\n`);
+  } finally {
+    release();
+    await mf.dispose();
+  }
+}

@@ -22,6 +22,8 @@ if (shard === "all" || shard === "operations") {
   await import("./warnings-batch.mjs");
   const { assertArticleBatches } = await import("./article-batches.mjs");
   await assertArticleBatches(process.argv[2]);
+  const { assertLaneAccount } = await import("./lane-account.mjs");
+  await assertLaneAccount(process.argv[2]);
   const { assertSocketMarker } = await import("./socket-marker.mjs");
   await assertSocketMarker(process.argv[2]);
   await import("../../par2-repair/tests/analytics.mjs");
