@@ -79,6 +79,20 @@ fn backend_failures_keep_their_fixed_message() {
 }
 
 #[test]
+fn yenc_file_mismatches_keep_their_message() {
+    for expected in [
+        "Articles in the same file have different yEnc filenames",
+        "Articles in the same file declare different yEnc sizes",
+    ] {
+        let raw = format!("storage backend download articles failed: {expected}");
+        let safe = safe_failure(&raw);
+        assert_eq!(safe, expected);
+        let reference = nzb_core::observability::Reference::job("job").step("download");
+        assert_eq!(cause(&reference.failure(&safe)), Some("yenc_mismatch"));
+    }
+}
+
+#[test]
 fn file_names_cannot_fake_a_storage_limit() {
     for raw in [
         "missing part movie-PartLimit(10000).mp4.002",
