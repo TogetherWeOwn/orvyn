@@ -24,6 +24,17 @@ SumOccupied(s, idx, targetPos, cnt, t, g) ==
                     ELSE 0
          IN add + SumOccupied(s, idx + 1, targetPos, cnt, t, g)
 
+RECURSIVE SumEarlierLiveWaiters(_, _, _)
+SumEarlierLiveWaiters(s, idx, targetPos) ==
+    IF idx >= targetPos \/ idx > Len(s) THEN 0
+    ELSE LET w == s[idx]
+             add == IF phase[w] = "waiting"
+                       /\ ttl[w] > 0
+                       /\ count[w] <= Limit
+                    THEN count[w]
+                    ELSE 0
+         IN add + SumEarlierLiveWaiters(s, idx + 1, targetPos)
+
 Retained(q) == SelectSeq(q, LAMBDA x: phase[x] # "done")
 
 ActiveHeld ==
@@ -65,12 +76,16 @@ PollGrant(l) ==
            p == Pos(r, l)
            occ == SumOccupied(r, 1, p, count, ttl, claimGranted)
            ok == p > 0 /\ (claimGranted[l] \/ (count[l] <= Limit /\ occ + count[l] <= Limit))
-           bypassed == ok /\ \E i \in 1..(p - 1):
+           pairwiseBypass == \E i \in 1..(p - 1):
                LET w == r[i]
                IN phase[w] = "waiting"
                   /\ ttl[w] > 0
                   /\ count[w] <= Limit
                   /\ ActiveHeld + count[w] + count[l] > Limit
+           earlierWaiters == SumEarlierLiveWaiters(r, 1, p)
+           cumulativeBypass ==
+               earlierWaiters > 0 /\ ActiveHeld + earlierWaiters + count[l] > Limit
+           bypassed == ok /\ (pairwiseBypass \/ cumulativeBypass)
        IN /\ (ok \/ r # queue)
           /\ queue' = r
           /\ phase' = IF ok THEN [phase EXCEPT ![l] = "holding"] ELSE phase

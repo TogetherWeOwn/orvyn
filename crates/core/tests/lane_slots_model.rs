@@ -218,21 +218,38 @@ impl<S: SlotOracle, const N: usize> Machine<S, N> {
                                 self.count[idx], self.limit
                             ));
                         }
+                        let mut earlier_live_waiters = 0usize;
                         for &ahead in self.queue.iter().take_while(|&&queued| queued != lane) {
                             let aidx = usize::from(ahead);
                             if self.phase[aidx] == Phase::Waiting
                                 && self.alive_until[aidx].get() > self.now
                                 && usize::from(self.count[aidx]) <= self.limit
-                                && active_before
-                                    + usize::from(self.count[aidx])
-                                    + usize::from(self.count[idx])
-                                    > self.limit
                             {
-                                return Err(format!(
-                                    "FIFO bypass: lane {lane} (count {}) granted ahead of live waiter {ahead} (count {}) with active {active_before} / limit {}",
-                                    self.count[idx], self.count[aidx], self.limit
-                                ));
+                                let ahead_count = usize::from(self.count[aidx]);
+                                earlier_live_waiters =
+                                    earlier_live_waiters.saturating_add(ahead_count);
+                                if active_before
+                                    .saturating_add(ahead_count)
+                                    .saturating_add(usize::from(self.count[idx]))
+                                    > self.limit
+                                {
+                                    return Err(format!(
+                                        "FIFO bypass: lane {lane} (count {}) granted ahead of live waiter {ahead} (count {ahead_count}) with active {active_before} / limit {}",
+                                        self.count[idx], self.limit
+                                    ));
+                                }
                             }
+                        }
+                        if earlier_live_waiters > 0
+                            && active_before
+                                .saturating_add(earlier_live_waiters)
+                                .saturating_add(usize::from(self.count[idx]))
+                                > self.limit
+                        {
+                            return Err(format!(
+                                "FIFO cumulative bypass: lane {lane} (count {}) granted ahead of earlier live waiters totaling {earlier_live_waiters} with active {active_before} / limit {}",
+                                self.count[idx], self.limit
+                            ));
                         }
                     }
                     self.phase[idx] = Phase::Holding;
@@ -696,6 +713,30 @@ fn fifo_partial_release_and_abandoned_lanes_work_with_deterministic_clocks() {
     c_alive.set(60);
     assert!(!slots.granted(&c, 29));
     assert!(slots.granted(&c, 30));
+}
+
+#[test]
+fn fifo_reserves_cumulative_earlier_live_waiters_not_only_max() {
+    let slots = Slots::new(3);
+    let a_alive = Rc::new(Cell::new(60));
+    let b_alive = Rc::new(Cell::new(60));
+    let c_alive = Rc::new(Cell::new(60));
+
+    let a = slots.claim(2, a_alive);
+    let b = slots.claim(2, b_alive);
+    let c = slots.claim(1, c_alive);
+
+    assert!(!slots.granted(&c, 10));
+    assert!(slots.granted(&a, 10));
+    assert!(!slots.granted(&b, 10));
+    assert!(!slots.granted(&c, 10));
+
+    a.release(1);
+    assert!(slots.granted(&b, 10));
+    assert!(!slots.granted(&c, 10));
+
+    drop(a);
+    assert!(slots.granted(&c, 10));
 }
 
 #[test]

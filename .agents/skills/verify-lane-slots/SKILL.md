@@ -16,7 +16,7 @@ Run the offline Rust model checker from the repository root.
 cargo test -p nzb-core --test lane_slots_model --locked
 ```
 
-Require exit zero and all 11 tests passing. The test binary drives the real `nzb_core::lane_slots::Slots` implementation with deterministic clocks. It checks safety invariants on every transition and uses strongly connected component fair-cycle elimination to prove progress.
+Require exit zero and all 12 tests passing. The test binary drives the real `nzb_core::lane_slots::Slots` implementation with deterministic clocks. It checks safety invariants on every transition and uses strongly connected component fair-cycle elimination to prove progress.
 
 Run `/statechart` on both TLA+ configurations.
 
@@ -25,7 +25,7 @@ Run `/statechart` on both TLA+ configurations.
 
 ## Scope
 
-The checks cover claim expiry at `alive_until <= now`, FIFO admission, and partial release via `Claim::release`. They also cover abandoned claims whose `Rc<Claim>` is never dropped, cancelled waiters, uninitialized `alive_until = 0` startup matching `Phase`, foreign claims, oversized waiters, and `usize` overflow boundaries.
+The checks cover claim expiry at `alive_until <= now`, pairwise and cumulative FIFO admission, and partial release via `Claim::release`. They also cover abandoned claims whose `Rc<Claim>` is never dropped, cancelled waiters, uninitialized `alive_until = 0` startup matching `Phase`, foreign claims, oversized waiters, and `usize` overflow boundaries.
 
 Both [LaneSlots.cfg](model/LaneSlots.cfg) and [lane_slots_model.rs](../../../crates/core/tests/lane_slots_model.rs) check up to 3 lanes at `Limit = 3`, requests in `{1, 2}`, `Lease = 2` ticks, and at most one claim per lane. Only [lane_slots_model.rs](../../../crates/core/tests/lane_slots_model.rs) checks `PROOF_LANES` at 3 lanes, `Limit = 2`, and requests `{1}`, plus sequential multi-batch claiming on one lane. Progress assumes weak fairness on `Renew`, `FinishHolding`, and `Tick`, and strong fairness on `PollGrant`. Safety assumes live holders keep renewing before `alive_until`.
 
@@ -41,7 +41,9 @@ Replay the reported action trace step by step against `Slots::claim`, `Slots::gr
 2. Run `cargo test -p nzb-core --test lane_slots_model --locked`. Expect the abandoned-lane regression tests and all three multi-lane model checks to fail with surviving-lane stalls.
 3. Undo that edit, then remove `if claim.alive_until.get() <= now { return false; }` or drop the `ClaimState::Granted` check for claims after `position`.
 4. Rerun `cargo test -p nzb-core --test lane_slots_model --locked`. Expect the targeted counterexample tests and all three multi-lane model checks to fail on `ActiveSlotBound`, `FIFO bypass`, or expired admission.
-5. Undo the scratch edit and rerun. Require all 11 tests to pass.
+5. Undo that edit, then reserve only the maximum earlier waiting claim instead of summing earlier waiting claims in `Slots::granted`.
+6. Rerun `cargo test -p nzb-core --test lane_slots_model --locked`. Expect `fifo_reserves_cumulative_earlier_live_waiters_not_only_max`, `model_check_proof_lanes_limit_two_proves_safety_and_progress`, and `model_check_three_lanes_proves_active_bound_fifo_and_fair_progress` to fail on `FIFO cumulative bypass`.
+7. Undo the scratch edit and rerun. Require all 12 tests to pass.
 
 ## Keep the check in sync
 
