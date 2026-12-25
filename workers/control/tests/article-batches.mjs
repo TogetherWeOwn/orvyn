@@ -481,12 +481,14 @@ export async function assertArticleBatches(wrangler) {
 
     // A kept connection dies beside a login, and the settings query before it logs in again
     // fails or finds the job stopped. The batch asks the provider for nothing more, and a
-    // refusal of the login counts whether it arrives before or after that query's answer.
-    const recheck = async (route, kind, change, order, fault = true) => {
-      const name = `recheck-${route}-${kind}-${change}-${order}-${fault ? "fault" : "none"}`;
+    // refusal of the login counts whether it arrives before or after that query's answer. In an
+    // `outage` the usage write fails too, which the batch waits for when the provider has a quota.
+    const recheck = async (route, kind, change, order, fault = "fault") => {
+      const name = `recheck-${route}-${kind}-${change}-${order}-${fault || "none"}`;
       const host = `closing-${name}.example.net`;
       const { reply, policy, endpoint } = refusals[kind] ?? {};
-      const provider = (user) => seal({ servers: [{ ...server(host, user), policy: { reuse_connections: true, ...policy } }] });
+      const quota = fault === "outage" && { quota_bytes: 1e9 };
+      const provider = (user) => seal({ servers: [{ ...server(host, user), policy: { reuse_connections: true, ...policy, ...quota } }] });
       const [before, after] = [provider("before"), provider("after")];
       const twoDead = order === "two-dead";
       await run("a", before);
@@ -532,6 +534,12 @@ export async function assertArticleBatches(wrangler) {
         if (!fault) globalThis.setTimeout(answered.resolve, 100);
         return fault ? "fail" : undefined;
       };
+      let unsaved = 0;
+      on.usage = (id) => {
+        if (id !== object || !queries || !quota) return undefined;
+        unsaved += 1;
+        return "fail";
+      };
       on.failed = () => answered.resolve();
       const from = logins.length;
       await watch("settings");
@@ -540,6 +548,7 @@ export async function assertArticleBatches(wrangler) {
       for (const event of Object.keys(on)) delete on[event];
       await check(`${name}, batch`, [status, count], [fault ? 500 : 409, false]);
       await check(`${name}, logins, and logins and articles after the query`, [logins.length - from, used], [twoDead ? 0 : 1, 0]);
+      if (quota) await check(`${name}, failed usage writes`, unsaved, 1);
       const running = change === "running";
       if (route === "lane") await check(`${name}, reports and grants`, reports, reply ? [[running ? 503 : 409, false]] : []);
 
@@ -565,6 +574,7 @@ export async function assertArticleBatches(wrangler) {
           for (const change of ["running", "cleared", "login"]) await recheck(route, kind, change, order);
         }
         await recheck(route, kind, "cleared", "recheck-first", false);
+        for (const order of ["refusal-first", "recheck-first"]) await recheck(route, kind, "running", order, "outage");
       }
       // A login that the provider accepts, and a second dead connection.
       for (const order of ["recheck-first", "two-dead"]) {
