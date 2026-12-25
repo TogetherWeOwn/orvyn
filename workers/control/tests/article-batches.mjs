@@ -22,7 +22,7 @@ const server = (host, username, connections = 4) => ({
   host, port: 563, connections, login: { username, password: randomBytes(12).toString("hex") },
   transport: { mode: "direct_tls" },
 });
-const first = seal({ servers: [server("first.example.net", "first"), server("narrow.example.net", "narrow", 1)] });
+const first = seal({ servers: [server("first.example.net", "first"), { ...server("narrow.example.net", "narrow", 1), policy: { quota_bytes: 1e9 } }] });
 const second = seal({ servers: [server("second.example.net", "second")] });
 const live = seal({ servers: [] });
 
@@ -34,9 +34,13 @@ const stopped = {
   "paused without the slot": "state = 'paused', running = 0",
 };
 
-async function until(done, label) {
+/// Polls until `done`, and fails as soon as one of `batches` ends before that.
+async function until(done, label, batches = []) {
   const deadline = Date.now() + 30_000;
+  let ended;
+  for (const batch of batches) batch.then((answer) => ended = answer, (err) => ended = String(err));
   while (!await done()) {
+    assert.ok(!ended, `${label}: a batch ended first with ${JSON.stringify(ended)}`);
     assert.ok(Date.now() < deadline, label);
     await setTimeout(20);
   }
@@ -184,14 +188,18 @@ export async function assertArticleBatches(wrangler) {
 
     await run("a", first);
     const reading = send("service", "a", first, { ids: ["<held>"], server: 1 });
-    while (!asked.some((line) => line.endsWith("<held>"))) await setTimeout(10);
+    await until(() => asked.some((line) => line.endsWith("<held>")), "the first batch reads", [reading]);
+    await used();
     const waiting = send("service", "a", first, { ids: ["<waited>"], server: 1 });
-    await setTimeout(500);
+    let polled = 0;
+    await until(async () => (polled += (await used()).polls) >= 5, "the second batch waits", [reading, waiting]);
     await stop("a", stopped["finished and cleaned up"]);
     held.resolve();
     assert.equal((await reading).status, 200, "a batch that was already reading ends normally");
     await check("batch that waited for a connection while its job stopped",
       waiting.then(({ status }) => [status, asked.some((line) => line.endsWith("<waited>"))]), [409, false]);
+    // The check right after the wait refuses it, so it does not get to the provider's quota.
+    await check("quota queries after that wait", used().then(({ quotas }) => quotas), 0);
 
     const read = (id) => asked.filter((line) => line.endsWith(` ${id}`)).map((line) => line.split(" ")[0]);
     const restart = (sealed) => db.batch([
@@ -217,11 +225,11 @@ export async function assertArticleBatches(wrangler) {
       const waited = `<waited-${name}>`;
       const holder = send(route, "a", before, { ids, host, lanes: 1 });
       try {
-        await until(() => ids.every((id) => read(id).length), `${name}: the first batch reads`);
+        await until(() => ids.every((id) => read(id).length), `${name}: the first batch reads`, [holder]);
         await used();
         const late = send(route, "a", tagged && before, { ids: [waited], host });
         let polls = 0;
-        await until(async () => (polls += (await used()).polls) >= 5, `${name}: the second batch waits`);
+        await until(async () => (polls += (await used()).polls) >= 5, `${name}: the second batch waits`, [holder, late]);
         assert.deepEqual(read(waited), [], `${name}: the second batch has not read`);
         if (change !== "running") await restart(after);
         gate.resolve();
