@@ -33,7 +33,7 @@ The worst group of this change, the worst group of #335 and two more in which tw
 
 Each number is one run. "Two small windows at once" went over 128 MB on #335 before the merge and stayed below it in this run. That job varies by steps of 16 MB, as [described below](#the-upload-peak-after-the-downloads). Both versions wrote the same files, which match what the archives were built from. All of it ran on one virtual machine with 4 cores.
 
-The rows are in `merged-*.json`. "#335" is `4ca1c1ac`. Its rows name `1e629ecc`, a local commit with exactly the same files. "This change" is `b7929ad3`, and only the test script and this folder have changed since. #329 keeps the folder of a job in another column, so the test script first refused every job. It reads both columns now, which gives it another hash than the older results have.
+The rows are in `merged-*.json`. "#335" is `4ca1c1ac`. Its rows name `1e629ecc`, a local commit with exactly the same files. "This change" is `b7929ad3`. Since then only tests, this folder and three source files with the lint changes of #355 have changed. #329 keeps the folder of a job in another column, so the test script first refused every job. It reads both columns now, which gives it another hash than the older results have.
 
 ## Two archives at the same moment
 
