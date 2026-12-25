@@ -702,6 +702,7 @@ async fn run_slice(
                 name: path,
                 bytes: catalog.member.size,
                 complete: true,
+                verbatim: false,
                 digest: None,
                 crcs: None,
                 etag: None,

@@ -51,6 +51,7 @@ mod publication;
 mod rar5;
 mod saved_names;
 mod staged_generation;
+mod stand_in;
 mod stored;
 mod volumes;
 
@@ -441,6 +442,9 @@ struct Artifact {
     name: String,
     bytes: u64,
     complete: bool,
+    /// Published under this name, whatever the naming settings say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verbatim: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<DownloadDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +468,7 @@ impl Artifact {
             name,
             bytes: staged.bytes(),
             complete: true,
+            verbatim: false,
             digest: None,
             crcs: None,
             etag: staged.etag().map(str::to_owned),
@@ -1598,6 +1603,7 @@ impl Pipeline {
             name,
             bytes: cursor.offset,
             complete,
+            verbatim: false,
             // The digest describes the bytes that were sent. An object found by HEAD may hold
             // others, so PAR2 has to read it.
             digest: digest
@@ -1721,6 +1727,7 @@ impl Pipeline {
             let mut verified_groups = BTreeSet::new();
             let mut unread = false;
             let mut checked = Vec::new();
+            let mut original_names = Vec::new();
             crate::meter::processed(downloads.iter().map(|artifact| artifact.bytes).sum());
             let scopes = StagedScopes::load(
                 &context.journal(),
@@ -1800,10 +1807,12 @@ impl Pipeline {
                     }
                     if !recognized_filename(&artifact.name) {
                         if let Some(extension) = signature_extension(&prefix) {
-                            artifact.name = format!(
+                            let name = format!(
                                 "{}.{extension}",
                                 artifact.scope.rsplit('-').next().unwrap_or("file")
                             );
+                            let original = std::mem::replace(&mut artifact.name, name.clone());
+                            original_names.push((name, original));
                         }
                     }
                 }
@@ -1840,6 +1849,10 @@ impl Pipeline {
             let mut group = 0;
             let mut claimed = FileNames::default();
             let mut covered = BTreeSet::new();
+            let mut lenders = Vec::new();
+            let mut replaced = Vec::new();
+            let mut finished = Vec::new();
+            let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut strays = lent.iter().collect::<Vec<_>>();
             for parity_group in &parity {
                 let mut volumes = parity_group.volumes.iter().collect::<Vec<_>>();
@@ -1869,7 +1882,14 @@ impl Pipeline {
                 let id = hex_bytes(&set.id());
                 verified_groups.insert(id.clone());
                 strays.retain(|group| !group.volumes.iter().any(|volume| set.holds(volume)));
-                match_parity_names(
+                let present: Vec<_> = set
+                    .files()
+                    .iter()
+                    .map(|file| {
+                        std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
+                    })
+                    .collect();
+                let taken = match_parity_names(
                     context,
                     &scopes,
                     &first_16k,
@@ -1885,6 +1905,15 @@ impl Pipeline {
                         .filter_map(|file| std::str::from_utf8(&file.name).ok())
                         .map(str::to_owned),
                 );
+                let absent = stand_in::lend(
+                    context,
+                    &scopes,
+                    &set,
+                    &covered,
+                    &mut identify_budget,
+                    &mut files,
+                )
+                .await?;
                 let mut inputs = BTreeMap::new();
                 for file in set.files() {
                     if let Ok(name) = std::str::from_utf8(&file.name) {
@@ -1985,7 +2014,50 @@ impl Pipeline {
                         files.insert(name.clone(), Artifact::staged(&scope, key, name, &result));
                     }
                 }
+                // A name that differs in case only is the name of the file, not a scrambled one.
+                replaced.extend(taken.into_iter().filter_map(|(target, old)| {
+                    let now = files.get(&target)?;
+                    ((&now.scope, &now.key) != (&old.scope, &old.key)
+                        && !old.name.eq_ignore_ascii_case(&target))
+                    .then_some(old)
+                }));
+                if files
+                    .values()
+                    .chain(&replaced)
+                    .any(|download| !download.complete)
+                {
+                    // Not a file whose repair replaced a download with the same name. That download
+                    // can be another file, and dropping one more would hide it.
+                    let kept = |position: usize, name: &[u8]| {
+                        !present[position]
+                            || std::str::from_utf8(name)
+                                .ok()
+                                .and_then(|name| files.get(name))
+                                .is_some_and(|artifact| artifact.scope != scope)
+                    };
+                    finished.extend(
+                        set.files()
+                            .iter()
+                            .enumerate()
+                            .filter(|(position, file)| kept(*position, &file.name))
+                            .filter_map(|(_, file)| file.checksum(set.block_size())),
+                    );
+                }
+                lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
+                    Some((lender?, verified.files()[position].complete))
+                }));
                 group += 1;
+            }
+            // The first 16 KiB do not prove that a download is the file that took its place, so it
+            // comes back, unless a set has a file with its name. It waits for the last set, because
+            // a set that finds two candidates for one file takes none.
+            for old in replaced {
+                if !files.contains_key(&old.name) {
+                    unknown +=
+                        usize::from(!old.complete && old.name == format!("unknown-{}", old.scope));
+                    lenders.push((old.name.clone(), false));
+                    files.insert(old.name.clone(), old);
+                }
             }
 
             if let Some(unverified) = deferred_groups.difference(&verified_groups).next() {
@@ -1996,6 +2068,7 @@ impl Pipeline {
                     deferred: None,
                 });
             }
+            stand_in::retire(&self.env, context, &finished, &mut files, &mut unknown).await?;
             // A lost volume, or one without a readable packet, may describe the files that no
             // set covers. Its name proves nothing, because two sets can share a base name.
             unread |= !strays.is_empty();
@@ -2060,14 +2133,18 @@ impl Pipeline {
                     retained: Vec::new(),
                 })
             } else {
+                // What lent its blocks is not the finished file, unless PAR2 found no damage in it.
+                // It is published as it came, but not unpacked: an archive with damage would fail.
+                let copies = stand_in::copies(&lenders, &covered, &original_names, &mut files);
                 let (verified, unchecked): (Vec<_>, Vec<_>) = files
                     .into_values()
                     .partition(|artifact| covered.contains(&artifact.name));
-                if unchecked.is_empty() {
+                if unchecked.is_empty() && copies.is_empty() {
                     Ok(Verified::Files(
                         verified.into_iter().chain(retained).collect(),
                     ))
                 } else {
+                    retained.extend(copies);
                     Ok(Verified::Fallback {
                         unchecked_archives: unchecked,
                         verified,
@@ -2907,8 +2984,7 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
                     if pp == 1 {
                         break (unchecked_archives, true, covered, retained);
                     }
-                    unchecked_archives.extend(retained);
-                    break (unchecked_archives, false, BTreeSet::new(), Vec::new());
+                    break (unchecked_archives, false, BTreeSet::new(), retained);
                 }
                 Verified::NeedRecovery {
                     blocks,
@@ -4381,6 +4457,8 @@ fn reusable(checked: &[CheckedFile]) -> usize {
         .count()
 }
 
+/// Gives each download with the length and the first 16 KiB of a PAR2 file the name of that file.
+/// Returns those downloads as they came, each with its new name.
 async fn match_parity_names(
     context: &Phase<'_>,
     scopes: &StagedScopes,
@@ -4389,7 +4467,7 @@ async fn match_parity_names(
     earlier: &BTreeSet<String>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) -> Result<()> {
+) -> Result<Vec<(String, Artifact)>> {
     use md5::{Digest, Md5};
     use nzb_storage::RangeStore;
 
@@ -4439,6 +4517,7 @@ async fn match_parity_names(
             matches.entry(*target).or_default().push(name.clone());
         }
     }
+    let mut taken = Vec::new();
     for (target, mut names) in matches {
         let objects = names
             .iter()
@@ -4459,11 +4538,12 @@ async fn match_parity_names(
             if old == &format!("unknown-{}", artifact.scope) {
                 *unknown -= 1;
             }
+            taken.push((target.to_owned(), artifact.clone()));
             artifact.name = target.into();
             files.insert(artifact.name.clone(), artifact);
         }
     }
-    Ok(())
+    Ok(taken)
 }
 
 async fn normalize_archive_outputs(
