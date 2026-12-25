@@ -1,6 +1,6 @@
 name: PR Vouch
 
-on:
+on: # zizmor: ignore[dangerous-triggers] no PR code checkout; labels PR authors with mitchellh/vouch
   pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   issue_comment:
