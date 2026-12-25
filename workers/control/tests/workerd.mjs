@@ -20,6 +20,10 @@ if (!["all", "doctor", "client", "sample-manual", "sample-app", "sample-resume-m
 if (shard === "all" || shard === "operations") {
   await import("./maintenance.mjs");
   await import("./warnings-batch.mjs");
+  const { assertArticleBatches } = await import("./article-batches.mjs");
+  await assertArticleBatches(process.argv[2]);
+  const { assertSocketMarker } = await import("./socket-marker.mjs");
+  await assertSocketMarker(process.argv[2]);
   await import("../../par2-repair/tests/analytics.mjs");
 }
 if (shard === "all" || shard === "queue") {
@@ -1949,6 +1953,17 @@ function request(path, { assertion = validAssertion, ...options } = {}) {
   const headers = new Headers(options.headers);
   if (assertion !== null) headers.set("Cf-Access-Jwt-Assertion", assertion);
   return mf.dispatchFetch(`http://localhost${path}`, { ...options, headers });
+}
+/// Runs `send` while a job without a Workflow holds the queue slot, so that its batches are read.
+async function withBatchJob(db, send) {
+  const job = `provider-batch-${randomBytes(4).toString("hex")}`;
+  await db.prepare(`INSERT INTO jobs (id, name, category, priority, bytes, state, running, started, snapshot)
+    SELECT ?, 'Provider batch', 'default', 0, 1, 'active', 1, 1, sealed FROM configuration WHERE id = 1`).bind(job).run();
+  try {
+    await send(job);
+  } finally {
+    await db.prepare("UPDATE jobs SET state = 'deleted', hidden = 1, running = 0, snapshot = NULL WHERE id = ?").bind(job).run();
+  }
 }
 async function api(path, options = {}) {
   const response = await request(path, { ...options, headers: { ...options.headers, "X-API-Key": key } });
@@ -7369,35 +7384,29 @@ async function operationsSmoke(db, bucket, staging, runSweep, existingSettings) 
   proxyConfig.outbound_proxy.host = "127.0.0.1";
   proxyConfig.outbound_proxy.port = 1;
   await api("/api/settings", { method: "PUT", body: JSON.stringify(proxyConfig) });
-  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(fileJob).run();
-  try {
+  await withBatchJob(db, async (job) => {
     const ref = "8a123456789abce0-SEA";
     const response = await providerWorker.fetch("https://articles.internal/articles", {
       method: "POST", headers: { "x-request-id": ref },
-      body: JSON.stringify({ job: fileJob, server: 1, ids: ["<proxy-refused@fixture>"] }),
+      body: JSON.stringify({ job, server: 1, ids: ["<proxy-refused@fixture>"] }),
     });
     const body = Buffer.from(await response.arrayBuffer());
     const envelope = JSON.parse(body.subarray(4, 4 + body.readUInt32LE()));
     assert.deepEqual((envelope.batch ?? envelope).errors, [0], "an unreachable proxy cannot confirm a missing article");
     await until(() => observations.some((line) => line.includes(`ref: '${ref}'`)
       && line.includes("error_class: 'proxy_connect_failed'")));
-  } finally {
-    await db.prepare("UPDATE jobs SET snapshot = NULL WHERE id = ?").bind(fileJob).run();
-  }
+  });
   await api("/api/settings", { method: "PUT", body: JSON.stringify({ ...tlsSettings, outbound_proxy: null }) });
   await db.prepare("INSERT INTO server_transfer_daily VALUES (?, ?, unixepoch('now', 'start of day'), ?, ?, ?)")
     .bind(primaryProvider.host, primaryProvider.port, 250, 5, 2).run();
   const statusBefore = await arr("server_stats");
   assert.equal(statusBefore.servers[primaryProvider.host].quota_used, 900);
   assert.equal(statusBefore.day, 250);
-  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(fileJob).run();
-  try {
+  await withBatchJob(db, async (job) => {
     assert.equal((await providerWorker.fetch("https://articles.internal/articles", {
-      method: "POST", body: JSON.stringify({ job: fileJob, server: 1, ids: ["<quota-test@fixture>"] }),
+      method: "POST", body: JSON.stringify({ job, server: 1, ids: ["<quota-test@fixture>"] }),
     })).status, 423);
-  } finally {
-    await db.prepare("UPDATE jobs SET snapshot = NULL WHERE id = ?").bind(fileJob).run();
-  }
+  });
   parts.set("<quota-held>", ["quota.txt", empty]);
   const heldByProviders = await add("Provider quota hold", ["quota-held"], 0, "", { pp: "0" });
   await setTimeout(300);
@@ -7563,13 +7572,14 @@ async function laneSmoke(db, bucket) {
   // The proxy is unreachable, so every batch comes back at once with only errors in its body.
   settings.outbound_proxy = { host: "127.0.0.1", port: 1 };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
-  await db.prepare("UPDATE jobs SET snapshot = (SELECT sealed FROM configuration WHERE id = 1) WHERE id = ?").bind(aborted).run();
   const unread = providers.get(providers.idFromName("unread"));
-  const body = JSON.stringify({ job: aborted, server: 1, ids: Array.from({ length: 16 }, (_, i) => `<unread-${i}>`) });
-  for (const batch of [1, 2]) {
-    const { status } = await unread.fetch("https://provider.internal/fixture-unread", { method: "POST", body });
-    assert.equal(status, 200, `batch ${batch} is served although nobody reads the one before it`);
-  }
+  await withBatchJob(db, async (job) => {
+    const body = JSON.stringify({ job, server: 1, ids: Array.from({ length: 16 }, (_, i) => `<unread-${i}>`) });
+    for (const batch of [1, 2]) {
+      const { status } = await unread.fetch("https://provider.internal/fixture-unread", { method: "POST", body });
+      assert.equal(status, 200, `batch ${batch} is served although nobody reads the one before it`);
+    }
+  });
   process.stdout.write(`Aborted download lanes gave their article slots back, ${reread} articles read again\n`);
 }
 
