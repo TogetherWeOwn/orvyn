@@ -5954,8 +5954,8 @@ async function parityNameSmoke(bucket, staging, settings) {
   parts.set("<parity-damaged-film>", ["film.bin", corruptCopy]);
   parts.set("<parity-shared-name>", ["swap.par2", parts.get("<shared-a-par2>")[1]]);
   const shared = await published("PAR2 damaged index with another set's name",
-    ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
-    [["film.bin", film], ["a.bin", sharedBytes], ["d0", corruptCopy], blank]);
+    ["spoiled-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"],
+    [["film.bin", film], ["a.bin", sharedBytes], blank]);
   const halves = (article, [name, body]) => [body.subarray(0, 256), body.subarray(256)].map((half, position) => {
     parts.set(`<${article}-${position}>`, [name, half, position * 256, body.length]);
     return `${article}-${position}`;
@@ -6009,6 +6009,9 @@ async function parityNameSmoke(bucket, staging, settings) {
     ["PAR2 unreadable volume of another set with its name", ["spoiled-film", "swap-par2", "swap-recovery", "parity-silent-volume", "parity-damaged-other"]],
     ["PAR2 lost volume beside another file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume", "parity-note"]],
     ["PAR2 without a readable index", ["parity-damaged-film", "parity-blank-index"]],
+    // The unreadable file may describe the download that is not the film.
+    ["PAR2 without a readable index beside a repaired film",
+      ["parity-damaged-film", "parity-blank-index", "swap-recovery", "parity-shared-name", "shared-a"]],
     ["PAR2 never arrived", ["parity-damaged-film", "parity-lost"]],
     // Nothing shows what the lost file was, also when a checksum file proves the others.
     ["PAR2 lost volume and no other file", ["spoiled-film", "swap-par2", "swap-recovery", "parity-lost-volume"]],
@@ -6467,7 +6470,8 @@ async function damagedStartSmoke(bucket, published, fetched) {
       post(par2Index([note], 8_192, true), { name: "note.par2" })], [...repaired, note, ["d0", other]]],
     // This one differs from both files in the first block only, so it can be a damaged copy of the file with its name.
     ["damaged file with blocks of another file", [post(changed(versions[1][1], 100), { name: versions[1][0] }),
-      ...versions.map((file, position) => post(par2Index([file], 4_096, true), { name: `${position}.par2` }))], versions],
+      ...versions.map((file, position) => post(par2Index([file], 4_096, true), { name: `${position}.par2` }))],
+      [...versions, ["d0", changed(versions[1][1], 100)]]],
     ["file without PAR2", [post(film), ...parity(), post(lone, { sizes: [4_096, 4_904], lost: 0, whole: lone })], null],
     // Every byte that arrived is a byte of the film. Only the lost article was different.
     ["look-alike with a different lost start", [post(otherStart, { ...lostStart, whole: otherStart }), ...parity()], null],
