@@ -6307,6 +6307,70 @@ async function extractedScopeSmoke(bucket, staging, settings) {
   if (standalone) console.log(JSON.stringify({ files: members.length, batched, paged, outputs: actual }));
 }
 
+async function extractedParitySmoke(bucket, staging, settings) {
+  const { output, reject_duplicates } = settings;
+  settings.output = { ...output, verify_extracted_parity: true };
+  settings.reject_duplicates = false;
+  const save = () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const digest = (body) => createHash("sha256").update(body).digest("hex");
+  const fixture = (article) => parts.get(`<${article}>`)[1];
+  const changed = (body, change) => { const copy = Buffer.from(body); change(copy); return copy; };
+  const headless = (body) => changed(body, (copy) => copy.fill(0, 0, 64));
+  const renamed = (body) => changed(body, (copy) => { copy[32] ^= 1; });
+  const [alpha, beta] = [["alpha.bin", fixture("alpha-good")], ["beta.bin", fixture("beta-good")]];
+  const damaged = ["alpha.bin", fixture("alpha")];
+  const index = ["set.par2", fixture("par2")];
+  const recovery = ["set.vol1+3.par2", fixture("recovery")];
+  const blank = ([name, body]) => [name, Buffer.alloc(body.length)];
+  const other = [["a.bin", sharedBytes], ["a.par2", fixture("shared-a-par2")]];
+  const note = ["note.txt", Buffer.from("a file that no PAR2 set describes")];
+  const inside = (directory, files) => files.map(([name, body]) => [`${directory}/${name}`, body]);
+  const verdicts = {};
+  const mismatches = [];
+  for (const [label, members, expected, keep_parity = false] of [
+    ["recovery volume lost its first packet", [alpha, index, [recovery[0], headless(recovery[1])]], [alpha, beta]],
+    ["recovery volume has a wrong set ID", [alpha, index, [recovery[0], renamed(recovery[1])]], [alpha, beta]],
+    ["index lost its first packet", [damaged, beta, [index[0], headless(index[1])], recovery], [alpha, beta]],
+    ["only volume lost its first packet", [alpha, [recovery[0], headless(recovery[1])]], [alpha, beta]],
+    ["unreadable volume beside checked files", [alpha, beta, index, blank(recovery)], [alpha, beta]],
+    ["unreadable volume kept", [alpha, beta, index, blank(recovery)], [alpha, beta, index, blank(recovery)], true],
+    ["unreadable volume beside another file", [alpha, beta, index, blank(recovery), note], null],
+    ["no readable volume", [damaged, beta, blank(index), blank(recovery)], null],
+    ["empty volume", [damaged, beta, [index[0], Buffer.alloc(0)]], null],
+    ["one set unreadable", [damaged, beta, blank(index), ...other], null],
+    ["one directory unreadable", [...inside("bad", [damaged, beta, blank(index)]), ...inside("good", other)], null],
+    ["one directory checked", [...inside("good", [alpha, beta, index, blank(recovery)]), note],
+      [...inside("good", [alpha, beta]), note]],
+    ["no PAR2", [damaged, note], [damaged, note]],
+  ]) {
+    settings.output.keep_parity = keep_parity;
+    await save();
+    const name = `Extracted PAR2 ${label}`;
+    parts.set("<extracted-parity>", ["pack.zip", storedZip(members)]);
+    const id = await add(name, ["extracted-parity"], 0, "", { pp: "3" });
+    const result = await finished(id);
+    const prefix = `tv/${name}-${id}-1/pack/`;
+    const { objects } = await bucket.list({ prefix: `tv/${name}-${id}` });
+    const files = (list) => Object.fromEntries(list.map(([path, body]) => [path, digest(body)]).toSorted());
+    const actual = files(await Promise.all(objects.map(async ({ key }) => [
+      key.slice(prefix.length), Buffer.from(await (await bucket.get(key)).arrayBuffer()),
+    ])));
+    verdicts[label] = { status: result.status, message: result.fail_message, files: Object.keys(actual) };
+    try {
+      assert.equal(result.status, expected ? "Completed" : "Failed", result.fail_message);
+      if (!expected) assert.match(result.fail_message, /extracted PAR2 data is damaged and leaves files unchecked/);
+      assert.deepEqual(actual, files(expected ?? []));
+      assert.deepEqual((await staging.list({ prefix: `_staging/${id}-` })).objects, []);
+    } catch (error) {
+      mismatches.push(`${label}: ${error.message}`);
+    }
+  }
+  Object.assign(settings, { output, reject_duplicates });
+  await save();
+  if (shard === "extracted-scopes") console.log(JSON.stringify(verdicts, null, 2));
+  assert.deepEqual(mismatches, []);
+}
+
 const publishClaim = (db, bucket, settings) => publishClaimSmoke({
   add, finished, until, arr, parts, storedZip, db, bucket, final, proofs: publishClaimProofs, settings,
   save: () => api("/api/settings", { method: "PUT", body: JSON.stringify(settings) }), configKey, shard,
@@ -6325,6 +6389,7 @@ async function archiveSmoke(db, bucket, staging, runSweep, existingSettings) {
   await earlierVersionSmoke(db, bucket, staging, settings);
   await publicationJournalSmoke(db, bucket, staging, settings);
   await extractedScopeSmoke(bucket, staging, settings);
+  await extractedParitySmoke(bucket, staging, settings);
   await publishClaim(db, bucket, settings);
 
   const defaults = structuredClone(settings.output);
@@ -7775,7 +7840,10 @@ try {
   if (shard === "publish-claim") await publishClaim(db, bucket, await fixtureSettings());
   if (shard === "step-stats") await stepStatsSmoke(db);
   if (shard === "lanes") await laneSmoke(db, bucket);
-  if (shard === "extracted-scopes") await extractedScopeSmoke(bucket, staging, await fixtureSettings());
+  if (shard === "extracted-scopes") {
+    await extractedScopeSmoke(bucket, staging, await fixtureSettings());
+    await extractedParitySmoke(bucket, staging, await fixtureSettings());
+  }
   assert.ok(checkpointReads.every(({ reads }) => reads <= 1),
     `a download step reads its files' progress rows in one query: ${JSON.stringify(checkpointReads)}`);
   if (shard === "all" || shard === "queue") {
