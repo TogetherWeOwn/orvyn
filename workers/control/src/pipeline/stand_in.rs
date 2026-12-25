@@ -63,53 +63,32 @@ pub(super) async fn lend(
     Ok(absent)
 }
 
-/// Whether every byte that arrived of an incomplete download is in the repaired file. The poster's
-/// checksum of the whole file must also be the one of that file, if there is one.
-///
-/// Two files that differ only in what was lost cannot be told apart without the checksum.
-pub(super) async fn received(
+/// Whether two files of one length are equal outside the gaps of the first. `verified` are the blocks
+/// that need no comparison, because PAR2 found them intact in the first one.
+pub(super) async fn agrees(
     context: &Phase<'_>,
-    (set, position): (&RecoverySet<'_>, usize),
-    blocks: &[BlockStatus],
-    download: &StagedArtifact,
-    posted: &Artifact,
-    repaired: &StagedArtifact,
+    posted: (&StagedArtifact, &[(u64, u64)]),
+    finished: &StagedArtifact,
+    (block_size, blocks): (u64, &[BlockStatus]),
 ) -> Result<bool> {
     use nzb_storage::{RangeStore, MAX_RANGE_BYTES};
 
-    let (file, block_size) = (&set.files()[position], set.block_size());
-    if posted.bytes == 0 {
-        return Ok(!posted.complete);
-    }
-    let download::Loss { gaps, checksums } = posted.loss();
-    if gaps.is_empty()
-        || posted.bytes != file.length
-        || !checksums.iter().all(|&crc32| {
-            file.checksum(block_size)
-                .is_some_and(|checksum| checksum.matches(file.length, crc32))
-        })
-    {
+    let (download, gaps) = posted;
+    let size = download.bytes();
+    if size != finished.bytes() {
         return Ok(false);
     }
-    let unproven = (0u64..)
+    for (block, _) in (0u64..)
         .zip(blocks)
-        .filter(|&(_, &status)| status != BlockStatus::Verified);
-    for (block, _) in unproven {
+        .filter(|&(_, &status)| status != BlockStatus::Verified)
+    {
         let mut start = block * block_size;
-        let end = (start + block_size).min(file.length);
-        let (first, mut lost) = (start, false);
+        let end = start.saturating_add(block_size).min(size);
         for &(gap, resume) in gaps.iter().chain([&(end, end)]) {
-            if resume <= first || gap > end {
-                continue;
-            }
-            lost |= gap < end;
-            if !lost {
-                return Ok(false);
-            }
-            while start < gap {
-                let length = (gap - start).min(MAX_RANGE_BYTES as u64) as usize;
+            while start < gap.min(end) {
+                let length = (gap.min(end) - start).min(MAX_RANGE_BYTES as u64) as usize;
                 let mut bytes = Vec::new();
-                for staged in [download, repaired] {
+                for staged in [download, finished] {
                     let read = context.store.read_range(staged.key(), start, length).await;
                     bytes.push(read.map_err(storage_error)?);
                 }
@@ -148,24 +127,131 @@ pub(super) fn keep(
     key
 }
 
-/// Drops the incomplete downloads whose poster gave them the checksum of a finished file.
+/// A file that a set describes.
+pub(super) struct Described {
+    pub name: String,
+    pub first_16k: [u8; 16],
+    pub checksum: Option<FileChecksum>,
+}
+
+/// What is known of the downloads of a job.
+pub(super) struct Evidence<'a> {
+    pub scopes: &'a StagedScopes,
+    /// The scope of the repaired files.
+    pub repair: &'a str,
+    pub first_16k: &'a BTreeMap<(String, String), [u8; 16]>,
+    pub covered: &'a BTreeSet<String>,
+    pub original_names: &'a [(String, String)],
+    /// The downloads whose blocks were compared with the file that has the name, as [pair] writes it.
+    pub agreed: &'a BTreeSet<String>,
+}
+
+pub(super) fn pair(download: &Artifact, name: &str) -> String {
+    format!("{}/{}/{name}", download.scope, download.key)
+}
+
+/// Drops the incomplete downloads that are proven to be a finished file. The others stay, and they
+/// fail the job.
 ///
-/// The lost part can hold anything, so the bytes that arrived prove nothing, even when all of them
-/// are in the finished file. Without the checksum the download stays, and it fails the job.
-pub(super) fn retire(
-    finished: &[FileChecksum],
+/// Every byte that arrived must be in the finished file, and at least one must have arrived. Nothing
+/// shows what the lost bytes were, so the poster must also have given the checksum of that file.
+///
+/// The usual damaged file has no checksum. It is accepted if it has the name of the finished file, if
+/// nothing contradicts it, and if no other download is that file. Another file that differs only in
+/// the lost bytes cannot be told apart from it.
+pub(super) async fn retire(
+    context: &Phase<'_>,
+    described: &[Described],
+    evidence: Evidence<'_>,
     files: &mut BTreeMap<String, Artifact>,
     unknown: &mut usize,
-) {
-    files.retain(|name, download| {
-        let checksums = download.loss().checksums;
-        let known = !download.complete
-            && matches!(checksums[..], [crc32] if finished
+) -> Result<()> {
+    let everything = (u64::MAX, &[BlockStatus::Missing][..]);
+    let mut dropped = Vec::new();
+    // The downloads that only have the name of a file, and the files that a checksum proves.
+    let mut named = Vec::new();
+    let mut proven = BTreeSet::new();
+    for (key, download) in files.iter().filter(|(_, file)| !file.complete) {
+        let download::Loss { gaps, checksums } = download.loss();
+        let lost: u64 = gaps.iter().map(|&(start, end)| end - start).sum();
+        if lost >= download.bytes {
+            continue;
+        }
+        let posted = evidence
+            .original_names
+            .iter()
+            .find(|(renamed, _)| renamed == key)
+            .map_or(&download.name, |(_, original)| original);
+        for file in described {
+            let Some(finished) = files.get(&file.name).filter(|file| file.complete) else {
+                continue;
+            };
+            let known = match checksums[..] {
+                [] if posted.eq_ignore_ascii_case(&file.name) => false,
+                [crc32]
+                    if file
+                        .checksum
+                        .as_ref()
+                        .is_some_and(|checksum| checksum.matches(download.bytes, crc32)) =>
+                {
+                    true
+                }
+                _ => continue,
+            };
+            if !evidence.agreed.contains(&pair(download, &file.name)) {
+                let staged = context.open_from(evidence.scopes, download).await?;
+                let finished = context.open_from(evidence.scopes, finished).await?;
+                if !agrees(context, (&staged, &gaps), &finished, everything).await? {
+                    continue;
+                }
+            }
+            if known {
+                proven.insert(file.name.clone());
+                dropped.push(key.clone());
+            } else {
+                named.push((file, key.clone()));
+            }
+            break;
+        }
+    }
+    'named: for (file, key) in &named {
+        let finished = &files[&file.name];
+        if proven.contains(&file.name)
+            || named
                 .iter()
-                .any(|file| file.matches(download.bytes, crc32)));
-        *unknown -= usize::from(known && *name == format!("unknown-{}", download.scope));
-        !known
-    });
+                .filter(|other| other.0.name == file.name)
+                .count()
+                > 1
+            || (finished.scope != evidence.repair && !finished.is(&files[key]))
+        {
+            continue;
+        }
+        for (name, other) in files.iter() {
+            // A file that a set describes under its own name is that file.
+            if other.complete
+                && other.bytes == finished.bytes
+                && !other.is(finished)
+                && !evidence.covered.contains(name)
+                && evidence
+                    .first_16k
+                    .get(&(other.scope.clone(), other.key.clone()))
+                    == Some(&file.first_16k)
+            {
+                let other = context.open_from(evidence.scopes, other).await?;
+                let finished = context.open_from(evidence.scopes, finished).await?;
+                if agrees(context, (&other, &[]), &finished, everything).await? {
+                    continue 'named;
+                }
+            }
+        }
+        dropped.push(key.clone());
+    }
+    for key in dropped {
+        if let Some(download) = files.remove(&key) {
+            *unknown -= usize::from(key == format!("unknown-{}", download.scope));
+        }
+    }
+    Ok(())
 }
 
 /// Takes the downloads that lent their blocks out of `files`, except those that PAR2 names.

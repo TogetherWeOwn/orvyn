@@ -1626,7 +1626,8 @@ impl Pipeline {
             let mut covered = BTreeSet::new();
             let mut lenders = Vec::new();
             let mut replaced = Vec::new();
-            let mut finished = Vec::new();
+            let mut described = Vec::new();
+            let mut agreed = BTreeSet::new();
             let mut identify_budget = stand_in::IDENTIFY_BYTES;
             let mut accounted = BTreeSet::new();
             for key in &groups {
@@ -1677,13 +1678,6 @@ impl Pipeline {
                         });
                     }
                 }
-                let present: Vec<_> = set
-                    .files()
-                    .iter()
-                    .map(|file| {
-                        std::str::from_utf8(&file.name).is_ok_and(|name| files.contains_key(name))
-                    })
-                    .collect();
                 let taken = match_parity_names(
                     context,
                     &scopes,
@@ -1749,8 +1743,24 @@ impl Pipeline {
                 for (position, file) in verified.files().iter().enumerate() {
                     if file.complete {
                         if let Ok(name) = std::str::from_utf8(&set.files()[position].name) {
-                            if let Some(artifact) = files.get_mut(name) {
-                                artifact.complete = true;
+                            let Some(artifact) = files.get_mut(name) else {
+                                continue;
+                            };
+                            if std::mem::replace(&mut artifact.complete, true) {
+                                continue;
+                            }
+                            // What is lost of it is zeros in the file. That does not prove that
+                            // the download is the file.
+                            let same = artifact.clone();
+                            agreed.insert(stand_in::pair(&same, name));
+                            if files
+                                .iter()
+                                .all(|(key, file)| key == name || !file.is(&same))
+                            {
+                                replaced.push(Artifact {
+                                    complete: false,
+                                    ..taken.get(name).unwrap_or(&same).clone()
+                                });
                             }
                         }
                     } else {
@@ -1815,26 +1825,25 @@ impl Pipeline {
                                 landed_ms: None,
                             },
                         );
-                        let Some(old) = old.filter(|old| !files.values().any(|file| file.is(old)))
-                        else {
+                        let Some(old) = old else {
                             continue;
                         };
-                        // Its name does not prove that a download is the file that takes its
-                        // place, so a complete one is kept. An incomplete one goes if all that
-                        // arrived is in that file. With another name, it needs a checksum.
-                        let posted = taken.get(&name).unwrap_or(&old);
-                        if !posted.name.eq_ignore_ascii_case(&name)
-                            || !stand_in::received(
+                        // Its name does not prove that a download is the file that takes its place,
+                        // so it comes back. It goes later, if it is proven to be that file.
+                        if !old.complete
+                            && old.bytes != 0
+                            && stand_in::agrees(
                                 context,
-                                (&set, position),
-                                &verified.files()[position].blocks,
-                                &context.open_from(&scopes, &old).await?,
-                                &old,
+                                (&context.open_from(&scopes, &old).await?, &old.loss().gaps),
                                 &result,
+                                (set.block_size(), &verified.files()[position].blocks),
                             )
                             .await?
                         {
-                            replaced.push(posted.clone());
+                            agreed.insert(stand_in::pair(&old, &name));
+                        }
+                        if !files.values().any(|file| file.is(&old)) {
+                            replaced.push(taken.get(&name).unwrap_or(&old).clone());
                         }
                     }
                     let proven = plan
@@ -1850,22 +1859,13 @@ impl Pipeline {
                     .chain(&replaced)
                     .any(|download| !download.complete)
                 {
-                    // Not a file whose repair replaced a download with the same name. That download
-                    // can be another file, and dropping one more would hide it.
-                    let kept = |position: usize, name: &[u8]| {
-                        !present[position]
-                            || std::str::from_utf8(name)
-                                .ok()
-                                .and_then(|name| files.get(name))
-                                .is_some_and(|artifact| artifact.scope != scope)
-                    };
-                    finished.extend(
-                        set.files()
-                            .iter()
-                            .enumerate()
-                            .filter(|(position, file)| kept(*position, &file.name))
-                            .filter_map(|(_, file)| file.checksum(set.block_size())),
-                    );
+                    described.extend(set.files().iter().filter_map(|file| {
+                        Some(stand_in::Described {
+                            name: std::str::from_utf8(&file.name).ok()?.to_owned(),
+                            first_16k: file.first_16k_md5,
+                            checksum: file.checksum(set.block_size()),
+                        })
+                    }));
                 }
                 lenders.extend(absent.into_iter().filter_map(|(position, lender)| {
                     Some((lender?, verified.files()[position].complete))
@@ -1888,13 +1888,26 @@ impl Pipeline {
                 let name = stand_in::keep(&mut files, &mut original_names, old);
                 lenders.push((name, false));
             }
-
-            stand_in::retire(&finished, &mut files, &mut unknown);
             // Neither the name of a file nor its packet headers prove what is in it, so the files that
             // are named like volumes are downloaded and checked too, also if nothing needs repair.
             if deferred {
                 return Ok(Verified::NeedRecovery { blocks: 0, checked });
             }
+            stand_in::retire(
+                context,
+                &described,
+                stand_in::Evidence {
+                    scopes: &scopes,
+                    repair: &scope,
+                    first_16k: &first_16k,
+                    covered: &covered,
+                    original_names: &original_names,
+                    agreed: &agreed,
+                },
+                &mut files,
+                &mut unknown,
+            )
+            .await?;
             if unknown != 0
                 || files.is_empty()
                 || files.len() > MAX_FILES
