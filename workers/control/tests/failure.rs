@@ -80,10 +80,15 @@ fn backend_failures_keep_their_fixed_message() {
 
 #[test]
 fn yenc_file_mismatches_keep_their_message() {
-    for expected in [
-        "Articles in the same file have different yEnc filenames",
-        "Articles in the same file declare different yEnc sizes",
-    ] {
+    assert_eq!(
+        failure::YENC_FILENAME_MISMATCH,
+        "Articles in the same file have different yEnc filenames"
+    );
+    assert_eq!(
+        failure::YENC_SIZE_MISMATCH,
+        "Articles in the same file declare different yEnc sizes"
+    );
+    for expected in [failure::YENC_FILENAME_MISMATCH, failure::YENC_SIZE_MISMATCH] {
         let raw = format!("storage backend download articles failed: {expected}");
         let safe = safe_failure(&raw);
         assert_eq!(safe, expected);

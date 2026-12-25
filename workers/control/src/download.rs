@@ -14,6 +14,7 @@ use futures_util::{
 #[cfg(feature = "articles-worker")]
 use nzb_core::observability::Observation;
 use nzb_core::{
+    article_name::{ArticleName, FileMismatch},
     lane_slots::{Claim, Slots},
     observability, provider_shards as shards,
 };
@@ -216,18 +217,7 @@ impl From<&NntpError> for FailureKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct ArticleMeta {
-    pub name: String,
-    pub offset: u64,
-    pub size: u64,
-    pub bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crc32: Option<u32>,
-    /// The checksum of the whole file, when the poster gave it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file_crc32: Option<u32>,
-}
+pub use nzb_core::article_name::ArticleMeta;
 
 struct Article {
     meta: ArticleMeta,
@@ -1987,21 +1977,14 @@ impl BatchBody {
 
 fn decode(body: &[u8]) -> Option<Article> {
     let begin = yenc::begin(body)?;
-    let name = String::from_utf8_lossy(begin.filename()?).into_owned();
-    if name.len() > 240
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-        || matches!(name.as_str(), "." | "..")
-    {
-        return None;
-    }
+    let raw_name = begin.filename();
     let (decoded, info) = begin.decode_owned().ok()?;
     if info.file_size > (PART_SIZE as u64) * 10_000 {
         return None;
     }
     Some(Article {
         meta: ArticleMeta {
-            name,
+            name: ArticleName::from_yenc(raw_name),
             offset: info.offset,
             size: info.file_size,
             bytes: info.bytes_written,
@@ -3000,10 +2983,14 @@ impl FileStream<'_> {
             };
             let meta = &article.meta;
             if let Some(first) = &self.cursor.meta {
-                if first.name != meta.name || first.size != meta.size {
-                    return Err(download_error(
-                        "yEnc filename or size changed within a file",
-                    ));
+                match first.same_file(meta) {
+                    Ok(()) => {}
+                    Err(FileMismatch::Filename) => {
+                        return Err(download_error(crate::failure::YENC_FILENAME_MISMATCH));
+                    }
+                    Err(FileMismatch::Size) => {
+                        return Err(download_error(crate::failure::YENC_SIZE_MISMATCH));
+                    }
                 }
             } else {
                 if meta.size > self.max_size {
@@ -3016,9 +3003,10 @@ impl FileStream<'_> {
                     file_crc32: None,
                     ..meta.clone()
                 });
-                if self.output.quick_verify_ignored(&meta.name)
-                    || crate::pipeline::parity_name(&meta.name).is_some()
-                {
+                if meta.filename().is_some_and(|name| {
+                    self.output.quick_verify_ignored(name)
+                        || crate::pipeline::parity_name(name).is_some()
+                }) {
                     self.hash = None;
                 }
             }

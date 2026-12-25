@@ -12,6 +12,7 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use nzb_core::{
+    article_name::{ArticleName, SafeName},
     lane_slots::{Claim, Slots},
     observability::{self, Par2RecoveryDispatch},
 };
@@ -1398,20 +1399,11 @@ impl Pipeline {
             journal.track(&key, None).await.map_err(storage_error)?;
         }
         let complete = cursor.meta.is_some() && !cursor.partial;
-        let name = cursor
-            .meta
-            .as_ref()
-            .map(|meta| meta.name.clone())
-            .unwrap_or_default();
-        let name = if name.is_empty() || !name.contains('.') {
-            output_name(
-                &name,
-                index.files().get(number).map(|file| file.subject.as_str()),
-            )
-            .to_owned()
-        } else {
-            name
-        };
+        let name = output_name(
+            cursor.meta.as_ref().map_or(&ArticleName::Empty, |meta| &meta.name),
+            index.files().get(number).map(|file| file.subject.as_str()),
+        )
+        .to_owned();
         context
             .db
             .file_committed(&self.id, context.file_id(number), &name, complete, progress)
@@ -1577,6 +1569,11 @@ impl Pipeline {
                 .flatten()
                 .map(|(staged, _, _)| staged.key().to_owned())
                 .collect();
+            let mut reserved: BTreeSet<String> = downloads
+                .iter()
+                .filter(|artifact| !artifact.name.is_empty())
+                .map(|artifact| artifact.name.to_ascii_lowercase())
+                .collect();
             for (mut artifact, probe) in downloads.into_iter().zip(probes) {
                 if artifact.bytes == 0 && parity_name(&artifact.name).is_some() {
                     continue;
@@ -1608,8 +1605,14 @@ impl Pipeline {
                     }
                 }
                 if artifact.name.is_empty() {
-                    unknown += 1;
-                    artifact.name = format!("unknown-{}", artifact.scope);
+                    if artifact.complete {
+                        let name = fallback_name(&artifact.scope, &reserved);
+                        reserved.insert(name.to_ascii_lowercase());
+                        artifact.name = name;
+                    } else {
+                        unknown += 1;
+                        artifact.name = format!("unknown-{}", artifact.scope);
+                    }
                 }
                 if files.insert(artifact.name.clone(), artifact).is_some() {
                     return Err(error("duplicate downloaded filename"));
@@ -2656,19 +2659,29 @@ async fn run(pipeline: Pipeline, workflow: &WorkflowStep) -> Result<Outcome> {
 
     let (files, verify_only, covered, retained) = if pp == 0 {
         let mut names = BTreeSet::new();
-        if state.artifacts.iter().any(|file| {
-            !file.complete || !safe_name(&file.name) || !names.insert(file.name.as_str())
-        }) {
-            return Err(error(
-                "download has missing or damaged files or invalid filenames",
-            ));
+        let mut reserved = BTreeSet::new();
+        for file in &state.artifacts {
+            if !file.complete
+                || (!file.name.is_empty()
+                    && (!safe_name(&file.name) || !names.insert(file.name.as_str())))
+            {
+                return Err(error(
+                    "download has missing or damaged files or invalid filenames",
+                ));
+            }
+            if !file.name.is_empty() {
+                reserved.insert(file.name.to_ascii_lowercase());
+            }
         }
-        (
-            std::mem::take(&mut state.artifacts),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
-        )
+        let mut files = std::mem::take(&mut state.artifacts);
+        for file in &mut files {
+            if file.name.is_empty() {
+                let name = fallback_name(&file.scope, &reserved);
+                reserved.insert(name.to_ascii_lowercase());
+                file.name = name;
+            }
+        }
+        (files, false, BTreeSet::new(), Vec::new())
     } else {
         let mut round = 0;
         let mut checked = Rc::new(Vec::new());
@@ -3921,11 +3934,7 @@ fn manifest_key(scope: &str) -> String {
 }
 
 fn safe_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 240
-        && !name.contains(['/', '\\', ':'])
-        && !name.chars().any(char::is_control)
-        && !matches!(name, "." | "..")
+    SafeName::is_safe(name)
 }
 
 fn recovery_volume(name: &str) -> Option<usize> {
@@ -3962,14 +3971,23 @@ fn parity_key(name: &str, prefix: &[u8]) -> Option<String> {
         .or_else(|| parity_name(name))
 }
 
-fn output_name<'a>(name: &'a str, subject: Option<&'a str>) -> &'a str {
-    if name.is_empty() || !name.contains('.') {
-        subject
-            .and_then(subject_filename)
-            .filter(|hint| name.is_empty() || recognized_filename(hint))
-            .unwrap_or(name)
+fn fallback_name(scope: &str, reserved: &BTreeSet<String>) -> String {
+    let position = scope.rsplit('-').next().unwrap_or("file");
+    if reserved.contains(&position.to_ascii_lowercase()) {
+        format!("unknown-{scope}")
     } else {
-        name
+        position.to_owned()
+    }
+}
+
+fn output_name<'a>(name: &'a ArticleName, subject: Option<&'a str>) -> &'a str {
+    match name.filename_str() {
+        Some(name) if name.contains('.') => name,
+        Some(name) => subject
+            .and_then(subject_filename)
+            .filter(|hint| recognized_filename(hint))
+            .unwrap_or(name),
+        None => subject.and_then(subject_filename).unwrap_or(""),
     }
 }
 
@@ -4148,7 +4166,7 @@ async fn match_parity_names(
                 continue;
             }
             let mut artifact = files.remove(old).expect("matched file exists");
-            if old == &format!("unknown-{}", artifact.scope) {
+            if !artifact.complete && old == &format!("unknown-{}", artifact.scope) {
                 *unknown -= 1;
             }
             taken.push((target.to_owned(), artifact.clone()));

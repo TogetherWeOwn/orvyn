@@ -2089,7 +2089,15 @@ async function assertRawDecode(bucket, settings) {
     assert.equal(rawOutcomes.length, references.length, fault);
     for (const outcome of rawOutcomes) assert.match(outcome, /missing: 0, provider_errors: 0, rejected_yenc: 1/);
   }
-  await assertYencNames(bucket);
+  const savedMinimum = settings.download.minimum_completion_percent;
+  settings.download.minimum_completion_percent = 0;
+  await save();
+  try {
+    await assertYencNames(bucket);
+  } finally {
+    settings.download.minimum_completion_percent = savedMinimum;
+    await save();
+  }
   console.log("Raw decode faults", JSON.stringify(faults));
 }
 
