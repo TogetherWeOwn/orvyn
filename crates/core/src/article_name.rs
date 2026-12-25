@@ -218,15 +218,13 @@ impl<'de> Deserialize<'de> for ArticleMeta {
 }
 
 fn parse_digest(hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() || pairs.len() != 32 {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
-        *slot = (hi << 4) | lo;
+    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *slot = (nibble(hi)? << 4) | nibble(lo)?;
     }
     Some(out)
 }
