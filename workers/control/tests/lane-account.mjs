@@ -53,6 +53,7 @@ export async function assertLaneAccount(wrangler) {
   const logins = [];
   let leases = 0;
   let leaseDelay = 0;
+  let onLease;
   let login;
   let body;
   const mf = new Miniflare(convertV4MiniflareOptions({
@@ -71,6 +72,7 @@ export async function assertLaneAccount(wrangler) {
         }
         if (event === "leased") {
           leases += 1;
+          await onLease?.();
           await setTimeout(leaseDelay);
         }
         if (event !== "login") return new Response(null, { status: 204 });
@@ -254,6 +256,65 @@ export async function assertLaneAccount(wrangler) {
     gate.resolve();
     // The last one can still get 429, because it needs one of the other account's connections closed.
     check("busy lane object, first two batches", (await Promise.all(batches)).slice(0, 2), [[200, 4], [200, 1]]);
+
+    // Batches of both accounts wait for the lane object's connections when the provider refuses
+    // one account's logins or the owner blocks its port. What the original object told them before
+    // that does not count any more, even when the other account gets a new lease first.
+    const block = async (host) => {
+      const command = JSON.stringify({ host, port: 563, action: "block", seconds: 60 });
+      const target = providers.get(providers.idFromName(host));
+      return (await target.fetch("https://provider.internal/provider", { method: "POST", body: command })).status;
+    };
+    const interrupt = async (kind, order) => {
+      const name = `${kind}-while-${order.join("")}-wait`;
+      const host = `${name}.example.net`;
+      const sealed = seal({ servers: [settings(host, "one"), settings(host, "two", {}, 443)] });
+      await run("a", sealed);
+      const held = Promise.withResolvers();
+      release = () => held.resolve("502 permission denied");
+      let open = 0;
+      const hold = () => {
+        open += 1;
+        return held.promise;
+      };
+      if (kind === "blocked") body = hold;
+      else login = (user) => user === "one" ? hold() : undefined;
+      leaseDelay = 20;
+      const first = send(host, 2, "a", sealed, { count: 4 });
+      await until(() => open === 4, `${name}: a batch has every connection`);
+      await polls();
+      const waiting = order.map((server) => send(host, 2, "a", sealed, { server }));
+      let looked = 0;
+      await until(async () => (looked += await polls()) >= 30 * order.length, `${name}: the other batches wait`);
+      const from = logins.length;
+      if (kind === "blocked") check(`${name}, block`, await block(host), 200);
+      release();
+      check(`${name}, batch that had the connections`, await first, [200, kind === "blocked" ? 4 : 0]);
+      const answers = await Promise.all(waiting);
+      const to = (account) => answers.filter((_, index) => order[index] === account);
+      check(`${name}, that account's batches`, to(0), to(0).map(() => [503, false]));
+      check(`${name}, that account's logins`, logins.slice(from).filter((user) => user === "one"), []);
+      // A batch can get 429 while the first one's connections close.
+      check(`${name}, other account's batches`, to(1).every(([status]) => status === 200 || status === 429), true);
+      check(`${name}, other account afterwards`, (await attempt(host, 2, "a", sealed, { server: 1 })).slice(0, 2), [200, 1]);
+      [login, body] = [];
+    };
+    for (const kind of ["refused", "blocked"]) {
+      for (const order of [[0, 1, 0, 1, 0, 1], [1, 0, 1, 0, 1, 0]]) await interrupt(kind, order);
+    }
+    leaseDelay = 0;
+
+    // The owner's block arrives while the original object's answer is on its way.
+    const late = "late.example.net";
+    const single = seal({ servers: [settings(late, "one")] });
+    await run("a", single);
+    onLease = async () => {
+      onLease = undefined;
+      check("late lease, block", await block(late), 200);
+    };
+    for (const batch of ["batch that asked for it", "next batch"]) {
+      check(`late lease, ${batch}`, await attempt(late, 2, "a", single), [503, false, []]);
+    }
 
     assert.deepEqual(wrong, [], `lane account\n${wrong.join("\n")}`);
     process.stdout.write(`A lane object asks for a lease for each account: ${sent} articles\n`);

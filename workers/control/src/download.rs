@@ -651,6 +651,9 @@ pub struct ProviderConnections {
     /// The account and endpoint whose cooldowns the original object checked for `held`, and
     /// whether it ignored penalties.
     held_for: RefCell<Option<(Cooldown, bool)>>,
+    /// How many requests for a lease got none, and how many commands came from the owner. What
+    /// the original object answered before the last of them does not count any more.
+    refusals: Cell<u32>,
     /// Until when the original object keeps a connection for its own reads, and until when it
     /// leaves the others to the lane objects because they have too few.
     reserved: Cell<u64>,
@@ -685,6 +688,7 @@ impl DurableObject for ProviderConnections {
             saved: Cell::new(None),
             held: Cell::default(),
             held_for: RefCell::default(),
+            refusals: Cell::default(),
             reserved: Cell::default(),
             short: Cell::default(),
             asking: futures_util::lock::Mutex::new(()),
@@ -844,7 +848,7 @@ impl ProviderConnections {
             (lanes != 0).then(|| (limit, InFlight::new(self.promised.clone(), lanes)))
         };
         let patience = now + CAPACITY_WAIT_MS;
-        let mut checked = 0;
+        let mut checked = (0, 0);
         // Set when the batch waited for connections, in which time its job, the live settings,
         // the quota and the cooldown can change.
         let mut waited = false;
@@ -1353,16 +1357,17 @@ impl ProviderConnections {
 
     /// Asks the original object for this object's connections, unless it did so just now for the
     /// same account, endpoint and `unpenalized` policy, and returns whether that took any time.
-    /// Until `checked` the batch's own last answer counts too, so that waiting batches of two
-    /// accounts do not ask in turns. The error is the status to answer the batch with, which is
-    /// 404 when the original object runs a version without leases.
+    /// The batch's own last answer counts too, so that waiting batches of two accounts do not ask
+    /// in turns: `checked` holds the `refusals` it came after and until when it counts. The error
+    /// is the status to answer the batch with, which is 404 when the original object runs a
+    /// version without leases.
     async fn renew_lease(
         &self,
         batch: &Batch,
         server: &config::Server,
         unpenalized: bool,
         cap: u8,
-        checked: &mut u64,
+        checked: &mut (u32, u64),
     ) -> std::result::Result<bool, u16> {
         let keys = Cooldown::new(server);
         let mut waited = false;
@@ -1382,13 +1387,15 @@ impl ProviderConnections {
                         && held.endpoint == keys.endpoint
                         && *ignored == unpenalized
                 });
-            if (same || now < *checked) && now < self.held.get().1 {
+            let refusals = self.refusals.get();
+            let own = checked.0 == refusals && now < checked.1;
+            if (same || own) && now < self.held.get().1 {
                 return Ok(waited);
             }
             self.ask_lease(batch, server, cap, None).await?;
             self.held_for
                 .replace(Some((Cooldown::new(server), unpenalized)));
-            *checked = worker::Date::now().as_millis() + shards::LEASE_MS;
+            *checked = (refusals, worker::Date::now().as_millis() + shards::LEASE_MS);
             waited = true;
         }
     }
@@ -1405,6 +1412,9 @@ impl ProviderConnections {
         // Until the answer is here this object opens no more sockets than it reports.
         let holding = self.holding() as u16;
         self.held.set((holding, 0));
+        // This counts as refused until the lease is here, however it fails.
+        let refusals = self.refusals.get();
+        self.refusals.set(refusals + 1);
         let cooldown = failure.and_then(|(failure, policy)| {
             let keys = Cooldown::new(server);
             let (key, length) = keys.penalty(policy, failure, true)?;
@@ -1440,6 +1450,12 @@ impl ProviderConnections {
                 self.closed_to(promised + kept).await;
                 renew = 0;
             }
+        }
+        if self.refusals.get() == refusals + 1 {
+            self.refusals.set(refusals);
+        } else {
+            // The original object may have answered before the owner's command.
+            renew = 0;
         }
         self.held.set((granted, renew));
         // `renew_lease` notes whom it asked for. The answer to a report is for no other batch.
@@ -1571,6 +1587,7 @@ impl ProviderConnections {
         let server = server.with_proxy(settings.outbound_proxy.as_ref());
         let server = server.as_ref();
         self.held.take();
+        self.refusals.set(self.refusals.get() + 1);
         let storage = self.state.storage();
         let keys = Cooldown::new(server);
         let now = worker::Date::now().as_millis();
