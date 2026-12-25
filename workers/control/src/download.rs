@@ -197,12 +197,13 @@ struct LeaseRequest {
     cap: u8,
     /// Sockets the object has open or is about to open.
     holding: u16,
-    /// The failure to record. An original object from before `cooldown` may take the account from
-    /// the job's present settings, and holds back every account after a connection limit.
+    /// An outage, which every version of the original object records. Older lane objects name a
+    /// refused login or connection limit here as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<FailureKind>,
-    /// A refused login or connection limit that an original object from before `cooldown` must
-    /// not see. No lane object sends it yet, so that one that does finds it understood.
+    /// A refused login or connection limit. An original object from before `cooldown` may take the
+    /// account from the job's present settings and holds back every account after a limit, so it
+    /// must not find these in `failure`. It ignores this field and starts no cooldown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<FailureKind>,
     /// The storage key and length of the failed account's or endpoint's own cooldown. It starts
@@ -1399,6 +1400,10 @@ impl ProviderConnections {
             let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
             Some((key.to_owned(), length))
         });
+        let (refused, failure) = match failure.map(|(failure, _)| failure) {
+            Some(FailureKind::Other) => (None, Some(FailureKind::Other)),
+            refused => (refused, None),
+        };
         let request = LeaseRequest {
             job: batch.job.clone(),
             server: batch.server,
@@ -1407,8 +1412,8 @@ impl ProviderConnections {
             shards: batch.shards,
             cap,
             holding,
-            failure: failure.map(|(failure, _)| failure),
-            refused: None,
+            failure,
+            refused,
             cooldown,
         };
         let body = serde_json::to_string(&request).map_err(|_| 500u16)?;
@@ -1451,8 +1456,8 @@ impl ProviderConnections {
             &request.job,
             &mut request.snapshot,
         );
-        // Without its settings the job may have stopped or been given another account. The lane
-        // object gets no connections then, but its failure still starts its own cooldown.
+        // Without its settings the job may have stopped or changed accounts, so nothing is granted.
+        // The failure then needs its own `cooldown` or settings that are still cached to start one.
         let ((snapshot, current, active), refusal) = match settings.await {
             Ok(settings) => (settings, job_stopped()),
             Err(err) => (
