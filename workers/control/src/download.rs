@@ -1080,8 +1080,27 @@ impl ProviderConnections {
         }
         if batch.shard == 0 {
             let failure = failure.as_ref().map(FailureKind::from);
-            keys.record(&storage, &live.policy, failure, halted())
+            keys.record(&storage, &live.policy, failure, LimitScope::Account)
                 .await?;
+            // Saved first, so that the account waits however this check ends.
+            if matches!(failure, Some(FailureKind::Limit)) && !halted() {
+                let settings = config::ArticleSettings::for_batch(
+                    &self.env,
+                    &db,
+                    &batch.job,
+                    &mut batch.snapshot,
+                );
+                match settings.await {
+                    Ok(Some(_)) => {
+                        keys.record(&storage, &live.policy, failure, LimitScope::Host)
+                            .await?;
+                    }
+                    Ok(None) => {
+                        ended.replace(Some(job_stopped()));
+                    }
+                    Err(_) => observability::note("provider_limit_scope_unknown"),
+                }
+            }
         } else if let Some(failure) = &failure {
             // The original object owns the cooldowns. It records the failure and the next
             // lease tells every object about it.
@@ -1370,7 +1389,7 @@ impl ProviderConnections {
         self.held.set((holding, 0));
         let cooldown = failure.and_then(|(failure, policy)| {
             let keys = Cooldown::new(server);
-            let (key, length) = keys.penalty(policy, failure, true)?;
+            let (key, length) = keys.penalty(policy, failure, LimitScope::Account)?;
             Some((key.to_owned(), length))
         });
         let request = LeaseRequest {
@@ -1434,7 +1453,7 @@ impl ProviderConnections {
         let server = server.as_ref();
         let live = current.saved_server(server).unwrap_or(server);
         let keys = Cooldown::new(server);
-        keys.record(&storage, &live.policy, request.failure, false)
+        keys.record(&storage, &live.policy, request.failure, LimitScope::Host)
             .await?;
         let now = worker::Date::now().as_millis();
         let cooling = keys.active(&storage, &live.policy, now).await?;
@@ -1688,8 +1707,13 @@ impl ProviderConnections {
                                 ConnectError::Nntp(reason) => reason,
                                 _ => NntpError::Closed,
                             };
-                            keys.record(&storage, &server.policy, Some((&reason).into()), false)
-                                .await?;
+                            keys.record(
+                                &storage,
+                                &server.policy,
+                                Some((&reason).into()),
+                                LimitScope::Host,
+                            )
+                            .await?;
                             observability::deployed_failure(&self.env, 502, class);
                             failure(message, 502)
                         }
@@ -1722,6 +1746,15 @@ impl ProviderConnections {
             observability::connection_peak(batch.server, peak, cap.get());
         }
     }
+}
+
+/// Which accounts of a provider a connection limit holds back.
+#[derive(Clone, Copy)]
+enum LimitScope {
+    /// The one that met it, when its job may have stopped or changed.
+    Account,
+    /// All of them.
+    Host,
 }
 
 struct Cooldown {
@@ -1796,12 +1829,14 @@ impl Cooldown {
         &self,
         policy: &config::ProviderPolicy,
         failure: FailureKind,
-        stopped: bool,
+        scope: LimitScope,
     ) -> Option<(&str, u64)> {
         let backoff = u64::from(policy.outage_backoff_seconds) * 1000;
         match failure {
-            FailureKind::Limit if stopped => Some((&self.limit, 60_000)),
-            FailureKind::Limit => Some((RETRY_AFTER, 60_000)),
+            FailureKind::Limit => Some(match scope {
+                LimitScope::Account => (&self.limit, 60_000),
+                LimitScope::Host => (RETRY_AFTER, 60_000),
+            }),
             _ if policy.disable_penalties => None,
             FailureKind::Auth => Some((&self.account, 300_000)),
             FailureKind::Other => (backoff != 0).then_some((&self.endpoint, backoff)),
@@ -1813,10 +1848,10 @@ impl Cooldown {
         storage: &worker::Storage,
         policy: &config::ProviderPolicy,
         failure: Option<FailureKind>,
-        stopped: bool,
+        scope: LimitScope,
     ) -> Result<()> {
         if let Some((key, length)) =
-            failure.and_then(|failure| self.penalty(policy, failure, stopped))
+            failure.and_then(|failure| self.penalty(policy, failure, scope))
         {
             storage
                 .put(key, worker::Date::now().as_millis() + length)
