@@ -2938,9 +2938,107 @@ pub struct Cursor {
     pub partial: bool,
     #[serde(default)]
     pub missing_articles: usize,
+    /// The ranges that did not arrive, in order, each as `start end`. Between them are the ranges that
+    /// had no checksum, each as `start?end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss: Option<String>,
+}
+
+/// What is known of a file with lost or unchecked articles. A checkpoint holds it as text, because the
+/// code for one more serialized type does not fit in the size limit of the archive Worker.
+#[derive(Default)]
+pub struct Loss {
+    /// The ranges that did not arrive, in order.
+    pub gaps: Vec<(u64, u64)>,
+    /// The ranges that arrived without a checksum, in order.
+    unchecked: Vec<(u64, u64)>,
+    /// The checksums that the poster gave for the whole file. Two of them contradict each other, and
+    /// the file has at most one of them.
+    pub checksums: Vec<u32>,
+}
+
+const MAX_LOSS_TEXT: usize = 64 * 1024;
+
+impl Loss {
+    /// Reads what [Cursor::loss] writes.
+    pub fn read(text: &str) -> Self {
+        let (gaps, checksums) = text.split_once('=').unwrap_or((text, ""));
+        let numbers = |text: &str| -> Vec<u64> {
+            text.split_ascii_whitespace().flat_map(str::parse).collect()
+        };
+        let mut loss = Self::default();
+        for gap in numbers(gaps).as_chunks::<2>().0 {
+            match loss.gaps.last_mut() {
+                Some(last) if last.1 == gap[0] => last.1 = gap[1],
+                _ => loss.gaps.push((gap[0], gap[1])),
+            }
+        }
+        loss.unchecked = gaps
+            .split_ascii_whitespace()
+            .filter_map(|range| {
+                let (start, end) = range.split_once('?')?;
+                Some((start.parse().ok()?, end.parse().ok()?))
+            })
+            .collect();
+        loss.checksums = numbers(checksums)
+            .into_iter()
+            .map(|crc32| crc32 as u32)
+            .collect();
+        loss
+    }
+
+    /// The ranges whose bytes nothing vouches for, in order.
+    pub fn unknown(&self) -> Vec<(u64, u64)> {
+        let mut unknown = [&self.gaps[..], &self.unchecked].concat();
+        unknown.sort_unstable();
+        unknown
+    }
 }
 
 impl Cursor {
+    /// What did not arrive or had no checksum, as [Loss] reads it.
+    pub fn loss(&self) -> Option<String> {
+        let mut text = self.loss.clone()? + "=";
+        let checksums = self
+            .meta
+            .iter()
+            .flat_map(|meta| [meta.file_crc32, meta.crc32]);
+        for crc32 in checksums.flatten() {
+            text.push_str(&format!(" {crc32}"));
+        }
+        Some(text)
+    }
+
+    /// Notes a range that arrived without a checksum. Many posters give none, so neighbours are joined.
+    fn doubt(&mut self, start: u64, end: u64) {
+        let loss = self.loss.get_or_insert_default();
+        let joined = loss.strip_suffix(&format!("?{start} ")).map(str::len);
+        match joined {
+            Some(length) => loss.truncate(length),
+            None if loss.len() < MAX_LOSS_TEXT => loss.push_str(&start.to_string()),
+            None => return,
+        }
+        loss.push_str(&format!("?{end} "));
+    }
+
+    /// Keeps the checksum of the whole file that this article gives. Any article can have it, and
+    /// articles can be lost before or after it.
+    fn record(&mut self, article: &ArticleMeta) {
+        // Some posters repeat the checksum of the article here.
+        let Some(crc32) = article
+            .file_crc32
+            .filter(|_| article.file_crc32 != article.crc32)
+        else {
+            return;
+        };
+        if let Some(meta) = &mut self.meta {
+            if *meta.file_crc32.get_or_insert(crc32) != crc32 {
+                // The meta of a file has no checksum of an article, so the field has room for this.
+                meta.crc32 = Some(crc32);
+            }
+        }
+    }
+
     pub fn at_end(&self, file: &nzb_index::NzbFile) -> bool {
         self.segment == file.segments().len()
             && self.consumed == 0
@@ -3028,6 +3126,8 @@ impl FileStream<'_> {
                 offset: cursor.offset,
                 bytes: body.len(),
                 crc32: None,
+                // The cursor already has what is known of this article.
+                checked: true,
                 ..meta.clone()
             },
             body,
@@ -3112,6 +3212,7 @@ impl FileStream<'_> {
                     self.hash = None;
                 }
             }
+            self.cursor.record(meta);
             let accounted = meta.offset + self.cursor.consumed as u64;
             if accounted < self.cursor.offset || self.cursor.consumed > article.body.len() {
                 return Err(download_error("overlapping or out-of-order yEnc segments"));
@@ -3121,6 +3222,10 @@ impl FileStream<'_> {
                 continue;
             }
             let start = self.cursor.consumed;
+            if start == 0 && !meta.checked {
+                let from = self.cursor.offset;
+                self.cursor.doubt(from, from + article.body.len() as u64);
+            }
             let end = (start + remaining).min(article.body.len());
             let decoded = &article.body[start..end];
             if let Some(hash) = self.hash.as_mut().filter(|_| !self.cursor.partial) {
@@ -3150,9 +3255,14 @@ impl FileStream<'_> {
 
     fn fill_gap(&mut self, end: u64, remaining: usize, body: &mut Vec<u8>, crc: &mut PartCrc) {
         let count = end.saturating_sub(self.cursor.offset).min(remaining as u64);
-        self.cursor.partial |= count != 0;
+        let start = self.cursor.offset;
         self.cursor.offset += count;
         if count != 0 {
+            self.cursor.partial = true;
+            let loss = self.cursor.loss.get_or_insert_default();
+            if loss.len() < MAX_LOSS_TEXT {
+                loss.push_str(&format!("{start} {} ", start + count));
+            }
             crc.skip();
         }
         body.resize(body.len() + count as usize, 0);
@@ -3263,77 +3373,30 @@ impl<'a> ArticleSource<'a> {
 
 pub struct FileProbe {
     pub meta: ArticleMeta,
-    pub parity_set: Option<[u8; 16]>,
+    pub parity_header: bool,
 }
 
-/// Read the first article of each file. A file has no probe when that article is missing.
-/// Files share a request only while the same providers can still have their posts.
-pub async fn probe_files(
-    env: &Env,
-    context: &crate::pipeline::Phase<'_>,
-    files: &[&nzb_index::NzbFile],
-    settings: &config::Settings,
-    progress: u64,
-) -> nzb_storage::Result<Vec<Option<FileProbe>>> {
-    let mut probes: Vec<_> = files.iter().map(|_| None).collect();
-    let now = worker::Date::now().as_millis();
-    let mut firsts: Vec<_> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(position, file)| Some((position, file.date, file.segments().first()?)))
-        .collect();
-    while let Some(&(_, date, _)) = firsts.first() {
-        let age = config::age_days(date, now);
-        let (posts, others): (Vec<_>, Vec<_>) = firsts
-            .into_iter()
-            .partition(|&(_, other, _)| config::age_days(other, now) == age);
-        firsts = others;
-        // Time passes before each request, so the newest post decides who can still have them.
-        let newest = posts.iter().map(|&(_, date, _)| date).max();
-        let posted_at = newest.unwrap_or(date);
-        let mut source = ArticleSource::new(env, context, settings, posted_at, false)
-            .map_err(|_| download_error("could not open an article source"))?;
-        for wave in posts.chunks(MAX_WAVE) {
-            let segments: Vec<_> = wave.iter().map(|&(_, _, first)| first.clone()).collect();
-            let articles = source.fetch_bodies(&segments, progress).await?;
-            for (&(position, ..), article) in wave.iter().zip(articles) {
-                probes[position] = article
-                    .filter(|article| {
-                        article.meta.offset == 0
-                            && (article.body.len() >= 64 || article.meta.size < 64)
-                    })
-                    .map(|article| FileProbe {
-                        parity_set: nzb_par2::probe_set_id(&article.body),
-                        meta: article.meta,
-                    });
-            }
-        }
-    }
-    Ok(probes)
-}
-
-/// The checksum of the whole file, which some posters write on its last article.
-pub async fn file_crc32(
+pub async fn probe_file(
     env: &Env,
     context: &crate::pipeline::Phase<'_>,
     file: &nzb_index::NzbFile,
     settings: &config::Settings,
-    size: u64,
-) -> Result<Option<u32>> {
-    let Some(last) = file.segments().last() else {
-        return Ok(None);
-    };
-    let article = ArticleSource::new(env, context, settings, file.date, false)?
-        .fetch_bodies(std::slice::from_ref(last), 0)
+    progress: u64,
+) -> Option<FileProbe> {
+    let first = file.segments().first()?;
+    let mut source = ArticleSource::new(env, context, settings, file.date, false).ok()?;
+    let article = source
+        .fetch_bodies(std::slice::from_ref(first), progress)
         .await
-        .map_err(|err| error(err.to_string()))?
-        .pop_front()
-        .flatten();
-    Ok(article
-        .filter(|Article { meta, body }| {
-            meta.size == size && meta.offset + body.len() as u64 == size
-        })
-        .and_then(|article| article.meta.file_crc32))
+        .ok()?
+        .pop_front()??;
+    if article.meta.offset != 0 || (article.body.len() < 64 && article.meta.size >= 64) {
+        return None;
+    }
+    Some(FileProbe {
+        meta: article.meta,
+        parity_header: nzb_par2::probe_set_id(&article.body).is_some(),
+    })
 }
 
 pub async fn missing_articles(
