@@ -38,7 +38,7 @@ export async function laneUploadsSmoke({ events, addIndex, finished, until, arr,
     }
     return found;
   };
-  const outputs = (job, id, files) => compare(job, files, (_, name) => bucket.get(`tv/${job}-${id}/${name}`));
+  const outputs = (job, id, files) => compare(job, files, (_, name) => bucket.get(`tv/${job}-${id}-1/${name}`));
   const gate = (article) => {
     const reached = Promise.withResolvers();
     const release = Promise.withResolvers();
@@ -107,7 +107,7 @@ export async function laneUploadsSmoke({ events, addIndex, finished, until, arr,
   await cancelled.fault("release");
   await until(async () => await db.prepare("SELECT count(*) AS count FROM staging_uploads WHERE job_id = ?")
     .bind(cancelled.id).first("count") === 0 && !(await staging.list({ prefix: `_staging/${cancelled.id}-` })).objects.length);
-  assert.equal((await bucket.list({ prefix: `tv/lane-cancelled-${cancelled.id}/` })).objects.length, 0);
+  assert.equal((await bucket.list({ prefix: `tv/lane-cancelled-${cancelled.id}` })).objects.length, 0);
 
   const whole = [{ size: PART }, { size: PART + 1 }, { size: 2 * PART }];
   const wholeJob = await submit("lane-whole", whole);
