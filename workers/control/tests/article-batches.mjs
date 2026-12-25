@@ -491,19 +491,20 @@ export async function assertArticleBatches(wrangler) {
       const reports = [];
       let dead = 0;
       let queries = 0;
+      let answering = false;
       let used = 0;
       on.leased = (_, lease) => {
         if (lease.failure) reports.push([lease.status, Number(lease.answer) > 0]);
       };
       on.login = async () => {
-        if (queries) used += 1;
+        if (answering) used += 1;
         started.resolve();
         if (order === "recheck-first") await answered.promise;
         return reply;
       };
       on.closing = () => refused.resolve();
       on.body = async () => {
-        if (queries) used += 1;
+        if (answering) used += 1;
         if (!twoDead) await (order === "refusal-first" ? refused : started).promise;
         dead += 1;
         return true;
@@ -514,6 +515,9 @@ export async function assertArticleBatches(wrangler) {
         // The other dead connection's query succeeds, but only after this one's failure.
         if (queries > 1) return answered.promise;
         if (twoDead) await until(() => dead === 2, `${name}: both connections die`);
+        // Both dead connections had their article to read before the first query. Its answer is
+        // what ends the batch, so a login or an article asked for from here on is a new one.
+        answering = true;
         if (change === "cleared") await stop("a", stopped["finished and cleaned up"]);
         else if (change === "login") await restart(after);
         // Without a fault nothing tells when the batch has the answer.
