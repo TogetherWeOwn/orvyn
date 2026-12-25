@@ -3437,11 +3437,19 @@ async function queueSmoke(db, bucket, staging, runSweep) {
     }
   }
   assert.equal((await request("/es-jobs.json")).status, 404, "binding source paths are not public routes");
-  const staleScript = await request("/app.0000000000000000.js");
-  assert.equal(staleScript.status, 200);
-  assert.equal(staleScript.headers.get("cache-control"), "no-store");
-  assert.equal(staleScript.headers.get("etag"), null);
-  assert.equal(await staleScript.text(), await (await request(scriptPath)).text());
+  for (const base of ["", "/fixture/downloads"]) {
+    for (const path of ["/app.0000000000000000.js", "/settings.0000000000000000.js", "/app.0000000000000000.css"]) {
+      const missing = await request(`${base}${path}`);
+      assert.equal(missing.status, 404, `${base}${path} belongs to another build`);
+      assert.equal(missing.headers.get("cache-control"), "no-store");
+      assert.equal(missing.headers.get("etag"), null);
+    }
+  }
+  const staleCatalog = await request("/translations/es.0000000000000000.json");
+  assert.equal(staleCatalog.status, 200);
+  assert.equal(staleCatalog.headers.get("cache-control"), "no-store");
+  assert.equal(staleCatalog.headers.get("etag"), null);
+  assert.equal(await staleCatalog.text(), await (await request(catalogPath)).text());
   assert.equal((await request("/app.not-a-hash.js")).status, 404);
   const legacyScript = await request("/app.js");
   assert.equal(legacyScript.headers.get("cache-control"), "no-cache");
